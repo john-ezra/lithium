@@ -38,8 +38,8 @@ const STALLED_AFTER: Duration = Duration::from_secs(30);
 const STALLED: &str = "the client made no room for what was written to it for too long";
 
 /// Serves one client over `stream`, whatever carries it, until the client leaves, abruptly or not, or stops making
-/// room for what is written to it. A client whose hello names another protocol gets the daemon's hello and nothing
-/// more.
+/// room for what is written to it: as `daemon`'s threads, or as its tools if its first line opens the tools protocol. A
+/// client whose hello names another version gets the daemon's hello and nothing more.
 pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
     match exchange(stream, daemon, STALLED_AFTER).await {
         Err(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => Ok(()),
@@ -66,6 +66,7 @@ async fn exchange(
         Opening::Threads(hello) if hello.is_compatible() => {}
         Opening::Threads(_) => return Ok(()),
         Opening::Machines(hello) => return machines(lines, writer, hello, daemon).await,
+        Opening::Tools(hello) => return crate::tools::serve(hello, lines, writer, daemon).await,
     }
 
     let (outbox, mut queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
@@ -290,7 +291,7 @@ async fn exchange(
 }
 
 /// What writes to the client.
-struct Writer<W> {
+pub(crate) struct Writer<W> {
     half: W,
     /// How long the client may make no room for any of a line before it is let go.
     stalled_after: Duration,
@@ -301,7 +302,7 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
     /// it for the writer's `stalled_after`. The socket takes more only as the client makes room in it, as
     /// [`STALLED_AFTER`] says, so however long a line is, a client that makes room in time has as long again for the
     /// rest.
-    async fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
+    pub(crate) async fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
         let line = encode(message);
         let mut rest = &line[..];
         while !rest.is_empty() {
@@ -468,7 +469,7 @@ async fn machines(
 }
 
 /// What a client writes, read a line at a time, each line a request only once its newline has come.
-struct Lines<R> {
+pub(crate) struct Lines<R> {
     reader: BufReader<R>,
     /// The line being read, as much of it as has been taken from `reader`.
     partial: Vec<u8>,
@@ -477,7 +478,7 @@ struct Lines<R> {
 }
 
 impl<R: AsyncRead + Unpin> Lines<R> {
-    fn new(reader: R) -> Self {
+    pub(crate) fn new(reader: R) -> Self {
         Self { reader: BufReader::new(reader), partial: Vec::new(), number: 0 }
     }
 
@@ -485,7 +486,7 @@ impl<R: AsyncRead + Unpin> Lines<R> {
     /// part way through was cut short, as by the client going away as it wrote it, and is never read, so that a
     /// client can know that a line it did not write whole asked nothing. Dropped before it returns, it has lost
     /// nothing.
-    async fn next_line(&mut self) -> io::Result<Option<String>> {
+    pub(crate) async fn next_line(&mut self) -> io::Result<Option<String>> {
         self.reader.read_until(b'\n', &mut self.partial).await?;
         if self.partial.last() != Some(&b'\n') {
             if self.partial.is_empty() {

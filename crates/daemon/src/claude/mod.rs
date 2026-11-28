@@ -9,6 +9,7 @@ pub use translate::takes_up;
 use crate::agent::{Agent, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
+use crate::tools::{Bridge, Issued, Server};
 use nullcode_protocol::{Answer, ItemId, ItemKind, ModelList, RuntimeMode, Selection, ThreadId};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -121,17 +122,20 @@ const ADAPTER_ENVIRONMENT: &[&str] = &[
     "PATH",
 ];
 
-/// Starts an adapter for a thread.
-type Launch = dyn Fn(ThreadId) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
+/// Starts an adapter for a thread, holding what it is handed for as long as the adapter's program runs.
+type Launch =
+    dyn Fn(ThreadId, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
 
-/// How the daemon reaches Claude: how it starts an adapter for a thread, which `claude` program the SDK drives, and
-/// the environment `claude` runs in, if the adapter is not to hand it its own.
+/// How the daemon reaches Claude: how it starts an adapter for a thread, which `claude` program the SDK drives, the
+/// environment `claude` runs in, if the adapter is not to hand it its own, and the bridge to the daemon's tools, if
+/// Claude is offered them.
 #[derive(Clone)]
 pub struct Claude {
     launch: Arc<Launch>,
     program: Program,
     environment: Option<Map<String, Value>>,
     groups: Groups,
+    bridge: Option<Bridge>,
 }
 
 /// Which `claude` the SDK drives.
@@ -148,7 +152,9 @@ impl Claude {
     /// Reaches Claude through the adapters `launch` makes, each driving `program`, or the SDK's own copy of
     /// `claude` if there is none, in the environment the adapter has.
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static, program: Option<String>) -> Self {
-        let launch = move |_| -> Pin<Box<dyn Future<Output = _> + Send>> {
+        // An adapter with no process of its own has no program to hold a token for, so any it is handed is dead at
+        // once.
+        let launch = move |_, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
             let adapter = launch();
             Box::pin(async { adapter })
         };
@@ -157,6 +163,7 @@ impl Claude {
             program: Program::Given(program),
             environment: None,
             groups: Groups::default(),
+            bridge: None,
         }
     }
 
@@ -177,10 +184,12 @@ impl Claude {
         let groups = Groups::default();
         let launch = {
             let groups = groups.clone();
-            move |thread| -> Pin<Box<dyn Future<Output = _> + Send>> {
+            move |thread, issued| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
                 command.env_clear().envs(adapters.iter().cloned());
-                Box::pin(async move { Adapter::spawn(&mut command, "Claude's adapter", thread, &groups).await })
+                Box::pin(async move {
+                    Adapter::spawn_holding(&mut command, "Claude's adapter", thread, &groups, issued).await
+                })
             }
         };
         // As Node reads an environment that is not UTF-8.
@@ -191,7 +200,16 @@ impl Claude {
             program: Program::Given(program),
             environment: Some(claudes.collect()),
             groups,
+            bridge: None,
         }
+    }
+
+    /// Offers Claude the daemon's tools, through `bridge`, which each adapter tells `claude` to start as a tool server
+    /// named `nullcode`, with a token made as the adapter starts and live until its process group has ended, and
+    /// whose tools it lets Claude call without asking. Only an adapter [`Self::spawning`] starts holds its token, as
+    /// one [`Self::new`] makes has no process of its own.
+    pub fn offering(self, bridge: Bridge) -> Self {
+        Self { bridge: Some(bridge), ..self }
     }
 
     /// Starts no more adapters, and ends every adapter this Claude started that is still running, and everything
@@ -442,8 +460,9 @@ fn message_uuid(thread: ThreadId, message: ItemId) -> String {
 const WOKEN: &str = "Claude started this turn by itself.";
 
 impl ClaudeAgent {
-    /// The options for the SDK's `query()`, which the adapter passes on untouched, to run on `on`.
-    fn options(&self, on: &On) -> Value {
+    /// The options for the SDK's `query()`, which the adapter passes on untouched, to run on `on`, with the daemon's
+    /// tools as the tool server `tools`, if Claude is offered them.
+    fn options(&self, on: &On, tools: Option<&Server>) -> Value {
         let mut options = json!({
             "cwd": self.folder,
             "includePartialMessages": true,
@@ -473,6 +492,18 @@ impl ClaudeAgent {
         if let Some(environment) = &self.claude.environment {
             options["env"] = Value::Object(environment.clone());
         }
+        if let Some(Server { command, args, env }) = tools {
+            let env: Map<String, Value> = env.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
+            options["mcpServers"] =
+                json!({"nullcode": {"type": "stdio", "command": command, "args": args, "env": env}});
+            // On `claude`'s command line, which every Claude Code reads, rather than over its input, which one older
+            // than the SDK's own cannot read and ends the session on; and said, since the SDK warns on the adapter's
+            // stderr while it is not. Other accounts can read the token there but cannot use it, as the socket is the
+            // user's alone.
+            options["mcpServersDelivery"] = json!("argv");
+            // The daemon's own tools, which it checks itself, are never put to the user.
+            options["allowedTools"] = json!(["mcp__nullcode__*"]);
+        }
         options
     }
 
@@ -496,10 +527,11 @@ impl ClaudeAgent {
                 return Ok((kept, true));
             }
         }
-        let mut adapter = (self.claude.launch)(turn.thread())
-            .await
-            .map_err(|error| TurnFailed(format!("Claude's adapter would not start: {error}")))?;
-        adapter.send(&self.options(&on));
+        let would_not_start = |error: io::Error| TurnFailed(format!("Claude's adapter would not start: {error}"));
+        let issued = self.claude.bridge.as_ref().map(|bridge| bridge.issue(turn.thread())).transpose();
+        let (tools, issued) = issued.map_err(would_not_start)?.unzip();
+        let mut adapter = (self.claude.launch)(turn.thread(), issued).await.map_err(would_not_start)?;
+        adapter.send(&self.options(&on, tools.as_ref()));
         turn.handing_over()?;
         adapter.send(message);
         match adapter.write_out().await {
@@ -778,13 +810,13 @@ impl Agent for ClaudeAgent {
 
     /// The models Claude's own program says it offers, from an adapter started only to ask, which is sent no prompt.
     fn lister(&self) -> Option<Lister> {
-        let options = self.claude.agent(&self.folder, None).options(&On { model: None, mode: "default" });
+        let options = self.claude.agent(&self.folder, None).options(&On { model: None, mode: "default" }, None);
         let launch = self.claude.launch.clone();
         Some(Arc::new(move |thread| {
             let (launch, options) = (launch.clone(), options.clone());
             Box::pin(async move {
                 let unlisted = |reason: &str| ModelList::Unavailable { reason: reason.to_owned() };
-                let Ok(adapter) = launch(thread).await else {
+                let Ok(adapter) = launch(thread, None).await else {
                     return unlisted("Claude's adapter would not start to say which models Claude offers.");
                 };
                 let mut kept = Kept::new(adapter, On::default());
@@ -888,14 +920,14 @@ mod tests {
     async fn an_adapter_sees_only_its_own_variables_and_claude_is_given_them_all() {
         let claude = printing_its_environment();
 
-        let mut adapter = (claude.launch)(ThreadId(1)).await.unwrap();
+        let mut adapter = (claude.launch)(ThreadId(1), None).await.unwrap();
         let mut names = Vec::new();
         while let Some(line) = adapter.line().await.unwrap() {
             names.push(line.split_once('=').map_or(line.clone(), |(name, _)| name.to_owned()));
         }
         assert_eq!(names, ADAPTER_ENVIRONMENT);
 
-        let options = claude.agent(Path::new("/"), None).options(&On::default());
+        let options = claude.agent(Path::new("/"), None).options(&On::default(), None);
         let given = &options["env"];
         assert_eq!(
             (&given["NULLCODE_TEST_MADE_UP"], &given["DEBUG_CLAUDE_AGENT_SDK"]),
@@ -913,7 +945,7 @@ mod tests {
     /// Null Code puts Claude's questions to the user, so Claude is given the tool it asks them with.
     #[test]
     fn claude_is_given_the_tool_that_asks_the_user_questions() {
-        let options = printing_its_environment().agent(Path::new("/"), None).options(&On::default());
+        let options = printing_its_environment().agent(Path::new("/"), None).options(&On::default(), None);
 
         assert_eq!(options.get("disallowedTools"), None);
     }
@@ -921,7 +953,7 @@ mod tests {
     #[test]
     fn no_option_that_would_turn_on_debug_output_is_set() {
         let options =
-            printing_its_environment().agent(Path::new("/"), Some("session".to_owned())).options(&On::default());
+            printing_its_environment().agent(Path::new("/"), Some("session".to_owned())).options(&On::default(), None);
 
         let set: Vec<_> = DEBUGGING.iter().filter(|&&option| options.get(option).is_some()).collect();
         assert!(set.is_empty(), "set {set:?}");

@@ -3,7 +3,10 @@
 //! much of Claude Code's protocol, lines of JSON on its standard input and output, as the SDK needs for each kind of
 //! turn the daemon follows, by what the message says, as [`nullcode_reach::stand_in`] lists: a turn that calls a tool
 //! once the user allows it, or reports that the user refused it; one that runs until the user interrupts it; and one
-//! that replies, in a new session or, started with `--resume`, in the one it resumes. Each turn begins with the
+//! that replies, in a new session or, started with `--resume`, in the one it resumes; and one that calls the daemon's
+//! own tool through the tool server the SDK names in `--mcp-config`, which it starts as it starts, and speaks the
+//! Model Context Protocol to, as Claude Code does, only if `--allowedTools` allows that server's every tool. Each
+//! turn begins with the
 //! `init` that begins a turn and names the message it takes up, and ends with the result that names the message it
 //! answers. It answers the SDK's `initialize` as done, and ends when its input does. Anything else the SDK sends, or
 //! anything it sends in another shape than Claude Code takes, ends it failing, so that the turn, and the check, fail.
@@ -13,20 +16,38 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
-    let mut resumed = false;
+    let (mut resumed, mut servers, mut allowed) = (false, None, Vec::new());
     while let Some(argument) = arguments.next() {
-        let session = match argument.strip_prefix("--resume=") {
-            Some(session) => Some(session.to_owned()),
-            None if argument == "--resume" => arguments.next(),
-            None => continue,
+        let mut value = |flag: &str| match argument.strip_prefix(flag).and_then(|rest| rest.strip_prefix('=')) {
+            Some(value) => Some(value.to_owned()),
+            None if argument == flag => arguments.next(),
+            None => None,
         };
+        if let Some(config) = value("--mcp-config") {
+            servers = Some(config);
+            continue;
+        }
+        if let Some(tools) = value("--allowedTools") {
+            allowed.extend(tools.split(',').map(str::to_owned));
+            continue;
+        }
+        let Some(session) = value("--resume") else { continue };
+        let session = Some(session);
         if session.as_deref() != Some(nullcode_reach::stand_in::SESSION) {
             eprintln!("reach-claude: asked to resume a session that is not the stand-in's");
             return ExitCode::FAILURE;
         }
         resumed = true;
     }
-    match (StandIn { input: std::io::stdin().lines(), output: std::io::stdout(), resumed, made: 0 }).run() {
+    let server = match servers.as_deref().map(Server::start).transpose() {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("reach-claude: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let input = std::io::stdin().lines();
+    match (StandIn { input, output: std::io::stdout(), resumed, made: 0, server, allowed }).run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("reach-claude: {error}");
@@ -43,9 +64,93 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "linux")]
 use {
-    nullcode_reach::stand_in::{CALL_A_TOOL, RAN, REFUSED, REPLY, RESUMED, SESSION, STOPPED, WAIT, WAITING},
+    nullcode_reach::stand_in::{
+        ASK_WHAT_TO_DELEGATE_TO, CALL_A_TOOL, CAN_DELEGATE_TO, RAN, REFUSED, REPLY, RESUMED, SESSION, STOPPED, WAIT,
+        WAITING,
+    },
     serde_json::{Value, json},
+    std::io::{BufRead, Write},
 };
+
+/// The daemon's tool server, as the SDK named it, and the tool of it the stand-in calls.
+#[cfg(target_os = "linux")]
+const SERVER: &str = "nullcode";
+#[cfg(target_os = "linux")]
+const TOOL: &str = "orchestrator_capabilities";
+
+/// The daemon's tool server, started as the SDK's `--mcp-config` says, with its session open.
+#[cfg(target_os = "linux")]
+struct Server {
+    child: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+    output: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    asked: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl Server {
+    /// Starts the server [`SERVER`] that `config` names, opens its session, and checks it lists [`TOOL`].
+    fn start(config: &str) -> Result<Self, String> {
+        let config: Value = serde_json::from_str(config).map_err(|_| "the SDK's --mcp-config is not JSON")?;
+        let named = &config["mcpServers"][SERVER];
+        if named["type"] != "stdio" {
+            return Err(format!("the SDK named no stdio server {SERVER}"));
+        }
+        let text = |value: &Value| value.as_str().map(str::to_owned).ok_or("the server's config holds a non-string");
+        let mut command = std::process::Command::new(text(&named["command"])?);
+        for argument in named["args"].as_array().into_iter().flatten() {
+            command.arg(text(argument)?);
+        }
+        for (name, value) in named["env"].as_object().into_iter().flatten() {
+            command.env(name, text(value)?);
+        }
+        command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+        let mut child = command.spawn().map_err(|error| format!("cannot start the tool server: {error}"))?;
+        let (input, output) = (child.stdin.take(), child.stdout.take().expect("piped"));
+        let mut server = Self { child, input, output: std::io::BufReader::new(output).lines(), asked: 0 };
+        let params = json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "reach-claude", "version": "1"},
+        });
+        server.ask("initialize", params)?;
+        server.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+        let listed = server.ask("tools/list", json!({}))?;
+        if !listed["tools"].as_array().into_iter().flatten().any(|tool| tool["name"] == TOOL) {
+            return Err(format!("the tool server lists no {TOOL}"));
+        }
+        Ok(server)
+    }
+
+    fn send(&mut self, message: &Value) -> Result<(), String> {
+        let input = self.input.as_mut().expect("held until the stand-in ends");
+        writeln!(input, "{message}").and_then(|()| input.flush()).map_err(|_| "the tool server stopped reading".into())
+    }
+
+    /// The result of the request `method` with `params`.
+    fn ask(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.asked += 1;
+        self.send(&json!({"jsonrpc": "2.0", "id": self.asked, "method": method, "params": params}))?;
+        let line = match self.output.next() {
+            Some(Ok(line)) => line,
+            _ => return Err(format!("the tool server ended before it answered {method}")),
+        };
+        let mut answer: Value = serde_json::from_str(&line).map_err(|_| "the tool server wrote a line not JSON")?;
+        if answer["id"] != self.asked || !answer["result"].is_object() {
+            return Err(format!("the tool server did not answer {method} with a result"));
+        }
+        Ok(answer["result"].take())
+    }
+
+    /// Closes the server's input, as Claude Code's end does, and waits for it to end.
+    fn end(mut self) -> Result<(), String> {
+        drop(self.input.take());
+        match self.child.wait() {
+            Ok(status) if status.success() => Ok(()),
+            _ => Err("the tool server failed as its input ended".into()),
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 struct StandIn {
@@ -55,6 +160,10 @@ struct StandIn {
     resumed: bool,
     /// How many ids of its own it has made, for messages, tool calls, and requests.
     made: u32,
+    /// The daemon's tool server, if the SDK named one.
+    server: Option<Server>,
+    /// The tools the SDK allowed without asking.
+    allowed: Vec<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -69,7 +178,7 @@ impl StandIn {
                 _ => return Err(unknown("between turns", &message)),
             }
         }
-        Ok(())
+        self.server.take().map_or(Ok(()), Server::end)
     }
 
     /// The next line the SDK sends, or `None` once its input ends.
@@ -124,6 +233,7 @@ impl StandIn {
         }))?;
         match text.as_str() {
             CALL_A_TOOL => self.call_a_tool(answered),
+            ASK_WHAT_TO_DELEGATE_TO => self.ask_what_to_delegate_to(answered),
             WAIT => self.wait(answered),
             _ => {
                 let reply = if self.resumed { RESUMED } else { REPLY };
@@ -169,6 +279,37 @@ impl StandIn {
             "session_id": SESSION,
         }))?;
         self.reply(if allowed { RAN } else { REFUSED }, answered)
+    }
+
+    /// Calls [`TOOL`] of the daemon's tool server, without asking, and replies with the agents it names.
+    fn ask_what_to_delegate_to(&mut self, answered: &Value) -> Result<(), String> {
+        if !self.allowed.iter().any(|tool| *tool == format!("mcp__{SERVER}__*")) {
+            return Err("the SDK did not allow every tool of the daemon's server without asking".into());
+        }
+        let server = self.server.as_mut().ok_or("the SDK named no tool server of the daemon's")?;
+        let result = server.ask("tools/call", json!({"name": TOOL, "arguments": {}}))?;
+        let agents = result["structuredContent"]["agents"].as_array().filter(|_| result["isError"] == false);
+        let agents = agents.ok_or("the daemon's tool failed, or said nothing of the agents")?;
+        let named: Option<Vec<&str>> = agents.iter().map(|agent| agent["agent"].as_str()).collect();
+        let named = named.ok_or("the daemon's tool named an agent by no string")?.join(", ");
+        let (call, message) = (self.id("toolu"), self.id("message"));
+        self.write(json!({
+            "type": "assistant",
+            "message": {"id": message, "role": "assistant", "content": [
+                {"type": "tool_use", "id": call, "name": format!("mcp__{SERVER}__{TOOL}"), "input": {}},
+            ]},
+            "parent_tool_use_id": null,
+            "session_id": SESSION,
+        }))?;
+        self.write(json!({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": call, "is_error": false, "content": result["content"]},
+            ]},
+            "parent_tool_use_id": null,
+            "session_id": SESSION,
+        }))?;
+        self.reply(&format!("{CAN_DELEGATE_TO}{named}"), answered)
     }
 
     /// Begins a reply, then runs until the SDK asks it to stop, says [`STOPPED`], so that the thread shows the
