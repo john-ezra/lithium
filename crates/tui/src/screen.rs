@@ -288,6 +288,10 @@ pub fn build(
                     }
                     screen.list_changed(app);
                 }
+                DaemonMessage::Retitled { retitled, .. } => {
+                    screen.list.retitled(app, retitled);
+                    screen.list_changed(app);
+                }
                 DaemonMessage::Writer { writer, writers } => {
                     screen.writer.told(writer.clone(), writers.clone());
                     if screen.over == Some(Over::Writer) {
@@ -1926,6 +1930,11 @@ impl Screen {
                 }
             }
             Some(Chosen::Writer) => self.cover(app, Over::Writer),
+            Some(Chosen::Retitle(thread)) => {
+                if !(self.send)(ClientMessage::RegenerateTitle { thread }) {
+                    self.list.tell("Not regenerated, as the daemon could not be reached.".to_owned());
+                }
+            }
             Some(Chosen::Ask(id)) => {
                 if !(self.send)(ClientMessage::Worktree { thread: id }) {
                     self.list.unasked();

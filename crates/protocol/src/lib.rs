@@ -358,6 +358,23 @@ pub enum ClientMessage {
     /// follows the list with a [`DaemonMessage::Writer`]. One whose agent is not among those that write changes
     /// nothing.
     SetWriter { writer: Writer },
+    /// Has the user's provider title `thread` again from its conversation, as T3 Code's menu of a thread offers, in
+    /// place of whatever title it has, the user's own among them. The daemon answers with a
+    /// [`DaemonMessage::Retitled`] once the writing ends, unless the user titles the thread in the meantime or asks
+    /// for another.
+    RegenerateTitle { thread: ThreadId },
+}
+
+/// What a [`ClientMessage::RegenerateTitle`] came to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Retitled {
+    /// The thread is titled `title` now.
+    Renamed { title: String },
+    /// The provider found no better title than the thread's, which it keeps.
+    Kept,
+    /// No title was written, for this reason, in words for the user.
+    Failed { reason: String },
 }
 
 /// A change to how a thread is kept, as T3 Code's menu of a thread offers it, which [`Thread::place`] and
@@ -504,6 +521,11 @@ pub enum DaemonMessage {
     /// tell.
     Organized {
         thread: ThreadId,
+    },
+    /// What a [`ClientMessage::RegenerateTitle`] of `thread` came to.
+    Retitled {
+        thread: ThreadId,
+        retitled: Retitled,
     },
     /// The models the user may choose for the agent named `agent`, as a [`ClientMessage::Models`] asked.
     Models {

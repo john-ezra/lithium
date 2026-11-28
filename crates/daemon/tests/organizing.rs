@@ -4,7 +4,7 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{ClientMessage, DaemonMessage, Organize, SendId, ThreadId, ThreadState, Writer};
+use nullcode_protocol::{ClientMessage, DaemonMessage, Organize, Retitled, SendId, ThreadId, ThreadState, Writer};
 use nullcoded::{Agents, TestAgent, Write, Writing};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -135,4 +135,41 @@ fn a_new_thread_is_titled_from_its_first_message_and_from_no_later_one() {
     assert_eq!(thread.title(), "Flaky Test Fix");
     assert_eq!(asked.len(), 1, "a later message was titled too");
     assert!(asked[0].ends_with("User message:\nFix the flaky test in CI"), "{}", asked[0]);
+}
+
+/// Asked to, the user's provider titles a thread again from its conversation, given the title it has, in place of the
+/// one the user gave it, as T3 Code's menu of a thread does.
+#[test]
+fn a_thread_titled_again_takes_the_title_written_from_its_conversation_over_the_users() {
+    let path = SocketPath::new();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let asking = asked.clone();
+    let write: Write = Arc::new(move |writing: Writing| {
+        asking.lock().unwrap().push(writing.prompt);
+        Box::pin(async { Ok(json!({ "title": "Release Checklist" })) })
+    });
+    let run = Run::start(&path, agents().writing("test", write));
+    let (retitled, listed) = run.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.start("test", &temp_folder()).await;
+        client.exchange(&mut thread, "Plan the release").await;
+        organize(&mut client, thread.id, Organize::Rename("Release".to_owned())).await;
+        let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
+        client.send(ClientMessage::SetWriter { writer }).await;
+        client.send(ClientMessage::RegenerateTitle { thread: thread.id }).await;
+        let retitled = loop {
+            match client.message().await {
+                Some(DaemonMessage::Retitled { retitled, .. }) => break retitled,
+                Some(DaemonMessage::Event { .. }) => {}
+                other => panic!("the thread was not titled again: {other:?}"),
+            }
+        };
+        (retitled, Client::join(&path.0).await.list().await)
+    });
+
+    let asked = asked.lock().unwrap();
+    assert_eq!(retitled, Retitled::Renamed { title: "Release Checklist".to_owned() });
+    assert_eq!(listed[0].title, "Release Checklist");
+    assert!(asked[0].contains("The previous title was \"Release\"."), "{}", asked[0]);
+    assert!(asked[0].contains("Thread contents:\nUSER:\nPlan the release\n\nASSISTANT:\n"), "{}", asked[0]);
 }

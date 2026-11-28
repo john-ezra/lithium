@@ -6,7 +6,7 @@ use crate::attachments::Attached;
 use crate::daemon::Daemon;
 use crate::thread::Thread;
 use crate::writer::{Asked, Kind, Writer, limited};
-use nullcode_protocol::{Attachment, SendId};
+use nullcode_protocol::{Attachment, Retitled, SendId};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,8 +23,10 @@ const FIRST_RETRY: Duration = Duration::from_secs(2);
 
 const MOST_TITLE: usize = 120;
 const MOST_FAILURE: usize = 300;
-/// The most of a message a title is written from.
+/// The most of a thread's conversation, and of one message in it, a title is written from.
 const MOST_CONTEXT: usize = 8_000;
+const MOST_MESSAGE: usize = 2_000;
+const OMITTED: &str = "[Earlier content truncated]\n\n";
 const TRUNCATED: &str = "\n[Content truncated]\n";
 
 /// A title the thread has asked to be written, numbered among the thread's, so that one asked for later, or a title
@@ -38,16 +40,15 @@ pub(crate) struct Titling {
 pub(crate) enum TitledFrom {
     /// The thread's first message, as the user sent it.
     First { text: String, attachments: Vec<Attachment> },
+    /// The thread's conversation, the user's messages and the agent's replies, in order.
+    Conversation(Vec<Said>),
 }
 
-/// What writing a title came to.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Titled {
-    Renamed(String),
-    /// The provider found no better title than the thread's.
-    Kept,
-    /// No title was written, for this reason, in words for the user.
-    Failed(String),
+/// A message of a thread's conversation, the user's or the agent's.
+pub(crate) struct Said {
+    pub(crate) user: bool,
+    pub(crate) text: String,
+    pub(crate) attachments: Vec<Attachment>,
 }
 
 /// Has the user's provider title `thread` from the user's message `send_id`, as it is sent, if it is the thread's
@@ -63,11 +64,22 @@ pub(crate) fn title_first(daemon: &Arc<Daemon>, thread: &Arc<Thread>, send_id: S
     tokio::spawn(async move { title(&daemon, &thread, &writer, titling).await });
 }
 
+/// Has the user's provider title `thread` again from its conversation, as the user asks, and returns what that came
+/// to, as [`title`] does.
+pub(crate) async fn title_again(daemon: Arc<Daemon>, thread: Arc<Thread>) -> Option<Retitled> {
+    let writer = daemon.writer();
+    let titling = thread.begin_title_again()?;
+    title(&daemon, &thread, &writer, titling).await
+}
+
 /// Has the provider `writer` names write `thread`'s title as `titling` asks, and gives it the title, if the title is
 /// still the one the thread asks for, returning what the writing came to; or `None` where the thread asked for
 /// another since, or the user titled it.
-pub(crate) async fn title(daemon: &Daemon, thread: &Thread, writer: &Writer, titling: Titling) -> Option<Titled> {
-    let retries = TITLE_RETRIES;
+async fn title(daemon: &Daemon, thread: &Thread, writer: &Writer, titling: Titling) -> Option<Retitled> {
+    let retries = match titling.from {
+        TitledFrom::First { .. } => TITLE_RETRIES,
+        TitledFrom::Conversation(_) => 0,
+    };
     let (mut tried, mut wait) = (0, FIRST_RETRY);
     let came_to = loop {
         if !thread.is_titling(titling.request) {
@@ -79,27 +91,34 @@ pub(crate) async fn title(daemon: &Daemon, thread: &Thread, writer: &Writer, tit
                 tokio::time::sleep(wait).await;
                 (tried, wait) = (tried + 1, wait * 2);
             }
-            Err(error) => break Titled::Failed(failure(&error)),
+            Err(error) => break Retitled::Failed { reason: failure(&error) },
         }
     };
     thread.titled(titling.request, &came_to).then_some(came_to)
 }
 
 /// Writes the title once. The error says, for the user, why the provider wrote none, which is worth trying again.
-async fn attempt(daemon: &Daemon, thread: &Thread, writer: &Writer, from: &TitledFrom) -> Result<Titled, String> {
+async fn attempt(daemon: &Daemon, thread: &Thread, writer: &Writer, from: &TitledFrom) -> Result<Retitled, String> {
+    let failed = |reason: &str| Ok(Retitled::Failed { reason: reason.to_owned() });
     let Some(project) = daemon.project(thread.project()) else {
-        return Ok(Titled::Failed("This thread's project no longer exists.".to_owned()));
+        return failed("This thread's project no longer exists.");
     };
-    let TitledFrom::First { text: message, attachments } = from;
+    let (message, attachments, previous) = match from {
+        TitledFrom::First { text, attachments } => (text.clone(), attachments.clone(), None),
+        TitledFrom::Conversation(messages) => {
+            let (message, attachments) = context(messages);
+            (message, attachments, Some(thread.title()))
+        }
+    };
     if message.is_empty() && attachments.is_empty() {
-        return Ok(Titled::Failed("This thread has no messages to title yet.".to_owned()));
+        return failed("This thread has no messages to title yet.");
     }
     // A worktree removed by hand leaves the thread's folder gone, where no provider's program can start.
     let folder = thread.folder();
     let folder = if Path::new(&folder).is_dir() { folder } else { project.folder.clone() };
     let attached = attachments.iter().filter_map(|attachment| Attached::of(daemon.store(), attachment));
     let attached: Vec<Attached> = attached.collect();
-    let prompt = title_prompt(message, &project.title, &attached);
+    let prompt = title_prompt(&message, &project.title, previous.as_deref(), &attached);
     let asked = Asked { prompt, keys: TITLE_KEYS, images: attached, apart: true };
     let written = writer.write(Path::new(&folder), &asked).await?;
     let title = sanitized(written["title"].as_str().unwrap_or_default());
@@ -107,13 +126,19 @@ async fn attempt(daemon: &Daemon, thread: &Thread, writer: &Writer, from: &Title
     if title.to_lowercase() == "title" {
         return Err("The model returned the placeholder title \"title\".".to_owned());
     }
-    Ok(if title == NEW_THREAD { Titled::Kept } else { Titled::Renamed(title) })
+    let unchanged = previous.is_some_and(|previous| title == previous.trim());
+    Ok(if title == NEW_THREAD || unchanged { Retitled::Kept } else { Retitled::Renamed { title } })
 }
 
-/// What the provider is asked for a thread's title, as T3 Code asks: from its first message.
-fn title_prompt(message: &str, project: &str, attached: &[Attached]) -> String {
-    let message = limit_message(message, MOST_CONTEXT);
-    let mut prompt = format!("{}\n\nUser message:\n{message}", first_title_prompt(project));
+/// What the provider is asked for a thread's title, as T3 Code asks: from its first message, or, given the title it
+/// has, from its conversation.
+fn title_prompt(message: &str, project: &str, previous: Option<&str>, attached: &[Attached]) -> String {
+    let mut prompt = match previous {
+        None => format!("{}\n\nUser message:\n{}", first_title_prompt(project), limit_message(message, MOST_CONTEXT)),
+        Some(previous) => {
+            format!("{}\n\nThread contents:\n{}", title_again_prompt(previous, project), with_its_end(message))
+        }
+    };
     let lines: Vec<String> = attached
         .iter()
         .map(|attached| format!("- {} ({}, {} bytes)", attached.name, attached.media_type, attached.size))
@@ -168,6 +193,47 @@ Editorial rules:
     )
 }
 
+fn title_again_prompt(previous: &str, project: &str) -> String {
+    format!(
+        r#"Regenerate the title for an existing Null Code thread so the user can recognize it weeks later.
+The previous title was {}.
+Return JSON with keys title and needsRefinement. Set needsRefinement to false.
+
+Determine the title in this order:
+1. Read the USER messages first. Identify the latest explicit durable goal. The original subject remains the subject until the user clearly changes what the thread is about.
+2. Use ASSISTANT messages to resolve vague links, unnamed code, and discovered product nouns. Do not promote one assistant finding into the thread subject unless the user adopts it as a new goal.
+3. Compare that subject with the previous title. Preserve accurate scope words, especially when earlier content is truncated. Replace the previous title when it is generic, artifact-based, a completion update, or contradicted by the thread.
+4. Title the durable subject and desired outcome, not the current workflow state.
+
+Editorial rules:
+- 3-8 words, fewer than 40 characters.
+- Use a compact noun phrase or clear action phrase.
+- Preserve the umbrella subject when later messages focus on one finding, provider, platform, or implementation detail.
+- When asked about thread behavior, never include the referenced titles' topics. "[Fix login] why didn't this thread start?" means "Thread Startup Failure". Use linked topics only for requests about that work.
+- A thread progressing through research, planning, implementation, review, CI, merge, and monitoring has usually not changed subjects.
+- Ignore deliverables and operations such as mocks, plans, HTML, branches, PRs, tests, CI, commits, merging, and monitoring unless they are the actual topic.
+- Models, subagents, tools, output formats, and monitoring instructions do not belong in the title unless they are themselves the topic.
+- Treat final operational follow-ups and assistant completion summaries as weak evidence of subject.
+- For reviews, name the reviewed feature or system and its durable concern, not one finding from the review.
+- For research, name the question domain rather than the research process.
+- Do not claim the work is complete.
+- Do not copy and truncate a thread message.
+{}
+- Use attached images as primary context for UI issues.
+- When a URL or attachment is the only source of the subject, use available tools to inspect it directly.
+- Local git history is not evidence of what a linked PR or issue is about. Never title the thread after branch names, commit messages, or merged commits found in the checkout.
+- If a linked PR or issue cannot be read, fall back to the user's stated action plus its number, such as "Take Over PR 8588". This is the one case where a PR or issue number belongs in the title.
+- Keep the previous title unchanged if it is already accurate. Otherwise return a meaningfully improved title, not a cosmetic paraphrase.
+
+Examples of the distinction:
+- A subagent-monitoring review that finds a Codex roster bug remains "Review Subagent Monitoring Risks," not "Codex Roster Bug Review."
+- A vague failing-test request later identified as a lazy thread-feed mismatch becomes "Fix Lazy Thread Feed Test," not "Prevent Mobile Feed Regressions."
+- A QR-sharing overhaul that ends with CI and merge work remains about QR sharing, not the PR lifecycle."#,
+        serde_json::to_string(previous).expect("a string is JSON"),
+        avoid_rule(project, "PR numbers, quotes, labels, filler, and trailing punctuation")
+    )
+}
+
 /// `text`, cut in its middle to `budget` characters where it is longer, saying so there.
 fn limit_message(text: &str, budget: usize) -> String {
     let length = text.chars().count();
@@ -183,6 +249,106 @@ fn limit_message(text: &str, budget: usize) -> String {
     let head: String = text.chars().take(head).collect();
     let tail: String = text.chars().skip(length - tail).collect();
     format!("{head}{TRUNCATED}{tail}")
+}
+
+/// `message`, cut to its end where it is longer than the most a title is written from, saying so at its start.
+fn with_its_end(message: &str) -> String {
+    let cut_before = message.strip_prefix(OMITTED);
+    let contents = cut_before.unwrap_or(message);
+    let length = contents.chars().count();
+    if cut_before.is_none() && length <= MOST_CONTEXT {
+        return contents.to_owned();
+    }
+    let end: String = contents.chars().skip(length.saturating_sub(MOST_CONTEXT)).collect();
+    format!("{OMITTED}{end}")
+}
+
+/// What a thread's conversation is titled from, as T3 Code puts it: its first message and its latest, each within its
+/// share of the most a title is written from, then the agent's latest replies, then each given more of what is left;
+/// and the files attached to those, the first message's first and the latest others.
+fn context(messages: &[Said]) -> (String, Vec<Attachment>) {
+    struct Section<'a> {
+        said: &'a Said,
+        prefix: &'static str,
+        contents: String,
+    }
+    let sections: Vec<Section> = messages
+        .iter()
+        .filter(|said| !said.text.trim().is_empty() || !said.attachments.is_empty())
+        .map(|said| {
+            let names: Vec<String> = said.attachments.iter().filter_map(attachment_name).collect();
+            let names = (!names.is_empty()).then(|| format!("[Attachments: {}]", names.join(", ")));
+            let contents = [Some(said.text.trim().to_owned()), names].into_iter().flatten();
+            let contents = contents.filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
+            Section { said, prefix: if said.user { "USER:\n" } else { "ASSISTANT:\n" }, contents }
+        })
+        .collect();
+    let count = |text: &str| text.chars().count() as isize;
+    let mut selected: Vec<Option<String>> = vec![None; sections.len()];
+    let mut remaining = MOST_CONTEXT as isize - count(OMITTED);
+    let add = |at: usize, budget: isize, selected: &mut Vec<Option<String>>, remaining: &mut isize| {
+        let section = &sections[at];
+        if selected[at].is_some() {
+            return;
+        }
+        let limit = budget.min(*remaining) - count(section.prefix) - 2;
+        if limit <= count(TRUNCATED) {
+            return;
+        }
+        let contents = limit_message(&section.contents, limit as usize);
+        if contents.is_empty() {
+            return;
+        }
+        let text = format!("{}{contents}", section.prefix);
+        *remaining -= count(&text) + 2;
+        selected[at] = Some(text);
+    };
+    let first_user = sections.iter().position(|section| section.said.user);
+    if let Some(at) = first_user {
+        add(at, MOST_MESSAGE as isize, &mut selected, &mut remaining);
+    }
+    for at in (0..sections.len()).rev().filter(|at| sections[*at].said.user) {
+        let budget = (MOST_MESSAGE as isize).min(remaining - 2_000);
+        add(at, budget, &mut selected, &mut remaining);
+    }
+    for at in (0..sections.len()).rev().filter(|at| !sections[*at].said.user) {
+        add(at, MOST_MESSAGE as isize, &mut selected, &mut remaining);
+    }
+    for user in [true, false] {
+        for at in (0..sections.len()).rev().filter(|at| sections[*at].said.user == user) {
+            let Some(previous) = &selected[at] else { continue };
+            let section = &sections[at];
+            let budget = count(previous) + remaining - count(section.prefix);
+            let expanded = format!("{}{}", section.prefix, limit_message(&section.contents, budget.max(0) as usize));
+            remaining -= count(&expanded) - count(previous);
+            selected[at] = Some(expanded);
+        }
+    }
+    let retained: Vec<usize> = (0..sections.len()).filter(|at| selected[*at].is_some()).collect();
+    let truncated = retained.iter().any(|at| {
+        let section = &sections[*at];
+        selected[*at].as_deref() != Some(format!("{}{}", section.prefix, section.contents).as_str())
+    });
+    let omitted = if truncated || retained.len() < sections.len() { OMITTED } else { "" };
+    let texts: Vec<&str> = retained.iter().filter_map(|at| selected[*at].as_deref()).collect();
+    let first = first_user.and_then(|at| sections[at].said.attachments.first());
+    let recent: Vec<&Attachment> = retained
+        .iter()
+        .flat_map(|at| &sections[*at].said.attachments)
+        .filter(|attachment| Some(*attachment) != first)
+        .collect();
+    let keep = if first.is_some() { 3 } else { 4 };
+    let recent = recent.iter().skip(recent.len().saturating_sub(keep)).copied();
+    let attachments = first.into_iter().chain(recent).cloned().collect();
+    (format!("{omitted}{}", texts.join("\n\n")), attachments)
+}
+
+/// The name the user knows an attached file by.
+fn attachment_name(attachment: &Attachment) -> Option<String> {
+    match attachment {
+        Attachment::File { name, .. } => Some(name.clone()),
+        _ => None,
+    }
 }
 
 /// The title in what the provider wrote, as T3 Code takes it: the title of a JSON object written in its place, its

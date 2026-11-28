@@ -21,7 +21,7 @@ use crate::fit::{
 };
 use crate::limits::duration;
 use nullcode_protocol::{
-    Head, Organize, Project, ProjectId, Removable, ThreadId, ThreadState, ThreadSummary, Uncommitted,
+    Head, Organize, Project, ProjectId, Removable, Retitled, ThreadId, ThreadState, ThreadSummary, Uncommitted,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -66,6 +66,8 @@ pub enum Chosen {
     },
     /// The writer, to choose who writes the text Null Code has written for the user.
     Writer,
+    /// The thread to have titled again by the user's provider.
+    Retitle(ThreadId),
 }
 
 /// A row the cursor may be on: a project's, or a thread's.
@@ -581,6 +583,22 @@ impl List {
         }
     }
 
+    /// Takes it that the user's provider titled `thread` again as `retitled` says, which its summary shows where it
+    /// was renamed, and says so where it kept the title or failed, as T3 Code's notice of it does.
+    pub fn retitled(&mut self, app: &App, retitled: &Retitled) {
+        self.said = match retitled {
+            Retitled::Renamed { .. } => return,
+            Retitled::Kept => Some(Said {
+                text: "Title kept: the current title already fits this thread.".to_owned(),
+                refusing: false,
+            }),
+            Retitled::Failed { reason } => Some(Said {
+                text: format!("Failed to regenerate the thread's title: {}", shown_reason(app, reason)),
+                refusing: true,
+            }),
+        };
+    }
+
     /// Asks again for the folder to add, with `folder` typed, as the daemon would not add it.
     pub fn add_again(&mut self, folder: &str) {
         self.ask(Asking::Folder, folder);
@@ -711,6 +729,8 @@ impl List {
                 self.ask(Asking::Name(Spot::Thread(id)), &title);
                 None
             }
+            // As T3 Code offers none while a title is being written.
+            Some(Spot::Thread(id)) if key.matches("t") && !self.threads.get(&id)?.titling => Some(Chosen::Retitle(id)),
             Some(Spot::Settled(project)) if key.matches("enter") => {
                 if !self.open_settled.remove(&project) {
                     self.open_settled.insert(project);
@@ -1148,7 +1168,9 @@ impl List {
                 let pin = if place.pinned.is_some() { "p unpin" } else { "p pin" };
                 let settle = if place.settled.is_some() { "s un-settle" } else { "s settle" };
                 let archive = thread.is_some_and(|thread| !runs(thread.state)).then_some("e archive");
-                let keys = ["enter open", "n new thread", "esc back", "d delete", "r rename", pin, settle];
+                let titling = thread.is_some_and(|thread| thread.titling);
+                let retitle = if titling { "t regenerating…" } else { "t regenerate title" };
+                let keys = ["enter open", "n new thread", "esc back", "d delete", "r rename", retitle, pin, settle];
                 let rest = ["a add project", "v archived", "w writer", "↑↓ choose", "ctrl+c quit"];
                 keys.into_iter().chain(archive).chain(rest).collect()
             }

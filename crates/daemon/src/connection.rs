@@ -4,8 +4,8 @@ use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Sent, Thread};
 use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, Opening};
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, SendId, TerminalEvent, ThreadEvent, ThreadId,
-    decode, encode,
+    ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, Retitled, SendId, TerminalEvent, ThreadEvent,
+    ThreadId, decode, encode,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -146,6 +146,22 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                     }
                     ClientMessage::SetWriter { writer: chosen } => {
                         daemon.set_writer(chosen);
+                        continue;
+                    }
+                    ClientMessage::RegenerateTitle { thread: id } => {
+                        // Answered as the writing ends, not in turn, so a refusal would answer another question.
+                        let Some(thread) = daemon.thread(id) else {
+                            let retitled = Retitled::Failed { reason: no_such_thread(id) };
+                            writer.send(&DaemonMessage::Retitled { thread: id, retitled }).await?;
+                            continue;
+                        };
+                        // Written to its end whether or not the client stays to hear of it, as T3 Code writes it.
+                        let (retitling, outbox) = (crate::naming::title_again(daemon.clone(), thread), outbox.clone());
+                        tokio::spawn(async move {
+                            if let Some(retitled) = retitling.await {
+                                let _ = outbox.send(DaemonMessage::Retitled { thread: id, retitled }).await;
+                            }
+                        });
                         continue;
                     }
                     // A client may name a thread another has just deleted, which it has yet to be told of.

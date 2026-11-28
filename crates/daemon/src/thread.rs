@@ -1,11 +1,11 @@
 use crate::account::{Account, Following};
 use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, Turn, TurnFailed};
 use crate::delegation;
-use crate::naming::{Titled, TitledFrom, Titling};
+use crate::naming::{Said, TitledFrom, Titling};
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use nullcode_protocol::{
     Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Organize, Project, ProjectId,
-    PullRequestLink, Question, Remembered, Reply, Selection, SendId, Settings, Takes, Task, TaskStatus,
+    PullRequestLink, Question, Remembered, Reply, Retitled, Selection, SendId, Settings, Takes, Task, TaskStatus,
     Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage, Writer,
 };
 use std::io;
@@ -331,6 +331,30 @@ impl Thread {
         self.record.change_waiting(message, ThreadEvent::WaitingRemoved { item: message });
     }
 
+    /// What the thread is about, as [`Snapshot::title`] says.
+    pub(crate) fn title(&self) -> String {
+        self.record.lock().thread.title().into_owned()
+    }
+
+    /// Has the thread's title written again from its conversation begun, in place of any being written, and returns
+    /// what it is written from: the user's messages and the agent's replies, those still streaming left out; or
+    /// `None` once the thread is deleted.
+    pub(crate) fn begin_title_again(&self) -> Option<Titling> {
+        let mut state = self.record.lock();
+        state.events.as_ref()?;
+        let said = state.thread.items.iter().filter(|item| item.state != ItemState::Open);
+        let said = said.filter_map(|item| {
+            let user = match item.kind {
+                ItemKind::UserMessage => true,
+                ItemKind::AssistantText => false,
+                _ => return None,
+            };
+            Some(Said { user, text: item.text.clone(), attachments: item.attachments.clone() })
+        });
+        let from = TitledFrom::Conversation(said.collect());
+        Some(Titling { request: Record::start_titling(&mut state), from })
+    }
+
     /// Has the thread's title written from the user's message `send_id` begun, and returns what it is written from,
     /// if that is the first message of the thread, as T3 Code tells it: the first the user sent that is no command
     /// that keeps the agent's program, to a thread neither the user nor a delegating thread titled.
@@ -346,7 +370,7 @@ impl Thread {
     /// Ends the writing of the title numbered `request`, which came to `came_to`, and gives the thread the title it
     /// came to, if any, unless the thread asks for another title since, or the user titled it, and says whether it
     /// did.
-    pub(crate) fn titled(&self, request: u64, came_to: &Titled) -> bool {
+    pub(crate) fn titled(&self, request: u64, came_to: &Retitled) -> bool {
         self.record.titled(request, came_to)
     }
 
@@ -1117,12 +1141,12 @@ impl Record {
     }
 
     /// Ends the title numbered `request`, as [`Thread::titled`] says.
-    fn titled(&self, request: u64, came_to: &Titled) -> bool {
+    fn titled(&self, request: u64, came_to: &Retitled) -> bool {
         let mut state = self.lock();
         if state.titling != Some(request) || state.events.is_none() {
             return false;
         }
-        if let Titled::Renamed(title) = came_to {
+        if let Retitled::Renamed { title } = came_to {
             Self::publish_locked(&mut state, ThreadEvent::Titled { title: title.clone() });
         }
         Self::stop_titling(&mut state);
@@ -2683,7 +2707,7 @@ mod tests {
 
         let titling = record.begin_title(sent).expect("the thread's first message was not titled");
         record.organize(Organize::Rename("Flaky test".to_owned()), 0).unwrap();
-        let given = record.titled(titling.request, &Titled::Renamed("Flaky Test Fix".to_owned()));
+        let given = record.titled(titling.request, &Retitled::Renamed { title: "Flaky Test Fix".to_owned() });
 
         let thread = record.subscribe().unwrap().0;
         assert!(!given, "the title written was given");
