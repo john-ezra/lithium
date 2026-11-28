@@ -55,6 +55,13 @@
 //! which [`Thread::woken_by`] tells from the user's; a task read through `task_status` instead is told with
 //! [`ThreadEvent::TaskDelivered`].
 //!
+//! A [`ClientMessage::Linear`] asks something of the daemon's connection to Linear, a [`LinearAsk`]: how it stands,
+//! to connect with the user's personal API key or to forget it, which teams a project's issues come from, the issues
+//! of every team a project is bound to, or to link an issue to a thread or unlink it. The daemon answers each with a
+//! [`DaemonMessage::Linear`] naming the request, which never holds the key. A thread holds the issues linked to it,
+//! by the user or its agent, as [`Thread::issues`], changed by [`ThreadEvent::IssueLinked`] and
+//! [`ThreadEvent::IssueUnlinked`].
+//!
 //! A client names each message and each start it sends by a [`SendId`] of its own making, so that what it sends is
 //! safe to send again when it cannot tell whether the daemon took it, as when its connection drops just after it was
 //! written: the daemon takes a message, or starts a thread, once for each identifier, across connections and across

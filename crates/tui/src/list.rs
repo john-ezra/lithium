@@ -380,6 +380,11 @@ impl List {
         self.threads.get(&id)
     }
 
+    /// The project `id`, if the list holds it.
+    pub fn project(&self, id: ProjectId) -> Option<&Project> {
+        self.projects.get(&id)
+    }
+
     /// The project whose folder is `folder`, if one is.
     pub fn project_in(&self, folder: &str) -> Option<&Project> {
         self.projects.values().find(|project| project.folder == folder)

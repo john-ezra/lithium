@@ -7,6 +7,7 @@ mod chooser;
 mod conversation;
 mod drafts;
 mod fit;
+mod issues;
 mod limits;
 mod link;
 mod list;
