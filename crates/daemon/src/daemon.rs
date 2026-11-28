@@ -527,39 +527,6 @@ mod tests {
         }
     }
 
-    /// A daemon started without one of its agents, as one upgraded without a provider is, serves the threads of the
-    /// agents it has. It holds no file open for the others, which nothing can write to, so that however many there are
-    /// they cannot use up the files the daemon may open.
-    #[test]
-    fn a_thread_on_an_agent_the_daemon_lacks_is_not_served_and_its_file_is_not_held_open() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let directory = TestDirectory::new();
-        {
-            let store = Store::open(&directory.0).unwrap();
-            for agent in ["gone", "test", "gone"] {
-                store.create(agent, "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-            }
-            store.close();
-        }
-        let store = Store::open(&directory.0).unwrap();
-        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-
-        let daemon = Daemon::open(store.clone(), agents, isolated(), no_terminals()).unwrap();
-
-        let served: Vec<u64> = (1..=3).filter(|id| daemon.thread(ThreadId(*id)).is_some()).collect();
-        assert_eq!(served, [2]);
-        assert_eq!(store.recording(), [directory.thread_file(2)], "a file is held open for a thread not served");
-        // Linux names the file of each descriptor the process holds; macOS lists none without a call for each.
-        if cfg!(target_os = "linux") {
-            let descriptors = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
-            let held: Vec<_> =
-                descriptors.filter_map(|descriptor| std::fs::read_link(descriptor.path()).ok()).collect();
-            let held_for = |id| held.contains(&directory.thread_file(id));
-            assert_eq!([1, 2, 3].map(held_for), [false, true, false], "the threads whose files are open are wrong");
-        }
-    }
-
     /// An agent whose every turn ends at once, having done nothing.
     struct Quiet;
 

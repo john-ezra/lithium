@@ -19,14 +19,12 @@
 
 mod content;
 mod journal;
-mod open_files;
 
 pub(crate) use journal::{Journal, Unrecorded};
 
 use content::{Content, sync_directory};
-use journal::{FileId, Removal, ThreadFile};
+use journal::{FileId, OnDisk, Removal, ThreadFile};
 use nullcode_protocol::{Attachment, ItemId, SendId, Thread, ThreadEvent, ThreadId, decode, encode};
-use open_files::OpenFiles;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -86,7 +84,6 @@ struct Inner {
     /// Where the highest id given is written, and the highest written there, held while it is written.
     last_thread: (PathBuf, Mutex<u64>),
     journals: Mutex<Vec<journal::Shared>>,
-    files: Arc<OpenFiles>,
     /// Whether the store is open. Read while the store writes, so that closing waits for those writes and nothing
     /// is written after it.
     open: RwLock<bool>,
@@ -109,8 +106,7 @@ impl Drop for Lock {
     }
 }
 
-/// A thread as its file holds it, with the file it was read from still open: resumed, to record what happens next
-/// to that same file, or dropped, which closes it.
+/// A thread as its file holds it: resumed, to record what happens next to its file, or dropped.
 pub(crate) struct LoadedThread {
     pub thread: Thread,
     /// The id the thread's next item takes, above every item the thread has had.
@@ -232,20 +228,8 @@ pub(crate) struct HandedOver {
 
 impl Store {
     /// Opens the state in `directory`, creating it if it is missing and making it private to this user either way.
-    /// While the store is open no other may open the same directory; trying is a `WouldBlock` error. However many
-    /// threads it holds, it keeps no more of their files open at once than [`open_files::most_open`] says.
+    /// While the store is open no other may open the same directory; trying is a `WouldBlock` error.
     pub fn open(directory: &Path) -> io::Result<Self> {
-        Self::open_with(directory, OpenFiles::new(open_files::most_open()?))
-    }
-
-    /// Opens the state in `directory` as [`Self::open`] does, holding at most `most` thread files open at once.
-    #[cfg(test)]
-    fn open_holding(directory: &Path, most: usize) -> io::Result<Self> {
-        Self::open_with(directory, OpenFiles::new(most))
-    }
-
-    /// Opens the state in `directory` as [`Self::open`] does, holding thread files open in `files`.
-    fn open_with(directory: &Path, files: OpenFiles) -> io::Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
         let lock_path = own(directory, "lock", Kind::File)?;
@@ -281,29 +265,19 @@ impl Store {
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
             journals: Mutex::new(Vec::new()),
-            files: Arc::new(files),
             open: RwLock::new(true),
             _lock: lock,
         })))
     }
 
     /// Writes what every thread the store has opened holds back, whether or not the thread is still held, and waits
-    /// until the disk has every thread's file, syncing each this daemon has changed since it was last synced, and
-    /// closes them. A change recorded before the close began is written whole before its file is synced; one
-    /// recorded after is refused, and nothing more is written afterwards. Another daemon may open the directory once every clone of the
+    /// until the disk has every thread's file, syncing each this daemon has changed since it was last synced. Each
+    /// thread records nothing once its file is saved. Another daemon may open the directory once every clone of the
     /// store is gone. Returns whether the disk has every change the store recorded; each it lacks is said on stderr.
     pub fn close(&self) -> bool {
         let mut open = self.0.open.write().expect("the store's state is consistent");
         let journals = std::mem::take(&mut *self.0.journals.lock().expect("the list of journals is consistent"));
-        // Every journal stops before any is saved, so that from here on nothing but the saving opens, writes, or
-        // closes a thread's file, and which files are open stays as it is read next.
-        for journal in &journals {
-            journal.stop();
-        }
-        // Those whose files are open close first, so that each frees a descriptor for one of the rest to sync with,
-        // and the store needs none to spare however many it holds open.
-        let (open_first, closed): (Vec<_>, Vec<_>) = journals.into_iter().partition(journal::Shared::is_open);
-        let saved = open_first.iter().chain(&closed).fold(true, |saved, journal| journal.save() & saved);
+        let saved = journals.iter().fold(true, |saved, journal| journal.save() & saved);
         *open = false;
         saved
     }
@@ -341,10 +315,10 @@ impl Store {
                 continue;
             };
             let read = self.read(&path);
-            let referred = read.as_ref().map(|(_, _, bytes)| content::mentions(bytes)).unwrap_or_default();
+            let referred = read.as_ref().map(|(_, bytes)| content::mentions(bytes)).unwrap_or_default();
             self.0.content.note(Some(id), referred);
             each(match read {
-                Ok((file, metadata, bytes)) => Self::loaded(id, path, file, &metadata, bytes),
+                Ok((metadata, bytes)) => Self::loaded(id, path, &metadata, bytes),
                 Err(error) => {
                     unread.add(Some(&path), &error);
                     Err(LoadError { path, reason: error.to_string() })
@@ -420,7 +394,7 @@ impl Store {
                 );
             }
             let (file_id, whole) = (FileId::of(&metadata), line.len() as u64);
-            let file = ThreadFile { path, file: Arc::new(file), file_id, length: whole, whole };
+            let file = ThreadFile { path, target: Arc::new(OnDisk), file_id, length: whole, whole };
             self.0.content.begin(id);
             return Ok(StoredThread {
                 thread: Thread {
@@ -443,30 +417,27 @@ impl Store {
     pub(crate) fn load(&self, id: ThreadId) -> Result<LoadedThread, LoadError> {
         let path = self.thread_path(id);
         match self.read(&path) {
-            Ok((file, metadata, bytes)) => Self::loaded(id, path, file, &metadata, bytes),
+            Ok((metadata, bytes)) => Self::loaded(id, path, &metadata, bytes),
             Err(error) => Err(LoadError { path, reason: error.to_string() }),
         }
     }
 
-    /// The file at `path` among the thread files, open to read back and append to, with what the system says of it
-    /// and all it holds, if it is a regular file of its own. Opening waits on nothing, so that a pipe put there holds
-    /// up no start.
-    fn read(&self, path: &Path) -> io::Result<(File, std::fs::Metadata, Vec<u8>)> {
+    /// The file at `path` among the thread files, with what the system says of it and all it holds, if it is a
+    /// regular file of its own. Opening waits on nothing, so that a pipe put there holds up no start.
+    fn read(&self, path: &Path) -> io::Result<(std::fs::Metadata, Vec<u8>)> {
         let _open = self.writing()?;
-        let (mut file, metadata) = regular(OpenOptions::new().read(true).append(true), path)?;
-        journal::set_blocking(&file)?;
+        let (mut file, metadata) = regular(OpenOptions::new().read(true), path)?;
         let mut contents = Vec::new();
         file.read_to_end(&mut contents)?;
-        Ok((file, metadata, contents))
+        Ok((metadata, contents))
     }
 
-    /// The thread `id` as `contents`, all that its `file` at `path` held, say, as [`replay`] reads them. A last line
+    /// The thread `id` as `contents`, all that its file at `path` held, say, as [`replay`] reads them. A last line
     /// cut short, by a crash in the middle of writing it, is passed over, and cut away once the thread is resumed and
     /// records a change.
     fn loaded(
         id: ThreadId,
         path: PathBuf,
-        file: File,
         metadata: &std::fs::Metadata,
         contents: Vec<u8>,
     ) -> Result<LoadedThread, LoadError> {
@@ -479,13 +450,12 @@ impl Store {
         let ids = thread.items.iter().map(|item| item.id).chain(thread.waiting.iter().map(|message| message.id));
         let next_item = ids.map(|id| id.0 + 1).max().unwrap_or(0);
         let (length, whole) = (contents.len() as u64, whole as u64);
-        let file = ThreadFile { path, file: Arc::new(file), file_id, length, whole };
+        let file = ThreadFile { path, target: Arc::new(OnDisk), file_id, length, whole };
         Ok(LoadedThread { thread, next_item, kept, started_at, handed, file })
     }
 
-    /// Goes on recording the thread `loaded` in the file it was read from. Only a thread that will be served is
-    /// resumed, so that the store holds no file open that nothing can write to. Once the store has closed, the
-    /// thread records nothing, as any thread then does.
+    /// Goes on recording the thread `loaded` in its file. Once the store has closed, the thread records nothing, as any
+    /// thread then does.
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
         let LoadedThread { thread, next_item, kept, started_at, handed, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
@@ -583,12 +553,6 @@ impl Store {
         Ok(())
     }
 
-    /// The file of each thread the store records to, in the order it opened them.
-    #[cfg(test)]
-    pub(crate) fn recording(&self) -> Vec<PathBuf> {
-        self.0.journals.lock().unwrap().iter().map(journal::Shared::path).collect()
-    }
-
     fn thread_path(&self, id: ThreadId) -> PathBuf {
         self.0.threads.join(format!("{}.jsonl", id.0))
     }
@@ -596,7 +560,7 @@ impl Store {
     /// A journal over `file`, which this store closes, or which records nothing if the store, held as `open` while
     /// the journal is made, has closed already.
     fn journal(&self, open: &RwLockReadGuard<'_, bool>, file: ThreadFile) -> Journal {
-        let (journal, shared) = Journal::new(file, self.0.files.clone());
+        let (journal, shared) = Journal::new(file);
         if **open {
             self.0.journals.lock().expect("the list of journals is consistent").push(shared);
         } else {
@@ -825,8 +789,7 @@ pub(crate) mod tests {
     use nullcode_testing::TestFolder;
     use std::time::Duration;
 
-    /// The most a path inside a [`TestDirectory`] may add to its own, so that a socket may be bound at it: the state
-    /// directory's `threads/` and a thread's file among it.
+    /// The most a path inside a [`TestDirectory`] may add to its own, so that a socket may be bound at it.
     const LONGEST_INSIDE: usize = 32;
 
     /// The state directory's name inside a [`TestDirectory`].
@@ -859,12 +822,6 @@ pub(crate) mod tests {
             self.1.path().join(thread_file_inside(id))
         }
 
-        /// The path of thread `id`'s file, for a test that binds a socket in the file's place.
-        #[track_caller]
-        pub(crate) fn thread_file_as_socket(&self, id: u64) -> PathBuf {
-            self.socket(&thread_file_inside(id))
-        }
-
         /// The lines of thread `id`'s file after its header.
         pub(crate) fn changes(&self, id: u64) -> Vec<String> {
             let text = std::fs::read_to_string(self.thread_file(id)).unwrap();
@@ -875,35 +832,6 @@ pub(crate) mod tests {
     /// Where thread `id`'s file is inside a [`TestDirectory`].
     fn thread_file_inside(id: u64) -> String {
         format!("{STATE}/threads/{id}.jsonl")
-    }
-
-    /// How many thread files in `directory` this process holds open, by the file the system says each of its
-    /// descriptors is open on.
-    pub(crate) fn held_open(directory: &TestDirectory) -> usize {
-        // The system names each file by its path with every link resolved, as a temporary directory on macOS has one.
-        let threads = std::fs::canonicalize(directory.0.join("threads")).unwrap();
-        let descriptors = std::fs::read_dir("/dev/fd").unwrap().flatten();
-        let numbers = descriptors.filter_map(|descriptor| descriptor.file_name().to_str()?.parse::<i32>().ok());
-        numbers.filter_map(open_on).filter(|file| file.starts_with(&threads)).count()
-    }
-
-    /// The file the descriptor `fd` of this process is open on, if it is open.
-    #[cfg(target_os = "linux")]
-    fn open_on(fd: i32) -> Option<PathBuf> {
-        std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()
-    }
-
-    /// The file the descriptor `fd` of this process is open on, if it is open.
-    #[cfg(target_os = "macos")]
-    fn open_on(fd: i32) -> Option<PathBuf> {
-        use std::os::unix::ffi::OsStrExt;
-        let mut path = [0u8; libc::PATH_MAX as usize];
-        // SAFETY: F_GETPATH writes at most PATH_MAX bytes, a path ended by a zero byte, into the buffer.
-        if unsafe { libc::fcntl(fd, libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
-            return None;
-        }
-        let path = std::ffi::CStr::from_bytes_until_nul(&path).ok()?;
-        Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
     }
 
     /// The store in `directory`, opened and started as a daemon starts it, every thread file read and none kept.
@@ -1075,27 +1003,6 @@ pub(crate) mod tests {
 
         assert!(!recorded, "a change was recorded once the store had closed");
         assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), contents);
-    }
-
-    /// A loaded thread records to the very file it was read from, so a file put at its path since, by something
-    /// other than the daemon, is neither cut back nor extended to where the file read ended.
-    #[tokio::test]
-    async fn a_resumed_thread_records_to_the_file_it_was_read_from_never_to_one_put_at_its_path_since() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let (changes, _) = one_exchange();
-        std::fs::write(directory.thread_file(1), header(1, VERSION) + &changes + r#"{"type":"turn_comp"#).unwrap();
-        let loaded = store.load(ThreadId(1)).unwrap();
-        let replacement = header(1, VERSION) + "{\"type\":\"agent_kept\",\"kept\":\"session\"}\n";
-        let staged = directory.0.join("replacement");
-        std::fs::write(&staged, &replacement).unwrap();
-        std::fs::rename(&staged, directory.thread_file(1)).unwrap();
-
-        let stored = store.resume(loaded);
-        stored.journal.record(&ThreadEvent::TurnCompleted);
-        store.close();
-
-        assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), replacement);
     }
 
     /// The commit a thread's folder was at when it started is kept in its header, and reads back with it; a thread
