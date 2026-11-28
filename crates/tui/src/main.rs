@@ -13,6 +13,7 @@ mod issues;
 mod limits;
 mod link;
 mod list;
+mod machine;
 mod machines;
 mod menu;
 mod notify;
@@ -31,15 +32,19 @@ mod thread_command;
 mod worktree;
 
 use drafts::Drafts;
-use link::Link;
+use link::{Link, Outbox};
+use machine::{Machine, Machines};
 use notify::Notifications;
+use nullcode_protocol::machines::{MachinesAnswer, MachinesRequest};
 use nullcode_protocol::{
     ClientMessage, ProjectId, ThreadId, ThreadSummary, local_socket_path, log_panics_by_place_only, state_directory,
 };
 use opentui::prelude::*;
 use screen::Start;
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -53,9 +58,10 @@ to it, or, with no project, the list, to add one. The thread starts on the agent
 on the agent a new thread in the project starts on: the project's own default, the agent last used, or the daemon's
 first agent. Given <folder>, shows the oldest thread of the project of <folder>, or, where it has none or <name> is
 given, a new thread in it, the daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, ctrl+t lists every project the
-daemon has, with its threads, to open another, start one, or add, rename, or remove a project. With --on, all of it
-is on the daemon of <machine>, a machine this one pairs with, reached through this machine's daemon, and <folder> is
-a folder there, named by its absolute path.";
+daemon has, with its threads, and those of every machine this one pairs with, to open another, start one, or add,
+rename, or remove a project. With --on, the thread shown first, and the project of <folder>, are on <machine>, a
+machine this one pairs with, reached through this machine's daemon, and <folder> is a folder there, named by its
+absolute path.";
 
 /// Every way `nullcode` is run, then what each does.
 fn usage() -> String {
@@ -121,8 +127,8 @@ fn pair(args: impl Iterator<Item = OsString>) -> ExitCode {
 
 /// Carries out `nullcode thread` as the arguments after it say.
 fn thread(args: impl Iterator<Item = OsString>) -> ExitCode {
-    let command = match thread_command::command(args) {
-        Ok(command) => command,
+    let (on, command) = match thread_command::command(args) {
+        Ok(asked) => asked,
         Err(error) => {
             eprintln!("{}\n\n{}", failure(&error), usage());
             return ExitCode::FAILURE;
@@ -135,7 +141,7 @@ fn thread(args: impl Iterator<Item = OsString>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let outcome = runtime.block_on(thread_command::run(command, &local_socket_path()));
+    let outcome = runtime.block_on(thread_command::run(command, &local_socket_path(), on.as_deref()));
     if let Some(printed) = outcome.printed {
         println!("{printed}");
     }
@@ -231,6 +237,11 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         Some(on) => runtime.block_on(Link::connect_on(&path, on))?,
         None => runtime.block_on(Link::connect(&path))?,
     };
+    let machines = Machines::new(runtime.block_on(paired(&path))?);
+    let started_on = match &on {
+        Some(name) => machines.named(name).ok_or_else(|| format!("this machine no longer pairs with {name}"))?,
+        None => Machine::HERE,
+    };
     let start = match request {
         Request::Home { agent } => {
             let (projects, _) = runtime.block_on(link.list())?;
@@ -255,10 +266,24 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         Request::Open(thread) => Start::Thread(Box::new(runtime.block_on(link.open(thread))?)),
     };
 
+    let mut links = vec![(started_on, link)];
+    if started_on != Machine::HERE {
+        links.push((Machine::HERE, runtime.block_on(Link::connect(&path))?));
+    }
+
     let app = App::new(AppOptions::default().with_title("Null Code"))?;
-    show(&app, link, path, start, std::env::var("HOME").ok(), on);
+    show(&app, links, machines, started_on, path, start, std::env::var("HOME").ok());
     app.run()?;
     Ok(())
+}
+
+/// The names of the machines the daemon at `path` pairs with, in the order it lists them.
+async fn paired(path: &Path) -> io::Result<Vec<String>> {
+    let mut link = Link::connect_for_machines(path).await?;
+    match link.ask(&MachinesRequest::List).await? {
+        MachinesAnswer::Machines { reaches, .. } => Ok(reaches.into_iter().map(|reached| reached.name).collect()),
+        _ => Err(io::Error::other("the daemon answered with what was not asked")),
+    }
 }
 
 /// The thread of the project `project` that `nullcode <folder>` opens, as `t3 <path>` opens the first of the project's
@@ -271,14 +296,34 @@ fn first_thread(threads: &[ThreadSummary], project: ProjectId) -> Option<ThreadI
     listed.map(|thread| thread.id).min_by_key(|id| id.0)
 }
 
-/// Fills `app` with the screen, showing `start`, and folders in `home` from a `~`, naming the machine `on` that the
-/// link is to, if another's, and carries what passes between it and the daemon over `link`, and over a new connection
-/// through the daemon at `path` each time one ends, on the current Tokio runtime.
-fn show(app: &App, link: Link, path: PathBuf, start: Start, home: Option<String>, on: Option<String>) {
-    let listed = link.listed();
-    let outbox = link.carry(path, app.proxy());
-    if !listed {
-        outbox.send(ClientMessage::List);
+/// Fills `app` with the screen, showing `start`, of the machine `on`, among `machines`, and folders in `home` from a
+/// `~`, and carries what passes between it and each machine's daemon, on the current Tokio runtime: over the link of
+/// `links` to it, if there is one, and over a new connection through the daemon at `path` once there is none.
+fn show(
+    app: &App,
+    mut links: Vec<(Machine, Link)>,
+    machines: Machines,
+    on: Machine,
+    path: PathBuf,
+    start: Start,
+    home: Option<String>,
+) {
+    let mut outboxes = HashMap::<Machine, Outbox>::new();
+    for machine in machines.all() {
+        let outbox = match links.iter().position(|(linked, _)| *linked == machine) {
+            Some(at) => {
+                let (_, link) = links.swap_remove(at);
+                let listed = link.listed();
+                let outbox = link.carry(machine, path.clone(), app.proxy());
+                if !listed {
+                    outbox.send(ClientMessage::List);
+                }
+                outbox
+            }
+            // A machine reached in the background, so that one slow to answer holds up nothing.
+            None => Link::later(machine, machines.name(machine).to_owned(), path.clone(), app.proxy()),
+        };
+        outboxes.insert(machine, outbox);
     }
     let state = state_directory().ok();
     let drafts = state.as_deref().map_or_else(Drafts::none, Drafts::in_state);
@@ -287,7 +332,8 @@ fn show(app: &App, link: Link, path: PathBuf, start: Start, home: Option<String>
         Some(state) => Notifications::in_state(state, terminal),
         None => Notifications::kept_nowhere(terminal),
     };
-    screen::build(app, start, home, on, drafts, notifications, unix_now, move |message| outbox.send(message));
+    let send = move |machine, message| outboxes.get(&machine).is_some_and(|outbox| outbox.send(message));
+    screen::build(app, on, start, home, machines, drafts, notifications, unix_now, send);
 }
 
 /// The time, in seconds since the Unix epoch, by the machine's clock.

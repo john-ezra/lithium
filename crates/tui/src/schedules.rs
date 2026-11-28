@@ -215,6 +215,17 @@ impl Schedules {
         self.form.visible(false);
     }
 
+    /// Forgets the tasks it holds, and any being added, for another daemon's yet to be told.
+    pub fn forget(&mut self) {
+        self.tasks.clear();
+        self.told = false;
+        self.cursor = 0;
+        self.said = None;
+        self.adding = None;
+        self.confirming = None;
+        self.form.visible(false);
+    }
+
     /// Takes the daemon's tasks, newest first, as they stand, with the name of the time zone its clock keeps.
     pub fn listed(&mut self, tasks: Vec<ScheduledTask>, zone: &str) {
         let chosen = self.tasks.get(self.cursor).map(|task| task.id);
