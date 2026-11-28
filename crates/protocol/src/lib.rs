@@ -201,8 +201,9 @@ pub enum ClientMessage {
     /// still wakes its parent.
     Stop { thread: ThreadId },
     /// Answers the agent's [`ItemKind::PermissionRequest`] `item`, if it is still open when the daemon receives the
-    /// answer: the answer reaches the agent and every client, as [`ThreadEvent::Answered`]. An answer to a request
-    /// that has ended, or whose turn the user has interrupted, changes nothing.
+    /// answer, and the answer [fits](Answer::fits) it: the answer reaches the agent and every client, as
+    /// [`ThreadEvent::Answered`]. An answer to a request that has ended, or whose turn the user has interrupted, or
+    /// that does not fit, changes nothing.
     Answer { thread: ThreadId, item: ItemId, answer: Answer },
     /// Deletes the thread: its turn, if one runs, ends where it is, its agent is stopped, and its record is removed
     /// from disk, with every stored content no other thread refers to, or, for any the daemon cannot remove then, at
@@ -281,11 +282,39 @@ pub enum Head {
 }
 
 /// The user's answer to an agent's request for permission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
+    /// Allows it this once.
     Allow,
+    /// Allows it, and what the agent's provider counts as the same, for the rest of the agent's session, so that the
+    /// agent does not ask it again.
+    AllowForSession,
     Deny,
+    /// Denies it, and tells the agent these words of the user's.
+    DenyWith(String),
+}
+
+impl Answer {
+    /// Whether this is an answer `request` takes: allowing it once or denying it always, and the others where it
+    /// [takes](Takes) them, words only if they are more than white space.
+    pub fn fits(&self, request: &Request) -> bool {
+        match self {
+            Answer::Allow | Answer::Deny => true,
+            Answer::AllowForSession => request.takes.session,
+            Answer::DenyWith(words) => request.takes.words && !words.trim().is_empty(),
+        }
+    }
+}
+
+/// Which answers a permission request takes besides allowing it once and denying it, as its agent's provider offers
+/// them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Takes {
+    /// [`Answer::AllowForSession`].
+    pub session: bool,
+    /// [`Answer::DenyWith`].
+    pub words: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,7 +518,7 @@ pub enum ThreadEvent {
         item: ItemId,
     },
     /// The agent asks the user's permission to use a tool, as the [`ItemKind::PermissionRequest`] `item`, which
-    /// starts open. See [`Request`] for `call`. `input`, the input the tool would run with, is the
+    /// starts open. See [`Request`] for `call` and `takes`. `input`, the input the tool would run with, is the
     /// item's first attachment: it comes with the request, so that no one is ever asked without it.
     Asked {
         item: ItemId,
@@ -497,6 +526,8 @@ pub enum ThreadEvent {
         call: Option<ItemId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<Attachment>,
+        #[serde(default)]
+        takes: Takes,
     },
     /// The user answered the permission request `item`, which completes with the answer. It is what the user
     /// answered, not what came of it: the agent may have withdrawn the request just as the answer reached it, and
@@ -1017,12 +1048,14 @@ impl Questions {
 }
 
 /// An agent's request for the user's permission to use a tool.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     /// The [`ItemKind::ToolCall`] the request is about, when the thread holds it.
     pub call: Option<ItemId>,
     /// The user's answer, once there is one.
     pub answer: Option<Answer>,
+    #[serde(default)]
+    pub takes: Takes,
 }
 
 /// Where an item stands. An item starts open, and ends once, complete or failed.
@@ -1176,14 +1209,14 @@ impl Thread {
                     send_id: None,
                 });
             }
-            ThreadEvent::Asked { item, text, call, input } => {
+            ThreadEvent::Asked { item, text, call, input, takes } => {
                 self.items.push(Item {
                     id: *item,
                     kind: ItemKind::PermissionRequest,
                     text: text.clone(),
                     attachments: input.iter().cloned().collect(),
                     state: ItemState::Open,
-                    request: Some(Request { call: *call, answer: None }),
+                    request: Some(Request { call: *call, answer: None, takes: *takes }),
                     questions: None,
                     send_id: None,
                 });
@@ -1212,7 +1245,7 @@ impl Thread {
                 if let Some(item) = self.item_mut(*item) {
                     item.state = ItemState::Complete;
                     if let Some(request) = &mut item.request {
-                        request.answer = Some(*answer);
+                        request.answer = Some(answer.clone());
                     }
                 }
             }
@@ -1339,7 +1372,13 @@ mod tests {
     }
 
     fn asks(item: u64) -> ThreadEvent {
-        ThreadEvent::Asked { item: ItemId(item), text: "Bash ls".to_owned(), call: None, input: None }
+        ThreadEvent::Asked {
+            item: ItemId(item),
+            text: "Bash ls".to_owned(),
+            call: None,
+            input: None,
+            takes: Takes::default(),
+        }
     }
 
     #[test]

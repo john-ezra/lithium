@@ -4,7 +4,8 @@ use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use nullcode_protocol::{
     Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Question, Reply, Selection,
-    SendId, Settings, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
+    SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
+    WaitingMessage,
 };
 use std::io;
 use std::path::Path;
@@ -710,12 +711,14 @@ impl Record {
         Self::tell_agent(&state, FromUser::Interrupt);
     }
 
-    /// Records the user's answer to the permission request `item`, if it is open and its turn has not been
-    /// interrupted, and hands it to the turn's agent.
+    /// Records the user's answer to the permission request `item`, if it is open, its turn has not been interrupted,
+    /// and the answer fits it, and hands it to the turn's agent.
     fn answer(&self, item: ItemId, answer: Answer) {
         let mut state = self.lock();
-        let request = Self::answerable(&state, item).is_some_and(|item| item.kind == ItemKind::PermissionRequest);
-        if request && Self::publish_locked(&mut state, ThreadEvent::Answered { item, answer }) {
+        let fits = Self::answerable(&state, item)
+            .and_then(|item| item.request.as_ref())
+            .is_some_and(|request| answer.fits(request));
+        if fits && Self::publish_locked(&mut state, ThreadEvent::Answered { item, answer: answer.clone() }) {
             Self::tell_agent(&state, FromUser::Answer { request: item, answer });
         }
     }
@@ -747,10 +750,10 @@ impl Record {
     }
 
     /// Starts a permission request, which ends unanswered at once if the user has interrupted its turn.
-    pub(crate) fn ask(&self, text: String, call: Option<ItemId>, input: Option<Attachment>) -> ItemId {
+    pub(crate) fn ask(&self, text: String, call: Option<ItemId>, input: Option<Attachment>, takes: Takes) -> ItemId {
         let mut state = self.lock();
         let item = state.next_id();
-        Self::publish_locked(&mut state, ThreadEvent::Asked { item, text, call, input });
+        Self::publish_locked(&mut state, ThreadEvent::Asked { item, text, call, input, takes });
         Self::fail_if_interrupted(&mut state, item);
         item
     }
@@ -1474,7 +1477,7 @@ mod tests {
     impl Agent for Listening {
         fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
-                let _request = turn.ask("Bash ls", None, None).await;
+                let _request = turn.ask("Bash ls", None, None, Takes::default()).await;
                 loop {
                     let action = turn.from_user().await;
                     self.heard.lock().unwrap().push(action.clone());
@@ -1562,7 +1565,7 @@ mod tests {
     impl Agent for Questioning {
         fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
-                let _request = turn.ask("Bash ls", None, None).await;
+                let _request = turn.ask("Bash ls", None, None, Takes::default()).await;
                 let choice =
                     |label: &str| nullcode_protocol::Choice { label: label.to_owned(), description: String::new() };
                 let question = Question {
