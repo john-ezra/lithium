@@ -12,6 +12,7 @@
 mod account;
 mod agent;
 mod antigravity;
+mod attachments;
 mod child;
 mod claude;
 mod codex;
@@ -25,6 +26,7 @@ mod github;
 mod head;
 mod jsonrpc;
 mod machines;
+mod projects;
 mod remembered;
 mod socket;
 mod store;
@@ -38,6 +40,7 @@ pub use agent::{
     TurnFailed, TurnFuture, WakeFuture,
 };
 pub use antigravity::{Antigravity, AntigravityAgent};
+pub use attachments::Attached;
 pub use child::Adapter;
 pub use claude::{ADAPTER as CLAUDE_ADAPTER, Claude, ClaudeAgent, takes_up as claude_takes_up};
 pub use codex::{Codex, CodexAgent};

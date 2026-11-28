@@ -5,6 +5,7 @@ use super::Caller;
 use super::delegate::NEXT;
 use super::mcp::{Calling, Failure, NOT_ACTIVE, Tool};
 use crate::delegation::{self, mode_name};
+use crate::thread::Sent;
 use nullcode_protocol::{SendId, ThreadId};
 use serde_json::{Map, Value, json};
 
@@ -69,8 +70,8 @@ fn send(caller: Caller, arguments: Map<String, Value>) -> Calling {
             message: format!("Null Code could not keep the message: {why}"),
         };
         let send_id = SendId::new().map_err(|error| not_kept(error.to_string()))?;
-        let task =
-            delegation::send(daemon, &thread, message, send_id, None, None, Some(caller.thread)).map_err(not_kept)?;
+        let sent = Sent { text: message, send_id, selection: None, steer: None, attachments: Vec::new() };
+        let task = delegation::send(daemon, &thread, sent, Some(caller.thread)).map_err(not_kept)?;
         let mut said = json!({"threadId": id.0, "taskId": task});
         if task.is_some() {
             said["next"] = json!(NEXT);

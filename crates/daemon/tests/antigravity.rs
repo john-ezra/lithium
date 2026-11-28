@@ -294,6 +294,7 @@ async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_messa
             text: prompt,
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "one\n")).await;
@@ -336,6 +337,7 @@ async fn replay_answering(answers: [Answer; 2]) -> Thread {
                 text: prompt,
                 send_id: SendId::new().unwrap(),
                 selection: supervised(),
+                attachments: Vec::new(),
             })
             .await;
         let requests = |thread: &Thread| thread.items.iter().filter(|item| item.kind == PermissionRequest).count();
@@ -758,6 +760,7 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: supervised(),
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
@@ -906,6 +909,7 @@ async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled(
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: supervised(),
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
@@ -974,6 +978,7 @@ async fn a_message_sent_into_the_turn_goes_to_an_agy_that_steers_as_the_prompt_t
         let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
         let id = thread.id;
         let send = |text: &str, steer| ClientMessage::Send {
+            attachments: Vec::new(),
             thread: id,
             text: text.to_owned(),
             send_id: SendId::new().unwrap(),
@@ -1123,6 +1128,7 @@ async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: supervised(),
+            attachments: Vec::new(),
         })
         .await;
     for (count, answer) in [(1, Answer::Allow), (2, Answer::Deny)] {
@@ -1329,6 +1335,7 @@ fn agy_runs_in_the_threads_folder_and_a_daemon_that_stops_ends_it_and_what_it_st
                 text: "First".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
@@ -1360,6 +1367,7 @@ async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_starte
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
@@ -1399,6 +1407,7 @@ async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
             text: "Second".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     let answered = |thread: &Thread| {
