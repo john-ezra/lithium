@@ -341,14 +341,9 @@ pub(crate) fn listing(
     threads: Vec<ThreadSummary>,
 ) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let (app, sent) = showing(width, height, earlier());
-    app.proxy()
-        .send(DaemonMessage::List {
-            projects: projects_of(&threads),
-            agents: vec!["test".to_owned()],
-            threads,
-            choosing: Vec::new(),
-        })
-        .unwrap();
+    let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+    let projects = projects_of(&threads);
+    app.proxy().send(DaemonMessage::List { agents, choosing, remembered, projects, threads }).unwrap();
     settled(&app);
     (app, sent)
 }

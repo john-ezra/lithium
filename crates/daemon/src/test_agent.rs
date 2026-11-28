@@ -1,5 +1,6 @@
 use crate::agent::{Agent, FromUser, Lister, Start, Turn, TurnFuture};
-use nullcode_protocol::{ItemKind, Model, ModelList};
+use nullcode_protocol::{ItemKind, Model, ModelList, ModelOption, OptionValue};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ streamed in pieces, so Null Code runs and can be tested without a provider.\n\n\
 - The interface appends each piece as it arrives.\n";
 
 /// The built-in agent: it answers every message with [`REPLY`], one word at a time, and stops where it is when
-/// interrupted. Registered with [`Self::lister`], it offers two models and takes the user's choice of what it runs on,
+/// interrupted. Registered with [`Self::lister`], it offers two models, the first with a choice of effort that changes nothing, and takes the user's choice of what it runs on,
 /// all of which give the same reply, so that choosing can be tried without a provider.
 pub struct TestAgent {
     piece_delay: Duration,
@@ -26,9 +27,18 @@ impl TestAgent {
     pub fn lister() -> Lister {
         let model =
             |id: &str| Model { id: id.to_owned(), name: id.to_owned(), description: "The same reply.".to_owned() };
+        let value = |id: &str, label: &str, default| OptionValue {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            description: String::new(),
+            default,
+        };
+        let values = vec![value("default", "Default", true), value("low", "Low", false), value("high", "High", false)];
+        let effort = ModelOption { id: "effort".to_owned(), label: "Reasoning".to_owned(), values };
         Arc::new(move || {
             let models = vec![model("first"), model("second")];
-            Box::pin(std::future::ready(ModelList::Listed { models }))
+            let options = BTreeMap::from([("first".to_owned(), vec![effort.clone()])]);
+            Box::pin(std::future::ready(ModelList::Listed { models, options }))
         })
     }
 }

@@ -795,7 +795,8 @@ async fn the_model_and_mode_a_message_is_sent_on_are_set_on_the_session_before_i
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     let model = Model { id: "gemini-b".to_owned(), name: "gemini-b".to_owned(), description: String::new() };
-    let selection = Selection { model: Some(model), mode: RuntimeMode::ApprovalRequired, plan: true };
+    let selection =
+        Selection { model: Some(model), mode: RuntimeMode::ApprovalRequired, plan: true, ..Selection::default() };
     client.exchange_on(&mut thread, "Plan it", Some(selection)).await;
 
     let sent = sent(&given, 0);
@@ -841,7 +842,8 @@ async fn a_thread_runs_on_what_antigravity_confirms_for_its_message() {
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     let model = Model { id: "gemini-b".to_owned(), name: "gemini-b".to_owned(), description: String::new() };
-    let selection = Selection { model: Some(model), mode: RuntimeMode::ApprovalRequired, plan: true };
+    let selection =
+        Selection { model: Some(model), mode: RuntimeMode::ApprovalRequired, plan: true, ..Selection::default() };
     client.exchange_on(&mut thread, "Plan it", Some(selection)).await;
 
     assert_eq!(thread.settings, Settings { model: Setting::new("gemini-b"), mode: Setting::new("plan") });

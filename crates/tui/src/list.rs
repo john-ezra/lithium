@@ -1461,6 +1461,7 @@ mod tests {
             .send(DaemonMessage::List {
                 agents: vec!["test".to_owned()],
                 projects: Vec::new(),
+                remembered: Default::default(),
                 threads: Vec::new(),
                 choosing: Vec::new(),
             })

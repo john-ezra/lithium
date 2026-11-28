@@ -131,17 +131,27 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             let (threads, changes, projects) = daemon.list();
                             followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
                             daemon.read_heads();
-                            let (agents, choosing) = (daemon.agents(), daemon.choosing());
-                            DaemonMessage::List { agents, choosing, projects, threads }
+                            DaemonMessage::List {
+                                agents: daemon.agents(),
+                                choosing: daemon.choosing(),
+                                remembered: daemon.remembered(),
+                                projects,
+                                threads,
+                            }
                         };
                         writer.send(&answer).await?;
                         continue;
                     }
                     // A client may name a thread another has just deleted, which it has yet to be told of.
                     ClientMessage::Send { thread: id, text, send_id, selection } => {
-                        let sent = daemon
-                            .thread(id)
-                            .map(|thread| crate::delegation::send(daemon, &thread, text, send_id, selection, None));
+                        let sent = daemon.thread(id).map(|thread| {
+                            let sent = crate::delegation::send(daemon, &thread, text, send_id, selection.clone(), None);
+                            // One sent again carries what it carried before, and changes nothing remembered.
+                            if let (Ok(_), Some(selection)) = (&sent, &selection) {
+                                daemon.remember(&thread.runs_on().0, selection);
+                            }
+                            sent
+                        });
                         let Some(Err(reason)) = sent else {
                             continue;
                         };
@@ -651,10 +661,12 @@ async fn follow_list(
             Ok(ListChange::Unlisted(thread)) => DaemonMessage::Unlisted { thread },
             Ok(ListChange::Project(project)) => DaemonMessage::ProjectListed { project },
             Ok(ListChange::ProjectGone(project)) => DaemonMessage::ProjectUnlisted { project },
+            Ok(ListChange::Remembered(agent, remembered)) => DaemonMessage::Remembered { agent, remembered },
             Err(RecvError::Lagged(_)) => {
                 let (threads, projects);
                 (threads, changes, projects) = daemon.list();
-                DaemonMessage::List { agents: daemon.agents(), choosing: daemon.choosing(), projects, threads }
+                let (agents, choosing, remembered) = (daemon.agents(), daemon.choosing(), daemon.remembered());
+                DaemonMessage::List { agents, choosing, remembered, projects, threads }
             }
             Err(RecvError::Closed) => return None,
         };
