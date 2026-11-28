@@ -143,6 +143,12 @@ impl Accounts {
         self.accounts.iter().find(|account| account.id == agent).map_or(agent, |account| account.name.as_str())
     }
 
+    /// The accounts whose agents are among `choosing`, each by its id and its name, for a new thread to start on.
+    pub fn choosing(&self, choosing: &[String]) -> Vec<(String, String)> {
+        let chooses = |account: &&Account| choosing.contains(&account.id);
+        self.accounts.iter().filter(chooses).map(|account| (account.id.clone(), account.name.clone())).collect()
+    }
+
     /// Says, under the rows, why the daemon did not make a change.
     pub fn tell(&mut self, app: &App, reason: &str) {
         self.notice.set_text(format!("Cannot change it: {}", shown_reason(app, reason))).visible(true);

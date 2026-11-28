@@ -1,7 +1,8 @@
 //! The chooser, which ctrl+p shows in place of the thread: the models the thread's agent lists, the options its
 //! provider offers beside the model chosen, the four permission modes, and Plan, which overrides the mode while it is
 //! on, as T3 Code's composer offers them. Choosing changes what the interface holds for the thread and goes back to it;
-//! the choice goes to the daemon with the next message.
+//! the choice goes to the daemon with the next message. For a thread yet to start, the account it starts on is chosen
+//! there too, above its models, as T3 Code's picker offers each provider instance's.
 
 use crate::fit::{columns, cut_end, fitted, one_line, shown_reason, wrapped};
 use nullcode_protocol::{Model, ModelList, ModelOption, OptionValue, Remembered, RuntimeMode, Selection};
@@ -16,6 +17,8 @@ pub enum Chose {
     Back,
     /// Back to the thread, to run on this from its next message.
     Took(Selection),
+    /// The account of this id, as its agent is named, for the new thread to start on, the chooser staying shown.
+    Account(String),
 }
 
 /// A mode's name, as T3 Code names it.
@@ -45,6 +48,8 @@ const PLAN_DESCRIPTION: &str = "Propose a plan before changing anything.";
 /// One of the chooser's choices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Choice {
+    /// The account of this id.
+    Account(String),
     Model(Model),
     /// A value of the option of this id.
     Value(String, OptionValue),
@@ -72,6 +77,10 @@ pub struct Chooser {
     keys: Text,
     /// What the thread is to run on, as the interface holds it.
     selection: Selection,
+    /// The accounts a new thread can start on, each by its id and its name, and the one it is to start on, which are
+    /// none for a thread that has started.
+    accounts: Vec<(String, String)>,
+    account: Option<String>,
     /// The models the agent lists, once the daemon has said.
     models: Option<ModelList>,
     /// What the daemon remembers of the user's choices on the agent, for the options last chosen with each model.
@@ -94,13 +103,23 @@ impl Chooser {
         view.visible(false);
         let cursor = Choice::Mode(RuntimeMode::default());
         let (selection, remembered) = (Selection::default(), Remembered::default());
-        Self { view, title, rows, keys, selection, models: None, remembered, cursor, top: 0, theme }
+        let (accounts, account) = (Vec::new(), None);
+        Self { view, title, rows, keys, selection, accounts, account, models: None, remembered, cursor, top: 0, theme }
+    }
+
+    /// Offers `accounts`, each by its id and its name, for a new thread to start on, `account` being the one it is to
+    /// start on now; or none, for a thread that has started.
+    pub fn offer_accounts(&mut self, accounts: Vec<(String, String)>, account: Option<String>) {
+        (self.accounts, self.account) = (accounts, account);
     }
 
     /// Shows the chooser on `selection`, what the thread is to run on, with the models yet to be listed, and what the
-    /// daemon remembers of the user's choices on the agent as `remembered`.
+    /// daemon remembers of the user's choices on the agent as `remembered`, from the account offered, if any is.
     pub fn show(&mut self, app: &App, selection: Selection, remembered: Remembered) {
         (self.cursor, self.top, self.models) = (Choice::Mode(selection.mode), 0, None);
+        if let Some(account) = self.account.clone().filter(|_| self.offered_accounts().next().is_some()) {
+            self.cursor = Choice::Account(account);
+        }
         (self.selection, self.remembered) = (selection, remembered);
         self.view.visible(true);
         self.draw(app);
@@ -124,7 +143,12 @@ impl Chooser {
             () if key.matches("escape") || key.matches("ctrl+p") => return Some(Chose::Back),
             () if key.matches("up") => -1,
             () if key.matches("down") => 1,
-            () if key.matches("enter") => return Some(Chose::Took(self.taking(&self.cursor))),
+            () if key.matches("enter") => {
+                return Some(match &self.cursor {
+                    Choice::Account(account) => Chose::Account(account.clone()),
+                    choice => Chose::Took(self.taking(choice)),
+                });
+            }
             () => return None,
         };
         self.cursor = choices[at.saturating_add_signed(by).min(choices.len() - 1)].clone();
@@ -147,6 +171,7 @@ impl Chooser {
             }
             Choice::Mode(mode) => selection.mode = *mode,
             Choice::Plan => selection.plan = !selection.plan,
+            Choice::Account(_) => {}
         }
         selection
     }
@@ -176,7 +201,8 @@ impl Chooser {
 
     /// The choices, in the order of the chooser's lines.
     fn choices(&self) -> Vec<Choice> {
-        let models = self.listed_models().iter().cloned().map(Choice::Model);
+        let accounts = self.offered_accounts().map(|(id, _)| Choice::Account(id.clone()));
+        let models = accounts.chain(self.listed_models().iter().cloned().map(Choice::Model));
         let models = models.chain(self.values());
         models.chain(RuntimeMode::ALL.map(Choice::Mode)).chain([Choice::Plan]).collect()
     }
@@ -188,7 +214,12 @@ impl Chooser {
             Some(ModelList::Unavailable { reason }) => Some(shown_reason(app, reason)),
             Some(ModelList::Listed { models, .. }) => models.is_empty().then(|| "The agent lists none.".to_owned()),
         };
-        let mut lines = vec![Line::Heading("Model".to_owned())];
+        let mut lines = Vec::new();
+        if self.offered_accounts().next().is_some() {
+            lines.push(Line::Heading("Account".to_owned()));
+            lines.extend(self.offered_accounts().map(|(id, _)| Line::Choice(Choice::Account(id.clone()))));
+        }
+        lines.push(Line::Heading("Model".to_owned()));
         lines.extend(said.iter().flat_map(|said| wrapped(app, said, inside)).map(Line::Said));
         lines.extend(self.listed_models().iter().map(|model| Line::Choice(Choice::Model(model.clone()))));
         for option in self.offered() {
@@ -203,11 +234,20 @@ impl Chooser {
         lines
     }
 
+    /// The accounts offered, where there is more than one to choose among.
+    fn offered_accounts(&self) -> impl Iterator<Item = &(String, String)> {
+        self.accounts.iter().filter(|_| self.accounts.len() > 1)
+    }
+
     /// Draws the chooser as it stands, from the line that keeps the cursor in view.
     pub fn draw(&mut self, app: &App) {
         let (width, height) = app.size();
         let inside = usize::from(width).saturating_sub(2);
-        self.title.set_text(cut_end(app, "Model, options, and permission mode", inside));
+        let title = match self.offered_accounts().next() {
+            Some(_) => "Account, model, options, and permission mode",
+            None => "Model, options, and permission mode",
+        };
+        self.title.set_text(cut_end(app, title, inside));
         self.keys.set_text(fitted(app, KEYS, usize::from(width)));
         let room = usize::from(height).saturating_sub(2);
         let lines = self.lines(app, inside);
@@ -222,6 +262,10 @@ impl Chooser {
             Choice::Value(_, value) => (one_line(app, &value.label), one_line(app, &value.description)),
             Choice::Mode(mode) => (mode_name(*mode).to_owned(), mode_description(*mode).to_owned()),
             Choice::Plan => (PLAN.to_owned(), PLAN_DESCRIPTION.to_owned()),
+            Choice::Account(id) => {
+                let named = self.accounts.iter().find(|(account, _)| account == id);
+                (one_line(app, named.map_or(id, |(_, name)| name)), String::new())
+            }
         };
         // The names line up, as wide as the widest, so that their descriptions do too.
         let widest = lines.iter().filter_map(|line| match line {
@@ -255,6 +299,7 @@ impl Chooser {
                         },
                         Choice::Mode(mode) => self.selection.mode == *mode,
                         Choice::Plan => self.selection.plan,
+                        Choice::Account(id) => self.account.as_ref() == Some(id),
                     };
                     let marks = format!("{}{}", if on_cursor { "› " } else { "  " }, if chosen { "● " } else { "  " });
                     let (name, description) = named(choice);

@@ -1543,6 +1543,12 @@ impl Screen {
             }
             Over::Chooser => {
                 let remembered = self.shown_agent().and_then(|agent| self.remembered.get(&agent).cloned());
+                // As T3 Code's picker offers every provider instance until a thread starts, and then its own alone.
+                let accounts = match &self.shown {
+                    Shown::New(_) => self.accounts.choosing(&self.choosing),
+                    Shown::Thread(_) => Vec::new(),
+                };
+                self.chooser.offer_accounts(accounts, self.shown_agent());
                 self.chooser.show(app, self.selection().unwrap_or_default(), remembered.unwrap_or_default());
             }
             Over::Agents => {
@@ -1585,6 +1591,13 @@ impl Screen {
                     Shown::New(new) => new.choice = Some(Box::new(selection)),
                 }
                 self.reveal(app);
+            }
+            Some(Chose::Account(account)) => {
+                if let Shown::New(new) = &mut self.shown {
+                    (new.agent, new.choice) = (Some(account), None);
+                }
+                self.refresh(app);
+                self.show_chooser(app);
             }
             Some(Chose::Back) => self.reveal(app),
             None => {}
