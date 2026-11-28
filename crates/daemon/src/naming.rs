@@ -1,15 +1,21 @@
-//! A thread's title, written by the user's provider as T3 Code has its text generation write one: from the thread's
-//! first message as the user sends it, in place of the first line the thread is titled by until then, and from its
-//! conversation again as the user asks, each in the words T3 Code asks in.
+//! The names the user's provider writes, as T3 Code has its text generation write them, each in the words T3 Code
+//! asks in: a thread's title, from the thread's first message as the user sends it, in place of the first line the
+//! thread is titled by until then, and from its conversation again as the user asks; and the name of the branch of a
+//! new worktree the daemon named for itself, from the thread's first message, before the agent is given it.
 
 use crate::attachments::Attached;
 use crate::daemon::Daemon;
-use crate::thread::Thread;
+use crate::git::Git;
+use crate::git_actions::branch_fragment;
+use crate::head::Heads;
+use crate::store::Store;
+use crate::thread::{FirstMessage, Thread};
 use crate::writer::{Asked, Kind, Writer, limited};
 use nullcode_protocol::{Attachment, Retitled, SendId};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 /// The title a provider gives a thread it finds nothing to title by, which T3 Code takes as no title.
 const NEW_THREAD: &str = "New thread";
@@ -28,6 +34,14 @@ const MOST_CONTEXT: usize = 8_000;
 const MOST_MESSAGE: usize = 2_000;
 const OMITTED: &str = "[Earlier content truncated]\n\n";
 const TRUNCATED: &str = "\n[Content truncated]\n";
+
+const BRANCH_KEYS: &[(&str, Kind)] = &[("branch", Kind::Text)];
+
+/// How long the provider may take to name a branch, as long as T3 Code gives it.
+const BRANCH_LIMIT: Duration = Duration::from_secs(20);
+
+/// What the branches the provider names are put under, as T3 Code puts its own under `t3` by default.
+const BRANCH_PREFIX: &str = "nullcode";
 
 /// A title the thread has asked to be written, numbered among the thread's, so that one asked for later, or a title
 /// the user gives in the meantime, has what it comes to go nowhere.
@@ -133,20 +147,13 @@ async fn attempt(daemon: &Daemon, thread: &Thread, writer: &Writer, from: &Title
 /// What the provider is asked for a thread's title, as T3 Code asks: from its first message, or, given the title it
 /// has, from its conversation.
 fn title_prompt(message: &str, project: &str, previous: Option<&str>, attached: &[Attached]) -> String {
-    let mut prompt = match previous {
+    let prompt = match previous {
         None => format!("{}\n\nUser message:\n{}", first_title_prompt(project), limit_message(message, MOST_CONTEXT)),
         Some(previous) => {
             format!("{}\n\nThread contents:\n{}", title_again_prompt(previous, project), with_its_end(message))
         }
     };
-    let lines: Vec<String> = attached
-        .iter()
-        .map(|attached| format!("- {} ({}, {} bytes)", attached.name, attached.media_type, attached.size))
-        .collect();
-    if !lines.is_empty() {
-        prompt += &format!("\n\nAttachment metadata:\n{}", limited(&lines.join("\n"), 4_000));
-    }
-    prompt
+    prompt + &attachment_metadata(attached)
 }
 
 /// The rule that keeps the project's name, which the list shows beside the title, out of it.
@@ -381,5 +388,85 @@ fn failure(error: &str) -> String {
     match line.chars().count() <= MOST_FAILURE {
         true => line.to_owned(),
         false => format!("{}…", line.chars().take(MOST_FAILURE - 1).collect::<String>()),
+    }
+}
+
+/// What names the branch of a new worktree a thread was started in: the provider chosen to write, the `git` that
+/// renames it, the store that keeps the files attached to the message it is named from, the project's folder, which
+/// the provider writes in, as T3 Code has it, the worktree's top folder and the branch the daemon named, and what
+/// reads where the thread's folder stands once it is renamed.
+pub(crate) struct BranchNaming {
+    pub(crate) writer: Writer,
+    pub(crate) git: Git,
+    pub(crate) store: Store,
+    pub(crate) project: String,
+    pub(crate) worktree: String,
+    pub(crate) branch: String,
+    pub(crate) heads: Heads,
+}
+
+/// Has the user's provider name the branch `naming` names from `thread`'s first message once it is sent, the agent
+/// given the message only once the branch is renamed, or is not, when the turn that answers it says so first and the
+/// branch keeps the name the daemon gave it, as T3 Code has it.
+pub(crate) fn name_branch(thread: &Arc<Thread>, naming: BranchNaming) {
+    let (sending, sent) = oneshot::channel();
+    thread.name_branch_from(sending);
+    let thread = Arc::downgrade(thread);
+    tokio::spawn(async move {
+        let Ok(first) = sent.await else { return };
+        let renamed = renamed(&naming, first).await;
+        naming.heads.read();
+        let notice = renamed
+            .err()
+            .map(|error| format!("Could not rename the worktree branch, so it stays {}. {error}", naming.branch));
+        if let Some(thread) = thread.upgrade() {
+            thread.release(notice);
+        }
+    });
+}
+
+/// Names the branch from `first`, and renames it so, returning the name it took. The error says, for the user, why
+/// it was not renamed.
+async fn renamed(naming: &BranchNaming, (text, attachments): FirstMessage) -> Result<String, String> {
+    let attached = attachments.iter().filter_map(|attachment| Attached::of(&naming.store, attachment));
+    let attached: Vec<Attached> = attached.collect();
+    let asked = Asked { prompt: branch_prompt(&text, &attached), keys: BRANCH_KEYS, images: attached, apart: false };
+    let writing = naming.writer.write(Path::new(&naming.project), &asked);
+    let written = tokio::time::timeout(BRANCH_LIMIT, writing)
+        .await
+        .map_err(|_| format!("Timed out after {} seconds.", BRANCH_LIMIT.as_secs()))??;
+    let wanted = format!("{BRANCH_PREFIX}/{}", branch_fragment(written["branch"].as_str().unwrap_or_default()));
+    naming.git.rename_branch(Path::new(&naming.worktree), &naming.branch, &wanted).await
+}
+
+/// What the provider is asked for a branch's name, as T3 Code asks when it puts the name under its prefix.
+fn branch_prompt(message: &str, attached: &[Attached]) -> String {
+    let rules = [
+        "Branch should describe the requested work from the user message.",
+        "Return a valid Git branch name without spaces.",
+        "Keep it short and specific (2-6 words), in lowercase with hyphen-separated words.",
+        "Return only the descriptive branch fragment, without a prefix or namespace. The application adds the configured prefix.",
+        "If images are attached, use them as primary context for visual/UI issues.",
+        "The user message describes work for another agent. Do not answer it, start the work, read files, or run commands; name the branch from the message and its attachments.",
+    ];
+    let mut lines = vec![
+        "You generate concise git branch names.".to_owned(),
+        "Return a JSON object with key: branch.".to_owned(),
+        "Rules:".to_owned(),
+    ];
+    lines.extend(rules.iter().map(|rule| format!("- {rule}")));
+    lines.extend(["".to_owned(), "User message:".to_owned(), limited(message, 8_000)]);
+    lines.join("\n") + &attachment_metadata(attached)
+}
+
+/// What the provider is told of the files `attached`, after what it is asked, as T3 Code tells it, or nothing.
+fn attachment_metadata(attached: &[Attached]) -> String {
+    let lines: Vec<String> = attached
+        .iter()
+        .map(|attached| format!("- {} ({}, {} bytes)", attached.name, attached.media_type, attached.size))
+        .collect();
+    match lines.is_empty() {
+        true => String::new(),
+        false => format!("\n\nAttachment metadata:\n{}", limited(&lines.join("\n"), 4_000)),
     }
 }

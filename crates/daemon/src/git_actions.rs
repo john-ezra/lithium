@@ -453,7 +453,7 @@ fn own_message(message: &str) -> Option<(String, String)> {
 
 /// `raw` as a part of a branch's name, as T3 Code makes one: lowercase letters, digits, `/`, `_`, and `-`, any run of
 /// anything else one `-`, at most 64 characters, and `update` for nothing.
-fn branch_fragment(raw: &str) -> String {
+pub(crate) fn branch_fragment(raw: &str) -> String {
     let edge = |c: char| matches!(c, '.' | '/' | '_' | '-') || c.is_whitespace();
     let lowered: String = raw.trim().to_lowercase().chars().filter(|c| !matches!(c, '\'' | '"' | '`')).collect();
     let lowered = lowered.trim_matches(edge);

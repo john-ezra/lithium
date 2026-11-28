@@ -64,7 +64,7 @@ mod diff;
 use crate::child::group::{Groups, Kept, Written};
 use crate::store::Worktree;
 use nullcode_protocol::{Head, Uncommitted};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -475,6 +475,31 @@ impl Git {
         Ok(Made { folder, worktree, made, _starting: starting })
     }
 
+    /// Renames the branch `old`, of the repository `folder` is in, to `wanted`, or, where a branch has that name or
+    /// is in its way, to the first of `wanted` and a number after it that none is, as T3 Code finds one, and returns
+    /// the name it took. Held while another branch of the repository is named or made, so that no two take one name.
+    /// The error says, for the user, why it was not renamed, in Git's words where Git refused.
+    pub(crate) async fn rename_branch(&self, folder: &Path, old: &str, wanted: &str) -> Result<String, String> {
+        if old == wanted {
+            return Ok(wanted.to_owned());
+        }
+        let repository = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        let repository = self.run(folder, Purpose::Read, PRINTED, repository).await?;
+        let repository = repository.succeeded("Git cannot find the folder's repository")?.value().to_owned();
+        let making = self.making_of(&repository);
+        let _making = making.lock().await;
+        let branches = ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"];
+        let branches = self.run(folder, Purpose::Read, BRANCHES_PRINTED, branches).await?;
+        let branches = branches.succeeded("Git cannot list the repository's branches")?;
+        let branches: Vec<&str> = branches.stdout.lines().filter(|line| !line.is_empty()).collect();
+        let Some(target) = available_branch(wanted, &branches) else {
+            return Err(format!("Could not find an available branch name for '{wanted}'."));
+        };
+        let renaming = ["branch", "-m", "--", old, target.as_str()];
+        self.run(folder, Purpose::Act, PRINTED, renaming).await?.succeeded("git branch rename failed")?;
+        Ok(target)
+    }
+
     /// What the worktree whose top folder is `worktree` holds that no commit does, as the user's plain `git status`
     /// lists it, or `None` where Git cannot say.
     pub(crate) async fn uncommitted(&self, worktree: &Path) -> Option<Uncommitted> {
@@ -796,6 +821,24 @@ fn unused_branch(branches: &[&str]) -> String {
         .map(|number| format!("{BRANCHES}{number}"))
         .find(|name| !branches.iter().any(|branch| collides(name, branch)))
         .expect("there is a number no branch has")
+}
+
+/// `wanted`, or, where a branch among `branches` has it or is under it, it and the lowest number to 100 after it that
+/// none does, as T3 Code finds a name for a branch it renames; with a slash a hyphen where a branch has the name of a
+/// folder of it, and the names compared whatever their case, as a filesystem that ignores case would.
+fn available_branch(wanted: &str, branches: &[&str]) -> Option<String> {
+    let branches: HashSet<String> = branches.iter().map(|branch| branch.to_lowercase()).collect();
+    let mut blocked = branches.clone();
+    for branch in &branches {
+        let parts: Vec<&str> = branch.split('/').collect();
+        blocked.extend((1..parts.len()).map(|end| parts[..end].join("/")));
+    }
+    let parts: Vec<&str> = wanted.split('/').collect();
+    let under_a_branch = (1..parts.len()).any(|end| branches.contains(&parts[..end].join("/").to_lowercase()));
+    let wanted = if under_a_branch { parts.join("-") } else { wanted.to_owned() };
+    std::iter::once(wanted.clone())
+        .chain((1..=100).map(|number| format!("{wanted}-{number}")))
+        .find(|name| !blocked.contains(&name.to_lowercase()))
 }
 
 /// The name of the repository whose Git directory is `repository`: the folder it is in for a `.git`, and else its own

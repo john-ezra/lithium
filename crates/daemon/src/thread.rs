@@ -331,6 +331,22 @@ impl Thread {
         self.record.change_waiting(message, ThreadEvent::WaitingRemoved { item: message });
     }
 
+    /// Has the thread's first message, once it is sent, go to `naming`, and wait from the agent until
+    /// [`Self::release`], so that the agent starts on the branch the thread's worktree is named for it, as T3 Code has
+    /// it start.
+    pub(crate) fn name_branch_from(&self, naming: oneshot::Sender<FirstMessage>) {
+        self.record.lock().naming_branch = Some(naming);
+    }
+
+    /// Lets the agent have the messages that wait, the first with `notice` at the start of its turn, if any.
+    pub(crate) fn release(&self, notice: Option<String>) {
+        let mut state = self.record.lock();
+        (state.held, state.notice) = (false, notice);
+        drop(state);
+        // Fails only once the runtime is shutting down, which ends the thread's task.
+        let _ = self.waiting.send(());
+    }
+
     /// What the thread is about, as [`Snapshot::title`] says.
     pub(crate) fn title(&self) -> String {
         self.record.lock().thread.title().into_owned()
@@ -480,10 +496,11 @@ async fn answer(
     }
 }
 
-/// The message that has waited longest, once one waits, or `None` once the thread is gone.
+/// The message that has waited longest, once one waits and is not held from the agent, or `None` once the thread is
+/// gone.
 async fn waiting(record: &Record, waits: &mut mpsc::UnboundedReceiver<()>) -> Option<WaitingMessage> {
     loop {
-        if let Some(message) = record.first_waiting() {
+        if let Some(message) = record.first_to_answer() {
             return Some(message);
         }
         // Outside the task's budget, so that an agent whose wake spends all of it each time, reading without pause,
@@ -592,7 +609,16 @@ struct State {
     /// The number of the title being written for the thread, if one is, and the number the next takes.
     titling: Option<u64>,
     next_title: u64,
+    /// Where the thread's first message goes to have its worktree's branch named from it, until it is sent.
+    naming_branch: Option<oneshot::Sender<FirstMessage>>,
+    /// Whether the messages that wait are held from the agent, as while the branch is named.
+    held: bool,
+    /// What the daemon tells the user at the start of the next turn that answers a message.
+    notice: Option<String>,
 }
+
+/// A thread's first message, its text and the files attached to it, as the user sent it.
+pub(crate) type FirstMessage = (String, Vec<Attachment>);
 
 /// A running turn, as the record hands it what the user does. What the record takes in, it hands over under the same
 /// lock, so the agent hears in the record's order, and hears nothing the record refused.
@@ -633,6 +659,9 @@ impl Record {
                 withdrawn: None,
                 titling: None,
                 next_title: 0,
+                naming_branch: None,
+                held: false,
+                notice: None,
             }),
         }
     }
@@ -692,6 +721,11 @@ impl Record {
         if let Some(message) = state.turn.as_mut().and_then(|turn| turn.pending.take()) {
             state.handed = state.handed.filter(|handed| *handed != message);
             Self::publish_locked(&mut state, ThreadEvent::TurnStarted { message });
+            if let Some(text) = state.notice.take() {
+                let item = state.next_id();
+                Self::publish_locked(&mut state, ThreadEvent::ItemStarted { item, kind: ItemKind::Notice, text });
+                Self::publish_locked(&mut state, ThreadEvent::ItemCompleted { item });
+            }
         }
     }
 
@@ -1023,6 +1057,7 @@ impl Record {
         // Only a choice the agent takes is kept.
         let selection = selection.filter(|_| state.thread.selection.is_some());
         let item = ItemId(state.next_item);
+        let first = state.naming_branch.is_some().then(|| (text.clone(), attachments.clone()));
         let waiting = ThreadEvent::MessageWaiting { item, text, send_id: Some(send_id), selection, attachments };
         match state.journal.record_whole(&waiting) {
             Ok(()) => {}
@@ -1032,6 +1067,9 @@ impl Record {
         state.next_id();
         Self::tell_locked(&mut state, waiting);
         Self::unsettle_locked(&mut state);
+        if let (Some(naming), Some(first)) = (state.naming_branch.take(), first) {
+            state.held = naming.send(first).is_ok();
+        }
         Ok(Some(item))
     }
 
@@ -1203,6 +1241,12 @@ impl Record {
     /// The message that has waited longest, if any waits.
     fn first_waiting(&self) -> Option<WaitingMessage> {
         self.lock().thread.waiting.first().cloned()
+    }
+
+    /// The message that has waited longest, if any waits and the messages are not held from the agent.
+    fn first_to_answer(&self) -> Option<WaitingMessage> {
+        let state = self.lock();
+        state.thread.waiting.first().filter(|_| !state.held).cloned()
     }
 
     fn subscribe(&self) -> Option<(Snapshot, broadcast::Receiver<ThreadEvent>)> {

@@ -5,6 +5,7 @@ use crate::git::{Git, Made};
 use crate::git_actions::Acting;
 use crate::head::Heads;
 use crate::machines::Machines;
+use crate::naming::BranchNaming;
 use crate::projects::{Projects, home_of, no_such_project};
 use crate::remembered::{Remembering, Writing};
 use crate::store::{Origin, Store, StoredThread, Worktree};
@@ -368,11 +369,23 @@ impl Daemon {
             }
         };
         let id = stored.thread.id;
+        // A branch the daemon named for itself is named again from the thread's first message, as T3 Code names it.
+        let (writer, home) = (self.writer(), self.projects.get(project).map(|project| project.folder));
+        let renaming = match (&made, worktree, home) {
+            (Some(made), Some(NewWorktree { branch: None }), Some(home)) if writer.can_write() => {
+                Some((made.worktree.path.clone(), made.worktree.branch.clone(), home))
+            }
+            _ => None,
+        };
         let mut starting = self.starting();
         let mut threads = self.lock();
         let served = Served::taken_up(stored, agent, chooses, &self.store, &self.list, &self.accounts, &self.git);
         served.head.read();
         let thread = served.thread.clone();
+        if let Some((worktree, branch, project)) = renaming {
+            let (git, store, heads) = (self.git.clone(), self.store.clone(), served.head.clone());
+            crate::naming::name_branch(&thread, BranchNaming { writer, git, store, project, worktree, branch, heads });
+        }
         threads.insert(id, served);
         forget(&mut starting, send_id, under_way);
         drop((threads, starting));
