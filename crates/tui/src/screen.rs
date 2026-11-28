@@ -16,7 +16,8 @@ use crate::attach::{self, Pasted};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
 use crate::chooser::{self, Chooser, Chose};
-use crate::conversation::{self, Conversation, Delegated, Key};
+use crate::conversation::{self, Conversation, Delegated, Key, Scrolled};
+use crate::drafts::Drafts;
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
@@ -25,14 +26,15 @@ use crate::link::{Disconnected, Reconnected};
 use crate::list::{Chosen, List, branch_shown, state_word};
 use crate::menu::{self, Keyed, Menu};
 use crate::page;
+use crate::recall::{self, Direction};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState,
-    Upload,
+    ClientMessage, ContentHash, DaemonMessage, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent, ThreadId,
+    ThreadState, Upload,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
-use opentui::native::{ClipboardOutcome, WrapMode};
+use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cell::{Cell, RefCell};
@@ -61,6 +63,7 @@ pub fn build(
     start: Start,
     home: Option<String>,
     machine: Option<String>,
+    kept: Drafts,
     now: impl Fn() -> u64 + 'static,
     send: impl FnMut(ClientMessage) -> bool + 'static,
 ) {
@@ -126,7 +129,11 @@ pub fn build(
         Start::New { agent, folder } => Shown::New(New::typing(agent, folder)),
     };
     if let Shown::Thread(conversation) = &shown {
-        body.add(&conversation.borrow().view);
+        let conversation = conversation.borrow();
+        body.add(&conversation.view);
+        if let Some(started_by) = conversation.thread().started_by {
+            message.set_text(kept.read(started_by));
+        }
     }
     let screen = Rc::new(RefCell::new(Screen {
         shown,
@@ -136,7 +143,9 @@ pub fn build(
         submitted: HashMap::new(),
         opening: VecDeque::new(),
         wanted: None,
+        recalled: None,
         drafts: HashMap::new(),
+        kept_drafts: kept,
         chosen: HashMap::new(),
         notes: Vec::new(),
         kept: Vec::new(),
@@ -232,6 +241,8 @@ pub fn build(
                 }
                 DaemonMessage::Diff { request, diff, .. } => screen.answered(app, *request, Ok(diff)),
                 DaemonMessage::NoDiff { request, reason, .. } => screen.answered(app, *request, Err(reason)),
+                DaemonMessage::Content { sha256, text } => screen.took_content(app, *sha256, Ok(text)),
+                DaemonMessage::NoContent { sha256, reason } => screen.took_content(app, *sha256, Err(reason)),
                 DaemonMessage::Unlisted { thread } => {
                     screen.list.remove(*thread);
                     screen.list_changed(app);
@@ -239,6 +250,10 @@ pub fn build(
                 DaemonMessage::Deleted { thread, not_removed } => {
                     match screen.opening.pop_front() {
                         Some(Opening::Delete(asked)) if asked == *thread => {
+                            if let Some(started_by) = screen.list.summary(asked).and_then(|summary| summary.started_by)
+                            {
+                                screen.kept_drafts.forget(started_by);
+                            }
                             screen.list.deleted(app, asked, not_removed.as_deref());
                         }
                         Some(Opening::Delete(asked)) => screen.list.not_deleted(asked),
@@ -289,6 +304,10 @@ pub fn build(
     app.on_message({
         let screen = screen.clone();
         move |cx, disconnected: &Disconnected| screen.borrow_mut().disconnect(cx.app(), disconnected.clone())
+    });
+    app.on_message({
+        let screen = screen.clone();
+        move |cx, Scrolled: &Scrolled| screen.borrow().refresh(cx.app())
     });
     app.on_message({
         let screen = screen.clone();
@@ -543,8 +562,12 @@ struct Screen {
     opening: VecDeque<Opening>,
     /// The thread chosen in the list that the user waits there to see, until it shows or the user leaves the list.
     wanted: Option<ThreadId>,
+    /// The prompt Up or Down last put in the box, of the thread it was put there for.
+    recalled: Option<(ThreadId, recall::Position)>,
     /// What was typed in the message box of each thread followed and not shown, and not sent.
     drafts: HashMap<ThreadId, Draft>,
+    /// What was typed for each thread and not sent, as this machine keeps it across restarts.
+    kept_drafts: Drafts,
     /// What the user chose in the chooser for each thread to run on, which each message sent from the thread's page
     /// carries until the daemon takes one that carried it. A message sent with none runs on what the thread holds.
     chosen: HashMap<ThreadId, Selection>,
@@ -729,6 +752,10 @@ impl Screen {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        // The app's own key that ends it.
+        if key.matches("ctrl+c") {
+            self.kept_drafts.flush();
+        }
         if let Some(over) = self.over {
             return match over {
                 // The app's own keys, such as ctrl+c, still reach it.
@@ -812,12 +839,20 @@ impl Screen {
             Shown::New(_) => return false,
         };
         let did = conversation.borrow_mut().key(app, key);
+        let direction = match () {
+            () if key.matches("up") => Some(Direction::Back),
+            () if key.matches("down") => Some(Direction::Forward),
+            () => None,
+        };
+        let recalled = did == Key::Passed && direction.is_some_and(|direction| self.recall(direction));
         self.refresh(app);
         match did {
-            Key::Passed => false,
+            Key::Passed => recalled,
             Key::Taken => true,
-            Key::Sends(message) => {
-                (self.send)(message);
+            Key::Sends(messages) => {
+                for message in messages {
+                    (self.send)(message);
+                }
                 true
             }
         }
@@ -848,6 +883,49 @@ impl Screen {
         }
         self.refresh(app);
         true
+    }
+
+    /// Puts in the box the prompt `direction` steps to among those the user sent in the thread shown, as T3 Code's
+    /// composer does, and says whether it did; if not, the key moves the cursor. It steps only while no question asks,
+    /// since the box may be replying to it, and only from an empty box or one that holds the prompt last recalled
+    /// here, with the cursor on its first row going back or its last going forward. The cursor ends at the prompt's
+    /// end.
+    fn recall(&mut self, direction: Direction) -> bool {
+        let Shown::Thread(conversation) = &self.shown else { return false };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
+        let position = self.recalled.as_ref().filter(|(id, _)| *id == thread.id).map(|(_, position)| position);
+        let current = self.message.text();
+        if conversation.questions_ask() || (position.is_none() && !current.is_empty()) || !self.at_edge(direction) {
+            return false;
+        }
+        let Some(step) = recall::step(direction, &recall::entries(thread), position, &current) else { return false };
+        let id = thread.id;
+        drop(conversation);
+        self.recalled = step.position.map(|position| (id, position));
+        self.message.set_text(step.prompt);
+        self.follow_menu(false);
+        true
+    }
+
+    /// Whether the message box's cursor is on its first row, going back, or its last, going forward, as the box wraps
+    /// its text, with nothing selected; an empty box is on both.
+    fn at_edge(&self, direction: Direction) -> bool {
+        let text = self.message.text();
+        if text.is_empty() {
+            return true;
+        }
+        let view = self.message.view();
+        let offset = |query| view.position(query).ok().map(|position| position.offset);
+        let row = self.message.cursor().0;
+        let on_edge = match direction {
+            Direction::Back => row == 0 && offset(EditorQuery::VisualLineStart) == Some(0),
+            Direction::Forward => {
+                let last = u32::try_from(text.split('\n').count() - 1).unwrap_or(u32::MAX);
+                row == last && offset(EditorQuery::VisualLineEnd) == offset(EditorQuery::EndOfLine)
+            }
+        };
+        on_edge && view.selection().ok().flatten().is_none_or(|(start, end)| start == end)
     }
 
     /// Has the menu follow the message box as it stands, as [`Self::follow_menu`] does, then shows the page as it is
@@ -902,10 +980,14 @@ impl Screen {
     /// among them.
     fn refresh(&self, app: &App) {
         if let Shown::Thread(conversation) = &self.shown {
-            conversation.borrow_mut().set_typed(app, self.message.text());
+            let typed = self.message.text();
+            if let Some(started_by) = conversation.borrow().thread().started_by {
+                self.kept_drafts.keep(app, started_by, &typed);
+            }
+            conversation.borrow_mut().set_typed(app, typed);
         }
         let width = usize::from(app.size().0);
-        let (title, folder, branch, agent, state, (running, delegates)) = match &self.shown {
+        let (title, folder, branch, agent, state, (running, delegates), (scrolls, away)) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
@@ -913,15 +995,23 @@ impl Screen {
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 let stops = (conversation.interrupts(), conversation.delegates());
-                (title, folder, branch, agent, state, stops)
+                let scrolled = (conversation.scrolls(), conversation.away_from_end());
+                (title, folder, branch, agent, state, stops, scrolled)
             }
             Shown::New(New { agent, folder, stage, .. }) => {
                 let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
                 let agent = agent.as_ref().or(self.first_agent.as_ref()).cloned().unwrap_or_default();
-                (String::new(), folder.clone(), String::new(), agent, state, (false, false))
+                (String::new(), folder.clone(), String::new(), agent, state, (false, false), (false, false))
             }
         };
         let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
+        let (calls, among_calls) = match &self.shown {
+            Shown::Thread(conversation) => {
+                let conversation = conversation.borrow();
+                (conversation.has_calls(), conversation.chooses_calls())
+            }
+            Shown::New(_) => (false, false),
+        };
         let status = match &self.disconnected {
             Some(disconnected) => down_word(disconnected).to_owned(),
             None if terminal => format!("{state} · terminal open"),
@@ -956,6 +1046,7 @@ impl Screen {
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
             (reachable && !naming).then_some("enter send"),
+            away.then_some("ctrl+end latest"),
             self.unattaches().then_some("backspace unattach"),
             views.then_some("ctrl+o changes"),
             (views && self.has_agents()).then_some("ctrl+a agents"),
@@ -965,15 +1056,20 @@ impl Screen {
             choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
             Some("ctrl+c quit"),
             views.then_some("ctrl+] terminal"),
+            calls.then_some("ctrl+x calls"),
             (!naming).then_some("ctrl+v image"),
             (!naming).then_some("shift+enter new line"),
+            scrolls.then_some("pgup pgdn scroll"),
         ];
         let menu = (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu);
         let hints = hints.into_iter().flatten().filter(|hint| {
             let key = hint.split(' ').next().unwrap_or_default();
             menu.is_none_or(|menu| !menu.takes(key))
         });
-        let hints: Vec<&str> = menu.map_or(&[][..], Menu::hints).iter().copied().chain(hints).collect();
+        let hints: Vec<&str> = match among_calls {
+            true => vec!["↑↓ call", "enter open or close", "esc back", "ctrl+c quit"],
+            false => menu.map_or(&[][..], Menu::hints).iter().copied().chain(hints).collect(),
+        };
         // The border's two corners, and a stretch of it on each side of the title.
         self.message_box.bottom_title(fitted(app, &hints, width.saturating_sub(4)));
         let others = match self.disconnected {
@@ -1186,8 +1282,15 @@ impl Screen {
         self.body.clear();
         let draft = match &shown {
             Shown::Thread(conversation) => {
-                self.body.add(&conversation.borrow().view);
-                self.drafts.remove(&conversation.borrow().thread().id)
+                let conversation = conversation.borrow();
+                self.body.add(&conversation.view);
+                let thread = conversation.thread();
+                let kept = |started_by| Draft {
+                    text: self.kept_drafts.read(started_by),
+                    files: Vec::new(),
+                    notes: Vec::new(),
+                };
+                self.drafts.remove(&thread.id).or_else(|| thread.started_by.map(kept))
             }
             Shown::New(_) => {
                 self.choice.reset();
@@ -1197,6 +1300,9 @@ impl Screen {
         match self.replace_shown(app, shown) {
             Shown::Thread(left) => {
                 let left = left.borrow().thread().clone();
+                if let Some(started_by) = left.started_by {
+                    self.kept_drafts.keep_now(started_by, &typed.text);
+                }
                 if !typed.text.is_empty() || !typed.files.is_empty() || !typed.notes.is_empty() {
                     self.drafts.insert(left.id, typed);
                 }
@@ -1562,6 +1668,15 @@ impl Screen {
         }
     }
 
+    /// Takes the whole of the content kept by `sha256`, or why it cannot be read, as the daemon answered, which the
+    /// conversation shown asked for if it shows it.
+    fn took_content(&mut self, app: &App, sha256: ContentHash, content: Result<&String, &String>) {
+        if let Shown::Thread(conversation) = &self.shown {
+            let content = content.map(String::as_str).map_err(String::as_str);
+            conversation.borrow_mut().took_content(app, sha256, content);
+        }
+    }
+
     /// Acts on `key` while the terminal is shown, and says whether it did: ctrl+] gives the page back, and every other
     /// key goes on to the terminal while it opens or its shell runs, and else to the app.
     fn terminal_key(&mut self, app: &App, key: &KeyEvent) -> bool {
@@ -1718,6 +1833,9 @@ impl Screen {
     /// Lets go of the thread `id`, which has been deleted, as of any thread the daemon no longer has, once the
     /// connection no longer follows it.
     fn gone(&mut self, app: &App, id: ThreadId) {
+        if let Some(started_by) = self.held(id).and_then(|thread| thread.started_by) {
+            self.kept_drafts.forget(started_by);
+        }
         self.following.remove(&id);
         self.let_go(app, id, DELETED.to_owned());
         self.list_changed(app);
@@ -1810,6 +1928,9 @@ impl Screen {
         let text = above(texts, &self.box_text(id));
         let attached = match id {
             Some(id) if self.shown_id() != Some(id) => {
+                if let Some(started_by) = self.followed.get(&id).and_then(|thread| thread.started_by) {
+                    self.kept_drafts.keep_now(started_by, &text);
+                }
                 let draft = self.drafts.entry(id).or_default();
                 draft.text = text;
                 &mut draft.files
@@ -2037,6 +2158,56 @@ mod tests {
         };
         let ClientMessage::Send { text: typed, attachments, .. } = &unnamed(&sent.borrow())[0] else { panic!() };
         assert_eq!((typed.as_str(), &attachments[..]), ("Look", &[image, text][..]));
+    }
+
+    /// What was typed for a thread and not sent is in its box when the interface starts again, kept on quitting
+    /// though typing had not paused; once sent, it is not.
+    #[test]
+    fn a_threads_draft_is_in_its_box_after_the_interface_quits_and_starts_again_until_it_is_sent() {
+        let directory = TestDirectory::new("drafts");
+        let open = || starting_with(80, 20, Start::Thread(Box::new(earlier())), Drafts::in_state(&directory.0));
+        let typed = |app: &TestApp| settled(app).lines().any(|line| line.contains("│ Half a thought"));
+        let (first, _) = open();
+        first.type_text("Half a thought");
+        first.press("ctrl+c");
+
+        let (again, sent) = open();
+        let kept = typed(&again);
+        again.press("enter");
+        again.press("ctrl+c");
+
+        assert!(kept, "the draft is not in the box:\n{}", settled(&again));
+        assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "Half a thought")]);
+        assert!(!typed(&open().0), "the draft sent is back in the box");
+    }
+
+    /// Up puts the prompts the user sent back in the box, newest first, and Down goes forward again, past the newest
+    /// to an empty box, as T3 Code's composer does; but Up never takes the place of what the user is typing.
+    #[test]
+    fn up_recalls_the_prompts_sent_newest_first_and_never_replaces_what_is_typed() {
+        let mut thread = earlier();
+        thread.apply(&ThreadEvent::MessageWaiting {
+            item: ItemId(2),
+            text: "Second".to_owned(),
+            send_id: None,
+            selection: None,
+            attachments: Vec::new(),
+        });
+        thread.apply(&ThreadEvent::TurnStarted { message: ItemId(2) });
+        let (app, sent) = showing(80, 20, thread);
+
+        for key in ["up", "up", "down", "enter"] {
+            app.press(key);
+        }
+        app.type_text("A draft");
+        for key in ["up", "enter", "up", "down"] {
+            app.press(key);
+        }
+        app.type_text("Fresh");
+        app.press("enter");
+
+        let texts = ["Second", "A draft", "Fresh"];
+        assert_eq!(unnamed(&sent.borrow()), texts.map(|text| message(THREAD, text)));
     }
 
     /// While a menu shows, enter chooses from it rather than sending what is half typed: the file chosen is mentioned

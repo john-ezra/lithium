@@ -4,6 +4,7 @@ mod catch_up;
 mod changes;
 mod chooser;
 mod conversation;
+mod drafts;
 mod fit;
 mod limits;
 mod link;
@@ -11,6 +12,7 @@ mod list;
 mod machines;
 mod menu;
 mod page;
+mod recall;
 #[cfg(test)]
 mod reconnecting;
 mod screen;
@@ -19,8 +21,9 @@ mod terminal;
 mod testing;
 mod worktree;
 
+use drafts::Drafts;
 use link::Link;
-use nullcode_protocol::{ClientMessage, ThreadId, local_socket_path, log_panics_by_place_only};
+use nullcode_protocol::{ClientMessage, ThreadId, local_socket_path, log_panics_by_place_only, state_directory};
 use opentui::prelude::*;
 use screen::Start;
 use std::ffi::OsString;
@@ -197,7 +200,8 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
 fn show(app: &App, link: Link, path: PathBuf, start: Start, home: Option<String>, on: Option<String>) {
     let outbox = link.carry(path, app.proxy());
     outbox.send(ClientMessage::List);
-    screen::build(app, start, home, on, unix_now, move |message| outbox.send(message));
+    let drafts = state_directory().map_or_else(|_| Drafts::none(), |state| Drafts::in_state(&state));
+    screen::build(app, start, home, on, drafts, unix_now, move |message| outbox.send(message));
 }
 
 /// The time, in seconds since the Unix epoch, by the machine's clock.

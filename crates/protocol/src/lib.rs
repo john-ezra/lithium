@@ -26,7 +26,8 @@
 //! when the thread started, which the daemon reads from Git each time it is asked, and keeps nowhere, and answers with
 //! a [`DaemonMessage::Diff`], or a [`DaemonMessage::NoDiff`] that says why there is none, each naming the request it
 //! answers. One request at a time is read for a connection: a new one ends any it had not answered, which goes
-//! unanswered.
+//! unanswered. A [`ClientMessage::Content`] asks for the whole of a text the daemon keeps, as an attachment refers to
+//! it, which the daemon answers with a [`DaemonMessage::Content`] or a [`DaemonMessage::NoContent`].
 //!
 //! A thread also says what its agent runs on, its [`Settings`], as the agent's provider says, which the thread keeps,
 //! and the user's [`Limits`] on the provider's account, as the provider last said during a turn, which the daemon
@@ -113,7 +114,7 @@ pub mod tools;
 pub use attachment::{Attachment, ContentHash, Upload};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
-pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, temporary_path_for_sockets};
+pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
 pub use send_id::SendId;
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
@@ -124,7 +125,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +249,11 @@ pub enum ClientMessage {
     /// which the answer names. It ends any `Diff` the connection sent before that has not been answered, which then
     /// is not; a thread the daemon does not have is answered with a `NoDiff`.
     Diff { thread: ThreadId, request: u64 },
+    /// Asks for the whole of the content the daemon keeps by the SHA-256 `sha256`, as an [`Attachment::Stored`] of
+    /// text refers to it, to show the user all of it. The daemon reads it now, and answers once it has, with a
+    /// [`DaemonMessage::Content`] or a [`DaemonMessage::NoContent`], which may come after the answers to what was sent
+    /// after it.
+    Content { sha256: ContentHash },
     /// Opens the terminal of `thread` that runs, or one started at `size` if none runs, as the user asks for it,
     /// from a connection whose room for it is `size`, which the terminal takes, as typing into it does. The daemon
     /// answers with a [`TerminalEvent::Screen`], then each change to the terminal until the connection leaves it or
@@ -367,6 +373,18 @@ pub enum DaemonMessage {
         request: u64,
         reason: String,
     },
+    /// The whole of the content kept by the SHA-256 `sha256`, as a [`ClientMessage::Content`] asked, as text, each
+    /// run of bytes that is not UTF-8 read as U+FFFD.
+    Content {
+        sha256: ContentHash,
+        text: String,
+    },
+    /// Why the content kept by the SHA-256 `sha256` cannot be read for a [`ClientMessage::Content`], in words for the
+    /// user: it is no longer kept, as once every thread that had it is deleted, or the disk would not give it.
+    NoContent {
+        sha256: ContentHash,
+        reason: String,
+    },
     /// A change to the terminal of `thread` that the connection follows, by the following the client numbered
     /// `following` as it asked for it.
     Terminal {
@@ -435,6 +453,9 @@ pub struct Uncommitted {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
     pub id: ThreadId,
+    /// As [`Thread::started_by`] gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<SendId>,
     pub agent: String,
     pub folder: String,
     /// What the thread is about, as [`Thread::title`] gives it.
@@ -1383,6 +1404,7 @@ impl Thread {
     pub fn summary(&self) -> ThreadSummary {
         ThreadSummary {
             id: self.id,
+            started_by: self.started_by,
             agent: self.agent.clone(),
             folder: self.folder.clone(),
             title: self.title().into_owned(),
