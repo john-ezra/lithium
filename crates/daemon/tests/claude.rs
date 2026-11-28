@@ -759,6 +759,50 @@ async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_mess
     assert_eq!(launches, [vec![options(None), user("First"), json!({"type": "interrupt"}), user("Second")]]);
 }
 
+/// A message sent into a running turn goes to Claude to take up next, as T3 Code steers one, and is answered in that
+/// turn: Claude ending the turn on its first reply before it has taken the message up ends nothing, since it answers
+/// the message next, naming it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_into_the_turn_goes_to_claude_next_and_is_answered_in_that_turn() {
+    let working = reply("Working");
+    let ended_before_reading = json!({
+        "type": "result", "subtype": "success", "is_error": false, "result": "Working",
+        "user_message_uuids": [EARLIER_UUID], "session_id": "s"
+    });
+    let steered = [vec![ended_before_reading.to_string()], reply("Steered")].concat();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![working[..2].to_vec(), steered]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    let id = thread.id;
+    let send = |text: &str, steer| ClientMessage::Send {
+        thread: id,
+        text: text.to_owned(),
+        send_id: SendId::new().unwrap(),
+        selection: None,
+        steer,
+    };
+    client.send(send("First", None)).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Working")).await;
+    client.send(send("Second", thread.running_turn)).await;
+    tokio::time::timeout(Duration::from_secs(10), client.settle(&mut thread)).await.expect("the turn never ended");
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Working", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Steered", false),
+        ]
+    );
+    let mut steer = user("Second");
+    steer["priority"] = json!("next");
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    assert_eq!(launches, [vec![options(None), user("First"), steer]]);
+}
+
 /// An adapter that has stopped answering is ended once Claude has had its time to stop, and the next message goes
 /// once, to a new adapter that resumes the session.
 #[tokio::test(flavor = "multi_thread")]
