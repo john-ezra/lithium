@@ -23,6 +23,7 @@ mod mcp;
 mod pull_requests;
 mod schedule;
 mod send;
+mod watching;
 
 pub use bridge::bridge;
 pub(crate) use mcp::serves;
@@ -145,6 +146,7 @@ where
     };
     writer.send(&ToolsAnswer::current(true)).await?;
     let caller = Caller { daemon: daemon.clone(), thread };
+    let child = daemon.thread(thread).is_some_and(|thread| thread.delegated_from().is_some());
     // Each call answered once it is done, so that one that waits holds up no other.
     let mut calls: JoinSet<Value> = JoinSet::new();
     loop {
@@ -159,7 +161,7 @@ where
                 if daemon.tools().thread(&key).is_none() {
                     return Ok(());
                 }
-                match mcp::read(&line) {
+                match mcp::read(&line, child) {
                     mcp::Incoming::Answer(answer) => writer.send(&answer).await?,
                     mcp::Incoming::Call { id, tool, arguments } => {
                         calls.spawn(mcp::call(caller.clone(), id, tool, arguments));

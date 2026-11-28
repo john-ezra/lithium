@@ -534,6 +534,11 @@ impl Daemon {
         self.git.commit(Path::new(folder)).await.is_some()
     }
 
+    /// Every thread the daemon serves.
+    pub(crate) fn threads(&self) -> Vec<Arc<Thread>> {
+        self.lock().values().map(|served| served.thread.clone()).collect()
+    }
+
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
         self.lock().get(&id).map(|served| served.thread.clone())
     }
