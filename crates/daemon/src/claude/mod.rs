@@ -1021,6 +1021,12 @@ impl ClaudeAgent {
                     turn.context(Context { used, size: self.windows.get(&model).copied() });
                     self.used = Some((model, used));
                 }
+                Step::Compacted(used) => {
+                    let model = self.used.take().map(|(model, _)| model);
+                    let size = model.as_ref().and_then(|model| self.windows.get(model).copied());
+                    turn.context(Context { used, size });
+                    self.used = model.map(|model| (model, used));
+                }
                 Step::Windows(windows) => {
                     self.windows.extend(windows);
                     if let Some((model, used)) = &self.used {

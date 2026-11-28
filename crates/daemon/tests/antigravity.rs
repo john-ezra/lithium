@@ -242,7 +242,12 @@ fn a_session_resumes_in_a_new_agy_after_the_daemon_restarts_and_its_history_is_n
     let running = Run::start(&path, agents(&antigravity));
     let thread = running.block_on(converse(&path.0, &prompts[..1]));
     running.stop();
-    let settings = Settings { model: Setting::new("gemini-4-neon"), mode: Setting::new("default"), runtime_mode: None };
+    let settings = Settings {
+        model: Setting::new("gemini-4-neon"),
+        mode: Setting::new("default"),
+        runtime_mode: None,
+        plan: false,
+    };
     assert_eq!((&thread.settings, &thread.limits), (&settings, &Limits::NoSource));
     let (antigravity, given) = scripted(vec![second]);
     let running = Run::start(&path, agents(&antigravity));
@@ -866,7 +871,7 @@ async fn a_thread_runs_on_what_antigravity_confirms_for_its_message() {
 
     assert_eq!(
         thread.settings,
-        Settings { model: Setting::new("gemini-b"), mode: Setting::new("plan"), runtime_mode: None }
+        Settings { model: Setting::new("gemini-b"), mode: Setting::new("plan"), runtime_mode: None, plan: false }
     );
 }
 

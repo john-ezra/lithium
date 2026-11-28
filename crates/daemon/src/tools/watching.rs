@@ -169,6 +169,7 @@ fn unwatch(caller: Caller, arguments_given: Map<String, Value>) -> Calling {
 mod tests {
     use super::*;
     use crate::Agents;
+    use crate::agent::{Agent, Given, Start, Turn, TurnFuture};
     use crate::daemon::Daemon;
     use crate::git::Git;
     use crate::git::tests::git;
@@ -176,7 +177,8 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
-    use nullcode_protocol::SendId;
+    use crate::thread::Sent;
+    use nullcode_protocol::{ItemKind, SendId, ThreadEvent};
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
@@ -195,15 +197,49 @@ case "$1 $2" in
 esac
 "#;
 
-    /// The pull request as GitHub's GraphQL tells of it, its one check `build` as `check`, and its reviews `reviews`.
-    fn pull(check: Value, reviews: Value) -> String {
+    const URL: &str = "https://github.com/owner/repo/pull/7";
+
+    /// The pull request as GitHub's GraphQL tells of it, in the state `state`, its one check `build` as `check`, and
+    /// its reviews `reviews`.
+    fn pull(state: &str, check: Value, reviews: Value) -> String {
         let pull = json!({
-            "state": "OPEN", "title": "Add the greeting", "isDraft": false, "headRefName": "work",
+            "state": state, "title": "Add the greeting", "isDraft": false, "headRefName": "work",
             "baseRefName": "main", "headRefOid": "abc1234", "mergeable": "MERGEABLE", "author": {"login": "me"},
             "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [check]}}}}]},
             "comments": {"nodes": []}, "reviews": {"nodes": reviews}, "reviewThreads": {"nodes": []},
         });
         json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": pull}}}).to_string()
+    }
+
+    fn running() -> Value {
+        json!({"__typename": "CheckRun", "name": "build", "status": "IN_PROGRESS"})
+    }
+
+    /// A daemon of `agents` whose `gh` is [`GH`], in a folder of `directory`, with a thread whose agent has called
+    /// [`WATCH`] on the pull request at [`URL`], open with its check running; and the folder of the stand-in.
+    async fn watching(directory: &TestDirectory, agents: Agents) -> (Arc<Daemon>, Arc<Thread>, Value, PathBuf) {
+        let root = directory.beside("watch");
+        let (folder, bin) = (root.join("folder"), root.join("bin"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        git(&folder, &["init", "--quiet"]);
+        std::fs::write(bin.join("gh"), GH).unwrap();
+        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(bin.join("pull.json"), pull("OPEN", running(), json!([]))).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let runs = Git::with_settings("/dev/null").given(&[("PATH", OsStr::new(&path))]);
+        let store = Store::open(&directory.0).unwrap();
+        let daemon = Arc::new(Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap());
+        let thread = daemon.start(SendId::new().unwrap(), None, folder.to_str().unwrap(), None).await.unwrap();
+        let caller = Caller { daemon: daemon.clone(), thread: thread.id() };
+        let Value::Object(arguments) = json!({"url": URL}) else { unreachable!() };
+        let said = (WATCH.call)(caller, arguments).await.map_err(|failure| failure.message).unwrap();
+        (daemon, thread, said, bin)
+    }
+
+    fn summaries(thread: &Thread) -> Vec<String> {
+        let (snapshot, _) = thread.subscribe().unwrap();
+        snapshot.watch_wakes.iter().map(|wake| wake.summary.clone()).collect()
     }
 
     /// A watched pull request wakes its thread's agent once with what changed since the watch began, the failure of a
@@ -212,46 +248,64 @@ esac
     #[tokio::test(flavor = "multi_thread")]
     async fn a_watched_pull_request_wakes_its_thread_once_for_each_change() {
         let directory = TestDirectory::new();
-        let root = directory.beside("watch");
-        let (folder, bin) = (root.join("folder"), root.join("bin"));
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::create_dir_all(&bin).unwrap();
-        git(&folder, &["init", "--quiet"]);
-        std::fs::write(bin.join("gh"), GH).unwrap();
-        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let running = json!({"__typename": "CheckRun", "name": "build", "status": "IN_PROGRESS"});
-        std::fs::write(bin.join("pull.json"), pull(running, json!([]))).unwrap();
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let runs = Git::with_settings("/dev/null").given(&[("PATH", OsStr::new(&path))]);
         let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
-        let store = Store::open(&directory.0).unwrap();
-        let daemon = Arc::new(Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap());
-        let thread = daemon.start(SendId::new().unwrap(), None, folder.to_str().unwrap(), None).await.unwrap();
-        let caller = Caller { daemon: daemon.clone(), thread: thread.id() };
+        let (daemon, thread, said, bin) = watching(&directory, agents).await;
         let reads = || std::fs::read_to_string(bin.join("gh.log")).unwrap().matches("api graphql").count();
 
-        let url = "https://github.com/owner/repo/pull/7";
-        let Value::Object(arguments) = json!({"url": url}) else { unreachable!() };
-        let said = (WATCH.call)(caller, arguments).await.map_err(|failure| failure.message).unwrap();
         let failed = json!({"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "FAILURE"});
         let review = json!({
             "id": "r1", "body": "Please rename this.", "submittedAt": "2099-01-01T00:00:00Z", "state": "CHANGES_REQUESTED",
             "author": {"login": "reviewer"},
         });
-        std::fs::write(bin.join("pull.json"), pull(failed, json!([review]))).unwrap();
+        std::fs::write(bin.join("pull.json"), pull("OPEN", failed, json!([review]))).unwrap();
         let mut memory = watch::Memory::default();
         watch::look(&daemon, &mut memory, watch::now()).await;
         watch::look(&daemon, &mut memory, watch::now()).await;
 
         assert_eq!((&said["watching"], &said["checksState"]), (&json!(true), &json!("pending")), "{said}");
+        assert_eq!(summaries(&thread), ["#7: checks failed, new comments"]);
         let (snapshot, _) = thread.subscribe().unwrap();
-        let wakes: Vec<&str> = snapshot.watch_wakes.iter().map(|wake| wake.summary.as_str()).collect();
-        assert_eq!(wakes, ["#7: checks failed, new comments"]);
         // The wake waits, or has been given to the agent, which makes it an item.
         let waiting = snapshot.waiting.iter().map(|message| (message.id, message.text.as_str()));
         let items = snapshot.items.iter().map(|item| (item.id, item.text.as_str()));
         let text: String = waiting.chain(items).filter(|(id, _)| snapshot.is_wake(*id)).map(|(_, text)| text).collect();
         assert!(text.contains("  - build") && text.contains("reviewer: \"Please rename this.\""), "{text}");
         assert_eq!(reads(), 2, "the start read and the first look's alone");
+    }
+
+    /// An agent that runs `gh pr merge` on the pull request watched, which leaves it open, as on a base with a merge
+    /// queue.
+    struct Merging;
+
+    impl Agent for Merging {
+        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                turn.handing_over()?;
+                let call = turn.start_item(ItemKind::ToolCall, "Bash");
+                turn.give_input(&call, Given::Command("gh pr merge 7 --squash".to_owned())).await;
+                turn.complete(call);
+                Ok(())
+            })
+        }
+    }
+
+    /// The agent's `gh pr merge` that a read after it finds left the pull request open, as one queued or left to merge
+    /// later, did not merge it: the merge that comes later wakes the thread.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_merge_the_agent_only_queued_wakes_its_thread_when_it_merges() {
+        let directory = TestDirectory::new();
+        let agents = Agents::new().register("merging", |_, _| Box::new(Merging));
+        let (daemon, thread, _, bin) = watching(&directory, agents).await;
+        let (_, mut events) = thread.subscribe().unwrap();
+        thread.send(Sent::typed("Merge it.")).unwrap();
+        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+        let mut memory = watch::Memory::default();
+        watch::look(&daemon, &mut memory, watch::now()).await;
+
+        std::fs::write(bin.join("pull.json"), pull("MERGED", running(), json!([]))).unwrap();
+        // The stand-in answers every probe with 304, so only the long refresh reads it again.
+        watch::look(&daemon, &mut memory, watch::now() + 60 * 60_000).await;
+
+        assert_eq!(summaries(&thread), ["#7: merged, stopped watching"]);
     }
 }

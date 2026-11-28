@@ -26,6 +26,9 @@ pub enum Step {
     },
     /// The size of each model's context window, in tokens, by the model's name.
     Windows(Vec<(String, u64)>),
+    /// Claude Code compacted the conversation, which now fills `used` tokens of the context window of the model
+    /// Claude last ran on.
+    Compacted(u64),
     Start {
         key: Key,
         kind: ItemKind,
@@ -659,8 +662,8 @@ impl Translator {
     }
 
     /// What `message` says of how full the context window is, as T3 Code reads it: a reply of Claude's own, not a
-    /// subagent's nor one Claude Code makes up, used what its request read and wrote, and a result says the size of
-    /// each model's window.
+    /// subagent's nor one Claude Code makes up, used what its request read and wrote, a compaction leaves what it
+    /// says it kept, and a result says the size of each model's window.
     fn measure(&self, message: &Message, steps: &mut Vec<Step>) {
         match message {
             Message::Assistant {
@@ -671,6 +674,11 @@ impl Translator {
                 if used.input > 0 {
                     steps.push(Step::Used { model: model.clone(), used: used.input + used.output });
                 }
+            }
+            Message::System {
+                subtype, compact_metadata: Some(CompactMetadata { post_tokens: Some(used) }), ..
+            } if subtype == "compact_boundary" && *used > 0 => {
+                steps.push(Step::Compacted(*used));
             }
             Message::Result { model_usage: Some(models), .. } => {
                 let windows = models.iter().filter_map(|(model, usage)| Some((model.clone(), usage.context_window?)));
@@ -731,16 +739,18 @@ impl Translator {
                     model: model.and_then(Setting::new),
                     mode: permission_mode.clone().map(mode_words).and_then(Setting::new),
                     runtime_mode: permission_mode.as_deref().and_then(super::runtime_mode),
+                    plan: permission_mode.as_deref() == Some(super::PLAN),
                 };
                 if said != Settings::default() {
                     let mode = said.mode.as_ref().and(permission_mode);
                     steps.push(Step::Settings { said, mode });
                 }
             }
-            // As when Claude leaves plan mode in the middle of a turn.
+            // As when Claude enters or leaves plan mode in the middle of a turn.
             Message::System { subtype, permission_mode: Some(mode), .. } if subtype == "status" => {
                 if let Some(words) = Setting::new(mode_words(mode.clone())) {
-                    let said = Settings { model: None, mode: Some(words), runtime_mode: super::runtime_mode(&mode) };
+                    let (runtime_mode, plan) = (super::runtime_mode(&mode), mode == super::PLAN);
+                    let said = Settings { model: None, mode: Some(words), runtime_mode, plan };
                     steps.push(Step::Settings { said, mode: Some(mode) });
                 }
             }
@@ -999,6 +1009,9 @@ enum Message {
         permission_mode: Option<String>,
         #[serde(default, deserialize_with = "lenient")]
         tasks: Option<Vec<Task>>,
+        /// What a compaction came to, which `compact_boundary` gives.
+        #[serde(default, deserialize_with = "lenient")]
+        compact_metadata: Option<CompactMetadata>,
     },
     /// Claude Code's word, which it sends as the limits on a claude.ai plan change, of one of their windows.
     RateLimitEvent {
@@ -1405,6 +1418,13 @@ impl Usage {
     }
 }
 
+/// What a compaction says it came to: how many tokens the conversation it kept takes.
+#[derive(Deserialize)]
+struct CompactMetadata {
+    #[serde(default, deserialize_with = "lenient")]
+    post_tokens: Option<u64>,
+}
+
 /// What a result says of a model the turn ran on.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1805,6 +1825,7 @@ mod tests {
                 Some("bypass permissions") => Some(RuntimeMode::FullAccess),
                 _ => None,
             },
+            plan: mode == Some("plan"),
         };
         let steps: Vec<_> = steps
             .into_iter()

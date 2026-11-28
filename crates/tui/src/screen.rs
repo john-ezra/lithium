@@ -1430,10 +1430,11 @@ impl Screen {
                         // A message sent in the mode the thread runs in goes to the program's session as it is, which
                         // the program may have moved into another mode by itself.
                         let held = thread.selection.as_ref().map(|held| (held.mode, held.plan));
-                        if let Some(mode) = thread.settings.runtime_mode
-                            && held == Some((selection.mode, selection.plan))
-                        {
-                            (selection.mode, selection.plan) = (mode, false);
+                        if held == Some((selection.mode, selection.plan)) {
+                            match (thread.settings.runtime_mode, thread.settings.plan) {
+                                (Some(mode), _) => (selection.mode, selection.plan) = (mode, false),
+                                (None, plan) => selection.plan |= plan,
+                            }
                         }
                         chosen(selection, thread.settings.model.as_deref())
                     }
@@ -4631,7 +4632,12 @@ mod tests {
     }
 
     fn claude_settings() -> Settings {
-        Settings { model: Setting::new("claude-fable-5-2"), mode: Setting::new("accept edits"), runtime_mode: None }
+        Settings {
+            model: Setting::new("claude-fable-5-2"),
+            mode: Setting::new("accept edits"),
+            runtime_mode: None,
+            plan: false,
+        }
     }
 
     const WEEK: u32 = 7 * 24 * 60;
@@ -4695,6 +4701,7 @@ mod tests {
             model: Setting::new("claude-fable-5-2"),
             mode: Setting::new(words),
             runtime_mode: Some(mode),
+            plan: false,
         };
         let supervised = Selection { mode: RuntimeMode::ApprovalRequired, ..Selection::default() };
         let thread = in_session(said("default", RuntimeMode::ApprovalRequired), Limits::NotYetKnown);

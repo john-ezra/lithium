@@ -1895,6 +1895,7 @@ async fn a_recorded_turn_says_what_claude_runs_on_and_how_much_of_the_plan_is_us
         model: Setting::new("claude-fable-5-2"),
         mode: Setting::new("default"),
         runtime_mode: Some(RuntimeMode::ApprovalRequired),
+        plan: false,
     };
     assert_eq!(thread.settings, settings);
     let Limits::Heard { windows } = &thread.limits else { panic!("no limits heard: {:?}", thread.limits) };
