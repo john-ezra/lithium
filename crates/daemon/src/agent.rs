@@ -5,8 +5,8 @@ use crate::attachments::Attached;
 use crate::store::Store;
 use crate::thread::Record;
 use nullcode_protocol::{
-    Answer, Attachment, CommandList, ItemId, ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, Takes,
-    ThreadEvent, ThreadId, WaitingMessage,
+    Answer, Attachment, Command, CommandList, Input, ItemId, ItemKind, Limit, ModelList, Question, Reply, Selection,
+    Settings, Takes, ThreadEvent, ThreadId, WaitingMessage,
 };
 use std::any::Any;
 use std::future::Future;
@@ -78,6 +78,12 @@ pub type ListFuture = Pin<Box<dyn Future<Output = ModelList> + Send>>;
 pub type Commander = Arc<dyn Fn(&Path) -> CommandsFuture + Send + Sync>;
 
 pub type CommandsFuture = Pin<Box<dyn Future<Output = CommandList> + Send>>;
+
+/// The provider's `/compact`, in T3 Code's own words for it, which it offers first for each provider that compacts.
+pub(crate) fn compact() -> Command {
+    let description = "Summarize the conversation and reduce context usage".to_owned();
+    Command { name: "compact".to_owned(), description: Some(description), hint: None }
+}
 
 /// What opened a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +210,18 @@ pub(crate) enum Ending {
     Interrupted(String),
 }
 
+/// What a tool call was asked to do, as an agent gives it to [`Turn::give_input`], in the form T3 Code keeps for each
+/// kind of call, which [`Input`] describes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Given {
+    /// A command line, whole.
+    Command(String),
+    /// The paths of the files an edit changes.
+    Edit(Vec<String>),
+    /// Any other tool's input, as the JSON text its provider gave.
+    Tool(String),
+}
+
 /// An item the agent has started and not yet completed.
 #[must_use = "an item stays open until it is completed"]
 pub struct OpenItem(ItemId);
@@ -289,10 +307,9 @@ impl Turn {
     /// after the user interrupted the turn is never answered, and ends at once.
     pub async fn ask(&mut self, text: &str, call: Option<&OpenItem>, input: Option<&str>, takes: Takes) -> OpenItem {
         let input = match input {
-            Some(input) => Some(self.kept("text/plain", input.as_bytes().to_vec()).await.unwrap_or_else(|error| {
-                let missing = format!("The daemon could not keep the input this would run with: {error}");
-                Attachment::Inline { media_type: "text/plain".to_owned(), text: missing }
-            })),
+            Some(input) => {
+                Some(self.kept_or_why("text/plain", input.to_owned(), "the input this would run with").await)
+            }
             None => None,
         };
         self.record.take_up();
@@ -363,6 +380,27 @@ impl Turn {
         let attachment = self.kept(media_type, content).await?;
         self.record.publish(ThreadEvent::AttachmentAdded { item: item.0, attachment });
         Ok(())
+    }
+
+    /// Says what the tool call `item` was asked to do, whole, in place of anything said of it before. Its command line
+    /// or input is kept as [`Self::attach`] keeps content, or else, if it cannot be, the call says why in its place.
+    pub async fn give_input(&mut self, item: &OpenItem, given: Given) {
+        const WHAT: &str = "the input this call was given";
+        let input = match given {
+            Given::Command(command) => Input::Command { command: self.kept_or_why("text/plain", command, WHAT).await },
+            Given::Edit(paths) => Input::Edit { paths },
+            Given::Tool(input) => Input::Tool { input: self.kept_or_why("application/json", input, WHAT).await },
+        };
+        self.record.publish(ThreadEvent::InputGiven { item: item.0, input });
+    }
+
+    /// `text`, whose media type is `media_type`, as the daemon keeps it, or else, in its place, why the daemon could
+    /// not keep `what` it is, which short text in the conversation cannot fail to be kept as.
+    async fn kept_or_why(&self, media_type: &str, text: String, what: &str) -> Attachment {
+        self.kept(media_type, text.into_bytes()).await.unwrap_or_else(|error| {
+            let missing = format!("The daemon could not keep {what}: {error}");
+            Attachment::Inline { media_type: "text/plain".to_owned(), text: missing }
+        })
     }
 
     /// `content`, whose media type is `media_type`, as the daemon keeps it, which [`Self::attach`] describes.

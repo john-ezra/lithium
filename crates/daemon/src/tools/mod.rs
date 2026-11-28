@@ -19,7 +19,9 @@ mod bridge;
 mod capabilities;
 mod delegate;
 mod issues;
+mod links;
 mod mcp;
+mod pull_requests;
 mod send;
 
 pub use bridge::bridge;

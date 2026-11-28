@@ -204,6 +204,18 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         }
                         continue;
                     }
+                    ClientMessage::Seen { thread: id, turn } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.seen(turn);
+                        }
+                        continue;
+                    }
+                    ClientMessage::MarkUnread { thread: id } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.mark_unread();
+                        }
+                        continue;
+                    }
                     ClientMessage::Worktree { thread } => {
                         let (removable, outbox) = (daemon.removable(thread), outbox.clone());
                         reading.spawn(async move {
@@ -241,6 +253,17 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                                 Err(reason) => DaemonMessage::Refused { reason },
                             }
                         }));
+                        continue;
+                    }
+                    ClientMessage::Organize { thread: id, change } => {
+                        let organized = daemon.thread(id).map_or_else(|| Err(no_such_thread(id)), |thread| {
+                            thread.organize(change)
+                        });
+                        let answer = match organized {
+                            Ok(()) => DaemonMessage::Organized { thread: id },
+                            Err(reason) => DaemonMessage::Refused { reason },
+                        };
+                        writer.send(&answer).await?;
                         continue;
                     }
                     ClientMessage::Look { thread: id } => {
@@ -376,6 +399,15 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         tokio::spawn(async move {
                             let answer = crate::linear::answer(daemon, ask).await;
                             let _ = outbox.send(DaemonMessage::Linear { request, answer }).await;
+                        });
+                        continue;
+                    }
+                    ClientMessage::Search { query, request } => {
+                        let (found, outbox) = (daemon.search(query), outbox.clone());
+                        reading.spawn(async move {
+                            let found = found.await;
+                            let (threads, messages) = (found.threads, found.messages);
+                            let _ = outbox.send(DaemonMessage::Found { request, threads, messages }).await;
                         });
                         continue;
                     }

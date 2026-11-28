@@ -3,7 +3,7 @@
 
 use super::issues;
 use crate::daemon::{Daemon, no_such_thread};
-use nullcode_protocol::{IssueLink, IssueListState, LinearAnswer, LinearAsk, LinkSource, TeamIssues};
+use nullcode_protocol::{IssueLink, IssueLinkSource, IssueListState, LinearAnswer, LinearAsk, TeamIssues};
 use std::sync::Arc;
 
 /// How many issues of each team a listing holds, as T3 Code's issues page reads them.
@@ -73,7 +73,7 @@ pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> LinearAnswer 
                 team,
                 key: issue.key.clone(),
                 url: issue.url,
-                source: LinkSource::Manual,
+                source: IssueLinkSource::Manual,
                 linked_at: crate::projects::now(),
                 display_key: issue.key,
                 title: issue.title,

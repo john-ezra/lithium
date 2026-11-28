@@ -11,7 +11,7 @@ use super::Caller;
 use super::mcp::{Calling, Failure, Tool};
 use crate::linear::issues::{self, HOST, TRACKER};
 use crate::linear::{Connected, Linear, Reason, Refusal};
-use nullcode_protocol::{IssueLink, LinkSource, ProjectId, ThreadId};
+use nullcode_protocol::{IssueLink, IssueLinkSource, ProjectId, ThreadId};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -573,7 +573,7 @@ fn link(caller: Caller, arguments: Map<String, Value>) -> Calling {
             team: target.team.clone(),
             key: target.key.clone(),
             url: url.clone(),
-            source: LinkSource::Agent,
+            source: IssueLinkSource::Agent,
             linked_at: crate::projects::now(),
             display_key: text("identifier"),
             title: text("title"),
@@ -619,7 +619,7 @@ fn list_thread(caller: Caller, arguments: Map<String, Value>) -> Calling {
                     "scope": link.team,
                     "key": link.key,
                     "url": link.url,
-                    "source": match link.source { LinkSource::Manual => "manual", LinkSource::Agent => "agent" },
+                    "source": match link.source { IssueLinkSource::Manual => "manual", IssueLinkSource::Agent => "agent" },
                     "displayKey": link.display_key,
                     "title": link.title,
                 })

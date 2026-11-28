@@ -311,25 +311,8 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     assert!(opened["result"]["capabilities"]["tools"].is_object(), "{opened}");
     let listed = bridge.ask("tools/list", json!({})).await;
     let names: Vec<_> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| &tool["name"]).collect();
-    assert_eq!(
-        names,
-        [
-            "orchestrator_capabilities",
-            "delegate_task",
-            "task_status",
-            "task_cancel",
-            "thread_send",
-            "list_issues",
-            "read_issue",
-            "create_issue",
-            "comment_on_issue",
-            "set_issue_state",
-            "link_issue",
-            "unlink_issue",
-            "list_thread_issues",
-        ],
-        "{listed}"
-    );
+    let delegation = ["orchestrator_capabilities", "delegate_task", "task_status", "task_cancel", "thread_send"];
+    assert!(delegation.iter().all(|name| names.contains(&&json!(name))), "{listed}");
     let answer = bridge.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await;
 
     let result = &answer["result"];

@@ -115,7 +115,7 @@ pub struct IssueLink {
     pub team: String,
     pub key: String,
     pub url: String,
-    pub source: LinkSource,
+    pub source: IssueLinkSource,
     /// When it was linked, in milliseconds since the Unix epoch.
     pub linked_at: u64,
     pub display_key: String,
@@ -132,7 +132,7 @@ impl IssueLink {
 /// Who made a link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LinkSource {
+pub enum IssueLinkSource {
     Manual,
     Agent,
 }
