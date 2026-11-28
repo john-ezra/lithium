@@ -1,6 +1,8 @@
 //! An account's launch arguments, as the SDK's options carry them to `claude`, as T3 Code carries them.
 
+use crate::accounts::from_home;
 use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
 
 /// The flag whose value is the next word, even one that begins with `--`, as `claude` reads it.
 const TAKING_ANY_VALUE: &[&str] = &["append-system-prompt"];
@@ -37,6 +39,74 @@ pub(super) fn add(options: &mut Value, arguments: &[String]) {
     if !extra.is_empty() {
         options["extraArgs"] = Value::Object(extra);
     }
+}
+
+/// The settings the account's `--settings` in `arguments` gives, as T3 Code reads them to merge beneath its own where
+/// it runs `claude` itself: those a value beginning with a brace holds, and those of the file any other value names,
+/// from `folder` where the name is relative; or `None` where it gives none. The error says, for the user, why they
+/// cannot be read.
+pub(crate) fn settings(arguments: &[String], folder: &Path) -> Result<Option<Map<String, Value>>, String> {
+    let Some(value) = flags(arguments).remove("settings") else { return Ok(None) };
+    let value = value.as_str().unwrap_or_default().trim();
+    let unreadable = |at: Option<&Path>| {
+        let at = at.map(|path| format!(" at {}", path.display())).unwrap_or_default();
+        format!(
+            "Claude could not read the --settings launch argument{at} as a JSON object. Fix it in the Claude launch \
+             arguments, then send the message again."
+        )
+    };
+    // `claude` takes a value for JSON only where it ends in a brace too, but one that did not would then be named as
+    // a file in what is said, credentials and all.
+    if value.is_empty() || value.starts_with('{') {
+        return object(value).map(Some).ok_or_else(|| unreadable(None));
+    }
+    let named = match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(from_home(value, Path::new(&home))),
+        None => PathBuf::from(value),
+    };
+    let path = folder.join(named);
+    let text = std::fs::read_to_string(&path).map_err(|_| unreadable(Some(&path)))?;
+    object(&text).map(Some).ok_or_else(|| unreadable(Some(&path)))
+}
+
+/// The object `text` holds, as T3 Code reads settings: as JSON, but that comments and trailing commas are passed over.
+fn object(text: &str) -> Option<Map<String, Value>> {
+    let uncommented = outside_strings(text, |rest| {
+        if let Some(comment) = rest.strip_prefix("//") {
+            return Some((" ", 2 + comment.find(['\n', '\r']).unwrap_or(comment.len())));
+        }
+        let end = rest.strip_prefix("/*")?.find("*/")?;
+        Some((" ", 2 + end + 2))
+    });
+    let plain = outside_strings(&uncommented, |rest| {
+        let after = rest.strip_prefix(',')?;
+        after.trim_start().starts_with(['}', ']']).then_some(("", 1))
+    });
+    serde_json::from_str(&plain).ok()
+}
+
+/// `text` with what `replaced` gives put in place outside its strings: given the text from a point on, what to put
+/// there and how many bytes it takes the place of, or `None` to keep the character there.
+fn outside_strings(text: &str, replaced: impl Fn(&str) -> Option<(&'static str, usize)>) -> String {
+    let (mut kept, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some(c) = rest.chars().next() {
+        let (by, taken) = match c {
+            '"' => {
+                let mut escaped = false;
+                let end = rest[1..].find(|c| {
+                    let closing = c == '"' && !escaped;
+                    escaped = c == '\\' && !escaped;
+                    closing
+                });
+                let end = end.map_or(rest.len(), |end| end + 2);
+                (&rest[..end], end)
+            }
+            _ => replaced(rest).unwrap_or((&rest[..c.len_utf8()], c.len_utf8())),
+        };
+        kept.push_str(by);
+        rest = &rest[taken..];
+    }
+    kept
 }
 
 /// Each flag of `words` and its value, if it has one, the last given of a flag kept, as T3 Code reads them: a flag

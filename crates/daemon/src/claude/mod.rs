@@ -4,7 +4,7 @@
 
 mod attach;
 mod commands;
-mod launch;
+pub(crate) mod launch;
 mod options;
 mod translate;
 
