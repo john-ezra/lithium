@@ -182,6 +182,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         .listing_commands("codex", commanders.1)
         .listing_commands("antigravity", commanders.2)
         .telling_commands("antigravity", changed)
+        .listing_live("antigravity")
 }
 
 #[cfg(test)]

@@ -116,7 +116,11 @@ fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let claude = Claude::spawning(stand_in(STAND_IN, path), [path_variable()], None).offering(bridge);
     let registered = claude.clone();
     let listed: nullcoded::Lister = Arc::new(|| {
-        Box::pin(std::future::ready(ModelList::Listed { models: Vec::new(), options: Default::default() }))
+        Box::pin(std::future::ready(ModelList::Listed {
+            models: Vec::new(),
+            options: Default::default(),
+            default: None,
+        }))
     });
     let agents = agents
         .register_choosing("claude", move |folder, kept| Box::new(registered.agent(folder, kept)), listed)
@@ -597,6 +601,63 @@ async fn a_child_asked_for_in_a_broader_mode_than_its_parents_is_refused() {
     client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
     assert_eq!(thread.tasks.len(), 1, "the refused child was started: {:?}", thread.tasks);
     interrupt(&mut client, &mut thread).await;
+}
+
+/// A thread an agent launches on another agent answers the message it was launched with, as a run the agent can wait
+/// on, and its reply is what reading the thread gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_an_agent_launches_answers_its_message_and_is_waited_on_and_read() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let mut call = async |name: &str, arguments: Value| {
+        let answer = bridge.ask("tools/call", json!({"name": name, "arguments": arguments})).await;
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        answer["result"]["structuredContent"].clone()
+    };
+
+    let model = json!({"instanceId": "test", "model": "test"});
+    let launched = call("thread_launch", json!({"modelSelection": model, "message": "Say hello."})).await;
+    let launched_id = launched["threadId"].clone();
+    let waited = call("thread_wait", json!({"threadId": launched_id, "runId": launched["runId"]})).await;
+    let read = call("thread_read", json!({"threadId": launched_id, "maxCharsPerItem": 20_000})).await;
+    interrupt(&mut client, &mut thread).await;
+
+    assert_ne!(launched_id, thread.id.0, "{launched}");
+    assert_eq!(waited["status"], "completed", "{waited}");
+    assert_eq!(waited["timedOut"], false, "{waited}");
+    let items = read["items"].as_array().unwrap();
+    let said: Vec<_> = items.iter().map(|item| (item["type"].as_str(), item["text"].as_str())).collect();
+    assert_eq!(said, [(Some("user_message"), Some("Say hello.")), (Some("assistant_message"), Some(REPLY))]);
+    assert_eq!(items[1]["runId"], launched["runId"], "{read}");
+}
+
+/// Messages an agent reorders in a thread's queue are given to its agent in their new order.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_messages_an_agent_reorders_are_sent_in_their_new_order() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some() && !thread.items.is_empty()).await;
+    for text in ["A", "B", "C"] {
+        send(&mut client, &thread, text).await;
+    }
+    client.follow_until(&mut thread, |thread| thread.waiting.len() == 3).await;
+    let queued: Vec<u64> = thread.waiting.iter().map(|message| message.id.0).collect();
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    for (moved, before) in [(queued[2], json!(queued[0])), (queued[0], Value::Null)] {
+        let arguments = json!({"action": "reorder", "queuedRunId": moved, "beforeRunId": before});
+        let answer = bridge.ask("tools/call", json!({"name": "queue", "arguments": arguments})).await;
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+    }
+    interrupt(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, |thread| thread.waiting.is_empty() && thread.running_turn.is_none()).await;
+
+    let sent = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage).map(|item| item.text.as_str());
+    assert_eq!(sent.collect::<Vec<_>>(), [HOLD, "C", "B", "A"]);
 }
 
 /// A daemon stopped while a child runs comes back with the child's turn failed, as every such turn is, and so its

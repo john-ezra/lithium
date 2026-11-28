@@ -5,8 +5,8 @@ use crate::attachments::Attached;
 use crate::store::Store;
 use crate::thread::Record;
 use nullcode_protocol::{
-    Answer, Attachment, Command, CommandList, Input, ItemId, ItemKind, Limit, ModelList, Question, Reply, Selection,
-    Settings, Takes, ThreadEvent, ThreadId, WaitingMessage,
+    Answer, Attachment, Command, CommandList, Context, Input, ItemId, ItemKind, Limit, ModelList, Question, Reply,
+    Selection, Settings, Takes, ThreadEvent, ThreadId, WaitingMessage,
 };
 use std::any::Any;
 use std::future::Future;
@@ -485,6 +485,12 @@ impl Turn {
     /// them. The daemon keeps them only while it runs.
     pub fn limits(&mut self, limits: Vec<Limit>) {
         self.account.hear(limits);
+    }
+
+    /// The agent's program says how full its model's context window is now, which every client of the thread is told
+    /// and the daemon keeps only while it runs.
+    pub fn context(&mut self, context: Context) {
+        self.record.show_context(context);
     }
 
     pub fn complete(&mut self, OpenItem(item): OpenItem) {

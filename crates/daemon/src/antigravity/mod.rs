@@ -32,7 +32,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tokio::process::Command;
 use tokio::sync::broadcast;
-use translate::{Configurable, Key, Step, Translator};
+use translate::{Configurable, Key, Levels, Step, Translator};
 
 /// Starts an `agy acp`, or a stand-in for one, for a thread whose folder is given, holding what it is handed for as
 /// long as it runs.
@@ -50,6 +50,8 @@ pub struct Antigravity {
     /// The models the last session opened offered, which are the user's choice of models: none is listed before a
     /// session has opened, since `agy` is started only for a thread.
     models: Arc<Mutex<Vec<Model>>>,
+    /// The thinking each model offered when a session ran on it.
+    levels: Levels,
     offered: Arc<Mutex<Offered>>,
 }
 
@@ -99,6 +101,7 @@ impl Antigravity {
             groups: Groups::default(),
             bridge: None,
             models: Arc::default(),
+            levels: Levels::default(),
             offered: Arc::default(),
         }
     }
@@ -119,7 +122,8 @@ impl Antigravity {
                 })
             }
         };
-        Self { launch: Arc::new(launch), groups, bridge: None, models: Arc::default(), offered: Arc::default() }
+        let (models, levels, offered) = (Arc::default(), Levels::default(), Arc::default());
+        Self { launch: Arc::new(launch), groups, bridge: None, models, levels, offered }
     }
 
     /// Offers Antigravity the daemon's tools, through `bridge`, which each session an `agy` opens, resumes, or loads
@@ -130,14 +134,19 @@ impl Antigravity {
         Self { bridge: Some(bridge), ..self }
     }
 
-    /// How Antigravity lists the models it offers: as the last session opened offered them.
+    /// How Antigravity lists the models it offers: as the last session opened offered them, each with the thinking
+    /// it offered when a session ran on it, as T3 Code shows a model's levels once a session has said them.
     pub fn lister(&self) -> Lister {
-        let models = Arc::clone(&self.models);
+        let (models, levels) = (Arc::clone(&self.models), Arc::clone(&self.levels));
         Arc::new(move || {
             let models = models.lock().expect("the models are consistent").clone();
+            let levels = levels.lock().expect("the levels are consistent");
+            let options: BTreeMap<_, _> = (models.iter())
+                .filter_map(|model| Some((model.id.clone(), vec![levels.get(&model.id)?.clone()?])))
+                .collect();
             let listed = match models.is_empty() {
                 true => ModelList::Unavailable { reason: NOT_YET_LISTED.to_owned() },
-                false => ModelList::Listed { models, options: BTreeMap::new() },
+                false => ModelList::Listed { models, options, default: None },
             };
             Box::pin(std::future::ready(listed))
         })
@@ -335,8 +344,9 @@ impl Connection {
         }
     }
 
-    /// Sets the session to run on `selection`, as T3 Code sets it: its mode, as [`translate::mode_for`] says, and the
-    /// model, if one is chosen. Each is set only where the session runs on something else. The thread then runs on
+    /// Sets the session to run on `selection`, as T3 Code sets it: its mode, as [`translate::mode_for`] says, the
+    /// model, if one is chosen, and then its thinking, if one is chosen that the model offers. Each is set only where
+    /// the session runs on something else. The thread then runs on
     /// what Antigravity last said the session runs on, which may have changed between turns.
     async fn choose(&mut self, selection: &Selection, turn: &mut Turn) -> Result<(), Unanswered> {
         let mode = translate::mode_for(selection, &self.config.modes);
@@ -363,6 +373,24 @@ impl Connection {
             let answered = self.call("session/set_config_option", set, turn).await?;
             self.config.model = Some(id.clone());
             self.config.hear_answer(&answered);
+        }
+        // As T3 Code sets an option chosen beside the model: only one the session offers now, at a value it offers,
+        // and a value Antigravity refuses as invalid is passed over, leaving the session at its own.
+        let thinking = self.config.thinking.as_ref().and_then(|thinking| {
+            let chosen = selection.options.get(&thinking.option.id)?;
+            let offered = thinking.option.values.iter().any(|value| value.id == chosen.id);
+            (offered && thinking.current.as_ref() != Some(&chosen.id))
+                .then(|| (thinking.option.id.clone(), chosen.id.clone()))
+        });
+        if let Some((option, level)) = thinking {
+            let set = SetSessionConfigOptionRequest::new(self.session.clone(), option, level.as_str());
+            match self.call("session/set_config_option", set, turn).await {
+                Ok(answered) => self.config.hear_answer(&answered),
+                Err(Unanswered::Refused(Refusal { code: ErrorCode::InvalidParams, .. })) => {
+                    eprintln!("nullcoded: Antigravity refused the thinking level chosen, and runs at its own");
+                }
+                Err(unanswered) => return Err(unanswered),
+            }
         }
         turn.settings(self.config.settings());
         Ok(())
@@ -481,7 +509,7 @@ impl AntigravityAgent {
             adapter,
             calls: Calls::default(),
             session: String::new(),
-            config: Configurable::default(),
+            config: Configurable::observing(Arc::clone(&self.antigravity.levels)),
             prompts: attach::Prompts::default(),
             steers: false,
             folder: self.folder.clone(),
@@ -776,6 +804,7 @@ async fn apply(steps: Vec<Step>, turn: &mut Turn, items: &mut HashMap<Key, OpenI
                 }
             }
             Step::Skipped(what) => eprintln!("nullcoded: skipped {what} from Antigravity"),
+            Step::Context(context) => turn.context(context),
         }
     }
 }

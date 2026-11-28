@@ -8,8 +8,8 @@ use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking
 use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits, Model, Request,
-    RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread,
+    Answer, Attachment, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits, Model,
+    OptionValue, Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread,
 };
 use nullcoded::{Adapter, Agents, Antigravity};
 use serde_json::{Value, json};
@@ -272,7 +272,7 @@ fn a_session_resumes_in_a_new_agy_after_the_daemon_restarts_and_its_history_is_n
     let running = Run::start(&path, agents(&antigravity));
     let thread = running.block_on(converse(&path.0, &prompts[..1]));
     running.stop();
-    let settings = Settings { model: Setting::new("gemini-4-neon"), mode: Setting::new("default") };
+    let settings = Settings { model: Setting::new("gemini-4-neon"), mode: Setting::new("default"), runtime_mode: None };
     assert_eq!((&thread.settings, &thread.limits), (&settings, &Limits::NoSource));
     let (antigravity, given) = scripted(vec![second]);
     let running = Run::start(&path, agents(&antigravity));
@@ -811,10 +811,10 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
     assert_eq!(sent[4], json!({"jsonrpc": "2.0", "id": 4, "result": {"outcome": {"outcome": "cancelled"}}}));
 }
 
-/// The model and mode a message is sent on are set on the session before the prompt, by the session's own options
-/// for them, as T3 Code sets them.
+/// The model, mode, and thinking level a message is sent on are set on the session before the prompt, by the
+/// session's own options for them, as T3 Code sets them.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_model_and_mode_a_message_is_sent_on_are_set_on_the_session_before_its_prompt() {
+async fn the_model_mode_and_thinking_a_message_is_sent_on_are_set_on_the_session_before_its_prompt() {
     let choices =
         |values: &[&str]| values.iter().map(|value| json!({"value": value, "name": value})).collect::<Vec<_>>();
     let options = json!([
@@ -822,12 +822,15 @@ async fn the_model_and_mode_a_message_is_sent_on_are_set_on_the_session_before_i
             "options": choices(&["gemini-a", "gemini-b"])},
         {"id": "mode", "category": "mode", "type": "select", "currentValue": "default",
             "options": choices(&["default", "accept-edits", "auto", "plan"])},
+        {"id": "thinking", "category": "thought_level", "type": "select", "currentValue": "low",
+            "options": choices(&["low", "high"])},
     ]);
     let process = [
         vec![Step::Take, Step::Write(initialized(1)), Step::Take],
         vec![Step::Write(answer(1, json!({"sessionId": SESSION, "configOptions": options})))],
         vec![Step::Take, Step::Write(answer(2, json!({}))), Step::Take, Step::Write(answer(3, json!({})))],
-        turn(4, "Planned"),
+        vec![Step::Take, Step::Write(answer(4, json!({})))],
+        turn(5, "Planned"),
     ]
     .concat();
     let (antigravity, given) = scripted(vec![process]);
@@ -836,8 +839,10 @@ async fn the_model_and_mode_a_message_is_sent_on_are_set_on_the_session_before_i
     let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
 
     let model = Model { id: "gemini-b".to_owned(), name: "gemini-b".to_owned(), description: String::new() };
-    let selection =
-        Selection { model: Some(model), mode: RuntimeMode::ApprovalRequired, plan: true, ..Selection::default() };
+    let high =
+        OptionValue { id: "high".to_owned(), label: "high".to_owned(), description: String::new(), default: false };
+    let options = Options::from([("thinking".to_owned(), high)]);
+    let selection = Selection { model: Some(model), mode: RuntimeMode::ApprovalRequired, plan: true, options };
     client.exchange_on(&mut thread, "Plan it", Some(selection)).await;
 
     let sent = sent(&given, 0);
@@ -852,7 +857,9 @@ async fn the_model_and_mode_a_message_is_sent_on_are_set_on_the_session_before_i
             ),
         ]
     );
-    assert_eq!(sent[4]["method"], "session/prompt");
+    let thinking = json!({"sessionId": SESSION, "configId": "thinking", "value": "high"});
+    assert_eq!(set(&sent[4]), (json!("session/set_config_option"), thinking));
+    assert_eq!(sent[5]["method"], "session/prompt");
 }
 
 /// The thread runs on what Antigravity confirms the session was set to for a message, not on what the session opened
@@ -887,7 +894,10 @@ async fn a_thread_runs_on_what_antigravity_confirms_for_its_message() {
         Selection { model: Some(model), mode: RuntimeMode::ApprovalRequired, plan: true, ..Selection::default() };
     client.exchange_on(&mut thread, "Plan it", Some(selection)).await;
 
-    assert_eq!(thread.settings, Settings { model: Setting::new("gemini-b"), mode: Setting::new("plan") });
+    assert_eq!(
+        thread.settings,
+        Settings { model: Setting::new("gemini-b"), mode: Setting::new("plan"), runtime_mode: None }
+    );
 }
 
 /// In Full access, where a new thread starts, a call `agy` asks permission for is allowed once without asking the

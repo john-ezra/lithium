@@ -8,7 +8,7 @@
 //! alone, `{"code":...,"message":...}`. A call of a tool that acts is refused so, with [`NOT_ACTIVE`], unless its
 //! thread runs a turn as it starts; a tool that only reads may be called at any time.
 
-use super::{Caller, capabilities, delegate, links, pull_requests, send, watching};
+use super::{Caller, capabilities, delegate, launch, links, pull_requests, queue, send, threads, watching};
 use crate::jsonrpc::{self, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -37,11 +37,20 @@ pub(super) struct Tool {
     pub description: &'static str,
     /// The JSON Schema of its arguments.
     pub input: fn() -> Value,
-    /// Whether it changes nothing, so that a program may call it as freely as it reads, and at any time.
-    pub read_only: bool,
+    pub access: Access,
     /// Whether it reaches beyond Null Code, as a pull request's tools reach GitHub.
     pub open_world: bool,
     pub call: fn(Caller, Map<String, Value>) -> Calling,
+}
+
+/// Whether a tool acts, and so is answered only within a turn of the calling thread.
+pub(super) enum Access {
+    /// It changes nothing, so that a program may call it as freely as it reads, and at any time.
+    Reads,
+    Acts,
+    /// It acts for the calls of which this says so, and else only reads, as T3 Code's tools whose actions read or
+    /// write are taken.
+    ActsWhen(fn(&Map<String, Value>) -> bool),
 }
 
 /// What a call comes to: what the tool says, or how it failed.
@@ -75,6 +84,13 @@ const TOOLS: &[Tool] = &[
     pull_requests::MERGE,
     pull_requests::LOGS,
     pull_requests::RERUN,
+    launch::TOOL,
+    threads::LIST,
+    threads::READ,
+    threads::WAIT_TOOL,
+    threads::INTERRUPT,
+    queue::QUEUE,
+    queue::PENDING_REQUEST,
 ];
 
 /// The tools served to a thread that was not delegated, after the others, as a child's parent owns its pull requests.
@@ -174,14 +190,19 @@ fn listed(tool: &Tool) -> Value {
         "title": tool.title,
         "description": tool.description,
         "inputSchema": (tool.input)(),
-        "annotations": {"readOnlyHint": tool.read_only, "openWorldHint": tool.open_world},
+        "annotations": {"readOnlyHint": matches!(tool.access, Access::Reads), "openWorldHint": tool.open_world},
     })
 }
 
 /// The answer to the call `id` of `tool` from `caller` with `arguments`, once the tool has answered: refused if the
 /// tool acts and the caller's thread runs no turn as it starts.
 pub(super) async fn call(caller: Caller, id: Id, tool: &'static Tool, arguments: Map<String, Value>) -> Value {
-    let active = tool.read_only || caller.daemon.thread(caller.thread).is_some_and(|thread| thread.turn_running());
+    let acts = match tool.access {
+        Access::Reads => false,
+        Access::Acts => true,
+        Access::ActsWhen(acts) => acts(&arguments),
+    };
+    let active = !acts || caller.daemon.thread(caller.thread).is_some_and(|thread| thread.turn_running());
     let outcome = match active {
         true => (tool.call)(caller, arguments).await,
         false => Err(Failure {

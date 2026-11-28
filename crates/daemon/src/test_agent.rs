@@ -38,7 +38,7 @@ impl TestAgent {
         Arc::new(move || {
             let models = vec![model("first"), model("second")];
             let options = BTreeMap::from([("first".to_owned(), vec![effort.clone()])]);
-            Box::pin(std::future::ready(ModelList::Listed { models, options }))
+            Box::pin(std::future::ready(ModelList::Listed { models, options, default: None }))
         })
     }
 }

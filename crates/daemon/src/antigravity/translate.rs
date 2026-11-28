@@ -8,12 +8,15 @@
 
 use super::attach::Prompts;
 use crate::agent::Given;
-use nullcode_protocol::{Command, ItemKind, Model, RuntimeMode, Selection, Setting, Settings};
+use nullcode_protocol::{
+    Command, Context, ItemKind, Model, ModelOption, OptionValue, RuntimeMode, Selection, Setting, Settings,
+};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 /// Names an item of the turn being translated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -50,12 +53,15 @@ pub(crate) enum Step {
     },
     /// Part of a message was passed over: where it was and how it failed, never what it held.
     Skipped(String),
+    /// How full the session's context window is now, as T3 Code reads Antigravity's `usage_update`.
+    Context(Context),
 }
 
 impl Step {
-    /// Whether the step can only come in answer to the message the turn is for.
+    /// Whether the step can only come in answer to the message the turn is for. How full the window is says nothing
+    /// of which prompt Antigravity answers.
     pub(crate) fn answers(&self) -> bool {
-        !matches!(self, Step::Skipped(_))
+        !matches!(self, Step::Skipped(_) | Step::Context(_))
     }
 }
 
@@ -168,8 +174,12 @@ impl Translator {
             | SessionUpdate::AvailableCommandsUpdate
             | SessionUpdate::CurrentModeUpdate
             | SessionUpdate::ConfigOptionUpdate
-            | SessionUpdate::SessionInfoUpdate
-            | SessionUpdate::UsageUpdate => {}
+            | SessionUpdate::SessionInfoUpdate => {}
+            SessionUpdate::UsageUpdate { used, size } => {
+                if let Some(used) = used {
+                    steps.push(Step::Context(Context { used, size: size.filter(|size| *size > 0) }));
+                }
+            }
         }
         steps
     }
@@ -443,9 +453,32 @@ pub(crate) struct Configurable {
     pub model: Option<String>,
     /// The commands the session offers, as Antigravity last said, until they are taken.
     pub commands: Option<Vec<Command>>,
+    /// How hard the model the session runs on thinks, as Antigravity offers it beside the model, if it does.
+    pub thinking: Option<Thinking>,
+    /// The thinking each model offered when a session ran on it, by the model's id, as T3 Code learns them, shared by
+    /// every session of the daemon's Antigravity.
+    pub levels: Levels,
+}
+
+/// The thinking each model offered beside it, by the model's id, as Antigravity's sessions said: each model's option
+/// as the first session on it offered it, its default the level that session ran at, or none for a model that offered
+/// none.
+pub(crate) type Levels = Arc<Mutex<HashMap<String, Option<ModelOption>>>>;
+
+/// The option of a session that sets how hard its model thinks, of the protocol's `thought_level` category.
+#[derive(Clone, Debug)]
+pub(crate) struct Thinking {
+    pub option: ModelOption,
+    /// The level the session runs at.
+    pub current: Option<String>,
 }
 
 impl Configurable {
+    /// Nothing yet said of a session, whose thinking is to be kept in `levels`.
+    pub(crate) fn observing(levels: Levels) -> Self {
+        Self { levels, ..Self::default() }
+    }
+
     /// What the session runs on, in the thread's words: the model, as the value of the option of the model's
     /// category, and the mode, by the name Antigravity gives it, or else, if it gives none or a blank one, its id.
     pub(crate) fn settings(&self) -> Settings {
@@ -453,7 +486,7 @@ impl Configurable {
             let named = self.names.get(mode).and_then(|name| Setting::new(name.to_lowercase()));
             named.or_else(|| Setting::new(mode.clone()))
         });
-        Settings { model: self.model.clone().and_then(Setting::new), mode }
+        Settings { model: self.model.clone().and_then(Setting::new), mode, runtime_mode: None }
     }
 
     /// Takes what `result` says, the result of opening a session or of setting one of its options.
@@ -494,8 +527,9 @@ impl Configurable {
     }
 
     fn hear_options(&mut self, options: Each<ConfigOption>) {
+        let mut thinking = None;
         for option in options.0.into_iter().filter_map(expected) {
-            let ConfigOption { id: Some(id), category: Some(category), current_value, options } = option else {
+            let ConfigOption { id: Some(id), category: Some(category), current_value, options, name } = option else {
                 continue;
             };
             let choices: Vec<Choice> = options
@@ -534,9 +568,43 @@ impl Configurable {
                             .collect();
                     }
                 }
+                "thought_level" if !choices.is_empty() => {
+                    let values = (choices.into_iter())
+                        .map(|Choice { value, name, description }| OptionValue {
+                            label: name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| value.clone()),
+                            default: current_value.as_ref() == Some(&value),
+                            id: value,
+                            description: description.unwrap_or_default(),
+                        })
+                        .collect();
+                    let label = name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| "Thinking".to_owned());
+                    thinking = Some(Thinking { option: ModelOption { id, label, values }, current: current_value });
+                }
                 _ => {}
             }
         }
+        // An update names every option the session has, so one that names no thinking says the model has none.
+        self.thinking = thinking;
+        self.observe();
+    }
+
+    /// Takes the thinking the session's model offers now as what that model offers, keeping as its default the level
+    /// the first session on it ran at, where it is still offered, as T3 Code keeps it.
+    fn observe(&self) {
+        let Some(model) = &self.model else { return };
+        let mut levels = self.levels.lock().expect("the levels are consistent");
+        let offered = self.thinking.as_ref().map(|thinking| thinking.option.clone());
+        let kept = match (levels.get(model), offered) {
+            (Some(Some(before)), Some(mut now)) => {
+                let default = before.values.iter().find(|value| value.default).map(|value| value.id.clone());
+                if let Some(default) = default.filter(|default| now.values.iter().any(|value| value.id == *default)) {
+                    now.values.iter_mut().for_each(|value| value.default = value.id == default);
+                }
+                Some(now)
+            }
+            (_, now) => now,
+        };
+        levels.insert(model.clone(), kept);
     }
 }
 
@@ -668,6 +736,8 @@ struct ConfigOption {
     #[serde(default, deserialize_with = "lenient")]
     id: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     category: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     current_value: Option<String>,
@@ -770,7 +840,12 @@ enum SessionUpdate {
     CurrentModeUpdate,
     ConfigOptionUpdate,
     SessionInfoUpdate,
-    UsageUpdate,
+    UsageUpdate {
+        #[serde(default, deserialize_with = "lenient")]
+        used: Option<u64>,
+        #[serde(default, deserialize_with = "lenient")]
+        size: Option<u64>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -1077,6 +1152,7 @@ mod tests {
         let said = |model: Option<&str>, mode: Option<&str>| Settings {
             model: model.and_then(Setting::new),
             mode: mode.and_then(Setting::new),
+            runtime_mode: None,
         };
         assert_eq!(
             settings,
@@ -1253,7 +1329,8 @@ mod tests {
             media_type: "text/plain".to_owned(),
             content: b"kept".to_vec()
         }));
-        assert_eq!(steps.last(), Some(&Step::Complete { key: Key(1) }));
+        let context = Step::Context(Context { used: 1, size: Some(2) });
+        assert!(steps.ends_with(&[Step::Complete { key: Key(1) }, context]), "{steps:?}");
     }
 
     #[test]

@@ -10,7 +10,9 @@
 //!                        each made a folder's own name
 //! machines/              this machine's key and its pairings with others, which the daemon's pairing keeps
 //! projects.json          the projects, the folders the user added, which the daemon's projects keep
-//! remembered             what the user last sent on each agent, which new threads start on, as JSON, replaced whole
+//! remembered             what the user last sent on each agent, and the agent last sent on, which new threads start
+//!                        on, as JSON, replaced whole
+//! defaults.json          the permission mode new threads start in, replaced whole
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
@@ -61,6 +63,7 @@ struct Inner {
     machines: PathBuf,
     projects: PathBuf,
     remembered: PathBuf,
+    defaults: PathBuf,
     content: Content,
     next_thread: AtomicU64,
     /// Where the highest id given is written, and the highest written there, held while it is written.
@@ -247,10 +250,12 @@ impl Store {
         let machines = private_directory(directory, "machines")?;
         let projects = directory.join("projects.json");
         let (last_thread, remembered) = (directory.join("last-thread"), directory.join("remembered"));
+        let defaults = directory.join("defaults.json");
         // What a daemon that died as it wrote any of them left.
         let _ = std::fs::remove_file(incoming(&projects));
         let _ = std::fs::remove_file(incoming(&last_thread));
         let _ = std::fs::remove_file(incoming(&remembered));
+        let _ = std::fs::remove_file(incoming(&defaults));
         let written = read_last_thread(&last_thread)?;
         let highest = thread_ids(&threads)?.into_iter().rev().find(|id| id.0 <= MAX_ID).map_or(0, |id| id.0);
         let next_thread = highest.max(written) + 1;
@@ -261,6 +266,7 @@ impl Store {
             machines,
             projects,
             remembered,
+            defaults,
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -323,6 +329,11 @@ impl Store {
     /// Where the daemon keeps what it remembers of the user's choices for new threads.
     pub(crate) fn remembered(&self) -> &Path {
         &self.0.remembered
+    }
+
+    /// Where the daemon keeps the permission mode new threads start in.
+    pub(crate) fn defaults(&self) -> &Path {
+        &self.0.defaults
     }
 
     /// Where the daemon makes the worktrees it makes for threads.
@@ -823,6 +834,7 @@ pub(crate) mod tests {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            context: None,
             renamed: None,
             place: Default::default(),
             pull_requests: Vec::new(),

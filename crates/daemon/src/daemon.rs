@@ -6,18 +6,18 @@ use crate::git_actions::Acting;
 use crate::head::Heads;
 use crate::machines::Machines;
 use crate::projects::{Projects, home_of, no_such_project};
-use crate::remembered::Remembering;
+use crate::remembered::{DefaultMode, Remembering};
 use crate::search::{Found, Searching};
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use crate::tools::Tools;
 use nullcode_protocol::{
-    CommandList, ContentHash, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model, ModelList, ModelOption,
-    NewWorktree, Project, ProjectId, Remembered, Removable, Selection, SendId, Task, TerminalId, TerminalSize,
-    ThreadEvent, ThreadId, ThreadSummary,
+    CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model,
+    ModelList, NewWorktree, Project, ProjectId, Remembered, Removable, RuntimeMode, Selection, SendId, Task,
+    TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,6 +37,8 @@ pub struct Agents {
     commanders: BTreeMap<String, Commander>,
     /// The folders in which each agent whose provider says when its commands change has had them change.
     changing: BTreeMap<String, broadcast::Receiver<PathBuf>>,
+    /// The agents whose providers learn the models they offer as they go, whose lists are not held.
+    live: BTreeSet<String>,
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
     tools: Tools,
@@ -92,6 +94,13 @@ impl Agents {
         self
     }
 
+    /// Has the agent registered as `name` list its models anew each time they are asked for, as one whose provider
+    /// learns them as it goes.
+    pub fn listing_live(mut self, name: impl Into<String>) -> Self {
+        self.live.insert(name.into());
+        self
+    }
+
     /// The agents' names: the first registered, then the others by name.
     fn names(&self) -> Vec<String> {
         let others = self.constructors.keys().filter(|name| self.first.as_ref() != Some(*name));
@@ -121,12 +130,10 @@ pub(crate) struct Daemon {
     accounts: Accounts,
     /// The models each agent offers, by the agent's name, once its provider has listed them, with the options offered
     /// beside each: one list for the agent, held while the daemon runs.
-    models: Arc<Mutex<HashMap<String, Listed>>>,
+    models: Arc<Mutex<HashMap<String, ModelList>>>,
     remembering: Remembering,
+    default_mode: DefaultMode,
 }
-
-/// The models an agent's provider listed, with the options it offers beside each, by the model's id.
-type Listed = (Vec<Model>, BTreeMap<String, Vec<ModelOption>>);
 
 /// Why no models are listed for an agent that takes no choice of what it runs on.
 const NOT_CHOSEN: &str = "Null Code cannot change the model or the permission mode of this agent yet.";
@@ -258,7 +265,7 @@ impl Daemon {
             }
             stored.push(store.resume(loaded));
         })?;
-        place_in_projects(&projects, &mut stored)
+        place_in_projects(&projects, &mut stored, &git)
             .map_err(|error| io::Error::new(error.kind(), format!("the projects cannot be kept: {error}")))?;
         for mut stored in stored {
             let constructor = &agents.constructors[&stored.thread.agent];
@@ -273,6 +280,7 @@ impl Daemon {
             agents,
             machines: Arc::new(Machines::new(store.machines().to_owned())),
             remembering: Remembering::open(store.remembered().to_owned()),
+            default_mode: DefaultMode::open(store.defaults().to_owned()),
             store,
             git,
             terminals,
@@ -501,6 +509,27 @@ impl Daemon {
         renamed.unwrap_or_else(|_| Err("the daemon failed in renaming the project".to_owned()))
     }
 
+    /// Sets what the new threads of the project `id` start on to `defaults`. The error says, for the user, why not.
+    pub(crate) async fn set_project_defaults(&self, id: ProjectId, defaults: Defaults) -> Result<Project, String> {
+        let projects = self.projects.clone();
+        let set = tokio::task::spawn_blocking(move || projects.set_defaults(id, defaults)).await;
+        set.unwrap_or_else(|_| Err("the daemon failed in setting the project's defaults".to_owned()))
+    }
+
+    /// Sets the permission mode new threads start in where their project names none, and tells the list if that
+    /// changes it.
+    pub(crate) fn set_default_mode(&self, mode: RuntimeMode) {
+        if self.default_mode.set(mode) {
+            // Fails only where no one follows the list.
+            let _ = self.list.send(ListChange::NewThreads(mode, self.remembering.last()));
+        }
+    }
+
+    /// What new threads start on where their project says nothing, as a connection that follows the list is told.
+    pub(crate) fn new_threads(&self) -> DaemonMessage {
+        DaemonMessage::NewThreads { mode: self.default_mode.get(), agent: self.remembering.last() }
+    }
+
     /// Removes the project `id`: deletes each of its threads, the newest first, as [`Self::delete`] does, leaving its
     /// worktree, and then the project, as T3 Code removes one. The error says, for the user, why it was not removed,
     /// which leaves the threads deleted until then deleted.
@@ -527,11 +556,6 @@ impl Daemon {
         let projects = self.projects.clone();
         let removed = tokio::task::spawn_blocking(move || projects.remove(id)).await;
         removed.unwrap_or_else(|_| Err("the daemon failed in removing the project".to_owned()))
-    }
-
-    /// Every thread the daemon serves.
-    pub(crate) fn threads(&self) -> Vec<Arc<Thread>> {
-        self.lock().values().map(|served| served.thread.clone()).collect()
     }
 
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
@@ -599,19 +623,20 @@ impl Daemon {
     }
 
     /// The models the agent named `agent` offers: those its provider listed before, or else those it lists now, which
-    /// are held from then on.
+    /// are held from then on; or, for an agent whose provider learns its models as it goes, those it lists now.
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static {
         let lister = self.agents.listers.get(&agent).cloned();
-        let held = self.models.lock().expect("the models are consistent").get(&agent).cloned();
+        let live = self.agents.live.contains(&agent);
+        let held = self.models.lock().expect("the models are consistent").get(&agent).cloned().filter(|_| !live);
         let models = Arc::clone(&self.models);
         async move {
             let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
-            if let Some((models, options)) = held {
-                return ModelList::Listed { models, options };
+            if let Some(held) = held {
+                return held;
             }
             let listed = lister().await;
-            if let ModelList::Listed { models: listed, options } = &listed {
-                models.lock().expect("the models are consistent").insert(agent, (listed.clone(), options.clone()));
+            if let ModelList::Listed { .. } = &listed {
+                models.lock().expect("the models are consistent").insert(agent, listed.clone());
             }
             listed
         }
@@ -774,7 +799,10 @@ impl Daemon {
 
     /// The models the agent named `agent` offers, if its provider has listed them while the daemon runs.
     pub(crate) fn held_models(&self, agent: &str) -> Option<Vec<Model>> {
-        self.models.lock().expect("the models are consistent").get(agent).map(|(models, _)| models.clone())
+        match self.models.lock().expect("the models are consistent").get(agent) {
+            Some(ModelList::Listed { models, .. }) => Some(models.clone()),
+            _ => None,
+        }
     }
 
     /// What the daemon remembers of the user's choices on each agent, by the agent's name.
@@ -828,6 +856,24 @@ impl Daemon {
         (summaries, changes, projects)
     }
 
+    /// Every thread the daemon has, in increasing order of id, but those being deleted.
+    pub(crate) fn threads(&self) -> Vec<Arc<Thread>> {
+        let threads = self.lock();
+        let mut listed: Vec<Arc<Thread>> = threads
+            .values()
+            .filter(|served| served.thread.hold_summary().is_some())
+            .map(|served| served.thread.clone())
+            .collect();
+        drop(threads);
+        listed.sort_unstable_by_key(|thread| thread.id().0);
+        listed
+    }
+
+    /// The project `id`, if the daemon has it.
+    pub(crate) fn project(&self, id: ProjectId) -> Option<Project> {
+        self.projects.get(id)
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Served>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.threads.lock().expect("the thread table is consistent")
@@ -864,7 +910,7 @@ async fn tell_commands(
 /// file records, while there is one, and else, for a thread kept before projects were, its parent's, for a thread an
 /// agent delegated a task to, or the project of its folder, as [`home_of`] says, which is made if none has it. The
 /// error says why a project made for one could not be kept.
-fn place_in_projects(projects: &Projects, stored: &mut [StoredThread]) -> io::Result<()> {
+fn place_in_projects(projects: &Projects, stored: &mut [StoredThread], git: &Git) -> io::Result<()> {
     let mut placed = HashMap::new();
     for thread in stored {
         let recorded = thread.origin.project.filter(|project| projects.get(*project).is_some());
@@ -873,7 +919,7 @@ fn place_in_projects(projects: &Projects, stored: &mut [StoredThread]) -> io::Re
         let project = match recorded.or_else(parent) {
             Some(project) => project,
             None => {
-                let home = home_of(&thread.thread.folder, thread.origin.worktree.as_ref());
+                let home = home_of(&thread.thread.folder, thread.origin.worktree.as_ref(), git);
                 projects.of_folders([home.as_str()])?[0].id
             }
         };
@@ -924,6 +970,7 @@ fn resolve_folder(folder: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::agent::{Start, Turn, TurnFuture};
+    use crate::git::tests::git;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
     use crate::thread::Sent;
@@ -1183,9 +1230,9 @@ mod tests {
     }
 
     /// A daemon that starts on state kept before projects were loses no thread: each belongs to the project of its
-    /// folder, one in a worktree the daemon made to the project of the folder it was made from, and one an agent
-    /// delegated a task to, working in its parent's worktree, to its parent's; the projects made for them are kept, so
-    /// that the daemon started again finds each thread in the same one.
+    /// folder, one in a worktree the daemon made to the project of the folder it was made from, a submodule's as much
+    /// as any, and one an agent delegated a task to, working in its parent's worktree, to its parent's; the projects
+    /// made for them are kept, so that the daemon started again finds each thread in the same one.
     #[test]
     fn threads_kept_before_projects_each_belong_to_the_project_of_their_folder_or_their_parents() {
         let directory = TestDirectory::new();
@@ -1196,6 +1243,13 @@ mod tests {
         };
         let (plain, repository, worktree) =
             (folder("plain"), folder("repository/sub"), folder("worktrees/repository/b"));
+        let (library, outer, library_worktree) = (folder("library"), folder("outer"), folder("worktrees/library/c"));
+        git(Path::new(&library), &["init", "--quiet"]);
+        let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+        git(Path::new(&library), &[&identity[..], &["commit", "--quiet", "--allow-empty", "-m", "First"]].concat());
+        git(Path::new(&outer), &["init", "--quiet"]);
+        let adding = ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", &library, "libs/library"];
+        git(Path::new(&outer), &adding);
         let repository = repository.strip_suffix("/sub").unwrap().to_owned();
         let made =
             Worktree { path: worktree.clone(), branch: "b".to_owned(), repository: format!("{repository}/.git") };
@@ -1216,6 +1270,13 @@ mod tests {
         store
             .create_child(child, "test", &format!("{worktree}/sub"), &Origin::default(), send_id(), from, &first)
             .unwrap();
+        let made = Worktree {
+            path: library_worktree.clone(),
+            branch: "c".to_owned(),
+            repository: format!("{outer}/.git/modules/libs/library"),
+        };
+        let in_submodule = Origin { worktree: Some(made), ..Origin::default() };
+        store.create("test", &library_worktree, &in_submodule, send_id()).unwrap();
         store.close();
         drop(store);
 
@@ -1234,7 +1295,8 @@ mod tests {
         let again = placed();
 
         let home = Some(format!("{repository}/sub"));
-        assert_eq!(first, [(1, Some(plain)), (2, home.clone()), (3, home)]);
+        let submodule = Some(format!("{outer}/libs/library"));
+        assert_eq!(first, [(1, Some(plain)), (2, home.clone()), (3, home), (4, submodule)]);
         assert_eq!(again, first, "the daemon started again placed the threads otherwise");
     }
 

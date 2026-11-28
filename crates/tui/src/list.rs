@@ -1,9 +1,10 @@
 //! The list of the daemon's projects, each with its threads under it: where each stands, what it is about, its
-//! branch, and its agent. A project is added from here by typing its folder's path, renamed, and removed, as T3 Code's
-//! sidebar of a folder for each project has them. A thread is renamed, pinned, settled, and archived from here, as
-//! T3 Code's menu of a thread has them: within each project the pinned threads come first, then the active, and then
-//! the settled, under a row that opens to show them, as T3 Code's sidebar has its sections; and the archived threads
-//! show apart, in a list of their own, from which they are unarchived or deleted.
+//! branch, and its agent. A project is added from here by typing its folder's path, renamed, removed, and given its
+//! own defaults for new threads, as T3 Code's sidebar of a folder for each project has them. A thread is renamed,
+//! pinned, settled, and archived from here, as T3 Code's menu of a thread has them: within each project the pinned
+//! threads come first, then the active, and then the settled, under a row that opens to show them, as T3 Code's
+//! sidebar has its sections; and the archived threads show apart, in a list of their own, from which they are
+//! unarchived or deleted.
 //!
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
@@ -21,7 +22,7 @@ use crate::fit::{
 };
 use crate::limits::duration;
 use nullcode_protocol::{
-    Head, Organize, Project, ProjectId, Removable, ThreadId, ThreadState, ThreadSummary, Uncommitted,
+    Head, Organize, Project, ProjectId, Removable, SendId, ThreadId, ThreadState, ThreadSummary, Uncommitted,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -59,6 +60,8 @@ pub enum Chosen {
     },
     /// The project to remove, with its threads, as the user has confirmed.
     Remove(ProjectId),
+    /// The project whose defaults for new threads to show, to set them.
+    Defaults(ProjectId),
     /// The thread to mark unread.
     MarkUnread(ThreadId),
     /// The next way of telling the user that a thread wants them.
@@ -139,6 +142,8 @@ struct Deletion {
     title: String,
     /// Whether it removes the thread's worktree.
     remove_worktree: bool,
+    /// The start that made the thread, which names its draft, kept since the daemon may unlist the thread first.
+    started_by: Option<SendId>,
 }
 
 /// What the list says under its threads, and how.
@@ -250,6 +255,7 @@ const PROJECT_KEYS: &[&str] = &[
     "a add project",
     "r rename",
     "d remove",
+    "s defaults",
     "v archived",
     NOTIFY,
     "↑↓ choose",
@@ -501,6 +507,16 @@ impl List {
         self.projects.values().find(|project| project.folder == folder)
     }
 
+    /// Chooses the row of the project `id`, whose new thread the screen shows.
+    pub fn choose_project(&mut self, id: ProjectId) {
+        self.cursor = Some(Spot::Project(id));
+    }
+
+    /// The project first in the list but `besides`, in which T3 Code's home starts a new thread.
+    pub fn home(&self, besides: ProjectId) -> Option<&Project> {
+        projects_in_order(self.projects.values().filter(|project| project.id != besides)).first().copied()
+    }
+
     /// The newest thread of the project `id` that shows in a row of its own and is not archived, as T3 Code finds a
     /// project's latest.
     pub fn newest_in(&self, id: ProjectId) -> Option<ThreadId> {
@@ -571,15 +587,17 @@ impl List {
     /// Takes it that the deletion of `thread`, with its worktree if `remove_worktree`, has been sent to the daemon,
     /// which has yet to answer it.
     pub fn deleting(&mut self, thread: ThreadId, remove_worktree: bool) {
-        let title = self.threads.get(&thread).map(|thread| thread.title.clone()).unwrap_or_default();
-        self.deleting.insert(thread, Deletion { title, remove_worktree });
+        let summary = self.threads.get(&thread);
+        let title = summary.map(|thread| thread.title.clone()).unwrap_or_default();
+        let started_by = summary.and_then(|thread| thread.started_by);
+        self.deleting.insert(thread, Deletion { title, remove_worktree, started_by });
     }
 
     /// Takes it that the daemon has carried out the deletion of `thread`, which the list then says, taking the
     /// thread out if it has yet to, and, of a deletion with its worktree, whether the worktree went, which
-    /// `not_removed` says why not.
-    pub fn deleted(&mut self, app: &App, thread: ThreadId, not_removed: Option<&str>) {
-        let Some(Deletion { title, remove_worktree, .. }) = self.deleting.remove(&thread) else { return };
+    /// `not_removed` says why not; and gives the start that made the thread, which names its draft.
+    pub fn deleted(&mut self, app: &App, thread: ThreadId, not_removed: Option<&str>) -> Option<SendId> {
+        let Deletion { title, remove_worktree, started_by } = self.deleting.remove(&thread)?;
         self.remove(thread);
         let named = named(app, &title);
         let what = if remove_worktree && not_removed.is_none() { format!("{named} and its worktree") } else { named };
@@ -588,6 +606,7 @@ impl List {
             said += &format!(" Its worktree was not removed: {}.", shown_reason(app, why));
         }
         self.said = Some(Said { text: said, refusing: not_removed.is_some() });
+        started_by
     }
 
     /// Ends the confirmation asked, as one whose question could not reach the daemon.
@@ -771,6 +790,7 @@ impl List {
                 Some(new(here.agent, &self.projects.get(&id)?.folder))
             }
             None if key.matches("n") && !here.folder.is_empty() => Some(new(here.agent, here.folder)),
+            Some(Spot::Project(id)) if key.matches("s") => Some(Chosen::Defaults(id)),
             Some(Spot::Project(id)) if key.matches("r") => {
                 let title = self.projects.get(&id)?.title.clone();
                 self.ask(Asking::Name(Spot::Project(id)), &title);
