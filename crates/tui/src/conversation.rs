@@ -3,19 +3,19 @@
 //! it, so that a client that opens the thread late draws what one that watched every event come draws. It knows
 //! nothing of other threads, and says what the user's keys asked of the daemon rather than send it.
 
-use crate::fit::{columns, cut_end, least, one_line, printable, wrapped, wrapped_within};
+use crate::fit::{broken, columns, cut_end, least, one_line, printable, wrapped, wrapped_within};
 use crate::page;
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Question, Reply, Task, TaskStatus, Thread,
-    ThreadEvent, ThreadId,
+    Answer, Attachment, ClientMessage, ContentHash, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
+    TaskStatus, Thread, ThreadEvent, ThreadId,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 use opentui::widget::MarkdownColors;
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -26,9 +26,13 @@ pub enum Key {
     Passed,
     /// Taken, asking the daemon for nothing.
     Taken,
-    /// Taken, asking the daemon for this.
-    Sends(ClientMessage),
+    /// Taken, asking the daemon for these.
+    Sends(Vec<ClientMessage>),
 }
+
+/// Said by the conversation shown when it comes to be scrolled away from its end, or back to it, or to be longer than
+/// its rows, or no longer, which the keys line follows.
+pub struct Scrolled;
 
 /// A thread's conversation, and the widgets that show it.
 pub struct Conversation {
@@ -61,6 +65,12 @@ pub struct Conversation {
     drawn: usize,
     /// The card of each task the thread delegated, by the task's number, under the item it started after.
     cards: HashMap<u32, Card>,
+    /// The call the mark is on while the user chooses among the calls.
+    marked: Option<ItemId>,
+    /// The calls opened, which show what ran whole and all that came of it.
+    opened: HashSet<ItemId>,
+    /// The content kept by the daemon that opened calls asked for, by its hash.
+    contents: HashMap<ContentHash, Fetched>,
     /// Under the conversation, shown only while a message waits.
     waiting: View,
     /// The messages that wait, oldest first, by their ids, each with the widget that shows it.
@@ -106,6 +116,9 @@ impl Conversation {
                 items: HashMap::new(),
                 drawn: 0,
                 cards: HashMap::new(),
+                marked: None,
+                opened: HashSet::new(),
+                contents: HashMap::new(),
                 waiting,
                 waiting_messages: Vec::new(),
                 scroll: scroll.clone(),
@@ -117,6 +130,16 @@ impl Conversation {
         });
         conversation.borrow_mut().draw_afresh(app);
         scroll.scroll_to_bottom();
+        // The keys line names the keys that scroll, and the one back to the end, only while they would move it.
+        let (me, proxy, told) = (Rc::downgrade(&conversation), app.proxy(), Cell::new((false, false)));
+        scroll.on_scroll(move |_, _| {
+            let Some(conversation) = me.upgrade() else { return };
+            let Ok(conversation) = conversation.try_borrow() else { return };
+            let now = (conversation.away_from_end(), conversation.scrolls());
+            if told.replace(now) != now {
+                let _ = proxy.send(Scrolled);
+            }
+        });
         conversation
     }
 
@@ -209,8 +232,15 @@ impl Conversation {
     /// one pass over the thread, since a thread may hold thousands of them.
     fn refit(&mut self, app: &App) {
         self.width = app.size().0;
-        let (thread, theme, room) = (&self.thread, &self.theme, conversation_room(app));
-        let asking = asking(thread).map(|request| request.id);
+        let thread = &self.thread;
+        let drawing = Drawing {
+            room: conversation_room(app),
+            asking: asking(thread).map(|request| request.id),
+            marked: self.marked,
+            opened: &self.opened,
+            contents: &self.contents,
+            theme: &self.theme,
+        };
         let mut open: HashMap<ItemId, &Item> = HashMap::new();
         for item in thread.items.iter().filter(|item| item.state == ItemState::Open) {
             if let Some(call) = item.request.and_then(|request| request.call) {
@@ -225,7 +255,7 @@ impl Conversation {
             {
                 #[cfg(test)]
                 self.redrawn.push(item.id);
-                draw_rows(body, app, room, item, open.get(&item.id).copied(), asking, theme);
+                draw_rows(body, app, item, open.get(&item.id).copied(), &drawing);
             }
         }
     }
@@ -441,8 +471,15 @@ impl Conversation {
                 markdown.streaming(item.state == ItemState::Open);
             }
             Body::Tool(_) | Body::Request { .. } | Body::Question { .. } => {
-                let asking = asking(thread).map(|request| request.id);
-                draw_rows(body, app, room, item, open_request_about(thread, id), asking, theme);
+                let drawing = Drawing {
+                    room,
+                    asking: asking(thread).map(|request| request.id),
+                    marked: self.marked,
+                    opened: &self.opened,
+                    contents: &self.contents,
+                    theme,
+                };
+                draw_rows(body, app, item, open_request_about(thread, id), &drawing);
             }
         }
         if let Body::Plain(_) | Body::Note(_) | Body::Wake(_) | Body::Failure(_) | Body::Markdown(..) = body {
@@ -595,13 +632,19 @@ impl Conversation {
     /// Acts on `key` before the message box sees it, and says what it did. The keys that answer what asks are never
     /// text, so the message box keeps every other key.
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> Key {
+        if self.scroll_key(key) {
+            return Key::Taken;
+        }
+        if let Some(did) = self.calls_key(app, key) {
+            return did;
+        }
         if key.matches("escape") && self.reachable && self.delegates() {
-            return Key::Sends(ClientMessage::Stop { thread: self.thread.id });
+            return Key::Sends(vec![ClientMessage::Stop { thread: self.thread.id }]);
         }
         if key.matches("escape")
             && let Some(turn) = self.interruptible()
         {
-            return Key::Sends(ClientMessage::Interrupt { thread: self.thread.id, turn });
+            return Key::Sends(vec![ClientMessage::Interrupt { thread: self.thread.id, turn }]);
         }
         match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
             Some(Answering::Request) => self.request_key(app, key),
@@ -631,7 +674,7 @@ impl Conversation {
             return Key::Taken;
         }
         let answer = if allow { Answer::Allow } else { Answer::Deny };
-        Key::Sends(ClientMessage::Answer { thread, item: request, answer })
+        Key::Sends(vec![ClientMessage::Answer { thread, item: request, answer }])
     }
 
     /// Acts on `key` for the questions that ask, the first without a reply shown: tab and shift+tab move the mark down
@@ -681,7 +724,170 @@ impl Conversation {
             self.draw_panel(app);
             return Key::Taken;
         };
-        Key::Sends(ClientMessage::Reply { thread: asking.thread, item: asking.item, question: at, reply })
+        Key::Sends(vec![ClientMessage::Reply { thread: asking.thread, item: asking.item, question: at, reply }])
+    }
+
+    /// Scrolls the conversation as `key` asks, if it is a key that scrolls it and the conversation has rows on screen,
+    /// and says whether it did: page up and page down by its rows but two, as T3 Code pages by its height but a margin
+    /// that keeps a line of what was there in sight; alt+up and alt+down by a row; and ctrl+home and ctrl+end to its
+    /// start and its end, where it follows the conversation again as it grows. None of them is the message box's.
+    fn scroll_key(&self, key: &KeyEvent) -> bool {
+        let rows = f64::from(self.given.conversation);
+        if rows == 0.0 {
+            return false;
+        }
+        let page = (rows - 2.0).max(1.0);
+        match () {
+            () if key.matches("pageup") => drop(self.scroll.scroll_by(0.0, -page)),
+            () if key.matches("pagedown") => drop(self.scroll.scroll_by(0.0, page)),
+            () if key.matches("alt+up") => drop(self.scroll.scroll_by(0.0, -1.0)),
+            () if key.matches("alt+down") => drop(self.scroll.scroll_by(0.0, 1.0)),
+            () if key.matches("ctrl+home") => drop(self.scroll.scroll_to(0.0, 0.0)),
+            () if key.matches("ctrl+end") => drop(self.scroll.scroll_to_bottom()),
+            () => return false,
+        }
+        true
+    }
+
+    /// Acts on `key` for choosing among the calls, as T3 Code's rows of work are each opened and closed, and says what
+    /// it did if it took the key: ctrl+x starts choosing, the mark on the last call in sight, or else the last call,
+    /// and ends it again. While the user chooses, up and down move the mark to the call before or after, which they
+    /// bring into sight; enter and space open the call marked or close it; and escape ends choosing. Any other key ends
+    /// choosing and then acts as it would.
+    fn calls_key(&mut self, app: &App, key: &KeyEvent) -> Option<Key> {
+        let Some(marked) = self.marked else {
+            if !key.matches("ctrl+x") {
+                return None;
+            }
+            let calls = self.calls();
+            let in_sight = calls.iter().rev().find(|call| self.in_sight(**call));
+            if let Some(&call) = in_sight.or(calls.last()) {
+                self.mark(app, Some(call));
+            }
+            return Some(Key::Taken);
+        };
+        let calls = self.calls();
+        let at = calls.iter().position(|call| *call == marked);
+        match () {
+            () if key.matches("up") => {
+                if let Some(&call) = at.and_then(|at| calls.get(at.checked_sub(1)?)) {
+                    self.mark(app, Some(call));
+                }
+            }
+            () if key.matches("down") => {
+                if let Some(&call) = at.and_then(|at| calls.get(at + 1)) {
+                    self.mark(app, Some(call));
+                }
+            }
+            () if key.matches("enter") || key.matches("space") => return Some(self.open_or_close(app, marked)),
+            () if key.matches("escape") || key.matches("ctrl+x") => self.mark(app, None),
+            () => {
+                self.mark(app, None);
+                return None;
+            }
+        }
+        Some(Key::Taken)
+    }
+
+    /// The calls of the thread that show as calls, in the order they ran.
+    fn calls(&self) -> Vec<ItemId> {
+        let shows_as_call =
+            |item: &&Item| matches!(self.items.get(&item.id), Some(Shown::Own { body: Body::Tool(_), .. }));
+        self.thread.items.iter().filter(shows_as_call).map(|item| item.id).collect()
+    }
+
+    /// Whether the line of the call `call` is in sight in the conversation, as of the last frame.
+    fn in_sight(&self, call: ItemId) -> bool {
+        let Some(Shown::Own { body: Body::Tool(lines), .. }) = self.items.get(&call) else { return false };
+        let (line, sight) = (lines.line.rect(), self.scroll.rect());
+        line.screen_y >= sight.screen_y && line.screen_y < sight.screen_y + f64::from(sight.height)
+    }
+
+    /// Puts the mark on the call `call`, bringing its line into sight, or with `None` takes it away, which ends
+    /// choosing.
+    fn mark(&mut self, app: &App, call: Option<ItemId>) {
+        if let Some(was) = std::mem::replace(&mut self.marked, call) {
+            self.draw(app, was);
+        }
+        let Some(call) = call else { return };
+        self.draw(app, call);
+        if let Some(Shown::Own { body: Body::Tool(lines), .. }) = self.items.get(&call) {
+            self.scroll.scroll_into_view(&lines.line);
+        }
+    }
+
+    /// Opens the call `call`, asking the daemon for the whole of each text it keeps of what came of it and that has
+    /// not been read, or closes it.
+    fn open_or_close(&mut self, app: &App, call: ItemId) -> Key {
+        let mut asks = Vec::new();
+        if self.opened.remove(&call) {
+            self.draw(app, call);
+            return Key::Taken;
+        }
+        self.opened.insert(call);
+        let attachments = item(&self.thread, call).map(|item| item.attachments.as_slice()).unwrap_or_default();
+        for attachment in attachments {
+            let Attachment::Stored { sha256, preview: Some(_), .. } = attachment else { continue };
+            if matches!(self.contents.get(sha256), Some(Fetched::Reading | Fetched::Read(_))) {
+                continue;
+            }
+            let fetched = match self.reachable {
+                true => {
+                    asks.push(ClientMessage::Content { sha256: *sha256 });
+                    Fetched::Reading
+                }
+                false => Fetched::Failed(UNREACHABLE.to_owned()),
+            };
+            self.contents.insert(*sha256, fetched);
+        }
+        self.draw(app, call);
+        if asks.is_empty() { Key::Taken } else { Key::Sends(asks) }
+    }
+
+    /// Takes the whole of the content kept by `sha256`, or why it cannot be read, as the daemon answered, if an
+    /// opened call asked for it, and shows it in each opened call it came of.
+    pub fn took_content(&mut self, app: &App, sha256: ContentHash, content: Result<&str, &str>) {
+        let Some(fetched) = self.contents.get_mut(&sha256) else { return };
+        *fetched = match content {
+            Ok(text) => Fetched::Read(text.to_owned()),
+            Err(reason) => Fetched::Failed(reason.to_owned()),
+        };
+        let holds = |item: &Item| {
+            item.attachments
+                .iter()
+                .any(|attachment| matches!(attachment, Attachment::Stored { sha256: kept, .. } if *kept == sha256))
+        };
+        let calls: Vec<ItemId> =
+            self.opened.iter().copied().filter(|call| item(&self.thread, *call).is_some_and(holds)).collect();
+        for call in calls {
+            self.draw(app, call);
+        }
+    }
+
+    /// Whether the user is choosing among the calls, which the keys line then names the keys for.
+    pub fn chooses_calls(&self) -> bool {
+        self.marked.is_some()
+    }
+
+    /// Whether the conversation shows a call, which ctrl+x chooses among.
+    pub fn has_calls(&self) -> bool {
+        self.items.values().any(|shown| matches!(shown, Shown::Own { body: Body::Tool(_), .. }))
+    }
+
+    /// Whether questions ask in the panel, which the message box may then reply to in the user's own words.
+    pub fn questions_ask(&self) -> bool {
+        matches!(self.asking.as_ref().map(|asking| &asking.answering), Some(Answering::Question(_)))
+    }
+
+    /// Whether the conversation is scrolled away from its end, as of the last frame, which ctrl+end goes back to.
+    pub fn away_from_end(&self) -> bool {
+        let below = (self.scroll.content_view().rect().height - self.scroll.rect().height).max(0.0).floor();
+        self.given.conversation > 0 && self.scroll.scroll_position().1 < f64::from(below)
+    }
+
+    /// Whether the conversation is longer than the rows it has, so that the keys that scroll it move it.
+    pub fn scrolls(&self) -> bool {
+        self.given.conversation > 0 && self.scroll.content_view().rect().height > self.scroll.rect().height
     }
 
     /// What the user can interrupt the turn that runs by, if the daemon can be reached: the item that opened it, or,
@@ -702,31 +908,43 @@ impl Conversation {
     }
 }
 
-/// Draws the rows of `item`, as `body` shows it, if it shows as a call, a request, or questions, cut to `room`:
-/// `open` is the oldest request still open about it, and `asking` what asks, if anything does.
-fn draw_rows(
-    body: &Body,
-    app: &App,
+/// What drawing the rows of a call, a request, or questions takes besides the item: the columns they have, what asks
+/// if anything does, the call marked while the user chooses among them, the calls opened, and the content read for
+/// those.
+struct Drawing<'a> {
     room: usize,
-    item: &Item,
-    open: Option<&Item>,
     asking: Option<ItemId>,
-    theme: &Theme,
-) {
+    marked: Option<ItemId>,
+    opened: &'a HashSet<ItemId>,
+    contents: &'a HashMap<ContentHash, Fetched>,
+    theme: &'a Theme,
+}
+
+/// Draws the rows of `item`, as `body` shows it, if it shows as a call, a request, or questions, as `drawing` says:
+/// `open` is the oldest request still open about it.
+fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: &Drawing) {
+    let Drawing { room, asking, theme, .. } = *drawing;
     match body {
-        Body::Tool(lines) => match open {
-            Some(request) => lines.show_request(app, room, request, asking == Some(request.id), theme),
-            None => {
+        Body::Tool(lines) => {
+            lines.row.bg(if drawing.marked == Some(item.id) { theme.surface } else { Color::TRANSPARENT });
+            let Some(request) = open else {
                 let (mark, color) = match item.state {
                     ItemState::Open => ("○", theme.muted),
                     ItemState::Complete => ("✓", theme.success),
                     ItemState::Failed => ("✗", theme.error),
                 };
-                lines.show(app, room, mark.fg(color), &item.text, "", false);
-                let color = if item.state == ItemState::Failed { theme.error } else { theme.muted };
-                lines.glance(app, room, &item.attachments, color);
-            }
-        },
+                let output = if item.state == ItemState::Failed { theme.error } else { theme.muted };
+                if drawing.opened.contains(&item.id) {
+                    lines.show_whole(app, room, mark.fg(color), &item.text);
+                    lines.unfold(app, room, &item.attachments, drawing.contents, output);
+                } else {
+                    lines.show(app, room, mark.fg(color), &item.text, "", false);
+                    lines.glance(app, room, &item.attachments, output);
+                }
+                return;
+            };
+            lines.show_request(app, room, request, asking == Some(request.id), theme);
+        }
         Body::Request { line, lines } => {
             let asks = asking == Some(item.id);
             line.border_color(if asks { theme.warning } else { theme.muted });
@@ -1014,6 +1232,18 @@ enum Shown {
     Through(ItemId),
 }
 
+/// The whole of a content kept by the daemon, as an opened call asked for it.
+enum Fetched {
+    /// Asked for, and not yet answered.
+    Reading,
+    Read(String),
+    /// Why it cannot be read, in words for the user.
+    Failed(String),
+}
+
+/// Why kept content cannot be read while the daemon cannot be reached.
+const UNREACHABLE: &str = "the daemon cannot be reached";
+
 /// What a person typed, shown exactly as typed; the turn's own words, why the agent started it by itself or the
 /// daemon's account of an interruption; why a turn failed; agent text and thinking, shown as Markdown, with how much
 /// of the item's text it holds; a tool call; a permission request about no call the screen shows; and questions to the
@@ -1107,6 +1337,8 @@ pub const ARM_AFTER: Duration = Duration::from_millis(500);
 /// A line of text from a tool after a mark of the screen's own, and indented under it a glance at more of what came
 /// from the tool. Every text from a tool shows through these, as a terminal would leave it to read.
 struct Lines {
+    /// Holds the line, across the conversation, which marks it.
+    row: View,
     line: Text,
     under: Text,
     muted: Color,
@@ -1118,8 +1350,9 @@ impl Lines {
         let line = Text::new(app, "").wrap(WrapMode::None);
         // Each line cut to its row before it is shown.
         let under = Text::new(app, "").padding_edge(Edge::Left, GLANCE_INDENT).wrap(WrapMode::None).visible(false);
-        column.add(&line).add(&under);
-        Self { line, under, muted: app.theme().muted }
+        let row = View::new(app).row().child(&line);
+        column.add(&row).add(&under);
+        Self { row, line, under, muted: app.theme().muted }
     }
 
     /// Shows in a row of `room` columns `mark`, then `text`, from the tool, then `note`, words of the screen's own,
@@ -1128,6 +1361,51 @@ impl Lines {
         let (mark_shown, rest) = row(app, room, &mark.content, text, note);
         let mark = Span { content: mark_shown.into(), ..mark };
         self.line.set_text(vec![mark, if muted { rest.fg(self.muted) } else { rest.into() }]);
+    }
+
+    /// Shows in rows of `room` columns `mark`, then the whole of `text`, from the tool, broken where its rows end and
+    /// indented under the mark.
+    fn show_whole(&self, app: &App, room: usize, mark: Span<'static>, text: &str) {
+        let indent = columns(app, &mark.content) + 1;
+        let rows = wrapped(app, text, room.saturating_sub(indent).max(1));
+        let rest = rows.join(&format!("\n{}", " ".repeat(indent)));
+        self.line.set_text(vec![mark, format!(" {rest}").into()]);
+    }
+
+    /// Shows under the line, in rows of `room` columns, all of each of `attachments`, from the tool, in `color`: a text
+    /// whole, broken where its rows end, and one the daemon keeps once `contents` holds it read, and until then its
+    /// preview, or why it cannot be read; and what else the daemon keeps as what it is and how large. With nothing
+    /// from the tool, it says so.
+    fn unfold(
+        &self,
+        app: &App,
+        room: usize,
+        attachments: &[Attachment],
+        contents: &HashMap<ContentHash, Fetched>,
+        color: Color,
+    ) {
+        let room = room.saturating_sub(GLANCE_INDENT.into());
+        let mut rows: Vec<String> = Vec::new();
+        let mut text = |text: &str| rows.extend(printable(text).lines().flat_map(|line| broken(app, line, room)));
+        for attachment in attachments {
+            match attachment {
+                Attachment::Inline { text: whole, .. } => text(whole),
+                Attachment::Stored { sha256, preview: Some(preview), media_type, size } => match contents.get(sha256) {
+                    Some(Fetched::Read(whole)) => text(whole),
+                    Some(Fetched::Reading) => text("Loading output…"),
+                    Some(Fetched::Failed(reason)) => text(&format!("Couldn't load output: {reason}")),
+                    None => text(&format!("{preview}\n… {media_type} · {}", size_in_words(*size))),
+                },
+                Attachment::Stored { media_type, size, preview: None, .. } => {
+                    text(&format!("{media_type} · {}", size_in_words(*size)));
+                }
+            }
+        }
+        if attachments.is_empty() {
+            text("No output.");
+        }
+        self.under.set_text(rows.join("\n").fg(color));
+        self.under.visible(true);
     }
 
     /// Shows under the line, in rows of `room` columns, a glance at each of `attachments`, from the tool, in `color`,
@@ -1691,7 +1969,7 @@ mod tests {
             app.press(key);
         }
 
-        assert_eq!(keys(&frame), "ctrl+t threads · ctrl+c quit · shift+enter new line");
+        assert_eq!(keys(&frame), "ctrl+t threads · ctrl+c quit · ctrl+x calls · shift+enter new line");
         assert_eq!(panel(&frame).first(), Some(&format!("? {WRITE}")), "the request no longer shows:\n{frame}");
         assert!(!panel(&frame).iter().any(|row| row.contains("ctrl+")), "the panel offers the keys:\n{frame}");
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
@@ -2352,6 +2630,51 @@ mod tests {
         ];
         assert!(in_order(&frame, &order), "not shown under each call:\n{frame}");
         assert!(!frame.contains("line 5") && !frame.contains('\x1b'), "shown too much:\n{frame:?}");
+    }
+
+    /// A tool call chosen by its keys opens to what ran, whole, and all that came of it, what the daemon keeps read
+    /// from it, and closes again to its glance; choosing ends without the key that ends it doing anything else.
+    #[test]
+    fn a_call_chosen_by_its_keys_opens_to_all_its_output_read_from_the_daemon_and_closes_again() {
+        let (app, sent) = screen_of_height(40);
+        let output: Vec<String> = (1..=6).map(|n| format!("line {n}")).collect();
+        let kept = stored("text/plain", 12_000, Some("first\nsecond"));
+        let Attachment::Stored { sha256, .. } = kept else { unreachable!("stored") };
+        for message in [
+            started(2, ItemKind::ToolCall, "Bash cargo test"),
+            attached(2, inline(&output.join("\n"))),
+            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
+            started(3, ItemKind::ToolCall, "Read /home/someone/project/long.txt"),
+            attached(3, kept),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        app.render();
+
+        for key in ["ctrl+x", "up", "enter"] {
+            app.press(key);
+        }
+        let opened = app.render().text();
+        app.press("down");
+        app.press("enter");
+        let asked = sent.borrow().last().cloned();
+        let reading = app.render().text();
+        let whole: String = (1..=10).map(|n| format!("row {n}\n")).collect();
+        app.proxy().send(DaemonMessage::Content { sha256, text: whole }).unwrap();
+        let read = app.render().text();
+        app.press("enter");
+        app.press("escape");
+        let closed = app.render().text();
+
+        let shown = ["✓ Bash cargo test", "  line 5", "  line 6", "✓ Read"];
+        assert!(in_order(&opened, &shown) && !opened.contains("more lines"), "not opened whole:\n{opened}");
+        assert_eq!(asked, Some(ClientMessage::Content { sha256 }));
+        assert!(reading.contains("  Loading output…"), "not shown as read:\n{reading}");
+        assert!(in_order(&read, &["✓ Read", "  row 1", "  row 10"]) && !read.contains("first"), "not read:\n{read}");
+        assert!(in_order(&closed, &["  first", "  … text/plain · 12.0 kB"]), "not closed:\n{closed}");
+        assert!(!closed.contains("row 1") && in_order(&closed, &["line 6", "✓ Read"]), "not closed:\n{closed}");
+        assert_eq!(sent.borrow().len(), 1, "a key that chose asked for more: {:?}", sent.borrow());
     }
 
     /// A request's text from outside that leaves nothing to show, or that begins with a character attached to none,

@@ -2,6 +2,7 @@
 //! ways to read their frames.
 
 use crate::conversation::ARM_AFTER;
+use crate::drafts::Drafts;
 use crate::link::Disconnected;
 use crate::screen::{Start, build};
 use nullcode_protocol::{
@@ -106,9 +107,19 @@ pub(crate) fn showing(width: u16, height: u16, thread: Thread) -> (TestApp, Rc<R
 /// A screen `width` by `height` that shows `start` first, for a user whose home directory is `/home/someone`, and
 /// the messages it hands to the daemon.
 pub(crate) fn starting(width: u16, height: u16, start: Start) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
+    starting_with(width, height, start, Drafts::none())
+}
+
+/// The screen of [`starting`], keeping its drafts in `drafts`.
+pub(crate) fn starting_with(
+    width: u16,
+    height: u16,
+    start: Start,
+    drafts: Drafts,
+) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let app = TestApp::new(width, height);
     let sent = Rc::new(RefCell::new(Vec::new()));
-    build(&app, start, Some("/home/someone".to_owned()), None, || NOW.get(), {
+    build(&app, start, Some("/home/someone".to_owned()), None, drafts, || NOW.get(), {
         let sent = sent.clone();
         move |message| {
             let taken = LINK_TAKES.get();
@@ -309,7 +320,8 @@ pub(crate) fn project(folder: &str) -> Project {
 pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) -> ThreadSummary {
     let (id, agent, folder, title) = (ThreadId(id), "test".to_owned(), folder.to_owned(), title.to_owned());
     let project = project_of(&folder);
-    ThreadSummary { id, project, agent, folder, title, state, head: None, worktree: false, parent: None }
+    let started_by = None;
+    ThreadSummary { id, project, started_by, agent, folder, title, state, head: None, worktree: false, parent: None }
 }
 
 /// The daemon's threads: the one [`earlier`] is, and three more in two folders, one of which asks.

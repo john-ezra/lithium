@@ -28,7 +28,6 @@ use nullcode_protocol::{
     Attachment, ContentHash, DelegatedFrom, ItemId, ProjectId, SendId, Thread, ThreadEvent, ThreadId, decode, encode,
 };
 use serde::{Deserialize, Serialize};
-use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -49,30 +48,6 @@ pub const VERSION: u32 = 4;
 /// JavaScript number holds exactly, so a web client reads every id right, and counting on from it cannot reach the
 /// end of a `u64`, so choosing the next id never overflows.
 const MAX_ID: u64 = (1 << 53) - 1;
-
-/// Where this user's daemon keeps its state: `$NULLCODE_STATE_DIR` when it is set, else `nullcode` in
-/// `$XDG_STATE_HOME`, else `.local/state/nullcode` in the home directory, on macOS as on Linux.
-pub fn state_directory() -> io::Result<PathBuf> {
-    let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    resolve_state_directory(variable("NULLCODE_STATE_DIR"), variable("XDG_STATE_HOME"), variable("HOME")).ok_or_else(
-        || io::Error::new(io::ErrorKind::NotFound, "neither NULLCODE_STATE_DIR, XDG_STATE_HOME, nor HOME is set"),
-    )
-}
-
-fn resolve_state_directory(
-    chosen: Option<OsString>,
-    state_home: Option<OsString>,
-    home: Option<OsString>,
-) -> Option<PathBuf> {
-    if let Some(chosen) = chosen {
-        return Some(chosen.into());
-    }
-    // The XDG base directory specification has a relative XDG_STATE_HOME ignored.
-    match state_home.map(PathBuf::from).filter(|path| path.is_absolute()) {
-        Some(state_home) => Some(state_home.join("nullcode")),
-        None => home.map(|home| PathBuf::from(home).join(".local/state/nullcode")),
-    }
-}
 
 /// The daemon's state directory, open for use. Clones share it.
 #[derive(Clone)]
@@ -1218,21 +1193,6 @@ pub(crate) mod tests {
             let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "{} is {mode:o}", path.display());
         }
-    }
-
-    #[test]
-    fn the_state_directory_is_the_one_chosen_else_under_the_xdg_state_home_else_under_home() {
-        let os = |text: &str| Some(OsString::from(text));
-        let resolve = resolve_state_directory;
-
-        assert_eq!(resolve(os("/chosen"), os("/state"), os("/home/me")), Some(PathBuf::from("/chosen")));
-        assert_eq!(resolve(None, os("/state"), os("/home/me")), Some(PathBuf::from("/state/nullcode")));
-        assert_eq!(
-            resolve(None, os("relative"), os("/home/me")),
-            Some(PathBuf::from("/home/me/.local/state/nullcode"))
-        );
-        assert_eq!(resolve(None, None, os("/home/me")), Some(PathBuf::from("/home/me/.local/state/nullcode")));
-        assert_eq!(resolve(None, None, None), None);
     }
 
     /// A thread kept by `store` that refers to `image`, which it keeps, and the image's file.

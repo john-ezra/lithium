@@ -18,6 +18,7 @@ mod codex;
 mod connection;
 mod daemon;
 mod delegation;
+mod files;
 mod git;
 mod head;
 mod jsonrpc;
@@ -31,8 +32,8 @@ mod thread;
 mod tools;
 
 pub use agent::{
-    Agent, Constructor, EndedFuture, FromUser, ListFuture, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture,
-    WakeFuture,
+    Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, ListFuture, Lister, OpenItem, Start, Turn,
+    TurnFailed, TurnFuture, WakeFuture,
 };
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use child::Adapter;
@@ -41,8 +42,9 @@ pub use codex::{Codex, CodexAgent};
 pub use daemon::Agents;
 pub use git::Git;
 pub use git::SETTINGS as GIT_SETTINGS;
+pub use nullcode_protocol::state_directory;
 pub use socket::LocalSocket;
-pub use store::{Store, VERSION as THREAD_VERSION, read_thread, state_directory};
+pub use store::{Store, VERSION as THREAD_VERSION, read_thread};
 pub use terminal::Terminals;
 pub use test_agent::{REPLY, TestAgent};
 pub use tools::{Bridge, MODE as TOOLS_MODE, Tools, bridge};

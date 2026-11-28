@@ -1,5 +1,6 @@
 use crate::account::Account;
-use crate::agent::{Agent, Constructor, Lister};
+use crate::agent::{Agent, Commander, Constructor, Lister};
+use crate::files;
 use crate::git::{Git, Made};
 use crate::head::Heads;
 use crate::machines::Machines;
@@ -9,12 +10,12 @@ use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use crate::tools::Tools;
 use nullcode_protocol::{
-    DelegatedFrom, Diff, ItemId, Model, ModelList, NewWorktree, Project, ProjectId, Removable, SendId, Task,
-    TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
+    CommandList, ContentHash, DelegatedFrom, Diff, FileEntry, ItemId, Model, ModelList, NewWorktree, Project,
+    ProjectId, Removable, SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, watch};
 
@@ -28,6 +29,8 @@ pub struct Agents {
     constructors: BTreeMap<String, Constructor>,
     /// How each agent that takes the user's choice of what it runs on lists the models it offers.
     listers: BTreeMap<String, Lister>,
+    /// How each agent whose provider lists commands and skills for a message lists them.
+    commanders: BTreeMap<String, Commander>,
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
     tools: Tools,
@@ -68,6 +71,12 @@ impl Agents {
         let name = name.into();
         self.listers.insert(name.clone(), lister);
         self.register(name, constructor)
+    }
+
+    /// Has the agent registered as `name` offer the commands and skills `commander` lists in a thread's folder.
+    pub fn listing_commands(mut self, name: impl Into<String>, commander: Commander) -> Self {
+        self.commanders.insert(name.into(), commander);
+        self
     }
 
     /// The agents' names: the first registered, then the others by name.
@@ -510,6 +519,20 @@ impl Daemon {
         Some(async move { git.diff(Path::new(&folder), started_at.as_deref()).await })
     }
 
+    /// What reads the whole of the content kept by `hash`, as text. The error says, for the user, why it cannot be
+    /// read.
+    pub(crate) fn content(&self, hash: ContentHash) -> impl Future<Output = Result<String, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            match tokio::task::spawn_blocking(move || store.kept(&hash)).await {
+                Ok(Ok(bytes)) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => Err("it is no longer kept".to_owned()),
+                Ok(Err(error)) => Err(format!("the daemon could not read it: {error}")),
+                Err(_) => Err("the daemon failed in reading it".to_owned()),
+            }
+        }
+    }
+
     /// The models the agent named `agent` offers: those its provider listed before, or else those it lists now, which
     /// are held from then on.
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static {
@@ -526,6 +549,35 @@ impl Daemon {
                 models.lock().expect("the models are consistent").insert(agent, listed.clone());
             }
             listed
+        }
+    }
+
+    /// The commands and skills the agent named `agent` offers a message in `folder`, as its provider lists them now;
+    /// an agent whose provider lists none offers none.
+    pub(crate) fn commands(&self, agent: &str, folder: &str) -> impl Future<Output = CommandList> + Send + 'static {
+        let commander = self.agents.commanders.get(agent).cloned();
+        let folder = PathBuf::from(folder);
+        async move {
+            match commander {
+                Some(commander) if folder.is_absolute() => commander(&folder).await,
+                _ => CommandList::Listed { commands: Vec::new(), skills: Vec::new() },
+            }
+        }
+    }
+
+    /// The files and folders under `folder` that match `query`, best first, and whether more matched, as
+    /// [`files::find`] finds them.
+    pub(crate) fn files(
+        &self,
+        folder: &str,
+        query: String,
+    ) -> impl Future<Output = (Vec<FileEntry>, bool)> + Send + 'static {
+        let (git, folder) = (self.git.clone(), PathBuf::from(folder));
+        async move {
+            if !folder.is_absolute() {
+                return (Vec::new(), false);
+            }
+            files::find(&git, &folder, &query).await
         }
     }
 

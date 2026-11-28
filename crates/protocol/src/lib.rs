@@ -25,7 +25,8 @@
 //! when the thread started, which the daemon reads from Git each time it is asked, and keeps nowhere, and answers with
 //! a [`DaemonMessage::Diff`], or a [`DaemonMessage::NoDiff`] that says why there is none, each naming the request it
 //! answers. One request at a time is read for a connection: a new one ends any it had not answered, which goes
-//! unanswered.
+//! unanswered. A [`ClientMessage::Content`] asks for the whole of a text the daemon keeps, as an attachment refers to
+//! it, which the daemon answers with a [`DaemonMessage::Content`] or a [`DaemonMessage::NoContent`].
 //!
 //! A thread also says what its agent runs on, its [`Settings`], as the agent's provider says, which the thread keeps,
 //! and the user's [`Limits`] on the provider's account, as the provider last said during a turn, which the daemon
@@ -120,7 +121,7 @@ pub mod tools;
 pub use attachment::{Attachment, ContentHash};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
-pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, temporary_path_for_sockets};
+pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
 pub use send_id::SendId;
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
@@ -131,7 +132,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +237,15 @@ pub enum ClientMessage {
     /// Asks which models the user may choose for the agent the daemon knows by the name `agent`. The daemon answers
     /// with a [`DaemonMessage::Models`], once its provider has said, or at once if it said before.
     Models { agent: String },
+    /// Asks which commands and skills the agent the daemon knows by the name `agent` offers for a message whose
+    /// thread works in `folder`, an absolute path on the daemon's machine, as its provider lists them there. The
+    /// daemon answers with a [`DaemonMessage::Commands`], once its provider has said.
+    Commands { agent: String, folder: String },
+    /// Asks for the files and folders under `folder`, an absolute path on the daemon's machine, whose paths match
+    /// `query`, best first, as the daemon finds them now, leaving out what Git ignores there. `request` is the
+    /// client's number for the request, which the answer, a [`DaemonMessage::Files`], names, and which may come after
+    /// the answers to what was sent after it.
+    Files { folder: String, query: String, request: u64 },
     /// Asks what differs in the repository of the folder of `thread` from the commit the folder was at when the
     /// thread started, or, for a thread with no record of that, from the commit it is at now. The daemon reads it
     /// from Git now, and answers once Git has said, with a [`DaemonMessage::Diff`] or a [`DaemonMessage::NoDiff`],
@@ -243,6 +253,11 @@ pub enum ClientMessage {
     /// which the answer names. It ends any `Diff` the connection sent before that has not been answered, which then
     /// is not; a thread the daemon does not have is answered with a `NoDiff`.
     Diff { thread: ThreadId, request: u64 },
+    /// Asks for the whole of the content the daemon keeps by the SHA-256 `sha256`, as an [`Attachment::Stored`] of
+    /// text refers to it, to show the user all of it. The daemon reads it now, and answers once it has, with a
+    /// [`DaemonMessage::Content`] or a [`DaemonMessage::NoContent`], which may come after the answers to what was sent
+    /// after it.
+    Content { sha256: ContentHash },
     /// Opens the terminal of `thread` that runs, or one started at `size` if none runs, as the user asks for it,
     /// from a connection whose room for it is `size`, which the terminal takes, as typing into it does. The daemon
     /// answers with a [`TerminalEvent::Screen`], then each change to the terminal until the connection leaves it or
@@ -367,6 +382,19 @@ pub enum DaemonMessage {
         agent: String,
         models: ModelList,
     },
+    /// The commands and skills the agent named `agent` offers in `folder`, as a [`ClientMessage::Commands`] asked.
+    Commands {
+        agent: String,
+        folder: String,
+        commands: CommandList,
+    },
+    /// The files and folders the [`ClientMessage::Files`] numbered `request` found, best first, and whether there
+    /// were more that match than these. A folder that cannot be read has none.
+    Files {
+        request: u64,
+        entries: Vec<FileEntry>,
+        truncated: bool,
+    },
     /// What differs in the repository of the folder of `thread`, as the [`ClientMessage::Diff`] numbered `request`
     /// asked.
     Diff {
@@ -379,6 +407,18 @@ pub enum DaemonMessage {
     NoDiff {
         thread: ThreadId,
         request: u64,
+        reason: String,
+    },
+    /// The whole of the content kept by the SHA-256 `sha256`, as a [`ClientMessage::Content`] asked, as text, each
+    /// run of bytes that is not UTF-8 read as U+FFFD.
+    Content {
+        sha256: ContentHash,
+        text: String,
+    },
+    /// Why the content kept by the SHA-256 `sha256` cannot be read for a [`ClientMessage::Content`], in words for the
+    /// user: it is no longer kept, as once every thread that had it is deleted, or the disk would not give it.
+    NoContent {
+        sha256: ContentHash,
         reason: String,
     },
     /// A change to the terminal of `thread` that the connection follows, by the following the client numbered
@@ -466,6 +506,9 @@ pub struct ThreadSummary {
     pub id: ThreadId,
     /// As [`Thread::project`] gives it.
     pub project: ProjectId,
+    /// As [`Thread::started_by`] gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<SendId>,
     pub agent: String,
     pub folder: String,
     /// What the thread is about, as [`Thread::title`] gives it.
@@ -800,6 +843,47 @@ pub enum ModelList {
     Listed { models: Vec<Model> },
     /// None can be listed now, for this reason, in words for the user.
     Unavailable { reason: String },
+}
+
+/// The commands and skills an agent offers a message, as its provider lists them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CommandList {
+    /// In the order the provider gives them, each name once.
+    Listed { commands: Vec<Command>, skills: Vec<Skill> },
+    /// None can be listed now, for this reason, in words for the user.
+    Unavailable { reason: String },
+}
+
+/// A command the agent's provider runs when a message starts with `/` and its name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Command {
+    /// Its name, without the `/`.
+    pub name: String,
+    /// What it does, in the provider's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// What it takes after its name, in the provider's words, such as `<file>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// A skill the agent's provider runs where a message names it as `$` and its name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skill {
+    pub name: String,
+    /// What it does, in the provider's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// A file or a folder a [`ClientMessage::Files`] found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    /// Its path from the folder searched, with `/` between its parts.
+    pub path: String,
+    /// Whether it is a folder.
+    pub folder: bool,
 }
 
 /// What a thread's agent runs on, as its provider's own program last said, which is never what Null Code asked it to
@@ -1365,6 +1449,7 @@ impl Thread {
         ThreadSummary {
             id: self.id,
             project: self.project,
+            started_by: self.started_by,
             agent: self.agent.clone(),
             folder: self.folder.clone(),
             title: self.title().into_owned(),

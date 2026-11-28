@@ -64,7 +64,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
     // Dropped with the connection, which stops following its threads.
     let mut followed = JoinSet::new();
     // The diff the client asked for last, while it is being read, each question of a thread's worktree, while Git
-    // counts what it holds, and the models it asked for. Each is answered once it is read, after whatever came
+    // counts what it holds, the models, commands, and files it asked for. Each is answered once it is read, after whatever came
     // between, which is why its answer names what it answers. A diff ends the diff before it, and the connection's end
     // ends them all, each ending every `git` still reading for it.
     let mut reading = JoinSet::new();
@@ -259,6 +259,33 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         let (models, outbox) = (daemon.models(agent.clone()), outbox.clone());
                         reading.spawn(async move {
                             let _ = outbox.send(DaemonMessage::Models { agent, models: models.await }).await;
+                        });
+                        continue;
+                    }
+                    ClientMessage::Content { sha256 } => {
+                        let (content, outbox) = (daemon.content(sha256), outbox.clone());
+                        reading.spawn(async move {
+                            let answer = match content.await {
+                                Ok(text) => DaemonMessage::Content { sha256, text },
+                                Err(reason) => DaemonMessage::NoContent { sha256, reason },
+                            };
+                            let _ = outbox.send(answer).await;
+                        });
+                        continue;
+                    }
+                    ClientMessage::Commands { agent, folder } => {
+                        let (commands, outbox) = (daemon.commands(&agent, &folder), outbox.clone());
+                        reading.spawn(async move {
+                            let commands = commands.await;
+                            let _ = outbox.send(DaemonMessage::Commands { agent, folder, commands }).await;
+                        });
+                        continue;
+                    }
+                    ClientMessage::Files { folder, query, request } => {
+                        let (found, outbox) = (daemon.files(&folder, query), outbox.clone());
+                        reading.spawn(async move {
+                            let (entries, truncated) = found.await;
+                            let _ = outbox.send(DaemonMessage::Files { request, entries, truncated }).await;
                         });
                         continue;
                     }
