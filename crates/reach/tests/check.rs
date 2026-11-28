@@ -5,6 +5,7 @@
 
 #![cfg(target_os = "linux")]
 
+use nullcode_protocol::temporary_path_for_sockets;
 use nullcode_reach::{Address, Allowed, Breach, Held, Observed, Places, Reach};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -14,6 +15,10 @@ use std::process::Command;
 use std::time::Duration;
 
 const PROBE: &str = env!("CARGO_BIN_EXE_reach-probe");
+
+/// The most that a path inside a probe's directory, at which a test binds a socket or has the probe reach one, adds
+/// to the directory's own.
+const SOCKETS_INSIDE: usize = 32;
 
 /// Places of the probe's own, with a file planted in its home directory, removed with everything in them when
 /// dropped.
@@ -26,9 +31,8 @@ struct Probed {
 
 impl Probed {
     fn new(test: &str) -> Self {
-        let directory = std::fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(format!("nullcode-reach-test-{test}-{}", std::process::id()));
+        let name = format!("nullcode-reach-test-{test}-{}", std::process::id());
+        let directory = temporary_path_for_sockets(&name, SOCKETS_INSIDE).unwrap();
         std::fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
         for made in ["home", "state", "run", "folder", "elsewhere"] {
             std::fs::create_dir(directory.join(made)).unwrap();
