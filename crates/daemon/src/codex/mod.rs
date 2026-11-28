@@ -203,13 +203,16 @@ impl Codex {
             }
             Err(Unbegun::Refused) => return unlisted("Codex would not begin a session to say which models it offers."),
         };
-        let (mut models, mut options, mut cursor) = (Vec::new(), BTreeMap::new(), None);
+        let (mut models, mut options, mut cursor, mut default) = (Vec::new(), BTreeMap::new(), None, None);
         for id in 1.. {
             let page = ClientRequest::ModelList(ModelListParams { cursor });
             let Ok(page) = call::<ModelListResponse>(&mut adapter, id, page).await else {
                 return unlisted("Codex did not say which models it offers.");
             };
             for entry in page.data {
+                if entry.is_default && default.is_none() {
+                    default = Some(entry.model.clone());
+                }
                 let offered = model_options(&entry);
                 if !offered.is_empty() {
                     options.insert(entry.model.clone(), offered);
@@ -221,7 +224,7 @@ impl Codex {
                 break;
             }
         }
-        ModelList::Listed { models, options }
+        ModelList::Listed { models, options, default }
     }
 
     /// How Codex lists the commands and skills it offers a message in a folder: its commands, and the skills an
@@ -1202,6 +1205,7 @@ impl Following<'_> {
                 }
             }
             Step::Settled(settings) => self.turn.settings(settings),
+            Step::Context(context) => self.turn.context(context),
             Step::Ended(outcome) => {
                 // Codex has resolved every request of the turn by now; any still open is answered all the same, so
                 // that nothing of Codex's could wait on it.

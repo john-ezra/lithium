@@ -180,6 +180,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         .listing_commands("claude", commanders.0)
         .listing_commands("codex", commanders.1)
         .listing_commands("antigravity", commanders.2)
+        .listing_live("antigravity")
 }
 
 #[cfg(test)]

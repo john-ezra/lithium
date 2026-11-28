@@ -1891,7 +1891,11 @@ async fn a_recorded_turn_says_what_claude_runs_on_and_how_much_of_the_plan_is_us
 
     client.exchange(&mut thread, &prompt).await;
 
-    let settings = Settings { model: Setting::new("claude-fable-5-2"), mode: Setting::new("default") };
+    let settings = Settings {
+        model: Setting::new("claude-fable-5-2"),
+        mode: Setting::new("default"),
+        runtime_mode: Some(RuntimeMode::ApprovalRequired),
+    };
     assert_eq!(thread.settings, settings);
     let Limits::Heard { windows } = &thread.limits else { panic!("no limits heard: {:?}", thread.limits) };
     let week = Window { minutes: std::num::NonZeroU32::new(7 * 24 * 60).unwrap(), models: None };
@@ -2816,10 +2820,10 @@ async fn a_removal_claude_code_flags_in_full_access_is_denied_with_its_warning_w
     assert!(told.contains(warning), "Claude was not given the warning: {told}");
 }
 
-/// The models offered are those Claude's own program lists, but its `default`, which names none, and with nothing
-/// of what Claude says beside them, such as the account; they are asked for once, while the daemon runs.
+/// The models offered are those Claude's own program lists, its `default` the one a thread runs on unchosen, with
+/// nothing of what Claude says beside them, such as the account; they are asked for once, while the daemon runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_models_offered_are_claudes_own_but_its_default_and_are_asked_for_once() {
+async fn the_models_offered_are_claudes_own_and_are_asked_for_once() {
     let listed = json!({"type": "call_result", "id": 1, "result": [
         {"value": "default", "displayName": "Default (recommended)", "description": "Opus 5"},
         {"value": "sonnet", "displayName": "Sonnet", "description": "Fast"},
@@ -2837,7 +2841,16 @@ async fn the_models_offered_are_claudes_own_but_its_default_and_are_asked_for_on
         }
     }
 
-    let sonnet = nullcode_protocol::Model { id: "sonnet".into(), name: "Sonnet".into(), description: "Fast".into() };
-    let models = nullcode_protocol::ModelList::Listed { models: vec![sonnet], options: Default::default() };
+    let model = |id: &str, name: &str, description: &str| nullcode_protocol::Model {
+        id: id.into(),
+        name: name.into(),
+        description: description.into(),
+    };
+    let listed = vec![model("default", "Default (recommended)", "Opus 5"), model("sonnet", "Sonnet", "Fast")];
+    let models = nullcode_protocol::ModelList::Listed {
+        models: listed,
+        options: Default::default(),
+        default: Some("default".to_owned()),
+    };
     assert_eq!(lists, [models.clone(), models]);
 }

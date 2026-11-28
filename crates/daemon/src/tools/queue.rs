@@ -122,25 +122,18 @@ fn queue(caller: Caller, arguments: Map<String, Value>) -> Calling {
             return found.map(|(id, text)| entry(*id, text, READ_CHARS)).ok_or_else(not_found);
         }
         let refused = |message| Failure { code: "orchestration_error", message };
-        let not_queued = || refused(format!("Queued run {} is not queued.", run.0));
-        found.ok_or_else(not_queued)?;
-        let still = |thread: &Snapshot| queued(thread).into_iter().find(|(id, _)| *id == run);
+        found.ok_or_else(|| refused(format!("Queued run {} is not queued.", run.0)))?;
+        // The agent may have been handed it as the change was asked, which then changes nothing, as the thread says.
+        let unchanged = |reason| refused(format!("Queued run {} was not changed: {reason}.", run.0));
         match action {
             "edit" => {
                 let text = needed(text(&arguments, "text", TEXT_LIMIT)?, "text")?;
-                target.edit_waiting(run, text.clone());
-                // The agent may have been handed it as the edit was made, which then changes nothing.
-                match target.read(still).ok_or_else(|| gone(&target))? {
-                    Some((id, edited)) if edited == text => Ok(entry(id, &edited, READ_CHARS)),
-                    _ => Err(not_queued()),
-                }
+                target.edit_waiting(run, text.clone()).map_err(unchanged)?;
+                Ok(entry(run, &text, READ_CHARS))
             }
             "cancel" => {
-                target.remove_waiting(run);
-                match target.read(still).ok_or_else(|| gone(&target))? {
-                    None => Ok(json!({"queuedRunId": run.0, "status": "cancelled"})),
-                    Some(_) => Err(not_queued()),
-                }
+                target.remove_waiting(run).map_err(unchanged)?;
+                Ok(json!({"queuedRunId": run.0, "status": "cancelled"}))
             }
             "reorder" => {
                 needed(arguments.get("beforeRunId"), "beforeRunId")?;
@@ -157,9 +150,7 @@ fn queue(caller: Caller, arguments: Map<String, Value>) -> Calling {
                         return Err(refused(format!("Queue target {} is not queued.", before.0)));
                     }
                 }
-                if !target.move_waiting(run, before) {
-                    return Err(not_queued());
-                }
+                target.move_waiting(run, before).map_err(unchanged)?;
                 Ok(json!({"queuedRunId": run.0, "beforeRunId": before.map(|before| before.0)}))
             }
             _ => {

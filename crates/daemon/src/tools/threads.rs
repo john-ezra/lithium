@@ -488,8 +488,8 @@ fn interrupt(caller: Caller, arguments: Map<String, Value>) -> Calling {
         match run.status {
             status if status.ended() => Ok(json!({"threadId": id.0, "runId": asked.0, "status": status.name()})),
             RunStatus::Queued => {
-                target.remove_waiting(asked);
-                if target.read(|thread| thread.waiting.iter().any(|waiting| waiting.id == asked)) == Some(true) {
+                // One the agent was handed as this was asked is running, and so is interrupted.
+                if target.remove_waiting(asked).is_err() {
                     target.interrupt(asked);
                 }
                 Ok(requested(asked))
