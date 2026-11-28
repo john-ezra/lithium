@@ -211,7 +211,7 @@ impl Search {
 
     /// Acts on `key`, and says what the user chose by it, if anything: up and down move among the rows, enter opens
     /// the one chosen, and escape, or ctrl+k again, goes back. Every other key is what is typed.
-    pub fn key(&mut self, key: &KeyEvent, list: &OnMachine) -> Option<Option<Chosen>> {
+    pub fn key(&mut self, key: &KeyEvent, list: &OnMachine, back: bool) -> Option<Option<Chosen>> {
         let choices = self.choices(list);
         let at = self.at(&choices);
         let chosen = match () {
@@ -224,7 +224,7 @@ impl Search {
                 self.chosen = choices.get(next).map(Choice::key);
                 None
             }
-            () if key.matches("escape") || key.matches("ctrl+k") => Some(Chosen::Back),
+            () if key.matches("escape") || back => Some(Chosen::Back),
             () if key.matches("enter") => match at.and_then(|at| choices.get(at)) {
                 Some(Choice::Thread(thread, _)) => Some(Chosen::Open(*thread)),
                 Some(Choice::Message(found)) => {

@@ -26,10 +26,6 @@ pub const SIDE_BY_SIDE_LEAST: u16 = 80;
 pub enum Asked {
     /// Go back to the thread.
     Back,
-    /// Show the list of threads.
-    Threads,
-    /// Show the thread's terminal.
-    Terminal,
     /// Ask the daemon what changed in the thread's folder again.
     Read,
 }
@@ -237,15 +233,9 @@ impl Changes {
     }
 
     /// Acts on `key`, and says what the screen is to do for it, if anything.
-    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Asked> {
-        if key.matches("escape") || key.matches("ctrl+o") {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Asked> {
+        if key.matches("escape") || back {
             return Some(Asked::Back);
-        }
-        if key.matches("ctrl+t") {
-            return Some(Asked::Threads);
-        }
-        if key.matches("ctrl+]") {
-            return Some(Asked::Terminal);
         }
         if key.matches("r") {
             return Some(Asked::Read);
@@ -369,8 +359,16 @@ impl Changes {
     }
 
     /// Draws the view as it stands, with the word for the link to the daemon while it is `down`, and the keys that
-    /// read the changes again and show the thread's terminal only while the daemon is `reachable`.
-    pub fn draw(&mut self, app: &App, down: Option<&str>, reachable: bool) {
+    /// read the changes again and show the thread's terminal only while the daemon is `reachable`. `threads` and
+    /// `terminal` name the keys that show the list and the terminal in its place, as the keys line names them, where
+    /// a key does.
+    pub fn draw(
+        &mut self,
+        app: &App,
+        down: Option<&str>,
+        reachable: bool,
+        (threads, terminal): (Option<String>, Option<String>),
+    ) {
         let (width, _) = app.size();
         let inside = usize::from(width).saturating_sub(2);
         let (title, status) = match &self.state {
@@ -410,9 +408,9 @@ impl Changes {
             (!self.turns.is_empty()).then_some("←→ turn"),
             scrolls.then_some("↑↓ scroll"),
             reachable.then_some("r read again"),
-            Some("ctrl+t threads"),
+            threads.as_deref(),
             Some("ctrl+c quit"),
-            reachable.then_some("ctrl+] terminal"),
+            terminal.as_deref().filter(|_| reachable),
         ];
         let keys: Vec<&str> = keys.into_iter().flatten().collect();
         self.keys.set_text(fitted(app, &keys, usize::from(width)));

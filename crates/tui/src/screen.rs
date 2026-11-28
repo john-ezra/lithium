@@ -27,6 +27,7 @@ use crate::fit::{
     columns, cut_end, cut_start, fitted_yielding, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
 use crate::issues::{self, Issues};
+use crate::keys::{self, Command, Keys, Place, Pressed};
 use crate::limits::{self, Form, Said};
 use crate::link::{Disconnected, On, Reconnected};
 use crate::list::{Chosen, Here, List, branch_shown, organizing, state_word};
@@ -88,6 +89,7 @@ pub fn build(
     machines: Machines,
     kept: Drafts,
     notifications: Notifications,
+    keys: Keys,
     now: impl Fn() -> u64 + 'static,
     send: impl FnMut(Machine, ClientMessage) -> bool + 'static,
 ) {
@@ -141,11 +143,12 @@ pub fn build(
         .child(&menu.view)
         .child(&message_box);
     let now = Rc::new(now);
-    let mut list = List::new(app, home.clone(), machines.clone(), {
+    let keys = Rc::new(RefCell::new(keys));
+    let mut list = List::new(app, home.clone(), machines.clone(), keys.clone(), {
         let now = now.clone();
         move || now()
     });
-    list.set_notifying(notifications.mode().key());
+    list.set_notifying(notifications.mode().hint());
     let changes = Changes::new(app);
     let terminal = TerminalPage::new(app);
     let chooser = Chooser::new(app);
@@ -248,6 +251,7 @@ pub fn build(
         visited: None,
         focused: true,
         notifications,
+        keys,
         send: Box::new(send),
     }));
     if nowhere {
@@ -813,31 +817,49 @@ struct Screen {
     /// Whether the terminal has the user's focus, as it says, which it is taken to until it says otherwise.
     focused: bool,
     notifications: Notifications,
+    /// The keys that run the commands, as the table binds them, and the keybindings file over it.
+    keys: Rc<RefCell<Keys>>,
     send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
 }
 
-/// The keys under the message box that give way first where the row has no room for every key, so that quitting, the
-/// tool calls, and the Git actions stay named on a terminal of 80 columns: views the user finds again from the list
-/// of threads, help with typing, attaching, and scrolling, the other ways to send a message than enter, and find
-/// and search.
-const YIELDING: &[&str] = &[
-    "ctrl+l issues",
-    "backspace unattach",
-    "ctrl+end latest",
-    "ctrl+o changes",
-    "ctrl+e edit from here",
-    "ctrl+a agents",
-    "ctrl+p settings",
-    "ctrl+] terminal",
-    "ctrl+v image",
-    "shift+enter new line",
-    "pgup pgdn scroll",
-    "ctrl+shift+enter send now",
-    "ctrl+enter queue",
-    "ctrl+f find",
-    "ctrl+k search",
-    "ctrl+d accounts",
+/// The page's commands whose keys act before find's and the menu's, and are the message box's at no time, which take
+/// their keys even where they do nothing then.
+const PAGE_FIRST: &[Command] = &[
+    Command::Threads,
+    Command::Accounts,
+    Command::Kept,
+    Command::Changes,
+    Command::Terminal,
+    Command::Rewind,
+    Command::Settings,
+    Command::Find,
+    Command::Git,
+    Command::Worktree,
+    Command::Issues,
+    Command::Agents,
 ];
+
+/// The page's commands whose keys act once find and an edit of a waiting message have had theirs, and pass on to the
+/// conversation and the message box where they do nothing then.
+const PAGE_THEN: &[Command] =
+    &[Command::Image, Command::Queue, Command::SendNow, Command::EditQueued, Command::Stop, Command::Calls];
+
+/// The command whose key shows `over`, and gives the page back there, as escape does, if one does.
+fn shown_by(over: Over) -> Option<Command> {
+    match over {
+        Over::Changes => Some(Command::Changes),
+        Over::Terminal => Some(Command::Terminal),
+        Over::Chooser => Some(Command::Settings),
+        Over::Agents => Some(Command::Agents),
+        Over::Actions => Some(Command::Git),
+        Over::Rewind => Some(Command::Rewind),
+        Over::Issues => Some(Command::Issues),
+        Over::Search => Some(Command::Palette),
+        Over::Accounts => Some(Command::Accounts),
+        // The list's own key that gives the page back is among its commands.
+        Over::List | Over::Schedules | Over::Writer => None,
+    }
+}
 
 /// The most lines of the message box's text that show at once.
 const MESSAGE_LINES: u16 = 8;
@@ -1188,10 +1210,9 @@ impl Screen {
     }
 
     /// Acts on `key` before the message box sees it, and says whether it did: in the view that shows in the page's
-    /// place, if one does, and else ctrl+t, which shows the list there, ctrl+o, which shows what changed in the
-    /// thread's folder there, ctrl+], which shows the thread's terminal there, ctrl+v, which attaches the clipboard's
-    /// image, backspace in an empty box, which takes the last file attached away, a new thread's worktree choice, and
-    /// the conversation's keys.
+    /// place, if one does, and else the page's commands, as the table of [`keys`] binds them, backspace in an empty
+    /// box, which takes the last file attached away, the keys of an edit of a waiting message, a new thread's worktree
+    /// choice, and the conversation's keys.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
@@ -1201,26 +1222,11 @@ impl Screen {
             self.kept_drafts.flush();
         }
         // As T3 Code opens its command palette from anywhere but the terminal.
-        if key.matches("ctrl+k") && !matches!(self.over, Some(Over::Terminal | Over::Search)) {
-            self.show_search(app);
+        if let Pressed::Runs(_) = self.command_key(app, key, &[Command::Palette]) {
             return true;
         }
         if let Some(over) = self.over {
-            return match over {
-                // The app's own keys, such as ctrl+c, still reach it.
-                Over::List => self.list_key(app, key) && !key.matches("ctrl+c"),
-                Over::Changes => self.changes_key(app, key) && !key.matches("ctrl+c"),
-                Over::Terminal => self.terminal_key(app, key),
-                Over::Chooser => self.chooser_key(app, key) && !key.matches("ctrl+c"),
-                Over::Agents => self.agents_key(app, key) && !key.matches("ctrl+c"),
-                Over::Actions => self.actions_key(app, key) && !key.matches("ctrl+c"),
-                Over::Rewind => self.rewind_key(app, key) && !key.matches("ctrl+c"),
-                Over::Issues => self.issues_key(app, key) && !key.matches("ctrl+c"),
-                Over::Search => self.search_key(app, key) && !key.matches("ctrl+c"),
-                Over::Accounts => self.accounts_key(app, key) && !key.matches("ctrl+c"),
-                Over::Schedules => self.schedules_key(app, key) && !key.matches("ctrl+c"),
-                Over::Writer => self.writer_key(app, key) && !key.matches("ctrl+c"),
-            };
+            return self.over_key(app, over, key);
         }
         let menu = (!self.find.is_open()).then(|| self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0));
         if let Some(keyed) = menu.flatten() {
@@ -1236,76 +1242,12 @@ impl Screen {
             self.follow_box(app, false);
             return true;
         }
-        if key.matches("ctrl+g") && self.shown_id().is_some() {
-            self.show_actions(app);
-            return true;
-        }
-        if key.matches("ctrl+l") {
-            if self.reachable() {
-                // As the scheduled tasks view does, so that nothing of another machine's shows or is acted on here.
-                if std::mem::replace(&mut self.issues_on, self.on) != self.on {
-                    self.issues.forget();
-                }
-                let asked = self.issues.show();
-                self.cover(app, Over::Issues);
-                self.issues_asked(app, Some(asked));
-            }
-            return true;
-        }
-        if key.matches("ctrl+a") {
-            if self.shown_id().is_some() {
-                self.cover(app, Over::Agents);
-            }
-            return true;
-        }
-        if key.matches("ctrl+t") {
-            if !self.starting() {
-                self.show_list(app);
-            }
-            return true;
-        }
-        if key.matches("ctrl+d") {
-            self.cover(app, Over::Accounts);
-            return true;
-        }
-        if key.matches("ctrl+r") {
-            self.take_kept(app);
-            return true;
-        }
-        if key.matches("ctrl+o") {
-            if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
-                self.read_changes(app, thread);
-                self.cover(app, Over::Changes);
-            }
-            return true;
-        }
-        if key.matches("ctrl+]") {
-            self.show_terminal(app);
-            return true;
-        }
-        if key.matches("ctrl+e") {
-            if self.rewinds() {
-                self.cover(app, Over::Rewind);
-            }
-            return true;
-        }
-        if key.matches("ctrl+p") {
-            self.show_chooser(app);
-            return true;
-        }
-        if key.matches("ctrl+f") {
-            self.open_find(app, None, None);
+        // A key of these that runs nothing now is still not the message box's.
+        if self.command_key(app, key, PAGE_FIRST) != Pressed::Unbound {
             return true;
         }
         if self.find.is_open() {
             return self.find_key(app, key);
-        }
-        if self.attaching() && key.matches("ctrl+v") {
-            app.read_clipboard_as(&attach::CLIPBOARD_IMAGES, |cx, outcome| {
-                // Back to the screen, which the read began inside of.
-                let _ = cx.app().proxy().send(Clipped(outcome));
-            });
-            return true;
         }
         // As a file attached is the box's first part, backspace at the start of an empty box takes the last away.
         if self.unattaches() && key.matches("backspace") {
@@ -1313,17 +1255,18 @@ impl Screen {
             self.refresh(app);
             return true;
         }
-        if self.queue_key(app, key) {
+        if self.edit_key(app, key) {
+            return true;
+        }
+        // Choosing among the calls has every key until it ends, but the one that ends it.
+        let choosing = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().chooses_calls());
+        let commands = if choosing { &[Command::Calls][..] } else { PAGE_THEN };
+        if let Pressed::Runs(_) = self.command_key(app, key, commands) {
             return true;
         }
         let conversation = match &self.shown {
             Shown::Thread(conversation) => conversation,
             Shown::New(New { stage: Stage::Starting(_), .. }) => return false,
-            Shown::New(_) if key.matches("ctrl+g") => {
-                self.choice.toggle(&self.message);
-                self.refresh(app);
-                return true;
-            }
             Shown::New(_) if self.choice.is_on() && key.matches("tab") => {
                 self.choice.switch(&self.message);
                 self.refresh(app);
@@ -1355,6 +1298,205 @@ impl Screen {
                 }
                 true
             }
+        }
+    }
+
+    /// Acts on `key` in the view `over`, which shows in the page's place, and says whether it did, as each view does
+    /// every key but the app's own, ctrl+c, and the terminal those its shell takes. The key of the command that shows a
+    /// view is handed to it as such, for it to give the page back by, as it does by escape; and in what has changed, the
+    /// keys of the list and the terminal show those in its place.
+    fn over_key(&mut self, app: &App, over: Over, key: &KeyEvent) -> bool {
+        let shown_by = shown_by(over);
+        let others: &[Command] = if over == Over::Changes { &[Command::Threads, Command::Terminal] } else { &[] };
+        let commands: Vec<Command> = shown_by.into_iter().chain(others.iter().copied()).collect();
+        let pressed = self.pressed(key, |command| commands.contains(&command).then_some(true));
+        let back = matches!(pressed, Pressed::Runs(command) if Some(command) == shown_by);
+        match pressed {
+            // The terminal's escape is its shell's.
+            Pressed::Runs(_) if back && over == Over::Terminal => {
+                self.reveal(app);
+                return true;
+            }
+            Pressed::Runs(command) if !back => {
+                self.run(app, command);
+                return true;
+            }
+            _ => {}
+        }
+        match over {
+            // The app's own keys, such as ctrl+c, still reach it.
+            Over::List => self.list_key(app, key) && !key.matches("ctrl+c"),
+            Over::Changes => self.changes_key(app, key, back) && !key.matches("ctrl+c"),
+            Over::Terminal => self.terminal.key(key),
+            Over::Chooser => self.chooser_key(app, key, back) && !key.matches("ctrl+c"),
+            Over::Agents => self.agents_key(app, key, back) && !key.matches("ctrl+c"),
+            Over::Actions => self.actions_key(app, key, back) && !key.matches("ctrl+c"),
+            Over::Rewind => self.rewind_key(app, key, back) && !key.matches("ctrl+c"),
+            Over::Issues => self.issues_key(app, key, back) && !key.matches("ctrl+c"),
+            Over::Search => self.search_key(app, key, back) && !key.matches("ctrl+c"),
+            Over::Accounts => self.accounts_key(app, key, back) && !key.matches("ctrl+c"),
+            Over::Schedules => self.schedules_key(app, key) && !key.matches("ctrl+c"),
+            Over::Writer => self.writer_key(app, key) && !key.matches("ctrl+c"),
+        }
+    }
+
+    /// What `key` does among `commands` where the page's keys act now, as [`Keys::pressed`] says, `works` saying of
+    /// each of them whether it works now.
+    fn pressed(&self, key: &KeyEvent, works: impl Fn(Command) -> Option<bool>) -> Pressed {
+        let context = self.context();
+        self.keys.borrow().pressed(key, self.place(), works, |name| context.holds(name))
+    }
+
+    /// Runs the command among `commands` that `key` runs now, if it runs one, and says what the key does.
+    fn command_key(&mut self, app: &App, key: &KeyEvent, commands: &[Command]) -> Pressed {
+        let pressed = self.pressed(key, |command| commands.contains(&command).then(|| self.works(app, command)));
+        if let Pressed::Runs(command) = pressed {
+            self.run(app, command);
+        }
+        pressed
+    }
+
+    /// Where the keys of the screen act now, for the table: the list where it shows, and else the page.
+    fn place(&self) -> Place {
+        if self.over == Some(Over::List) { Place::List } else { Place::Page }
+    }
+
+    /// What the names a keybinding's `when` may test hold now, as T3 Code's context has them.
+    fn context(&self) -> keys::Context {
+        let thread = match &self.shown {
+            Shown::Thread(conversation) => Some(conversation.borrow()),
+            Shown::New(_) => None,
+        };
+        let terminal_open = thread.as_ref().is_some_and(|conversation| conversation.thread().terminal);
+        let turn = thread.as_ref().is_some_and(|conversation| conversation.thread().running_turn.is_some());
+        let editing = thread.as_ref().is_some_and(|conversation| conversation.editing().is_some());
+        let composer = self.over.is_none() && self.message.is_focused();
+        keys::Context {
+            terminal_focus: self.over == Some(Over::Terminal),
+            terminal_open,
+            composer,
+            turn,
+            draft: matches!(self.shown, Shown::New(_)),
+            empty: composer && self.message.text().is_empty() && self.attached.is_empty() && !editing,
+        }
+    }
+
+    /// Whether `command`, of those the page or the screen's views run, does anything now.
+    fn works(&self, app: &App, command: Command) -> bool {
+        let reachable = self.reachable();
+        let thread = match &self.shown {
+            Shown::Thread(conversation) => Some(conversation.borrow()),
+            Shown::New(_) => None,
+        };
+        let views = reachable && thread.is_some();
+        let editing = thread.as_ref().is_some_and(|conversation| conversation.editing().is_some());
+        let choosing = matches!(&self.shown, Shown::New(New { stage, .. }) if !matches!(stage, Stage::Starting(_)));
+        if self.place() == Place::List && keys::entry_of(command).place != Place::Anywhere {
+            let (folder, agent, project) = self.here();
+            return self.list.works(
+                app,
+                command,
+                &Here { machine: self.on, folder: &folder, agent: agent.as_deref(), project },
+            );
+        }
+        match command {
+            Command::Palette => !matches!(self.over, Some(Over::Terminal | Over::Search)),
+            Command::Threads => !self.starting(),
+            Command::Accounts => true,
+            Command::Kept => !self.kept.is_empty(),
+            Command::Changes | Command::Terminal => views,
+            Command::Rewind => self.rewinds(),
+            Command::Agents => thread.is_some(),
+            Command::Settings => {
+                reachable && !self.starting() && self.selection().is_some() && self.shown_agent().is_some()
+            }
+            Command::Find | Command::Git => thread.is_some(),
+            Command::Worktree => choosing,
+            Command::Issues => reachable,
+            Command::Image => self.attaching(),
+            Command::Stop => !editing && thread.is_some_and(|conversation| conversation.stopping().is_some()),
+            Command::Queue => reachable && thread.is_some() && !editing,
+            Command::SendNow | Command::EditQueued => reachable && thread.is_some(),
+            Command::Calls => {
+                thread.is_some_and(|conversation| conversation.has_calls() || conversation.chooses_calls())
+            }
+            // The list's own, which [`List::works`] says of.
+            _ => false,
+        }
+    }
+
+    /// Runs `command`, which works now, as its key does where the page's keys act.
+    fn run(&mut self, app: &App, command: Command) {
+        if self.place() == Place::List && keys::entry_of(command).place != Place::Anywhere {
+            let (folder, agent, project) = self.here();
+            let here = Here { machine: self.on, folder: &folder, agent: agent.as_deref(), project };
+            let chosen = self.list.run(app, command, &here);
+            return self.list_chose(app, chosen);
+        }
+        match command {
+            Command::Palette => self.show_search(app),
+            Command::Threads => self.show_list(app),
+            Command::Accounts => self.cover(app, Over::Accounts),
+            Command::Kept => self.take_kept(app),
+            Command::Changes => {
+                if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
+                    self.read_changes(app, thread);
+                    self.cover(app, Over::Changes);
+                }
+            }
+            Command::Terminal => self.show_terminal(app),
+            Command::Rewind => self.cover(app, Over::Rewind),
+            Command::Agents => self.cover(app, Over::Agents),
+            Command::Settings => self.show_chooser(app),
+            Command::Find => self.open_find(app, None, None),
+            Command::Git => self.show_actions(app),
+            Command::Worktree => {
+                self.choice.toggle(&self.message);
+                self.refresh(app);
+            }
+            Command::Issues => {
+                // As the scheduled tasks view does, so that nothing of another machine's shows or is acted on here.
+                if std::mem::replace(&mut self.issues_on, self.on) != self.on {
+                    self.issues.forget();
+                }
+                let asked = self.issues.show();
+                self.cover(app, Over::Issues);
+                self.issues_asked(app, Some(asked));
+            }
+            Command::Image => {
+                app.read_clipboard_as(&attach::CLIPBOARD_IMAGES, |cx, outcome| {
+                    // Back to the screen, which the read began inside of.
+                    let _ = cx.app().proxy().send(Clipped(outcome));
+                });
+            }
+            Command::Stop => {
+                let Shown::Thread(conversation) = &self.shown else { return };
+                let stopping = conversation.borrow().stopping();
+                if let Some(stopping) = stopping {
+                    (self.send)(self.on, stopping);
+                }
+                self.refresh(app);
+            }
+            Command::Calls => {
+                let Shown::Thread(conversation) = &self.shown else { return };
+                conversation.borrow_mut().choose_calls(app);
+                self.refresh(app);
+            }
+            Command::EditQueued => {
+                let Shown::Thread(conversation) = &self.shown else { return };
+                let text = conversation.borrow_mut().edit_next(app, self.message.text());
+                if let Some(text) = text {
+                    self.message.set_text(text);
+                    self.refresh(app);
+                }
+            }
+            Command::SendNow => self.send_now(app),
+            Command::Queue => {
+                let text = self.message.text();
+                self.send_typed(app, &text, false);
+            }
+            // The list's own, which it runs while it shows.
+            _ => {}
         }
     }
 
@@ -1578,72 +1720,85 @@ impl Screen {
         let sends = reachable && !naming && !self.rewinding_shown();
         // As T3 Code's send button turns to Resume thread while the queue is held and the composer has nothing to send.
         let resumes = held && self.message.text().trim().is_empty() && self.attached.is_empty();
+        let bindings = self.keys.borrow();
+        let works = |command| self.works(app, command);
+        // Each with whether it gives way first where the row has no room for every key, so that quitting, the tool
+        // calls, and the Git actions stay named on a terminal of 80 columns.
+        let named =
+            |command: Command, word: &str| Some((bindings.hint(command, word, works)?, keys::entry_of(command).yields));
+        let key = |command: Command| named(command, keys::entry_of(command).hint);
+        let own = |hint: &str, yields: bool| Some((hint.to_owned(), yields));
         let hints = [
-            (queue && stops).then_some("esc stop"),
-            (queue && running && !stops).then_some("esc interrupt"),
-            (reachable && editing).then_some("esc cancel"),
-            Some("ctrl+t threads"),
-            (!self.kept.is_empty()).then_some("ctrl+r kept"),
-            sends.then_some(match () {
-                () if editing => "enter save",
-                () if resumes => "enter resume",
-                () => "enter send",
-            }),
-            (reachable && editing).then_some("ctrl+x remove"),
+            (queue && stops).then(|| key(Command::Stop)).flatten(),
+            (queue && running && !stops).then(|| named(Command::Stop, "interrupt")).flatten(),
+            (reachable && editing).then(|| own("esc cancel", false)).flatten(),
+            key(Command::Threads),
+            (!self.kept.is_empty()).then(|| key(Command::Kept)).flatten(),
+            sends
+                .then(|| match () {
+                    () if editing => own("enter save", false),
+                    () if resumes => own("enter resume", false),
+                    () => own("enter send", false),
+                })
+                .flatten(),
+            (reachable && editing).then(|| own("ctrl+x remove", false)).flatten(),
             // While a turn runs, the ways to send into it matter more than the help that gives way after them.
-            (queue && turn).then_some("ctrl+enter queue"),
-            (reachable && turn && (editing || waits)).then_some("ctrl+shift+enter send now"),
-            (queue && waits).then_some("ctrl+q edit"),
-            away.then_some("ctrl+end latest"),
-            self.unattaches().then_some("backspace unattach"),
-            views.then_some("ctrl+o changes"),
-            self.rewinds().then_some("ctrl+e edit from here"),
-            (views && self.has_agents()).then_some("ctrl+a agents"),
-            (reachable && !self.starting() && self.selection().is_some()).then_some("ctrl+p settings"),
-            naming.then_some("tab message"),
-            (worktree && !naming).then_some("tab branch"),
-            choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
-            Some("ctrl+c quit"),
-            views.then_some("ctrl+] terminal"),
-            (calls && !editing).then_some("ctrl+x calls"),
-            views.then_some("ctrl+g git"),
-            reachable.then_some("ctrl+l issues"),
-            (!naming && !editing).then_some("ctrl+v image"),
-            (!naming).then_some("shift+enter new line"),
-            scrolls.then_some("pgup pgdn scroll"),
-            self.shown_id().is_some().then_some("ctrl+f find"),
-            self.up(self.on).then_some("ctrl+k search"),
-            Some("ctrl+d accounts"),
+            (queue && turn).then(|| key(Command::Queue)).flatten(),
+            (reachable && turn && (editing || waits)).then(|| key(Command::SendNow)).flatten(),
+            (queue && waits).then(|| key(Command::EditQueued)).flatten(),
+            away.then(|| own("ctrl+end latest", true)).flatten(),
+            self.unattaches().then(|| own("backspace unattach", true)).flatten(),
+            views.then(|| key(Command::Changes)).flatten(),
+            self.rewinds().then(|| key(Command::Rewind)).flatten(),
+            (views && self.has_agents()).then(|| key(Command::Agents)).flatten(),
+            (reachable && !self.starting() && self.selection().is_some()).then(|| key(Command::Settings)).flatten(),
+            naming.then(|| own("tab message", false)).flatten(),
+            (worktree && !naming).then(|| own("tab branch", false)).flatten(),
+            choosing.then(|| named(Command::Worktree, if worktree { "no worktree" } else { "worktree" })).flatten(),
+            own("ctrl+c quit", false),
+            views.then(|| key(Command::Terminal)).flatten(),
+            (calls && !editing).then(|| key(Command::Calls)).flatten(),
+            views.then(|| key(Command::Git)).flatten(),
+            reachable.then(|| key(Command::Issues)).flatten(),
+            (!naming && !editing).then(|| key(Command::Image)).flatten(),
+            (!naming).then(|| own("shift+enter new line", true)).flatten(),
+            scrolls.then(|| own("pgup pgdn scroll", true)).flatten(),
+            self.shown_id().is_some().then(|| key(Command::Find)).flatten(),
+            self.up(self.on).then(|| key(Command::Palette)).flatten(),
+            key(Command::Accounts),
         ];
+        let threads_key = bindings.key_of(Command::Threads, works);
+        drop(bindings);
         let menu = (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu);
-        let hints = hints.into_iter().flatten().filter(|hint| {
+        let hints = hints.into_iter().flatten().filter(|(hint, _)| {
             let key = hint.split(' ').next().unwrap_or_default();
             menu.is_none_or(|menu| !menu.takes(key))
         });
         let finding = self.find.is_open() && self.shown_id().is_some();
-        let hints: Vec<&str> = match (among_calls, finding) {
-            (true, _) => vec!["↑↓ call", "enter open or close", "esc back", "ctrl+c quit"],
+        let fixed = |hints: &[&str]| hints.iter().map(|hint| ((*hint).to_owned(), false)).collect::<Vec<_>>();
+        let hints: Vec<(String, bool)> = match (among_calls, finding) {
+            (true, _) => fixed(&["↑↓ call", "enter open or close", "esc back", "ctrl+c quit"]),
             (false, true) => {
-                let scroll = scrolls.then_some("pgup pgdn scroll");
-                ["enter next", "shift+enter previous", "esc close"]
-                    .into_iter()
-                    .chain(scroll)
-                    .chain(["ctrl+c quit"])
-                    .collect()
+                let scroll = scrolls.then_some(("pgup pgdn scroll".to_owned(), true));
+                let mut hints = fixed(&["enter next", "shift+enter previous", "esc close"]);
+                hints.extend(scroll);
+                hints.extend(fixed(&["ctrl+c quit"]));
+                hints
             }
-            (false, false) => menu.map_or(&[][..], Menu::hints).iter().copied().chain(hints).collect(),
+            (false, false) => fixed(menu.map_or(&[][..], Menu::hints)).into_iter().chain(hints).collect(),
         };
         if let Shown::Thread(conversation) = &self.shown {
             self.find.show_count(conversation.borrow().found());
         }
         // The border's two corners, and a stretch of it on each side of the title.
-        self.message_box.bottom_title(fitted_yielding(app, hints, YIELDING, width.saturating_sub(4)));
+        self.message_box.bottom_title(fitted_yielding(app, hints, width.saturating_sub(4)));
         let others = self.list.asking_besides(self.shown_id());
+        let threads_key = threads_key.map(|key| format!(" · {key}")).unwrap_or_default();
         let says = match others {
             0 => Vec::new(),
-            1 => vec!["another thread is asking · ctrl+t".to_owned(), "another thread is asking".to_owned()],
+            1 => vec![format!("another thread is asking{threads_key}"), "another thread is asking".to_owned()],
             others => {
-                vec![format!("{others} other threads are asking · ctrl+t"), format!("{others} others are asking")]
+                vec![format!("{others} other threads are asking{threads_key}"), format!("{others} others are asking")]
             }
         };
         let said = says.into_iter().find(|said| columns(app, said) <= width.saturating_sub(4));
@@ -1751,7 +1906,11 @@ impl Screen {
                 1 => " 1 more is kept after it.".to_owned(),
                 more => format!(" {more} more are kept after it."),
             };
-            format!("Kept: what you had typed for {whose}. ctrl+r puts it in the box.{more}")
+            let puts = match self.keys.borrow().key_of(Command::Kept, |command| self.works(app, command)) {
+                Some(key) => format!(" {key} puts it in the box."),
+                None => String::new(),
+            };
+            format!("Kept: what you had typed for {whose}.{puts}{more}")
         });
         let about: Vec<String> = link.into_iter().chain(self.notes.iter().cloned()).chain(kept).collect();
         (!about.is_empty()).then(|| about.join("\n"))
@@ -1957,7 +2116,11 @@ impl Screen {
         self.page.visible(false);
         app.blur();
         match over {
-            Over::List => self.list.show(app, !self.nowhere, self.shown_id()),
+            Over::List => {
+                let (folder, agent, project) = self.here();
+                let here = Here { machine: self.on, folder: &folder, agent: agent.as_deref(), project };
+                self.list.show(app, !self.nowhere, self.shown_id(), &here);
+            }
             Over::Changes => {
                 self.changes.view.visible(true);
                 self.draw_over(app);
@@ -2100,8 +2263,8 @@ impl Screen {
     }
 
     /// Acts on `key` while the chooser is shown, and says whether it did, as it does every key.
-    fn chooser_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        match self.chooser.key(app, key) {
+    fn chooser_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
+        match self.chooser.key(app, key, back) {
             Some(Chose::Took { agent, selection }) => {
                 match &mut self.shown {
                     Shown::Thread(conversation) => {
@@ -2216,8 +2379,8 @@ impl Screen {
 
     /// Acts on `key` while the accounts show, and says whether it did, as it does every key: a change chosen goes to
     /// the daemon, if it can be told, and escape goes back.
-    fn accounts_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        match self.accounts.key(app, key) {
+    fn accounts_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
+        match self.accounts.key(app, key, back) {
             Some(accounts::Chosen::Change(change)) => {
                 let on = self.accounts_on;
                 if self.up(on) && (self.send)(on, ClientMessage::ChangeAccount { change }) {
@@ -2253,8 +2416,8 @@ impl Screen {
 
     /// Acts on `key` while the question to rewind the thread shown shows, and says whether it did, as it does every
     /// key: a rewind chosen is asked of the daemon, and the thread shows again.
-    fn rewind_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        match self.rewind.key(app, key) {
+    fn rewind_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
+        match self.rewind.key(app, key, back) {
             Some(rewind::Chosen::Rewind { thread, message, files, prompt }) => {
                 if self.reachable() && (self.send)(self.on, ClientMessage::Rewind { thread, message, files }) {
                     self.rewinding.insert((At::new(self.on, thread), message), prompt);
@@ -2334,8 +2497,8 @@ impl Screen {
         true
     }
 
-    fn agents_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        match self.agents.key(key) {
+    fn agents_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
+        match self.agents.key(key, back) {
             Some(agents::Chosen::Open(id)) => self.open(app, At::new(self.on, id)),
             Some(agents::Chosen::Stop(thread)) if self.up(self.on) => {
                 (self.send)(self.on, ClientMessage::Stop { thread });
@@ -2348,8 +2511,8 @@ impl Screen {
 
     /// Acts on `key` while the Git actions of the thread's folder show, and says whether the view took it: a key it
     /// does not take goes on to the commit message being typed. Each action the view asks for is sent to the daemon.
-    fn actions_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let (took, asked) = self.actions.key(app, key, self.reachable());
+    fn actions_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
+        let (took, asked) = self.actions.key(app, key, self.reachable(), back);
         match asked {
             Some(actions::Asked::Back) => {
                 self.reveal(app);
@@ -2379,10 +2542,10 @@ impl Screen {
     }
 
     /// Acts on `key` while the issues show, as the view takes every key but the app's own.
-    fn issues_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+    fn issues_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         let (thread, linked, project) = self.issues_here();
         let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
-        let asked = self.issues.key(key, &issues::Here { thread, linked: &linked, project }, self.reachable());
+        let asked = self.issues.key(key, &issues::Here { thread, linked: &linked, project }, self.reachable(), back);
         self.issues_asked(app, asked);
         true
     }
@@ -2605,8 +2768,19 @@ impl Screen {
     fn draw_over(&mut self, app: &App) {
         let down = self.disconnected.get(&self.on).map(down_word);
         match self.over {
-            Some(Over::List) => self.list.draw(app),
-            Some(Over::Changes) => self.changes.draw(app, down, self.reachable()),
+            Some(Over::List) => {
+                let (folder, agent, project) = self.here();
+                let here = Here { machine: self.on, folder: &folder, agent: agent.as_deref(), project };
+                self.list.draw(app, &here);
+            }
+            Some(Over::Changes) => {
+                let bindings = self.keys.borrow();
+                let works = |command| self.works(app, command);
+                let threads = bindings.hint(Command::Threads, keys::entry_of(Command::Threads).hint, works);
+                let terminal = bindings.hint(Command::Terminal, keys::entry_of(Command::Terminal).hint, works);
+                drop(bindings);
+                self.changes.draw(app, down, self.reachable(), (threads, terminal));
+            }
             Some(Over::Terminal) => {
                 // Only while the daemon can be told, so that a new room it was not told is asked for once it can be.
                 if self.reachable()
@@ -2724,7 +2898,14 @@ impl Screen {
         }
         let (folder, agent, project) = self.here();
         let here = Here { machine: self.on, folder: &folder, agent: agent.as_deref(), project };
-        match self.list.key(app, key, here) {
+        let chosen = self.list.key(app, key, &here);
+        self.list_chose(app, chosen);
+        true
+    }
+
+    /// Does what the user chose in the list, if anything, and draws it as it then stands.
+    fn list_chose(&mut self, app: &App, chosen: Option<Chosen>) {
+        match chosen {
             Some(Chosen::Open(id)) => self.open(app, id),
             Some(Chosen::New { machine, agent, folder }) => {
                 let new = self.new_from_here(machine, agent, folder);
@@ -2732,10 +2913,7 @@ impl Screen {
             }
             Some(Chosen::Defaults(project)) => self.show_defaults(app, project),
             Some(Chosen::Back) => self.reveal(app),
-            Some(Chosen::Schedules) => {
-                self.cover(app, Over::Schedules);
-                return true;
-            }
+            Some(Chosen::Schedules) => return self.cover(app, Over::Schedules),
             Some(Chosen::Add { machine, folder }) => {
                 if (self.send)(machine, ClientMessage::AddProject { folder: folder.clone() }) {
                     self.opening(machine).push_back(Opening::AddProject(folder));
@@ -2792,21 +2970,18 @@ impl Screen {
             }
             Some(Chosen::Notify) => {
                 let said = self.notifications.choose_next(app);
-                self.list.set_notifying(self.notifications.mode().key());
+                self.list.set_notifying(self.notifications.mode().hint());
                 self.list.say(said);
             }
             None => {}
         }
         self.list_changed(app);
-        true
     }
 
     /// Acts on `key` while what changed in the thread's folder shows, and says whether it did, as it does every key.
-    fn changes_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        match self.changes.key(app, key) {
+    fn changes_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
+        match self.changes.key(app, key, back) {
             Some(Asked::Back) => self.reveal(app),
-            Some(Asked::Threads) => self.show_list(app),
-            Some(Asked::Terminal) => self.show_terminal(app),
             Some(Asked::Read) => {
                 if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
                     self.read_changes(app, thread);
@@ -2850,16 +3025,6 @@ impl Screen {
             let content = content.map(String::as_str).map_err(String::as_str);
             conversation.borrow_mut().took_content(app, sha256, content);
         }
-    }
-
-    /// Acts on `key` while the terminal is shown, and says whether it did: ctrl+] gives the page back, and every other
-    /// key goes on to the terminal while it opens or its shell runs, and else to the app.
-    fn terminal_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        if key.matches("ctrl+]") {
-            self.reveal(app);
-            return true;
-        }
-        self.terminal.key(key)
     }
 
     /// Shows the thread `id`, at once if the screen follows it already, asking the daemon to look where its folder
@@ -3231,59 +3396,40 @@ impl Screen {
         conversation.editing().map(|editing| (conversation.thread().id, editing.message))
     }
 
-    /// Acts on `key` for the user's waiting messages of the thread shown, as T3 Code's keys and its buttons for them
-    /// act, and says whether it did: ctrl+q edits the message that waited last in the box, or, while one is edited,
-    /// the one before it, or, past the first, gives the box back what it held; while one is edited,
-    /// escape cancels the edit and ctrl+x removes the message; ctrl+shift+enter sends the one edited, as saved, or
-    /// else the one that waited first, into the turn that runs; and ctrl+enter sends what the box holds to wait for
-    /// a turn of its own, where enter would send it into the turn.
-    fn queue_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+    /// Acts on `key` while the box edits one of the user's waiting messages, as T3 Code's buttons for it act, and says
+    /// whether it did: enter saves the edit, escape cancels it, and ctrl+x removes the message.
+    fn edit_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let Shown::Thread(conversation) = &self.shown else { return false };
-        let conversation = conversation.clone();
         // Choosing among the calls has every key until it ends.
-        if !self.reachable() || conversation.borrow().chooses_calls() {
+        if !self.reachable() || conversation.borrow().chooses_calls() || self.editing().is_none() {
             return false;
         }
-        let editing = self.editing().is_some();
-        let into_box = |screen: &mut Self, text: Option<String>| {
-            let Some(text) = text else { return };
-            screen.message.set_text(text);
-            screen.refresh(app);
-        };
-        if key.matches("ctrl+q") {
-            let text = conversation.borrow_mut().edit_next(app, self.message.text());
-            into_box(self, text);
-            true
-        } else if key.matches("enter") && editing {
+        if key.matches("enter") {
             // As T3 Code saves an edit of a waiting message before the box's words can answer a request.
             let text = self.message.text();
             self.send_typed(app, &text, false);
-            true
-        } else if key.matches("escape") && editing {
+        } else if key.matches("escape") {
             self.end_edit(app, Edited::Cancelled);
-            true
-        } else if key.matches("ctrl+x") && editing {
+        } else if key.matches("ctrl+x") {
             self.end_edit(app, Edited::Removed);
-            true
-        } else if key.matches("ctrl+shift+enter") {
-            if editing {
-                self.end_edit(app, Edited::SentNow);
-            } else {
-                let (thread, first) = {
-                    let conversation = conversation.borrow();
-                    (conversation.thread().clone(), conversation.users_waiting().first().copied())
-                };
-                if let (Some(item), Some(turn)) = (first, thread.running_turn) {
-                    (self.send)(self.on, ClientMessage::SendNow { thread: thread.id, item, turn });
-                }
-            }
-            true
-        } else if key.matches("ctrl+enter") && !editing {
-            let text = self.message.text();
-            self.send_typed(app, &text, false);
-            true
         } else {
-            false
+            return false;
+        }
+        true
+    }
+
+    /// Sends the waiting message the box edits, as saved, or else the one that waited first, into the turn that runs.
+    fn send_now(&mut self, app: &App) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        if self.editing().is_some() {
+            return self.end_edit(app, Edited::SentNow);
+        }
+        let (thread, first) = {
+            let conversation = conversation.borrow();
+            (conversation.thread().clone(), conversation.users_waiting().first().copied())
+        };
+        if let (Some(item), Some(turn)) = (first, thread.running_turn) {
+            (self.send)(self.on, ClientMessage::SendNow { thread: thread.id, item, turn });
         }
     }
 
@@ -3577,8 +3723,8 @@ impl Screen {
     }
 
     /// Acts on `key` while the search shows, and says whether it did: a key it does not take is typed.
-    fn search_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let Some(chosen) = self.search.key(key, &self.list.on(self.on)) else { return false };
+    fn search_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
+        let Some(chosen) = self.search.key(key, &self.list.on(self.on), back) else { return false };
         match chosen {
             Some(search::Chosen::Back) => match self.searched_from.take() {
                 Some((over, focused)) => {

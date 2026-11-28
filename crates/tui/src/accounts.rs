@@ -171,7 +171,7 @@ impl Accounts {
     }
 
     /// Acts on `key`, and says what the user chose by it, if anything.
-    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Chosen> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Chosen> {
         if key.kind == KeyEventKind::Release {
             return None;
         }
@@ -184,11 +184,11 @@ impl Accounts {
         let rows = self.cursor_rows();
         let at = rows.iter().position(|row| *row == self.cursor).unwrap_or(0);
         let Some(account) = self.accounts.get(self.cursor.account()).cloned() else {
-            return (key.matches("escape") || key.matches("ctrl+d")).then_some(Chosen::Back);
+            return (key.matches("escape") || back).then_some(Chosen::Back);
         };
         let id = account.id.clone();
         match self.cursor {
-            _ if key.matches("escape") || key.matches("ctrl+d") => return Some(Chosen::Back),
+            _ if key.matches("escape") || back => return Some(Chosen::Back),
             _ if key.matches("up") => self.cursor = rows[at.saturating_sub(1)],
             _ if key.matches("down") => self.cursor = rows[(at + 1).min(rows.len() - 1)],
             Row::Account(_) if key.matches("a") => self.ask(Asking::NewName(account.provider.clone()), ""),

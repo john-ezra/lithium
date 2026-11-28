@@ -214,11 +214,11 @@ impl Issues {
 
     /// Acts on `key`, given where the view shows from and whether the daemon can be reached, and says what the screen
     /// is to do, if anything.
-    pub fn key(&mut self, key: &KeyEvent, here: &Here, reachable: bool) -> Option<Asked> {
+    pub fn key(&mut self, key: &KeyEvent, here: &Here, reachable: bool, back: bool) -> Option<Asked> {
         match self.stage {
             Stage::Key => self.key_typed(key, reachable),
             Stage::Teams { cursor } => self.team_key(key, here, cursor, reachable),
-            Stage::Issues => self.issue_key(key, here, reachable),
+            Stage::Issues => self.issue_key(key, here, reachable, back),
         }
     }
 
@@ -283,8 +283,8 @@ impl Issues {
         Some(self.status_ask(LinearAsk::Bind { project, teams: bound }))
     }
 
-    fn issue_key(&mut self, key: &KeyEvent, here: &Here, reachable: bool) -> Option<Asked> {
-        if key.matches("escape") || key.matches("ctrl+l") {
+    fn issue_key(&mut self, key: &KeyEvent, here: &Here, reachable: bool, back: bool) -> Option<Asked> {
+        if key.matches("escape") || back {
             return Some(Asked::Back);
         }
         let count = self.rows_listed().len();

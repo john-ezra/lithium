@@ -248,16 +248,19 @@ pub fn fitted(app: &App, hints: &[&str], room: usize) -> String {
         .unwrap_or_default()
 }
 
-/// `hints`, as [`fitted`] joins them, but where they do not all fit, those among `yielding` give way first, the last
-/// of them first, so that the keys that matter most keep their place however many come before them.
-pub fn fitted_yielding(app: &App, mut hints: Vec<&str>, yielding: &[&str], room: usize) -> String {
-    let fits = |hints: &[&str]| columns(app, &format!(" {} ", hints.join(" · "))) <= room;
+/// `hints`, as [`fitted`] joins them, but where they do not all fit, those that yield give way first, the last of them
+/// first, so that the keys that matter most keep their place however many come before them.
+pub fn fitted_yielding(app: &App, mut hints: Vec<(String, bool)>, room: usize) -> String {
+    fn named(hints: &[(String, bool)]) -> Vec<&str> {
+        hints.iter().map(|(hint, _)| hint.as_str()).collect()
+    }
+    let fits = |hints: &[(String, bool)]| columns(app, &format!(" {} ", named(hints).join(" · "))) <= room;
     while !fits(&hints)
-        && let Some(last) = hints.iter().rposition(|hint| yielding.contains(hint))
+        && let Some(last) = hints.iter().rposition(|(_, yields)| *yields)
     {
         hints.remove(last);
     }
-    fitted(app, &hints, room)
+    fitted(app, &named(&hints), room)
 }
 
 #[cfg(test)]

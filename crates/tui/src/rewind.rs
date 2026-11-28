@@ -98,10 +98,10 @@ impl Rewind {
 
     /// Acts on `key`, and says what the user chose by it, if anything. A key held down, where the terminal says so, is
     /// pressed once.
-    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Chosen> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Chosen> {
         let last = self.messages.len().saturating_sub(1);
         let moved = match () {
-            () if key.matches("escape") || key.matches("ctrl+e") => return Some(Chosen::Back),
+            () if key.matches("escape") || back => return Some(Chosen::Back),
             () if key.matches("up") => self.cursor.saturating_sub(1),
             () if key.matches("down") => (self.cursor + 1).min(last),
             () if key.kind == KeyEventKind::Repeat => return None,

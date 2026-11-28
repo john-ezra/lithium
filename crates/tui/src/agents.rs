@@ -74,12 +74,12 @@ impl Agents {
     }
 
     /// Acts on `key`, and says what the user chose by it, if anything.
-    pub fn key(&mut self, key: &KeyEvent) -> Option<Chosen> {
+    pub fn key(&mut self, key: &KeyEvent, back: bool) -> Option<Chosen> {
         let last = self.shown.len().saturating_sub(1);
         match () {
             () if key.matches("up") => self.cursor = self.cursor.saturating_sub(1),
             () if key.matches("down") => self.cursor = (self.cursor + 1).min(last),
-            () if key.matches("escape") || key.matches("ctrl+a") => return Some(Chosen::Back),
+            () if key.matches("escape") || back => return Some(Chosen::Back),
             () if key.matches("enter") => return self.shown.get(self.cursor).map(|agent| Chosen::Open(agent.thread)),
             () if key.matches("x") => {
                 let chosen = self.shown.get(self.cursor).filter(|agent| agent.runs);

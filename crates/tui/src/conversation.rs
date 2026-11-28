@@ -696,14 +696,6 @@ impl Conversation {
         if let Some(did) = self.calls_key(app, key) {
             return did;
         }
-        if key.matches("escape") && self.reachable && self.stops() {
-            return Key::Sends(vec![ClientMessage::Stop { thread: self.thread.id }]);
-        }
-        if key.matches("escape")
-            && let Some(turn) = self.interruptible()
-        {
-            return Key::Sends(vec![ClientMessage::Interrupt { thread: self.thread.id, turn }]);
-        }
         match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
             Some(Answering::Request) => self.request_key(app, key),
             Some(Answering::Question(_)) => self.questions_key(app, key),
@@ -813,23 +805,24 @@ impl Conversation {
         true
     }
 
-    /// Acts on `key` for choosing among the calls, as T3 Code's rows of work are each opened and closed, and says what
-    /// it did if it took the key: ctrl+x starts choosing, the mark on the last call in sight, or else the last call,
-    /// and ends it again. While the user chooses, up and down move the mark to the call before or after, which they
-    /// bring into sight; enter and space open the call marked or close it; and escape ends choosing. Any other key ends
-    /// choosing and then acts as it would.
+    /// Starts choosing among the calls, as T3 Code's rows of work are each opened and closed, the mark on the last call
+    /// in sight, or else the last call; or, while the user chooses, ends it.
+    pub fn choose_calls(&mut self, app: &App) {
+        if self.marked.is_some() {
+            return self.mark(app, None);
+        }
+        let calls = self.calls();
+        let in_sight = calls.iter().rev().find(|call| self.in_sight(**call));
+        if let Some(&call) = in_sight.or(calls.last()) {
+            self.mark(app, Some(call));
+        }
+    }
+
+    /// Acts on `key` while the user chooses among the calls, and says what it did if it took the key: up and down move
+    /// the mark to the call before or after, which they bring into sight; enter and space open the call marked or close
+    /// it; and escape ends choosing. Any other key ends choosing and then acts as it would.
     fn calls_key(&mut self, app: &App, key: &KeyEvent) -> Option<Key> {
-        let Some(marked) = self.marked else {
-            if !key.matches("ctrl+x") {
-                return None;
-            }
-            let calls = self.calls();
-            let in_sight = calls.iter().rev().find(|call| self.in_sight(**call));
-            if let Some(&call) = in_sight.or(calls.last()) {
-                self.mark(app, Some(call));
-            }
-            return Some(Key::Taken);
-        };
+        let marked = self.marked?;
         let calls = self.calls();
         let at = calls.iter().position(|call| *call == marked);
         match () {
@@ -844,7 +837,7 @@ impl Conversation {
                 }
             }
             () if key.matches("enter") || key.matches("space") => return Some(self.open_or_close(app, marked)),
-            () if key.matches("escape") || key.matches("ctrl+x") => self.mark(app, None),
+            () if key.matches("escape") => self.mark(app, None),
             () => {
                 self.mark(app, None);
                 return None;
@@ -937,7 +930,7 @@ impl Conversation {
         self.marked.is_some()
     }
 
-    /// Whether the conversation shows a call, which ctrl+x chooses among.
+    /// Whether the conversation shows a call, which the user may choose among.
     pub fn has_calls(&self) -> bool {
         self.items.values().any(|shown| matches!(shown, Shown::Own { body: Body::Tool(_), .. }))
     }
@@ -1202,13 +1195,23 @@ impl Conversation {
         self.thread.running_turn.or(first).filter(|_| self.reachable)
     }
 
-    /// Whether escape interrupts a turn now.
+    /// Whether a turn can be interrupted now.
     pub fn interrupts(&self) -> bool {
         self.interruptible().is_some()
     }
 
-    /// Whether escape stops the thread now: a task it delegated has yet to end, which the stop ends, down the tree,
-    /// with the turn, or it watches a pull request, whose watch the stop ends, as T3 Code's stop does.
+    /// What stops the thread now, if anything does: the stop of all it runs where [`Self::stops`] says it stops, and
+    /// else the interrupt of its turn.
+    pub fn stopping(&self) -> Option<ClientMessage> {
+        if self.reachable && self.stops() {
+            return Some(ClientMessage::Stop { thread: self.thread.id });
+        }
+        Some(ClientMessage::Interrupt { thread: self.thread.id, turn: self.interruptible()? })
+    }
+
+    /// Whether a stop stops the thread now, rather than interrupt its turn: a task it delegated has yet to end, which
+    /// the stop ends, down the tree, with the turn, or it watches a pull request, whose watch the stop ends, as T3
+    /// Code's stop does.
     pub fn stops(&self) -> bool {
         self.thread.tasks.iter().any(|task| task.ended.is_none()) || self.thread.watched().next().is_some()
     }

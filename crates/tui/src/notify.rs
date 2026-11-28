@@ -58,13 +58,13 @@ impl Mode {
         }
     }
 
-    /// The key that chooses the next, as the list's keys name it.
-    pub fn key(self) -> &'static str {
+    /// What the list's keys call the command that chooses the next, after its key.
+    pub fn hint(self) -> &'static str {
         match self {
-            Mode::Off => "b notify off",
-            Mode::Notifications => "b notify desktop",
-            Mode::Sound => "b notify sound",
-            Mode::NotificationsWithSound => "b notify both",
+            Mode::Off => "notify off",
+            Mode::Notifications => "notify desktop",
+            Mode::Sound => "notify sound",
+            Mode::NotificationsWithSound => "notify both",
         }
     }
 

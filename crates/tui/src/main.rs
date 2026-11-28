@@ -11,6 +11,7 @@ mod find;
 mod fit;
 mod input;
 mod issues;
+mod keys;
 mod limits;
 mod link;
 mod list;
@@ -334,8 +335,9 @@ fn show(
         Some(state) => Notifications::in_state(state, terminal),
         None => Notifications::kept_nowhere(terminal),
     };
+    let keys = state.as_deref().map_or_else(keys::Keys::defaults, keys::Keys::in_state);
     let send = move |machine, message| outboxes.get(&machine).is_some_and(|outbox| outbox.send(message));
-    screen::build(app, on, start, home, machines, drafts, notifications, unix_now, send);
+    screen::build(app, on, start, home, machines, drafts, notifications, keys, unix_now, send);
 }
 
 /// The time, in seconds since the Unix epoch, by the machine's clock.

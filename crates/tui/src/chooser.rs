@@ -216,11 +216,11 @@ impl Chooser {
     }
 
     /// Acts on `key`, and says what the user chose by it, if anything.
-    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Chose> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Chose> {
         let choices = self.choices(app);
         let at = choices.iter().position(|choice| *choice == self.cursor).unwrap_or(0);
         let by: isize = match () {
-            () if key.matches("escape") || key.matches("ctrl+p") => return Some(Chose::Back),
+            () if key.matches("escape") || back => return Some(Chose::Back),
             () if key.matches("up") => -1,
             () if key.matches("down") => 1,
             () if key.matches("enter") => {

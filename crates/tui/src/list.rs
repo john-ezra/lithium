@@ -20,6 +20,7 @@ use crate::conversation::ARM_AFTER;
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
+use crate::keys::{Command, Keys, Place, Pressed, entry_of};
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
 use nullcode_protocol::{
@@ -29,7 +30,7 @@ use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
@@ -157,8 +158,11 @@ pub struct List {
     machines: Machines,
     /// The word for the link to each machine's daemon that is down, while it is.
     down: HashMap<Machine, &'static str>,
-    /// The key that chooses how the user is told that a thread wants them, which names how now.
+    /// What the keys line calls the command that chooses how the user is told that a thread wants them, which names
+    /// how now.
     notifying: &'static str,
+    /// The keys that run the list's commands, as the table binds them, and the keybindings file over it.
+    bindings: Rc<RefCell<Keys>>,
     theme: Theme,
 }
 
@@ -272,37 +276,77 @@ const STATE_COLUMNS: usize = 9;
 /// The fewest columns a title is cut to before the branch or the agent's name gives way to it.
 const TITLE_LEAST: usize = 12;
 
-/// The keys that work in the list on a project, the most important first; with no project; on the row of a project's
-/// settled threads, shut and open; and in the archived threads, on a thread and elsewhere. Those on a thread in the
-/// list depend on the thread, as [`List::keys_now`] says.
-const PROJECT_KEYS: &[&str] = &[
-    "enter new thread",
-    "esc back",
-    "a add project",
-    "r rename",
-    "d remove",
-    "s defaults",
-    "v archived",
-    SCHEDULED,
-    NOTIFY,
-    "w writer",
-    "↑↓ choose",
-    "ctrl+c quit",
+/// A key the list's keys line names: one of its own, as it is named, or one of the commands of the table, named by its
+/// key and its word, where it works.
+#[derive(Clone, Copy)]
+enum Named {
+    Own(&'static str),
+    Command(Command),
+}
+
+use Named::{Command as Run, Own};
+
+/// The keys the list's keys line names, the most important first, but for those on a thread in the list, which depend
+/// on the thread, as [`List::keys_now`] says: on a project; with no project; on the row of a project's settled threads,
+/// shut and open; in the archived threads, on a thread and elsewhere; and while it asks for a folder or a name.
+const PROJECT_KEYS: &[Named] = &[
+    Own("enter new thread"),
+    Own("esc back"),
+    Run(Command::AddProject),
+    Run(Command::Rename),
+    Run(Command::Delete),
+    Run(Command::Defaults),
+    Run(Command::Archived),
+    Run(Command::Schedules),
+    Run(Command::Notify),
+    Run(Command::Writer),
+    Own("↑↓ choose"),
+    Own("ctrl+c quit"),
 ];
-/// The key that marks a thread unread, named only on a thread that does not run, and the key that chooses how the
-/// user is told that a thread wants them, named by how they are told now.
-const MARK_UNREAD: &str = "u mark unread";
-const NOTIFY: &str = "b notify";
-const SCHEDULED: &str = "t scheduled tasks";
-const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", SCHEDULED, "w writer", "ctrl+c quit"];
-const SHUT_KEYS: &[&str] =
-    &["enter show settled", "esc back", "a add project", "v archived", SCHEDULED, "↑↓ choose", "ctrl+c quit"];
-const OPEN_KEYS: &[&str] =
-    &["enter hide settled", "esc back", "a add project", "v archived", SCHEDULED, "↑↓ choose", "ctrl+c quit"];
-const ARCHIVED_KEYS: &[&str] = &["u unarchive", "d delete", "esc back", "↑↓ choose", "ctrl+c quit"];
-const ARCHIVE_KEYS: &[&str] = &["esc back", "↑↓ choose", "ctrl+c quit"];
-const ADD_KEYS: &[&str] = &["enter add", "esc cancel"];
-const RENAME_KEYS: &[&str] = &["enter rename", "esc cancel"];
+const NO_PROJECT_KEYS: &[Named] =
+    &[Run(Command::AddProject), Own("esc back"), Run(Command::Schedules), Run(Command::Writer), Own("ctrl+c quit")];
+const SHUT_KEYS: &[Named] = &[
+    Own("enter show settled"),
+    Own("esc back"),
+    Run(Command::AddProject),
+    Run(Command::Archived),
+    Run(Command::Schedules),
+    Own("↑↓ choose"),
+    Own("ctrl+c quit"),
+];
+const OPEN_KEYS: &[Named] = &[
+    Own("enter hide settled"),
+    Own("esc back"),
+    Run(Command::AddProject),
+    Run(Command::Archived),
+    Run(Command::Schedules),
+    Own("↑↓ choose"),
+    Own("ctrl+c quit"),
+];
+const THREAD_KEYS: &[Named] = &[
+    Own("enter open"),
+    Run(Command::NewThread),
+    Own("esc back"),
+    Run(Command::Delete),
+    Run(Command::Rename),
+    Run(Command::Retitle),
+    Run(Command::Pin),
+    Run(Command::Settle),
+    Run(Command::Archive),
+    Run(Command::Unread),
+    Run(Command::AddProject),
+    Run(Command::Notify),
+    Run(Command::Archived),
+    Run(Command::Schedules),
+    Run(Command::Writer),
+    Own("↑↓ choose"),
+    Own("ctrl+c quit"),
+];
+const ARCHIVED_KEYS: &[Named] =
+    &[Run(Command::Unarchive), Run(Command::Delete), Own("esc back"), Own("↑↓ choose"), Own("ctrl+c quit")];
+const ARCHIVE_KEYS: &[Named] = &[Own("esc back"), Own("↑↓ choose"), Own("ctrl+c quit")];
+const ADD_KEYS: &[Named] = &[Own("enter add"), Own("esc cancel")];
+const RENAME_KEYS: &[Named] = &[Own("enter rename"), Own("esc cancel")];
 
 /// What the list of archived threads says while it has none, as T3 Code's archive does.
 const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
@@ -383,7 +427,13 @@ impl List {
     /// An empty list, hidden, which shows folders in `home`, the home directory, from a `~`, and the projects and
     /// threads of each of `machines`, naming the machine of each where there are several.
     /// `now` is the time by the machine's clock, in seconds since the Unix epoch.
-    pub fn new(app: &App, home: Option<String>, machines: Machines, now: impl Fn() -> u64 + 'static) -> Self {
+    pub fn new(
+        app: &App,
+        home: Option<String>,
+        machines: Machines,
+        bindings: Rc<RefCell<Keys>>,
+        now: impl Fn() -> u64 + 'static,
+    ) -> Self {
         let theme = app.theme();
         // Each line of the list is one row, cut to fit rather than wrapped, so that it takes the one row counted for
         // it, and the row chosen is always one drawn.
@@ -432,7 +482,8 @@ impl List {
             home,
             machines,
             down: HashMap::new(),
-            notifying: NOTIFY,
+            notifying: entry_of(Command::Notify).hint,
+            bindings,
             theme,
         }
     }
@@ -659,11 +710,11 @@ impl List {
     /// Shows the list in place of whatever shows, a page `behind` it or none, choosing the first thread that asks,
     /// but `shown`, the thread the screen shows; else `shown`; else the row chosen before; and draws it as
     /// [`Self::draw`] does.
-    pub fn show(&mut self, app: &App, behind: bool, shown: Option<ThreadAt>) {
+    pub fn show(&mut self, app: &App, behind: bool, shown: Option<ThreadAt>, here: &Here) {
         self.behind = behind;
         self.choose_for(shown);
         self.view.visible(true);
-        self.draw(app);
+        self.draw(app, here);
     }
 
     /// Hides the list, which ends a confirmation it asks, and what it asks to be typed, and leaves the archived
@@ -829,9 +880,9 @@ impl List {
         self.said = Some(Said { text: said, refusing: false });
     }
 
-    /// Names the key that chooses how the user is told that a thread wants them as `key`.
-    pub fn set_notifying(&mut self, key: &'static str) {
-        self.notifying = key;
+    /// Names the command that chooses how the user is told that a thread wants them, after its key, as `word`.
+    pub fn set_notifying(&mut self, word: &'static str) {
+        self.notifying = word;
     }
 
     /// Each thread in a row of its own but those archived, as T3 Code tells nothing of an archived thread, with
@@ -851,13 +902,13 @@ impl List {
     /// Acts on `key`, and says what the user chose by it, if anything. `here` is where the page the screen shows is,
     /// for the agent a new thread carries, its folder when the list has no row to take it from, and a relative path to
     /// start from.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, here: Here) -> Option<Chosen> {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, here: &Here) -> Option<Chosen> {
         let room = self.room(app);
         if self.confirming.is_some() {
             return self.confirm(key);
         }
         if let Some(asking) = self.asking.take() {
-            return self.typed(app, key, asking, &here);
+            return self.typed(app, key, asking, here);
         }
         self.said = None;
         let page = isize::try_from(room).unwrap_or(1).max(1);
@@ -872,108 +923,144 @@ impl List {
             self.step(by);
             return None;
         }
-        if self.archive && (key.matches("escape") || key.matches("v")) {
-            self.archive = false;
-            self.choose_for(None);
-            return None;
+        if self.archive && key.matches("escape") {
+            return self.run(app, Command::Archived, here);
         }
-        if key.matches("escape") || key.matches("ctrl+t") {
-            return self.behind.then_some(Chosen::Back);
+        if key.matches("escape") {
+            return self.run(app, Command::Threads, here);
         }
-        // Where no row fits none is drawn, so none is chosen.
-        let chosen = self.cursor.filter(|_| room > 0);
-        if self.archive {
-            return self.archived_key(app, key, chosen);
+        if key.matches("enter") && !self.archive {
+            return match self.chosen(app) {
+                Some(Spot::Thread(id)) => Some(Chosen::Open(id)),
+                Some(Spot::Project(_)) => self.run(app, Command::NewThread, here),
+                Some(Spot::Settled(project)) => {
+                    if !self.open_settled.remove(&project) {
+                        self.open_settled.insert(project);
+                    }
+                    None
+                }
+                None => None,
+            };
         }
-        if key.matches("a") {
-            let machine = chosen.map_or(here.machine, |chosen| chosen.machine());
-            self.ask(Asking::Folder(machine), ADD_FROM);
-            return None;
+        let bindings = self.bindings.clone();
+        let pressed =
+            bindings.borrow().pressed(key, Place::List, |command| Some(self.works(app, command, here)), |_| false);
+        match pressed {
+            Pressed::Runs(command) => self.run(app, command, here),
+            Pressed::Idle | Pressed::Unbound => None,
         }
-        if key.matches("b") {
-            return Some(Chosen::Notify);
+    }
+
+    /// The row chosen, which is none where no row fits, since none is drawn.
+    fn chosen(&self, app: &App) -> Option<Spot> {
+        self.cursor.filter(|_| self.room(app) > 0)
+    }
+
+    /// The thread of the row chosen, if it is a thread's.
+    fn chosen_thread(&self, app: &App) -> Option<(ThreadAt, &ThreadSummary)> {
+        match self.chosen(app)? {
+            Spot::Thread(id) => Some((id, self.threads.get(&id)?)),
+            _ => None,
         }
-        if key.matches("w") {
-            return Some(Chosen::Writer);
+    }
+
+    /// Whether `command`, of the list's, works now, on the row chosen, `here` being where the page behind it is.
+    pub fn works(&self, app: &App, command: Command, here: &Here) -> bool {
+        let chosen = self.chosen(app);
+        let thread = self.chosen_thread(app).map(|(_, thread)| thread);
+        let project = matches!(chosen, Some(Spot::Project(_)));
+        let shown = !self.archive;
+        match command {
+            Command::Threads => self.behind,
+            Command::Archived => true,
+            Command::AddProject | Command::Notify | Command::Writer | Command::Schedules => shown,
+            Command::NewThread => {
+                shown && (thread.is_some() || project || (chosen.is_none() && !here.folder.is_empty()))
+            }
+            Command::Rename => shown && (thread.is_some() || project),
+            // As T3 Code offers none while a title is being written.
+            Command::Retitle => shown && thread.is_some_and(|thread| !thread.titling),
+            Command::Pin | Command::Settle => shown && thread.is_some(),
+            Command::Defaults => shown && project,
+            // As T3 Code offers to archive, or to mark unread, only a thread that does not run.
+            Command::Archive | Command::Unread => shown && thread.is_some_and(|thread| !runs(thread.state)),
+            Command::Unarchive => self.archive && thread.is_some(),
+            Command::Delete => thread.is_some() || (shown && project),
+            _ => false,
         }
-        if key.matches("v") {
-            self.archive = true;
-            self.cursor = None;
-            self.top = 0;
-            return None;
-        }
-        if key.matches("t") {
-            return Some(Chosen::Schedules);
-        }
+    }
+
+    /// Runs `command`, which works now, on the row chosen, and says what the user chose by it, if anything, `here`
+    /// being where the page behind the list is.
+    pub fn run(&mut self, app: &App, command: Command, here: &Here) -> Option<Chosen> {
+        let chosen = self.chosen(app);
         let new = |machine: Machine, agent: Option<&str>, folder: &str| Chosen::New {
             machine,
             agent: agent.map(str::to_owned),
             folder: folder.to_owned(),
         };
-        match chosen {
-            Some(Spot::Thread(id)) if key.matches("enter") => Some(Chosen::Open(id)),
-            // As T3 Code offers to mark unread only a thread that does not run.
-            Some(Spot::Thread(id)) if key.matches("u") && !runs(self.threads.get(&id)?.state) => {
-                Some(Chosen::MarkUnread(id))
+        match (command, chosen) {
+            (Command::Threads, _) => self.behind.then_some(Chosen::Back),
+            (Command::Archived, _) => {
+                self.archive = !self.archive;
+                if self.archive {
+                    self.cursor = None;
+                    self.top = 0;
+                } else {
+                    self.choose_for(None);
+                }
+                None
             }
+            (Command::AddProject, _) => {
+                let machine = chosen.map_or(here.machine, |chosen| chosen.machine());
+                self.ask(Asking::Folder(machine), ADD_FROM);
+                None
+            }
+            (Command::Notify, _) => Some(Chosen::Notify),
+            (Command::Writer, _) => Some(Chosen::Writer),
+            (Command::Schedules, _) => Some(Chosen::Schedules),
             // As T3 Code carries into a new thread what the page shown runs on, not what the thread marked does.
-            Some(Spot::Thread(id)) if key.matches("n") => {
+            (Command::NewThread, Some(Spot::Thread(id))) => {
                 let thread = self.threads.get(&id)?;
                 let project = self.projects.get(&At::new(id.machine, thread.project));
                 let folder = project.map_or(&thread.folder, |project| &project.folder);
                 Some(new(id.machine, here.agent, folder))
             }
-            Some(Spot::Project(id)) if key.matches("enter") || key.matches("n") => {
+            (Command::NewThread, Some(Spot::Project(id))) => {
                 Some(new(id.machine, here.agent, &self.projects.get(&id)?.folder))
             }
-            None if key.matches("n") && !here.folder.is_empty() => Some(new(here.machine, here.agent, here.folder)),
-            Some(Spot::Project(id)) if key.matches("s") => Some(Chosen::Defaults(id)),
-            Some(Spot::Project(id)) if key.matches("r") => {
+            (Command::NewThread, None) => Some(new(here.machine, here.agent, here.folder)),
+            (Command::Defaults, Some(Spot::Project(id))) => Some(Chosen::Defaults(id)),
+            (Command::Rename, Some(Spot::Project(id))) => {
                 let title = self.projects.get(&id)?.title.clone();
                 self.ask(Asking::Name(Spot::Project(id)), &title);
                 None
             }
-            Some(Spot::Thread(id)) if key.matches("r") => {
+            (Command::Rename, Some(Spot::Thread(id))) => {
                 let title = self.threads.get(&id)?.title.clone();
                 self.ask(Asking::Name(Spot::Thread(id)), &title);
                 None
             }
-            // As T3 Code offers none while a title is being written.
-            Some(Spot::Thread(id)) if key.matches("g") && !self.threads.get(&id)?.titling => Some(Chosen::Retitle(id)),
-            Some(Spot::Settled(project)) if key.matches("enter") => {
-                if !self.open_settled.remove(&project) {
-                    self.open_settled.insert(project);
-                }
-                None
-            }
-            Some(Spot::Thread(thread)) if key.matches("p") => {
+            (Command::Retitle, Some(Spot::Thread(id))) => Some(Chosen::Retitle(id)),
+            (Command::Unread, Some(Spot::Thread(id))) => Some(Chosen::MarkUnread(id)),
+            (Command::Pin, Some(Spot::Thread(thread))) => {
                 let change =
                     if self.threads.get(&thread)?.place.pinned.is_some() { Organize::Unpin } else { Organize::Pin };
                 Some(Chosen::Organize { thread, change })
             }
-            Some(Spot::Thread(thread)) if key.matches("s") => {
+            (Command::Settle, Some(Spot::Thread(thread))) => {
                 let settled = self.threads.get(&thread)?.place.settled.is_some();
                 let change = if settled { Organize::Unsettle } else { Organize::Settle };
                 Some(Chosen::Organize { thread, change })
             }
-            // As T3 Code offers no archive of a thread that runs.
-            Some(Spot::Thread(thread)) if key.matches("e") && !runs(self.threads.get(&thread)?.state) => {
+            (Command::Archive, Some(Spot::Thread(thread))) => {
                 Some(Chosen::Organize { thread, change: Organize::Archive })
             }
-            Some(Spot::Thread(id)) if key.matches("d") => self.ask_delete(app, Target::Thread(id)),
-            Some(Spot::Project(id)) if key.matches("d") => self.ask_delete(app, Target::Project(id)),
-            _ => None,
-        }
-    }
-
-    /// Acts on `key` in the archived threads, on the row `chosen`, if one is: U unarchives a thread, and D deletes it
-    /// as the list does.
-    fn archived_key(&mut self, app: &App, key: &KeyEvent, chosen: Option<Spot>) -> Option<Chosen> {
-        match chosen {
-            Some(Spot::Thread(thread)) if key.matches("u") => {
+            (Command::Unarchive, Some(Spot::Thread(thread))) => {
                 Some(Chosen::Organize { thread, change: Organize::Unarchive })
             }
-            Some(Spot::Thread(id)) if key.matches("d") => self.ask_delete(app, Target::Thread(id)),
+            (Command::Delete, Some(Spot::Thread(id))) => self.ask_delete(app, Target::Thread(id)),
+            (Command::Delete, Some(Spot::Project(id))) => self.ask_delete(app, Target::Project(id)),
             _ => None,
         }
     }
@@ -1227,14 +1314,14 @@ impl List {
     }
 
     /// Draws the list as it stands, from the row that keeps the cursor in view, with the word for the link to each
-    /// machine's daemon that is down.
-    pub fn draw(&mut self, app: &App) {
+    /// machine's daemon that is down, and the keys that work there, `here` being where the page behind it is.
+    pub fn draw(&mut self, app: &App, here: &Here) {
         let order = self.order();
         if self.cursor.is_none_or(|cursor| !order.contains(&cursor)) {
             self.cursor = first(&self.rows());
         }
         let chosen_down = self.cursor.is_some_and(|cursor| self.down.contains_key(&cursor.machine()));
-        self.draw_notice(app, chosen_down);
+        self.draw_notice(app, chosen_down, here);
         let (width, theme) = (app.size().0, &self.theme);
         let inside = inside(width);
         let asking = self.asking_besides(None);
@@ -1381,45 +1468,51 @@ impl List {
         }
     }
 
-    /// The keys that work in the list as it stands, but for a confirmation's, the most important first. On a thread
-    /// they name what each would do to it, pinning or unpinning, settling or un-settling, and archiving only where the
-    /// thread does not run, as T3 Code's menu of a thread does.
-    fn keys_now(&self) -> Vec<&'static str> {
-        let keys = match (&self.asking, self.cursor) {
-            (Some(Asking::Folder(_)), _) => ADD_KEYS.to_vec(),
-            (Some(Asking::Name(_)), _) => RENAME_KEYS.to_vec(),
-            (None, Some(Spot::Thread(_))) if self.archive => ARCHIVED_KEYS.to_vec(),
-            (None, _) if self.archive => ARCHIVE_KEYS.to_vec(),
-            (None, _) if self.projects.is_empty() => NO_PROJECT_KEYS.to_vec(),
-            (None, Some(Spot::Project(_))) => PROJECT_KEYS.to_vec(),
-            (None, Some(Spot::Settled(project))) if self.open_settled.contains(&project) => OPEN_KEYS.to_vec(),
-            (None, Some(Spot::Settled(_))) => SHUT_KEYS.to_vec(),
-            (None, cursor) => {
-                let thread = cursor.and_then(|cursor| match cursor {
-                    Spot::Thread(id) => self.threads.get(&id),
-                    _ => None,
-                });
-                let place = thread.map(|thread| thread.place).unwrap_or_default();
-                let pin = if place.pinned.is_some() { "p unpin" } else { "p pin" };
-                let settle = if place.settled.is_some() { "s un-settle" } else { "s settle" };
-                let still = thread.is_some_and(|thread| !runs(thread.state));
-                let (archive, unread) = (still.then_some("e archive"), still.then_some(MARK_UNREAD));
-                let titling = thread.is_some_and(|thread| thread.titling);
-                let retitle = if titling { "g regenerating…" } else { "g regenerate title" };
-                let keys = ["enter open", "n new thread", "esc back", "d delete", "r rename", retitle, pin, settle];
-                let rest = ["a add project", NOTIFY, "v archived", SCHEDULED, "w writer", "↑↓ choose", "ctrl+c quit"];
-                keys.into_iter().chain(archive).chain(unread).chain(rest).collect()
-            }
+    /// The keys that work in the list as it stands, but for a confirmation's, the most important first, `here` being
+    /// where the page behind it is. On a thread they name what each would do to it, pinning or unpinning, settling or
+    /// un-settling, and archiving only where the thread does not run, as T3 Code's menu of a thread does.
+    fn keys_now(&self, app: &App, here: &Here) -> Vec<String> {
+        let named = match (&self.asking, self.cursor) {
+            (Some(Asking::Folder(_)), _) => ADD_KEYS,
+            (Some(Asking::Name(_)), _) => RENAME_KEYS,
+            (None, Some(Spot::Thread(_))) if self.archive => ARCHIVED_KEYS,
+            (None, _) if self.archive => ARCHIVE_KEYS,
+            (None, _) if self.projects.is_empty() => NO_PROJECT_KEYS,
+            (None, Some(Spot::Project(_))) => PROJECT_KEYS,
+            (None, Some(Spot::Settled(project))) if self.open_settled.contains(&project) => OPEN_KEYS,
+            (None, Some(Spot::Settled(_))) => SHUT_KEYS,
+            (None, _) => THREAD_KEYS,
         };
-        let keys = keys.into_iter().filter(|key| self.behind || *key != "esc back");
-        keys.map(|key| if key == NOTIFY { self.notifying } else { key }).collect()
+        let place = self.chosen_thread(app).map(|(_, thread)| thread.place).unwrap_or_default();
+        let titling = self.chosen_thread(app).is_some_and(|(_, thread)| thread.titling);
+        let project = matches!(self.cursor, Some(Spot::Project(_)));
+        let word = |command: Command| match command {
+            Command::Pin if place.pinned.is_some() => "unpin",
+            Command::Settle if place.settled.is_some() => "un-settle",
+            Command::Retitle if titling => "regenerating…",
+            Command::Delete if project => "remove",
+            Command::Notify => self.notifying,
+            command => entry_of(command).hint,
+        };
+        let bindings = self.bindings.borrow();
+        let works = |command: Command| self.works(app, command, here);
+        let named = named.iter().filter_map(|named| match *named {
+            Own("esc back") if !self.behind => None,
+            Own(own) => Some(own.to_owned()),
+            // One that would work but for a title being written still names its key, for what it waits on.
+            Run(command) if works(command) || (command == Command::Retitle && titling) => {
+                bindings.hint(command, word(command), works)
+            }
+            Run(_) => None,
+        });
+        named.collect()
     }
 
     /// Draws the notice, what the list says or the confirmation of a deletion, and the keys under it. A confirmation
     /// whose showing has changed, or begun, shows anew, its key acting after [`ARM_AFTER`] again. One what it deletes
     /// is gone from, that cannot reach the daemon, whose rows the daemon has yet to list on the connection the link is
     /// on, or that no longer shows whole, ends saying why.
-    fn draw_notice(&mut self, app: &App, down: bool) {
+    fn draw_notice(&mut self, app: &App, down: bool, here: &Here) {
         let width = app.size().0;
         let listed =
             self.confirming.as_ref().is_some_and(|confirming| self.listed.contains(&confirming.target.machine()));
@@ -1447,7 +1540,8 @@ impl List {
             let said = wrapped_within(app, said, inside(width), self.notice_rows(app));
             self.notice.fg(if refusing { self.theme.error } else { self.theme.muted }).visible(!said.is_empty());
             self.notice.set_text(said.join("\n"));
-            self.keys.set_text(fitted(app, &self.keys_now(), usize::from(width)));
+            let keys = self.keys_now(app, here);
+            self.keys.set_text(fitted(app, &keys.iter().map(String::as_str).collect::<Vec<_>>(), usize::from(width)));
             return;
         };
         self.notice.fg(self.theme.warning).visible(true);

@@ -243,9 +243,9 @@ impl Actions {
 
     /// Acts on `key`, given whether the daemon can be reached, and says whether the view took it and what the screen is
     /// to do, if anything. A key the view does not take goes on to the message being typed.
-    pub fn key(&mut self, app: &App, key: &KeyEvent, reachable: bool) -> (bool, Option<Asked>) {
+    pub fn key(&mut self, app: &App, key: &KeyEvent, reachable: bool, back: bool) -> (bool, Option<Asked>) {
         let asked = match &mut self.stage {
-            Stage::Menu => self.menu_key(key, reachable),
+            Stage::Menu => self.menu_key(key, reachable, back),
             Stage::Commit(_) => return self.form_key(app, key, reachable),
             Stage::Confirm(_) => self.confirm_key(key, reachable),
         };
@@ -258,8 +258,8 @@ impl Actions {
         reachable && self.running.is_none() && !self.reading
     }
 
-    fn menu_key(&mut self, key: &KeyEvent, reachable: bool) -> Option<Asked> {
-        if key.matches("escape") || key.matches("ctrl+g") {
+    fn menu_key(&mut self, key: &KeyEvent, reachable: bool, back: bool) -> Option<Asked> {
+        if key.matches("escape") || back {
             return Some(Asked::Back);
         }
         let idle = self.acts(reachable);

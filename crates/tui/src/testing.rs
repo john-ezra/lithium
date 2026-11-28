@@ -3,6 +3,7 @@
 
 use crate::conversation::ARM_AFTER;
 use crate::drafts::Drafts;
+use crate::keys::Keys;
 use crate::link::Disconnected;
 use crate::machine::{Machine, Machines};
 use crate::notify::{Notifications, Tell};
@@ -201,6 +202,7 @@ fn built(
         machines,
         drafts,
         notifications,
+        Keys::defaults(),
         || NOW.get(),
         move |machine, message| {
             let taken = LINK_TAKES.get();
