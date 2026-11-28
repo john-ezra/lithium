@@ -1,6 +1,7 @@
 use crate::account::Account;
 use crate::agent::{Agent, Constructor, Lister};
 use crate::git::{Git, Made};
+use crate::git_actions::Acting;
 use crate::head::Heads;
 use crate::machines::Machines;
 use crate::store::{Origin, Store, StoredThread, Worktree};
@@ -8,8 +9,8 @@ use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use crate::tools::Tools;
 use nullcode_protocol::{
-    DelegatedFrom, Diff, ItemId, Model, ModelList, NewWorktree, Removable, SendId, Task, TerminalId, TerminalSize,
-    ThreadEvent, ThreadId, ThreadSummary,
+    DelegatedFrom, Diff, GitStatus, ItemId, Model, ModelList, NewWorktree, Removable, SendId, Task, TerminalId,
+    TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -428,6 +429,29 @@ impl Daemon {
         let served = threads.get(&id)?;
         let (git, folder, started_at) = (self.git.clone(), served.thread.folder(), served.origin.started_at.clone());
         Some(async move { git.diff(Path::new(&folder), started_at.as_deref()).await })
+    }
+
+    /// What reads where the folder of the thread `id` stands for its Git actions, if there is such a thread. The error
+    /// says, for the user, why Git cannot say.
+    pub(crate) fn git_status(
+        &self,
+        id: ThreadId,
+    ) -> Option<impl Future<Output = Result<GitStatus, String>> + Send + 'static> {
+        let folder = self.lock().get(&id)?.thread.folder();
+        let git = self.git.clone();
+        Some(async move { git.action_status(Path::new(&folder)).await })
+    }
+
+    /// What a Git action of the thread `id` is carried out with, if there is such a thread.
+    pub(crate) fn acting(&self, id: ThreadId) -> Option<Acting> {
+        let threads = self.lock();
+        let served = threads.get(&id)?;
+        Some(Acting {
+            git: self.git.clone(),
+            thread: served.thread.clone(),
+            heads: served.head.clone(),
+            models: Box::pin(self.models("codex".to_owned())),
+        })
     }
 
     /// The models the agent named `agent` offers: those its provider listed before, or else those it lists now, which

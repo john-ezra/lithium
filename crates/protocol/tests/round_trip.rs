@@ -1,9 +1,10 @@
 use nullcode_protocol::{
-    Answer, Attachment, Bytes, Change, Choice, ClientMessage, ContentHash, Contents, Cut, DaemonMessage, DelegatedFrom,
-    Delivery, Diff, FileDiff, Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model,
-    ModelList, Models, NewWorktree, Question, Questions, Removable, Reply, Request, RuntimeMode, Selection, SendId,
-    Setting, Settings, Since, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent,
-    ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode, encode,
+    Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, ContentHash, Contents, Cut, DaemonMessage,
+    DelegatedFrom, Delivery, Diff, FileDiff, GitAct, GitAction, GitDone, GitStatus, Head, Heard, Hello, Item, ItemId,
+    ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, Models, NewWorktree, Question, Questions, Removable,
+    Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Since, Task, TaskEnd, TaskStatus, TerminalEvent,
+    TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used,
+    WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -205,6 +206,40 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let diff = Diff { since: Since::Started("a1b2c3d".to_owned()), files, cut: Vec::new() };
     round_trip(&DaemonMessage::Diff { thread, request: 1, diff });
     round_trip(&DaemonMessage::NoDiff { thread, request: u64::MAX, reason: text.clone() });
+    let status = GitStatus {
+        branch: Some(text.clone()),
+        default_branch: true,
+        upstream: Some(text.clone()),
+        ahead: 2,
+        behind: u64::MAX,
+        ahead_of_default: Some(0),
+        primary_remote: true,
+        files: vec![ChangedFile { path: text.clone(), insertions: 1, deletions: 0 }],
+    };
+    round_trip(&ClientMessage::GitStatus { thread, request: 2 });
+    round_trip(&DaemonMessage::GitStatus { thread, request: 2, status });
+    round_trip(&DaemonMessage::GitStatus { thread, request: 3, status: GitStatus::default() });
+    round_trip(&DaemonMessage::NoGitStatus { thread, request: 3, reason: text.clone() });
+    for action in
+        [GitAction::Commit, GitAction::Push, GitAction::CreatePr, GitAction::CommitPush, GitAction::CommitPushPr]
+    {
+        let files = Some(vec![text.clone()]);
+        let act = GitAct::Run { action, message: Some(text.clone()), feature_branch: true, files };
+        round_trip(&ClientMessage::GitAct { thread, request: 4, act });
+        let act = GitAct::Run { action, message: None, feature_branch: false, files: None };
+        round_trip(&ClientMessage::GitAct { thread, request: 4, act });
+    }
+    round_trip(&ClientMessage::GitAct { thread, request: 5, act: GitAct::Pull });
+    round_trip(&DaemonMessage::GitProgress { thread, request: 5, step: text.clone() });
+    let done = GitDone {
+        title: text.clone(),
+        description: Some(text.clone()),
+        branch: Some(text.clone()),
+        pull_request: Some(text.clone()),
+    };
+    round_trip(&DaemonMessage::GitActed { thread, request: 5, done });
+    round_trip(&DaemonMessage::GitActed { thread, request: 5, done: GitDone::default() });
+    round_trip(&DaemonMessage::GitFailed { thread, request: 5, title: text.clone(), reason: text.clone() });
     // Every byte there is, as a terminal's programs may write any.
     let bytes = Bytes((0..=255).collect());
     let size = TerminalSize { cols: 100, rows: 29 };

@@ -19,6 +19,7 @@ mod connection;
 mod daemon;
 mod delegation;
 mod git;
+mod git_actions;
 mod head;
 mod jsonrpc;
 mod machines;

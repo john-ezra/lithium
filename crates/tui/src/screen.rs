@@ -1,7 +1,8 @@
 //! The screen: a thread, or a view that takes its place, as the list of the daemon's threads does, which ctrl+t
 //! shows, what has changed in the thread's folder, which ctrl+o shows, the thread's terminal, which ctrl+] shows, and
-//! the chooser of what the thread runs on, which ctrl+p shows, and the agents of the thread, which ctrl+a shows: the
-//! thread it was delegated from and the tasks it delegated.
+//! the chooser of what the thread runs on, which ctrl+p shows, the agents of the thread, which ctrl+a shows: the
+//! thread it was delegated from and the tasks it delegated, and the Git actions of the thread's folder, which ctrl+g
+//! shows.
 //!
 //! The screen follows the threads under the one shown, the tasks it delegated that have yet to end and theirs, so
 //! that what they ask the user asks on its page too.
@@ -11,6 +12,7 @@
 //! going back to it shows it at once, as it stands, and each new connection the link brings after one drops is asked
 //! again for every thread followed.
 
+use crate::actions::{self, Actions};
 use crate::agents::{self, Agent, Agents};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
@@ -108,7 +110,9 @@ pub fn build(
     let terminal = TerminalPage::new(app);
     let chooser = Chooser::new(app);
     let agents = Agents::new(app);
+    let actions = Actions::new(app);
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
+    app.root().add(&actions.view);
     let mut following = HashSet::new();
     let shown = match start {
         Start::Thread(thread) => {
@@ -139,6 +143,7 @@ pub fn build(
         terminal,
         chooser,
         agents,
+        actions,
         home,
         machine,
         disconnected: None,
@@ -220,6 +225,24 @@ pub fn build(
                 }
                 DaemonMessage::Diff { request, diff, .. } => screen.answered(app, *request, Ok(diff)),
                 DaemonMessage::NoDiff { request, reason, .. } => screen.answered(app, *request, Err(reason)),
+                DaemonMessage::GitStatus { request, status, .. } => screen.git_said(app, |actions| {
+                    actions.status_read(*request, Ok(status));
+                    false
+                }),
+                DaemonMessage::NoGitStatus { request, reason, .. } => screen.git_said(app, |actions| {
+                    actions.status_read(*request, Err(reason));
+                    false
+                }),
+                DaemonMessage::GitProgress { request, step, .. } => screen.git_said(app, |actions| {
+                    actions.progressed(*request, step);
+                    false
+                }),
+                DaemonMessage::GitActed { request, done, .. } => {
+                    screen.git_said(app, |actions| actions.ended(*request, Ok(done)));
+                }
+                DaemonMessage::GitFailed { request, title, reason, .. } => {
+                    screen.git_said(app, |actions| actions.ended(*request, Err((title, reason))));
+                }
                 DaemonMessage::Unlisted { thread } => {
                     screen.list.remove(*thread);
                     screen.list_changed(app);
@@ -358,6 +381,8 @@ enum Over {
     Chooser,
     /// The thread the thread shown was delegated from, and the tasks it delegated.
     Agents,
+    /// The Git actions of the folder of the thread shown.
+    Actions,
 }
 
 impl Over {
@@ -365,7 +390,7 @@ impl Over {
     fn is_about_the_thread(self) -> bool {
         match self {
             Self::List => false,
-            Self::Changes | Self::Terminal | Self::Chooser | Self::Agents => true,
+            Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions => true,
         }
     }
 }
@@ -512,6 +537,7 @@ struct Screen {
     terminal: TerminalPage,
     chooser: Chooser,
     agents: Agents,
+    actions: Actions,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     /// The other machine the daemon runs on, by the name this one knows it by, if it runs on one.
@@ -677,7 +703,20 @@ impl Screen {
                 Over::Terminal => self.terminal_key(app, key),
                 Over::Chooser => self.chooser_key(app, key) && !key.matches("ctrl+c"),
                 Over::Agents => self.agents_key(app, key) && !key.matches("ctrl+c"),
+                Over::Actions => self.actions_key(app, key) && !key.matches("ctrl+c"),
             };
+        }
+        if key.matches("ctrl+g")
+            && let Some(thread) = self.shown_id()
+        {
+            if self.reachable() {
+                let request = self.actions.show(thread);
+                if !(self.send)(ClientMessage::GitStatus { thread, request }) {
+                    self.actions.unanswered(DROPPED);
+                }
+                self.cover(app, Over::Actions);
+            }
+            return true;
         }
         if key.matches("ctrl+a") {
             if self.shown_id().is_some() {
@@ -798,6 +837,7 @@ impl Screen {
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
             (reachable && !naming).then_some("enter send"),
             views.then_some("ctrl+o changes"),
+            views.then_some("ctrl+g git"),
             (views && self.has_agents()).then_some("ctrl+a agents"),
             (reachable && !self.starting() && self.selection().is_some()).then_some("ctrl+p settings"),
             naming.then_some("tab message"),
@@ -1072,6 +1112,7 @@ impl Screen {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.show(app, &title, agents);
             }
+            Over::Actions => self.draw_over(app),
         }
     }
 
@@ -1144,6 +1185,45 @@ impl Screen {
             _ => self.draw_over(app),
         }
         true
+    }
+
+    /// Acts on `key` while the Git actions of the thread's folder show, and says whether the view took it: a key it
+    /// does not take goes on to the commit message being typed. Each action the view asks for is sent to the daemon.
+    fn actions_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let (took, asked) = self.actions.key(app, key, self.reachable());
+        match asked {
+            Some(actions::Asked::Back) => {
+                self.reveal(app);
+                return true;
+            }
+            Some(actions::Asked::Act { request, act }) => {
+                if let Some(thread) = self.actions.thread()
+                    && !(self.send)(ClientMessage::GitAct { thread, request, act })
+                {
+                    self.actions.unanswered(DROPPED);
+                }
+            }
+            None => {}
+        }
+        self.draw_over(app);
+        took
+    }
+
+    /// Hands the Git actions what the daemon said, by `taking`, which says whether an action ended, after which the
+    /// folder is read again, and draws them if they show.
+    fn git_said(&mut self, app: &App, taking: impl FnOnce(&mut Actions) -> bool) {
+        if taking(&mut self.actions)
+            && self.reachable()
+            && let Some(thread) = self.actions.thread()
+        {
+            let request = self.actions.reading();
+            if !(self.send)(ClientMessage::GitStatus { thread, request }) {
+                self.actions.unanswered(DROPPED);
+            }
+        }
+        if self.over == Some(Over::Actions) {
+            self.draw_over(app);
+        }
     }
 
     /// The title of the thread shown, and its agents, for the agents' view: the thread it was delegated from, while
@@ -1264,6 +1344,7 @@ impl Screen {
             }
             Over::Chooser => self.chooser.hide(),
             Over::Agents => self.agents.hide(),
+            Over::Actions => self.actions.hide(),
         }
     }
 
@@ -1286,6 +1367,15 @@ impl Screen {
             Some(Over::Agents) => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.draw(app, &title, agents);
+            }
+            Some(Over::Actions) => {
+                if let Shown::Thread(conversation) = &self.shown {
+                    let conversation = conversation.borrow();
+                    let thread = conversation.thread();
+                    let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
+                    let reachable = self.reachable();
+                    self.actions.draw(app, &thread.title(), &folder, down, reachable);
+                }
             }
             None => {}
         }
@@ -1732,6 +1822,7 @@ impl Screen {
             }
         }
         self.changes.unanswered(app, DROPPED);
+        self.actions.unanswered(DROPPED);
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_reachable(app, false);
         }

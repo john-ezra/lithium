@@ -27,6 +27,13 @@
 //! answers. One request at a time is read for a connection: a new one ends any it had not answered, which goes
 //! unanswered.
 //!
+//! A [`ClientMessage::GitStatus`] asks where a thread's folder stands for its Git actions, as a [`GitStatus`] read from
+//! what the repository holds, which no remote is asked for, answered with a [`DaemonMessage::GitStatus`] or a
+//! [`DaemonMessage::NoGitStatus`]. A [`ClientMessage::GitAct`] runs one of those actions, a commit, a push, a pull
+//! request, the three in turn, or a pull, which runs to its end whether or not the client stays: the daemon tells the
+//! client each step as it begins with a [`DaemonMessage::GitProgress`], and its end with a [`DaemonMessage::GitActed`]
+//! or a [`DaemonMessage::GitFailed`]. Each names the request it answers.
+//!
 //! A thread also says what its agent runs on, its [`Settings`], as the agent's provider says, which the thread keeps,
 //! and the user's [`Limits`] on the provider's account, as the provider last said during a turn, which the daemon
 //! keeps only while it runs, for every thread of that agent at once.
@@ -101,6 +108,7 @@
 mod attachment;
 mod diff;
 mod frame;
+mod git;
 mod hex;
 mod local;
 mod log;
@@ -112,6 +120,7 @@ pub mod tools;
 pub use attachment::{Attachment, ContentHash};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
+pub use git::{ChangedFile, GitAct, GitAction, GitDone, GitStatus};
 pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
 pub use send_id::SendId;
@@ -235,6 +244,14 @@ pub enum ClientMessage {
     /// which the answer names. It ends any `Diff` the connection sent before that has not been answered, which then
     /// is not; a thread the daemon does not have is answered with a `NoDiff`.
     Diff { thread: ThreadId, request: u64 },
+    /// Asks where the folder of `thread` stands in Git for its Git actions, which the daemon reads now, without asking
+    /// any remote, and answers with a [`DaemonMessage::GitStatus`] or a [`DaemonMessage::NoGitStatus`] naming
+    /// `request`, which may come after the answers to what was sent after it.
+    GitStatus { thread: ThreadId, request: u64 },
+    /// Carries out `act` in the folder of `thread`, as the user asked: the daemon says each step as it begins with a
+    /// [`DaemonMessage::GitProgress`], and what it came to with a [`DaemonMessage::GitActed`] or a
+    /// [`DaemonMessage::GitFailed`], each naming `request`. It goes on whether or not the connection does.
+    GitAct { thread: ThreadId, request: u64, act: GitAct },
     /// Opens the terminal of `thread` that runs, or one started at `size` if none runs, as the user asks for it,
     /// from a connection whose room for it is `size`, which the terminal takes, as typing into it does. The daemon
     /// answers with a [`TerminalEvent::Screen`], then each change to the terminal until the connection leaves it or
@@ -339,6 +356,39 @@ pub enum DaemonMessage {
     NoDiff {
         thread: ThreadId,
         request: u64,
+        reason: String,
+    },
+    /// Where the folder of `thread` stands in Git, as the [`ClientMessage::GitStatus`] numbered `request` asked.
+    GitStatus {
+        thread: ThreadId,
+        request: u64,
+        status: GitStatus,
+    },
+    /// Why Git cannot say where the folder of `thread` stands, for the [`ClientMessage::GitStatus`] numbered
+    /// `request`, in words for the user: its folder is in no repository, say, or the daemon has no such thread.
+    NoGitStatus {
+        thread: ThreadId,
+        request: u64,
+        reason: String,
+    },
+    /// The step the [`ClientMessage::GitAct`] numbered `request` has begun, in words for the user.
+    GitProgress {
+        thread: ThreadId,
+        request: u64,
+        step: String,
+    },
+    /// What the [`ClientMessage::GitAct`] numbered `request` came to.
+    GitActed {
+        thread: ThreadId,
+        request: u64,
+        done: GitDone,
+    },
+    /// Why the [`ClientMessage::GitAct`] numbered `request` failed, in words for the user, under `title`. What it did
+    /// before it failed, as a commit made before a push that failed, stays done.
+    GitFailed {
+        thread: ThreadId,
+        request: u64,
+        title: String,
         reason: String,
     },
     /// A change to the terminal of `thread` that the connection follows, by the following the client numbered
