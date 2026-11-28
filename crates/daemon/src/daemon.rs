@@ -363,15 +363,6 @@ impl Daemon {
         })
     }
 
-    /// Whether the terminal the thread `id` has kept has ended, and how many things hold it but the daemon, as
-    /// [`Terminal::holders`] says; if it has one.
-    #[cfg(test)]
-    pub(crate) fn terminal_held(&self, id: ThreadId) -> Option<(bool, usize)> {
-        let threads = self.lock();
-        let terminal = threads.get(&id)?.terminal.as_ref()?;
-        Some((terminal.ended(), terminal.holders()))
-    }
-
     /// Follows the terminal `terminal` of the thread `id`, if it runs, for a client whose room for it is `size`,
     /// starting none, or else says it has ended; or `None` if the daemon has no such thread. The daemon keeps only a
     /// thread's last terminal, until another is opened, and one it keeps nothing of has ended.
