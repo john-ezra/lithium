@@ -1,9 +1,11 @@
 use crate::account::Account;
 use crate::agent::{Agent, Commander, Constructor, Lister};
+use crate::checkpoint::Checkpoints;
 use crate::files;
 use crate::git::{Git, Made};
 use crate::git_actions::Acting;
 use crate::head::Heads;
+use crate::linear::{self, Linear};
 use crate::machines::Machines;
 use crate::projects::{Projects, home_of, no_such_project};
 use crate::remembered::{DefaultMode, Remembering};
@@ -42,6 +44,8 @@ pub struct Agents {
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
     tools: Tools,
+    /// Where Linear's API is, if not at [`linear::ENDPOINT`].
+    linear: Option<String>,
 }
 
 impl Agents {
@@ -94,6 +98,12 @@ impl Agents {
         self
     }
 
+    /// Has the daemon reach Linear's API at `endpoint` in place of Linear's own, as a test's stand-in for it is.
+    pub fn reaching_linear_at(mut self, endpoint: impl Into<String>) -> Self {
+        self.linear = Some(endpoint.into());
+        self
+    }
+
     /// Has the agent registered as `name` list its models anew each time they are asked for, as one whose provider
     /// learns them as it goes.
     pub fn listing_live(mut self, name: impl Into<String>) -> Self {
@@ -132,6 +142,7 @@ pub(crate) struct Daemon {
     /// beside each: one list for the agent, held while the daemon runs.
     models: Arc<Mutex<HashMap<String, ModelList>>>,
     remembering: Remembering,
+    linear: Arc<Linear>,
     default_mode: DefaultMode,
 }
 
@@ -200,6 +211,25 @@ fn forget(starting: &mut HashMap<SendId, Arc<Starting>>, send_id: SendId, under_
     }
 }
 
+/// Why a thread's folder is not put back as it rewinds, where it is not in a worktree of its own, as T3 Code says it.
+const SHARED_WORKSPACE: &str = "File restore requires an isolated worktree. This workspace may contain changes from \
+     another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you \
+     no longer need.";
+
+/// Whether the thread `id` among `threads` works in a worktree the daemon made for it, that no other thread works in,
+/// inside, or around, but its own children that have ended and have nothing to answer.
+fn restorable(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> bool {
+    let Some(served) = threads.get(&id).filter(|served| served.origin.worktree.is_some()) else { return false };
+    let folder = PathBuf::from(served.thread.folder());
+    threads.iter().filter(|(other, _)| **other != id).all(|(_, other)| {
+        let theirs = PathBuf::from(other.thread.folder());
+        let apart = !theirs.starts_with(&folder) && !folder.starts_with(&theirs);
+        let settled_child =
+            other.thread.delegated_from().is_some_and(|from| from.thread == id) && other.thread.settled();
+        apart || settled_child
+    })
+}
+
 /// A thread the daemon serves, what reads where its folder stands in Git, how it began, as its file records it: the
 /// worktree the daemon made for it, if it made one, and the commit the folder was at, if Git could say, which what has
 /// changed in it is told from; and its terminal, if it has had one, which ends as it is dropped.
@@ -208,6 +238,7 @@ struct Served {
     head: Heads,
     origin: Origin,
     terminal: Option<Terminal>,
+    checkpoints: Checkpoints,
 }
 
 impl Served {
@@ -226,8 +257,16 @@ impl Served {
         let held = stored.thread.selection.take();
         stored.thread.selection = chooses.then(|| held.unwrap_or_default());
         let (account, origin) = (accounts.of(&stored.thread.agent, agent.as_ref()), std::mem::take(&mut stored.origin));
-        let thread = Arc::new(Thread::start(stored, store.clone(), agent, list.clone(), account));
-        Self { head: Heads::follow(&thread, git.clone()), thread, origin, terminal: None }
+        let checkpoints = Checkpoints::of(git.clone(), stored.thread.id, stored.thread.started_by);
+        let thread = Arc::new(Thread::start_with(
+            stored,
+            store.clone(),
+            agent,
+            list.clone(),
+            account,
+            Some(checkpoints.clone()),
+        ));
+        Self { head: Heads::follow(&thread, git.clone()), thread, origin, terminal: None, checkpoints }
     }
 }
 
@@ -276,7 +315,10 @@ impl Daemon {
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &Served| served.thread.clone()).collect();
         crate::delegation::resume(&store, &loaded);
+        let endpoint = agents.linear.clone().unwrap_or_else(|| linear::ENDPOINT.to_owned());
+        let linear = Arc::new(Linear::new(store.linear().to_owned(), endpoint));
         Ok(Self {
+            linear,
             agents,
             machines: Arc::new(Machines::new(store.machines().to_owned())),
             remembering: Remembering::open(store.remembered().to_owned()),
@@ -558,6 +600,11 @@ impl Daemon {
         removed.unwrap_or_else(|_| Err("the daemon failed in removing the project".to_owned()))
     }
 
+    /// The daemon's connection to Linear.
+    pub(crate) fn linear(&self) -> &Arc<Linear> {
+        &self.linear
+    }
+
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
         self.lock().get(&id).map(|served| served.thread.clone())
     }
@@ -571,13 +618,46 @@ impl Daemon {
     }
 
     /// What reads what has changed in the folder of the thread `id`, if there is one, since the commit the folder was
-    /// at when the thread started, or else since the commit it is at now. The error says, for the user, why that
-    /// cannot be told.
-    pub(crate) fn diff(&self, id: ThreadId) -> Option<impl Future<Output = Result<Diff, String>> + Send + 'static> {
+    /// at when the thread started, or else since the commit it is at now; or, given `turn`, what the turn that item
+    /// opened changed, once it has ended. The error says, for the user, why that cannot be told.
+    pub(crate) fn diff(
+        &self,
+        id: ThreadId,
+        turn: Option<ItemId>,
+    ) -> Option<impl Future<Output = Result<Diff, String>> + Send + 'static> {
         let threads = self.lock();
         let served = threads.get(&id)?;
         let (git, folder, started_at) = (self.git.clone(), served.thread.folder(), served.origin.started_at.clone());
-        Some(async move { git.diff(Path::new(&folder), started_at.as_deref()).await })
+        let (checkpoints, number) = (served.checkpoints.clone(), turn.map(|turn| served.thread.ended_turn(turn)));
+        Some(async move {
+            let folder = Path::new(&folder);
+            match (turn, number) {
+                (Some(turn), Some(Some(number))) => checkpoints.diff(folder, number, turn).await,
+                (Some(_), _) => Err("that turn has not ended, or is no longer in the conversation".to_owned()),
+                (None, _) => git.diff(folder, started_at.as_deref()).await,
+            }
+        })
+    }
+
+    /// What rewinds the conversation of the thread `id` to before the user's message `message`, and with `files` puts
+    /// its folder back as it was then, as [`Thread::rewind`] says; which, as in T3 Code, puts back only the folder of
+    /// a thread in a worktree the daemon made for it that no other thread works in, inside, or around, but a child of
+    /// its own that has ended and has nothing to answer. The error says, for the user, why it was not done.
+    pub(crate) fn rewind(
+        &self,
+        id: ThreadId,
+        message: ItemId,
+        files: bool,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let thread = {
+            let threads = self.lock();
+            match threads.get(&id) {
+                None => Err(no_such_thread(id)),
+                Some(_) if files && !restorable(&threads, id) => Err(SHARED_WORKSPACE.to_owned()),
+                Some(served) => Ok(served.thread.clone()),
+            }
+        };
+        async move { thread?.rewind(message, files).await }
     }
 
     /// What reads where the folder of the thread `id` stands for its Git actions, if there is such a thread. The error
@@ -763,21 +843,30 @@ impl Daemon {
         (!shared).then_some(worktree)
     }
 
-    /// Deletes the thread `id`, as [`Thread::delete`] says, takes it out of the table once it is gone from disk, and
-    /// ends its agent and its terminal, as [`Thread::stop`] and [`Terminals::end_all_of`] say. It returns once the
-    /// thread is gone from disk; or, if `remove_worktree`, once the worktree the daemon made for it is removed, if it
-    /// made one, which Git does only once nothing of the thread runs, with why not if it was not. The error says, for
-    /// the user, why the thread was not deleted.
+    /// Deletes the thread `id`, as [`Thread::delete`] says, takes it out of the table once it is gone from disk, ends
+    /// its agent and its terminal, as [`Thread::stop`] and [`Terminals::end_all_of`] say, and then lets go of its
+    /// checkpoints, as [`Checkpoints::forget_all`] says. It returns once the thread is gone from disk; or, if
+    /// `remove_worktree`, once the worktree the daemon made for it is removed, if it made one, which Git does only once
+    /// nothing of the thread runs, with why not if it was not. The error says, for the user, why the thread was not
+    /// deleted.
     pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<Option<String>, String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         let served = self.lock().remove(&id);
         let worktree = served.as_ref().and_then(|served| served.origin.worktree.clone()).filter(|_| remove_worktree);
+        let forgetting = served.as_ref().map(|served| {
+            let repository = served.origin.worktree.as_ref().map(|worktree| worktree.repository.clone());
+            (served.checkpoints.clone(), [Some(thread.folder()), repository])
+        });
         // Its terminal, if one runs, begins to end as it is dropped, as every follower of it is told.
         drop(served);
         let terminals = self.terminals.clone();
         let ending = async move {
             tokio::join!(thread.stop(), terminals.end_all_of(id));
+            if let Some((checkpoints, places)) = forgetting {
+                let places: Vec<&Path> = places.iter().flatten().map(Path::new).collect();
+                checkpoints.forget_all(&places).await;
+            }
         };
         let Some(worktree) = worktree else {
             tokio::spawn(ending);

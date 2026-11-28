@@ -19,6 +19,7 @@ mod arguments;
 mod bridge;
 mod capabilities;
 mod delegate;
+mod issues;
 mod launch;
 mod links;
 mod mcp;

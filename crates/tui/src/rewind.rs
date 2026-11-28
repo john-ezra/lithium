@@ -1,0 +1,215 @@
+//! T3 Code's "Edit from here", which ctrl+e shows in the thread's place while no turn runs: the user's messages that
+//! opened its turns, the newest chosen, and T3 Code's question of what rewinding to before the one chosen does. Ctrl+Y
+//! rewinds the conversation and keeps the files, T3 Code's "Revert and keep changes", and ctrl+w, for a thread in a
+//! worktree the daemon made, as T3 Code offers it only there, reverts the files too; each acts, and is named, once the
+//! question has shown, its message chosen and unchanged, for [`ARM_AFTER`], as the list's question to delete does.
+
+use crate::conversation::ARM_AFTER;
+use crate::fit::{cut_end, fitted, one_line, wrapped};
+use nullcode_protocol::{ItemId, ItemKind, Thread, ThreadId};
+use opentui::input::{KeyEvent, KeyEventKind};
+use opentui::native::WrapMode;
+use opentui::prelude::*;
+use std::cell::Cell;
+use std::rc::{Rc, Weak};
+
+/// What T3 Code's question says, but that the files a message attached do not return with its prompt here.
+const TITLE: &str = "Edit from here?";
+const SAID: &str = "Rewind chat to before this message. Your prompt returns to the composer. “Revert files too” \
+                    also undoes your own edits.";
+
+/// What the user chose in the view.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Chosen {
+    /// Rewind the thread to before the message, with its files too or not, its prompt going back to the box.
+    Rewind {
+        thread: ThreadId,
+        message: ItemId,
+        files: bool,
+        prompt: String,
+    },
+    Back,
+}
+
+pub struct Rewind {
+    pub view: View,
+    said: Text,
+    rows: View,
+    keys: Text,
+    thread: Option<ThreadId>,
+    /// The messages that may be rewound to before, oldest first, by their item and their text.
+    messages: Vec<(ItemId, String)>,
+    /// The message chosen.
+    cursor: usize,
+    /// Whether the thread is in a worktree the daemon made, where the files may be reverted too.
+    worktree: bool,
+    /// Whether the question, as it shows now, has shown for long enough that its keys act; a new one for each showing:
+    /// of another message, or at another size.
+    armed: Rc<Cell<bool>>,
+    showing: Option<(ItemId, (u16, u16))>,
+    theme: Theme,
+}
+
+impl Rewind {
+    pub fn new(app: &App) -> Self {
+        let theme = app.theme();
+        let title = Text::new(app, TITLE).fg(theme.highlight_fg).bold().wrap(WrapMode::None);
+        let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
+        let said = Text::new(app, "").padding_x(1).wrap(WrapMode::None);
+        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).padding_edge(Edge::Top, 1);
+        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let view = View::new(app).column().grow(1.0).child(&bar).child(&said).child(&rows).child(&keys);
+        view.visible(false);
+        let armed = Rc::default();
+        let messages = Vec::new();
+        Self { view, said, rows, keys, thread: None, messages, cursor: 0, worktree: false, armed, showing: None, theme }
+    }
+
+    /// The messages of `thread` the conversation may be rewound to before: the user's own that opened a turn, not the
+    /// daemon's word of ended tasks, nor a child thread's task from its parent.
+    pub fn messages(thread: &Thread) -> Vec<(ItemId, String)> {
+        let task = thread.delegated_from.as_ref().and_then(|_| thread.items.first()).map(|first| first.id);
+        let users = |item: &&nullcode_protocol::Item| {
+            item.kind == ItemKind::UserMessage && Some(item.id) != task && thread.woken_by(item.id).next().is_none()
+        };
+        let opened = |item: &&nullcode_protocol::Item| thread.turns.contains(&item.id);
+        thread.items.iter().filter(users).filter(opened).map(|item| (item.id, item.text.clone())).collect()
+    }
+
+    /// Shows the question for `thread`, the newest of its messages chosen.
+    pub fn show(&mut self, app: &App, thread: &Thread) {
+        self.thread = Some(thread.id);
+        self.messages = Self::messages(thread);
+        self.cursor = self.messages.len().saturating_sub(1);
+        self.worktree = thread.worktree;
+        self.view.visible(true);
+        self.draw(app);
+    }
+
+    pub fn hide(&mut self) {
+        self.view.visible(false);
+        (self.armed, self.showing) = (Rc::default(), None);
+    }
+
+    /// Acts on `key`, and says what the user chose by it, if anything. A key held down, where the terminal says so, is
+    /// pressed once.
+    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Chosen> {
+        let last = self.messages.len().saturating_sub(1);
+        let moved = match () {
+            () if key.matches("escape") || key.matches("ctrl+e") => return Some(Chosen::Back),
+            () if key.matches("up") => self.cursor.saturating_sub(1),
+            () if key.matches("down") => (self.cursor + 1).min(last),
+            () if key.kind == KeyEventKind::Repeat => return None,
+            () if key.matches("ctrl+y") || (key.matches("ctrl+w") && self.worktree) => {
+                let files = key.matches("ctrl+w");
+                let (thread, (message, prompt)) = (self.thread?, self.messages.get(self.cursor)?.clone());
+                return self.armed.get().then_some(Chosen::Rewind { thread, message, files, prompt });
+            }
+            () => return None,
+        };
+        if moved != self.cursor {
+            self.cursor = moved;
+            self.draw(app);
+        }
+        None
+    }
+
+    /// Draws the question as it stands, its keys acting once it has shown so for [`ARM_AFTER`].
+    pub fn draw(&mut self, app: &App) {
+        let (width, height) = app.size();
+        let showing = self.messages.get(self.cursor).map(|(message, _)| (*message, (width, height)));
+        if showing != self.showing {
+            self.showing = showing;
+            self.arm(app);
+        }
+        let inside = usize::from(width).saturating_sub(2);
+        let said = wrapped(app, SAID, inside);
+        self.said.set_text(said.join("\n")).height(u16::try_from(said.len()).unwrap_or(u16::MAX));
+        self.keys.set_text(fitted(app, &self.keys_named(self.armed.get()), usize::from(width)));
+        self.rows.clear();
+        let room = usize::from(height).saturating_sub(3 + said.len());
+        let top = (self.cursor + 1).saturating_sub(room);
+        for (at, (_, text)) in self.messages.iter().enumerate().skip(top).take(room) {
+            let chosen = at == self.cursor;
+            let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
+            if chosen {
+                view.bg(self.theme.surface);
+            }
+            let line = format!("{}{}", if chosen { "› " } else { "  " }, one_line(app, text));
+            view.add(&Text::new(app, cut_end(app, &line, inside)).wrap(WrapMode::None));
+            self.rows.add(&view);
+        }
+    }
+
+    /// The keys the view names, the ones that rewind only once they act.
+    fn keys_named(&self, acting: bool) -> Vec<&'static str> {
+        let rewinding = [Some("ctrl+y revert and keep changes"), self.worktree.then_some("ctrl+w revert files too")];
+        let rewinding = rewinding.into_iter().flatten().filter(|_| acting);
+        ["↑↓ message"].into_iter().chain(rewinding).chain(["esc cancel", "ctrl+c quit"]).collect()
+    }
+
+    /// Has the keys that rewind act, and be named, once what shows now has shown for [`ARM_AFTER`].
+    fn arm(&mut self, app: &App) {
+        self.armed = Rc::default();
+        let (armed, keys, named) = (Rc::downgrade(&self.armed), self.keys.clone(), self.keys_named(true));
+        app.set_timeout(ARM_AFTER, move |cx| {
+            if let Some(armed) = Weak::upgrade(&armed) {
+                armed.set(true);
+                keys.set_text(fitted(cx.app(), &named, usize::from(cx.app().size().0)));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::*;
+    use nullcode_protocol::{ClientMessage, Item, ItemState, ThreadEvent};
+
+    /// [`earlier`] with a second exchange after the first, its message the item 2.
+    fn two_turns() -> Thread {
+        let mut thread = earlier();
+        let item = |id: u64, kind: ItemKind, text: &str| Item {
+            id: ItemId(id),
+            kind,
+            text: text.to_owned(),
+            attachments: Vec::new(),
+            state: ItemState::Complete,
+            request: None,
+            questions: None,
+            send_id: None,
+            input: None,
+        };
+        thread.items.extend([
+            item(2, ItemKind::UserMessage, "Second question"),
+            item(3, ItemKind::AssistantText, "Second answer"),
+        ]);
+        thread.turns.push(ItemId(2));
+        thread
+    }
+
+    /// Ctrl+E, then Ctrl+Y once the question has shown for its half second, rewinds the thread to before its newest
+    /// message, keeping its files, and once the thread is rewound the message's text is back in the box.
+    #[test]
+    fn ctrl_y_rewinds_to_before_the_newest_message_and_gives_its_text_back_to_the_box() {
+        let (app, sent) = showing(100, 24, two_turns());
+        app.press("ctrl+e");
+        settled(&app);
+        app.press("ctrl+y");
+        let early = sent.borrow().iter().any(|message| matches!(message, ClientMessage::Rewind { .. }));
+        app.advance(ARM_AFTER);
+        settled(&app);
+        app.press("ctrl+y");
+        settled(&app);
+        app.proxy().send(event(ThreadEvent::Rewound { message: ItemId(2) })).unwrap();
+        let rewound = settled(&app);
+
+        assert!(!early, "ctrl+y rewound before the question had shown for long enough");
+        let rewinds: Vec<_> =
+            sent.borrow().iter().filter(|message| matches!(message, ClientMessage::Rewind { .. })).cloned().collect();
+        assert_eq!(rewinds, [ClientMessage::Rewind { thread: THREAD, message: ItemId(2), files: false }]);
+        assert!(rewound.contains("Earlier answer") && !rewound.contains("Second answer"), "{rewound}");
+        assert!(rows(&rewound).iter().any(|row| row.contains("Second question")), "{rewound}");
+    }
+}

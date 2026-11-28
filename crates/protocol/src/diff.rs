@@ -21,6 +21,8 @@ pub enum Since {
     /// The commit the folder is at now, for a thread that has no record of where it started: one started before the
     /// daemon kept that, or where Git could say nothing then.
     Now(String),
+    /// The checkpoint before the turn this item opened, to the checkpoint after it: what that turn changed.
+    Turn(crate::ItemId),
 }
 
 /// One file that differs.
