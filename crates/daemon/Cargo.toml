@@ -14,6 +14,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 snow.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 vt100.workspace = true
 
 [dev-dependencies]

@@ -1,13 +1,13 @@
 use nullcode_protocol::{
     Account, AccountChange, Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command,
-    CommandList, ContentHash, Contents, Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry,
-    FoundMessage, FoundThread, GitAct, GitAction, GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, Item,
-    ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Marked, Model, ModelList, ModelOption, Models,
-    NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestLink, PullRequestSnapshot,
-    PullRequestState, PullRequestWatch, Question, Questions, Remembered, Removable, Reply, Request, RuntimeMode,
-    Selection, SendId, Setting, Settings, SignIn, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent,
-    TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used,
-    WaitingMessage, WatchWake, Window, decode, encode,
+    CommandList, ContentHash, Contents, Context, Cut, DaemonMessage, DefaultModel, Defaults, DelegatedFrom, Delivery,
+    Diff, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct, GitAction, GitDone, GitStatus, Head, Heard, Hello,
+    Hint, HintField, Input, IssueLink, IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines,
+    LinkSource, Marked, Model, ModelList, ModelOption, Models, NewWorktree, OptionValue, Options, Organize, Place,
+    Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions,
+    Remembered, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill,
+    Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId,
+    ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -145,6 +145,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             ItemKind::Wake,
             ItemKind::Question,
             ItemKind::Notice,
+            ItemKind::Compaction,
         ]
         .into_iter()
         .zip(0..)
@@ -187,12 +188,24 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         terminal: true,
         settings: settings.clone(),
         limits: limits.clone(),
+        context: Some(Context { used: 45_000, size: Some(200_000) }),
         selection: selections.last().cloned(),
         tasks: vec![
             task.clone(),
             Task { ended: ended.clone(), delivered: Some(Delivery::Wake(ItemId(6))), ..task.clone() },
         ],
         delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone() }),
+        turns: vec![ItemId(0), ItemId(7)],
+        issues: vec![IssueLink {
+            project: ProjectId(3),
+            team: "ENG".to_owned(),
+            key: "ENG-7".to_owned(),
+            url: "https://linear.app/someone/issue/ENG-7".to_owned(),
+            source: IssueLinkSource::Agent,
+            linked_at: 1_700_000_000_000,
+            display_key: "ENG-7".to_owned(),
+            title: text.clone(),
+        }],
         ended: Some(ItemId(7)),
         seen: Some(ItemId(5)),
         renamed: Some(text.clone()),
@@ -243,13 +256,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::DenyWith(text.clone()) });
     round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });
     round_trip(&ClientMessage::Look { thread });
-    round_trip(&ClientMessage::Diff { thread, request: u64::MAX });
+    round_trip(&ClientMessage::Diff { thread, request: u64::MAX, turn: None });
+    round_trip(&ClientMessage::Diff { thread, request: u64::MAX, turn: Some(item) });
     round_trip(&ClientMessage::Models { agent: text.clone() });
     let models = vec![model, Model { id: text.clone(), name: text.clone(), description: String::new() }];
     let value = |default| OptionValue { id: text.clone(), label: text.clone(), description: text.clone(), default };
     let option = ModelOption { id: text.clone(), label: text.clone(), values: vec![value(true), value(false)] };
     let options = BTreeMap::from([(text.clone(), vec![option])]);
-    round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Listed { models, options } });
+    let default = Some(text.clone());
+    round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Listed { models, options, default } });
     round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Unavailable { reason: text.clone() } });
     round_trip(&ClientMessage::Commands { agent: text.clone(), folder: text.clone() });
     let (commands, skills) = (
@@ -313,7 +328,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             contents,
         })
         .collect();
-    for since in [Since::Started("a1b2c3d".to_owned()), Since::Now("e4f5a6b".to_owned())] {
+    for since in [Since::Started("a1b2c3d".to_owned()), Since::Now("e4f5a6b".to_owned()), Since::Turn(item)] {
         let diff = Diff { since, files: Vec::new(), cut: cuts.clone() };
         round_trip(&DaemonMessage::Diff { thread, request: 0, diff });
     }
@@ -386,8 +401,18 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let agents = vec!["claude".to_owned(), "test".to_owned()];
     let choosing = vec!["claude".to_owned()];
     let folder = "/work/naïve".to_owned();
-    let project = Project { id: ProjectId(3), title: text.clone(), folder, added: Some(1), active: Some(u64::MAX) };
-    let projects = vec![project.clone()];
+    let project = Project {
+        id: ProjectId(3),
+        title: text.clone(),
+        folder,
+        added: Some(1),
+        active: Some(u64::MAX),
+        defaults: Defaults::default(),
+    };
+    let model = selections.last().unwrap().model.clone().unwrap();
+    let model = DefaultModel { agent: text.clone(), model, options: selections.last().unwrap().options.clone() };
+    let own = Defaults { model: Some(model), mode: Some(RuntimeMode::ApprovalRequired) };
+    let projects = vec![project.clone(), Project { id: ProjectId(4), defaults: own.clone(), ..project.clone() }];
     let remembered = Remembered { model: selections.last().unwrap().model.clone(), options: BTreeMap::new() };
     let remembered = BTreeMap::from([(text.clone(), remembered)]);
     let threads = summaries.to_vec();
@@ -431,6 +456,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::AddProject { folder: "~/work".to_owned() });
     round_trip(&ClientMessage::RenameProject { project: project.id, title: text.clone() });
     round_trip(&ClientMessage::RemoveProject { project: project.id });
+    round_trip(&ClientMessage::SetProjectDefaults { project: project.id, defaults: own });
+    round_trip(&ClientMessage::SetProjectDefaults { project: project.id, defaults: Defaults::default() });
+    round_trip(&ClientMessage::SetDefaultMode { mode: RuntimeMode::AutoAcceptEdits });
+    round_trip(&DaemonMessage::NewThreads { mode: RuntimeMode::Auto, agent: Some(text.clone()) });
+    round_trip(&DaemonMessage::NewThreads { mode: RuntimeMode::FullAccess, agent: None });
     round_trip(&ClientMessage::Seen { thread, turn: item });
     round_trip(&ClientMessage::MarkUnread { thread });
     round_trip(&DaemonMessage::Project { project: project.clone() });
@@ -446,6 +476,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Listed { thread: ThreadSummary { place, ..summaries[0].clone() } });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: false });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: true });
+    round_trip(&ClientMessage::Rewind { thread, message: item, files: false });
+    round_trip(&ClientMessage::Rewind { thread, message: item, files: true });
+    round_trip(&DaemonMessage::NotRewound { thread, message: item, reason: text.clone() });
     round_trip(&DaemonMessage::Deleted { thread, not_removed: None });
     round_trip(&DaemonMessage::Deleted { thread, not_removed: Some(text.clone()) });
     round_trip(&ClientMessage::Worktree { thread });
@@ -482,6 +515,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Steered { message: item },
         ThreadEvent::WaitingEdited { item, text: text.clone() },
         ThreadEvent::WaitingRemoved { item },
+        ThreadEvent::Rewound { message: item },
+        ThreadEvent::WaitingMoved { item, before: Some(ItemId(2)) },
+        ThreadEvent::WaitingMoved { item, before: None },
         ThreadEvent::Seen { turn: Some(item) },
         ThreadEvent::Seen { turn: None },
         ThreadEvent::Renamed { title: text.clone() },
@@ -525,6 +561,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::LimitsChanged { limits: Limits::NotYetKnown },
         ThreadEvent::LimitsChanged { limits: Limits::NoSource },
         ThreadEvent::Selected { selection: selections[0].clone() },
+        ThreadEvent::ContextChanged { context: Context { used: 999, size: None } },
         ThreadEvent::TaskStarted { task: Box::new(task.clone()) },
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone() },
         ThreadEvent::TaskDelivered { task: 1 },

@@ -18,6 +18,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::broadcast;
 
 /// The version of the file's shape. A daemon refuses a file of another, which it would misread.
 const VERSION: u32 = 1;
@@ -49,6 +50,10 @@ pub struct Provided {
     pub constructor: Constructor,
     pub lister: Lister,
     pub commander: Commander,
+    /// The folders in which its provider says the commands it offers have changed, if it says.
+    pub changed: Option<broadcast::Receiver<PathBuf>>,
+    /// Whether its provider learns the models it offers as it goes, so that they are listed anew each time.
+    pub live: bool,
 }
 
 /// How an account's program is started, read as each program starts, so that a change applies to the programs started

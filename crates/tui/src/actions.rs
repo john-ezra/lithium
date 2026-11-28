@@ -743,18 +743,18 @@ fn feature_branch_unavailable(pending: &Pending, status: Option<&GitStatus>) -> 
 }
 
 /// A row of the view: text on its left, in a color, and on its right something quieter, if anything.
-struct Line {
+pub(crate) struct Line {
     text: String,
     color: Color,
     end: Option<(String, Color)>,
 }
 
 impl Line {
-    fn text(text: impl Into<String>, color: Color) -> Self {
+    pub(crate) fn text(text: impl Into<String>, color: Color) -> Self {
         Self { text: text.into(), color, end: None }
     }
 
-    fn blank() -> Self {
+    pub(crate) fn blank() -> Self {
         Self::text("", Color::TRANSPARENT)
     }
 
@@ -771,12 +771,12 @@ impl Line {
         Self { text, color, end: said.map(|said| (said, color)) }
     }
 
-    fn ending(mut self, end: Option<&str>, color: Color) -> Self {
+    pub(crate) fn ending(mut self, end: Option<&str>, color: Color) -> Self {
         self.end = end.filter(|end| !end.is_empty()).map(|end| (end.to_owned(), color));
         self
     }
 
-    fn view(self, app: &App) -> View {
+    pub(crate) fn view(self, app: &App) -> View {
         let view = View::new(app).row().justify(Justify::SpaceBetween).overflow(Overflow::Hidden);
         view.add(&Text::new(app, self.text).fg(self.color).wrap(WrapMode::None));
         if let Some((end, color)) = self.end {

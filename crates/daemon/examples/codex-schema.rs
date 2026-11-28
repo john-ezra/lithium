@@ -21,6 +21,7 @@ const UNIONS: &[(&str, &[&str])] = &[
             "model/list",
             "thread/start",
             "thread/resume",
+            "thread/revert",
             "turn/start",
             "turn/steer",
             "turn/interrupt",
@@ -57,6 +58,7 @@ const UNIONS: &[(&str, &[&str])] = &[
             "thread/settings/updated",
             "thread/goal/updated",
             "thread/goal/cleared",
+            "thread/tokenUsage/updated",
         ],
     ),
 ];

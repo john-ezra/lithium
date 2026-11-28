@@ -1,4 +1,4 @@
-//! The user's accounts with the providers, which ctrl+l shows in the page's place, as T3 Code's provider settings and
+//! The user's accounts with the providers, which ctrl+d shows in the page's place, as T3 Code's provider settings and
 //! its usage limits show them: each provider's accounts, each with its limits, the names of the environment variables
 //! its program is started with, its launch arguments, and how it signs in, which the view's keys change. The value of a
 //! variable and an API key are typed in as dots and never drawn: the view says only that one is set.
@@ -10,6 +10,7 @@ use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
+use std::collections::BTreeMap;
 
 /// What the user chose in the view.
 #[derive(Debug, PartialEq, Eq)]
@@ -143,10 +144,9 @@ impl Accounts {
         self.accounts.iter().find(|account| account.id == agent).map_or(agent, |account| account.name.as_str())
     }
 
-    /// The accounts whose agents are among `choosing`, each by its id and its name, for a new thread to start on.
-    pub fn choosing(&self, choosing: &[String]) -> Vec<(String, String)> {
-        let chooses = |account: &&Account| choosing.contains(&account.id);
-        self.accounts.iter().filter(chooses).map(|account| (account.id.clone(), account.name.clone())).collect()
+    /// Each account's name by its id, which is the name of its agent.
+    pub fn names(&self) -> BTreeMap<String, String> {
+        self.accounts.iter().map(|account| (account.id.clone(), account.name.clone())).collect()
     }
 
     /// Says, under the rows, why the daemon did not make a change.
@@ -178,11 +178,11 @@ impl Accounts {
         let rows = self.cursor_rows();
         let at = rows.iter().position(|row| *row == self.cursor).unwrap_or(0);
         let Some(account) = self.accounts.get(self.cursor.account()).cloned() else {
-            return (key.matches("escape") || key.matches("ctrl+l")).then_some(Chosen::Back);
+            return (key.matches("escape") || key.matches("ctrl+d")).then_some(Chosen::Back);
         };
         let id = account.id.clone();
         match self.cursor {
-            _ if key.matches("escape") || key.matches("ctrl+l") => return Some(Chosen::Back),
+            _ if key.matches("escape") || key.matches("ctrl+d") => return Some(Chosen::Back),
             _ if key.matches("up") => self.cursor = rows[at.saturating_sub(1)],
             _ if key.matches("down") => self.cursor = rows[(at + 1).min(rows.len() - 1)],
             Row::Account(_) if key.matches("a") => self.ask(Asking::NewName(account.provider.clone()), ""),
@@ -422,7 +422,7 @@ mod tests {
         app.proxy().send(DaemonMessage::Accounts { agents: agents.clone(), choosing: agents, accounts }).unwrap();
         settled(&app);
 
-        app.press("ctrl+l");
+        app.press("ctrl+d");
         app.press("v");
         app.type_text("ANTHROPIC_API_KEY");
         app.press("enter");

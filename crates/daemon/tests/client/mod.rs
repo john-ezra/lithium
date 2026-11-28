@@ -4,8 +4,8 @@
 
 use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, Hello, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary,
-    decode, encode,
+    ClientMessage, DaemonMessage, Hello, ItemId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId,
+    ThreadSummary, decode, encode,
 };
 use nullcode_testing::TestFolder;
 use nullcoded::{Agents, Git, LocalSocket, Store, Terminals, serve};
@@ -230,12 +230,17 @@ impl Client {
         self.opened().await
     }
 
-    /// Follows the daemon's list on this connection, returning it as it stands.
+    /// Follows the daemon's list on this connection, returning it as it stands, and what new threads start on, which
+    /// comes with it.
     pub async fn list(&mut self) -> Vec<ThreadSummary> {
         self.send(ClientMessage::List).await;
-        match self.message().await {
+        let threads = match self.message().await {
             Some(DaemonMessage::List { threads, .. }) => threads,
             other => panic!("the daemon did not list its threads: {other:?}"),
+        };
+        match self.message().await {
+            Some(DaemonMessage::NewThreads { .. }) => threads,
+            other => panic!("the daemon did not say what new threads start on: {other:?}"),
         }
     }
 
@@ -276,6 +281,21 @@ impl Client {
         .await;
         for event in self.events_until_turn_completes(thread.id).await {
             thread.apply(&event);
+        }
+    }
+
+    /// Rewinds `thread` to before the turn its message `message` opened, its files too for `files`, and applies the
+    /// rewind to `thread`, failing the test if the daemon refuses it.
+    pub async fn rewind(&mut self, thread: &mut Thread, message: ItemId, files: bool) {
+        self.send(ClientMessage::Rewind { thread: thread.id, message, files }).await;
+        loop {
+            match self.message().await.expect("the daemon answers") {
+                DaemonMessage::Event { thread: id, event: event @ ThreadEvent::Rewound { .. } } if id == thread.id => {
+                    return thread.apply(&event);
+                }
+                DaemonMessage::NotRewound { reason, .. } => panic!("not rewound: {reason}"),
+                _ => {}
+            }
         }
     }
 

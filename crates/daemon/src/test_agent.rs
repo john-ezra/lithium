@@ -1,5 +1,5 @@
-use crate::agent::{Agent, FromUser, Lister, Start, Turn, TurnFuture};
-use nullcode_protocol::{ItemKind, Model, ModelList, ModelOption, OptionValue};
+use crate::agent::{Agent, FromUser, Lister, RewindFuture, Start, Turn, TurnFuture};
+use nullcode_protocol::{ItemId, ItemKind, Model, ModelList, ModelOption, OptionValue};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,7 +38,7 @@ impl TestAgent {
         Arc::new(move || {
             let models = vec![model("first"), model("second")];
             let options = BTreeMap::from([("first".to_owned(), vec![effort.clone()])]);
-            Box::pin(std::future::ready(ModelList::Listed { models, options }))
+            Box::pin(std::future::ready(ModelList::Listed { models, options, default: None }))
         })
     }
 }
@@ -78,5 +78,14 @@ impl Agent for TestAgent {
             turn.complete(reply);
             Ok(())
         })
+    }
+
+    /// It keeps nothing of the conversation, so any turn is one it can go back to before.
+    fn rewinds(&self) -> bool {
+        true
+    }
+
+    fn rewind(&mut self, _to: ItemId, _kept: usize) -> RewindFuture<'_> {
+        Box::pin(std::future::ready(Ok(())))
     }
 }

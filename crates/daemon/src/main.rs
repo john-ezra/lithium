@@ -178,7 +178,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
             let claude = claude.on(launching);
             let (lister, commander) = (claude.lister(), claude.commander());
             let constructor = Arc::new(move |folder: &Path, session| Box::new(claude.agent(folder, session)) as _);
-            Provided { constructor, lister, commander }
+            Provided { constructor, lister, commander, changed: None, live: false }
         }),
     };
     let codex = Provider {
@@ -191,7 +191,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
             let (lister, commander) = (codex.lister(), codex.commander());
             let constructor =
                 Arc::new(move |folder: &Path, conversation| Box::new(codex.agent(folder, conversation)) as _);
-            Provided { constructor, lister, commander }
+            Provided { constructor, lister, commander, changed: None, live: false }
         }),
     };
     let antigravity = Provider {
@@ -202,8 +202,9 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         agent: Arc::new(move |launching| {
             let antigravity = antigravity.on(launching);
             let (lister, commander) = (antigravity.lister(), antigravity.commander());
+            let changed = Some(antigravity.changed_commands());
             let constructor = Arc::new(move |folder: &Path, session| Box::new(antigravity.agent(folder, session)) as _);
-            Provided { constructor, lister, commander }
+            Provided { constructor, lister, commander, changed, live: true }
         }),
     };
     agents.provide("claude", claude).provide("codex", codex).provide("antigravity", antigravity).register_choosing(

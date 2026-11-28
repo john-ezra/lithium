@@ -759,14 +759,20 @@ async fn making_a_worktree_runs_the_repositorys_checkout_hook_and_filters_but_no
 
 /// Reading where a folder stands, which the daemon does by itself as a thread opens, as the threads are listed, and
 /// as a turn ends, runs nothing the user or the repository set up, and fetches nothing: no hook, no filter, no
-/// fsmonitor, no pager, and no remote, whatever the repository asks for.
+/// fsmonitor, no pager, and no remote, whatever the repository asks for. The checkpoint each turn makes is no read: it
+/// stages the folder, in an index of its own, which runs the clean filter as the user's own `git add` does, as in T3
+/// Code, so the filter marks only where it runs outside one.
 #[tokio::test(flavor = "multi_thread")]
 async fn reading_where_a_folder_stands_runs_nothing_and_fetches_nothing() {
     let path = SocketPath::new();
     start_daemon(&path, agents());
     let partial = partial_clone(&path);
     std::fs::write(partial.join(".gitattributes"), "* filter=mark\n").unwrap();
+    // A checkpoint names its own index to Git, and so to the filters it runs.
     let filter = script(&path, "filter", "cat");
+    let marks =
+        std::fs::read_to_string(&filter).unwrap().replace("echo filter", "[ -n \"$GIT_INDEX_FILE\" ] || echo filter");
+    std::fs::write(&filter, marks).unwrap();
     for (key, value) in [
         ("filter.mark.smudge", text(&filter)),
         ("filter.mark.clean", text(&filter)),

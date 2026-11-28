@@ -14,6 +14,7 @@ mod accounts;
 mod agent;
 mod antigravity;
 mod attachments;
+mod checkpoint;
 mod child;
 mod claude;
 mod codex;
@@ -26,6 +27,7 @@ mod git_actions;
 mod github;
 mod head;
 mod jsonrpc;
+mod linear;
 mod machines;
 mod projects;
 mod remembered;
@@ -40,8 +42,8 @@ mod watch;
 
 pub use accounts::{Launching, Provided, Provider, Setup};
 pub use agent::{
-    Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, Given, ListFuture, Lister, OpenItem, Start,
-    Turn, TurnFailed, TurnFuture, WakeFuture,
+    Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, Given, ListFuture, Lister, OpenItem,
+    RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use attachments::Attached;

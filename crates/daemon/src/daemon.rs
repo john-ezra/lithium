@@ -1,24 +1,26 @@
 use crate::account::Account;
 use crate::accounts::{Accounts, Launching, Provided, Provider};
 use crate::agent::{Agent, Commander, Constructor, Lister};
+use crate::checkpoint::Checkpoints;
 use crate::files;
 use crate::git::{Git, Made};
 use crate::git_actions::Acting;
 use crate::head::Heads;
+use crate::linear::{self, Linear};
 use crate::machines::Machines;
 use crate::projects::{Projects, home_of, no_such_project};
-use crate::remembered::Remembering;
+use crate::remembered::{DefaultMode, Remembering};
 use crate::search::{Found, Searching};
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use crate::tools::Tools;
 use nullcode_protocol::{
-    CommandList, ContentHash, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model, ModelList, ModelOption,
-    NewWorktree, Project, ProjectId, Remembered, Removable, Selection, SendId, Task, TerminalId, TerminalSize,
-    ThreadEvent, ThreadId, ThreadSummary,
+    CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model,
+    ModelList, NewWorktree, Project, ProjectId, Remembered, Removable, RuntimeMode, Selection, SendId, Task,
+    TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
@@ -36,6 +38,8 @@ pub struct Agents {
     /// provided.
     providers: Vec<(String, Provider, Launching)>,
     tools: Tools,
+    /// Where Linear's API is, if not at [`linear::ENDPOINT`].
+    linear: Option<String>,
 }
 
 /// The agents, by name.
@@ -46,6 +50,10 @@ struct Registry {
     listers: BTreeMap<String, Lister>,
     /// How each agent whose provider lists commands and skills for a message lists them.
     commanders: BTreeMap<String, Commander>,
+    /// The folders in which each agent whose provider says when its commands change has had them change.
+    changing: BTreeMap<String, broadcast::Receiver<PathBuf>>,
+    /// The agents whose providers learn the models they offer as they go, whose lists are not held.
+    live: BTreeSet<String>,
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
 }
@@ -112,12 +120,18 @@ impl Agents {
     /// Registers the account `id` of the provider named `kind`, whose program is started as `launching` says.
     pub(crate) fn add(&self, id: &str, kind: &str, launching: Launching) {
         let Some((_, provider, _)) = self.providers.iter().find(|(named, ..)| named == kind) else { return };
-        let Provided { constructor, lister, commander } = (provider.agent)(launching);
+        let Provided { constructor, lister, commander, changed, live } = (provider.agent)(launching);
         let mut registry = self.registry.write().expect("the agents are consistent");
         registry.first.get_or_insert_with(|| id.to_owned());
         registry.constructors.insert(id.to_owned(), constructor);
         registry.listers.insert(id.to_owned(), lister);
         registry.commanders.insert(id.to_owned(), commander);
+        if let Some(changed) = changed {
+            registry.changing.insert(id.to_owned(), changed);
+        }
+        if live {
+            registry.live.insert(id.to_owned());
+        }
     }
 
     /// Starts no more threads on the agent named `id`.
@@ -126,6 +140,22 @@ impl Agents {
         registry.constructors.remove(id);
         registry.listers.remove(id);
         registry.commanders.remove(id);
+        registry.changing.remove(id);
+        registry.live.remove(id);
+    }
+
+    /// The agents whose provider says when their commands change, each with how they are listed and where it says
+    /// so, that the daemon has yet to follow, which it follows from then on.
+    pub(crate) fn take_changing(&self) -> Vec<(String, Commander, broadcast::Receiver<PathBuf>)> {
+        let mut registry = self.registry.write().expect("the agents are consistent");
+        let changing = std::mem::take(&mut registry.changing);
+        let commander = |agent: &String| registry.commanders.get(agent).cloned();
+        changing.into_iter().filter_map(|(agent, changed)| Some((agent.clone(), commander(&agent)?, changed))).collect()
+    }
+
+    /// Whether the agent named `name` lists its models anew each time they are asked for.
+    fn live(&self, name: &str) -> bool {
+        self.read().live.contains(name)
     }
 
     /// How the agent named `name` is made for a thread, if there is one.
@@ -147,6 +177,26 @@ impl Agents {
 
     fn first(&self) -> Option<String> {
         self.read().first.clone()
+    }
+
+    /// Has the daemon list again the commands of the agent registered as `name` in each folder `changed` names, and
+    /// tell every client that follows the list, as T3 Code tells its clients each time a provider's commands change.
+    pub fn telling_commands(mut self, name: impl Into<String>, changed: broadcast::Receiver<PathBuf>) -> Self {
+        self.registry.get_mut().expect("the agents are consistent").changing.insert(name.into(), changed);
+        self
+    }
+
+    /// Has the daemon reach Linear's API at `endpoint` in place of Linear's own, as a test's stand-in for it is.
+    pub fn reaching_linear_at(mut self, endpoint: impl Into<String>) -> Self {
+        self.linear = Some(endpoint.into());
+        self
+    }
+
+    /// Has the agent registered as `name` list its models anew each time they are asked for, as one whose provider
+    /// learns them as it goes.
+    pub fn listing_live(mut self, name: impl Into<String>) -> Self {
+        self.registry.get_mut().expect("the agents are consistent").live.insert(name.into());
+        self
     }
 
     /// The agents' names: the first registered, then the others by name.
@@ -186,12 +236,11 @@ pub(crate) struct Daemon {
     accounts: Accounts,
     /// The models each agent offers, by the agent's name, once its provider has listed them, with the options offered
     /// beside each: one list for the agent, held while the daemon runs.
-    models: Arc<Mutex<HashMap<String, Listed>>>,
+    models: Arc<Mutex<HashMap<String, ModelList>>>,
     remembering: Remembering,
+    linear: Arc<Linear>,
+    default_mode: DefaultMode,
 }
-
-/// The models an agent's provider listed, with the options it offers beside each, by the model's id.
-type Listed = (Vec<Model>, BTreeMap<String, Vec<ModelOption>>);
 
 /// Why no models are listed for an agent that takes no choice of what it runs on.
 const NOT_CHOSEN: &str = "Null Code cannot change the model or the permission mode of this agent yet.";
@@ -264,6 +313,25 @@ fn forget(starting: &mut HashMap<SendId, Arc<Starting>>, send_id: SendId, under_
     }
 }
 
+/// Why a thread's folder is not put back as it rewinds, where it is not in a worktree of its own, as T3 Code says it.
+const SHARED_WORKSPACE: &str = "File restore requires an isolated worktree. This workspace may contain changes from \
+     another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you \
+     no longer need.";
+
+/// Whether the thread `id` among `threads` works in a worktree the daemon made for it, that no other thread works in,
+/// inside, or around, but its own children that have ended and have nothing to answer.
+fn restorable(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> bool {
+    let Some(served) = threads.get(&id).filter(|served| served.origin.worktree.is_some()) else { return false };
+    let folder = PathBuf::from(served.thread.folder());
+    threads.iter().filter(|(other, _)| **other != id).all(|(_, other)| {
+        let theirs = PathBuf::from(other.thread.folder());
+        let apart = !theirs.starts_with(&folder) && !folder.starts_with(&theirs);
+        let settled_child =
+            other.thread.delegated_from().is_some_and(|from| from.thread == id) && other.thread.settled();
+        apart || settled_child
+    })
+}
+
 /// A thread the daemon serves, what reads where its folder stands in Git, how it began, as its file records it: the
 /// worktree the daemon made for it, if it made one, and the commit the folder was at, if Git could say, which what has
 /// changed in it is told from; and its terminal, if it has had one, which ends as it is dropped.
@@ -272,6 +340,7 @@ struct Served {
     head: Heads,
     origin: Origin,
     terminal: Option<Terminal>,
+    checkpoints: Checkpoints,
 }
 
 impl Served {
@@ -290,8 +359,16 @@ impl Served {
         let held = stored.thread.selection.take();
         stored.thread.selection = chooses.then(|| held.unwrap_or_default());
         let (account, origin) = (accounts.of(&stored.thread.agent, agent.as_ref()), std::mem::take(&mut stored.origin));
-        let thread = Arc::new(Thread::start(stored, store.clone(), agent, list.clone(), account));
-        Self { head: Heads::follow(&thread, git.clone()), thread, origin, terminal: None }
+        let checkpoints = Checkpoints::of(git.clone(), stored.thread.id, stored.thread.started_by);
+        let thread = Arc::new(Thread::start_with(
+            stored,
+            store.clone(),
+            agent,
+            list.clone(),
+            account,
+            Some(checkpoints.clone()),
+        ));
+        Self { head: Heads::follow(&thread, git.clone()), thread, origin, terminal: None, checkpoints }
     }
 }
 
@@ -306,6 +383,9 @@ impl Daemon {
         let limits = AccountLimits(Mutex::default(), list.clone());
         let projects = Arc::new(Projects::open(store.projects().to_owned(), list.clone())?);
         let accounts = Accounts::open(store.accounts().to_owned(), store.profiles().to_owned(), &agents)?;
+        for (agent, commander, changed) in agents.take_changing() {
+            tokio::spawn(tell_commands(agent, commander, changed, list.downgrade()));
+        }
         let mut stored = Vec::new();
         store.load_threads(|loaded| {
             let loaded = match loaded {
@@ -336,10 +416,14 @@ impl Daemon {
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &Served| served.thread.clone()).collect();
         crate::delegation::resume(&store, &loaded);
+        let endpoint = agents.linear.clone().unwrap_or_else(|| linear::ENDPOINT.to_owned());
+        let linear = Arc::new(Linear::new(store.linear().to_owned(), endpoint));
         Ok(Self {
+            linear,
             agents,
             machines: Arc::new(Machines::new(store.machines().to_owned())),
             remembering: Remembering::open(store.remembered().to_owned()),
+            default_mode: DefaultMode::open(store.defaults().to_owned()),
             store,
             git,
             terminals,
@@ -571,6 +655,27 @@ impl Daemon {
         renamed.unwrap_or_else(|_| Err("the daemon failed in renaming the project".to_owned()))
     }
 
+    /// Sets what the new threads of the project `id` start on to `defaults`. The error says, for the user, why not.
+    pub(crate) async fn set_project_defaults(&self, id: ProjectId, defaults: Defaults) -> Result<Project, String> {
+        let projects = self.projects.clone();
+        let set = tokio::task::spawn_blocking(move || projects.set_defaults(id, defaults)).await;
+        set.unwrap_or_else(|_| Err("the daemon failed in setting the project's defaults".to_owned()))
+    }
+
+    /// Sets the permission mode new threads start in where their project names none, and tells the list if that
+    /// changes it.
+    pub(crate) fn set_default_mode(&self, mode: RuntimeMode) {
+        if self.default_mode.set(mode) {
+            // Fails only where no one follows the list.
+            let _ = self.list.send(ListChange::NewThreads(mode, self.remembering.last()));
+        }
+    }
+
+    /// What new threads start on where their project says nothing, as a connection that follows the list is told.
+    pub(crate) fn new_threads(&self) -> DaemonMessage {
+        DaemonMessage::NewThreads { mode: self.default_mode.get(), agent: self.remembering.last() }
+    }
+
     /// Removes the project `id`: deletes each of its threads, the newest first, as [`Self::delete`] does, leaving its
     /// worktree, and then the project, as T3 Code removes one. The error says, for the user, why it was not removed,
     /// which leaves the threads deleted until then deleted.
@@ -599,9 +704,9 @@ impl Daemon {
         removed.unwrap_or_else(|_| Err("the daemon failed in removing the project".to_owned()))
     }
 
-    /// Every thread the daemon serves.
-    pub(crate) fn threads(&self) -> Vec<Arc<Thread>> {
-        self.lock().values().map(|served| served.thread.clone()).collect()
+    /// The daemon's connection to Linear.
+    pub(crate) fn linear(&self) -> &Arc<Linear> {
+        &self.linear
     }
 
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
@@ -617,13 +722,46 @@ impl Daemon {
     }
 
     /// What reads what has changed in the folder of the thread `id`, if there is one, since the commit the folder was
-    /// at when the thread started, or else since the commit it is at now. The error says, for the user, why that
-    /// cannot be told.
-    pub(crate) fn diff(&self, id: ThreadId) -> Option<impl Future<Output = Result<Diff, String>> + Send + 'static> {
+    /// at when the thread started, or else since the commit it is at now; or, given `turn`, what the turn that item
+    /// opened changed, once it has ended. The error says, for the user, why that cannot be told.
+    pub(crate) fn diff(
+        &self,
+        id: ThreadId,
+        turn: Option<ItemId>,
+    ) -> Option<impl Future<Output = Result<Diff, String>> + Send + 'static> {
         let threads = self.lock();
         let served = threads.get(&id)?;
         let (git, folder, started_at) = (self.git.clone(), served.thread.folder(), served.origin.started_at.clone());
-        Some(async move { git.diff(Path::new(&folder), started_at.as_deref()).await })
+        let (checkpoints, number) = (served.checkpoints.clone(), turn.map(|turn| served.thread.ended_turn(turn)));
+        Some(async move {
+            let folder = Path::new(&folder);
+            match (turn, number) {
+                (Some(turn), Some(Some(number))) => checkpoints.diff(folder, number, turn).await,
+                (Some(_), _) => Err("that turn has not ended, or is no longer in the conversation".to_owned()),
+                (None, _) => git.diff(folder, started_at.as_deref()).await,
+            }
+        })
+    }
+
+    /// What rewinds the conversation of the thread `id` to before the user's message `message`, and with `files` puts
+    /// its folder back as it was then, as [`Thread::rewind`] says; which, as in T3 Code, puts back only the folder of
+    /// a thread in a worktree the daemon made for it that no other thread works in, inside, or around, but a child of
+    /// its own that has ended and has nothing to answer. The error says, for the user, why it was not done.
+    pub(crate) fn rewind(
+        &self,
+        id: ThreadId,
+        message: ItemId,
+        files: bool,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let thread = {
+            let threads = self.lock();
+            match threads.get(&id) {
+                None => Err(no_such_thread(id)),
+                Some(_) if files && !restorable(&threads, id) => Err(SHARED_WORKSPACE.to_owned()),
+                Some(served) => Ok(served.thread.clone()),
+            }
+        };
+        async move { thread?.rewind(message, files).await }
     }
 
     /// What reads where the folder of the thread `id` stands for its Git actions, if there is such a thread. The error
@@ -669,19 +807,20 @@ impl Daemon {
     }
 
     /// The models the agent named `agent` offers: those its provider listed before, or else those it lists now, which
-    /// are held from then on.
+    /// are held from then on; or, for an agent whose provider learns its models as it goes, those it lists now.
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static {
         let lister = self.agents.lister(&agent);
-        let held = self.models.lock().expect("the models are consistent").get(&agent).cloned();
+        let live = self.agents.live(&agent);
+        let held = self.models.lock().expect("the models are consistent").get(&agent).cloned().filter(|_| !live);
         let models = Arc::clone(&self.models);
         async move {
             let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
-            if let Some((models, options)) = held {
-                return ModelList::Listed { models, options };
+            if let Some(held) = held {
+                return held;
             }
             let listed = lister().await;
-            if let ModelList::Listed { models: listed, options } = &listed {
-                models.lock().expect("the models are consistent").insert(agent, (listed.clone(), options.clone()));
+            if let ModelList::Listed { .. } = &listed {
+                models.lock().expect("the models are consistent").insert(agent, listed.clone());
             }
             listed
         }
@@ -808,21 +947,30 @@ impl Daemon {
         (!shared).then_some(worktree)
     }
 
-    /// Deletes the thread `id`, as [`Thread::delete`] says, takes it out of the table once it is gone from disk, and
-    /// ends its agent and its terminal, as [`Thread::stop`] and [`Terminals::end_all_of`] say. It returns once the
-    /// thread is gone from disk; or, if `remove_worktree`, once the worktree the daemon made for it is removed, if it
-    /// made one, which Git does only once nothing of the thread runs, with why not if it was not. The error says, for
-    /// the user, why the thread was not deleted.
+    /// Deletes the thread `id`, as [`Thread::delete`] says, takes it out of the table once it is gone from disk, ends
+    /// its agent and its terminal, as [`Thread::stop`] and [`Terminals::end_all_of`] say, and then lets go of its
+    /// checkpoints, as [`Checkpoints::forget_all`] says. It returns once the thread is gone from disk; or, if
+    /// `remove_worktree`, once the worktree the daemon made for it is removed, if it made one, which Git does only once
+    /// nothing of the thread runs, with why not if it was not. The error says, for the user, why the thread was not
+    /// deleted.
     pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<Option<String>, String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         let served = self.lock().remove(&id);
         let worktree = served.as_ref().and_then(|served| served.origin.worktree.clone()).filter(|_| remove_worktree);
+        let forgetting = served.as_ref().map(|served| {
+            let repository = served.origin.worktree.as_ref().map(|worktree| worktree.repository.clone());
+            (served.checkpoints.clone(), [Some(thread.folder()), repository])
+        });
         // Its terminal, if one runs, begins to end as it is dropped, as every follower of it is told.
         drop(served);
         let terminals = self.terminals.clone();
         let ending = async move {
             tokio::join!(thread.stop(), terminals.end_all_of(id));
+            if let Some((checkpoints, places)) = forgetting {
+                let places: Vec<&Path> = places.iter().flatten().map(Path::new).collect();
+                checkpoints.forget_all(&places).await;
+            }
         };
         let Some(worktree) = worktree else {
             tokio::spawn(ending);
@@ -844,7 +992,10 @@ impl Daemon {
 
     /// The models the agent named `agent` offers, if its provider has listed them while the daemon runs.
     pub(crate) fn held_models(&self, agent: &str) -> Option<Vec<Model>> {
-        self.models.lock().expect("the models are consistent").get(agent).map(|(models, _)| models.clone())
+        match self.models.lock().expect("the models are consistent").get(agent) {
+            Some(ModelList::Listed { models, .. }) => Some(models.clone()),
+            _ => None,
+        }
     }
 
     /// What the daemon remembers of the user's choices on each agent, by the agent's name.
@@ -887,6 +1038,9 @@ impl Daemon {
     pub(crate) fn change_account(&self, change: nullcode_protocol::AccountChange) -> Result<String, String> {
         let id = self.accounts.change(&self.agents, change)?;
         self.models.lock().expect("the models are consistent").remove(&id);
+        for (agent, commander, changed) in self.agents.take_changing() {
+            tokio::spawn(tell_commands(agent, commander, changed, self.list.downgrade()));
+        }
         // Fails only where no one follows the list.
         let _ = self.list.send(ListChange::Accounts);
         Ok(id)
@@ -914,6 +1068,24 @@ impl Daemon {
         (summaries, changes, projects)
     }
 
+    /// Every thread the daemon has, in increasing order of id, but those being deleted.
+    pub(crate) fn threads(&self) -> Vec<Arc<Thread>> {
+        let threads = self.lock();
+        let mut listed: Vec<Arc<Thread>> = threads
+            .values()
+            .filter(|served| served.thread.hold_summary().is_some())
+            .map(|served| served.thread.clone())
+            .collect();
+        drop(threads);
+        listed.sort_unstable_by_key(|thread| thread.id().0);
+        listed
+    }
+
+    /// The project `id`, if the daemon has it.
+    pub(crate) fn project(&self, id: ProjectId) -> Option<Project> {
+        self.projects.get(id)
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Served>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.threads.lock().expect("the thread table is consistent")
@@ -922,6 +1094,27 @@ impl Daemon {
     fn starting(&self) -> MutexGuard<'_, HashMap<SendId, Arc<Starting>>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.starting.lock().expect("the starts under way are consistent")
+    }
+}
+
+/// Lists the commands `commander` lists in each folder `changed` names, and tells them to every client that follows
+/// `list`, as the commands of `agent`, until the daemon has gone. A folder whose path is not UTF-8 has no client to tell.
+async fn tell_commands(
+    agent: String,
+    commander: Commander,
+    mut changed: broadcast::Receiver<PathBuf>,
+    list: broadcast::WeakSender<ListChange>,
+) {
+    loop {
+        let folder = match changed.recv().await {
+            Ok(folder) => folder,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let Some(named) = folder.to_str().map(str::to_owned) else { continue };
+        let commands = commander(&folder).await;
+        let Some(list) = list.upgrade() else { return };
+        let _ = list.send(ListChange::Commands(agent.clone(), named, commands));
     }
 }
 
@@ -1346,7 +1539,7 @@ mod tests {
                     Box::pin(std::future::ready(CommandList::Listed { commands: Vec::new(), skills: Vec::new() }))
                         as crate::agent::CommandsFuture
                 });
-                Provided { constructor, lister: TestAgent::lister(), commander }
+                Provided { constructor, lister: TestAgent::lister(), commander, changed: None, live: false }
             });
             let provider = Provider {
                 name: "Claude".to_owned(),

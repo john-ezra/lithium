@@ -1,9 +1,10 @@
 //! The list of the daemon's projects, each with its threads under it: where each stands, what it is about, its
-//! branch, and its agent. A project is added from here by typing its folder's path, renamed, and removed, as T3 Code's
-//! sidebar of a folder for each project has them. A thread is renamed, pinned, settled, and archived from here, as
-//! T3 Code's menu of a thread has them: within each project the pinned threads come first, then the active, and then
-//! the settled, under a row that opens to show them, as T3 Code's sidebar has its sections; and the archived threads
-//! show apart, in a list of their own, from which they are unarchived or deleted.
+//! branch, and its agent. A project is added from here by typing its folder's path, renamed, removed, and given its
+//! own defaults for new threads, as T3 Code's sidebar of a folder for each project has them. A thread is renamed,
+//! pinned, settled, and archived from here, as T3 Code's menu of a thread has them: within each project the pinned
+//! threads come first, then the active, and then the settled, under a row that opens to show them, as T3 Code's
+//! sidebar has its sections; and the archived threads show apart, in a list of their own, from which they are
+//! unarchived or deleted.
 //!
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
@@ -59,6 +60,8 @@ pub enum Chosen {
     },
     /// The project to remove, with its threads, as the user has confirmed.
     Remove(ProjectId),
+    /// The project whose defaults for new threads to show, to set them.
+    Defaults(ProjectId),
     /// The thread to mark unread.
     MarkUnread(ThreadId),
     /// The next way of telling the user that a thread wants them.
@@ -252,6 +255,7 @@ const PROJECT_KEYS: &[&str] = &[
     "a add project",
     "r rename",
     "d remove",
+    "s defaults",
     "v archived",
     NOTIFY,
     "↑↓ choose",
@@ -408,19 +412,38 @@ impl List {
         }
     }
 
-    /// Takes `thread`'s summary in place of any the list holds. A thread chosen that this takes out of the rows, as
-    /// one archived or settled, leaves the row after it chosen, or else the one before.
+    /// Takes `thread`'s summary in place of any the list holds. A thread chosen that this settles or archives leaves
+    /// chosen the next thread after it that is not settled, or else the first from the top, as T3 Code goes on to it;
+    /// where there is none, the nearest thread's row, or else the row of the settled threads that now holds it, or
+    /// else its project's. Any other row chosen that this takes out of the rows leaves the row after it chosen, or
+    /// else the one before.
     pub fn update(&mut self, thread: ThreadSummary) {
         let before = self.order();
+        let held = self.threads.get(&thread.id).map(|held| held.place);
+        let (id, project, place) = (thread.id, thread.project, thread.place);
         self.threads.insert(thread.id, thread);
         let Some(cursor) = self.cursor else { return };
         let after = self.order();
-        if after.contains(&cursor) {
+        let parked = cursor == Spot::Thread(id)
+            && held.is_some_and(|held| {
+                (held.settled.is_none() && place.settled.is_some())
+                    || (held.archived.is_none() && place.archived.is_some())
+            });
+        if !parked && after.contains(&cursor) {
             return;
         }
         let Some(at) = before.iter().position(|row| *row == cursor) else { return };
-        let mut near = before[at + 1..].iter().chain(before[..at].iter().rev());
-        self.cursor = near.find(|row| after.contains(row)).copied();
+        let shown = |row: &&Spot| **row != cursor && after.contains(row);
+        let onward = || before[at + 1..].iter().chain(&before[..at]).filter(shown);
+        let near = || before[at + 1..].iter().chain(before[..at].iter().rev()).filter(shown);
+        if !parked {
+            self.cursor = near().next().copied();
+            return;
+        }
+        let active = |row: &&Spot| matches!(row, Spot::Thread(other) if self.threads[other].place.settled.is_none());
+        let nearest = || near().find(|row| matches!(row, Spot::Thread(_)));
+        let holding = [Spot::Settled(project), Spot::Project(project)].into_iter().find(|row| after.contains(row));
+        self.cursor = onward().find(active).or_else(nearest).copied().or(holding);
     }
 
     /// Takes `project` in place of any the list holds of the same id.
@@ -767,6 +790,7 @@ impl List {
                 Some(new(here.agent, &self.projects.get(&id)?.folder))
             }
             None if key.matches("n") && !here.folder.is_empty() => Some(new(here.agent, here.folder)),
+            Some(Spot::Project(id)) if key.matches("s") => Some(Chosen::Defaults(id)),
             Some(Spot::Project(id)) if key.matches("r") => {
                 let title = self.projects.get(&id)?.title.clone();
                 self.ask(Asking::Name(Spot::Project(id)), &title);
@@ -1159,7 +1183,11 @@ impl List {
                     };
                     let shows_running = !running.is_empty() && shows(&running);
                     let kept = match thread.place.archived {
-                        Some(at) => format!("archived {} ago", duration((self.now)().saturating_sub(at / 1000))),
+                        Some(at) => match (self.now)().saturating_sub(at / 1000) {
+                            // As T3 Code says it of a time less than a minute ago.
+                            seconds if seconds < 60 => "archived just now".to_owned(),
+                            seconds => format!("archived {} ago", duration(seconds)),
+                        },
                         None if thread.place.pinned.is_some() => "pinned".to_owned(),
                         None => String::new(),
                     };

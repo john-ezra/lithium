@@ -881,6 +881,43 @@ async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_me
     assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
+/// Rewound to before its second message, a thread's next message goes to a new adapter that resumes the session at
+/// Claude's last message of the first turn, as T3 Code rewinds Claude.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_rewound_to_before_a_message_resumes_the_session_at_the_turn_before_it() {
+    let at = |text: &str, uuid: &str| {
+        let mut lines = reply(text);
+        let mut whole: Value = serde_json::from_str(&lines[1]).unwrap();
+        whole["uuid"] = json!(uuid);
+        lines[1] = whole.to_string();
+        lines
+    };
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![at("One", "a1"), at("Two", "a2")], vec![reply("Three")]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.exchange(&mut thread, "First").await;
+    client.exchange(&mut thread, "Second").await;
+
+    let second = thread.turns[1];
+    client.rewind(&mut thread, second, false).await;
+    client.exchange(&mut thread, "Third").await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (UserMessage, "Third", false),
+            (AssistantText, "Three", false)
+        ]
+    );
+    let mut resumed = options(Some("s"));
+    resumed["resumeSessionAt"] = json!("a1");
+    let started: Vec<Value> = given.lock().unwrap().iter().map(|launch| launch[0].clone()).collect();
+    assert_eq!(started, [options(None), resumed]);
+}
+
 /// The group of a [`STAND_IN`] process that records its options in `launches`, and the process it started to
 /// outlive it, which go with the test however it ends.
 fn started_by(launches: &Path) -> Started {
@@ -2820,10 +2857,10 @@ async fn a_removal_claude_code_flags_in_full_access_is_denied_with_its_warning_w
     assert!(told.contains(warning), "Claude was not given the warning: {told}");
 }
 
-/// The models offered are those Claude's own program lists, but its `default`, which names none, and with nothing
-/// of what Claude says beside them, such as the account; they are asked for once, while the daemon runs.
+/// The models offered are those Claude's own program lists, its `default` the one a thread runs on unchosen, with
+/// nothing of what Claude says beside them, such as the account; they are asked for once, while the daemon runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_models_offered_are_claudes_own_but_its_default_and_are_asked_for_once() {
+async fn the_models_offered_are_claudes_own_and_are_asked_for_once() {
     let listed = json!({"type": "call_result", "id": 1, "result": [
         {"value": "default", "displayName": "Default (recommended)", "description": "Opus 5"},
         {"value": "sonnet", "displayName": "Sonnet", "description": "Fast"},
@@ -2841,7 +2878,16 @@ async fn the_models_offered_are_claudes_own_but_its_default_and_are_asked_for_on
         }
     }
 
-    let sonnet = nullcode_protocol::Model { id: "sonnet".into(), name: "Sonnet".into(), description: "Fast".into() };
-    let models = nullcode_protocol::ModelList::Listed { models: vec![sonnet], options: Default::default() };
+    let model = |id: &str, name: &str, description: &str| nullcode_protocol::Model {
+        id: id.into(),
+        name: name.into(),
+        description: description.into(),
+    };
+    let listed = vec![model("default", "Default (recommended)", "Opus 5"), model("sonnet", "Sonnet", "Fast")];
+    let models = nullcode_protocol::ModelList::Listed {
+        models: listed,
+        options: Default::default(),
+        default: Some("default".to_owned()),
+    };
     assert_eq!(lists, [models.clone(), models]);
 }
