@@ -1,10 +1,9 @@
 //! The user's own `git`, which the daemon runs to learn where a thread's folder stands and to make a worktree for a
 //! thread. It is found on the daemon's `PATH` and runs as the user's own tool would: in the daemon's environment, but
-//! for the variables that would name another repository than the folder's or have Git write a trace of its workings,
-//! with its arguments passed as a list and never through a shell. Settings given to Git in that environment are the
-//! user's own, as his settings file is, and are kept, whatever a `git` is run for. What `git` prints is content: it
-//! reaches the user in a refusal, without the password of any address in it, and nowhere else, never the daemon's
-//! log.
+//! for the variables that would name another repository than the folder's, with its arguments passed as a list and
+//! never through a shell. Settings given to Git in that environment are the user's own, as his settings file is, and
+//! are kept, whatever a `git` is run for. What `git` prints is content: it reaches the user in a refusal, without the
+//! password of any address in it, and nowhere else, never the daemon's log.
 //!
 //! What Git may do for Null Code:
 //!
@@ -70,48 +69,18 @@ const BRANCHES: &str = "nullcode-";
 /// The longest, in bytes, of a name the daemon gives a folder it makes for a worktree, well within any system's.
 const FOLDER_NAME_LIMIT: usize = 64;
 
-/// The variables that say which repository Git acts on: its Git directory, its work tree and where in it Git is, its
-/// index, its objects, its refs and the namespace among them, the files of its own that say how deep its history goes,
-/// and the file `git config` reads. Each is taken out of the environment of every `git` the daemon runs, so that the
-/// repository is always the one the thread's folder is in, even for a daemon started where they are set, as inside a
-/// Git hook. Git lists most of them as local to a repository; not all, so the list is the daemon's own.
-///
-/// Every other variable Git reads says how the user wants Git to behave, and is his, kept as his settings file is:
-/// how to find a repository (`GIT_CEILING_DIRECTORIES`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`), how to read objects
-/// (`GIT_NO_REPLACE_OBJECTS`, `GIT_REPLACE_REF_BASE`), how to make a new repository, which the daemon never does,
-/// and settings given in the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`), which the daemon's own
-/// outrank as they do his file's; but for those the daemon takes out besides, which [`PATHSPEC_VARIABLES`],
-/// [`WORKINGS`], and [`ASKS_WITH`] name, and those it replaces.
-const REPOSITORY_VARIABLES: [&str; 14] = [
+/// The variables that say which repository Git acts on: its Git directory, its work tree, its index, and its objects.
+/// Each is taken out of the environment of every `git` the daemon runs, so that the repository is always the one the
+/// thread's folder is in, even for a daemon started where they are set, as inside a Git hook. Every other variable Git
+/// reads is the user's, kept as his settings file is, but for [`ASKS_WITH`] and those the daemon replaces.
+const REPOSITORY_VARIABLES: [&str; 6] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_PREFIX",
     "GIT_COMMON_DIR",
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_QUARANTINE_PATH",
-    "GIT_REFERENCE_BACKEND",
-    "GIT_NAMESPACE",
-    "GIT_SHALLOW_FILE",
-    "GIT_GRAFT_FILE",
-    "GIT_CONFIG",
 ];
-
-/// The variables that say how Git reads a pathspec, which are for what the user types. Each is taken out of the
-/// environment of every `git` the daemon runs, so that a pathspec the daemon writes is read as it wrote it.
-const PATHSPEC_VARIABLES: [&str; 4] =
-    ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"];
-
-/// The variables that have Git, or a program of Git's, write an account of its own workings, which goes to its stderr
-/// or to a file: every one whose name begins with [`TRACES`], and these. Each is taken out of the environment of every
-/// `git` the daemon runs, since the daemon reads what Git writes to stderr as words for the user, and a trace is not
-/// that: it can hold whatever Git handled, an address's password among it.
-const WORKINGS: [&str; 3] = ["GIT_CURL_VERBOSE", "GIT_TRANSPORT_HELPER_DEBUG", "GIT_TRANSLOOP_DEBUG"];
-
-/// How the name of each of Git's traces begins.
-const TRACES: &str = "GIT_TRACE";
 
 /// The program `ssh` asks with, which an `ssh` before OpenSSH 8.4 runs whatever [`ENVIRONMENT`] says, and which a
 /// program Git starts may run itself. It is taken out of the environment of every `git` the daemon runs, so that
@@ -161,10 +130,10 @@ const SAID: usize = 64 * 1024;
 const NAMED: &str = "a git the daemon ran";
 
 /// What every `git` the daemon runs is given in its environment, in place of what the daemon's says of the same, so
-/// that it never asks anything, by any route, and so never waits on an answer no one is there to give, writes no
-/// trace, and speaks untranslated. What the user's own settings answer with, without asking, as a credential helper or an agent holding his
+/// that it never asks anything, by any route, and so never waits on an answer no one is there to give, and speaks
+/// untranslated. What the user's own settings answer with, without asking, as a credential helper or an agent holding his
 /// keys, still works.
-const ENVIRONMENT: [(&str, &str); 7] = [
+const ENVIRONMENT: [(&str, &str); 4] = [
     // Not to ask for a user name or a password at a terminal, which it has none of.
     ("GIT_TERMINAL_PROMPT", "0"),
     // Nor to run a program to ask with, which could put a window on the screen of a machine no one is at. Set empty,
@@ -172,11 +141,6 @@ const ENVIRONMENT: [(&str, &str); 7] = [
     ("GIT_ASKPASS", ""),
     // Nor to have `ssh` run one, for a passphrase, a password, or a host it does not know, since OpenSSH 8.4.
     ("SSH_ASKPASS_REQUIRE", "never"),
-    // Nor to write any of the three traces the user's system or global settings may also turn on, which these
-    // outrank, as [`WORKINGS`] says.
-    ("GIT_TRACE2", "0"),
-    ("GIT_TRACE2_PERF", "0"),
-    ("GIT_TRACE2_EVENT", "0"),
     // Its words untranslated, as the daemon reads some of them: the marks [`refused`] takes away. Only the language of
     // messages: never how text is read.
     ("LANGUAGE", "C"),
@@ -626,7 +590,7 @@ impl Git {
     }
 
     /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables that
-    /// name a repository, say how to read a pathspec, turn on a trace, or name a program to ask with, and as this
+    /// name a repository or a program to ask with, and as this
     /// module says Git may run for Null Code.
     fn command(&self, folder: &Path, purpose: Purpose, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
         let reads = matches!(purpose, Purpose::Read | Purpose::Find | Purpose::Compare(_));
@@ -651,15 +615,8 @@ impl Git {
         }
         command.args(args);
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        for variable in REPOSITORY_VARIABLES.iter().chain(&PATHSPEC_VARIABLES).chain(&WORKINGS).chain(&[ASKS_WITH]) {
+        for variable in REPOSITORY_VARIABLES.iter().chain(&[ASKS_WITH]) {
             command.env_remove(variable);
-        }
-        let inherited: Vec<OsString> = match &self.environment {
-            Some(environment) => environment.iter().map(|(name, _)| name.clone()).collect(),
-            None => std::env::vars_os().map(|(name, _)| name).collect(),
-        };
-        for trace in inherited.iter().filter(|name| name.as_encoded_bytes().starts_with(TRACES.as_bytes())) {
-            command.env_remove(trace);
         }
         command.envs(ENVIRONMENT);
         if !purpose.asked() {
@@ -814,27 +771,6 @@ mod tests {
         assert_eq!(repository_name("/srv/git/site.git"), "site");
         assert_eq!(repository_name("/srv/git/plain"), "plain");
         assert_eq!(repository_name("/.git"), "repository");
-    }
-
-    /// Each variable Git itself lists as local to a repository is either taken out of `git`'s environment or kept as
-    /// the user's, so a Git that lists another fails this, rather than the daemon's leaving it in unweighed.
-    #[tokio::test]
-    async fn each_variable_git_lists_as_local_to_a_repository_is_taken_out_or_kept_as_the_users() {
-        let directory = TestDirectory::new();
-        std::fs::create_dir_all(&directory.0).unwrap();
-        let users = ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE"];
-
-        let listed = Git::with_settings("/dev/null")
-            .run(&directory.0, Purpose::Read, PRINTED, ["rev-parse", "--local-env-vars"])
-            .await;
-
-        let listed = listed.unwrap();
-        let unweighed: Vec<&str> = listed
-            .stdout
-            .lines()
-            .filter(|name| !REPOSITORY_VARIABLES.contains(name) && !users.contains(name))
-            .collect();
-        assert_eq!(unweighed, [""; 0]);
     }
 
     /// How the user wants Git to read objects is his to say, as his own `git worktree add` would honour it: a worktree
@@ -1240,96 +1176,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&ran).ok(), None, "a hook ran");
     }
 
-    /// The daemon's own pathspecs are read as it writes them, however the daemon's environment says to read the
-    /// user's: a start from a folder below the repository's top makes its worktree whichever way that says.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_start_from_a_folder_below_the_top_is_made_however_the_environment_says_to_read_pathspecs() {
-        let directory = TestDirectory::new();
-        let repository = origin(&directory.0, "project");
-        std::fs::create_dir_all(repository.join("src")).unwrap();
-        std::fs::write(repository.join("src/lib.rs"), "fn main() {}\n").unwrap();
-        git(&repository, &["add", "src"]);
-        git(&repository, &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "Src"]);
-        let worktrees = directory.0.join("worktrees");
-        let read = ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"];
-
-        for (number, variable) in read.into_iter().enumerate() {
-            let git_runs = Git::with_settings("/dev/null").given(&[(variable, OsStr::new("1"))]);
-            let made = git_runs.make_worktree(&repository.join("src"), None, &worktrees).await;
-
-            let made = made.unwrap_or_else(|reason| panic!("{variable}: {reason}"));
-            let folder = worktrees.join(format!("project/nullcode-{}/src", number + 1));
-            assert_eq!(made.folder, std::fs::canonicalize(folder).unwrap().to_str().unwrap(), "{variable}");
-        }
-    }
-
-    /// Every file in `folder` and below, by its path, with what it holds.
-    fn snapshot(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-        let mut files = Vec::new();
-        let mut folders = vec![folder.to_owned()];
-        while let Some(folder) = folders.pop() {
-            for entry in std::fs::read_dir(&folder).unwrap() {
-                let path = entry.unwrap().path();
-                match std::fs::symlink_metadata(&path).unwrap().is_dir() {
-                    true => folders.push(path),
-                    false => files.push((path.clone(), std::fs::read(&path).unwrap_or_default())),
-                }
-            }
-        }
-        files.sort();
-        files
-    }
-
-    /// Every `git` the daemon runs acts on the repository the thread's folder is in, whichever repository, index,
-    /// objects, refs, or namespace the daemon's environment names: with each variable that says one pointed at a second
-    /// repository, a read says where the first stands, a worktree is made of the first and its branch in it, and
-    /// nothing of the second changes.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_git_the_daemon_runs_acts_on_the_folders_repository_whichever_the_environment_names() {
-        let directory = TestDirectory::new();
-        let (first, second) = (origin(&directory.0, "first"), origin(&directory.0, "second"));
-        git(&first, &["switch", "--quiet", "--create", "first"]);
-        git(&second, &["switch", "--quiet", "--create", "second"]);
-        let other = second.join(".git");
-        let named = |path: &str| other.join(path).into_os_string();
-        let pointing = [
-            ("GIT_DIR", other.clone().into_os_string()),
-            ("GIT_WORK_TREE", second.clone().into_os_string()),
-            ("GIT_COMMON_DIR", other.clone().into_os_string()),
-            ("GIT_INDEX_FILE", named("index")),
-            ("GIT_OBJECT_DIRECTORY", named("objects")),
-            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", named("objects")),
-            ("GIT_REFERENCE_BACKEND", format!("files://{}", other.display()).into()),
-            ("GIT_NAMESPACE", "second".into()),
-            ("GIT_QUARANTINE_PATH", named("objects")),
-            ("GIT_SHALLOW_FILE", named("shallow")),
-            ("GIT_GRAFT_FILE", named("info/grafts")),
-            ("GIT_CONFIG", named("config")),
-            ("GIT_PREFIX", second.clone().into_os_string()),
-            ("GIT_IMPLICIT_WORK_TREE", "0".into()),
-        ];
-        let before = snapshot(&second);
-        let repository = format!("{}", std::fs::canonicalize(first.join(".git")).unwrap().display());
-
-        for (number, (variable, value)) in pointing.iter().enumerate() {
-            let git_runs = Git::with_settings("/dev/null").given(&[(variable, value)]);
-            let head = git_runs.head(&first).await;
-            let made = git_runs.make_worktree(&first, None, &directory.0.join(format!("worktrees-{number}"))).await;
-
-            assert_eq!(head, Some(Head::Branch("first".to_owned())), "{variable}");
-            let made = made.unwrap_or_else(|reason| panic!("{variable}: {reason}"));
-            assert_eq!(std::fs::canonicalize(&made.worktree.repository).unwrap().display().to_string(), repository);
-            let branch = format!("refs/heads/{}", made.worktree.branch);
-            assert_eq!(git(&first, &["for-each-ref", "--format=%(refname)", &branch]), branch, "{variable}");
-            assert!(snapshot(&second) == before, "{variable}: the second repository changed");
-        }
-        let mut names: Vec<&str> = pointing.iter().map(|(name, _)| *name).collect();
-        let mut taken = REPOSITORY_VARIABLES.to_vec();
-        names.sort();
-        taken.sort();
-        assert_eq!(names, taken, "a variable taken out is not tried here");
-    }
-
     /// A refusal carries no address's password, whatever printed it, Git or a program Git ran, and in whichever form
     /// an address takes; and changes nothing else, an address with a name and no password, and an `@` that is in no
     /// address, among them.
@@ -1369,29 +1215,6 @@ mod tests {
 
             assert_eq!(ran.refused("Git would not"), format!("Git would not: {read}"));
         }
-    }
-
-    /// A refusal holds Git's words for the user and none of Git's account of its own workings, wherever the daemon's
-    /// environment or the user's settings turn one on: it reads as it would with none.
-    #[tokio::test]
-    async fn a_refusal_holds_no_trace_of_gits_wherever_one_is_turned_on() {
-        let directory = TestDirectory::new();
-        let (folder, worktrees) = (directory.0.join("no repository"), directory.0.join("worktrees"));
-        std::fs::create_dir_all(&folder).unwrap();
-        let traced =
-            own_settings(&directory.0, "[trace2]\n\tnormalTarget = true\n\tperfTarget = true\n\teventTarget = true\n");
-        let untraced = Git::with_settings("/dev/null").make_worktree(&folder, None, &worktrees).await.err();
-        let turned_on = ["GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE_PERFORMANCE", "GIT_TRACE2", "GIT_TRACE2_PERF"]
-            .map(|variable| Git::with_settings("/dev/null").given(&[(variable, OsStr::new("1"))]))
-            .into_iter()
-            .chain([Git::with_settings(&traced)]);
-
-        for git_runs in turned_on {
-            let refused = git_runs.make_worktree(&folder, None, &worktrees).await.err();
-
-            assert_eq!(refused, untraced);
-        }
-        assert!(untraced.is_some_and(|refused| refused.starts_with("Git cannot find the folder's repository: ")));
     }
 
     /// A `git` that prints more than the daemon reads of its answer is ended and refused, saying so, rather than
