@@ -63,6 +63,7 @@ pub(super) const SCHEDULE: Tool = Tool {
         })
     },
     read_only: false,
+    open_world: false,
     call: schedule,
 };
 
@@ -83,6 +84,7 @@ pub(super) const LIST: Tool = Tool {
         })
     },
     read_only: true,
+    open_world: false,
     call: list,
 };
 
@@ -100,6 +102,7 @@ pub(super) const DELETE: Tool = Tool {
         })
     },
     read_only: false,
+    open_world: false,
     call: delete,
 };
 
@@ -117,6 +120,7 @@ pub(super) const RUN_NOW: Tool = Tool {
         })
     },
     read_only: false,
+    open_world: false,
     call: run_now,
 };
 

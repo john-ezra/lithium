@@ -7,16 +7,20 @@
 //! which the thread's record keeps.
 
 mod ask;
+mod commands;
 mod options;
 mod protocol;
 mod translate;
 
-use crate::agent::{Agent, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::agent::{
+    Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+};
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use crate::tools::{self, Bridge, Issued};
 use ask::{Allowed, Asked, Question};
+use commands::GoalCommand;
 use nullcode_protocol::DecodeError;
 use nullcode_protocol::{Answer, ItemKind, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
 use options::{EFFORT, SERVICE_TIER, model_options};
@@ -24,9 +28,11 @@ use protocol::{
     About, AccountReadParams, AccountResponse, ApprovalsReviewer, AskForApproval, Asking, ClientInfo, ClientRequest,
     CollaborationMode, CollaborationSettings, Granular, INVALID_PARAMS, Incoming, InitializeCapabilities,
     InitializeParams, InitializeResponse, METHOD_NOT_FOUND, ModeKind, ModelListParams, ModelListResponse, Notification,
-    PROTOCOL_ERRORS, Place, RequestId, RpcError, SCHEMA_OF, SandboxPolicy, Telling, ThreadResponse, ThreadResumeParams,
-    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, TurnSteerParams, Unread, UserInput,
+    PROTOCOL_ERRORS, Place, RequestId, RpcError, SCHEMA_OF, SandboxPolicy, SkillsListParams, SkillsListResponse,
+    Telling, ThreadResponse, ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams,
+    TurnStartResponse, TurnSteerParams, Unread, UserInput,
 };
+use protocol::{GoalClearResponse, GoalResponse, GoalStatus, ThreadGoalSetParams, ThreadParams};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use serde_json::value::RawValue;
@@ -87,6 +93,12 @@ const DIRECT_ONLY: &[&str] = &["delegate_task"];
 type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
     + Sync;
+
+/// Why an app-server started only to ask has no session to ask in.
+enum Unbegun {
+    Unstarted,
+    Refused,
+}
 
 /// How the daemon reaches Codex: how it starts an app-server for a thread, and the bridge to the daemon's tools, if
 /// Codex is offered them.
@@ -170,18 +182,27 @@ impl Codex {
         })
     }
 
-    async fn models(&self) -> ModelList {
-        let unlisted = |reason: &str| ModelList::Unavailable { reason: reason.to_owned() };
-        let Ok(here) = std::env::current_dir() else {
-            return unlisted("Codex's app-server would not start to say which models Codex offers.");
-        };
-        let Ok(mut adapter) = (self.launch)(None, here, None).await else {
-            return unlisted("Codex's app-server would not start to say which models Codex offers.");
-        };
+    /// An app-server started only to ask, in the daemon's own folder, for no thread, which has begun a session, so
+    /// that the next request it is sent is the one numbered 1.
+    async fn asking(&self) -> Result<Adapter, Unbegun> {
+        let here = std::env::current_dir().map_err(|_| Unbegun::Unstarted)?;
+        let mut adapter = (self.launch)(None, here, None).await.map_err(|_| Unbegun::Unstarted)?;
         if call::<InitializeResponse>(&mut adapter, 0, initialize()).await.is_err() {
-            return unlisted("Codex would not begin a session to say which models it offers.");
+            return Err(Unbegun::Refused);
         }
         adapter.send(&protocol::initialized());
+        Ok(adapter)
+    }
+
+    async fn models(&self) -> ModelList {
+        let unlisted = |reason: &str| ModelList::Unavailable { reason: reason.to_owned() };
+        let mut adapter = match self.asking().await {
+            Ok(adapter) => adapter,
+            Err(Unbegun::Unstarted) => {
+                return unlisted("Codex's app-server would not start to say which models Codex offers.");
+            }
+            Err(Unbegun::Refused) => return unlisted("Codex would not begin a session to say which models it offers."),
+        };
         let (mut models, mut options, mut cursor) = (Vec::new(), BTreeMap::new(), None);
         for id in 1.. {
             let page = ClientRequest::ModelList(ModelListParams { cursor });
@@ -201,6 +222,24 @@ impl Codex {
             }
         }
         ModelList::Listed { models, options }
+    }
+
+    /// How Codex lists the commands and skills it offers a message in a folder: its commands, and the skills an
+    /// app-server started only to ask says the folder has, read from disk again, as T3 Code asks for them.
+    pub fn commander(&self) -> Commander {
+        let codex = self.clone();
+        Arc::new(move |folder| {
+            let (codex, folder) = (codex.clone(), folder.to_string_lossy().into_owned());
+            Box::pin(async move {
+                let skills =
+                    ClientRequest::SkillsList(SkillsListParams { cwds: vec![folder.clone()], force_reload: true });
+                let listed = match codex.asking().await {
+                    Ok(mut adapter) => call::<SkillsListResponse>(&mut adapter, 1, skills).await.ok(),
+                    Err(_) => None,
+                };
+                commands::listed(listed, &folder)
+            })
+        })
     }
 
     /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `conversation`,
@@ -238,7 +277,24 @@ struct Server {
     model: Option<String>,
     /// The id the next request is sent as.
     next: i64,
+    /// Where the conversation's goal stands, as Codex last said, or `None` while it has none.
+    goal: Option<GoalStatus>,
 }
+
+/// What starts a turn of Codex's.
+#[derive(Clone, Copy)]
+enum Begin<'a> {
+    /// The user's message, as `turn/start` sends it.
+    Message(&'a str),
+    /// A turn with no input, as `turn/start` resumes a goal.
+    Resume,
+    /// Compacting the conversation, as `thread/compact/start` asks, which Codex runs as a turn it names as it starts.
+    Compact,
+}
+
+/// How long a turn that ends while the conversation's goal is active waits for Codex to start the goal's next turn,
+/// which it does at once, as T3 Code waits.
+const GOAL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Server {
     /// The id the next request is sent as.
@@ -247,10 +303,20 @@ impl Server {
         self.next - 1
     }
 
-    /// Hands `text`, the message `turn` answers, to Codex to start a turn with, on what the user chose, returning the
-    /// request's id and the answer Codex owes it.
-    async fn start(&mut self, turn: &mut Turn, text: &str) -> Result<(RequestId, Owed), TurnFailed> {
-        let input = input(text, turn.attachments()).await?;
+    /// Asks Codex to start a turn as `begin` says, for the message `turn` answers, with what it attaches, on what the
+    /// user chose, returning the request's id and the answer Codex owes it.
+    async fn start(&mut self, turn: &mut Turn, begin: Begin<'_>) -> Result<(RequestId, Owed), TurnFailed> {
+        let input = match begin {
+            Begin::Message(text) => input(text, turn.attachments()).await?,
+            Begin::Resume => Vec::new(),
+            Begin::Compact => {
+                turn.handing_over()?;
+                let id = self.next_id();
+                let params = ThreadParams { thread_id: self.conversation.clone() };
+                let owed = self.adapter.ask(&protocol::request(id, ClientRequest::ThreadCompactStart(params)));
+                return Ok((RequestId::Number(id), owed));
+            }
+        };
         turn.handing_over()?;
         let Selection { model, mode, plan, mut options } = turn.selection();
         let model = model.map(|model| model.id);
@@ -283,6 +349,21 @@ impl Server {
         let params = TurnSteerParams { thread_id: self.conversation.clone(), expected_turn_id: turn.to_owned(), input };
         let id = self.next_id();
         self.adapter.send(&protocol::request(id, ClientRequest::TurnSteer(params)));
+        RequestId::Number(id)
+    }
+
+    /// Sends `request`, and reads Codex's answer, which it owes at once, as [`call`] does.
+    async fn call<T: DeserializeOwned>(&mut self, request: ClientRequest) -> Result<T, Unanswered> {
+        let id = self.next_id();
+        call(&mut self.adapter, id, request).await
+    }
+
+    /// Sets the conversation's goal to `status`, and to `objective` if one is given, and returns the request's id,
+    /// whose answer says where the goal then stands.
+    fn set_goal(&mut self, objective: Option<String>, status: GoalStatus) -> RequestId {
+        let params = ThreadGoalSetParams { thread_id: self.conversation.clone(), objective, status: Some(status) };
+        let id = self.next_id();
+        self.adapter.send(&protocol::request(id, ClientRequest::ThreadGoalSet(params)));
         RequestId::Number(id)
     }
 
@@ -471,7 +552,7 @@ impl Codex {
         })?;
         let settings = translate::settings(&loaded);
         let model = loaded.model.clone();
-        Ok((Server { adapter, conversation: loaded.thread.id, version, model, next: 3 }, settings))
+        Ok((Server { adapter, conversation: loaded.thread.id, version, model, next: 3, goal: None }, settings))
     }
 }
 
@@ -508,11 +589,11 @@ impl CodexAgent {
     /// interrupts the turn before then, which ends the wait there, sending nothing more and letting go of the
     /// app-server, which has not read all of the message. The message is written whole once, whichever it is, and
     /// writing it is part of the time Codex has to answer it.
-    async fn deliver(&mut self, turn: &mut Turn, text: &str) -> Result<Option<Delivered>, TurnFailed> {
+    async fn deliver(&mut self, turn: &mut Turn, begin: Begin<'_>) -> Result<Option<Delivered>, TurnFailed> {
         if let Some(mut server) = self.server.take()
             && server.adapter.written().await.is_some()
         {
-            let (started, owed) = match server.start(turn, text).await {
+            let (started, owed) = match server.start(turn, begin).await {
                 Ok(started) => started,
                 Err(failed) => {
                     self.server = Some(server);
@@ -528,13 +609,8 @@ impl CodexAgent {
                 Err(Ungiven::Ended) => {}
             }
         }
-        let connecting = self.codex.connect(turn.thread(), &self.folder, self.conversation.as_deref());
-        let Some(connected) = until_interrupted(turn, connecting).await else {
-            return Ok(None);
-        };
-        let (mut server, settings) = connected?;
-        turn.settings(settings);
-        let (started, owed) = server.start(turn, text).await?;
+        let Some(mut server) = self.connect(turn).await? else { return Ok(None) };
+        let (started, owed) = server.start(turn, begin).await?;
         let Some(given) = until_interrupted(turn, server.adapter.give(&owed)).await else {
             return Ok(None);
         };
@@ -544,6 +620,154 @@ impl CodexAgent {
             Err(Ungiven::Ended) => {
                 Err(unsent(server.adapter.stopped(Some("Codex stopped as it started.".to_owned())).await))
             }
+        }
+    }
+
+    /// A new app-server for the thread, with its conversation loaded, or `None` if the user interrupts the turn first.
+    async fn connect(&mut self, turn: &mut Turn) -> Result<Option<Server>, TurnFailed> {
+        let connecting = self.codex.connect(turn.thread(), &self.folder, self.conversation.as_deref());
+        let Some(connected) = until_interrupted(turn, connecting).await else {
+            return Ok(None);
+        };
+        let (server, settings) = connected?;
+        turn.settings(settings);
+        Ok(Some(server))
+    }
+
+    /// The app-server kept from the last turn, unless it is known or found to have ended, or else a new one; or `None`
+    /// if the user interrupts the turn first.
+    async fn ready(&mut self, turn: &mut Turn) -> Result<Option<Server>, TurnFailed> {
+        if let Some(mut server) = self.server.take()
+            && server.adapter.written().await.is_some()
+        {
+            return Ok(Some(server));
+        }
+        self.connect(turn).await
+    }
+
+    /// Does what the `/goal` message `turn` answers asks, as T3 Code does: shows the goal; clears or pauses it; or
+    /// sets it, or resumes it, and starts a turn on it, which goes on for as long as Codex works on the goal.
+    async fn goal(&mut self, command: GoalCommand, turn: &mut Turn) -> Result<(), TurnFailed> {
+        if let GoalCommand::Set(objective) = &command
+            && let Some(why) = commands::too_long(objective)
+        {
+            return Err(TurnFailed(why));
+        }
+        let Some(mut server) = self.ready(turn).await? else { return Ok(()) };
+        if let Err(failed) = turn.handing_over() {
+            self.server = Some(server);
+            return Err(failed);
+        }
+        let Some(changed) = until_interrupted(turn, goal_calls(&mut server, &command)).await else {
+            return Ok(());
+        };
+        let reply = match changed {
+            Ok(Changed::Done(reply)) => reply,
+            Ok(Changed::Started(text)) => {
+                self.server = Some(server);
+                let begin = text.as_deref().map_or(Begin::Resume, Begin::Message);
+                return self.run(turn, begin, true).await;
+            }
+            Err((well, failed)) => {
+                if well {
+                    self.server = Some(server);
+                }
+                return Err(failed);
+            }
+        };
+        self.server = Some(server);
+        match reply {
+            Some(reply) => {
+                let item = turn.start_item(ItemKind::AssistantText, &reply);
+                turn.complete(item);
+            }
+            None => turn.taken_up(),
+        }
+        Ok(())
+    }
+
+    /// Starts a turn as `begin` says and follows it, activating the conversation's goal once Codex names the turn,
+    /// if `activate`.
+    async fn run(&mut self, turn: &mut Turn, begin: Begin<'_>, activate: bool) -> Result<(), TurnFailed> {
+        let Some(Delivered { server, started, owed }) = self.deliver(turn, begin).await? else {
+            return Ok(());
+        };
+        let following = Following {
+            server,
+            turn,
+            started,
+            owed: Some(owed),
+            named_by_start: matches!(begin, Begin::Compact),
+            activate,
+            activating: None,
+            continuing: None,
+            held: VecDeque::new(),
+            translator: None,
+            items: HashMap::new(),
+            asked: HashMap::new(),
+            allowed: &mut self.allowed,
+            interrupted: false,
+            interrupt: None,
+            steering: Vec::new(),
+            ended: None,
+        };
+        let Followed { server, outcome } = following.run(&mut self.conversation).await;
+        self.server = server;
+        outcome
+    }
+}
+
+/// What a `/goal` message came to: done, perhaps with a reply for the user, or a turn to start, with the text it
+/// starts with, if any.
+enum Changed {
+    Done(Option<String>),
+    Started(Option<String>),
+}
+
+/// Makes the calls to Codex that `command` needs, as T3 Code makes them, returning what it came to, or why it failed
+/// and whether the app-server is still well.
+async fn goal_calls(server: &mut Server, command: &GoalCommand) -> Result<Changed, (bool, TurnFailed)> {
+    let thread = |server: &Server| ThreadParams { thread_id: server.conversation.clone() };
+    let set = |server: &Server, objective: Option<String>, status| ThreadGoalSetParams {
+        thread_id: server.conversation.clone(),
+        objective,
+        status: Some(status),
+    };
+    let failed = |unanswered: Unanswered| match unanswered {
+        Unanswered::Refused(error) => (true, TurnFailed(format!("Codex did not do this: {}", error.message))),
+        Unanswered::Unreadable => (true, TurnFailed("Codex answered in a way Null Code cannot follow.".to_owned())),
+        Unanswered::Stopped(why) => (false, TurnFailed(why)),
+    };
+    let current: GoalResponse = server.call(ClientRequest::ThreadGoalGet(thread(server))).await.map_err(failed)?;
+    let current = current.goal.filter(|goal| !goal.objective.trim().is_empty());
+    server.goal = current.as_ref().map(|goal| goal.status);
+    let done = |reply: &str| Ok(Changed::Done(Some(reply.to_owned())));
+    match command {
+        GoalCommand::Show => done(&commands::describe(current.as_ref())),
+        GoalCommand::Clear => {
+            let clear = ClientRequest::ThreadGoalClear(thread(server));
+            let cleared: GoalClearResponse = server.call(clear).await.map_err(failed)?;
+            server.goal = None;
+            if cleared.cleared { Ok(Changed::Done(None)) } else { done(commands::NO_GOAL) }
+        }
+        GoalCommand::Pause | GoalCommand::Resume if current.is_none() => done(commands::NO_GOAL),
+        GoalCommand::Pause => {
+            let pause = ClientRequest::ThreadGoalSet(set(server, None, GoalStatus::Paused));
+            let paused: GoalResponse = server.call(pause).await.map_err(failed)?;
+            server.goal = paused.goal.map(|goal| goal.status);
+            Ok(Changed::Done(None))
+        }
+        GoalCommand::Resume => Ok(Changed::Started(None)),
+        GoalCommand::Set(objective) => {
+            if current.is_some() {
+                let clear = ClientRequest::ThreadGoalClear(thread(server));
+                server.call::<GoalClearResponse>(clear).await.map_err(failed)?;
+            }
+            // Paused until the turn starts, so that Codex starts none of its own first.
+            let request = ClientRequest::ThreadGoalSet(set(server, Some(objective.clone()), GoalStatus::Paused));
+            let set: GoalResponse = server.call(request).await.map_err(failed)?;
+            server.goal = set.goal.map(|goal| goal.status);
+            Ok(Changed::Started(Some(commands::start_on(objective))))
         }
     }
 }
@@ -569,6 +793,15 @@ struct Following<'t> {
     started: RequestId,
     /// The answer Codex owes to `turn/start`, until it comes.
     owed: Option<Owed>,
+    /// Whether the turn is named by Codex as it starts it, and not by the answer to the request that started it, as
+    /// a compaction is, and the goal's next turn.
+    named_by_start: bool,
+    /// Whether the conversation's goal is to be made active once Codex names the turn.
+    activate: bool,
+    /// The request that makes the goal active, until Codex answers it.
+    activating: Option<RequestId>,
+    /// When the wait for the goal's next turn ends, while the turn waits for it.
+    continuing: Option<tokio::time::Instant>,
     /// What Codex wrote of the conversation before it named the turn, in order, not yet judged.
     held: VecDeque<Incoming>,
     /// The translation of the turn, once Codex has named it.
@@ -633,9 +866,17 @@ impl Following<'_> {
     /// user's, or a line passed over; or how the turn ends, if the user's interrupt ends it, or the app-server stopped
     /// or did not answer `turn/start` as it owes.
     async fn next(&mut self) -> Result<Option<Incoming>, Ending> {
+        let continuing = self.continuing;
+        let waited = tokio::time::sleep_until(continuing.unwrap_or_else(tokio::time::Instant::now));
         let awaited = tokio::select! {
             awaited = self.server.adapter.awaiting(self.owed.as_ref()) => awaited,
             action = self.turn.from_user() => return self.act(action).await.map_or(Ok(None), Err),
+            () = waited, if continuing.is_some() => {
+                // Codex did not go on with the goal, which is paused, so that it is not left active with no turn.
+                self.pause_goal();
+                self.close();
+                return Err(Ending { well: true, outcome: Ok(()) });
+            }
         };
         let line = match awaited {
             Awaited::Line(line) => line,
@@ -665,8 +906,41 @@ impl Following<'_> {
 
     /// Judges what Codex wrote, returning how the turn ended if it did.
     async fn judge(&mut self, incoming: Incoming, conversation: &mut Option<String>) -> Option<Ending> {
+        let conversation_of = self.server.conversation.clone();
+        let ours = |about: &About| about.conversation.as_deref() == Some(conversation_of.as_str());
         match incoming {
             Incoming::Response { id, outcome } if id == self.started => self.answered(outcome, conversation),
+            Incoming::Response { id, outcome } if Some(&id) == self.activating.as_ref() => {
+                self.activating = None;
+                match outcome.map(|result| serde_json::from_str::<GoalResponse>(result.get())) {
+                    Ok(Ok(GoalResponse { goal })) => self.server.goal = goal.map(|goal| goal.status),
+                    _ => eprintln!("nullcoded: Codex did not make a goal active"),
+                }
+                None
+            }
+            Incoming::Notification { kind: Telling::TurnStarted, message }
+                if self.named_by_start && self.translator.is_none() && ours(&message.about) =>
+            {
+                let turn = message.about.turn?;
+                self.continuing = None;
+                self.name(turn, conversation);
+                None
+            }
+            Incoming::Notification { kind: kind @ (Telling::GoalUpdated | Telling::GoalCleared), message }
+                if ours(&message.about) =>
+            {
+                match kind.read(&message) {
+                    Ok(Notification::GoalUpdated(updated)) => self.server.goal = Some(updated.goal.status),
+                    Ok(_) => self.server.goal = None,
+                    Err(error) => eprintln!("nullcoded: skipped what Codex said of a goal, which is {error}"),
+                }
+                // Codex goes on with no goal that is not active.
+                let stopped = self.continuing.is_some() && !self.goal_goes_on();
+                stopped.then(|| {
+                    self.close();
+                    Ending { well: true, outcome: Ok(()) }
+                })
+            }
             Incoming::Response { id, outcome } if self.steering.contains(&id) => {
                 self.steering.retain(|steer| *steer != id);
                 if let Err(error) = outcome {
@@ -782,6 +1056,11 @@ impl Following<'_> {
                 return Some(Ending { well: true, outcome: Err(TurnFailed(why)) });
             }
         };
+        if self.named_by_start {
+            // Codex names the compaction as it starts it, and owes nothing more at once.
+            self.owed = None;
+            return None;
+        }
         let Ok(started) = started else { return Some(self.unfollowable()) };
         self.name(started.turn.id, conversation);
         None
@@ -798,6 +1077,24 @@ impl Following<'_> {
         }
         self.owed = None;
         self.translator = Some(Translator::new(turn));
+        if std::mem::take(&mut self.activate) {
+            self.activating = Some(self.server.set_goal(None, GoalStatus::Active));
+        }
+    }
+
+    /// Whether Codex goes on with the conversation's goal once a turn ends, starting its next turn: the goal is
+    /// active, or is being made active.
+    fn goal_goes_on(&self) -> bool {
+        self.server.goal == Some(GoalStatus::Active) || self.activating.is_some()
+    }
+
+    /// Pauses the conversation's goal, if Codex would go on with it, so that it starts no turn of its own.
+    fn pause_goal(&mut self) {
+        if self.goal_goes_on() {
+            self.activating = None;
+            self.server.set_goal(None, GoalStatus::Paused);
+            self.server.goal = Some(GoalStatus::Paused);
+        }
     }
 
     /// Answers every request still open, held or put to the user, as denied, so that nothing of Codex's waits on one.
@@ -820,8 +1117,11 @@ impl Following<'_> {
         match action {
             FromUser::Interrupt if self.ended.is_some() => return self.ended.take(),
             FromUser::Interrupt => {
+                self.pause_goal();
                 let Some(turn) = self.translator.as_ref().map(|translator| translator.turn().to_owned()) else {
-                    return Some(Ending { well: false, outcome: Ok(()) });
+                    // Between a goal's turns the app-server is well, and is kept to write the pause; before Codex has
+                    // named a turn it started, it is dropped, which ends that turn.
+                    return Some(Ending { well: self.continuing.is_some(), outcome: Ok(()) });
                 };
                 self.interrupted = true;
                 self.interrupt = Some(self.server.interrupt(&turn));
@@ -875,6 +1175,11 @@ impl Following<'_> {
                     self.turn.append(item, &text);
                 }
             }
+            Step::Input { key, given } => {
+                if let Some(item) = self.items.get(&key) {
+                    self.turn.give_input(item, given).await;
+                }
+            }
             Step::Attach { key, content } => {
                 if let Some(item) = self.items.get(&key) {
                     attach(self.turn, item, content).await;
@@ -904,6 +1209,13 @@ impl Following<'_> {
                     eprintln!("nullcoded: denied a request still open when Codex's turn ended");
                 }
                 self.close();
+                // Codex starts the goal's next turn itself, which goes on as this one, as T3 Code holds it.
+                if outcome.is_ok() && !self.interrupted && self.goal_goes_on() {
+                    self.translator = None;
+                    self.named_by_start = true;
+                    self.continuing = Some(tokio::time::Instant::now() + GOAL_GRACE);
+                    return None;
+                }
                 return Some(outcome.map_err(TurnFailed));
             }
         }
@@ -976,36 +1288,23 @@ impl Agent for CodexAgent {
 
     fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
-            // Codex never starts a turn by itself here, since Null Code gives it no goal and queues nothing.
+            // A turn Codex starts by itself for a goal goes on as the turn before it, so the thread never hands one.
             let Start::Message(text) = start else {
                 return Ok(());
             };
-            let Some(Delivered { server, started, owed }) = self.deliver(turn, text).await? else {
-                return Ok(());
-            };
-            let following = Following {
-                server,
-                turn,
-                started,
-                owed: Some(owed),
-                held: VecDeque::new(),
-                translator: None,
-                items: HashMap::new(),
-                asked: HashMap::new(),
-                allowed: &mut self.allowed,
-                interrupted: false,
-                interrupt: None,
-                steering: Vec::new(),
-                ended: None,
-            };
-            let Followed { server, outcome } = following.run(&mut self.conversation).await;
-            self.server = server;
-            outcome
+            // A message that attaches files is an ordinary prompt, as T3 Code reads one.
+            let bare = turn.attachments().is_empty();
+            if let Some(command) = commands::goal(text).filter(|_| bare) {
+                return self.goal(command, turn).await;
+            }
+            let begin = if bare && commands::compacts(text) { Begin::Compact } else { Begin::Message(text) };
+            self.run(turn, begin, false).await
         })
     }
 
     /// Reads what the kept app-server writes between turns, turning away what Codex asks, until it ends, when it is
-    /// dropped, and the next message starts another, which resumes the conversation. Codex starts no turn by itself.
+    /// dropped, and the next message starts another, which resumes the conversation. A turn Codex starts by itself
+    /// between turns is passed over.
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(async move {
             loop {
@@ -1031,6 +1330,14 @@ impl Agent for CodexAgent {
                     Ok(Incoming::Notification { kind: Telling::TurnStarted, .. }) => {
                         eprintln!("nullcoded: passed over a turn Codex started by itself");
                     }
+                    Ok(Incoming::Notification {
+                        kind: kind @ (Telling::GoalUpdated | Telling::GoalCleared),
+                        message,
+                    }) => match kind.read(&message) {
+                        Ok(Notification::GoalUpdated(updated)) => server.goal = Some(updated.goal.status),
+                        Ok(_) => server.goal = None,
+                        Err(_) => eprintln!("nullcoded: skipped what Codex said of a goal between turns"),
+                    },
                     Ok(_) => {}
                     Err(error) => eprintln!("nullcoded: skipped a line from Codex between turns, which is {error}"),
                 }
@@ -1044,7 +1351,7 @@ mod tests {
     use super::*;
     use crate::agent::tests::{answered_within, conversed};
     use crate::child::tests::{Script, playing};
-    use nullcode_protocol::ItemKind::{Failure, UserMessage};
+    use nullcode_protocol::ItemKind::{AssistantText, Failure, UserMessage};
     use serde_json::{Value, json};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1175,6 +1482,91 @@ mod tests {
             (&resume["params"]["threadId"], &third["params"]["input"][0]["text"]),
             (&json!("conversation"), &json!("Third"))
         );
+    }
+
+    /// Codex's word, of "conversation", that it has started the turn `turn`, says `text` in it, and has completed it.
+    fn worked(turn: &str, text: &str) -> Vec<u8> {
+        let params = |extra: Value| {
+            let mut params = json!({"threadId": "conversation", "turnId": turn});
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            params
+        };
+        let item = json!({"type": "agentMessage", "id": format!("{turn}-said"), "text": text});
+        [
+            line(&json!({"method": "turn/started", "params": {"threadId": "conversation", "turn": {"id": turn}}})),
+            line(&json!({"method": "item/started", "params": params(json!({"item": item}))})),
+            line(&json!({"method": "item/completed", "params": params(json!({"item": item}))})),
+            completed(turn),
+        ]
+        .concat()
+    }
+
+    /// The methods of the requests each app-server was sent, in order.
+    fn methods(sent: &Mutex<Vec<Vec<String>>>) -> Vec<Vec<String>> {
+        let sent = sent.lock().unwrap();
+        let method = |line: &String| serde_json::from_str::<Value>(line).unwrap()["method"].as_str().map(str::to_owned);
+        sent.iter().map(|lines| lines.iter().filter_map(method).collect()).collect()
+    }
+
+    /// `/compact` alone asks Codex to compact the conversation, as T3 Code asks it, and the turn is the compaction,
+    /// which Codex names only as it starts it, ending once Codex completes it.
+    #[tokio::test(start_paused = true)]
+    async fn compact_alone_compacts_the_conversation_in_a_turn_codex_names_as_it_starts_it() {
+        let compacted = [line(&json!({"id": 3, "result": {}})), worked("compaction", "Compacted")].concat();
+        let writes = [answers(3), vec![compacted]].concat();
+        let (sent, let_go) = (Arc::default(), Arc::default());
+        let agent = codex(vec![Script { writes, closing: false }], &sent, &let_go);
+
+        let conversation = conversed(Box::new(agent), &[&[" /Compact "]], ANSWER_WITHIN).await;
+
+        let (items, _) = conversation.expect("the compaction never ended");
+        let expected = [(UserMessage, " /Compact "), (AssistantText, "Compacted")];
+        assert_eq!(items, expected.map(|(kind, text)| (kind, text.to_owned())));
+        assert_eq!(methods(&sent)[0][4..], ["thread/compact/start"].map(str::to_owned));
+    }
+
+    /// A goal set with `/goal` is set paused, then started on in a turn of T3 Code's words, and made active once Codex
+    /// has named that turn; the turns Codex starts by itself for the goal go on as the same turn, which ends once
+    /// Codex starts no next one in time, pausing the goal, so that it is not left working unseen.
+    #[tokio::test(start_paused = true)]
+    async fn a_goal_goes_on_through_the_turns_codex_starts_for_it_and_is_paused_once_it_starts_none() {
+        let goal = |status: &str| {
+            json!({"threadId": "conversation", "objective": "Ship it", "status": status,
+            "createdAt": 1, "updatedAt": 1, "timeUsedSeconds": 0, "tokensUsed": 0})
+        };
+        let writes = [
+            answers(3),
+            vec![
+                line(&json!({"id": 3, "result": {"goal": null}})),
+                line(&json!({"id": 4, "result": {"goal": goal("paused")}})),
+                naming(5, "turn"),
+                [
+                    line(&json!({"id": 6, "result": {"goal": goal("active")}})),
+                    worked("turn", "First"),
+                    worked("next", "Next"),
+                ]
+                .concat(),
+                line(&json!({"id": 7, "result": {"goal": goal("paused")}})),
+            ],
+        ]
+        .concat();
+        let (sent, let_go) = (Arc::default(), Arc::default());
+        let agent = codex(vec![Script { writes, closing: false }], &sent, &let_go);
+
+        let conversation = conversed(Box::new(agent), &[&["/goal Ship it"]], GOAL_GRACE * 2).await;
+
+        let (items, took) = conversation.expect("the goal's turn never ended");
+        let expected = [(UserMessage, "/goal Ship it"), (AssistantText, "First"), (AssistantText, "Next")];
+        assert_eq!(items, expected.map(|(kind, text)| (kind, text.to_owned())));
+        assert!(took >= GOAL_GRACE, "{took:?}");
+        let goal_requests = ["thread/goal/get", "thread/goal/set", "turn/start", "thread/goal/set", "thread/goal/set"];
+        assert_eq!(methods(&sent)[0][4..], goal_requests.map(str::to_owned));
+        let lines: Vec<Value> =
+            sent.lock().unwrap()[0].iter().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let statuses: Vec<_> = [5, 7, 8].map(|at| lines[at]["params"]["status"].clone()).into();
+        assert_eq!(statuses, [json!("paused"), json!("active"), json!("paused")]);
+        let started = "This thread's goal is already set. Do not call create_goal. Start working on it now: Ship it";
+        assert_eq!(lines[6]["params"]["input"][0]["text"], json!(started));
     }
 
     /// Codex is the user's own program, run as the user runs it, so it is given the daemon's whole environment and

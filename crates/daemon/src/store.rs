@@ -167,6 +167,10 @@ struct Header {
     id: ThreadId,
     agent: String,
     folder: String,
+    /// Whether the file records what the user has seen of the thread. The thread of a file kept before it did, until
+    /// one is recorded, counts as seen through its last turn to end, so that its history is not shown as unseen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    visits: bool,
     /// The worktree `folder` is in, if the daemon made it for the thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree: Option<Worktree>,
@@ -408,6 +412,7 @@ impl Store {
             id,
             agent: agent.to_owned(),
             folder: folder.to_owned(),
+            visits: true,
             worktree: origin.worktree.clone(),
             started_at: origin.started_at.clone(),
             send_id: Some(send_id),
@@ -698,7 +703,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
     let project = origin.project.unwrap_or_default();
     let mut thread =
         Thread { started_by, worktree, delegated_from, project, ..Thread::new(id, header.agent, header.folder) };
-    let (mut kept, mut handed) = (None, None);
+    let (mut kept, mut handed, mut visited) = (None, None, header.visits);
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
         match change {
@@ -715,10 +720,16 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
                     item.0
                 ));
             }
-            Change::Thread(event) => thread.apply(&event),
+            Change::Thread(event) => {
+                visited |= matches!(event, ThreadEvent::Seen { .. });
+                thread.apply(&event);
+            }
             Change::Kept(Kept { kept: value }) => kept = Some(value),
             Change::HandedOver(HandedOver { message }) => handed = Some(message),
         }
+    }
+    if !visited {
+        thread.seen = thread.ended;
     }
     let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
     Ok(Replayed { thread, kept, origin, handed, whole })
@@ -794,10 +805,11 @@ pub(crate) mod tests {
         store
     }
 
-    /// A thread file's header line for thread `id`, on the `test` agent in `/`, in format `version`.
+    /// A thread file's header line for thread `id`, on the `test` agent in `/`, in format `version`, as the daemon
+    /// writes one now.
     pub(super) fn header(id: u64, version: u32) -> String {
         format!(
-            "{{\"format\":\"nullcode-thread\",\"version\":{version},\"id\":{id},\"agent\":\"test\",\"folder\":\"/\"}}\n"
+            "{{\"format\":\"nullcode-thread\",\"version\":{version},\"id\":{id},\"agent\":\"test\",\"folder\":\"/\",\"visits\":true}}\n"
         )
     }
 
@@ -821,12 +833,16 @@ pub(crate) mod tests {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            renamed: None,
+            place: Default::default(),
+            pull_requests: Vec::new(),
             items: vec![
                 Item {
                     id: ItemId(0),
                     kind: ItemKind::UserMessage,
                     text: "Hi".to_owned(),
                     attachments: Vec::new(),
+                    input: None,
                     state: ItemState::Complete,
                     request: None,
                     questions: None,
@@ -837,6 +853,7 @@ pub(crate) mod tests {
                     kind: ItemKind::AssistantText,
                     text: "Hello there.".to_owned(),
                     attachments: Vec::new(),
+                    input: None,
                     state: ItemState::Complete,
                     request: None,
                     questions: None,
@@ -850,8 +867,25 @@ pub(crate) mod tests {
             terminal: false,
             settings: Default::default(),
             limits: nullcode_protocol::Limits::NotYetKnown,
+            ended: Some(ItemId(0)),
+            seen: None,
         };
         (lines.map(|line| format!("{line}\n")).concat(), thread)
+    }
+
+    /// A thread kept before visits were recorded has its history read, where one kept since shows its last turn's end
+    /// unseen until the user sees it.
+    #[test]
+    fn a_thread_kept_before_visits_were_recorded_reads_back_as_seen_and_one_kept_since_as_it_was_seen() {
+        let (changes, _) = one_exchange();
+        let older = header(1, VERSION).replace(",\"visits\":true", "");
+        let unseen = |contents: String| read_thread(ThreadId(1), contents.as_bytes()).unwrap().unseen();
+        let (seen, marked_unread) = ("{\"type\":\"seen\",\"turn\":0}\n", "{\"type\":\"seen\"}\n");
+
+        assert!(!unseen(older.clone() + &changes));
+        assert!(unseen(older + &changes + seen + marked_unread));
+        assert!(unseen(header(1, VERSION) + &changes));
+        assert!(!unseen(header(1, VERSION) + &changes + seen));
     }
 
     #[test]
@@ -919,7 +953,7 @@ pub(crate) mod tests {
 
         assert_eq!(created.thread, Thread { started_by: Some(send_id), ..Thread::new(ThreadId(1), "test", "/") });
         let header = format!(
-            "{{\"format\":\"nullcode-thread\",\"version\":{VERSION},\"id\":1,\"agent\":\"test\",\"folder\":\"/\",\"send_id\":\"{send_id}\"}}\n"
+            "{{\"format\":\"nullcode-thread\",\"version\":{VERSION},\"id\":1,\"agent\":\"test\",\"folder\":\"/\",\"visits\":true,\"send_id\":\"{send_id}\"}}\n"
         );
         assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), header);
         let loaded = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
@@ -984,7 +1018,7 @@ pub(crate) mod tests {
 
         let loaded = store.load(ThreadId(1)).unwrap();
 
-        assert_eq!(loaded.thread, thread);
+        assert_eq!(loaded.thread, Thread { seen: thread.ended, ..thread });
         assert!(!loaded.thread.worktree);
     }
 

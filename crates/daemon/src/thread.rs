@@ -3,9 +3,9 @@ use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, T
 use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use nullcode_protocol::{
-    Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Project, ProjectId, Question,
-    Remembered, Reply, Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId,
-    ThreadSummary, WaitingMessage,
+    Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Organize, Project, ProjectId,
+    PullRequestLink, Question, Remembered, Reply, Selection, SendId, Settings, Takes, Task, TaskStatus,
+    Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage,
 };
 use std::io;
 use std::path::Path;
@@ -138,6 +138,14 @@ impl Thread {
         self.record.subscribe()
     }
 
+    /// What `read` makes of the thread as it stands, which it reads under the thread's lock, so that it should be
+    /// quick; or `None` once the thread is deleted.
+    pub(crate) fn read<R>(&self, read: impl FnOnce(&Snapshot) -> R) -> Option<R> {
+        let state = self.record.lock();
+        state.events.as_ref()?;
+        Some(read(&state.thread))
+    }
+
     /// Every event that changes the thread from now on, or none once the thread is deleted.
     pub fn events(&self) -> Option<broadcast::Receiver<ThreadEvent>> {
         Some(self.record.lock().events.as_ref()?.subscribe())
@@ -220,6 +228,39 @@ impl Thread {
         self.record.lock().thread.task(task).is_some_and(|task| task.ended.is_none() && task.delivered.is_some())
     }
 
+    /// The pull requests linked to the thread, in the order they were linked.
+    pub(crate) fn pull_requests(&self) -> Vec<PullRequestLink> {
+        self.record.lock().thread.pull_requests.clone()
+    }
+
+    /// Links the pull request `link` names to the thread, unless it is linked already, and says whether it was; or,
+    /// for the agent, why the thread's file could not take it.
+    pub(crate) fn link_pull_request(&self, link: PullRequestLink) -> Result<bool, &'static str> {
+        let mut state = self.record.lock();
+        if state.thread.pull_requests.iter().any(|held| held.names(&link.host, &link.repository, link.number)) {
+            return Ok(true);
+        }
+        match Record::publish_locked(&mut state, ThreadEvent::PullRequestLinked { link }) {
+            true => Ok(false),
+            false => Err("Null Code is stopping, so the link was not kept."),
+        }
+    }
+
+    /// Takes the link to the pull request `number` of `repository` on `host` away from the thread, if it is linked,
+    /// and says whether it was; or, for the agent, why the thread's file could not take it.
+    pub(crate) fn unlink_pull_request(&self, host: &str, repository: &str, number: u64) -> Result<bool, &'static str> {
+        let mut state = self.record.lock();
+        if !state.thread.pull_requests.iter().any(|held| held.names(host, repository, number)) {
+            return Ok(false);
+        }
+        let unlinked =
+            ThreadEvent::PullRequestUnlinked { host: host.to_owned(), repository: repository.to_owned(), number };
+        match Record::publish_locked(&mut state, unlinked) {
+            true => Ok(true),
+            false => Err("Null Code is stopping, so the link was not taken away."),
+        }
+    }
+
     /// Whether a turn runs: one the agent began by itself, or one that answers a message, from when the message is
     /// to be handed to the agent, before the agent has taken it up, until the turn ends.
     pub(crate) fn turn_running(&self) -> bool {
@@ -295,6 +336,13 @@ impl Thread {
         self.record.change_waiting(message, ThreadEvent::WaitingRemoved { item: message });
     }
 
+    /// Renames, pins, settles, or archives the thread, or undoes one of those, as `change` says and T3 Code's menu of a
+    /// thread does, once the thread's file holds the change; or says why not, for the user, changing nothing. A change
+    /// that leaves the thread as it was, as a pin of one pinned already, is no change, and is not recorded.
+    pub fn organize(&self, change: Organize) -> Result<(), String> {
+        self.record.organize(change, crate::projects::now())
+    }
+
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's reason for starting it,
     /// if that turn is running now, which for a message's turn includes while the message is being handed to the
     /// agent and has yet to be taken up: an interrupt of a turn that has ended, or has yet to start, changes nothing,
@@ -345,6 +393,17 @@ impl Thread {
     /// interrupted, and the question is the first without a reply, which `reply` fits.
     pub fn reply(&self, item: ItemId, question: u32, reply: Reply) {
         self.record.reply(item, question, reply);
+    }
+
+    /// Records that the user has seen how the turn that `turn` opened ended, if it is the last turn to end and was not
+    /// seen already.
+    pub fn seen(&self, turn: ItemId) {
+        self.record.see(Some(turn));
+    }
+
+    /// Marks the thread unread, if a turn of it has ended, so that it is unseen until the user next sees it.
+    pub fn mark_unread(&self) {
+        self.record.see(None);
     }
 }
 
@@ -711,7 +770,9 @@ impl Record {
         }
         let (text, tasks) = (delegation::wake_text(&ended), ended.iter().map(|task| task.id).collect());
         let item = state.next_id();
-        Self::publish_locked(state, ThreadEvent::WakeWaiting { item, text, tasks })
+        let woken = Self::publish_locked(state, ThreadEvent::WakeWaiting { item, text, tasks });
+        Self::unsettle_locked(state);
+        woken
     }
 
     /// Whether the user has interrupted the running turn.
@@ -803,6 +864,16 @@ impl Record {
         if last {
             replies.push(reply);
             Self::tell_agent(&state, FromUser::Reply { questions: item, replies });
+        }
+    }
+
+    /// Records that the user has seen the end of the turn `turn` opened, or with `None` none, if a turn has ended,
+    /// `turn` is the last to, and the thread does not say so already.
+    fn see(&self, turn: Option<ItemId>) {
+        let mut state = self.lock();
+        let ended = state.thread.ended;
+        if ended.is_some() && turn.is_none_or(|turn| ended == Some(turn)) && turn != state.thread.seen {
+            Self::publish_locked(&mut state, ThreadEvent::Seen { turn });
         }
     }
 
@@ -918,6 +989,9 @@ impl Record {
         if state.thread.holds(send_id) {
             return Ok(None);
         }
+        if state.thread.place.archived.is_some() {
+            return Err("this thread is archived, and takes no message until it is unarchived".to_owned());
+        }
         // Only a choice the agent takes is kept.
         let selection = selection.filter(|_| state.thread.selection.is_some());
         let item = ItemId(state.next_item);
@@ -929,7 +1003,66 @@ impl Record {
         }
         state.next_id();
         Self::tell_locked(&mut state, waiting);
+        Self::unsettle_locked(&mut state);
         Ok(Some(item))
+    }
+
+    /// Makes the thread, held as `state`, active again if it was settled, as a message it takes does in T3 Code.
+    fn unsettle_locked(state: &mut State) {
+        if state.thread.place.settled.is_some() {
+            Self::publish_locked(state, ThreadEvent::Unsettled);
+        }
+    }
+
+    /// Changes how the thread is kept, at `now`, as [`Thread::organize`] says, refusing what T3 Code refuses, in its
+    /// words.
+    fn organize(&self, change: Organize, now: u64) -> Result<(), String> {
+        let mut state = self.lock();
+        let thread = &state.thread;
+        let place = thread.place;
+        // A message's turn runs from when the message is to be handed to the agent, before the thread says it does.
+        let running = state.turn.is_some() || thread.running_turn.is_some();
+        let event = match change {
+            Organize::Rename(title) => {
+                let title = title.trim();
+                if title.is_empty() {
+                    return Err("a thread's title cannot be empty".to_owned());
+                }
+                (title != thread.title()).then(|| ThreadEvent::Renamed { title: title.to_owned() })
+            }
+            Organize::Archive if place.archived.is_some() => return Err("it is archived already".to_owned()),
+            Organize::Unarchive => match place.archived {
+                Some(_) => Some(ThreadEvent::Unarchived),
+                None => return Err("it is not archived".to_owned()),
+            },
+            _ if place.archived.is_some() => return Err("it is archived: unarchive it first".to_owned()),
+            Organize::Pin => place.pinned.is_none().then_some(ThreadEvent::Pinned { at: now }),
+            Organize::Unpin => place.pinned.is_some().then_some(ThreadEvent::Unpinned),
+            Organize::Settle if thread.state() == ThreadState::Asking => {
+                return Err("it is waiting on an approval or question. Answer it before settling.".to_owned());
+            }
+            Organize::Settle if running => return Err("it is still running. Stop it before settling.".to_owned()),
+            Organize::Settle if !thread.waiting.is_empty() => {
+                return Err("it has a queued message. Send it or remove it from the queue before settling.".to_owned());
+            }
+            Organize::Settle => place.settled.is_none().then_some(ThreadEvent::Settled { at: now }),
+            Organize::Unsettle => place.settled.is_some().then_some(ThreadEvent::Unsettled),
+            Organize::Archive if running || !thread.waiting.is_empty() => {
+                return Err("it is still running. Stop it before archiving.".to_owned());
+            }
+            Organize::Archive if thread.tasks.iter().any(|task| task.ended.is_none()) => {
+                return Err("it has running delegated tasks. Wait for them or cancel them before archiving.".to_owned());
+            }
+            Organize::Archive => Some(ThreadEvent::Archived { at: now }),
+        };
+        let Some(event) = event else { return Ok(()) };
+        match state.journal.record_whole(&event) {
+            Ok(()) => {}
+            Err(Unrecorded::Closed) => return Err("the daemon is stopping".to_owned()),
+            Err(Unrecorded::Failed(why)) => return Err(why),
+        }
+        Self::tell_locked(&mut state, event);
+        Ok(())
     }
 
     /// The user's waiting message `message`, if it waits and is not the agent's already: neither handed to the agent,
@@ -1025,6 +1158,8 @@ impl Record {
         if state.thread.state() != summary.state
             || state.thread.title() != summary.title
             || state.thread.head != summary.head
+            || state.thread.unseen() != summary.unseen
+            || state.thread.place != summary.place
         {
             state.summary = state.thread.summary();
             // Before the thread's clients, any of whom may change another thread the moment they hear of this.

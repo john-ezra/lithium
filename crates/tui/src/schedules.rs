@@ -1,4 +1,4 @@
-//! The daemon's scheduled tasks, which s shows from the list in the page's place, as T3 Code's settings list them:
+//! The daemon's scheduled tasks, which t shows from the list in the page's place, as T3 Code's settings list them:
 //! each with its title, when it runs and when next, how its last run went, and its prompt, or why that run failed.
 //! The user adds a task, runs one now, pauses or resumes one, and deletes one, which asks to be confirmed first.
 
@@ -735,7 +735,7 @@ mod tests {
     fn a_time_typed_for_a_task_that_runs_once_is_read_in_the_daemons_time_zone() {
         let (app, sent) = listing(100, 20, threads());
         app.press("ctrl+t");
-        app.press("s");
+        app.press("t");
         app.proxy().send(DaemonMessage::Schedules { tasks: Vec::new(), time_zone: "Asia/Tokyo".to_owned() }).unwrap();
         settled(&app);
         app.press("n");

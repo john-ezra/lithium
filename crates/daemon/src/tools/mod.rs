@@ -18,7 +18,9 @@
 mod bridge;
 mod capabilities;
 mod delegate;
+mod links;
 mod mcp;
+mod pull_requests;
 mod schedule;
 mod send;
 

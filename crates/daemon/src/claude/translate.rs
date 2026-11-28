@@ -1,6 +1,7 @@
 //! Turns the lines Claude's adapter writes, the Agent SDK's messages and the adapter's own failure, into the
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
+use crate::agent::Given;
 use nullcode_protocol::{
     Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
 };
@@ -26,6 +27,11 @@ pub enum Step {
     Append {
         key: Key,
         text: String,
+    },
+    /// What the tool call `key` was asked to do, whole.
+    Input {
+        key: Key,
+        given: Given,
     },
     Complete {
         key: Key,
@@ -873,7 +879,9 @@ impl Translator {
                 ContentBlock::ToolUse { id, name, input } => {
                     let key = self.keys.next();
                     self.tools.insert(id, key);
+                    let given = input.given(&name);
                     steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: input.summary(name) });
+                    steps.push(Step::Input { key, given });
                     continue;
                 }
                 ContentBlock::Other => continue,
@@ -1523,6 +1531,35 @@ impl Input {
         Some(fields.collect::<Vec<_>>().join("\n")).filter(|detail| !detail.is_empty())
     }
 
+    /// What the tool named `name` was asked to do, in the form T3 Code keeps for the kind of tool it is: Bash's
+    /// command line, the file an edit or a write changes, and any other tool's input as Claude wrote it. A command or
+    /// an edit that names no command or file is kept as any other tool's input is.
+    fn given(&self, name: &str) -> Given {
+        let field = |names: &[&str]| {
+            names.iter().find_map(|wanted| {
+                let (_, value) = self.0.iter().find(|(name, _)| name == wanted)?;
+                value.as_str().filter(|text| !text.trim().is_empty()).map(str::to_owned)
+            })
+        };
+        let tool: String = name.chars().filter(|c| !c.is_whitespace() && !matches!(c, '_' | '-')).collect();
+        let given = match tool.to_lowercase().as_str() {
+            "bash" => field(&["command", "cmd", "script"]).map(Given::Command),
+            "edit" | "multiedit" | "notebookedit" | "write" => {
+                field(&["file_path", "notebook_path", "path", "filename", "fileName"])
+                    .map(|path| Given::Edit(vec![path]))
+            }
+            _ => None,
+        };
+        given.unwrap_or_else(|| {
+            let fields: Vec<String> = self
+                .0
+                .iter()
+                .map(|(name, value)| format!("{}:{value}", serde_json::Value::from(name.as_str())))
+                .collect();
+            Given::Tool(format!("{{{}}}", fields.join(",")))
+        })
+    }
+
     fn into_value(self) -> serde_json::Value {
         serde_json::Value::Object(self.0.into_iter().collect())
     }
@@ -1580,14 +1617,23 @@ mod tests {
         ]}}"#;
         steps.extend(Translator::default().read(&written.replace('\n', "")).unwrap());
 
-        let texts: Vec<_> = steps
-            .iter()
-            .map(|step| match step {
-                Step::Start { text, .. } => text.as_str(),
+        let (mut texts, mut given) = (Vec::new(), Vec::new());
+        for step in steps {
+            match step {
+                Step::Start { text, .. } => texts.push(text),
+                Step::Input { given: input, .. } => given.push(input),
                 other => panic!("{other:?}"),
-            })
-            .collect();
+            }
+        }
         assert_eq!(texts, ["Bash cargo test", "Bash", "Write /notes.txt"]);
+        // As T3 Code keeps them: Bash as its command line, a write as its file, and any other tool as written.
+        let todos = r#"{"todos":[{"content":"nested text is not the gist"}]}"#;
+        let given_whole = [
+            Given::Command("\n  cargo test\n  --locked".to_owned()),
+            Given::Tool(todos.to_owned()),
+            Given::Edit(vec!["/notes.txt".to_owned()]),
+        ];
+        assert_eq!(given, given_whole);
     }
 
     fn rate_limit(info: serde_json::Value) -> serde_json::Value {
@@ -1700,7 +1746,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            steps[2..],
+            steps[4..],
             [
                 attach(1, "text/plain", b"one string"),
                 Step::Complete { key: Key(1) },
@@ -1738,10 +1784,10 @@ mod tests {
             assistant[0],
             Step::Skipped(Passed::Unexpected { item: "block", number: 1, list: "an assistant message" })
         );
-        let [Step::Skipped(block), Step::Skipped(part), ..] = &steps[1..] else {
+        let [Step::Skipped(block), Step::Skipped(part), ..] = &steps[2..] else {
             panic!("the unexpected shapes were not said to be skipped: {steps:?}");
         };
-        assert_eq!(steps[3..], [attach(1, "text/plain", b"still read"), Step::Complete { key: Key(1) }]);
+        assert_eq!(steps[4..], [attach(1, "text/plain", b"still read"), Step::Complete { key: Key(1) }]);
         assert_eq!(block.to_string(), "block 1 of a user message, which is not of the expected shape");
         assert_eq!(part.to_string(), "part 1 of a tool result, which is not of the expected shape");
         assert!(!format!("{steps:?}").contains("MARKER"), "a skipped block is quoted: {steps:?}");
@@ -1895,7 +1941,7 @@ mod tests {
         let steps = read_all(&[tool_use("a", json!({"command": "rm -rf build"})), tool_result("a", true, why)]);
 
         assert_eq!(
-            steps[1..],
+            steps[2..],
             [attach(1, "text/plain", b"This command requires approval\nmore"), Step::Fail { key: Key(1) }]
         );
     }
@@ -1967,7 +2013,7 @@ mod tests {
     fn a_permission_request_names_its_call_and_keeps_claudes_words() {
         let mut translator = Translator::default();
         let called = translator.read(&tool_use("toolu_1", json!({"command": "rm -rf build"})).to_string()).unwrap();
-        let [Step::Start { key: call, .. }] = called[..] else { panic!("no call: {called:?}") };
+        let [Step::Start { key: call, .. }, Step::Input { .. }] = called[..] else { panic!("no call: {called:?}") };
 
         let options = r#"{"toolUseID":"toolu_1","title":"Claude wants to remove build"}"#;
         let known = translator.read(&request(1, r#"{"command":"rm -rf build"}"#, options)).unwrap();
@@ -2156,7 +2202,7 @@ mod tests {
     fn a_request_withdrawn_fails_with_the_call_it_was_about() {
         let mut translator = Translator::default();
         let called = translator.read(&tool_use("toolu_1", json!({"command": "rm -rf build"})).to_string()).unwrap();
-        let [Step::Start { key: call, .. }] = called[..] else { panic!("no call: {called:?}") };
+        let [Step::Start { key: call, .. }, Step::Input { .. }] = called[..] else { panic!("no call: {called:?}") };
         let asked = translator.read(&request(1, r#"{"command":"rm -rf build"}"#, r#"{"toolUseID":"toolu_1"}"#));
         let [Step::Ask { key: request, .. }] = asked.unwrap()[..] else { panic!("not asked") };
 
@@ -2191,7 +2237,7 @@ mod tests {
         let missing = attach(3, "text/plain", b"cat: missing: No such file or directory");
         let fail = |key| Step::Fail { key: Key(key) };
         assert_eq!(
-            steps.iter().filter(|step| !matches!(step, Step::Start { .. })).collect::<Vec<_>>(),
+            steps.iter().filter(|step| !matches!(step, Step::Start { .. } | Step::Input { .. })).collect::<Vec<_>>(),
             [&fail(1), &denied, &fail(2), &missing, &fail(3)]
         );
     }

@@ -33,6 +33,7 @@ pub(super) const DELEGATE: Tool = Tool {
                   `task`.",
     input: delegate_input,
     read_only: false,
+    open_world: false,
     call: delegate,
 };
 
@@ -51,6 +52,7 @@ pub(super) const STATUS: Tool = Tool {
         })
     },
     read_only: true,
+    open_world: false,
     call: status,
 };
 
@@ -73,6 +75,7 @@ pub(super) const CANCEL: Tool = Tool {
         })
     },
     read_only: false,
+    open_world: false,
     call: cancel,
 };
 
