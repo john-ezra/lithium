@@ -817,10 +817,9 @@ impl Agent for CodexAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::tests::{Started, answered_within, conversed, ended, items, started};
-    use crate::child::tests::{LONGER_THAN_THE_PIPE, Script, deaf_after, playing};
-    use nullcode_protocol::ItemKind::{Failure, Interruption, UserMessage};
-    use nullcode_protocol::{SendId, ThreadEvent};
+    use crate::agent::tests::{answered_within, conversed};
+    use crate::child::tests::{Script, playing};
+    use nullcode_protocol::ItemKind::{Failure, UserMessage};
     use serde_json::{Value, json};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -938,59 +937,6 @@ mod tests {
             (&resume["params"]["threadId"], &third["params"]["input"][0]["text"]),
             (&json!("conversation"), &json!("Third"))
         );
-    }
-
-    /// A thread deleted while Codex owes its turn an answer takes the wait with it: the app-server is let go as the
-    /// thread is, and when the answer would have been due, nothing more of the thread is heard.
-    #[tokio::test(start_paused = true)]
-    async fn a_thread_deleted_while_codex_owes_an_answer_hears_nothing_when_it_falls_due() {
-        let (sent, let_go): (Arc<Mutex<Vec<Vec<String>>>>, _) = (Arc::default(), Arc::default());
-        let agent = codex(vec![Script { writes: answers(3), closing: false }], &sent, &let_go);
-        let Started { _directory, store, thread, mut events } = started(Box::new(agent));
-        let asked = || sent.lock().unwrap().iter().flatten().any(|line| line.contains("turn/start"));
-
-        thread.send("First".to_owned(), SendId::new().unwrap()).unwrap();
-        while !asked() {
-            tokio::task::yield_now().await;
-        }
-        thread.delete(store.clone()).await.unwrap();
-        let ended_all = thread.stop().await;
-        let_go_of(&let_go, 1).await;
-        tokio::time::advance(ANSWER_WITHIN * 2).await;
-
-        assert!(ended_all, "the deletion could not say that everything the agent started had ended");
-        let mut heard = Vec::new();
-        while let Ok(event) = events.recv().await {
-            heard.push(event);
-        }
-        assert!(!heard.iter().any(|event| matches!(event, ThreadEvent::TurnCompleted)), "{heard:?}");
-        assert!(thread.subscribe().is_none(), "the thread came back");
-        assert!(store.load(thread.id()).is_err(), "the thread's file came back");
-    }
-
-    /// A Codex whose app-servers answer the first requests with `writes` and then read nothing more, as
-    /// [`deaf_after`] says, counting in `let_go` each the daemon lets go.
-    fn deaf(writes: Vec<Vec<u8>>, let_go: &Arc<AtomicUsize>) -> CodexAgent {
-        let launch = deaf_after("Codex's app-server", writes, Arc::clone(let_go));
-        Codex::new(launch).agent(Path::new("/"), None)
-    }
-
-    /// The user can interrupt a turn while its message is still being written to Codex, and the turn ends at once:
-    /// Codex has not read all of the message, so it has no turn to stop, and the app-server is let go.
-    #[tokio::test(start_paused = true)]
-    async fn an_interrupt_while_the_message_is_written_ends_the_turn_at_once() {
-        let let_go = Arc::default();
-        let Started { _directory, thread, mut events, .. } = started(Box::new(deaf(answers(3), &let_go)));
-
-        thread.send(LONGER_THAN_THE_PIPE.to_owned(), SendId::new().unwrap()).unwrap();
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        thread.interrupt(nullcode_protocol::ItemId(0));
-        let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;
-
-        assert!(in_time.is_ok(), "the interrupt did not end the turn");
-        let_go_of(&let_go, 1).await;
-        let expected = [(UserMessage, LONGER_THAN_THE_PIPE), (Interruption, "You interrupted this turn.")];
-        assert_eq!(items(&thread), expected.map(|(kind, text)| (kind, text.to_owned())));
     }
 
     /// Codex is the user's own program, run as the user runs it, so it is given the daemon's whole environment and

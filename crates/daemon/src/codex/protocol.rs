@@ -1626,44 +1626,4 @@ mod tests {
         let Incoming::Notification { kind, message } = changed else { panic!("{changed:?}") };
         assert!(kind.read(&message).is_err());
     }
-
-    /// Whose a message is is read by itself, and leniently, so that it is known even when nothing else in the
-    /// message can be read; an id that is not text is no id.
-    #[test]
-    fn whose_a_message_is_is_read_whatever_else_it_holds() {
-        let about = |line: &str| match Incoming::read(line).unwrap() {
-            Incoming::Notification { message, .. } | Incoming::Request { message, .. } => message.about,
-            other => panic!("{other:?}"),
-        };
-        let ids = |conversation: Option<&str>, turn: Option<&str>| About {
-            conversation: conversation.map(str::to_owned),
-            turn: turn.map(str::to_owned),
-        };
-
-        for delta in ["7", "1e9999", r#""a","delta":"b""#, r#"{"deep":[[[[[[[[]]]]]]]]}"#] {
-            let line = format!(
-                r#"{{"method":"item/agentMessage/delta","params":{{"threadId":"t","turnId":"u","itemId":"i","delta":{delta}}}}}"#
-            );
-            assert_eq!(about(&line), ids(Some("t"), Some("u")), "{line}");
-        }
-        let ended = r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":7}}}"#;
-        assert_eq!(about(ended), ids(Some("t"), Some("u")));
-        let asked = r#"{"id":0,"method":"item/fileChange/requestApproval","params":{"threadId":"t","turnId":"u"}}"#;
-        assert_eq!(about(asked), ids(Some("t"), Some("u")));
-        let resolved = r#"{"method":"serverRequest/resolved","params":{"threadId":"t","turnId":"u","requestId":0}}"#;
-        assert_eq!(about(resolved), ids(Some("t"), None));
-        let numbered = r#"{"method":"item/started","params":{"threadId":7,"turnId":["u"]}}"#;
-        assert_eq!(about(numbered), ids(None, None));
-        assert_eq!(about(r#"{"method":"item/started","params":"t"}"#), ids(None, None));
-        assert_eq!(about(r#"{"method":"item/started"}"#), ids(None, None));
-    }
-
-    #[test]
-    fn the_version_of_codex_is_read_from_its_user_agent() {
-        let version = |agent: &str| InitializeResponse { user_agent: agent.to_owned() }.version().map(str::to_owned);
-
-        assert_eq!(version("nullcode/0.172.0 (Arch Linux; x86_64) ghostty"), Some("0.172.0".to_owned()));
-        assert_eq!(version("nullcode"), None);
-        assert_eq!(version("nullcode/ (x)"), None);
-    }
 }

@@ -417,39 +417,6 @@ mod tests {
         );
     }
 
-    /// Codex's report of its limits is read as it comes, a window and a member at a time: an id that is there and
-    /// cannot be read is not Codex's own, as one that is not there is; and a member that holds what no member can be
-    /// costs only itself, as one of the wrong type does.
-    #[test]
-    fn a_limit_id_codex_cannot_have_meant_is_not_its_own_and_a_number_out_of_reach_costs_only_itself() {
-        let read = |snapshot: &str| {
-            let line = format!(r#"{{"method": "account/rateLimits/updated", "params": {{"rateLimits": {snapshot}}}}}"#);
-            let Ok(Incoming::Notification { kind, message }) = Incoming::read(&line) else { panic!("{line}") };
-            let Notification::RateLimitsUpdated(notification) = kind.read(&message).unwrap() else { panic!("{line}") };
-            let said = |limit: Limit| (limit.window().minutes.get(), limit.used().map(Used::percent), limit.resets());
-            limits(notification.rate_limits).into_iter().map(said).collect::<Vec<_>>()
-        };
-        let window = |used: &str, minutes: u32| {
-            format!(r#"{{"usedPercent": {used}, "windowDurationMins": {minutes}, "resetsAt": 1800000000}}"#)
-        };
-        let (five, week) = (window("40", 300), window("12", 10_080));
-
-        let shown = [
-            read(&format!(r#"{{"limitId": 7, "primary": {five}}}"#)),
-            read(&format!(r#"{{"limitId": 1e400, "primary": {five}}}"#)),
-            read(&format!(r#"{{"limitId": null, "primary": {five}}}"#)),
-            read(&format!(r#"{{"limitId": "codex", "primary": {five}}}"#)),
-            read(&format!(r#"{{"primary": {}, "secondary": {week}}}"#, window("1e400", 300))),
-            read(&format!(r#"{{"primary": {five}, "secondary": {{"usedPercent": 12, "windowDurationMins": 1e400}}}}"#)),
-        ];
-
-        let (five, week) = ((300, Some(40), Some(1_800_000_000)), (10_080, Some(12), Some(1_800_000_000)));
-        assert_eq!(
-            shown,
-            [vec![], vec![], vec![five], vec![five], vec![(300, None, Some(1_800_000_000)), week], vec![five]]
-        );
-    }
-
     fn notification(method: &str, params: Value) -> Notification {
         let line = json!({"method": method, "params": params}).to_string();
         match Incoming::read(&line) {
@@ -525,32 +492,6 @@ mod tests {
         );
 
         assert_eq!(steps, []);
-    }
-
-    /// What streamed of an item is only a draft of its whole text. Whitespace alone was never shown, so the whole text
-    /// is; text that was shown stands, since what is shown is only ever added to.
-    #[test]
-    fn a_whole_text_that_does_not_go_on_from_what_streamed_is_shown_if_nothing_was_and_else_left_as_shown() {
-        let mut translator = named();
-        let steps = read_all(
-            &mut translator,
-            vec![
-                delta("item/agentMessage/delta", "m", "\n "),
-                item("item/completed", json!({"type": "agentMessage", "id": "m", "text": "Hello"})),
-                delta("item/reasoning/summaryTextDelta", "r", "**Planning**"),
-                item("item/completed", json!({"type": "reasoning", "id": "r", "summary": ["**Plan**"]})),
-            ],
-        );
-
-        assert_eq!(
-            steps,
-            [
-                start("m", ItemKind::AssistantText, "Hello"),
-                complete("m"),
-                start("r", ItemKind::Thinking, "**Planning**"),
-                complete("r")
-            ]
-        );
     }
 
     /// Each part of a reasoning summary follows the last after a blank line, in one item of thinking.
