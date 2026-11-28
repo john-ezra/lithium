@@ -1173,6 +1173,9 @@ impl Screen {
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
             (reachable && !naming).then_some(if editing { "enter save" } else { "enter send" }),
             (reachable && editing).then_some("ctrl+x remove"),
+            // While a turn runs, the ways to send into it matter more than the help that gives way after them.
+            (queue && turn).then_some("ctrl+enter queue"),
+            (reachable && turn && (editing || waits)).then_some("ctrl+shift+enter send now"),
             (queue && waits).then_some("ctrl+q edit"),
             away.then_some("ctrl+end latest"),
             self.unattaches().then_some("backspace unattach"),
@@ -1189,8 +1192,6 @@ impl Screen {
             (!naming && !editing).then_some("ctrl+v image"),
             (!naming).then_some("shift+enter new line"),
             scrolls.then_some("pgup pgdn scroll"),
-            (reachable && turn && (editing || waits)).then_some("ctrl+shift+enter send now"),
-            (queue && turn).then_some("ctrl+enter queue"),
         ];
         let menu = (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu);
         let hints = hints.into_iter().flatten().filter(|hint| {
