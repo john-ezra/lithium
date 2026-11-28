@@ -23,7 +23,9 @@ mod worktree;
 
 use drafts::Drafts;
 use link::Link;
-use nullcode_protocol::{ClientMessage, ThreadId, local_socket_path, log_panics_by_place_only, state_directory};
+use nullcode_protocol::{
+    ClientMessage, ProjectId, ThreadId, ThreadSummary, local_socket_path, log_panics_by_place_only, state_directory,
+};
 use opentui::prelude::*;
 use screen::Start;
 use std::ffi::OsString;
@@ -36,11 +38,13 @@ usage: nullcode [--on <machine>] [--agent <name>] [<folder>]
        nullcode [--on <machine>] --thread <id>";
 
 const ABOUT: &str = "\
-Shows a new thread on the agent the daemon knows as <name>, or on the daemon's first agent, working in <folder>, the
-current directory unless given, which starts with the first message sent to it. With --thread, opens the daemon's
-thread <id> instead. Either way, ctrl+t lists every thread the daemon has, to open another or start one. With --on,
-all of it is on the daemon of <machine>, a machine this one pairs with, reached through this machine's daemon, and
-<folder> is a folder there, named by its absolute path.";
+Shows a new thread on the agent the daemon knows as <name>, or on the daemon's first agent, in the project the daemon
+has had most recently at work, which starts with the first message sent to it, or, with no project, the list, to add
+one. Given <folder>, shows the oldest thread of the project of <folder>, or a new thread in it where it has none, the
+daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, ctrl+t lists every project the
+daemon has, with its threads, to open another, start one, or add, rename, or remove a project. With --on, all of it
+is on the daemon of <machine>, a machine this one pairs with, reached through this machine's daemon, and <folder> is
+a folder there, named by its absolute path.";
 
 /// Every way `nullcode` is run, then what each does.
 fn usage() -> String {
@@ -109,8 +113,10 @@ fn failure(error: &dyn std::fmt::Display) -> String {
 /// The thread the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
-    /// A new thread, on the daemon's first agent if it names none, its folder an absolute path with every link in it
-    /// resolved, which is how the daemon names a thread's folder.
+    /// A new thread, on the daemon's first agent if it names none, in the project most recently at work, if there is
+    /// one.
+    Home { agent: Option<String> },
+    /// A new thread, on the daemon's first agent if it names none, in the project of `folder`, an absolute path.
     Start { agent: Option<String>, folder: String },
     /// A thread the daemon has.
     Open(ThreadId),
@@ -152,22 +158,20 @@ impl Request {
             }
             return Ok(Some((on, Self::Open(thread))));
         }
-        if on.is_some() {
-            // The folder is the other machine's, which only its daemon can resolve.
-            let folder = folder.ok_or("with --on, give the folder on that machine")?;
-            let folder = folder.into_string().map_err(|_| "the folder's path is not UTF-8")?;
-            if !folder.starts_with('/') {
+        let Some(folder) = folder else { return Ok(Some((on, Self::Home { agent }))) };
+        let folder = PathBuf::from(folder);
+        // The folder of another machine is named as that machine's daemon reads it, from its root.
+        let folder = match on {
+            Some(_) if !folder.is_absolute() => {
                 return Err("with --on, the folder is named by its absolute path on that machine".to_owned());
             }
-            return Ok(Some((on, Self::Start { agent, folder })));
-        }
-        let folder = std::fs::canonicalize(folder.unwrap_or_else(|| ".".into()))
-            .map_err(|error| format!("cannot find the folder: {error}"))?;
-        if !folder.is_dir() {
-            return Err("the path given is not a folder".to_owned());
-        }
+            Some(_) => folder,
+            None => std::env::current_dir()
+                .map_err(|error| format!("cannot find the current directory: {error}"))?
+                .join(folder),
+        };
         let folder = folder.into_os_string().into_string().map_err(|_| "the folder's path is not UTF-8")?;
-        Ok(Some((None, Self::Start { agent, folder })))
+        Ok(Some((on, Self::Start { agent, folder })))
     }
 }
 
@@ -184,7 +188,22 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         None => runtime.block_on(Link::connect(&path))?,
     };
     let start = match request {
-        Request::Start { agent, folder } => Start::New { agent, folder },
+        Request::Home { agent } => {
+            let (projects, _) = runtime.block_on(link.list())?;
+            match list::projects_in_order(&projects).first() {
+                Some(project) => Start::New { agent, folder: project.folder.clone() },
+                None => Start::Projects { agent },
+            }
+        }
+        Request::Start { agent, folder } => {
+            // The daemon names the folder as it names a thread's, with every link in its path resolved.
+            let project = runtime.block_on(link.add_project(&folder))?;
+            let (_, threads) = runtime.block_on(link.list())?;
+            match first_thread(&threads, project.id) {
+                Some(thread) => Start::Thread(Box::new(runtime.block_on(link.open(thread))?)),
+                None => Start::New { agent, folder: project.folder },
+            }
+        }
         Request::Open(thread) => Start::Thread(Box::new(runtime.block_on(link.open(thread))?)),
     };
 
@@ -194,12 +213,23 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// The thread of the project `project` that `nullcode <folder>` opens, as `t3 <path>` opens the first of the project's
+/// threads in T3 Code's index, which holds them least recently changed first: of the threads in `threads` that no
+/// thread delegated a task to, the oldest, as Null Code does not keep when a thread last changed.
+fn first_thread(threads: &[ThreadSummary], project: ProjectId) -> Option<ThreadId> {
+    let listed = threads.iter().filter(|thread| thread.project == project && thread.parent.is_none());
+    listed.map(|thread| thread.id).min_by_key(|id| id.0)
+}
+
 /// Fills `app` with the screen, showing `start`, and folders in `home` from a `~`, naming the machine `on` that the
 /// link is to, if another's, and carries what passes between it and the daemon over `link`, and over a new connection
 /// through the daemon at `path` each time one ends, on the current Tokio runtime.
 fn show(app: &App, link: Link, path: PathBuf, start: Start, home: Option<String>, on: Option<String>) {
+    let listed = link.listed();
     let outbox = link.carry(path, app.proxy());
-    outbox.send(ClientMessage::List);
+    if !listed {
+        outbox.send(ClientMessage::List);
+    }
     let drafts = state_directory().map_or_else(|_| Drafts::none(), |state| Drafts::in_state(&state));
     screen::build(app, start, home, on, drafts, unix_now, move |message| outbox.send(message));
 }
@@ -223,45 +253,16 @@ mod tests {
     }
 
     #[test]
-    fn the_command_line_may_name_the_agent_and_the_folder_and_the_folder_defaults_to_here() {
+    fn the_command_line_may_name_the_agent_and_the_folder_and_without_a_folder_asks_for_the_latest_project() {
         let here = std::env::current_dir().unwrap().into_os_string().into_string().unwrap();
 
-        assert_eq!(request(&[]), Ok(start(None, &here)));
+        assert_eq!(request(&[]), Ok(Some(Request::Home { agent: None })));
+        assert_eq!(request(&["--agent", "test"]), Ok(Some(Request::Home { agent: Some("test".to_owned()) })));
         assert_eq!(request(&["--agent", "test", "/"]), Ok(start(Some("test"), "/")));
         assert_eq!(request(&["src"]), Ok(start(None, &format!("{here}/src"))));
-        assert!(request(&["no such folder"]).is_err());
         assert_eq!(request(&["--help"]), Ok(None));
         assert!(request(&["--agent"]).is_err() && request(&["a", "b"]).is_err() && request(&["--model"]).is_err());
-    }
-
-    /// A folder is named with every link in its path resolved, as the daemon names a thread's folder, so that a new
-    /// thread shows the folder it has once it starts.
-    #[test]
-    fn the_folder_is_named_with_every_link_in_its_path_resolved() {
-        let directory = TestDirectory::new("folder");
-        let real = directory.0.join("real");
-        std::fs::create_dir_all(real.join("project")).unwrap();
-        std::os::unix::fs::symlink(&real, directory.0.join("link")).unwrap();
-        let resolved = std::fs::canonicalize(real.join("project")).unwrap().into_os_string().into_string().unwrap();
-
-        let through = directory.0.join("link/project").into_os_string().into_string().unwrap();
-
-        assert_eq!(request(&[&through]), Ok(start(None, &resolved)));
-    }
-
-    /// A folder that is not there, or a path that is not a folder, is refused on the command line, before anything
-    /// shows.
-    #[test]
-    fn a_path_that_is_missing_or_not_a_folder_is_refused_on_the_command_line() {
-        let directory = TestDirectory::new("file");
-        let file = directory.0.join("notes.txt");
-        std::fs::write(&file, "notes").unwrap();
-        let (file, missing) = (file.to_str().unwrap(), directory.0.join("missing"));
-
-        let refused = request(&[file]).unwrap_err();
-
-        assert!(refused.contains("not a folder"), "{refused}");
-        assert!(request(&[missing.to_str().unwrap()]).unwrap_err().contains("cannot find the folder"));
+        assert!(request(&["--on", "mini", "src"]).is_err());
     }
 
     /// An error may hold what came from outside, as a path or an argument does, which the terminal is shown as one

@@ -2,10 +2,10 @@ use nullcode_protocol::{
     Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
     Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, GitAct, GitAction, GitDone, GitStatus,
     Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, ModelOption, Models,
-    NewWorktree, OptionValue, Options, Question, Questions, Remembered, Removable, Reply, Request, RuntimeMode,
-    Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId,
-    TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, Window,
-    decode, encode,
+    NewWorktree, OptionValue, Options, Project, ProjectId, Question, Questions, Remembered, Removable, Reply, Request,
+    RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent,
+    TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used,
+    WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -92,6 +92,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         id: thread,
         started_by: Some(SendId::new().unwrap()),
         agent: "Test agent".to_owned(),
+        project: ProjectId(3),
         folder: "/home/someone/a \"quoted\" folder".to_owned(),
         items: [
             ItemKind::UserMessage,
@@ -304,14 +305,25 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         .map(|state| ThreadSummary { state, title: text.clone(), ..snapshot.summary() });
     let agents = vec!["claude".to_owned(), "test".to_owned()];
     let choosing = vec!["claude".to_owned()];
+    let folder = "/work/naïve".to_owned();
+    let project = Project { id: ProjectId(3), title: text.clone(), folder, added: Some(1), active: Some(u64::MAX) };
+    let projects = vec![project.clone()];
     let remembered = Remembered { model: selections.last().unwrap().model.clone(), options: BTreeMap::new() };
     let remembered = BTreeMap::from([(text.clone(), remembered)]);
-    round_trip(&DaemonMessage::List { agents, choosing, remembered: remembered.clone(), threads: summaries.to_vec() });
-    let (agents, choosing, threads) = (Vec::new(), Vec::new(), Vec::new());
-    round_trip(&DaemonMessage::List { agents, choosing, remembered: BTreeMap::new(), threads });
+    let threads = summaries.to_vec();
+    round_trip(&DaemonMessage::List { agents, choosing, remembered: remembered.clone(), projects, threads });
+    let (agents, choosing, projects, threads) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    round_trip(&DaemonMessage::List { agents, choosing, remembered: BTreeMap::new(), projects, threads });
     let remembered = Remembered { options: BTreeMap::from([(text.clone(), Options::new())]), ..Remembered::default() };
     round_trip(&DaemonMessage::Remembered { agent: text.clone(), remembered });
     round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });
+    round_trip(&ClientMessage::AddProject { folder: "~/work".to_owned() });
+    round_trip(&ClientMessage::RenameProject { project: project.id, title: text.clone() });
+    round_trip(&ClientMessage::RemoveProject { project: project.id });
+    round_trip(&DaemonMessage::Project { project: project.clone() });
+    round_trip(&DaemonMessage::ProjectListed { project: project.clone() });
+    round_trip(&DaemonMessage::ProjectUnlisted { project: project.id });
+    round_trip(&DaemonMessage::ProjectRemoved { project: project.id });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: false });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: true });
     round_trip(&DaemonMessage::Deleted { thread, not_removed: None });

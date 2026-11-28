@@ -364,6 +364,7 @@ mod tests {
         let agents = vec!["test".to_owned()];
         app.proxy()
             .send(DaemonMessage::List {
+                projects: Vec::new(),
                 remembered: Default::default(),
                 agents: agents.clone(),
                 choosing: agents,
@@ -396,7 +397,13 @@ mod tests {
         let remembered = Remembered { model: Some(model("first")), options: BTreeMap::new() };
         let remembered = BTreeMap::from([("test".to_owned(), remembered)]);
         app.proxy()
-            .send(DaemonMessage::List { agents: agents.clone(), choosing: agents, remembered, threads })
+            .send(DaemonMessage::List {
+                agents: agents.clone(),
+                choosing: agents,
+                remembered,
+                projects: Vec::new(),
+                threads,
+            })
             .unwrap();
         let before = runs_on(&settled(&app));
 

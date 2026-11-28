@@ -75,6 +75,14 @@
 //! going, comes after it in the list. How the list's messages and a thread's events interleave on one connection is
 //! not promised.
 //!
+//! The daemon's threads are kept in projects, each a [`Project`]: a folder the user added, which no other project
+//! has, under a title of the user's. Every thread belongs to one, [`Thread::project`], the project of the folder it
+//! was started in, or, for one an agent delegated a task to, its parent's. A [`ClientMessage::AddProject`] adds a
+//! folder as a project, or finds the project that has it, and a [`ClientMessage::RenameProject`] and a
+//! [`ClientMessage::RemoveProject`] rename and remove one; removing a project deletes its threads, as
+//! [`ClientMessage::Delete`] does each, and leaves its folder and every worktree as they are. The list of threads holds
+//! the projects too, a project with no threads among them, and tells of each that is added, renamed, or removed.
+//!
 //! A thread may have a terminal, which runs the user's shell on the daemon's machine, in the thread's folder, and goes
 //! on running whoever follows it. A [`ClientMessage::OpenTerminal`] follows it, or starts one if none runs, as the user
 //! asks, and a [`ClientMessage::FollowTerminal`] follows again one the client showed, and no other; the daemon answers
@@ -138,7 +146,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 28;
+pub const PROTOCOL_VERSION: u32 = 29;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +322,20 @@ pub enum ClientMessage {
     /// Says the room this connection has for the terminal of `thread` that it follows is now `size`, which the
     /// terminal is resized to if it takes this connection's room, and else once it does.
     ResizeTerminal { thread: ThreadId, size: TerminalSize },
+    /// Adds the folder at `folder` as a project, as the user typed it: `~` names the home directory of the daemon's
+    /// machine, and the path is otherwise absolute. A folder that is not there is made, with the folders above it, and
+    /// a path to anything but a folder is refused. A folder a project has already, with its links resolved, adds
+    /// nothing. The daemon answers with [`DaemonMessage::Project`], the project added or the one that had the folder,
+    /// or with [`DaemonMessage::Refused`].
+    AddProject { folder: String },
+    /// Renames the project `project` to `title`, without the spaces around it, which must hold something else. The
+    /// daemon answers with [`DaemonMessage::Project`], or with [`DaemonMessage::Refused`].
+    RenameProject { project: ProjectId, title: String },
+    /// Removes the project `project`: its threads are deleted, the newest first, each as [`ClientMessage::Delete`]
+    /// deletes one, leaving its worktree, and then the project; its folder, and everything on disk, is left as it is.
+    /// The daemon answers with [`DaemonMessage::ProjectRemoved`] once it is gone, or with [`DaemonMessage::Refused`],
+    /// when the threads deleted until then stay deleted.
+    RemoveProject { project: ProjectId },
 }
 
 /// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.
@@ -376,8 +398,8 @@ pub enum DaemonMessage {
     Opened {
         thread: Thread,
     },
-    /// A [`ClientMessage::Start`], [`ClientMessage::Open`], [`ClientMessage::List`], or [`ClientMessage::Delete`] the
-    /// daemon will not carry out, and why, in words for the user.
+    /// A [`ClientMessage::Start`], [`ClientMessage::Open`], [`ClientMessage::List`], [`ClientMessage::Delete`], or a
+    /// change to a project, the daemon will not carry out, and why, in words for the user.
     Refused {
         reason: String,
     },
@@ -389,15 +411,16 @@ pub enum DaemonMessage {
         thread: ThreadId,
         event: ThreadEvent,
     },
-    /// Every thread the daemon has, in increasing order of id, which replaces the client's list, and the names of the
-    /// agents it can start threads on, the first being the one a [`ClientMessage::Start`] that names none starts on,
-    /// and of those that take the user's choice of what they run on, with what it remembers of the user's choices on
-    /// each, by the agent's name, for those it remembers anything of. It answers a [`ClientMessage::List`], and may
-    /// come again at any time.
+    /// Every thread the daemon has, in increasing order of id, and every project, in increasing order of id, which
+    /// replace the client's list, and the names of the agents it can start threads on, the first being the one a
+    /// [`ClientMessage::Start`] that names none starts on, and of those that take the user's choice of what they run
+    /// on, with what it remembers of the user's choices on each, by the agent's name, for those it remembers anything
+    /// of. It answers a [`ClientMessage::List`], and may come again at any time.
     List {
         agents: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         choosing: Vec<String>,
+        projects: Vec<Project>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         remembered: BTreeMap<String, Remembered>,
         threads: Vec<ThreadSummary>,
@@ -411,6 +434,23 @@ pub enum DaemonMessage {
     /// A thread that started, or whose summary changed, which replaces any summary of it the client's list holds.
     Listed {
         thread: ThreadSummary,
+    },
+    /// A project added or renamed, which replaces any the client's list holds of the same id. A project is listed
+    /// before any thread of it is.
+    ProjectListed {
+        project: Project,
+    },
+    /// A project removed, which leaves the client's list once each of its threads has.
+    ProjectUnlisted {
+        project: ProjectId,
+    },
+    /// The project a [`ClientMessage::AddProject`] or a [`ClientMessage::RenameProject`] asked for, as it stands.
+    Project {
+        project: Project,
+    },
+    /// The project a [`ClientMessage::RemoveProject`] removed, with every thread of it.
+    ProjectRemoved {
+        project: ProjectId,
     },
     /// The models the user may choose for the agent named `agent`, as a [`ClientMessage::Models`] asked.
     Models {
@@ -553,10 +593,42 @@ pub struct Uncommitted {
     pub untracked: u64,
 }
 
+/// A folder the user added, under which its threads are kept and listed. No two projects of a daemon have one folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: ProjectId,
+    /// What the user calls it, at first the last name in its folder's path.
+    pub title: String,
+    /// The absolute path, on the daemon's machine, of its folder, with every link resolved.
+    pub folder: String,
+    /// When it was added, in milliseconds since the Unix epoch, if its record says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<u64>,
+    /// When it was last at work, as T3 Code counts a project's activity, in milliseconds since the Unix epoch: the
+    /// latest that a thread of it started or that the user sent a message to one, if either has happened since its
+    /// record began to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<u64>,
+}
+
+impl Project {
+    /// When it was last at work, or else when it was added, as T3 Code orders its projects by, if its record says.
+    pub fn activity(&self) -> Option<u64> {
+        self.active.or(self.added)
+    }
+}
+
+/// A project's number, which names it only within one daemon's state, and is never given to another there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProjectId(pub u64);
+
 /// A thread as a list shows it, kept by the daemon as the thread changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
     pub id: ThreadId,
+    /// As [`Thread::project`] gives it.
+    pub project: ProjectId,
     /// As [`Thread::started_by`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<SendId>,
@@ -817,6 +889,9 @@ pub struct Thread {
     pub started_by: Option<SendId>,
     /// The name the daemon knows the thread's agent by, which a [`ClientMessage::Start`] gave.
     pub agent: String,
+    /// The project the thread belongs to: the project of the folder it was started in, which a worktree the daemon
+    /// made for it was made from, or, for a thread an agent delegated a task to, its parent's.
+    pub project: ProjectId,
     /// The absolute path, on the daemon's machine, of the folder the agent works in.
     pub folder: String,
     /// The conversation, in the order its items started.
@@ -1305,6 +1380,7 @@ impl Thread {
             id,
             started_by: None,
             agent: agent.into(),
+            project: ProjectId::default(),
             folder: folder.into(),
             items: Vec::new(),
             waiting: Vec::new(),
@@ -1539,6 +1615,7 @@ impl Thread {
     pub fn summary(&self) -> ThreadSummary {
         ThreadSummary {
             id: self.id,
+            project: self.project,
             started_by: self.started_by,
             agent: self.agent.clone(),
             folder: self.folder.clone(),

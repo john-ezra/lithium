@@ -3,9 +3,9 @@ use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, T
 use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use nullcode_protocol::{
-    Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Question, Remembered, Reply,
-    Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
-    WaitingMessage,
+    Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Project, ProjectId, Question,
+    Remembered, Reply, Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId,
+    ThreadSummary, WaitingMessage,
 };
 use std::io;
 use std::path::Path;
@@ -22,13 +22,17 @@ const EVENT_BACKLOG: usize = 1024;
 /// before the thread's own clients hear of it.
 pub(crate) type Listing = broadcast::Sender<ListChange>;
 
-/// A change to the daemon's list of threads.
+/// A change to the daemon's list of threads and their projects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ListChange {
     /// A thread that started, or whose summary changed.
     Listed(ThreadSummary),
     /// A thread deleted, which nothing more comes of.
     Unlisted(ThreadId),
+    /// A project added or renamed.
+    Project(Project),
+    /// A project removed, once each of its threads was deleted.
+    ProjectGone(ProjectId),
     /// What is now remembered of the user's choices on the agent of this name.
     Remembered(String, Remembered),
 }
@@ -115,6 +119,11 @@ impl Thread {
     /// Every event that changes the thread from now on, or none once the thread is deleted.
     pub fn events(&self) -> Option<broadcast::Receiver<ThreadEvent>> {
         Some(self.record.lock().events.as_ref()?.subscribe())
+    }
+
+    /// The project the thread belongs to.
+    pub fn project(&self) -> ProjectId {
+        self.record.lock().thread.project
     }
 
     /// The absolute path of the folder the thread's agent works in.
@@ -2178,7 +2187,7 @@ mod tests {
     async fn a_message_handed_over_as_the_daemon_stopped_is_never_given_again_and_says_so() {
         let made = Worktree { path: "/".to_owned(), branch: "nullcode-1".to_owned(), repository: "/.git".to_owned() };
         let started_at = Some("0123456789abcdef0123456789abcdef01234567".to_owned());
-        for origin in [Origin::default(), Origin { worktree: Some(made), started_at }] {
+        for origin in [Origin::default(), Origin { worktree: Some(made), started_at, project: None }] {
             let worktree = origin.worktree.as_ref();
             let directory = TestDirectory::new();
             let store = Store::open(&directory.0).unwrap();

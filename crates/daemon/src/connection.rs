@@ -81,9 +81,9 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
     // client's next lines wait, so that every answer still comes in the order asked, and what it follows still
     // reaches it.
     let mut starting: Option<Starting> = None;
-    // A deletion, which runs on its own as a start does, and holds the client's next lines as one does, until its
-    // answer is written.
-    let mut deleting: Option<JoinHandle<DaemonMessage>> = None;
+    // A deletion, or a change to a project, which runs on its own as a start does, and holds the client's next lines
+    // as one does, until its answer is written.
+    let mut acting: Option<JoinHandle<DaemonMessage>> = None;
     // A start whose answer is to come later, from the follower of its thread among the thread's events, or from the
     // start carried out afresh, which holds the client's next lines as a start under way does, until its answer is
     // written or it comes back unanswered.
@@ -104,14 +104,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                 answering = None;
                 starting = Some(Starting::carried_out(daemon, start));
             }
-            deleted = async { deleting.as_mut().expect("polled only while a deletion is under way").await },
-                if deleting.is_some() =>
+            acted = async { acting.as_mut().expect("polled only while one is under way").await },
+                if acting.is_some() =>
             {
-                deleting = None;
-                let failed = || DaemonMessage::Refused { reason: "the daemon failed in deleting the thread".to_owned() };
-                writer.send(&deleted.unwrap_or_else(|_| failed())).await?;
+                acting = None;
+                let failed = || DaemonMessage::Refused { reason: "the daemon failed in carrying it out".to_owned() };
+                writer.send(&acted.unwrap_or_else(|_| failed())).await?;
             }
-            line = lines.next_line(), if starting.is_none() && deleting.is_none() && answering.is_none() => {
+            line = lines.next_line(), if starting.is_none() && acting.is_none() && answering.is_none() => {
                 let Some(line) = line? else {
                     return Ok(());
                 };
@@ -128,13 +128,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             DaemonMessage::Refused { reason: "this connection already follows the list".to_owned() }
                         } else {
                             listing = true;
-                            let (threads, changes) = daemon.list();
+                            let (threads, changes, projects) = daemon.list();
                             followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
                             daemon.read_heads();
                             DaemonMessage::List {
                                 agents: daemon.agents(),
                                 choosing: daemon.choosing(),
                                 remembered: daemon.remembered(),
+                                projects,
                                 threads,
                             }
                         };
@@ -149,6 +150,10 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             // One sent again carries what it carried before, and changes nothing remembered.
                             if let (Ok(_), Some(selection)) = (&sent, &selection) {
                                 daemon.remember(&thread.runs_on().0, selection);
+                            }
+                            // What the user writes is what T3 Code counts as a project's activity.
+                            if sent.is_ok() {
+                                daemon.touch(thread.project());
                             }
                             sent
                         });
@@ -203,9 +208,31 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                     }
                     ClientMessage::Delete { thread, remove_worktree } => {
                         let daemon = daemon.clone();
-                        deleting = Some(tokio::spawn(async move {
+                        acting = Some(tokio::spawn(async move {
                             match daemon.delete(thread, remove_worktree).await {
                                 Ok(not_removed) => DaemonMessage::Deleted { thread, not_removed },
+                                Err(reason) => DaemonMessage::Refused { reason },
+                            }
+                        }));
+                        continue;
+                    }
+                    ClientMessage::AddProject { folder } => {
+                        let daemon = daemon.clone();
+                        acting = Some(tokio::spawn(async move { project_answer(daemon.add_project(folder).await) }));
+                        continue;
+                    }
+                    ClientMessage::RenameProject { project, title } => {
+                        let daemon = daemon.clone();
+                        acting = Some(tokio::spawn(async move {
+                            project_answer(daemon.rename_project(project, title).await)
+                        }));
+                        continue;
+                    }
+                    ClientMessage::RemoveProject { project } => {
+                        let daemon = daemon.clone();
+                        acting = Some(tokio::spawn(async move {
+                            match daemon.remove_project(project).await {
+                                Ok(()) => DaemonMessage::ProjectRemoved { project },
                                 Err(reason) => DaemonMessage::Refused { reason },
                             }
                         }));
@@ -374,6 +401,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
             }
             Some(_) = reading.join_next(), if !reading.is_empty() => {}
         }
+    }
+}
+
+/// The answer to a change to a project that came to `done`.
+fn project_answer(done: Result<nullcode_protocol::Project, String>) -> DaemonMessage {
+    match done {
+        Ok(project) => DaemonMessage::Project { project },
+        Err(reason) => DaemonMessage::Refused { reason },
     }
 }
 
@@ -689,12 +724,14 @@ async fn follow_list(
         let message = match changes.recv().await {
             Ok(ListChange::Listed(thread)) => DaemonMessage::Listed { thread },
             Ok(ListChange::Unlisted(thread)) => DaemonMessage::Unlisted { thread },
+            Ok(ListChange::Project(project)) => DaemonMessage::ProjectListed { project },
+            Ok(ListChange::ProjectGone(project)) => DaemonMessage::ProjectUnlisted { project },
             Ok(ListChange::Remembered(agent, remembered)) => DaemonMessage::Remembered { agent, remembered },
             Err(RecvError::Lagged(_)) => {
-                let threads;
-                (threads, changes) = daemon.list();
+                let (threads, projects);
+                (threads, changes, projects) = daemon.list();
                 let (agents, choosing, remembered) = (daemon.agents(), daemon.choosing(), daemon.remembered());
-                DaemonMessage::List { agents, choosing, remembered, threads }
+                DaemonMessage::List { agents, choosing, remembered, projects, threads }
             }
             Err(RecvError::Closed) => return None,
         };
