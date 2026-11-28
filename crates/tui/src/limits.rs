@@ -205,7 +205,7 @@ fn length(minutes: u32) -> String {
 
 /// `seconds` in one unit, rounded down: in days from two days, in hours from two hours, and else in minutes, at least
 /// one.
-fn duration(seconds: u64) -> String {
+pub(crate) fn duration(seconds: u64) -> String {
     match (seconds / 86_400, seconds / 3600, seconds / 60) {
         (days, ..) if days >= 2 => format!("{days}d"),
         (_, hours, _) if hours >= 2 => format!("{hours}h"),

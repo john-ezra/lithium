@@ -1,6 +1,7 @@
 //! Claude's commands and skills, as the Agent SDK lists them, and a message that names skills, as T3 Code hands it to
 //! Claude: Claude Code runs a skill only where `/` and its name start a block of the message's text.
 
+use crate::agent;
 use nullcode_protocol::{Command, CommandList, Skill};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -9,11 +10,9 @@ use std::collections::HashSet;
 pub const COMMAND_FIELDS: [&str; 3] = ["name", "description", "argumentHint"];
 pub const SKILL_FIELDS: [&str; 2] = ["name", "description"];
 
-/// T3 Code's own words for Claude Code's `/compact`, which it offers first, whatever Claude says of it.
-const COMPACT: &str = "Summarize the conversation and reduce context usage";
-
-/// The commands and skills the SDK listed, `commands` and `skills` being its answers, or why there are none. A
-/// command or skill without a name is passed over, and each name is taken once, the first time, ignoring case.
+/// The commands and skills the SDK listed, `commands` and `skills` being its answers, or why there are none, with
+/// `/compact` first, whatever Claude says of it. A command or skill without a name is passed over, and each name is
+/// taken once, the first time, ignoring case.
 pub fn listed(commands: Option<Value>, skills: Option<Value>) -> CommandList {
     let Some(Value::Array(commands)) = commands else {
         return CommandList::Unavailable { reason: "Claude did not say which commands it offers.".to_owned() };
@@ -21,7 +20,7 @@ pub fn listed(commands: Option<Value>, skills: Option<Value>) -> CommandList {
     let text = |value: &Value, field: &str| {
         value.get(field).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
     };
-    let compact = Command { name: "compact".to_owned(), description: Some(COMPACT.to_owned()), hint: None };
+    let compact = agent::compact();
     let mut named = HashSet::from([compact.name.clone()]);
     let commands = commands.iter().filter_map(|command| {
         let name = text(command, "name")?;

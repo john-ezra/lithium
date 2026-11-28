@@ -7,6 +7,7 @@ use crate::head::Heads;
 use crate::machines::Machines;
 use crate::projects::{Projects, home_of, no_such_project};
 use crate::remembered::{DefaultMode, Remembering};
+use crate::search::{Found, Searching};
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
@@ -576,6 +577,11 @@ impl Daemon {
         Some(async move { git.action_status(Path::new(&folder)).await })
     }
 
+    /// The `git` the daemon runs, which runs the user's own programs for a thread too, as `gh`.
+    pub(crate) fn git(&self) -> &Git {
+        &self.git
+    }
+
     /// What a Git action of the thread `id` is carried out with, if there is such a thread.
     pub(crate) fn acting(&self, id: ThreadId) -> Option<Acting> {
         let threads = self.lock();
@@ -648,6 +654,26 @@ impl Daemon {
                 return (Vec::new(), false);
             }
             files::find(&git, &folder, &query).await
+        }
+    }
+
+    /// The threads that match `query`, as [`crate::search`] finds them.
+    pub(crate) fn search(&self, query: String) -> impl Future<Output = Found> + Send + 'static {
+        let mut threads: Vec<(ThreadId, Arc<Thread>)> =
+            self.lock().iter().map(|(id, served)| (*id, served.thread.clone())).collect();
+        threads.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(id.0));
+        let (projects, ()) = self.projects.listed(|| ());
+        let titles: HashMap<ProjectId, String> =
+            projects.into_iter().map(|project| (project.id, project.title)).collect();
+        async move {
+            let searched = tokio::task::spawn_blocking(move || {
+                let mut searching = Searching::new(&query);
+                for (_, thread) in &threads {
+                    thread.read(|snapshot| searching.read(snapshot, titles.get(&snapshot.project).map(String::as_str)));
+                }
+                searching.found()
+            });
+            searched.await.unwrap_or_default()
         }
     }
 

@@ -32,6 +32,7 @@ pub(super) const TOOL: Tool = Tool {
         })
     },
     read_only: false,
+    open_world: false,
     call: send,
 };
 

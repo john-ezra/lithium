@@ -188,7 +188,7 @@ impl Projects {
 }
 
 /// The time, in milliseconds since the Unix epoch, by the machine's clock.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
