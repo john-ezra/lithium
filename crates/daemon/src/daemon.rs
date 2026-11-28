@@ -457,10 +457,9 @@ impl Daemon {
     }
 
     /// Takes it that the project `id` is at work now, as T3 Code counts a project's activity, which its record then
-    /// keeps, without waiting for the disk.
+    /// keeps. Written in place, as what is remembered is, so that nothing writes the state after its caller is done.
     pub(crate) fn touch(&self, id: ProjectId) {
-        let projects = self.projects.clone();
-        drop(tokio::task::spawn_blocking(move || projects.touch(id)));
+        self.projects.touch(id);
     }
 
     /// Adds the folder at `folder`, as the user typed it, as a project, as [`ClientMessage::AddProject`] says, or
