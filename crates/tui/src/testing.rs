@@ -25,8 +25,8 @@ pub(crate) fn unnamed_id() -> SendId {
 /// names.
 pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
     let unnamed = |message: &ClientMessage| match message.clone() {
-        ClientMessage::Send { thread, text, selection, steer, .. } => {
-            ClientMessage::Send { thread, text, send_id: unnamed_id(), selection, steer }
+        ClientMessage::Send { thread, text, selection, steer, attachments, .. } => {
+            ClientMessage::Send { thread, text, send_id: unnamed_id(), selection, steer, attachments }
         }
         ClientMessage::Start { agent, folder, worktree, .. } => {
             ClientMessage::Start { agent, folder, worktree, send_id: unnamed_id() }
@@ -38,14 +38,21 @@ pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
 
 /// The message `text` for the thread `thread`, as [`unnamed`] has it.
 pub(crate) fn message(thread: ThreadId, text: &str) -> ClientMessage {
-    ClientMessage::Send { steer: None, thread, text: text.to_owned(), send_id: unnamed_id(), selection: None }
+    ClientMessage::Send {
+        steer: None,
+        thread,
+        text: text.to_owned(),
+        send_id: unnamed_id(),
+        selection: None,
+        attachments: Vec::new(),
+    }
 }
 
 /// The message `text` for the thread `thread`, as [`unnamed`] has it, sent while the turn `turn` opened runs, into
 /// that turn.
 pub(crate) fn message_into(thread: ThreadId, text: &str, turn: ItemId) -> ClientMessage {
     let (text, send_id, steer) = (text.to_owned(), unnamed_id(), Some(turn));
-    ClientMessage::Send { thread, text, send_id, selection: None, steer }
+    ClientMessage::Send { thread, text, send_id, selection: None, steer, attachments: Vec::new() }
 }
 
 /// A screen for a thread that already holds one exchange, and the messages it hands to the daemon.
@@ -185,7 +192,13 @@ pub(crate) fn event(event: ThreadEvent) -> DaemonMessage {
 }
 
 pub(crate) fn waiting(id: u64, text: &str) -> DaemonMessage {
-    event(ThreadEvent::MessageWaiting { item: ItemId(id), text: text.to_owned(), send_id: None, selection: None })
+    event(ThreadEvent::MessageWaiting {
+        item: ItemId(id),
+        text: text.to_owned(),
+        send_id: None,
+        selection: None,
+        attachments: Vec::new(),
+    })
 }
 
 pub(crate) fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {

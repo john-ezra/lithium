@@ -2,6 +2,7 @@
 //! JSON. Everything Null Code decides about Claude is decided here: the options the adapter hands the SDK, and
 //! what each SDK message means for the conversation.
 
+mod attach;
 mod commands;
 mod options;
 mod translate;
@@ -11,6 +12,7 @@ pub use translate::takes_up;
 use crate::agent::{
     Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
+use crate::attachments;
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
 use crate::tools::{Bridge, Issued, Server};
@@ -335,6 +337,7 @@ impl Claude {
             kept: None,
             handed: None,
             not_bypassing: false,
+            sent: 0,
         }
     }
 }
@@ -366,6 +369,9 @@ pub struct ClaudeAgent {
     handed: Option<String>,
     /// Whether the thread has said that Claude Code would not bypass permissions, which it says once.
     not_bypassing: bool,
+    /// How much of the session's requests, in bytes, the messages the daemon has sent take, by which an image
+    /// attached is handed to Claude inline only while the requests have room for it. Counted while the daemon runs.
+    sent: u64,
 }
 
 /// An adapter kept from the last turn, with what it wrote that is still to be read, which goes with it.
@@ -524,10 +530,11 @@ impl Kept {
     }
 
     /// The next line: one held, or else the adapter's next, having passed on meanwhile what the user does: an
-    /// interrupt, and the user's answers to what Claude `asked`, by the item that asks each.
-    async fn line(&mut self, turn: &mut Turn, asked: &mut HashMap<ItemId, Asked>) -> io::Result<Option<String>> {
+    /// interrupt, and the user's answers to what Claude has asked in the turn `reading` reads, by the item that asks
+    /// each; or else a message the user sends into the turn.
+    async fn line(&mut self, turn: &mut Turn, reading: &mut Reading) -> Next {
         if let Some(line) = self.held.pop_front() {
-            return Ok(Some(line));
+            return Next::Line(line);
         }
         loop {
             let line = tokio::select! {
@@ -535,9 +542,17 @@ impl Kept {
                 action = turn.from_user() => {
                     // The thread hands on an answer only for a request, and replies only for questions.
                     let line = match action {
-                        FromUser::Interrupt => json!({"type": "interrupt"}),
+                        FromUser::Interrupt => {
+                            self.adapter.send(&json!({"type": "interrupt"}));
+                            if reading.translator.interrupt() {
+                                return Next::Interrupted;
+                            }
+                            continue;
+                        }
+                        FromUser::Steer(message) => return Next::Steer(message),
                         FromUser::Answer { request, answer } => {
-                            let Some(Asked { request: id, input, for_session, .. }) = asked.remove(&request) else {
+                            let Some(Asked { request: id, input, for_session, .. }) = reading.asked.remove(&request)
+                            else {
                                 continue;
                             };
                             match (answer, for_session) {
@@ -548,20 +563,20 @@ impl Kept {
                             }
                         }
                         FromUser::Reply { questions, replies } => {
-                            let Some(Asked { request: id, input, .. }) = asked.remove(&questions) else {
+                            let Some(Asked { request: id, input, .. }) = reading.asked.remove(&questions) else {
                                 continue;
                             };
                             allowing(id, translate::replied(input, &replies))
                         }
-                        // Not yet sent into Claude's turn, which T3 Code does by a priority in Claude Code's queue
-                        // that this daemon does not yet follow, so the message waits for a turn of its own.
-                        FromUser::Steer(_) => continue,
                     };
                     self.adapter.send(&line);
                     continue;
                 }
             };
-            return line;
+            return match line {
+                Ok(Some(line)) => Next::Line(line),
+                Ok(None) | Err(_) => Next::Ended,
+            };
         }
     }
 
@@ -579,6 +594,21 @@ struct Reading {
     items: HashMap<Key, OpenItem>,
     /// What the user has yet to answer, by the item that asks it.
     asked: HashMap<ItemId, Asked>,
+    /// The text of each message sent into the turn, by the identifier it was sent with.
+    steers: HashMap<String, String>,
+}
+
+/// What comes next for a turn, as [`Kept::line`] says.
+enum Next {
+    /// A line held for the turn, or the adapter's next.
+    Line(String),
+    /// The adapter's output has ended.
+    Ended,
+    /// The user interrupted the turn once Claude had ended it but for a message sent into it, so nothing more of it
+    /// comes.
+    Interrupted,
+    /// The user sends the waiting message of this id into the turn.
+    Steer(ItemId),
 }
 
 /// Where a line leaves the turn that read it.
@@ -604,6 +634,21 @@ fn message_uuid(thread: ThreadId, message: ItemId) -> String {
         | message & 0x3fff_ffff_ffff_ffff;
     let hex = format!("{uuid:032x}");
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
+/// The user message whose content is `content`, sent with the identifier `uuid`, by which Claude names it.
+fn user_message(content: Value, uuid: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": null, "uuid": uuid})
+}
+
+/// What a turn says, as T3 Code says it, of the message `text` sent into it that Claude had not said it took up when
+/// the turn ended: by the user's interrupt, after which the adapter is let go so that Claude never answers it, or
+/// as the adapter stopped.
+fn unread(text: &str) -> String {
+    format!(
+        "Claude did not confirm reading the message sent into this turn before the turn ended, so it may not have read \
+         it. Send it again if needed: \"{text}\""
+    )
 }
 
 /// How a turn Claude starts by itself opens, when Claude has said nothing of why.
@@ -669,10 +714,8 @@ impl ClaudeAgent {
     /// The message is written once, whichever it is. The turn fails, and the adapter is kept, where Claude Code would
     /// not change to the model chosen, or where a new adapter would end what Claude runs in the background.
     async fn deliver(&mut self, turn: &mut Turn, prompt: &str, uuid: &str) -> Result<Kept, TurnFailed> {
-        let message = |content: Value| {
-            json!({"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": null,
-                "uuid": uuid})
-        };
+        let message = |content: Value| user_message(content, uuid);
+        let prompt = &attachments::with_paths(prompt, turn.attachments());
         let on = On::of(turn.selection());
         if let Some(mut kept) = self.kept.take()
             && kept.caught_up().await
@@ -686,7 +729,15 @@ impl ClaudeAgent {
                 && let Some(model) = kept.set_model(&on.model).await
                 && let Some(flags) = kept.set_flags(&on).await
             {
-                let message = message(kept.content(prompt).await);
+                let content = kept.content(prompt).await;
+                let content = match attach::content(content, turn.attachments(), &mut self.sent).await {
+                    Ok(content) => content,
+                    Err(failed) => {
+                        self.kept = Some(kept);
+                        return Err(TurnFailed(failed));
+                    }
+                };
+                let message = message(content);
                 let handing = match (model, flags) {
                     (true, true) => turn.handing_over(),
                     (false, _) => Err(TurnFailed(MODEL_REFUSED.to_owned())),
@@ -708,7 +759,8 @@ impl ClaudeAgent {
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&self.options(&on, tools.as_ref()));
         let mut kept = Kept::new(adapter, on);
-        let message = message(kept.content(prompt).await);
+        let content = kept.content(prompt).await;
+        let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
         turn.handing_over()?;
         kept.adapter.send(&message);
         match kept.adapter.write_out().await {
@@ -733,13 +785,19 @@ impl ClaudeAgent {
             translator: Translator::answering(answering.clone()),
             items: HashMap::new(),
             asked: HashMap::new(),
+            steers: HashMap::new(),
         };
         // The message, until Claude takes it up, and the lines of a turn Claude has begun meanwhile, until one says
         // whose it is.
         let (mut taking, mut begun) = (answering.clone(), None::<Vec<String>>);
         loop {
-            let (lines, ended) = match kept.line(turn, &mut reading.asked).await {
-                Ok(Some(line)) => match (&taking, &self.handed) {
+            let (lines, ended) = match kept.line(turn, &mut reading).await {
+                Next::Interrupted => return self.ended(kept, reading, turn, Ok(())),
+                Next::Steer(message) => {
+                    self.steer(&mut kept, &mut reading, turn, message).await;
+                    continue;
+                }
+                Next::Line(line) => match (&taking, &self.handed) {
                     (Some(message), _) => match translate::taking(&line, message, begun.is_some()) {
                         Taking::Begun => {
                             begun = Some(vec![line]);
@@ -783,25 +841,74 @@ impl ClaudeAgent {
                 },
                 // What a turn not yet known to be the message's began with is the message's to hear as the adapter
                 // stops, whoever's the turn was.
-                Ok(None) | Err(_) => (begun.take().unwrap_or_default(), true),
+                Next::Ended => (begun.take().unwrap_or_default(), true),
             };
             for line in lines {
                 match self.read(&mut reading, &mut kept, turn, &line).await {
                     Read::On => {}
-                    Read::Ended(outcome) => {
-                        deny_open(&mut kept.adapter, reading.asked);
-                        self.kept = Some(kept);
-                        return outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)));
-                    }
+                    Read::Ended(outcome) => return self.ended(kept, reading, turn, outcome),
                     Read::AdapterFailed(reason) => {
+                        say_unread(turn, &reading);
                         return Err(Unfinished::stopped(kept.adapter.stopped(Some(reason)).await, &reading.translator));
                     }
                 }
             }
             if ended {
+                say_unread(turn, &reading);
                 return Err(Unfinished::stopped(kept.adapter.stopped(None).await, &reading.translator));
             }
         }
+    }
+
+    /// Gives Claude the waiting message `message`, which the user sends into the turn `reading` reads, once the thread
+    /// has recorded it as the turn's, as T3 Code steers one: built as the message that opens a turn is, with the files
+    /// attached to it, and the priority `next`, for Claude Code to take up at its next chance, ahead of what waits in
+    /// its queue. A skill it names is not run, since only the adapter can say which skills Claude has, and it answers
+    /// that only between turns.
+    async fn steer(&mut self, kept: &mut Kept, reading: &mut Reading, turn: &mut Turn, message: ItemId) {
+        let Some(steer) = turn.steer(message) else { return };
+        let attached = turn.attached(&steer.attachments);
+        let text = attachments::with_paths(&steer.text, &attached);
+        let content = match attach::content(json!(text), &attached, &mut self.sent).await {
+            Ok(content) => content,
+            // The message is the turn's now, so it goes, pointing Claude to every file.
+            Err(_) => {
+                eprintln!("nullcoded: steered Claude without an image inline, which Claude does not take");
+                json!(text)
+            }
+        };
+        let uuid = message_uuid(turn.thread(), message);
+        reading.translator.steer(uuid.clone());
+        reading.steers.insert(uuid.clone(), steer.text);
+        let mut line = user_message(content, &uuid);
+        line["priority"] = json!("next");
+        kept.adapter.send(&line);
+    }
+
+    /// Ends the turn `reading` has read as Claude ended it, with `outcome`, keeping `kept` for the next turn; unless the
+    /// user interrupted the turn while a message sent into it was unread, which Claude Code would answer next, as it
+    /// keeps what waits in its queue through an interrupt: the turn says so, and the adapter is let go, as T3 Code lets
+    /// Claude go whenever the user stops a turn.
+    fn ended(
+        &mut self,
+        mut kept: Kept,
+        reading: Reading,
+        turn: &mut Turn,
+        outcome: Result<(), String>,
+    ) -> Result<(), Unfinished> {
+        let unread = reading.translator.interrupted() && !reading.translator.unread().is_empty();
+        if unread {
+            say_unread(turn, &reading);
+        }
+        deny_open(&mut kept.adapter, reading.asked);
+        if unread {
+            eprintln!(
+                "nullcoded: let go of Claude's adapter, which holds unread a message sent into a turn the user interrupted"
+            );
+        } else {
+            self.kept = Some(kept);
+        }
+        outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)))
     }
 
     /// Reports what `line`, which `kept` wrote, says of the turn `reading` has read so far.
@@ -911,6 +1018,15 @@ fn deny_open(adapter: &mut Adapter, asked: HashMap<ItemId, Asked>) {
             eprintln!("nullcoded: denied a permission request still open when Claude's turn ended");
         }
         adapter.send(&asked.unaskable());
+    }
+}
+
+/// Says in the turn `reading` has read, of each message sent into it that Claude has yet to take up, that Claude may
+/// not have read it.
+fn say_unread(turn: &mut Turn, reading: &Reading) {
+    for text in reading.translator.unread().iter().filter_map(|message| reading.steers.get(message)) {
+        let notice = turn.start_item(ItemKind::Notice, &unread(text));
+        turn.complete(notice);
     }
 }
 

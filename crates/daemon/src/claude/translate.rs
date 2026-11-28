@@ -351,6 +351,25 @@ pub fn takes_up(line: &str, message: &str) -> bool {
     whose(line, Some(&[message.to_owned()])) == Whose::This
 }
 
+/// What `line` says of messages sent with identifiers: those it says Claude has taken up, and the one, if any, Claude
+/// Code dropped from its queue unread. A line of a message's way through the queue says that Claude starts it, or that
+/// Claude Code cancelled, discarded, or refused it; its word that a message is completed says nothing, as T3 Code
+/// reads it, since Claude Code says so of one it never started. Any other line has taken up those it names.
+fn steering(line: &str) -> (Vec<String>, Option<String>) {
+    let (Ok(Kind { kind, state, .. }), Ok(names)) = (serde_json::from_str(line), decode::<Names>(line)) else {
+        return (Vec::new(), None);
+    };
+    let Names { user_message_uuid, user_message_uuids, command_uuid } = names;
+    if kind != "command_lifecycle" {
+        return (user_message_uuids.into_iter().flatten().chain(user_message_uuid).collect(), None);
+    }
+    match (command_uuid, state.as_deref()) {
+        (Some(message), Some("started")) => (vec![message], None),
+        (Some(message), Some("cancelled" | "discarded" | "refused")) => (Vec::new(), Some(message)),
+        _ => (Vec::new(), None),
+    }
+}
+
 /// A stream event's kind.
 #[derive(Deserialize)]
 struct EventKind {
@@ -413,12 +432,28 @@ const QUESTION_TOOL: &str = "AskUserQuestion";
 /// The tool Claude asks to leave plan mode with, proposing its plan.
 const PLAN_EXIT_TOOL: &str = "ExitPlanMode";
 
+/// What the turn says of a message sent into it that Claude Code dropped from its queue unread.
+const DROPPED: &str =
+    "Claude did not take the message sent into this turn, so it has not read it. Send it again to have it answered.";
+
 /// The translation of one turn: feed it each line the adapter writes, in order.
 #[derive(Default)]
 pub struct Translator {
     /// The identifiers of the messages the turn answers, once known: the user's message's, or, for a turn Claude
     /// started by itself, those its first line naming any names, as a turn it re-runs does.
     answers: Option<Vec<String>>,
+    /// The identifiers of the messages sent into the turn to steer it, which it answers too, as [`Self::steer`] says.
+    steers: Vec<String>,
+    /// Those of `steers` Claude has yet to take up.
+    unread: Vec<String>,
+    /// Whether a message has been sent into the turn since a result last ended a stretch of it, so that a result that
+    /// says Claude Code broke off what it was doing is its taking that message up, and no end.
+    steered: bool,
+    /// Whether Claude has ended the turn well while a message sent into it was unread, which it then answers as a
+    /// turn of its own that comes next: the turn goes on until then, or ends here if Claude drops that message.
+    held: bool,
+    /// Whether the user has interrupted the turn, which then ends at Claude's next result, whatever it says.
+    interrupted: bool,
     /// The last failure Claude Code reported in a result that names no message, since the last line that named the
     /// turn.
     nameless_failure: Option<NamelessFailure>,
@@ -550,6 +585,76 @@ impl Translator {
         self.nameless_failure.as_ref()
     }
 
+    /// Counts the message sent into the turn with the identifier `message`, as T3 Code steers one, among those the
+    /// turn answers: every line that names it is the turn's, and its result may end the turn. Until a line says Claude
+    /// has taken it up, a result that ends the turn well is held, since Claude answers such a message in a turn of its
+    /// own that comes next, which is this one's still.
+    pub fn steer(&mut self, message: String) {
+        self.steers.push(message.clone());
+        self.unread.push(message);
+        self.steered = true;
+    }
+
+    /// The identifiers of the messages sent into the turn that Claude has yet to take up.
+    pub fn unread(&self) -> &[String] {
+        &self.unread
+    }
+
+    /// Whether the user has interrupted the turn.
+    pub fn interrupted(&self) -> bool {
+        self.interrupted
+    }
+
+    /// Hears that the user interrupted the turn, and says whether it ends now: Claude has ended it but for a message
+    /// sent into it, so nothing more of it comes.
+    pub fn interrupt(&mut self) -> bool {
+        self.interrupted = true;
+        std::mem::take(&mut self.held)
+    }
+
+    /// The identifiers of the messages the turn answers so far, steers among them, or `None` for a turn Claude started
+    /// by itself that has yet to name any and has had none sent into it.
+    fn answered(&self) -> Option<Vec<String>> {
+        if self.answers.is_none() && self.steers.is_empty() {
+            return None;
+        }
+        Some(self.answers.iter().flatten().chain(&self.steers).cloned().collect())
+    }
+
+    /// Hears what `line` says of the messages sent into the turn that Claude has yet to take up: those it names Claude
+    /// has taken up, and one Claude Code drops from its queue is said, in the turn, not to have been read. Once the
+    /// last is dropped, a result held for it ends the turn.
+    fn hear_steers(&mut self, line: &str, steps: &mut Vec<Step>) {
+        if self.unread.is_empty() {
+            return;
+        }
+        let (taken, dropped) = steering(line);
+        let before = self.unread.len();
+        self.unread.retain(|message| !taken.contains(message));
+        if self.unread.len() < before {
+            self.held = false;
+        }
+        let Some(at) = dropped.and_then(|dropped| self.unread.iter().position(|message| *message == dropped)) else {
+            return;
+        };
+        self.unread.remove(at);
+        let key = self.keys.next();
+        steps.extend([Step::Start { key, kind: ItemKind::Notice, text: DROPPED.to_owned() }, Step::Complete { key }]);
+        if self.unread.is_empty() && std::mem::take(&mut self.held) {
+            steps.push(Step::TurnEnded(Ok(())));
+        }
+    }
+
+    /// Ends as cut off what the stream has shown of the message streaming now, which Claude Code broke off.
+    fn cut_off(&mut self, steps: &mut Vec<Step>) {
+        for block in self.streaming.iter_mut().flat_map(|streaming| streaming.blocks.values_mut()) {
+            if let (Some(key), false) = (block.item, block.ended) {
+                steps.push(Step::Fail { key });
+            }
+            block.ended = true;
+        }
+    }
+
     /// The steps `line` calls for. A line that is not a message the translation knows is an error, and the turn
     /// goes on without it.
     pub fn read(&mut self, line: &str) -> Result<Vec<Step>, DecodeError> {
@@ -558,7 +663,8 @@ impl Translator {
             Ok(message) => message,
             Err(error) => return unreadable_request(line).map(|step| vec![step]).ok_or(error),
         };
-        let unnamed = match whose(line, self.answers.as_deref()) {
+        self.hear_steers(line, &mut steps);
+        let unnamed = match whose(line, self.answered().as_deref()) {
             Whose::Unnamed => true,
             // A turn Claude started by itself answers the messages its first line naming any names.
             Whose::Another(answers) if self.answers.is_none() => {
@@ -630,7 +736,7 @@ impl Translator {
             }
             // A result that names no message ends no turn that answers one: it may be Claude Code's account of its
             // own failure, which is why the turn failed should the adapter stop before the turn's own result.
-            Message::Result { subtype, is_error, result, errors, startup_failure_reason }
+            Message::Result { subtype, is_error, result, errors, startup_failure_reason, .. }
                 if unnamed && self.answers.is_some() =>
             {
                 if let Err(reason) = outcome(&subtype, is_error, result, errors) {
@@ -638,8 +744,25 @@ impl Translator {
                     self.nameless_failure = Some(NamelessFailure { reason, refused });
                 }
             }
+            // Claude Code breaks off its reply or its calls to take up a message sent into the turn, which it then
+            // answers in the same turn, as T3 Code reads it.
+            Message::Result { terminal_reason: Some(reason), .. }
+                if self.steered
+                    && !self.interrupted
+                    && (reason == "aborted_streaming" || reason == "aborted_tools") =>
+            {
+                if reason == "aborted_streaming" {
+                    self.cut_off(&mut steps);
+                }
+            }
             Message::Result { subtype, is_error, result, errors, .. } => {
-                steps.push(Step::TurnEnded(outcome(&subtype, is_error, result, errors)));
+                self.steered = false;
+                let outcome = outcome(&subtype, is_error, result, errors);
+                // A result that names no message cannot say the message sent into the turn will be answered next.
+                match outcome.is_ok() && !self.interrupted && !self.unread.is_empty() && !unnamed {
+                    true => self.held = true,
+                    false => steps.push(Step::TurnEnded(outcome)),
+                }
             }
             Message::PermissionRequest { id, tool_name, input, .. } if tool_name == QUESTION_TOOL => {
                 let input = input.into_value();
@@ -864,6 +987,9 @@ enum Message {
         /// Why Claude Code refused to start, on the result it writes before it exits for that.
         #[serde(default, deserialize_with = "lenient")]
         startup_failure_reason: Option<String>,
+        /// Why the stretch of the turn the result ends ended, as Claude Code says.
+        #[serde(default, deserialize_with = "lenient")]
+        terminal_reason: Option<String>,
     },
     /// The adapter's own lines, not the SDK's.
     AdapterError {

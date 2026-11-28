@@ -83,6 +83,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store};
     use crate::test_agent::TestAgent;
+    use crate::thread::Sent;
     use nullcode_protocol::SendId;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -120,7 +121,7 @@ mod tests {
         }
 
         for text in ["One", "Two", "Three"] {
-            thread.send(text.to_owned(), SendId::new().unwrap(), None, None).unwrap();
+            thread.send(Sent::typed(text.to_owned())).unwrap();
             while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
             heads.read();
         }

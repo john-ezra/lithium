@@ -398,6 +398,7 @@ impl Daemon {
             text: prompt,
             send_id: Some(message),
             selection: task.selection.clone(),
+            attachments: Vec::new(),
         };
         let from = DelegatedFrom { thread: parent.id(), task: task.id, title: task.title.clone() };
         let (store, id, name) = (self.store.clone(), task.child, task.agent.clone());
@@ -859,6 +860,7 @@ mod tests {
     use crate::agent::{Start, Turn, TurnFuture};
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
+    use crate::thread::Sent;
     use nullcode_protocol::{Attachment, ItemId, ItemKind, ThreadEvent, ThreadState};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -959,7 +961,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(format!("message {turn}"), SendId::new().unwrap(), None, None).unwrap();
+                thread.send(Sent::typed(format!("message {turn}"))).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "turn {turn} did not end within ten seconds");
@@ -1012,7 +1014,7 @@ mod tests {
                     })
                     .collect();
                 listing.wait();
-                thread.send(title.clone(), SendId::new().unwrap(), None, None).unwrap();
+                thread.send(Sent::typed(title.clone())).unwrap();
                 let ended = Instant::now() + Duration::from_secs(10);
                 while thread.hold_summary().unwrap().summary().state != ThreadState::Idle {
                     assert!(Instant::now() < ended, "round {round}: the turn did not end within ten seconds");
@@ -1058,8 +1060,13 @@ mod tests {
             drop(thread);
             directory.0.join("content").join(sha256.to_string())
         };
-        let waiting =
-            ThreadEvent::MessageWaiting { item: ItemId(0), text: "First".to_owned(), send_id: None, selection: None };
+        let waiting = ThreadEvent::MessageWaiting {
+            item: ItemId(0),
+            text: "First".to_owned(),
+            send_id: None,
+            selection: None,
+            attachments: Vec::new(),
+        };
         let lines = [
             String::from_utf8(nullcode_protocol::encode(&waiting)).unwrap(),
             "{\"type\":\"handed_over\",\"message\":0}\n".to_owned(),
@@ -1133,8 +1140,13 @@ mod tests {
         let parent = store.create("test", &format!("{worktree}/sub"), &in_worktree, send_id()).unwrap().thread.id;
         let child = store.reserve().unwrap();
         let from = DelegatedFrom { thread: parent, task: 0, title: "Check it".to_owned() };
-        let first =
-            ThreadEvent::MessageWaiting { item: ItemId(0), text: "Check".to_owned(), send_id: None, selection: None };
+        let first = ThreadEvent::MessageWaiting {
+            attachments: Vec::new(),
+            item: ItemId(0),
+            text: "Check".to_owned(),
+            send_id: None,
+            selection: None,
+        };
         store
             .create_child(child, "test", &format!("{worktree}/sub"), &Origin::default(), send_id(), from, &first)
             .unwrap();

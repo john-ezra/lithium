@@ -76,7 +76,16 @@ fn a_settled_thread_sent_a_message_is_active_again_and_an_archived_one_takes_non
         organize(&mut client, thread.id, Organize::Archive).await;
         let send_id = SendId::new().unwrap();
         let text = "Once more".to_owned();
-        client.send(ClientMessage::Send { thread: thread.id, text, send_id, selection: None, steer: None }).await;
+        client
+            .send(ClientMessage::Send {
+                thread: thread.id,
+                text,
+                send_id,
+                selection: None,
+                steer: None,
+                attachments: Vec::new(),
+            })
+            .await;
         loop {
             match client.message().await {
                 Some(DaemonMessage::NotKept { send_id: refused, .. }) if refused == send_id => break,

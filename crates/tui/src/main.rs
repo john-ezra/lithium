@@ -1,5 +1,6 @@
 mod actions;
 mod agents;
+mod attach;
 mod catch_up;
 mod changes;
 mod chooser;
