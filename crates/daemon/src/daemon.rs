@@ -10,8 +10,8 @@ use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use crate::tools::Tools;
 use nullcode_protocol::{
-    CommandList, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model, ModelList, NewWorktree, Removable, SendId,
-    Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
+    CommandList, ContentHash, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model, ModelList, NewWorktree,
+    Removable, SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -461,6 +461,20 @@ impl Daemon {
             heads: served.head.clone(),
             models: Box::pin(self.models("codex".to_owned())),
         })
+    }
+
+    /// What reads the whole of the content kept by `hash`, as text. The error says, for the user, why it cannot be
+    /// read.
+    pub(crate) fn content(&self, hash: ContentHash) -> impl Future<Output = Result<String, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            match tokio::task::spawn_blocking(move || store.kept(&hash)).await {
+                Ok(Ok(bytes)) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => Err("it is no longer kept".to_owned()),
+                Ok(Err(error)) => Err(format!("the daemon could not read it: {error}")),
+                Err(_) => Err("the daemon failed in reading it".to_owned()),
+            }
+        }
     }
 
     /// The models the agent named `agent` offers: those its provider listed before, or else those it lists now, which

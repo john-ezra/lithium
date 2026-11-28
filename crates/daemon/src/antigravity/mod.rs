@@ -18,7 +18,7 @@ use agent_client_protocol_schema::v1::{
     McpServerStdio, NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
     ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
 };
-use nullcode_protocol::{Answer, ItemId, Model, ModelList, Selection, ThreadId};
+use nullcode_protocol::{Answer, ItemId, Model, ModelList, Selection, Takes, ThreadId};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -350,10 +350,12 @@ fn chosen(option: Option<String>) -> RequestPermissionResponse {
     }
 }
 
-/// A permission request put to the user: the request's id, and the options that allow once and reject once.
+/// A permission request put to the user: the request's id, and the options that allow once, allow always, and
+/// reject once.
 struct Open {
     request: RequestId,
     allow_once: Option<String>,
+    allow_always: Option<String>,
     reject_once: Option<String>,
 }
 
@@ -529,9 +531,12 @@ impl AntigravityAgent {
                         FromUser::Interrupt => {}
                         FromUser::Answer { request, answer } => {
                             if let Some(open) = asked.remove(&request) {
+                                // As T3 Code answers it: allowing for the session is Antigravity's allowing always,
+                                // which Antigravity keeps for the rest of the thread.
                                 let option = match answer {
                                     Answer::Allow => open.allow_once,
-                                    Answer::Deny => open.reject_once,
+                                    Answer::AllowForSession => open.allow_always.or(open.allow_once),
+                                    Answer::Deny | Answer::DenyWith(_) => open.reject_once,
                                 };
                                 connection.adapter.send(&rpc::reply(open.request, chosen(option)));
                             }
@@ -609,13 +614,13 @@ impl AntigravityAgent {
                         continue;
                     }
                     let call = request.call.and_then(|call| items.get(&call));
-                    let item = turn.ask(&request.text, call, Some(&request.detail)).await;
+                    let takes = Takes { session: request.allow_always.is_some(), words: false };
+                    let item = turn.ask(&request.text, call, Some(&request.detail), takes).await;
                     if interrupted {
                         connection.adapter.send(&rpc::reply(id, cancelled()));
                     } else {
-                        let open =
-                            Open { request: id, allow_once: request.allow_once, reject_once: request.reject_once };
-                        asked.insert(item.id(), open);
+                        let translate::Asked { allow_once, allow_always, reject_once, .. } = request;
+                        asked.insert(item.id(), Open { request: id, allow_once, allow_always, reject_once });
                     }
                 }
                 Ok(Incoming::Request { id, .. }) => {

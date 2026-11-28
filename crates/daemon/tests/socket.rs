@@ -6,7 +6,7 @@ use ItemState::{Complete, Failed};
 use client::{Client, Run, SocketPath, start_daemon, temp_folder};
 use nullcode_protocol::{
     Answer, Attachment, Choice, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Limits,
-    Question, Reply, Request, SendId, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode, encode,
+    Question, Reply, Request, SendId, Takes, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode, encode,
 };
 use nullcoded::{
     Agent, Agents, FromUser, LocalSocket, REPLY, Start, TestAgent, Turn, TurnFailed, TurnFuture, WakeFuture,
@@ -75,7 +75,7 @@ struct Asking {
 impl Agent for Asking {
     fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
-            let request = turn.ask("Write notes.txt", None, None).await;
+            let request = turn.ask("Write notes.txt", None, None, Takes::default()).await;
             if !self.waits {
                 return Ok(());
             }
@@ -98,7 +98,14 @@ fn answered(thread: &Thread) -> Vec<(ItemKind, &str, ItemState, Option<Answer>)>
     thread
         .items
         .iter()
-        .map(|item| (item.kind, item.text.as_str(), item.state, item.request.and_then(|request| request.answer)))
+        .map(|item| {
+            (
+                item.kind,
+                item.text.as_str(),
+                item.state,
+                item.request.as_ref().and_then(|request| request.answer.clone()),
+            )
+        })
         .collect()
 }
 
@@ -134,7 +141,7 @@ async fn a_permission_request_is_seen_by_every_client_and_the_answer_reaches_the
     late.settle(&mut seen_late).await;
 
     assert_eq!(answered(&opened_late)[1..], [(ItemKind::PermissionRequest, "Write notes.txt", ItemState::Open, None)]);
-    assert_eq!(opened_late.items[1].request, Some(Request { call: None, answer: None }));
+    assert_eq!(opened_late.items[1].request, Some(Request { call: None, answer: None, takes: Takes::default() }));
     assert_eq!(
         answered(&thread),
         [
@@ -873,7 +880,7 @@ fn attaching() -> Agents {
 }
 
 #[test]
-fn content_an_agent_hands_over_is_referred_to_from_the_conversation_and_the_same_content_is_one_file() {
+fn content_an_agent_hands_over_is_referred_to_from_the_conversation_kept_once_and_read_back_whole() {
     let path = SocketPath::new();
     let first = Run::start(&path, attaching());
     let before = first.block_on(async {
@@ -913,6 +920,14 @@ fn content_an_agent_hands_over_is_referred_to_from_the_conversation_and_the_same
     files.sort();
     assert_eq!(files, expected, "not one file for each distinct content");
     assert_eq!(files.len(), 3);
+    let Attachment::Stored { sha256, .. } = first_reply[1] else { unreachable!("matched above") };
+    let read = second.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        client.send(ClientMessage::Content { sha256 }).await;
+        client.message().await
+    });
+    let text = "turn 1 output\n".repeat(1_000);
+    assert_eq!(read, Some(DaemonMessage::Content { sha256, text }), "the output is not read back whole");
 }
 
 /// An agent that starts a turn by itself each time `bell` rings, as Claude does when a background task of its own
@@ -933,7 +948,7 @@ impl Agent for Waking {
             };
             let reply = turn.start_item(ItemKind::AssistantText, &opened);
             turn.complete(reply);
-            let request = turn.ask("Bash ls", None, None).await;
+            let request = turn.ask("Bash ls", None, None, Takes::default()).await;
             loop {
                 match turn.from_user().await {
                     FromUser::Answer { request: answered, answer } if answered == request.id() => {
@@ -966,6 +981,7 @@ fn folder_beside(path: &SocketPath, name: &str) -> String {
 fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
     ThreadSummary {
         id: thread.id,
+        started_by: thread.started_by,
         agent: thread.agent.clone(),
         folder: thread.folder.clone(),
         title: title.to_owned(),

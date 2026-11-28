@@ -6,6 +6,7 @@ use nullcode_protocol::{
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde_json::{Map, json};
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
@@ -36,6 +37,8 @@ pub enum Step {
     /// `key`, which `text` sums up and `detail` gives whole, if the input has any fields, and `input` is the tool's
     /// input as Claude gave it. It is about the tool call `call`, when the turn holds that call. Where it is a command
     /// Claude Code's check of removals flags as dangerous, by no rule of the user's, `removal` is Claude Code's warning.
+    /// `for_session` is the permission updates that allow it for the rest of the session, unless Claude Code offers
+    /// none.
     Ask {
         key: Key,
         request: u64,
@@ -44,6 +47,7 @@ pub enum Step {
         input: serde_json::Value,
         call: Option<Key>,
         removal: Option<String>,
+        for_session: Option<serde_json::Value>,
     },
     /// Claude asks to leave plan mode with the plan it proposes, if it gives one, as the adapter's request `request`.
     Proposed {
@@ -683,15 +687,16 @@ impl Translator {
             }
             Message::PermissionRequest { id, tool_name, input, options } => {
                 let key = self.keys.next();
-                let options = options.unwrap_or_default();
+                let mut options = options.unwrap_or_default();
                 let removal = options.removal(&tool_name);
+                let for_session = options.for_session(&tool_name);
                 let call_id = options.tool_use_id.filter(|call| self.tools.contains_key(call));
                 let call = call_id.as_ref().map(|call| self.tools[call]);
                 self.requests.insert(id, (key, call_id));
                 let title = options.title.filter(|title| !title.trim().is_empty());
                 let (text, detail) = (title.unwrap_or_else(|| input.summary(tool_name)), input.detail());
                 let input = input.into_value();
-                steps.push(Step::Ask { key, request: id, text, detail, input, call, removal });
+                steps.push(Step::Ask { key, request: id, text, detail, input, call, removal, for_session });
             }
             Message::PermissionWithdrawn { id } => {
                 if let Some((key, call)) = self.requests.remove(&id) {
@@ -1058,9 +1063,40 @@ struct RequestOptions {
     /// The user's rule that made Claude Code ask, if one did.
     #[serde(default, deserialize_with = "lenient")]
     matched_ask_rule: Option<serde_json::Value>,
+    /// The permission updates Claude Code suggests would allow it again.
+    #[serde(default, deserialize_with = "lenient")]
+    suggestions: Option<Each<Map<String, serde_json::Value>>>,
+    /// Whether Claude Code offers nothing that would allow it again, as for a check that asks every time.
+    #[serde(default, deserialize_with = "lenient")]
+    suppress_always_allow_rule: Option<bool>,
 }
 
 impl RequestOptions {
+    /// The permission updates that allow what Claude Code asks of the tool `tool` for the rest of the session, as T3
+    /// Code makes them: those it suggests, kept for the session, or else a rule that allows the tool; or none, where
+    /// Claude Code offers nothing that would allow it again.
+    fn for_session(&mut self, tool: &str) -> Option<serde_json::Value> {
+        if self.suppress_always_allow_rule == Some(true) {
+            return None;
+        }
+        let suggested = self.suggestions.take().into_iter().flat_map(Each::readable);
+        let kept: Vec<_> = suggested
+            .map(|mut suggestion| {
+                suggestion.insert("destination".to_owned(), json!("session"));
+                suggestion
+            })
+            .collect();
+        Some(match kept.is_empty() {
+            true => json!([{
+                "type": "addRules",
+                "rules": [{"toolName": tool}],
+                "behavior": "allow",
+                "destination": "session",
+            }]),
+            false => json!(kept),
+        })
+    }
+
     /// Claude Code's warning, where it asks of the tool `tool` because its check of removals flags a command as
     /// dangerous, and no rule of the user's made it ask. The SDK does not say which check asked, so the warning is
     /// known by its words, as T3 Code knows it.
@@ -1814,7 +1850,8 @@ mod tests {
         let asked = translator.read(&request).unwrap();
         let withdrawn = translator.read(r#"{"type":"permission_withdrawn","id":7}"#).unwrap();
 
-        let [Step::Ask { key, request: 7, text, detail, input: given, call: None, removal: None }] = &asked[..] else {
+        let [Step::Ask { key, request: 7, text, detail, input: given, call: None, removal: None, .. }] = &asked[..]
+        else {
             panic!("not asked: {asked:?}");
         };
         assert_eq!(text, "Write /notes.txt");

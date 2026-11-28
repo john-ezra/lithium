@@ -3,8 +3,8 @@ use nullcode_protocol::{
     Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, GitAct, GitAction, GitDone, GitStatus,
     Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, Models, NewWorktree,
     Question, Questions, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill,
-    Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode, encode,
+    Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId,
+    ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -103,8 +103,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             text: text.clone(),
             attachments: if id == 3 { attachments.clone() } else { Vec::new() },
             state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
-            request: (kind == ItemKind::PermissionRequest)
-                .then_some(Request { call: Some(ItemId(3)), answer: Some(Answer::Deny) }),
+            request: (kind == ItemKind::PermissionRequest).then(|| Request {
+                call: Some(ItemId(3)),
+                answer: Some(Answer::DenyWith(text.clone())),
+                takes: Takes { session: true, words: true },
+            }),
             questions: (kind == ItemKind::Question)
                 .then(|| Questions { asked: questions.clone(), replies: replies.clone() }),
             send_id: (kind == ItemKind::UserMessage).then_some(send_id),
@@ -155,6 +158,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Stop { thread });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Allow });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
+    round_trip(&ClientMessage::Answer { thread, item, answer: Answer::AllowForSession });
+    round_trip(&ClientMessage::Answer { thread, item, answer: Answer::DenyWith(text.clone()) });
     round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });
     round_trip(&ClientMessage::Look { thread });
     round_trip(&ClientMessage::Diff { thread, request: u64::MAX });
@@ -252,6 +257,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::GitActed { thread, request: 5, done });
     round_trip(&DaemonMessage::GitActed { thread, request: 5, done: GitDone::default() });
     round_trip(&DaemonMessage::GitFailed { thread, request: 5, title: text.clone(), reason: text.clone() });
+    let sha256 = ContentHash([0xcd; 32]);
+    round_trip(&ClientMessage::Content { sha256 });
+    round_trip(&DaemonMessage::Content { sha256, text: text.clone() });
+    round_trip(&DaemonMessage::NoContent { sha256, reason: text.clone() });
     // Every byte there is, as a terminal's programs may write any.
     let bytes = Bytes((0..=255).collect());
     let size = TerminalSize { cols: 100, rows: 29 };
@@ -311,8 +320,14 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::AttachmentAdded { item, attachment: attachments[2].clone() },
         ThreadEvent::ItemCompleted { item },
         ThreadEvent::ItemFailed { item },
-        ThreadEvent::Asked { item, text: text.clone(), call: Some(ItemId(2)), input: Some(attachments[0].clone()) },
-        ThreadEvent::Asked { item, text: text.clone(), call: None, input: None },
+        ThreadEvent::Asked {
+            item,
+            text: text.clone(),
+            call: Some(ItemId(2)),
+            input: Some(attachments[0].clone()),
+            takes: Takes { session: true, words: false },
+        },
+        ThreadEvent::Asked { item, text: text.clone(), call: None, input: None, takes: Takes::default() },
         ThreadEvent::Answered { item, answer: Answer::Allow },
         ThreadEvent::Questioned { item, questions: questions.clone() },
         ThreadEvent::Replied { item, reply: replies[1].clone() },
@@ -580,6 +595,7 @@ fn a_request_holds_the_call_it_is_about_and_then_its_answer() {
         text: "Write notes.txt".to_owned(),
         call,
         input: None,
+        takes: Takes::default(),
     };
     for event in
         [asked(1, Some(ItemId(0))), asked(2, None), ThreadEvent::Answered { item: ItemId(1), answer: Answer::Deny }]
@@ -587,16 +603,20 @@ fn a_request_holds_the_call_it_is_about_and_then_its_answer() {
         thread.apply(&event);
     }
 
-    let requests: Vec<_> = thread.items.iter().map(|item| (item.kind, item.state, item.request)).collect();
+    let requests: Vec<_> = thread.items.iter().map(|item| (item.kind, item.state, item.request.clone())).collect();
     assert_eq!(
         requests,
         [
             (
                 ItemKind::PermissionRequest,
                 ItemState::Complete,
-                Some(Request { call: Some(ItemId(0)), answer: Some(Answer::Deny) })
+                Some(Request { call: Some(ItemId(0)), answer: Some(Answer::Deny), takes: Takes::default() })
             ),
-            (ItemKind::PermissionRequest, ItemState::Open, Some(Request { call: None, answer: None })),
+            (
+                ItemKind::PermissionRequest,
+                ItemState::Open,
+                Some(Request { call: None, answer: None, takes: Takes::default() })
+            ),
         ]
     );
 }
