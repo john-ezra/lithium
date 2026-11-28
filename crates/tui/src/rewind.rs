@@ -160,3 +160,55 @@ impl Rewind {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::*;
+    use nullcode_protocol::{ClientMessage, Item, ItemState, ThreadEvent};
+
+    /// [`earlier`] with a second exchange after the first, its message the item 2.
+    fn two_turns() -> Thread {
+        let mut thread = earlier();
+        let item = |id: u64, kind: ItemKind, text: &str| Item {
+            id: ItemId(id),
+            kind,
+            text: text.to_owned(),
+            attachments: Vec::new(),
+            state: ItemState::Complete,
+            request: None,
+            questions: None,
+            send_id: None,
+        };
+        thread.items.extend([
+            item(2, ItemKind::UserMessage, "Second question"),
+            item(3, ItemKind::AssistantText, "Second answer"),
+        ]);
+        thread.turns.push(ItemId(2));
+        thread
+    }
+
+    /// Ctrl+E, then Ctrl+Y once the question has shown for its half second, rewinds the thread to before its newest
+    /// message, keeping its files, and once the thread is rewound the message's text is back in the box.
+    #[test]
+    fn ctrl_y_rewinds_to_before_the_newest_message_and_gives_its_text_back_to_the_box() {
+        let (app, sent) = showing(100, 24, two_turns());
+        app.press("ctrl+e");
+        settled(&app);
+        app.press("ctrl+y");
+        let early = sent.borrow().iter().any(|message| matches!(message, ClientMessage::Rewind { .. }));
+        app.advance(ARM_AFTER);
+        settled(&app);
+        app.press("ctrl+y");
+        settled(&app);
+        app.proxy().send(event(ThreadEvent::Rewound { message: ItemId(2) })).unwrap();
+        let rewound = settled(&app);
+
+        assert!(!early, "ctrl+y rewound before the question had shown for long enough");
+        let rewinds: Vec<_> =
+            sent.borrow().iter().filter(|message| matches!(message, ClientMessage::Rewind { .. })).cloned().collect();
+        assert_eq!(rewinds, [ClientMessage::Rewind { thread: THREAD, message: ItemId(2), files: false }]);
+        assert!(rewound.contains("Earlier answer") && !rewound.contains("Second answer"), "{rewound}");
+        assert!(rows(&rewound).iter().any(|row| row.contains("Second question")), "{rewound}");
+    }
+}
