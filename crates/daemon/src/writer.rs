@@ -218,11 +218,9 @@ mod tests {
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 
-    /// Claude writes as T3 Code runs it, `claude -p` with no tools and no session, and what it wrote is the object
-    /// its result carries, not the reply around it.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn claude_writes_with_no_tools_and_answers_with_its_results_object() {
-        let directory = TestDirectory::new();
+    /// A writer of Claude's, for the account `launching` starts, through a stand-in for `claude` in the folder it
+    /// returns, which records its arguments beside it and answers as `claude -p` answers with a result's object.
+    fn claude_stand_in(directory: &TestDirectory, launching: Launching) -> (Writer, PathBuf) {
         let bin = directory.beside("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let claude = bin.join("claude");
@@ -238,8 +236,15 @@ mod tests {
         let chosen = Chosen { agent: "claude".to_owned(), model: None, options: Options::new() };
         let unlisted =
             Arc::new(|| -> ListFuture { Box::pin(async { ModelList::Unavailable { reason: String::new() } }) });
-        let writer =
-            Writer::new(chosen, "Claude".to_owned(), Some(claude_writer(&git, Launching::default())), unlisted);
+        (Writer::new(chosen, "Claude".to_owned(), Some(claude_writer(&git, launching)), unlisted), bin)
+    }
+
+    /// Claude writes as T3 Code runs it, `claude -p` with no tools and no session, and what it wrote is the object
+    /// its result carries, not the reply around it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_writes_with_no_tools_and_answers_with_its_results_object() {
+        let directory = TestDirectory::new();
+        let (writer, bin) = claude_stand_in(&directory, Launching::default());
 
         let asked = Asked::texts("Write it.".to_owned(), &[("subject", Kind::Text), ("body", Kind::Text)]);
         let written = writer.write(&bin, &asked).await.unwrap();
@@ -250,6 +255,31 @@ mod tests {
         let rest = "[--tools][][--disable-slash-commands][--no-session-persistence][--strict-mcp-config]\
                     [--permission-mode][dontAsk]";
         assert!(args.ends_with(rest) && !args.contains("[--model]"), "{args}");
+    }
+
+    /// Claude writes under the settings the account's own `--settings` names, which may name its endpoint or its
+    /// credentials, with no hooks over them, as T3 Code merges them, so that nothing is written under another sign-in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_writes_under_the_accounts_own_settings() {
+        let directory = TestDirectory::new();
+        let arguments = vec!["--settings".to_owned(), "account.json".to_owned()];
+        let launching = Launching::of(crate::accounts::Setup { arguments, ..Default::default() });
+        let (writer, bin) = claude_stand_in(&directory, launching);
+        let account = r#"{
+            // The account's own endpoint.
+            "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:9" },
+            "disableAllHooks": false,
+        }"#;
+        std::fs::write(bin.join("account.json"), account).unwrap();
+
+        let asked = Asked::texts("Write it.".to_owned(), &[("subject", Kind::Text), ("body", Kind::Text)]);
+        writer.write(&bin, &asked).await.unwrap();
+
+        let args = std::fs::read_to_string(bin.join("claude.args")).unwrap();
+        let settings = args.split_once("[--settings][").and_then(|(_, rest)| rest.split_once("][--tools]"));
+        let settings: Value = serde_json::from_str(settings.expect("claude is given settings").0).unwrap();
+        let expected = json!({ "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:9" }, "disableAllHooks": true });
+        assert_eq!(settings, expected);
     }
 
     use super::claude as claude_writer;
