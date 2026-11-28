@@ -49,8 +49,8 @@ enum Repeats {
 /// A task being added.
 struct Form {
     field: Field,
-    /// The project chosen, among those the list has, in its order.
-    project: usize,
+    /// The project chosen, by its id, as T3 Code keeps it, since the list reorders as its projects are worked in.
+    project: ProjectId,
     worktree: bool,
     repeats: Repeats,
     /// Which days a task that runs at a time runs on, from Sunday.
@@ -317,18 +317,19 @@ impl Schedules {
             }
             () if key.matches("d") => {
                 let task = chosen?;
-                let armed = Rc::new(Cell::new(false));
-                let weak: Weak<Cell<bool>> = Rc::downgrade(&armed);
-                app.set_timeout(ARM_AFTER, move |_| {
-                    if let Some(armed) = weak.upgrade() {
-                        armed.set(true);
-                    }
-                });
-                self.confirming = Some(Confirming { task: task.id, armed });
+                self.confirming = Some(Confirming { task: task.id, armed: armed_after(app) });
             }
             () => {}
         }
         None
+    }
+
+    /// Takes it that the view shows again, having been covered, so that a deletion it asks to be confirmed is confirmed
+    /// only once it has shown for [`ARM_AFTER`] again, as on any showing.
+    pub fn shown_again(&mut self, app: &App) {
+        if let Some(confirming) = &mut self.confirming {
+            confirming.armed = armed_after(app);
+        }
     }
 
     /// The act `act`, to send as a request of its own, or why it was not, as `what` names it.
@@ -377,7 +378,8 @@ impl Schedules {
     /// Begins a new task, as T3 Code's form does: at 09:00 on weekdays, in a new worktree of the project `here`, or
     /// else the first.
     fn begin(&mut self, app: &App, projects: &[Project], here: Option<ProjectId>, now: u64) {
-        let project = here.and_then(|here| projects.iter().position(|project| project.id == here)).unwrap_or(0);
+        let Some(first) = projects.first() else { return };
+        let project = here.filter(|here| projects.iter().any(|project| project.id == *here)).unwrap_or(first.id);
         let days = [false, true, true, true, true, true, false];
         let form =
             Form { field: Field::Prompt, project, worktree: true, repeats: Repeats::AtTime, days, day: 1, sent: None };
@@ -432,7 +434,9 @@ impl Schedules {
                 let by: isize = if key.matches("left") { -1 } else { 1 };
                 match form.field {
                     Field::Project if !projects.is_empty() => {
-                        form.project = (form.project as isize + by).rem_euclid(projects.len() as isize) as usize;
+                        let at = projects.iter().position(|project| project.id == form.project);
+                        let at = at.map_or(0, |at| (at as isize + by).rem_euclid(projects.len() as isize) as usize);
+                        form.project = projects[at].id;
                     }
                     Field::Workspace => form.worktree = !form.worktree,
                     Field::Repeats => {
@@ -458,7 +462,8 @@ impl Schedules {
         if prompt.trim().is_empty() {
             return Err("A scheduled task needs a prompt.".to_owned());
         }
-        let project = projects.get(form.project).ok_or("A task runs in a project: add one in the list first.")?;
+        let project = projects.iter().find(|project| project.id == form.project);
+        let project = project.ok_or("The project chosen is no longer listed: choose another.")?;
         let schedule = match form.repeats {
             Repeats::AtTime => {
                 let weekdays: Vec<u8> = (0..7u8).filter(|day| form.days[usize::from(*day)]).collect();
@@ -618,7 +623,8 @@ impl Schedules {
             label.fg(if chosen { theme.foreground } else { theme.muted });
             let text = match field {
                 Field::Project => {
-                    one_line(app, projects.get(form.project).map_or("No project", |project| &project.title))
+                    let project = projects.iter().find(|project| project.id == form.project);
+                    one_line(app, project.map_or("No project", |project| &project.title))
                 }
                 Field::Workspace if form.worktree => "Create a new worktree".to_owned(),
                 Field::Workspace => "Use the project checkout".to_owned(),
@@ -647,6 +653,18 @@ impl Schedules {
         };
         self.hint.set_text(cut_end(app, hint, inside));
     }
+}
+
+/// What says whether a confirmation has shown for [`ARM_AFTER`] from now, while it is held.
+fn armed_after(app: &App) -> Rc<Cell<bool>> {
+    let armed = Rc::new(Cell::new(false));
+    let weak: Weak<Cell<bool>> = Rc::downgrade(&armed);
+    app.set_timeout(ARM_AFTER, move |_| {
+        if let Some(armed) = weak.upgrade() {
+            armed.set(true);
+        }
+    });
+    armed
 }
 
 /// The fields a task that repeats as `repeats` has, in order.
@@ -737,8 +755,8 @@ fn next_label(task: &ScheduledTask, now: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{EPOCH, listing, settled, threads};
-    use nullcode_protocol::{ClientMessage, DaemonMessage, Schedule, ScheduleAct};
+    use crate::testing::{EPOCH, PROJECT, listing, project, project_of, settled, threads};
+    use nullcode_protocol::{ClientMessage, DaemonMessage, Project, Schedule, ScheduleAct};
 
     /// The time typed for a task that runs once is read on the daemon's clock, in the time zone it keeps, whatever
     /// the interface's, so that the task runs when the user meant.
@@ -764,5 +782,28 @@ mod tests {
         };
         assert_eq!(task.schedule, Schedule::Once { run_at: (EPOCH + 86_400) * 1_000 });
         assert_eq!(task.prompt, "Ship the release");
+    }
+
+    /// A task is saved in the project the form showed, though another project comes to work meanwhile and moves to
+    /// the top of the list, so that its prompt runs where the user chose.
+    #[test]
+    fn a_task_is_saved_in_the_project_the_form_showed_though_the_projects_reorder_meanwhile() {
+        let (app, sent) = listing(100, 20, threads());
+        app.press("ctrl+t");
+        app.press("t");
+        app.proxy().send(DaemonMessage::Schedules { tasks: Vec::new(), time_zone: "UTC".to_owned() }).unwrap();
+        settled(&app);
+        app.press("n");
+        app.type_text("Ship the release");
+        let site = Project { active: Some(EPOCH * 1_000), ..project("/srv/site") };
+        app.proxy().send(DaemonMessage::ProjectListed { project: site }).unwrap();
+        settled(&app);
+        app.press("enter");
+
+        let sent = sent.borrow();
+        let Some(ClientMessage::Schedule { act: ScheduleAct::Add { task }, .. }) = sent.last() else {
+            panic!("no task was sent: {sent:?}");
+        };
+        assert_eq!(task.project, project_of(PROJECT));
     }
 }

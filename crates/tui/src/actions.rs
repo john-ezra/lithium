@@ -10,7 +10,8 @@
 //! reason is made one line before it shows.
 
 use crate::fit::{columns, cut_end, cut_start, fitted, one_line, shown_reason};
-use nullcode_protocol::{GitAct, GitAction, GitDone, GitStatus, PullRequestState, ThreadId};
+use crate::machine::ThreadAt;
+use nullcode_protocol::{GitAct, GitAction, GitDone, GitStatus, PullRequestState};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -90,7 +91,7 @@ pub struct Actions {
     message: Textarea,
     keys: Text,
     theme: Theme,
-    thread: Option<ThreadId>,
+    thread: Option<ThreadAt>,
     read: Read,
     stage: Stage,
     /// The latest request for where the folder stands, the only one whose answer is taken, and the last request of any
@@ -153,7 +154,7 @@ impl Actions {
 
     /// Shows the actions of `thread`, which forgets what it knew of another's, and gives the number of the request
     /// that asks where its folder stands.
-    pub fn show(&mut self, thread: ThreadId) -> u64 {
+    pub fn show(&mut self, thread: ThreadAt) -> u64 {
         if self.thread != Some(thread) {
             (self.thread, self.running, self.said, self.stage) = (Some(thread), None, None, Stage::Menu);
             self.read = Read::Reading;
@@ -174,7 +175,7 @@ impl Actions {
         }
     }
 
-    pub fn thread(&self) -> Option<ThreadId> {
+    pub fn thread(&self) -> Option<ThreadAt> {
         self.thread
     }
 
