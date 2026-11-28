@@ -3,14 +3,16 @@
 //! branch, opened through the user's own `gh`; each of those after the ones before it, as one action; and a pull.
 //! Each says how far it has got as it goes, and what it came to at its end.
 
-mod github;
 mod writer;
 
 use crate::git::Git;
 use crate::git::actions::{Pushed, Scratch};
+use crate::github;
 use crate::head::Heads;
 use crate::thread::Thread;
-use nullcode_protocol::{GitAct, GitAction, GitDone, ItemKind, ModelList, Thread as Snapshot};
+use nullcode_protocol::{
+    GitAct, GitAction, GitDone, ItemKind, LinkSource, ModelList, PullRequestLink, Thread as Snapshot,
+};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -62,6 +64,29 @@ struct Run<'a> {
     message: Option<&'a str>,
     feature_branch: bool,
     files: Option<&'a [String]>,
+}
+
+/// A pull request as its agent wrote it, to be opened of the thread's branch.
+pub(crate) struct Given<'a> {
+    pub(crate) title: &'a str,
+    pub(crate) body: &'a str,
+    /// The branch it goes into, unless it goes into the branch's own base.
+    pub(crate) base: Option<&'a str>,
+    pub(crate) draft: bool,
+}
+
+/// Pushes the folder's branch of the thread `acting` holds where the remote lacks its commits, as the Git action that
+/// opens a pull request does, and opens the pull request `given`, which is linked to the thread, or finds the one open
+/// for the branch, which `given` makes a draft where it asks; and has the thread told where its folder stands once it
+/// has ended, however it ends. The error says, for the agent, why there is none.
+pub(crate) async fn open_given(acting: Acting, given: Given<'_>) -> Result<Opened, String> {
+    let Acting { git, thread, heads, models: _ } = acting;
+    let folder = PathBuf::from(thread.folder());
+    let models = std::sync::Mutex::new(None);
+    let mut action = Action { git: &git, folder: &folder, thread: &thread, models, model: None, style: None };
+    let opened = action.push_and_open(given).await;
+    heads.read();
+    opened
 }
 
 /// A commit's message, and the branch it is to go on, if it goes on a new one.
@@ -168,7 +193,7 @@ impl Action<'_> {
         let mut opened = None;
         if opens_pr {
             progress("Preparing PR...");
-            opened = Some(self.open_pull_request(progress).await?);
+            opened = Some(self.open_pull_request(progress, None).await?);
         }
 
         Ok(summary(made_branch, committed, pushed, opened))
@@ -215,7 +240,36 @@ impl Action<'_> {
         Err(format!("{base} is the base branch. Check out a feature branch to create a PR."))
     }
 
-    async fn open_pull_request(&mut self, progress: &impl Fn(&str)) -> Result<Opened, String> {
+    /// Opens the pull request `given`, as the Git action that opens one does, but with no commit.
+    async fn push_and_open(&mut self, given: Given<'_>) -> Result<Opened, String> {
+        let status = self.git.branch_state(self.folder).await?;
+        let Some(branch) = &status.branch else {
+            return Err("Cannot create a pull request from detached HEAD.".to_owned());
+        };
+        if status.upstream.is_none() || status.ahead > 0 {
+            self.ensure_head_is_not_base(branch, status.upstream.as_deref()).await?;
+            self.git.push(self.folder, branch).await.map_err(|why| format!("Could not push {branch}: {why}"))?;
+        }
+        self.open_pull_request(&|_| {}, Some(given)).await
+    }
+
+    /// Opens a pull request of the folder's branch, `given` where the agent wrote it and else written by Codex, and
+    /// links it to the thread; or finds the one open for the branch, which is linked too.
+    async fn open_pull_request(
+        &mut self,
+        progress: &impl Fn(&str),
+        given: Option<Given<'_>>,
+    ) -> Result<Opened, String> {
+        let opened = self.find_or_open(progress, given).await?;
+        if let Some(link) = opened.url.as_deref().and_then(|url| link_to(url, LinkSource::Created)) {
+            // The pull request is open whatever the thread's file can take, so a link the daemon could not keep loses
+            // only the link.
+            let _ = self.thread.link_pull_request(link);
+        }
+        Ok(opened)
+    }
+
+    async fn find_or_open(&mut self, progress: &impl Fn(&str), given: Option<Given<'_>>) -> Result<Opened, String> {
         let status = self.git.branch_state(self.folder).await?;
         let Some(branch) = status.branch else {
             return Err("Cannot create a pull request from detached HEAD.".to_owned());
@@ -224,6 +278,11 @@ impl Action<'_> {
             return Err("Current branch has not been pushed. Push before creating a PR.".to_owned());
         }
         if let Some(open) = github::open_pull_request(self.git, self.folder, &branch).await? {
+            if given.as_ref().is_some_and(|given| given.draft) && !open.is_draft {
+                github::make_draft(self.git, self.folder, &open.url)
+                    .await
+                    .map_err(|why| format!("Opened the pull request, but could not make it a draft: {why}"))?;
+            }
             return Ok(Opened { created: false, number: Some(open.number), url: Some(open.url), title: open.title });
         }
         if status.ahead > 0 {
@@ -233,7 +292,14 @@ impl Action<'_> {
                 status.ahead
             ));
         }
-        let base = self.base(&branch, status.upstream.as_deref()).await;
+        let base = match given.as_ref().and_then(|given| given.base) {
+            Some(base) => base.to_owned(),
+            None => self.base(&branch, status.upstream.as_deref()).await,
+        };
+        if let Some(given) = given {
+            let opened = self.create(progress, &base, &branch, given.title, given.body, given.draft).await?;
+            return Ok(opened);
+        }
         progress("Generating PR content...");
         let range = self.git.range(self.folder, &self.range_base(&base).await).await?;
         let model = self.model().await;
@@ -258,16 +324,30 @@ impl Action<'_> {
         let said = |key: &str| written.get(key).and_then(|value| value.as_str()).unwrap_or_default().trim().to_owned();
         let (title, body) = (said("title"), said("body"));
         let title = if title.is_empty() { branch.clone() } else { title };
+        self.create(progress, &base, &branch, &title, &body, false).await
+    }
+
+    /// Opens a pull request of `branch` into `base`, titled `title` and described by `body`, as a draft where `draft`
+    /// asks.
+    async fn create(
+        &self,
+        progress: &impl Fn(&str),
+        base: &str,
+        branch: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<Opened, String> {
         let scratch = Scratch::new().map_err(|_| "Failed to write pull request body temp file.".to_owned())?;
         let body_file = scratch.0.join("body.md");
-        std::fs::write(&body_file, &body).map_err(|_| "Failed to write pull request body temp file.".to_owned())?;
+        std::fs::write(&body_file, body).map_err(|_| "Failed to write pull request body temp file.".to_owned())?;
         progress("Creating pull request...");
-        github::create(self.git, self.folder, &base, &branch, &title, &body_file).await?;
+        github::create(self.git, self.folder, base, branch, title, &body_file, draft).await?;
         // The pull request is open by now, so a failed lookup loses only its number.
-        let open = github::open_pull_request(self.git, self.folder, &branch).await.ok().flatten();
+        let open = github::open_pull_request(self.git, self.folder, branch).await.ok().flatten();
         Ok(match open {
             Some(open) => Opened { created: true, number: Some(open.number), url: Some(open.url), title: open.title },
-            None => Opened { created: true, number: None, url: None, title },
+            None => Opened { created: true, number: None, url: None, title: title.to_owned() },
         })
     }
 
@@ -338,11 +418,18 @@ impl Action<'_> {
 }
 
 /// A pull request an action opened, or found open.
-struct Opened {
-    created: bool,
+pub(crate) struct Opened {
+    pub(crate) created: bool,
     number: Option<u64>,
-    url: Option<String>,
+    pub(crate) url: Option<String>,
     title: String,
+}
+
+/// The link of the pull request at `url` to a thread, made as `source` says, if `url` is a pull request's address.
+pub(crate) fn link_to(url: &str, source: LinkSource) -> Option<PullRequestLink> {
+    let target = github::Target::parse(url)?;
+    let repository = target.repository();
+    Some(PullRequestLink { host: target.host, repository, number: target.number, url: target.url, source })
 }
 
 /// What an action came to, as T3 Code tells the user.

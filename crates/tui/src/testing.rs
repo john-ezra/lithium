@@ -79,6 +79,7 @@ pub(crate) fn earlier() -> Thread {
         folder: "/home/someone/project".to_owned(),
         tasks: Vec::new(),
         delegated_from: None,
+        pull_requests: Vec::new(),
         items: vec![
             Item {
                 id: ItemId(0),

@@ -811,6 +811,7 @@ pub(crate) mod tests {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            pull_requests: Vec::new(),
             items: vec![
                 Item {
                     id: ItemId(0),

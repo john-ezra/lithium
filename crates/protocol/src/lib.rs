@@ -149,7 +149,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 31;
+pub const PROTOCOL_VERSION: u32 = 32;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -815,6 +815,16 @@ pub enum ThreadEvent {
     WaitingRemoved {
         item: ItemId,
     },
+    /// The pull request `link` names was linked to the thread.
+    PullRequestLinked {
+        link: PullRequestLink,
+    },
+    /// The pull request `number` of `repository` on `host` is linked to the thread no longer.
+    PullRequestUnlinked {
+        host: String,
+        repository: String,
+        number: u64,
+    },
 }
 
 /// A task a thread's agent delegated to another thread, its child, as the delegating thread holds it.
@@ -942,6 +952,37 @@ pub struct Thread {
     /// The task this thread was started for, if it is a child thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_from: Option<DelegatedFrom>,
+    /// The pull requests linked to the thread, in the order they were linked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<PullRequestLink>,
+}
+
+/// A pull request linked to a thread, as T3 Code links one: named by its host and its repository, as `owner/name`,
+/// both in lowercase, and its number, with its address on the host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestLink {
+    pub host: String,
+    pub repository: String,
+    pub number: u64,
+    pub url: String,
+    pub source: LinkSource,
+}
+
+impl PullRequestLink {
+    /// Whether this names the pull request `number` of `repository` on `host`.
+    pub fn names(&self, host: &str, repository: &str, number: u64) -> bool {
+        self.number == number && self.host == host && self.repository == repository
+    }
+}
+
+/// How a pull request came to be linked to a thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkSource {
+    /// It was opened from the thread, by a Git action or by its agent.
+    Created,
+    /// The thread's agent linked it.
+    Agent,
 }
 
 /// What the user chose for a thread's agent to run on. A thread that holds none runs on the provider's own model in
@@ -1416,6 +1457,7 @@ impl Thread {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            pull_requests: Vec::new(),
         }
     }
 
@@ -1438,6 +1480,14 @@ impl Thread {
                 }
             }
             ThreadEvent::WaitingRemoved { item } => self.waiting.retain(|waiting| waiting.id != *item),
+            ThreadEvent::PullRequestLinked { link } => {
+                if !self.pull_requests.iter().any(|held| held.names(&link.host, &link.repository, link.number)) {
+                    self.pull_requests.push(link.clone());
+                }
+            }
+            ThreadEvent::PullRequestUnlinked { host, repository, number } => {
+                self.pull_requests.retain(|held| !held.names(host, repository, *number));
+            }
             ThreadEvent::Woke { item, text } => {
                 self.running_turn = Some(*item);
                 self.items.push(Item {

@@ -1701,7 +1701,9 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::TaskStarted { .. }
         | ThreadEvent::TaskEnded { .. }
         | ThreadEvent::TaskDelivered { .. }
-        | ThreadEvent::WakeWaiting { .. } => None,
+        | ThreadEvent::WakeWaiting { .. }
+        | ThreadEvent::PullRequestLinked { .. }
+        | ThreadEvent::PullRequestUnlinked { .. } => None,
     }
 }
 
