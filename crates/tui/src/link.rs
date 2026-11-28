@@ -3,7 +3,8 @@
 
 use nullcode_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Thread, ThreadId, decode, encode,
+    ClientMessage, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Project, Thread, ThreadId,
+    ThreadSummary, decode, encode,
 };
 use opentui::app::{AppProxy, ProxyError};
 use std::io;
@@ -33,6 +34,12 @@ pub struct Link {
     writer: OwnedWriteHalf,
     /// The machine whose daemon the connection is linked to, by the name this one knows it by, if it is linked.
     on: Option<String>,
+    /// What the daemon sent before the link was carried that answered no question the link asked then: the list,
+    /// if it was asked for, which the daemon gives once on a connection, and each change to it since. The app is handed
+    /// them first, in order.
+    held: Vec<DaemonMessage>,
+    /// Whether the list was asked for before the link was carried.
+    listed: bool,
 }
 
 /// The link to the daemon is down, for `reason`, in words for the user: its connection ended, or the latest try to
@@ -236,19 +243,67 @@ impl Link {
                 hello.protocol
             ))));
         }
-        Ok(Self { lines: reader.lines(), received: 1, writer, on: None })
+        Ok(Self { lines: reader.lines(), received: 1, writer, on: None, held: Vec::new(), listed: false })
     }
 
     /// Follows the daemon's thread `thread`, and returns it as it stands. The error says, for the user, why there is
-    /// none. It is the first message the link sends, so its answer is the first that comes.
+    /// none.
     pub async fn open(&mut self, thread: ThreadId) -> io::Result<Thread> {
-        self.writer.write_all(&encode(&ClientMessage::Open { thread })).await?;
-        let line = next_line(&mut self.lines).await?;
-        self.received += 1;
-        match decode(&line).map_err(|error| unreadable(self.received, error))? {
+        match self
+            .ask_daemon(ClientMessage::Open { thread }, |answer| matches!(answer, DaemonMessage::Opened { .. }))
+            .await?
+        {
             DaemonMessage::Opened { thread } => Ok(thread),
-            DaemonMessage::Refused { reason } => Err(io::Error::other(format!("the daemon refused: {reason}"))),
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon did not answer")),
+            _ => unreachable!("only an opened thread answers"),
+        }
+    }
+
+    /// The daemon's projects and its threads, as it lists them, each change to which then comes on the link, and
+    /// which the app is handed whole once the link is carried.
+    pub async fn list(&mut self) -> io::Result<(Vec<Project>, Vec<ThreadSummary>)> {
+        let listed =
+            self.ask_daemon(ClientMessage::List, |answer| matches!(answer, DaemonMessage::List { .. })).await?;
+        let DaemonMessage::List { projects, threads, .. } = &listed else { unreachable!("only a list answers") };
+        let listed_now = (projects.clone(), threads.clone());
+        self.held.push(listed);
+        self.listed = true;
+        Ok(listed_now)
+    }
+
+    /// Whether the daemon has listed its projects and threads on the connection, which it does once.
+    pub fn listed(&self) -> bool {
+        self.listed
+    }
+
+    /// The project of `folder`, which the daemon adds if it has none, making the folder if it is not there. The
+    /// error says, for the user, why there is none.
+    pub async fn add_project(&mut self, folder: &str) -> io::Result<Project> {
+        let asked = ClientMessage::AddProject { folder: folder.to_owned() };
+        match self.ask_daemon(asked, |answer| matches!(answer, DaemonMessage::Project { .. })).await? {
+            DaemonMessage::Project { project } => Ok(project),
+            _ => unreachable!("only a project answers"),
+        }
+    }
+
+    /// Sends `message`, before the link is carried, and returns the daemon's answer, the first message that
+    /// `answers`, holding for the app each that comes before it, as a change to the list does once it is asked for.
+    /// The error says, for the user, why there is none, a refusal among them, which answers whatever is asked.
+    async fn ask_daemon(
+        &mut self,
+        message: ClientMessage,
+        answers: impl Fn(&DaemonMessage) -> bool,
+    ) -> io::Result<DaemonMessage> {
+        self.writer.write_all(&encode(&message)).await?;
+        loop {
+            let line = next_line(&mut self.lines).await?;
+            self.received += 1;
+            match decode(&line).map_err(|error| unreadable(self.received, error))? {
+                DaemonMessage::Refused { reason } => {
+                    return Err(io::Error::other(format!("the daemon refused: {reason}")));
+                }
+                answer if answers(&answer) => return Ok(answer),
+                unasked => self.held.push(unasked),
+            }
         }
     }
 
@@ -260,7 +315,11 @@ impl Link {
     /// interface may use, or a machine that does not allow this one, is not tried again. A connection that stayed up as long as the longest wait starts the waits
     /// over, so that a daemon that keeps dropping it is tried no more often than the longest wait allows. No timer
     /// runs while the link is up.
-    pub fn carry(self, path: PathBuf, proxy: AppProxy) -> Outbox {
+    pub fn carry(mut self, path: PathBuf, proxy: AppProxy) -> Outbox {
+        for held in std::mem::take(&mut self.held) {
+            // Only an app that has ended refuses it, and then nothing is to be told.
+            let _ = proxy.send(held);
+        }
         let (connection, queue) = mpsc::unbounded_channel();
         let outbox = Outbox(Arc::new(Mutex::new(connection)));
         tokio::spawn(keep(self, queue, path, outbox.clone(), proxy));

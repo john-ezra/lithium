@@ -385,6 +385,21 @@ impl Git {
         given: &[(&str, &OsStr)],
         limit: Duration,
     ) -> Result<Written, String> {
+        self.program_keeping(program, folder, args, input, given, limit, PROGRAM_PRINTED).await
+    }
+
+    /// Runs `program` as [`Self::program`] does, keeping the first `kept` bytes of what it prints.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn program_keeping(
+        &self,
+        program: &'static str,
+        folder: &Path,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        input: Option<std::fs::File>,
+        given: &[(&str, &OsStr)],
+        limit: Duration,
+        kept: usize,
+    ) -> Result<Written, String> {
         let mut command = tokio::process::Command::new(program);
         if let Some(environment) = &self.environment {
             command.env_clear().envs(environment.iter().map(|(name, value)| (name, value)));
@@ -405,7 +420,7 @@ impl Git {
             tokio::time::sleep(limit).await;
             ended.store(true, Ordering::Relaxed);
         };
-        let written = started.output_when(limit, Kept { stdout: PROGRAM_PRINTED, stderr: super::SAID }).await;
+        let written = started.output_when(limit, Kept { stdout: kept, stderr: super::SAID }).await;
         if ended.load(Ordering::Relaxed) {
             return Err(format!("{program} did not finish within {seconds} seconds, so the daemon ended it"));
         }

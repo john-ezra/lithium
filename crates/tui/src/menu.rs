@@ -8,9 +8,14 @@ use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 /// The most rows a menu shows at once; the one marked is kept among them.
 const MOST_ROWS: usize = 8;
+
+/// How long what an agent offers in a folder is kept before the daemon is asked again, as T3 Code keeps a provider's
+/// commands and skills for a folder, since a provider may come to offer more, as Antigravity's sessions say.
+const KEPT_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// The words of T3 Code's own `/model`, which shows the chooser.
 const MODEL: (&str, &str) = ("/model", "Switch response model for this thread");
@@ -137,8 +142,8 @@ pub struct Menu {
     /// The entry marked, by its place, if the user has moved the mark.
     marked: Option<usize>,
     context: Context,
-    /// The commands and skills each agent offers in each folder, as the daemon said, and those asked for.
-    commands: HashMap<(String, String), CommandList>,
+    /// The commands and skills each agent offers in each folder, as the daemon said, and when, and those asked for.
+    commands: HashMap<(String, String), (Instant, CommandList)>,
     asking: HashSet<(String, String)>,
     files: Files,
     requests: u64,
@@ -200,7 +205,7 @@ impl Menu {
     pub fn listed(&mut self, agent: &str, folder: &str, commands: CommandList) {
         let key = (agent.to_owned(), folder.to_owned());
         self.asking.remove(&key);
-        self.commands.insert(key, commands);
+        self.commands.insert(key, (Instant::now(), commands));
         self.entries = self.worked_out();
     }
 
@@ -215,7 +220,7 @@ impl Menu {
     }
 
     /// What to ask the daemon for the menu that shows: the commands and skills of the thread's agent in its folder,
-    /// once, and the files that match the word, each time it changes.
+    /// unless it said within [`KEPT_FOR`], and the files that match the word, each time it changes.
     fn asks(&mut self) -> Vec<ClientMessage> {
         let Some(open) = &self.open else { return Vec::new() };
         let Context { agent, folder, .. } = &self.context;
@@ -223,7 +228,8 @@ impl Menu {
             Kind::Command | Kind::Skill => {
                 let Some(agent) = agent else { return Vec::new() };
                 let key = (agent.clone(), folder.clone());
-                if self.commands.contains_key(&key) || !self.asking.insert(key) {
+                let fresh = self.commands.get(&key).is_some_and(|(said, _)| said.elapsed() < KEPT_FOR);
+                if fresh || !self.asking.insert(key) {
                     return Vec::new();
                 }
                 vec![ClientMessage::Commands { agent: agent.clone(), folder: folder.clone() }]
@@ -243,7 +249,7 @@ impl Menu {
     /// The commands and skills the thread's agent offers in its folder, once the daemon has said.
     fn offered(&self) -> Option<&CommandList> {
         let agent = self.context.agent.clone()?;
-        self.commands.get(&(agent, self.context.folder.clone()))
+        self.commands.get(&(agent, self.context.folder.clone())).map(|(_, commands)| commands)
     }
 
     /// The entries of the menu that shows, best first.

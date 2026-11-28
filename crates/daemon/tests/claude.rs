@@ -8,8 +8,9 @@ use ItemKind::{
 };
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, DaemonMessage, Heard, Item, ItemId, ItemKind, ItemState, Limit, Limits, Reply,
-    Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread, ThreadEvent, Used, Window,
+    Answer, Attachment, Bytes, ClientMessage, DaemonMessage, Heard, Item, ItemId, ItemKind, ItemState, Limit, Limits,
+    Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread, ThreadEvent, Upload, Used,
+    Window,
 };
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
@@ -54,7 +55,16 @@ async fn converse_in(path: &Path, mode: RuntimeMode, prompts: &[String]) -> (Thr
     let mut events = Vec::new();
     for prompt in prompts {
         let (text, send_id, selection) = (prompt.clone(), SendId::new().unwrap(), selection.clone());
-        client.send(ClientMessage::Send { steer: None, thread: thread.id, text, send_id, selection }).await;
+        client
+            .send(ClientMessage::Send {
+                steer: None,
+                attachments: Vec::new(),
+                thread: thread.id,
+                text,
+                send_id,
+                selection,
+            })
+            .await;
         for event in client.events_until_turn_completes(thread.id).await {
             thread.apply(&event);
             events.push(event);
@@ -543,6 +553,7 @@ async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_r
             text: prompt.clone(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
@@ -597,6 +608,7 @@ async fn replay_answered(path: &str, answer: Answer) -> (Thread, Item, Vec<Value
             text: prompt,
             send_id: SendId::new().unwrap(),
             selection,
+            attachments: Vec::new(),
         })
         .await;
     let asked = |thread: &Thread| thread.items.iter().any(|item| item.kind == PermissionRequest);
@@ -695,7 +707,14 @@ async fn a_request_allowed_for_the_session_keeps_what_claude_code_suggests_for_t
 
     let send_id = SendId::new().unwrap();
     client
-        .send(ClientMessage::Send { thread: thread.id, text: "Test".to_owned(), send_id, selection: None, steer: None })
+        .send(ClientMessage::Send {
+            thread: thread.id,
+            text: "Test".to_owned(),
+            send_id,
+            selection: None,
+            steer: None,
+            attachments: Vec::new(),
+        })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
     let asked = thread.items.iter().find(|item| item.kind == PermissionRequest).unwrap().id;
@@ -738,6 +757,7 @@ async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_mess
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
@@ -759,6 +779,64 @@ async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_mess
     assert_eq!(launches, [vec![options(None), user("First"), json!({"type": "interrupt"}), user("Second")]]);
 }
 
+/// A message sent into a running turn goes to Claude to take up next, as T3 Code steers one, with its files as a
+/// message that opens a turn carries them, and is answered in that turn: Claude ending the turn on its first reply
+/// before it has taken the message up ends nothing, since it answers the message next, naming it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_into_the_turn_goes_to_claude_next_and_is_answered_in_that_turn() {
+    let working = reply("Working");
+    let ended_before_reading = json!({
+        "type": "result", "subtype": "success", "is_error": false, "result": "Working",
+        "user_message_uuids": [EARLIER_UUID], "session_id": "s"
+    });
+    let steered = [vec![ended_before_reading.to_string()], reply("Steered")].concat();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![working[..2].to_vec(), steered]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    let id = thread.id;
+    let pixels = b"\x89PNG\r\n\x1a\n pixels".to_vec();
+    let shot = Upload {
+        name: "shot.png".to_owned(),
+        media_type: "image/png".to_owned(),
+        bytes: Bytes(pixels.clone()),
+        pasted: false,
+    };
+    let send = |text: &str, steer, attachments| ClientMessage::Send {
+        thread: id,
+        text: text.to_owned(),
+        send_id: SendId::new().unwrap(),
+        selection: None,
+        attachments,
+        steer,
+    };
+    client.send(send("First", None, Vec::new())).await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Working")).await;
+    client.send(send("Second", thread.running_turn, vec![shot])).await;
+    tokio::time::timeout(Duration::from_secs(10), client.settle(&mut thread)).await.expect("the turn never ended");
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Working", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Steered", false),
+        ]
+    );
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    let content = launches[0][2]["message"]["content"].clone();
+    let source = json!({"type": "base64", "media_type": "image/png", "data": Bytes(pixels).base64()});
+    assert_eq!(content[0], json!({"type": "image", "source": source}));
+    let pointed = content[1]["text"].as_str().unwrap();
+    assert!(pointed.starts_with("Second\n\n[Attached image \"shot.png\" is saved at: /"), "{pointed}");
+    let mut steer = user("Second");
+    steer["message"]["content"] = content;
+    steer["priority"] = json!("next");
+    assert_eq!(launches, [vec![options(None), user("First"), steer]]);
+}
+
 /// An adapter that has stopped answering is ended once Claude has had its time to stop, and the next message goes
 /// once, to a new adapter that resumes the session.
 #[tokio::test(flavor = "multi_thread")]
@@ -775,6 +853,7 @@ async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_me
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
@@ -937,6 +1016,7 @@ fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
                 text: "First".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
@@ -961,6 +1041,7 @@ async fn partly_replied(path: &Path) -> (Client, Thread) {
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
@@ -1388,6 +1469,7 @@ async fn turns_claude_starts_by_itself_between_the_users_show_why_as_their_own_a
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     for _ in 0..4 {
@@ -1432,6 +1514,7 @@ async fn converse_settled(path: &Path, prompts: &[&str]) -> Thread {
                     text: prompt.to_owned(),
                     send_id: SendId::new().unwrap(),
                     selection: None,
+                    attachments: Vec::new(),
                 })
                 .await;
             let answered = |thread: &Thread| {
@@ -1799,6 +1882,7 @@ async fn a_recorded_session_in_which_claude_asks_questions_replays_with_the_repl
             text: prompt.clone(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     let asking = |thread: &Thread| thread.items.iter().find(|item| item.kind == Question).map(|item| item.id);
@@ -1969,6 +2053,7 @@ async fn an_adapter_that_writes_while_not_reading_is_still_read_and_hears_the_in
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
@@ -2014,6 +2099,7 @@ async fn a_turn_claude_starts_by_itself_ends_only_at_a_result_of_its_own() {
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     for _ in 0..2 {
@@ -2071,6 +2157,7 @@ async fn a_turn_claude_starts_by_itself_asks_permission_and_hears_the_answer() {
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == PermissionRequest)).await;
@@ -2120,6 +2207,7 @@ async fn a_turn_claude_starts_by_itself_is_interrupted_by_naming_what_opened_it(
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
@@ -2186,6 +2274,7 @@ async fn a_recorded_session_in_which_claude_wakes_by_itself_replays_each_turn_in
         text: text.clone(),
         send_id: SendId::new().unwrap(),
         selection: None,
+        attachments: Vec::new(),
     };
     let (wait, again, ok, last) = (send(&prompts[0]), send(&prompts[1]), send(&prompts[2]), send(&prompts[3]));
 
@@ -2425,6 +2514,7 @@ fn a_message_handed_to_claude_as_the_daemon_stopped_is_never_sent_again_and_its_
                 text: "Second".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         thread.id
@@ -2500,6 +2590,7 @@ async fn replay_interrupted_call(changed: impl FnOnce(&mut Vec<String>)) -> Thre
             text: prompts[0].clone(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     allow_the_request(&mut client, &mut thread).await;

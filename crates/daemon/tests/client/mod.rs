@@ -239,11 +239,14 @@ impl Client {
         }
     }
 
-    /// The next change to the list this connection follows.
+    /// The next change to a thread in the list this connection follows, passing over those to its projects.
     pub async fn listed(&mut self) -> ThreadSummary {
-        match self.message().await {
-            Some(DaemonMessage::Listed { thread }) => thread,
-            other => panic!("expected a change to the list, got {other:?}"),
+        loop {
+            match self.message().await {
+                Some(DaemonMessage::Listed { thread }) => return thread,
+                Some(DaemonMessage::ProjectListed { .. } | DaemonMessage::ProjectUnlisted { .. }) => {}
+                other => panic!("expected a change to the list, got {other:?}"),
+            }
         }
     }
 
@@ -262,7 +265,15 @@ impl Client {
     /// As [`Self::exchange`], with the message sent to run on `selection`.
     pub async fn exchange_on(&mut self, thread: &mut Thread, text: &str, selection: Option<Selection>) {
         let (text, send_id) = (text.to_owned(), SendId::new().unwrap());
-        self.send(ClientMessage::Send { steer: None, thread: thread.id, text, send_id, selection }).await;
+        self.send(ClientMessage::Send {
+            steer: None,
+            attachments: Vec::new(),
+            thread: thread.id,
+            text,
+            send_id,
+            selection,
+        })
+        .await;
         for event in self.events_until_turn_completes(thread.id).await {
             thread.apply(&event);
         }

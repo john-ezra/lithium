@@ -1,6 +1,7 @@
 //! Turns the lines Claude's adapter writes, the Agent SDK's messages and the adapter's own failure, into the
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
+use crate::agent::Given;
 use nullcode_protocol::{
     Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
 };
@@ -26,6 +27,11 @@ pub enum Step {
     Append {
         key: Key,
         text: String,
+    },
+    /// What the tool call `key` was asked to do, whole.
+    Input {
+        key: Key,
+        given: Given,
     },
     Complete {
         key: Key,
@@ -354,6 +360,25 @@ pub fn takes_up(line: &str, message: &str) -> bool {
     whose(line, Some(&[message.to_owned()])) == Whose::This
 }
 
+/// What `line` says of messages sent with identifiers: those it says Claude has taken up, and the one, if any, Claude
+/// Code dropped from its queue unread. A line of a message's way through the queue says that Claude starts it, or that
+/// Claude Code cancelled, discarded, or refused it; its word that a message is completed says nothing, as T3 Code
+/// reads it, since Claude Code says so of one it never started. Any other line has taken up those it names.
+fn steering(line: &str) -> (Vec<String>, Option<String>) {
+    let (Ok(Kind { kind, state, .. }), Ok(names)) = (serde_json::from_str(line), decode::<Names>(line)) else {
+        return (Vec::new(), None);
+    };
+    let Names { user_message_uuid, user_message_uuids, command_uuid } = names;
+    if kind != "command_lifecycle" {
+        return (user_message_uuids.into_iter().flatten().chain(user_message_uuid).collect(), None);
+    }
+    match (command_uuid, state.as_deref()) {
+        (Some(message), Some("started")) => (vec![message], None),
+        (Some(message), Some("cancelled" | "discarded" | "refused")) => (Vec::new(), Some(message)),
+        _ => (Vec::new(), None),
+    }
+}
+
 /// A stream event's kind.
 #[derive(Deserialize)]
 struct EventKind {
@@ -416,12 +441,28 @@ const QUESTION_TOOL: &str = "AskUserQuestion";
 /// The tool Claude asks to leave plan mode with, proposing its plan.
 const PLAN_EXIT_TOOL: &str = "ExitPlanMode";
 
+/// What the turn says of a message sent into it that Claude Code dropped from its queue unread.
+const DROPPED: &str =
+    "Claude did not take the message sent into this turn, so it has not read it. Send it again to have it answered.";
+
 /// The translation of one turn: feed it each line the adapter writes, in order.
 #[derive(Default)]
 pub struct Translator {
     /// The identifiers of the messages the turn answers, once known: the user's message's, or, for a turn Claude
     /// started by itself, those its first line naming any names, as a turn it re-runs does.
     answers: Option<Vec<String>>,
+    /// The identifiers of the messages sent into the turn to steer it, which it answers too, as [`Self::steer`] says.
+    steers: Vec<String>,
+    /// Those of `steers` Claude has yet to take up.
+    unread: Vec<String>,
+    /// Whether a message has been sent into the turn since a result last ended a stretch of it, so that a result that
+    /// says Claude Code broke off what it was doing is its taking that message up, and no end.
+    steered: bool,
+    /// Whether Claude has ended the turn well while a message sent into it was unread, which it then answers as a
+    /// turn of its own that comes next: the turn goes on until then, or ends here if Claude drops that message.
+    held: bool,
+    /// Whether the user has interrupted the turn, which then ends at Claude's next result, whatever it says.
+    interrupted: bool,
     /// The last failure Claude Code reported in a result that names no message, since the last line that named the
     /// turn.
     nameless_failure: Option<NamelessFailure>,
@@ -553,6 +594,76 @@ impl Translator {
         self.nameless_failure.as_ref()
     }
 
+    /// Counts the message sent into the turn with the identifier `message`, as T3 Code steers one, among those the
+    /// turn answers: every line that names it is the turn's, and its result may end the turn. Until a line says Claude
+    /// has taken it up, a result that ends the turn well is held, since Claude answers such a message in a turn of its
+    /// own that comes next, which is this one's still.
+    pub fn steer(&mut self, message: String) {
+        self.steers.push(message.clone());
+        self.unread.push(message);
+        self.steered = true;
+    }
+
+    /// The identifiers of the messages sent into the turn that Claude has yet to take up.
+    pub fn unread(&self) -> &[String] {
+        &self.unread
+    }
+
+    /// Whether the user has interrupted the turn.
+    pub fn interrupted(&self) -> bool {
+        self.interrupted
+    }
+
+    /// Hears that the user interrupted the turn, and says whether it ends now: Claude has ended it but for a message
+    /// sent into it, so nothing more of it comes.
+    pub fn interrupt(&mut self) -> bool {
+        self.interrupted = true;
+        std::mem::take(&mut self.held)
+    }
+
+    /// The identifiers of the messages the turn answers so far, steers among them, or `None` for a turn Claude started
+    /// by itself that has yet to name any and has had none sent into it.
+    fn answered(&self) -> Option<Vec<String>> {
+        if self.answers.is_none() && self.steers.is_empty() {
+            return None;
+        }
+        Some(self.answers.iter().flatten().chain(&self.steers).cloned().collect())
+    }
+
+    /// Hears what `line` says of the messages sent into the turn that Claude has yet to take up: those it names Claude
+    /// has taken up, and one Claude Code drops from its queue is said, in the turn, not to have been read. Once the
+    /// last is dropped, a result held for it ends the turn.
+    fn hear_steers(&mut self, line: &str, steps: &mut Vec<Step>) {
+        if self.unread.is_empty() {
+            return;
+        }
+        let (taken, dropped) = steering(line);
+        let before = self.unread.len();
+        self.unread.retain(|message| !taken.contains(message));
+        if self.unread.len() < before {
+            self.held = false;
+        }
+        let Some(at) = dropped.and_then(|dropped| self.unread.iter().position(|message| *message == dropped)) else {
+            return;
+        };
+        self.unread.remove(at);
+        let key = self.keys.next();
+        steps.extend([Step::Start { key, kind: ItemKind::Notice, text: DROPPED.to_owned() }, Step::Complete { key }]);
+        if self.unread.is_empty() && std::mem::take(&mut self.held) {
+            steps.push(Step::TurnEnded(Ok(())));
+        }
+    }
+
+    /// Ends as cut off what the stream has shown of the message streaming now, which Claude Code broke off.
+    fn cut_off(&mut self, steps: &mut Vec<Step>) {
+        for block in self.streaming.iter_mut().flat_map(|streaming| streaming.blocks.values_mut()) {
+            if let (Some(key), false) = (block.item, block.ended) {
+                steps.push(Step::Fail { key });
+            }
+            block.ended = true;
+        }
+    }
+
     /// The steps `line` calls for. A line that is not a message the translation knows is an error, and the turn
     /// goes on without it.
     pub fn read(&mut self, line: &str) -> Result<Vec<Step>, DecodeError> {
@@ -561,7 +672,8 @@ impl Translator {
             Ok(message) => message,
             Err(error) => return unreadable_request(line).map(|step| vec![step]).ok_or(error),
         };
-        let unnamed = match whose(line, self.answers.as_deref()) {
+        self.hear_steers(line, &mut steps);
+        let unnamed = match whose(line, self.answered().as_deref()) {
             Whose::Unnamed => true,
             // A turn Claude started by itself answers the messages its first line naming any names.
             Whose::Another(answers) if self.answers.is_none() => {
@@ -636,7 +748,7 @@ impl Translator {
             }
             // A result that names no message ends no turn that answers one: it may be Claude Code's account of its
             // own failure, which is why the turn failed should the adapter stop before the turn's own result.
-            Message::Result { subtype, is_error, result, errors, startup_failure_reason }
+            Message::Result { subtype, is_error, result, errors, startup_failure_reason, .. }
                 if unnamed && self.answers.is_some() =>
             {
                 if let Err(reason) = outcome(&subtype, is_error, result, errors) {
@@ -644,8 +756,25 @@ impl Translator {
                     self.nameless_failure = Some(NamelessFailure { reason, refused });
                 }
             }
+            // Claude Code breaks off its reply or its calls to take up a message sent into the turn, which it then
+            // answers in the same turn, as T3 Code reads it.
+            Message::Result { terminal_reason: Some(reason), .. }
+                if self.steered
+                    && !self.interrupted
+                    && (reason == "aborted_streaming" || reason == "aborted_tools") =>
+            {
+                if reason == "aborted_streaming" {
+                    self.cut_off(&mut steps);
+                }
+            }
             Message::Result { subtype, is_error, result, errors, .. } => {
-                steps.push(Step::TurnEnded(outcome(&subtype, is_error, result, errors)));
+                self.steered = false;
+                let outcome = outcome(&subtype, is_error, result, errors);
+                // A result that names no message cannot say the message sent into the turn will be answered next.
+                match outcome.is_ok() && !self.interrupted && !self.unread.is_empty() && !unnamed {
+                    true => self.held = true,
+                    false => steps.push(Step::TurnEnded(outcome)),
+                }
             }
             Message::PermissionRequest { id, tool_name, input, .. } if tool_name == QUESTION_TOOL => {
                 let input = input.into_value();
@@ -756,7 +885,9 @@ impl Translator {
                 ContentBlock::ToolUse { id, name, input } => {
                     let key = self.keys.next();
                     self.tools.insert(id, key);
+                    let given = input.given(&name);
                     steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: input.summary(name) });
+                    steps.push(Step::Input { key, given });
                     continue;
                 }
                 ContentBlock::Other => continue,
@@ -872,6 +1003,9 @@ enum Message {
         /// Why Claude Code refused to start, on the result it writes before it exits for that.
         #[serde(default, deserialize_with = "lenient")]
         startup_failure_reason: Option<String>,
+        /// Why the stretch of the turn the result ends ended, as Claude Code says.
+        #[serde(default, deserialize_with = "lenient")]
+        terminal_reason: Option<String>,
     },
     /// The adapter's own lines, not the SDK's.
     AdapterError {
@@ -1405,6 +1539,35 @@ impl Input {
         Some(fields.collect::<Vec<_>>().join("\n")).filter(|detail| !detail.is_empty())
     }
 
+    /// What the tool named `name` was asked to do, in the form T3 Code keeps for the kind of tool it is: Bash's
+    /// command line, the file an edit or a write changes, and any other tool's input as Claude wrote it. A command or
+    /// an edit that names no command or file is kept as any other tool's input is.
+    fn given(&self, name: &str) -> Given {
+        let field = |names: &[&str]| {
+            names.iter().find_map(|wanted| {
+                let (_, value) = self.0.iter().find(|(name, _)| name == wanted)?;
+                value.as_str().filter(|text| !text.trim().is_empty()).map(str::to_owned)
+            })
+        };
+        let tool: String = name.chars().filter(|c| !c.is_whitespace() && !matches!(c, '_' | '-')).collect();
+        let given = match tool.to_lowercase().as_str() {
+            "bash" => field(&["command", "cmd", "script"]).map(Given::Command),
+            "edit" | "multiedit" | "notebookedit" | "write" => {
+                field(&["file_path", "notebook_path", "path", "filename", "fileName"])
+                    .map(|path| Given::Edit(vec![path]))
+            }
+            _ => None,
+        };
+        given.unwrap_or_else(|| {
+            let fields: Vec<String> = self
+                .0
+                .iter()
+                .map(|(name, value)| format!("{}:{value}", serde_json::Value::from(name.as_str())))
+                .collect();
+            Given::Tool(format!("{{{}}}", fields.join(",")))
+        })
+    }
+
     fn into_value(self) -> serde_json::Value {
         serde_json::Value::Object(self.0.into_iter().collect())
     }
@@ -1462,14 +1625,23 @@ mod tests {
         ]}}"#;
         steps.extend(Translator::default().read(&written.replace('\n', "")).unwrap());
 
-        let texts: Vec<_> = steps
-            .iter()
-            .map(|step| match step {
-                Step::Start { text, .. } => text.as_str(),
+        let (mut texts, mut given) = (Vec::new(), Vec::new());
+        for step in steps {
+            match step {
+                Step::Start { text, .. } => texts.push(text),
+                Step::Input { given: input, .. } => given.push(input),
                 other => panic!("{other:?}"),
-            })
-            .collect();
+            }
+        }
         assert_eq!(texts, ["Bash cargo test", "Bash", "Write /notes.txt"]);
+        // As T3 Code keeps them: Bash as its command line, a write as its file, and any other tool as written.
+        let todos = r#"{"todos":[{"content":"nested text is not the gist"}]}"#;
+        let given_whole = [
+            Given::Command("\n  cargo test\n  --locked".to_owned()),
+            Given::Tool(todos.to_owned()),
+            Given::Edit(vec!["/notes.txt".to_owned()]),
+        ];
+        assert_eq!(given, given_whole);
     }
 
     fn rate_limit(info: serde_json::Value) -> serde_json::Value {
@@ -1582,7 +1754,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            steps[2..],
+            steps[4..],
             [
                 attach(1, "text/plain", b"one string"),
                 Step::Complete { key: Key(1) },
@@ -1620,10 +1792,10 @@ mod tests {
             assistant[0],
             Step::Skipped(Passed::Unexpected { item: "block", number: 1, list: "an assistant message" })
         );
-        let [Step::Skipped(block), Step::Skipped(part), ..] = &steps[1..] else {
+        let [Step::Skipped(block), Step::Skipped(part), ..] = &steps[2..] else {
             panic!("the unexpected shapes were not said to be skipped: {steps:?}");
         };
-        assert_eq!(steps[3..], [attach(1, "text/plain", b"still read"), Step::Complete { key: Key(1) }]);
+        assert_eq!(steps[4..], [attach(1, "text/plain", b"still read"), Step::Complete { key: Key(1) }]);
         assert_eq!(block.to_string(), "block 1 of a user message, which is not of the expected shape");
         assert_eq!(part.to_string(), "part 1 of a tool result, which is not of the expected shape");
         assert!(!format!("{steps:?}").contains("MARKER"), "a skipped block is quoted: {steps:?}");
@@ -1777,7 +1949,7 @@ mod tests {
         let steps = read_all(&[tool_use("a", json!({"command": "rm -rf build"})), tool_result("a", true, why)]);
 
         assert_eq!(
-            steps[1..],
+            steps[2..],
             [attach(1, "text/plain", b"This command requires approval\nmore"), Step::Fail { key: Key(1) }]
         );
     }
@@ -1849,7 +2021,7 @@ mod tests {
     fn a_permission_request_names_its_call_and_keeps_claudes_words() {
         let mut translator = Translator::default();
         let called = translator.read(&tool_use("toolu_1", json!({"command": "rm -rf build"})).to_string()).unwrap();
-        let [Step::Start { key: call, .. }] = called[..] else { panic!("no call: {called:?}") };
+        let [Step::Start { key: call, .. }, Step::Input { .. }] = called[..] else { panic!("no call: {called:?}") };
 
         let options = r#"{"toolUseID":"toolu_1","title":"Claude wants to remove build"}"#;
         let known = translator.read(&request(1, r#"{"command":"rm -rf build"}"#, options)).unwrap();
@@ -2038,7 +2210,7 @@ mod tests {
     fn a_request_withdrawn_fails_with_the_call_it_was_about() {
         let mut translator = Translator::default();
         let called = translator.read(&tool_use("toolu_1", json!({"command": "rm -rf build"})).to_string()).unwrap();
-        let [Step::Start { key: call, .. }] = called[..] else { panic!("no call: {called:?}") };
+        let [Step::Start { key: call, .. }, Step::Input { .. }] = called[..] else { panic!("no call: {called:?}") };
         let asked = translator.read(&request(1, r#"{"command":"rm -rf build"}"#, r#"{"toolUseID":"toolu_1"}"#));
         let [Step::Ask { key: request, .. }] = asked.unwrap()[..] else { panic!("not asked") };
 
@@ -2073,7 +2245,7 @@ mod tests {
         let missing = attach(3, "text/plain", b"cat: missing: No such file or directory");
         let fail = |key| Step::Fail { key: Key(key) };
         assert_eq!(
-            steps.iter().filter(|step| !matches!(step, Step::Start { .. })).collect::<Vec<_>>(),
+            steps.iter().filter(|step| !matches!(step, Step::Start { .. } | Step::Input { .. })).collect::<Vec<_>>(),
             [&fail(1), &denied, &fail(2), &missing, &fail(3)]
         );
     }

@@ -179,6 +179,7 @@ mod tests {
             request: None,
             questions: None,
             send_id: None,
+            input: None,
         };
         thread.items.extend([
             item(2, ItemKind::UserMessage, "Second question"),

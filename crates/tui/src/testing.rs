@@ -4,10 +4,11 @@
 use crate::conversation::ARM_AFTER;
 use crate::drafts::Drafts;
 use crate::link::Disconnected;
+use crate::notify::{Notifications, Tell};
 use crate::screen::{Start, build};
 use nullcode_protocol::{
-    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Question, SendId, Takes,
-    Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
+    Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Project, ProjectId, Question,
+    SendId, Takes, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
 };
 use nullcode_testing::TestFolder;
 use opentui::testing::TestApp;
@@ -25,8 +26,8 @@ pub(crate) fn unnamed_id() -> SendId {
 /// names.
 pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
     let unnamed = |message: &ClientMessage| match message.clone() {
-        ClientMessage::Send { thread, text, selection, steer, .. } => {
-            ClientMessage::Send { thread, text, send_id: unnamed_id(), selection, steer }
+        ClientMessage::Send { thread, text, selection, steer, attachments, .. } => {
+            ClientMessage::Send { thread, text, send_id: unnamed_id(), selection, steer, attachments }
         }
         ClientMessage::Start { agent, folder, worktree, .. } => {
             ClientMessage::Start { agent, folder, worktree, send_id: unnamed_id() }
@@ -36,16 +37,28 @@ pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
     sent.iter().map(unnamed).collect()
 }
 
+/// `sent` as [`unnamed`] has it, without the visits that say the user saw a turn end, for a test about the rest.
+pub(crate) fn besides_visits(sent: &[ClientMessage]) -> Vec<ClientMessage> {
+    unnamed(sent).into_iter().filter(|message| !matches!(message, ClientMessage::Seen { .. })).collect()
+}
+
 /// The message `text` for the thread `thread`, as [`unnamed`] has it.
 pub(crate) fn message(thread: ThreadId, text: &str) -> ClientMessage {
-    ClientMessage::Send { steer: None, thread, text: text.to_owned(), send_id: unnamed_id(), selection: None }
+    ClientMessage::Send {
+        steer: None,
+        thread,
+        text: text.to_owned(),
+        send_id: unnamed_id(),
+        selection: None,
+        attachments: Vec::new(),
+    }
 }
 
 /// The message `text` for the thread `thread`, as [`unnamed`] has it, sent while the turn `turn` opened runs, into
 /// that turn.
 pub(crate) fn message_into(thread: ThreadId, text: &str, turn: ItemId) -> ClientMessage {
     let (text, send_id, steer) = (text.to_owned(), unnamed_id(), Some(turn));
-    ClientMessage::Send { thread, text, send_id, selection: None, steer }
+    ClientMessage::Send { thread, text, send_id, selection: None, steer, attachments: Vec::new() }
 }
 
 /// A screen for a thread that already holds one exchange, and the messages it hands to the daemon.
@@ -68,16 +81,21 @@ pub(crate) fn earlier() -> Thread {
         id: THREAD,
         started_by: Some(started_by()),
         agent: "test".to_owned(),
+        project: project_of(PROJECT),
         folder: "/home/someone/project".to_owned(),
         tasks: Vec::new(),
         delegated_from: None,
         turns: vec![ItemId(0)],
+        renamed: None,
+        place: Default::default(),
+        pull_requests: Vec::new(),
         items: vec![
             Item {
                 id: ItemId(0),
                 kind: ItemKind::UserMessage,
                 text: "Earlier question".to_owned(),
                 attachments: Vec::new(),
+                input: None,
                 state: ItemState::Complete,
                 request: None,
                 questions: None,
@@ -88,6 +106,7 @@ pub(crate) fn earlier() -> Thread {
                 kind: ItemKind::AssistantText,
                 text: "Earlier answer".to_owned(),
                 attachments: Vec::new(),
+                input: None,
                 state: ItemState::Complete,
                 request: None,
                 questions: None,
@@ -102,6 +121,8 @@ pub(crate) fn earlier() -> Thread {
         settings: Default::default(),
         limits: nullcode_protocol::Limits::NotYetKnown,
         selection: None,
+        ended: Some(ItemId(0)),
+        seen: Some(ItemId(0)),
     }
 }
 
@@ -126,7 +147,8 @@ pub(crate) fn starting_with(
 ) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let app = TestApp::new(width, height);
     let sent = Rc::new(RefCell::new(Vec::new()));
-    build(&app, start, Some("/home/someone".to_owned()), None, drafts, || NOW.get(), {
+    let notifications = Notifications::kept_nowhere(Box::new(Told));
+    build(&app, start, Some("/home/someone".to_owned()), None, drafts, notifications, || NOW.get(), {
         let sent = sent.clone();
         move |message| {
             let taken = LINK_TAKES.get();
@@ -145,6 +167,31 @@ thread_local! {
     static LINK_TAKES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// The time the screens of this test's thread take it to be, in seconds since the Unix epoch.
     static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(EPOCH) };
+    /// What the screens of this test's thread have told the user, as [`told`] gives it.
+    static TOLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A terminal that shows desktop notifications, whose bell and notifications this test's thread records.
+struct Told;
+
+impl Tell for Told {
+    fn ring(&mut self, _: &opentui::prelude::App) {
+        TOLD.with_borrow_mut(|told| told.push("bell".to_owned()));
+    }
+
+    fn show(&mut self, _: &opentui::prelude::App, title: &str, body: &str) {
+        TOLD.with_borrow_mut(|told| told.push(format!("{title}: {body}")));
+    }
+
+    fn shows(&self, _: &opentui::prelude::App) -> bool {
+        true
+    }
+}
+
+/// What the screens of this test's thread have told the user since this was last asked: `bell` for each ring of the
+/// bell, and each desktop notification as its title and body.
+pub(crate) fn told() -> Vec<String> {
+    TOLD.take()
 }
 
 /// The time each test's screens take it to be at first: 2026-01-01 00:00:00 UTC.
@@ -183,7 +230,13 @@ pub(crate) fn event(event: ThreadEvent) -> DaemonMessage {
 }
 
 pub(crate) fn waiting(id: u64, text: &str) -> DaemonMessage {
-    event(ThreadEvent::MessageWaiting { item: ItemId(id), text: text.to_owned(), send_id: None, selection: None })
+    event(ThreadEvent::MessageWaiting {
+        item: ItemId(id),
+        text: text.to_owned(),
+        send_id: None,
+        selection: None,
+        attachments: Vec::new(),
+    })
 }
 
 pub(crate) fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {
@@ -305,9 +358,31 @@ pub(crate) fn in_order(frame: &str, texts: &[&str]) -> bool {
 
 pub(crate) const PROJECT: &str = "/home/someone/project";
 
+/// The project a test's daemon keeps `folder` in, the same each time for the same folder.
+pub(crate) fn project_of(folder: &str) -> ProjectId {
+    ProjectId(folder.bytes().fold(7, |id: u64, byte| id.wrapping_mul(31).wrapping_add(u64::from(byte))))
+}
+
+/// The projects of the folders `threads` work in, each titled by its folder's last name.
+pub(crate) fn projects_of(threads: &[ThreadSummary]) -> Vec<Project> {
+    let mut folders: Vec<&str> = threads.iter().map(|thread| thread.folder.as_str()).collect();
+    folders.sort_unstable();
+    folders.dedup();
+    folders.into_iter().map(project).collect()
+}
+
+/// The project of `folder`, titled by its last name.
+pub(crate) fn project(folder: &str) -> Project {
+    let title = folder.rsplit('/').next().unwrap_or(folder).to_owned();
+    Project { id: project_of(folder), title, folder: folder.to_owned(), added: None, active: None }
+}
+
 pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) -> ThreadSummary {
     let (id, agent, folder, title) = (ThreadId(id), "test".to_owned(), folder.to_owned(), title.to_owned());
-    ThreadSummary { id, started_by: None, agent, folder, title, state, head: None, worktree: false, parent: None }
+    let project = project_of(&folder);
+    let (started_by, unseen) = (None, state == ThreadState::Failed);
+    let (head, worktree, parent, place) = (None, false, None, Default::default());
+    ThreadSummary { id, project, started_by, agent, folder, title, state, head, worktree, parent, place, unseen }
 }
 
 /// The daemon's threads: the one [`earlier`] is, and three more in two folders, one of which asks.
@@ -328,7 +403,8 @@ pub(crate) fn listing(
 ) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let (app, sent) = showing(width, height, earlier());
     let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-    app.proxy().send(DaemonMessage::List { agents, choosing, remembered, threads }).unwrap();
+    let projects = projects_of(&threads);
+    app.proxy().send(DaemonMessage::List { agents, choosing, remembered, projects, threads }).unwrap();
     settled(&app);
     (app, sent)
 }

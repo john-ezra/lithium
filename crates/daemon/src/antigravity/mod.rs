@@ -5,20 +5,23 @@
 //! files and no terminals, so everything else Antigravity does it does itself, and asks permission for as its settings
 //! say.
 
+mod attach;
 mod rpc;
 mod translate;
 
-use crate::agent::{Agent, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::agent::{
+    Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited};
 use crate::tools::{Bridge, Issued, Server};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    CancelNotification, ContentBlock, EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer,
-    McpServerStdio, NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
-    ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
+    CancelNotification, EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio,
+    NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
-use nullcode_protocol::{Answer, ItemId, Model, ModelList, Selection, Takes, ThreadId};
+use nullcode_protocol::{Answer, CommandList, ItemId, Model, ModelList, Selection, Takes, ThreadId};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -46,6 +49,15 @@ pub struct Antigravity {
     /// The models the last session opened offered, which are the user's choice of models: none is listed before a
     /// session has opened, since `agy` is started only for a thread.
     models: Arc<Mutex<Vec<Model>>>,
+    offered: Arc<Mutex<Offered>>,
+}
+
+/// The commands Antigravity's sessions offer, as each last said: by the folder of the session's thread, and those
+/// the last to say offered, for a folder no session has said of yet, as T3 Code keeps them.
+#[derive(Default)]
+struct Offered {
+    by_folder: HashMap<PathBuf, Vec<nullcode_protocol::Command>>,
+    last: Vec<nullcode_protocol::Command>,
 }
 
 /// Why no models are listed for Antigravity before any session of it has opened.
@@ -72,7 +84,13 @@ impl Antigravity {
             let adapter = launch(&folder);
             Box::pin(async { adapter })
         };
-        Self { launch: Arc::new(launch), groups: Groups::default(), bridge: None, models: Arc::default() }
+        Self {
+            launch: Arc::new(launch),
+            groups: Groups::default(),
+            bridge: None,
+            models: Arc::default(),
+            offered: Arc::default(),
+        }
     }
 
     /// Reaches Antigravity through processes started from the command `command` makes, each in the thread's folder
@@ -91,7 +109,7 @@ impl Antigravity {
                 })
             }
         };
-        Self { launch: Arc::new(launch), groups, bridge: None, models: Arc::default() }
+        Self { launch: Arc::new(launch), groups, bridge: None, models: Arc::default(), offered: Arc::default() }
     }
 
     /// Offers Antigravity the daemon's tools, through `bridge`, which each session an `agy` opens, resumes, or loads
@@ -112,6 +130,18 @@ impl Antigravity {
                 false => ModelList::Listed { models, options: BTreeMap::new() },
             };
             Box::pin(std::future::ready(listed))
+        })
+    }
+
+    /// How Antigravity lists the commands it offers a message in a folder: as the last session of a thread in that
+    /// folder said, or else as the last session to say said. It has no skills of its own to list, since T3 Code finds
+    /// them only by reading Antigravity's own files.
+    pub fn commander(&self) -> Commander {
+        let offered = Arc::clone(&self.offered);
+        Arc::new(move |folder| {
+            let offered = offered.lock().expect("the commands offered are consistent");
+            let commands = offered.by_folder.get(folder).unwrap_or(&offered.last).clone();
+            Box::pin(std::future::ready(CommandList::Listed { commands, skills: Vec::new() }))
         })
     }
 
@@ -165,8 +195,13 @@ struct Connection {
     session: String,
     /// What the session can be set to run on, and runs on.
     config: Configurable,
+    /// What `agy` takes in a prompt besides text, as it said as it started.
+    prompts: attach::Prompts,
     /// Whether this `agy` takes a prompt sent while a turn runs into that turn.
     steers: bool,
+    /// The folder of the session's thread, and where the commands it offers are kept.
+    folder: PathBuf,
+    offered: Arc<Mutex<Offered>>,
 }
 
 /// How a turn fails when Antigravity is not signed in, which it says by refusing a call as the protocol says.
@@ -260,13 +295,24 @@ impl Connection {
                 self.adapter.send(&rpc::refuse(id));
             }
             Ok(Incoming::Notification { method, params }) if method == "session/update" => {
-                self.config.hear_update(&self.session, params.as_deref());
+                self.hear_update(params.as_deref());
             }
             Ok(Incoming::Notification { .. }) => {}
             Ok(Incoming::Answer { .. } | Incoming::Stray) => {
                 eprintln!("nullcoded: skipped an answer from Antigravity to no call Null Code awaits");
             }
             Err(Unreadable) => eprintln!("nullcoded: skipped a line from Antigravity that is not a JSON-RPC message"),
+        }
+    }
+
+    /// Takes what the parameters of a `session/update` notification say of the session, keeping the commands it
+    /// offers, if they say.
+    fn hear_update(&mut self, params: Option<&RawValue>) {
+        self.config.hear_update(&self.session, params);
+        if let Some(commands) = self.config.commands.take() {
+            let mut offered = self.offered.lock().expect("the commands offered are consistent");
+            offered.by_folder.insert(self.folder.clone(), commands.clone());
+            offered.last = commands;
         }
     }
 
@@ -307,7 +353,8 @@ impl Connection {
     /// first, so that the prompt did not reach it. The prompt's answer is the model's work, which may take as long as
     /// the work does, so only the user's interrupt ends the wait, which needs no more than that `agy` is let go.
     async fn prompt(&mut self, text: &str, turn: &mut Turn) -> Result<Option<i64>, TurnFailed> {
-        let prompt = PromptRequest::new(self.session.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
+        let blocks = attach::prompt(text, turn.attachments(), self.prompts).await?;
+        let prompt = PromptRequest::new(self.session.clone(), blocks);
         let (id, line) = self.calls.call("session/prompt", prompt);
         self.adapter.send(&line);
         loop {
@@ -416,7 +463,10 @@ impl AntigravityAgent {
             calls: Calls::default(),
             session: String::new(),
             config: Configurable::default(),
+            prompts: attach::Prompts::default(),
             steers: false,
+            folder: self.folder.clone(),
+            offered: Arc::clone(&self.antigravity.offered),
         };
         let initialized = match connection.call("initialize", InitializeRequest::new(ProtocolVersion::V1), turn).await {
             Ok(result) => result,
@@ -433,6 +483,7 @@ impl AntigravityAgent {
             }
             None => return Err(TurnFailed(UNFOLLOWABLE.to_owned())),
         };
+        connection.prompts = agreed.prompts;
         connection.steers = agreed.steers;
         let Some(session) = self.session.clone() else {
             let params = NewSessionRequest::new(self.folder.clone()).mcp_servers(servers);
@@ -558,9 +609,11 @@ impl AntigravityAgent {
                         FromUser::Steer(message) if connection.steers && !interrupted => {
                             if let Some(message) = turn.steer(message) {
                                 apply(translator.steered(), turn, &mut items, &mut taken).await;
-                                let text = vec![ContentBlock::Text(TextContent::new(message.text))];
-                                let (id, line) =
-                                    connection.calls.call("session/prompt", PromptRequest::new(connection.session.clone(), text));
+                                let attached = turn.attached(&message.attachments);
+                                let blocks = attach::prompt(&message.text, &attached, connection.prompts).await?;
+                                let (id, line) = connection
+                                    .calls
+                                    .call("session/prompt", PromptRequest::new(connection.session.clone(), blocks));
                                 connection.adapter.send(&line);
                                 superseded.push(std::mem::replace(&mut prompt, id));
                             }
@@ -613,7 +666,7 @@ impl AntigravityAgent {
                     return ended;
                 }
                 Ok(Incoming::Notification { method, params }) if method == "session/update" => {
-                    connection.config.hear_update(&connection.session, params.as_deref());
+                    connection.hear_update(params.as_deref());
                     turn.settings(connection.config.settings());
                     apply(translator.update(params.as_deref()), turn, &mut items, &mut taken).await;
                 }
@@ -678,6 +731,11 @@ async fn apply(steps: Vec<Step>, turn: &mut Turn, items: &mut HashMap<Key, OpenI
             Step::Append { key, text } => {
                 if let Some(item) = items.get(&key) {
                     turn.append(item, &text);
+                }
+            }
+            Step::Input { key, given } => {
+                if let Some(item) = items.get(&key) {
+                    turn.give_input(item, given).await;
                 }
             }
             Step::Complete { key } => {
@@ -746,8 +804,8 @@ mod tests {
     use super::*;
     use crate::agent::tests::{Started, answered_within, ended, items, started};
     use crate::child::tests::{LONGER_THAN_THE_PIPE, Script, deaf_after, playing};
+    use crate::thread::Sent;
     use nullcode_protocol::ItemKind::{self, Failure, Interruption, UserMessage};
-    use nullcode_protocol::SendId;
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -826,7 +884,7 @@ mod tests {
         let agent = deaf(vec![INITIALIZED.to_vec(), OPENED.to_vec()], &let_go);
         let Started { _directory, thread, mut events, .. } = started(Box::new(agent));
 
-        thread.send(LONGER_THAN_THE_PIPE.to_owned(), SendId::new().unwrap(), None, None).unwrap();
+        thread.send(Sent::typed(LONGER_THAN_THE_PIPE.to_owned())).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         thread.interrupt(nullcode_protocol::ItemId(0));
         let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;

@@ -129,6 +129,7 @@ async fn a_permission_request_is_seen_by_every_client_and_the_answer_reaches_the
             text: "Take notes".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     first.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
@@ -168,6 +169,7 @@ async fn a_request_pending_when_its_turn_is_interrupted_ends_unanswered_and_a_la
             text: "Take notes".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
@@ -183,6 +185,7 @@ async fn a_request_pending_when_its_turn_is_interrupted_ends_unanswered_and_a_la
             text: "Again".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| pending(thread).is_some_and(|request| request != first)).await;
@@ -231,6 +234,7 @@ fn a_request_pending_when_the_daemon_stops_comes_back_unanswered() {
                 text: "Take notes".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         client.follow_until(&mut thread, |thread| pending(thread).is_some()).await;
@@ -254,12 +258,23 @@ fn a_request_pending_when_the_daemon_stops_comes_back_unanswered() {
 
 fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
     let text = text.to_owned();
-    Item { id: ItemId(id), kind, text, attachments: Vec::new(), state, request: None, questions: None, send_id: None }
+    Item {
+        id: ItemId(id),
+        kind,
+        text,
+        attachments: Vec::new(),
+        input: None,
+        state,
+        request: None,
+        questions: None,
+        send_id: None,
+    }
 }
 
-/// A thread just started on `agent`, none of whose agents here has a source for the account's limits.
-fn fresh(id: ThreadId, started_by: Option<SendId>, agent: &str, folder: impl Into<String>) -> Thread {
-    Thread { started_by, limits: Limits::NoSource, ..Thread::new(id, agent, folder) }
+/// The thread `started` as just started on `agent`, whose agents here have no source for the account's limits.
+fn fresh(started: &Thread, agent: &str, folder: impl Into<String>) -> Thread {
+    let (started_by, project) = (started.started_by, started.project);
+    Thread { started_by, project, limits: Limits::NoSource, ..Thread::new(started.id, agent, folder) }
 }
 
 /// The user's message `text`, in the conversation, which its client named `send_id`.
@@ -279,6 +294,7 @@ fn after_one_exchange(thread: &Thread, message: &str, send_id: SendId) -> Thread
         items: vec![said(0, message, send_id), item(1, ItemKind::AssistantText, REPLY, Complete)],
         running_turn: None,
         turns: vec![ItemId(0)],
+        ended: Some(ItemId(0)),
         ..thread.clone()
     }
 }
@@ -288,7 +304,7 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
     let path = SocketPath::new();
     start_daemon(&path, agents(Duration::ZERO));
     let (mut client, thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
-    assert_eq!(thread, fresh(thread.id, thread.started_by, "test", temp_folder()));
+    assert_eq!(thread, fresh(&thread, "test", temp_folder()));
     let send_id = SendId::new().unwrap();
 
     client
@@ -298,6 +314,7 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
             text: "Hi there".to_owned(),
             send_id,
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     let events = client.events_until_turn_completes(thread.id).await;
@@ -312,7 +329,8 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
                 item: ItemId(0),
                 text: "Hi there".to_owned(),
                 send_id: Some(send_id),
-                selection: None
+                selection: None,
+                attachments: Vec::new()
             },
             &ThreadEvent::TurnStarted { message: ItemId(0) },
             &ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: String::new() },
@@ -346,6 +364,7 @@ async fn a_message_sent_while_a_turn_runs_waits_in_view_of_every_client_and_then
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client
@@ -361,6 +380,7 @@ async fn a_message_sent_while_a_turn_runs_waits_in_view_of_every_client_and_then
             text: "Second".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
@@ -402,6 +422,7 @@ async fn an_interrupted_turn_keeps_what_it_did_says_so_and_the_message_waiting_b
                 text: text.to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
     }
@@ -435,6 +456,7 @@ async fn an_interrupt_of_a_turn_that_is_not_running_changes_nothing() {
                 text: text.to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
     }
@@ -473,6 +495,7 @@ fn a_message_still_waiting_when_the_daemon_stops_is_answered_once_it_comes_back(
                 text: "First".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         client
@@ -482,6 +505,7 @@ fn a_message_still_waiting_when_the_daemon_stops_is_answered_once_it_comes_back(
                 text: "Second".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         client.follow_until(&mut thread, |thread| thread.waiting.len() == 1 && thread.items.len() == 2).await;
@@ -525,6 +549,7 @@ async fn a_client_that_opens_a_thread_mid_reply_ends_with_the_whole_conversation
             text: "Hi there".to_owned(),
             send_id,
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     // Wait for the first piece of the reply.
@@ -564,8 +589,8 @@ async fn a_thread_starts_on_the_agent_named_in_the_folder_given_with_its_links_r
     let real = std::fs::canonicalize(folder.join("real")).unwrap();
 
     let real = real.to_str().unwrap();
-    assert_eq!(first, fresh(first.id, first.started_by, "fails", real));
-    assert_eq!(second, fresh(second.id, second.started_by, "test", temp_folder()));
+    assert_eq!(first, fresh(&first, "fails", real));
+    assert_eq!(second, fresh(&second, "test", temp_folder()));
     assert_ne!(first.id, second.id);
     assert_eq!(seen.items.last().unwrap().text, format!("Working in {real}"), "the agent works elsewhere");
 }
@@ -591,7 +616,7 @@ async fn a_start_that_names_no_agent_starts_the_thread_on_the_first_one_register
 
     match client.message().await {
         Some(DaemonMessage::Opened { thread }) => {
-            assert_eq!(thread, fresh(thread.id, thread.started_by, "panics", temp_folder()))
+            assert_eq!(thread, fresh(&thread, "panics", temp_folder()))
         }
         other => panic!("the thread was not started: {other:?}"),
     }
@@ -670,7 +695,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
     for (reason, expected) in reasons.iter().zip(expected) {
         assert!(reason.contains(expected), "{reason:?} does not say {expected:?}");
     }
-    assert_eq!(started, fresh(started.id, started.started_by, "test", temp_folder()));
+    assert_eq!(started, fresh(&started, "test", temp_folder()));
 }
 
 /// A turn that ends in failure must not leave the thread working forever, or swallow the messages after it.
@@ -749,7 +774,7 @@ async fn a_second_daemon_cannot_take_the_socket_of_a_running_one() {
 
     assert_eq!(second.err().map(|error| error.kind()), Some(io::ErrorKind::AddrInUse));
     let (_client, thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
-    assert_eq!(thread, fresh(thread.id, thread.started_by, "test", temp_folder()));
+    assert_eq!(thread, fresh(&thread, "test", temp_folder()));
 }
 
 /// Who may connect is the kernel's report of the peer, so a directory others can enter is no reason to refuse.
@@ -763,7 +788,7 @@ async fn the_daemon_listens_at_a_socket_in_a_directory_others_can_enter() {
     start_daemon(&path, agents(Duration::ZERO));
 
     let (_client, thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
-    assert_eq!(thread, fresh(thread.id, thread.started_by, "test", temp_folder()));
+    assert_eq!(thread, fresh(&thread, "test", temp_folder()));
 }
 
 #[test]
@@ -844,6 +869,7 @@ fn a_daemon_killed_mid_reply_comes_back_with_the_turn_failed_and_what_it_wrote_k
                 text: "Hi".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         // Well past the first second of the reply, which the daemon writes while the rest streams.
@@ -933,7 +959,7 @@ fn content_an_agent_hands_over_is_referred_to_from_the_conversation_kept_once_an
         attachments
             .iter()
             .filter_map(|attachment| match attachment {
-                Attachment::Stored { sha256, .. } => Some(sha256.to_string()),
+                Attachment::Stored { sha256, .. } | Attachment::File { sha256, .. } => Some(sha256.to_string()),
                 Attachment::Inline { .. } => None,
             })
             .collect()
@@ -1009,6 +1035,7 @@ fn folder_beside(path: &SocketPath, name: &str) -> String {
 fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
     ThreadSummary {
         id: thread.id,
+        project: thread.project,
         started_by: thread.started_by,
         agent: thread.agent.clone(),
         folder: thread.folder.clone(),
@@ -1017,7 +1044,14 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         head: None,
         worktree: false,
         parent: None,
+        unseen: false,
+        place: Default::default(),
     }
+}
+
+/// `summary` of a thread whose last turn ended after the user last saw one.
+fn ended(summary: ThreadSummary) -> ThreadSummary {
+    ThreadSummary { unseen: true, ..summary }
 }
 
 /// A client picks one thread out of many, and sees which want the user, without following any of them: the list
@@ -1040,6 +1074,7 @@ async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_ev
             text: "Take notes".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut asking, |thread| pending(thread).is_some()).await;
@@ -1061,8 +1096,8 @@ async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_ev
     assert_eq!(
         listed,
         [
-            summary(&idle, "Say hello", ThreadState::Idle),
-            summary(&failed, "Break", ThreadState::Failed),
+            ended(summary(&idle, "Say hello", ThreadState::Idle)),
+            ended(summary(&failed, "Break", ThreadState::Failed)),
             summary(&asking, "Take notes", ThreadState::Asking),
         ]
     );
@@ -1073,11 +1108,31 @@ async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_ev
         [
             summary(&fresh, "", ThreadState::Idle),
             summary(&fresh, "Another", ThreadState::Working),
-            summary(&fresh, "Another", ThreadState::Idle),
+            ended(summary(&fresh, "Another", ThreadState::Idle)),
             summary(&asking, "Take notes", ThreadState::Working),
-            summary(&asking, "Take notes", ThreadState::Idle),
+            ended(summary(&asking, "Take notes", ThreadState::Idle)),
         ]
     );
+}
+
+/// A thread whose turn has ended shows so in the list until a client says the user has seen it, and again once the
+/// user marks it unread.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_shows_a_thread_unseen_from_when_its_turn_ends_until_it_is_seen_and_again_once_marked_unread() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+    client.exchange(&mut thread, "Hi").await;
+    let mut watcher = Client::join(&path.0).await;
+    let listed = watcher.list().await;
+
+    client.send(ClientMessage::Seen { thread: thread.id, turn: thread.ended.unwrap() }).await;
+    let seen = watcher.listed().await;
+    client.send(ClientMessage::MarkUnread { thread: thread.id }).await;
+    let marked = watcher.listed().await;
+
+    assert_eq!(listed, [ended(summary(&thread, "Hi", ThreadState::Idle))]);
+    assert_eq!((seen.unseen, marked.unseen), (false, true));
 }
 
 /// An agent whose turn takes [`RELAY_STEPS`] steps, each appended to its reply only once the agent of another thread
@@ -1140,6 +1195,7 @@ async fn a_turn_the_agent_starts_by_itself_runs_as_any_turn_and_a_message_sent_m
             text: "Second".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     client.follow_until(&mut thread, |thread| !thread.waiting.is_empty()).await;
@@ -1217,6 +1273,7 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
             text: "\n  Ring the bell  \nand more".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     allow_and_settle(&mut client, &mut thread).await;
@@ -1228,13 +1285,9 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
     }
 
     let title = "Ring the bell";
-    let moves = [(Working, title), (Asking, title), (Working, title), (Idle, title)];
-    let expected: Vec<_> = [(Idle, "")]
-        .into_iter()
-        .chain(moves)
-        .chain(moves)
-        .map(|(state, title)| summary(&thread, title, state))
-        .collect();
+    let moves = [Working, Asking, Working].map(|state| summary(&thread, title, state));
+    let moves = moves.into_iter().chain([ended(summary(&thread, title, Idle))]);
+    let expected: Vec<_> = [summary(&thread, "", Idle)].into_iter().chain(moves.clone()).chain(moves).collect();
     assert_eq!(changes, expected, "the woken turn did not move the thread in the list as a message's turn does");
 
     let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
@@ -1253,6 +1306,7 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
             text: "After the wake".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     allow_and_settle(&mut client, &mut thread).await;
@@ -1262,11 +1316,15 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
     }
 
     let title = "After the wake";
-    let expected: Vec<_> = [(Idle, ""), (Working, ""), (Failed, "")]
-        .into_iter()
-        .chain([(Working, title), (Asking, title), (Working, title), (Idle, title)])
-        .map(|(state, title)| summary(&thread, title, state))
-        .collect();
+    let expected = vec![
+        summary(&thread, "", Idle),
+        summary(&thread, "", Working),
+        ended(summary(&thread, "", Failed)),
+        summary(&thread, title, Working),
+        summary(&thread, title, Asking),
+        summary(&thread, title, Working),
+        ended(summary(&thread, title, Idle)),
+    ];
     assert_eq!(changes, expected, "a woken turn that failed did not show as failed, or took the title");
 }
 
@@ -1349,6 +1407,7 @@ fn questions_and_their_replies_come_back_after_a_restart_and_those_asking_as_it_
                 text: "Pick one".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         let asking = |thread: &Thread| {
@@ -1429,6 +1488,7 @@ async fn two_threads_run_turns_at_once_each_making_progress_while_the_other_is_m
                 text: "Relay".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
     }
@@ -1475,6 +1535,7 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
                 text: "Take notes".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         client.follow_until(&mut asking, |thread| pending(thread).is_some()).await;
@@ -1486,6 +1547,7 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
                 text: "Stream".to_owned(),
                 send_id: SendId::new().unwrap(),
                 selection: None,
+                attachments: Vec::new(),
             })
             .await;
         client.follow_until(&mut working, |thread| thread.items.len() == 2).await;
@@ -1508,7 +1570,7 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
     use ThreadState::{Asking, Failed, Idle, Working};
     assert_eq!(states, [Idle, Failed, Asking, Working], "the first run did not leave each state: {before:#?}");
     let stopped_in = |summary: &ThreadSummary| match summary.state {
-        Asking | Working => ThreadSummary { state: Failed, ..summary.clone() },
+        Asking | Working => ThreadSummary { state: Failed, unseen: true, ..summary.clone() },
         _ => summary.clone(),
     };
     assert_eq!(after, before.iter().map(stopped_in).collect::<Vec<_>>());
@@ -1516,6 +1578,6 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
         carried_on.items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
         ["First", REPLY, "Again", REPLY]
     );
-    let carrying_on = [ThreadSummary { state: Working, ..after[0].clone() }, after[0].clone()];
+    let carrying_on = [ThreadSummary { state: Working, unseen: false, ..after[0].clone() }, after[0].clone()];
     assert_eq!(listed, carrying_on, "the list did not follow the thread carrying on");
 }

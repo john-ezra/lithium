@@ -18,7 +18,8 @@
 //! [`ClientMessage::Answer`], and so are the questions an agent asks the user, a [`ItemKind::Question`] that any client
 //! may reply to with a [`ClientMessage::Reply`] for each question. The agent's reply streams as
 //! [`ThreadEvent::TextAppended`] changes to its item, never as copies of the whole item. An image or a large output
-//! reaches an item as an [`Attachment`] that refers to content the daemon keeps once, by the content's hash. The daemon
+//! reaches an item as an [`Attachment`] that refers to content the daemon keeps once, by the content's hash, and so does
+//! each file the user attaches to a message, which the client sends whole with it as an [`Upload`]. The daemon
 //! may send a fresh [`DaemonMessage::Snapshot`] of a thread at any time, which replaces the client's copy.
 //!
 //! A [`ClientMessage::Diff`] asks what differs in the repository of a thread's folder from the commit the folder was at
@@ -75,6 +76,20 @@
 //! going, comes after it in the list. How the list's messages and a thread's events interleave on one connection is
 //! not promised.
 //!
+//! The daemon's threads are kept in projects, each a [`Project`]: a folder the user added, which no other project
+//! has, under a title of the user's. Every thread belongs to one, [`Thread::project`], the project of the folder it
+//! was started in, or, for one an agent delegated a task to, its parent's. A [`ClientMessage::AddProject`] adds a
+//! folder as a project, or finds the project that has it, and a [`ClientMessage::RenameProject`] and a
+//! [`ClientMessage::RemoveProject`] rename and remove one; removing a project deletes its threads, as
+//! [`ClientMessage::Delete`] does each, and leaves its folder and every worktree as they are. The list of threads holds
+//! the projects too, a project with no threads among them, and tells of each that is added, renamed, or removed.
+//!
+//! A [`ClientMessage::Organize`] renames, pins, settles, or archives a thread, or undoes one of those, as T3 Code's
+//! menu of a thread does: the thread holds the title the user gave it as [`Thread::renamed`], and where it is kept
+//! among its project's threads as [`Thread::place`], which its summary carries, each change coming to its clients as
+//! an event, recorded in the thread's file first. An archived thread takes no message until it is unarchived, and a
+//! settled one that takes a message is active again.
+//!
 //! A thread may have a terminal, which runs the user's shell on the daemon's machine, in the thread's folder, and goes
 //! on running whoever follows it. A [`ClientMessage::OpenTerminal`] follows it, or starts one if none runs, as the user
 //! asks, and a [`ClientMessage::FollowTerminal`] follows again one the client showed, and no other; the daemon answers
@@ -114,6 +129,7 @@ mod diff;
 mod frame;
 mod git;
 mod hex;
+mod input;
 mod local;
 mod log;
 pub mod machines;
@@ -121,11 +137,12 @@ mod send_id;
 mod terminal;
 pub mod tools;
 
-pub use attachment::{Attachment, ContentHash};
+pub use attachment::{Attachment, ContentHash, Upload};
 pub use choice::{ModelOption, OptionValue, Options, Remembered};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
 pub use git::{ChangedFile, GitAct, GitAction, GitDone, GitStatus};
+pub use input::Input;
 pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
 pub use send_id::SendId;
@@ -138,7 +155,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 28;
+pub const PROTOCOL_VERSION: u32 = 35;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,14 +208,18 @@ pub enum ClientMessage {
     /// nothing, whatever its text: the thread shows the one it holds, as it would have had this been the first. One
     /// the daemon cannot keep in the thread's file is not taken, and the daemon says so with
     /// [`DaemonMessage::NotKept`].
-    /// It carries `selection`, what its turn runs on, if the thread's agent takes such a choice. With `steer`, the
-    /// message is sent to steer the running turn that item opened, as [`ClientMessage::SendNow`] sends a waiting one.
+    /// It carries `selection`, what its turn runs on, if the thread's agent takes such a choice, and the files the
+    /// user attached to it, in the order attached, which the daemon keeps with the message as [`Attachment::File`]s.
+    /// With `steer`, the message is sent to steer the running turn that item opened, as [`ClientMessage::SendNow`]
+    /// sends a waiting one.
     Send {
         thread: ThreadId,
         text: String,
         send_id: SendId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<Selection>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Upload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         steer: Option<ItemId>,
     },
@@ -327,6 +348,51 @@ pub enum ClientMessage {
     /// Says the room this connection has for the terminal of `thread` that it follows is now `size`, which the
     /// terminal is resized to if it takes this connection's room, and else once it does.
     ResizeTerminal { thread: ThreadId, size: TerminalSize },
+    /// Adds the folder at `folder` as a project, as the user typed it: `~` names the home directory of the daemon's
+    /// machine, and the path is otherwise absolute. A folder that is not there is made, with the folders above it, and
+    /// a path to anything but a folder is refused. A folder a project has already, with its links resolved, adds
+    /// nothing. The daemon answers with [`DaemonMessage::Project`], the project added or the one that had the folder,
+    /// or with [`DaemonMessage::Refused`].
+    AddProject { folder: String },
+    /// Renames the project `project` to `title`, without the spaces around it, which must hold something else. The
+    /// daemon answers with [`DaemonMessage::Project`], or with [`DaemonMessage::Refused`].
+    RenameProject { project: ProjectId, title: String },
+    /// Removes the project `project`: its threads are deleted, the newest first, each as [`ClientMessage::Delete`]
+    /// deletes one, leaving its worktree, and then the project; its folder, and everything on disk, is left as it is.
+    /// The daemon answers with [`DaemonMessage::ProjectRemoved`] once it is gone, or with [`DaemonMessage::Refused`],
+    /// when the threads deleted until then stay deleted.
+    RemoveProject { project: ProjectId },
+    /// Says the user has seen how the turn that the item `turn` opened in `thread` ended, as a client says once it
+    /// shows the thread to the user, if that is the thread's last [ended](Thread::ended) turn: the thread is
+    /// [unseen](Thread::unseen) no longer, as [`ThreadEvent::Seen`]. A visit to any other turn changes nothing.
+    Seen { thread: ThreadId, turn: ItemId },
+    /// Marks `thread` unread, if one of its turns has ended: it is [unseen](Thread::unseen) again until the user next
+    /// sees it, as [`ThreadEvent::Seen`] with no turn.
+    MarkUnread { thread: ThreadId },
+    /// Renames, pins, settles, or archives `thread`, or undoes one of those, as `change` says, as T3 Code's menu of a
+    /// thread does. The daemon answers with [`DaemonMessage::Organized`] once the thread's file holds the change, or
+    /// with [`DaemonMessage::Refused`], saying why not, when nothing changes.
+    Organize { thread: ThreadId, change: Organize },
+}
+
+/// A change to how a thread is kept, as T3 Code's menu of a thread offers it, which [`Thread::place`] and
+/// [`Thread::renamed`] hold. Each but a rename is refused for an archived thread, as is a settle while a turn runs,
+/// asks, or a message waits, an archive while a turn runs or a message waits or a task the thread delegated has yet to
+/// end, and an archive or unarchive that would change nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Organize {
+    /// Titles the thread so, without the spaces around it, which must hold something else.
+    Rename(String),
+    /// Keeps the thread above the project's others, and makes a settled one active again.
+    Pin,
+    Unpin,
+    /// Moves finished work out of the project's active threads without deleting it, and unpins it.
+    Settle,
+    Unsettle,
+    /// Takes the thread out of the list, to a list of archived threads of its own, where it takes no message.
+    Archive,
+    Unarchive,
 }
 
 /// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.
@@ -389,8 +455,8 @@ pub enum DaemonMessage {
     Opened {
         thread: Thread,
     },
-    /// A [`ClientMessage::Start`], [`ClientMessage::Open`], [`ClientMessage::List`], or [`ClientMessage::Delete`] the
-    /// daemon will not carry out, and why, in words for the user.
+    /// A [`ClientMessage::Start`], [`ClientMessage::Open`], [`ClientMessage::List`], [`ClientMessage::Delete`], or a
+    /// change to a project, the daemon will not carry out, and why, in words for the user.
     Refused {
         reason: String,
     },
@@ -402,15 +468,16 @@ pub enum DaemonMessage {
         thread: ThreadId,
         event: ThreadEvent,
     },
-    /// Every thread the daemon has, in increasing order of id, which replaces the client's list, and the names of the
-    /// agents it can start threads on, the first being the one a [`ClientMessage::Start`] that names none starts on,
-    /// and of those that take the user's choice of what they run on, with what it remembers of the user's choices on
-    /// each, by the agent's name, for those it remembers anything of. It answers a [`ClientMessage::List`], and may
-    /// come again at any time.
+    /// Every thread the daemon has, in increasing order of id, and every project, in increasing order of id, which
+    /// replace the client's list, and the names of the agents it can start threads on, the first being the one a
+    /// [`ClientMessage::Start`] that names none starts on, and of those that take the user's choice of what they run
+    /// on, with what it remembers of the user's choices on each, by the agent's name, for those it remembers anything
+    /// of. It answers a [`ClientMessage::List`], and may come again at any time.
     List {
         agents: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         choosing: Vec<String>,
+        projects: Vec<Project>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         remembered: BTreeMap<String, Remembered>,
         threads: Vec<ThreadSummary>,
@@ -424,6 +491,28 @@ pub enum DaemonMessage {
     /// A thread that started, or whose summary changed, which replaces any summary of it the client's list holds.
     Listed {
         thread: ThreadSummary,
+    },
+    /// A project added or renamed, which replaces any the client's list holds of the same id. A project is listed
+    /// before any thread of it is.
+    ProjectListed {
+        project: Project,
+    },
+    /// A project removed, which leaves the client's list once each of its threads has.
+    ProjectUnlisted {
+        project: ProjectId,
+    },
+    /// The project a [`ClientMessage::AddProject`] or a [`ClientMessage::RenameProject`] asked for, as it stands.
+    Project {
+        project: Project,
+    },
+    /// The project a [`ClientMessage::RemoveProject`] removed, with every thread of it.
+    ProjectRemoved {
+        project: ProjectId,
+    },
+    /// The thread a [`ClientMessage::Organize`] changed, whose file holds the change, which its events and its summary
+    /// tell.
+    Organized {
+        thread: ThreadId,
     },
     /// The models the user may choose for the agent named `agent`, as a [`ClientMessage::Models`] asked.
     Models {
@@ -573,10 +662,42 @@ pub struct Uncommitted {
     pub untracked: u64,
 }
 
+/// A folder the user added, under which its threads are kept and listed. No two projects of a daemon have one folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: ProjectId,
+    /// What the user calls it, at first the last name in its folder's path.
+    pub title: String,
+    /// The absolute path, on the daemon's machine, of its folder, with every link resolved.
+    pub folder: String,
+    /// When it was added, in milliseconds since the Unix epoch, if its record says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<u64>,
+    /// When it was last at work, as T3 Code counts a project's activity, in milliseconds since the Unix epoch: the
+    /// latest that a thread of it started or that the user sent a message to one, if either has happened since its
+    /// record began to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<u64>,
+}
+
+impl Project {
+    /// When it was last at work, or else when it was added, as T3 Code orders its projects by, if its record says.
+    pub fn activity(&self) -> Option<u64> {
+        self.active.or(self.added)
+    }
+}
+
+/// A project's number, which names it only within one daemon's state, and is never given to another there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProjectId(pub u64);
+
 /// A thread as a list shows it, kept by the daemon as the thread changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
     pub id: ThreadId,
+    /// As [`Thread::project`] gives it.
+    pub project: ProjectId,
     /// As [`Thread::started_by`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<SendId>,
@@ -592,6 +713,33 @@ pub struct ThreadSummary {
     /// The thread that delegated a task to this one, as [`Thread::delegated_from`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ThreadId>,
+    /// As [`Thread::unseen`] gives it.
+    #[serde(default)]
+    pub unseen: bool,
+    /// As [`Thread::place`] gives it.
+    #[serde(default, skip_serializing_if = "Place::is_active")]
+    pub place: Place,
+}
+
+/// Where a thread is kept among its project's, as the user organized it: pinned above the others, settled below them,
+/// or archived out of the list. Each holds when it came to be so, in milliseconds since the Unix epoch, by the
+/// daemon's clock. A thread is never both pinned and settled; archived, it keeps which it was, for when it comes back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<u64>,
+}
+
+impl Place {
+    /// Whether the thread is kept as any new one is: among the project's active threads, neither pinned nor settled
+    /// nor archived.
+    pub fn is_active(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Where a thread stands, as [`Thread::state`] gives it.
@@ -627,6 +775,10 @@ pub enum ThreadEvent {
         /// What its turn runs on, if the thread's agent takes such a choice.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<Selection>,
+        /// The files the user attached to it, each an [`Attachment::File`], which the message keeps as it joins the
+        /// conversation.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
     },
     /// The turn that answers the waiting message `message` starts, as its agent takes the message up, and the message
     /// joins the conversation.
@@ -652,6 +804,11 @@ pub enum ThreadEvent {
     AttachmentAdded {
         item: ItemId,
         attachment: Attachment,
+    },
+    /// The [`ItemKind::ToolCall`] `item` was asked to do what `input` says, in place of anything said of it before.
+    InputGiven {
+        item: ItemId,
+        input: Input,
     },
     ItemCompleted {
         item: ItemId,
@@ -752,6 +909,40 @@ pub enum ThreadEvent {
     Rewound {
         message: ItemId,
     },
+    /// The user has seen how the turn `turn` opened ended, or, with none, marked the thread unread.
+    Seen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<ItemId>,
+    },
+    /// The user titled the thread `title`, which [`Thread::title`] gives from then on.
+    Renamed {
+        title: String,
+    },
+    /// The user pinned the thread at `at`, which also makes a settled one active again.
+    Pinned {
+        at: u64,
+    },
+    Unpinned,
+    /// The thread was settled at `at`, which also unpins it.
+    Settled {
+        at: u64,
+    },
+    Unsettled,
+    /// The user archived the thread at `at`.
+    Archived {
+        at: u64,
+    },
+    Unarchived,
+    /// The pull request `link` names was linked to the thread.
+    PullRequestLinked {
+        link: PullRequestLink,
+    },
+    /// The pull request `number` of `repository` on `host` is linked to the thread no longer.
+    PullRequestUnlinked {
+        host: String,
+        repository: String,
+        number: u64,
+    },
 }
 
 /// A task a thread's agent delegated to another thread, its child, as the delegating thread holds it.
@@ -842,6 +1033,9 @@ pub struct Thread {
     pub started_by: Option<SendId>,
     /// The name the daemon knows the thread's agent by, which a [`ClientMessage::Start`] gave.
     pub agent: String,
+    /// The project the thread belongs to: the project of the folder it was started in, which a worktree the daemon
+    /// made for it was made from, or, for a thread an agent delegated a task to, its parent's.
+    pub project: ProjectId,
     /// The absolute path, on the daemon's machine, of the folder the agent works in.
     pub folder: String,
     /// The conversation, in the order its items started.
@@ -880,6 +1074,50 @@ pub struct Thread {
     /// reason for it. The thread's checkpoint numbered `n` is of its folder once its first `n` turns had ended.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<ItemId>,
+    /// The item that opened the last turn to end, if one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<ItemId>,
+    /// The item that opened the last turn whose end the user has seen, if the user has seen one since it last marked
+    /// the thread unread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<ItemId>,
+    /// The title the user gave the thread, which [`Thread::title`] gives in place of the one its messages would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<String>,
+    /// Where the user keeps the thread among its project's.
+    #[serde(default, skip_serializing_if = "Place::is_active")]
+    pub place: Place,
+    /// The pull requests linked to the thread, in the order they were linked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<PullRequestLink>,
+}
+
+/// A pull request linked to a thread, as T3 Code links one: named by its host and its repository, as `owner/name`,
+/// both in lowercase, and its number, with its address on the host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestLink {
+    pub host: String,
+    pub repository: String,
+    pub number: u64,
+    pub url: String,
+    pub source: LinkSource,
+}
+
+impl PullRequestLink {
+    /// Whether this names the pull request `number` of `repository` on `host`.
+    pub fn names(&self, host: &str, repository: &str, number: u64) -> bool {
+        self.number == number && self.host == host && self.repository == repository
+    }
+}
+
+/// How a pull request came to be linked to a thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkSource {
+    /// It was opened from the thread, by a Git action or by its agent.
+    Created,
+    /// The thread's agent linked it.
+    Agent,
 }
 
 /// What the user chose for a thread's agent to run on. A thread that holds none runs on the provider's own model in
@@ -1167,6 +1405,9 @@ pub struct WaitingMessage {
     /// What its turn runs on, as [`ThreadEvent::MessageWaiting`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Selection>,
+    /// The files the user attached to it, as [`ThreadEvent::MessageWaiting`] gives them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 /// One entry in a thread's conversation.
@@ -1178,6 +1419,10 @@ pub struct Item {
     pub text: String,
     /// In the order they were added.
     pub attachments: Vec<Attachment>,
+    /// What a [`ItemKind::ToolCall`] was asked to do, whole, once its agent has said; nothing for any other kind, and
+    /// nothing for a call kept before calls' inputs were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Input>,
     pub state: ItemState,
     /// What a [`ItemKind::PermissionRequest`] asks beyond its text, and how the user answered; nothing for any other
     /// kind.
@@ -1294,8 +1539,8 @@ pub enum ItemKind {
     AssistantText,
     /// The agent's reasoning on the way to its reply, in Markdown.
     Thinking,
-    /// A tool the agent ran: its name and a one-line summary of its input. What the tool returned comes as the
-    /// item's attachments, which for a call that failed say why.
+    /// A tool the agent ran: its name and a one-line summary of its input. The whole input comes as [`Item::input`],
+    /// and what the tool returned as the item's attachments, which for a call that failed say why.
     ToolCall,
     /// Why the turn ended in failure, in words for the user. The thread takes messages again after it.
     Failure,
@@ -1334,6 +1579,7 @@ impl Thread {
             id,
             started_by: None,
             agent: agent.into(),
+            project: ProjectId::default(),
             folder: folder.into(),
             items: Vec::new(),
             waiting: Vec::new(),
@@ -1347,6 +1593,11 @@ impl Thread {
             tasks: Vec::new(),
             delegated_from: None,
             turns: Vec::new(),
+            ended: None,
+            seen: None,
+            renamed: None,
+            place: Place::default(),
+            pull_requests: Vec::new(),
         }
     }
 
@@ -1354,9 +1605,9 @@ impl Thread {
     /// that starts for a message that is not waiting, which still runs.
     pub fn apply(&mut self, event: &ThreadEvent) {
         match event {
-            ThreadEvent::MessageWaiting { item, text, send_id, selection } => {
-                let (text, selection) = (text.clone(), selection.clone());
-                self.waiting.push(WaitingMessage { id: *item, text, send_id: *send_id, selection });
+            ThreadEvent::MessageWaiting { item, text, send_id, selection, attachments } => {
+                let (text, selection, attachments) = (text.clone(), selection.clone(), attachments.clone());
+                self.waiting.push(WaitingMessage { id: *item, text, send_id: *send_id, selection, attachments });
             }
             ThreadEvent::TurnStarted { message } => {
                 self.running_turn = Some(*message);
@@ -1370,6 +1621,21 @@ impl Thread {
                 }
             }
             ThreadEvent::WaitingRemoved { item } => self.waiting.retain(|waiting| waiting.id != *item),
+            ThreadEvent::Renamed { title } => self.renamed = Some(title.clone()),
+            ThreadEvent::Pinned { at } => self.place = Place { pinned: Some(*at), settled: None, ..self.place },
+            ThreadEvent::Unpinned => self.place.pinned = None,
+            ThreadEvent::Settled { at } => self.place = Place { pinned: None, settled: Some(*at), ..self.place },
+            ThreadEvent::Unsettled => self.place.settled = None,
+            ThreadEvent::Archived { at } => self.place.archived = Some(*at),
+            ThreadEvent::Unarchived => self.place.archived = None,
+            ThreadEvent::PullRequestLinked { link } => {
+                if !self.pull_requests.iter().any(|held| held.names(&link.host, &link.repository, link.number)) {
+                    self.pull_requests.push(link.clone());
+                }
+            }
+            ThreadEvent::PullRequestUnlinked { host, repository, number } => {
+                self.pull_requests.retain(|held| !held.names(host, repository, *number));
+            }
             ThreadEvent::Woke { item, text } => {
                 self.running_turn = Some(*item);
                 self.turns.push(*item);
@@ -1378,19 +1644,28 @@ impl Thread {
                     kind: ItemKind::Wake,
                     text: text.clone(),
                     attachments: Vec::new(),
+                    input: None,
                     state: ItemState::Complete,
                     request: None,
                     questions: None,
                     send_id: None,
                 });
             }
-            ThreadEvent::TurnCompleted => self.running_turn = None,
+            ThreadEvent::TurnCompleted => self.ended = self.running_turn.take().or(self.ended),
+            ThreadEvent::Seen { turn } => self.seen = *turn,
             ThreadEvent::Rewound { message } => {
                 if let Some(turn) = self.turns.iter().position(|turn| turn == message) {
                     self.turns.truncate(turn);
                 }
                 if let Some(at) = self.items.iter().position(|item| item.id == *message) {
                     self.items.truncate(at);
+                }
+                // The turns gone take their ends with them, and the user, who rewound, has seen where it now ends.
+                if self.ended.is_some_and(|ended| !self.turns.contains(&ended)) {
+                    self.ended = self.turns.last().copied();
+                }
+                if self.seen.is_some_and(|seen| !self.turns.contains(&seen)) {
+                    self.seen = self.ended;
                 }
             }
             ThreadEvent::HeadChanged { head } => self.head = head.clone(),
@@ -1411,7 +1686,13 @@ impl Thread {
             }
             ThreadEvent::WakeWaiting { item, text, tasks } => {
                 let text = text.clone();
-                self.waiting.push(WaitingMessage { id: *item, text, send_id: None, selection: None });
+                self.waiting.push(WaitingMessage {
+                    id: *item,
+                    text,
+                    send_id: None,
+                    selection: None,
+                    attachments: Vec::new(),
+                });
                 for task in tasks {
                     if let Some(task) = self.task_mut(*task) {
                         task.delivered.get_or_insert(Delivery::Wake(*item));
@@ -1424,6 +1705,7 @@ impl Thread {
                     kind: *kind,
                     text: text.clone(),
                     attachments: Vec::new(),
+                    input: None,
                     state: ItemState::Open,
                     request: None,
                     questions: None,
@@ -1436,6 +1718,7 @@ impl Thread {
                     kind: ItemKind::PermissionRequest,
                     text: text.clone(),
                     attachments: input.iter().cloned().collect(),
+                    input: None,
                     state: ItemState::Open,
                     request: Some(Request { call: *call, answer: None, takes: *takes }),
                     questions: None,
@@ -1450,6 +1733,11 @@ impl Thread {
             ThreadEvent::AttachmentAdded { item, attachment } => {
                 if let Some(item) = self.item_mut(*item) {
                     item.attachments.push(attachment.clone());
+                }
+            }
+            ThreadEvent::InputGiven { item, input } => {
+                if let Some(item) = self.item_mut(*item) {
+                    item.input = Some(input.clone());
                 }
             }
             ThreadEvent::ItemCompleted { item } => {
@@ -1476,6 +1764,7 @@ impl Thread {
                     kind: ItemKind::Question,
                     text: String::new(),
                     attachments: Vec::new(),
+                    input: None,
                     state: ItemState::Open,
                     request: None,
                     questions: Some(Questions { asked: questions.clone(), replies: Vec::new() }),
@@ -1498,12 +1787,13 @@ impl Thread {
     /// Moves the waiting message `message`, if it waits, into the conversation, after every item so far.
     fn join(&mut self, message: ItemId) {
         let Some(position) = self.waiting.iter().position(|waiting| waiting.id == message) else { return };
-        let WaitingMessage { id, text, send_id, .. } = self.waiting.remove(position);
+        let WaitingMessage { id, text, send_id, attachments, .. } = self.waiting.remove(position);
         self.items.push(Item {
             id,
             kind: ItemKind::UserMessage,
             text,
-            attachments: Vec::new(),
+            attachments,
+            input: None,
             state: ItemState::Complete,
             request: None,
             questions: None,
@@ -1543,10 +1833,13 @@ impl Thread {
         self.waiting.iter().any(|message| message.send_id == Some(send_id)) || self.items.iter().any(sent)
     }
 
-    /// What the thread is about: a child thread's task's title, or else the first line of its first message that holds
-    /// more than spaces, without the spaces around it, and cut to [`TITLE_LIMIT`] characters and an ellipsis if
-    /// longer; empty before any message.
+    /// What the thread is about: the title the user gave it, or a child thread's task's title, or else the first line
+    /// of its first message that holds more than spaces, without the spaces around it, and cut to [`TITLE_LIMIT`]
+    /// characters and an ellipsis if longer; empty before any message.
     pub fn title(&self) -> Cow<'_, str> {
+        if let Some(renamed) = &self.renamed {
+            return Cow::Borrowed(renamed);
+        }
         if let Some(from) = &self.delegated_from {
             return Cow::Borrowed(&from.title);
         }
@@ -1576,9 +1869,18 @@ impl Thread {
         }
     }
 
+    /// Whether the thread has finished since the user last saw it: no turn runs or waits, and its last turn, which
+    /// completed or failed rather than being interrupted, ended after the last the user has seen.
+    pub fn unseen(&self) -> bool {
+        let interrupted = self.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
+        let settled = matches!(self.state(), ThreadState::Idle | ThreadState::Failed);
+        self.ended.is_some() && self.ended != self.seen && settled && !interrupted
+    }
+
     pub fn summary(&self) -> ThreadSummary {
         ThreadSummary {
             id: self.id,
+            project: self.project,
             started_by: self.started_by,
             agent: self.agent.clone(),
             folder: self.folder.clone(),
@@ -1587,6 +1889,8 @@ impl Thread {
             head: self.head.clone(),
             worktree: self.worktree,
             parent: self.delegated_from.as_ref().map(|from| from.thread),
+            unseen: self.unseen(),
+            place: self.place,
         }
     }
 }
@@ -1604,7 +1908,13 @@ mod tests {
     }
 
     fn waits(item: u64, text: &str) -> ThreadEvent {
-        ThreadEvent::MessageWaiting { item: ItemId(item), text: text.to_owned(), send_id: None, selection: None }
+        ThreadEvent::MessageWaiting {
+            item: ItemId(item),
+            text: text.to_owned(),
+            send_id: None,
+            selection: None,
+            attachments: Vec::new(),
+        }
     }
 
     fn turn(message: u64) -> ThreadEvent {
@@ -1675,6 +1985,23 @@ mod tests {
         assert_eq!(thread(&failure).state(), Failed);
         assert_eq!(thread(&[&failure[..], &[waits(2, "Again")]].concat()).state(), Working);
         assert_eq!(thread(&interrupted).state(), Idle);
+    }
+
+    /// A turn that completes or fails is unseen until the user sees it, and again once marked unread; one the user
+    /// interrupted is not, as T3 Code counts only a run that completed or failed.
+    #[test]
+    fn a_thread_is_unseen_once_a_turn_completes_or_fails_until_seen_but_not_once_interrupted() {
+        let ended = |kind| [waits(0, "Hi"), turn(0), started(1, kind), ThreadEvent::TurnCompleted];
+        let done_then = |more: &[ThreadEvent]| thread(&[&ended(ItemKind::AssistantText)[..], more].concat());
+        let (seen, unread) = (ThreadEvent::Seen { turn: Some(ItemId(0)) }, ThreadEvent::Seen { turn: None });
+
+        assert!(!thread(&[]).unseen());
+        assert!(!thread(&[waits(0, "Hi"), turn(0)]).unseen());
+        assert!(thread(&ended(ItemKind::AssistantText)).unseen());
+        assert!(thread(&ended(ItemKind::Failure)).unseen());
+        assert!(!thread(&ended(ItemKind::Interruption)).unseen());
+        assert!(!done_then(std::slice::from_ref(&seen)).unseen());
+        assert!(done_then(&[seen, unread]).unseen());
     }
 
     fn question(choices: usize, several: bool) -> Question {
