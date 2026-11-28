@@ -2,7 +2,8 @@
 //! opened its turns, the newest chosen, and T3 Code's question of what rewinding to before the one chosen does. Ctrl+Y
 //! rewinds the conversation and keeps the files, T3 Code's "Revert and keep changes", and ctrl+w, for a thread in a
 //! worktree the daemon made, as T3 Code offers it only there, reverts the files too; each acts, and is named, once the
-//! question has shown, its message chosen and unchanged, for [`ARM_AFTER`], as the list's question to delete does.
+//! question has shown, its message chosen and unchanged, for [`ARM_AFTER`], as the list's question to delete does, and
+//! acts only while the keys line has room to name it, which leaves ctrl+w off first.
 
 use crate::conversation::ARM_AFTER;
 use crate::fit::{cut_end, fitted, one_line, wrapped};
@@ -17,6 +18,10 @@ use std::rc::{Rc, Weak};
 const TITLE: &str = "Edit from here?";
 const SAID: &str = "Rewind chat to before this message. Your prompt returns to the composer. “Revert files too” \
                     also undoes your own edits.";
+
+/// The keys that rewind, as the keys line names them, the one that reverts the files last, so that it gives way first.
+const KEEP: &str = "ctrl+y revert and keep changes";
+const REVERT: &str = "ctrl+w revert files too";
 
 /// What the user chose in the view.
 #[derive(Debug, PartialEq, Eq)]
@@ -100,10 +105,13 @@ impl Rewind {
             () if key.matches("up") => self.cursor.saturating_sub(1),
             () if key.matches("down") => (self.cursor + 1).min(last),
             () if key.kind == KeyEventKind::Repeat => return None,
-            () if key.matches("ctrl+y") || (key.matches("ctrl+w") && self.worktree) => {
+            () if key.matches("ctrl+y") || key.matches("ctrl+w") => {
                 let files = key.matches("ctrl+w");
+                if !self.keys_line(app).contains(if files { REVERT } else { KEEP }) {
+                    return None;
+                }
                 let (thread, (message, prompt)) = (self.thread?, self.messages.get(self.cursor)?.clone());
-                return self.armed.get().then_some(Chosen::Rewind { thread, message, files, prompt });
+                return Some(Chosen::Rewind { thread, message, files, prompt });
             }
             () => return None,
         };
@@ -125,7 +133,7 @@ impl Rewind {
         let inside = usize::from(width).saturating_sub(2);
         let said = wrapped(app, SAID, inside);
         self.said.set_text(said.join("\n")).height(u16::try_from(said.len()).unwrap_or(u16::MAX));
-        self.keys.set_text(fitted(app, &self.keys_named(self.armed.get()), usize::from(width)));
+        self.keys.set_text(self.keys_line(app));
         self.rows.clear();
         let room = usize::from(height).saturating_sub(3 + said.len());
         let top = (self.cursor + 1).saturating_sub(room);
@@ -141,11 +149,22 @@ impl Rewind {
         }
     }
 
+    /// Takes it that the question shows again, having been covered, so that its keys act only once it has shown for
+    /// [`ARM_AFTER`] again, as on any showing.
+    pub fn shown_again(&mut self) {
+        self.showing = None;
+    }
+
     /// The keys the view names, the ones that rewind only once they act.
     fn keys_named(&self, acting: bool) -> Vec<&'static str> {
-        let rewinding = [Some("ctrl+y revert and keep changes"), self.worktree.then_some("ctrl+w revert files too")];
+        let rewinding = [Some(KEEP), self.worktree.then_some(REVERT)];
         let rewinding = rewinding.into_iter().flatten().filter(|_| acting);
         ["↑↓ message"].into_iter().chain(rewinding).chain(["esc cancel", "ctrl+c quit"]).collect()
+    }
+
+    /// The keys line as it is drawn now, each key that rewinds on it only once it acts and while it fits.
+    fn keys_line(&self, app: &App) -> String {
+        fitted(app, &self.keys_named(self.armed.get()), usize::from(app.size().0))
     }
 
     /// Has the keys that rewind act, and be named, once what shows now has shown for [`ARM_AFTER`].

@@ -9,7 +9,8 @@
 //! rows that fit are given widgets, so a change of thousands of lines costs what a screenful does.
 
 use crate::fit::{broken, columns, cut_end, cut_start, fitted, one_line, printable, shown_reason, wrapped};
-use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Since, ThreadId};
+use crate::machine::ThreadAt;
+use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -51,7 +52,7 @@ pub struct Changes {
     rows: View,
     keys: Text,
     /// The thread whose changes show, and what is known of them.
-    thread: Option<ThreadId>,
+    thread: Option<ThreadAt>,
     /// The turns of the thread that have ended, by the item that opened each, the oldest first, and the one whose own
     /// changes show, if one is chosen rather than all since the start.
     turns: Vec<ItemId>,
@@ -191,7 +192,7 @@ impl Changes {
     /// Shows the changes of `thread`, whose ended turns are `turns`, as being read, from the first file once they are,
     /// unless they are its again, and gives the number of the request that reads them, the one answer to which is
     /// taken, and the turn whose own changes they are, if one is chosen and still in the thread.
-    pub fn reading(&mut self, thread: ThreadId, turns: Vec<ItemId>) -> (u64, Option<ItemId>) {
+    pub fn reading(&mut self, thread: ThreadAt, turns: Vec<ItemId>) -> (u64, Option<ItemId>) {
         if self.thread == Some(thread) {
             if let State::Read(_) = &self.state {
                 self.keep = self.sent.get(self.chosen).cloned();
@@ -861,7 +862,7 @@ fn digits(hunked: &[Hunked]) -> usize {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use nullcode_protocol::{ClientMessage, DaemonMessage, Lines};
+    use nullcode_protocol::{ClientMessage, DaemonMessage, Lines, ThreadId};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::rc::Rc;
