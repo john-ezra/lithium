@@ -40,6 +40,13 @@ pub(crate) fn message(thread: ThreadId, text: &str) -> ClientMessage {
     ClientMessage::Send { steer: None, thread, text: text.to_owned(), send_id: unnamed_id(), selection: None }
 }
 
+/// The message `text` for the thread `thread`, as [`unnamed`] has it, sent while the turn `turn` opened runs, into
+/// that turn.
+pub(crate) fn message_into(thread: ThreadId, text: &str, turn: ItemId) -> ClientMessage {
+    let (text, send_id, steer) = (text.to_owned(), unnamed_id(), Some(turn));
+    ClientMessage::Send { thread, text, send_id, selection: None, steer }
+}
+
 /// A screen for a thread that already holds one exchange, and the messages it hands to the daemon.
 pub(crate) fn screen() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     screen_of_height(20)

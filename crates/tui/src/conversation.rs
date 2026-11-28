@@ -1491,20 +1491,13 @@ mod tests {
         app.proxy().send(event(ThreadEvent::Steered { message: ItemId(5) })).unwrap();
         let gone = settled(&app);
 
-        let steer = |text: &str, steer| ClientMessage::Send {
-            thread: THREAD,
-            text: text.to_owned(),
-            send_id: unnamed_id(),
-            selection: None,
-            steer,
-        };
         let edited =
             ClientMessage::EditWaiting { thread: THREAD, item: ItemId(4), text: "Queued one, changed".to_owned() };
         assert_eq!(
             unnamed(&sent.borrow()),
             [
-                steer("Also this", Some(ItemId(2))),
-                steer("Then that", None),
+                message_into(THREAD, "Also this", ItemId(2)),
+                message(THREAD, "Then that"),
                 edited,
                 ClientMessage::RemoveWaiting { thread: THREAD, item: ItemId(5) },
                 ClientMessage::SendNow { thread: THREAD, item: ItemId(4), turn: ItemId(2) },
@@ -1659,8 +1652,9 @@ mod tests {
         ClientMessage::Answer { thread: THREAD, item: ItemId(item), answer }
     }
 
+    /// The message `text`, sent into the turn that asks.
     fn send(text: &str) -> ClientMessage {
-        message(THREAD, text)
+        message_into(THREAD, text, ItemId(2))
     }
 
     /// A request changes nothing about typing and sending, wherever the user clicked: it is answered by keys that are

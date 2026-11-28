@@ -2374,7 +2374,7 @@ mod tests {
         assert!(catching_up.contains("│ Too soon"), "{catching_up}");
         assert_eq!(sent_at_once, 2, "an answer key acted the moment the thread was caught up");
         let allow = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow };
-        let send = message(THREAD, "Too soon");
+        let send = message_into(THREAD, "Too soon", ItemId(2));
         assert_eq!(unnamed(&sent.borrow())[2..], [allow, send]);
     }
 
