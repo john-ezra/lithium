@@ -252,8 +252,8 @@ pub fn build(
                     screen.first_agent = agents.first().cloned();
                     screen.choosing.clone_from(choosing);
                     screen.remembered.clone_from(remembered);
-                    let shown = screen.shown_id();
-                    screen.list.replace(projects.clone(), threads.clone(), shown);
+                    let (shown, (folder, ..)) = (screen.shown_id(), screen.here());
+                    screen.list.replace(projects.clone(), threads.clone(), shown, &folder);
                     screen.list_changed(app);
                 }
                 DaemonMessage::ProjectListed { project } => {
@@ -261,11 +261,13 @@ pub fn build(
                     screen.list_changed(app);
                 }
                 DaemonMessage::ProjectUnlisted { project } => {
+                    screen.project_gone(app, *project);
                     screen.list.remove_project(*project);
                     screen.list_changed(app);
                 }
                 DaemonMessage::Project { project } => screen.project_answered(app, project.clone()),
                 DaemonMessage::ProjectRemoved { project } => {
+                    screen.project_gone(app, *project);
                     match screen.opening.pop_front() {
                         Some(Opening::RemoveProject(asked)) if asked == *project => screen.list.removed(app, asked),
                         Some(Opening::RemoveProject(asked)) => screen.list.not_removed(asked),
@@ -1496,8 +1498,8 @@ impl Screen {
         app.blur();
         match over {
             Over::List => {
-                let down = self.disconnected.as_ref().map(down_word);
-                self.list.show(app, !self.nowhere, self.shown_id(), down);
+                let (down, (folder, ..)) = (self.disconnected.as_ref().map(down_word), self.here());
+                self.list.show(app, !self.nowhere, self.shown_id(), &folder, down);
             }
             Over::Changes => {
                 self.changes.view.visible(true);
@@ -2070,6 +2072,23 @@ impl Screen {
             }
         }
         self.list_changed(app);
+    }
+
+    /// Takes it that the project `id` is gone, before the list forgets it. A new thread shown in it gives way to where
+    /// T3 Code goes once the project of the draft shown is removed, its home: a new thread in the project first in the
+    /// list, or else, with none left, the list with no page behind it. The list stays, if it shows.
+    fn project_gone(&mut self, app: &App, id: ProjectId) {
+        let Shown::New(New { agent, folder, .. }) = &self.shown else { return };
+        if self.list.project_in(folder).is_none_or(|project| project.id != id) {
+            return;
+        }
+        let (agent, home) = (agent.clone(), self.list.home(id).map(|project| project.folder.clone()));
+        let listed = self.over == Some(Over::List);
+        self.show_page(app, Shown::New(New::typing(agent, home.clone().unwrap_or_default())));
+        self.nowhere = home.is_none();
+        if listed || self.nowhere {
+            self.show_list(app);
+        }
     }
 
     /// Says why the daemon would not open or start what the screen `asked` for, where the user waits for it: on the

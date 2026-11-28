@@ -297,16 +297,22 @@ impl List {
     }
 
     /// Replaces every project with `projects` and every summary with `threads`, as the daemon lists them on the
-    /// connection the link is on, choosing as [`Self::show`] does, for `shown`, where the list shows with no row
-    /// chosen. A confirmation asked of the list as it stood before ends unconfirmed.
-    pub fn replace(&mut self, projects: Vec<Project>, threads: Vec<ThreadSummary>, shown: Option<ThreadId>) {
+    /// connection the link is on, choosing as [`Self::show`] does, for `shown` in `folder`, where the list shows with
+    /// no row chosen. A confirmation asked of the list as it stood before ends unconfirmed.
+    pub fn replace(
+        &mut self,
+        projects: Vec<Project>,
+        threads: Vec<ThreadSummary>,
+        shown: Option<ThreadId>,
+        folder: &str,
+    ) {
         self.projects = projects.into_iter().map(|project| (project.id, project)).collect();
         self.threads = threads.into_iter().map(|thread| (thread.id, thread)).collect();
         self.listed = true;
         if !self.order().iter().any(|row| Some(*row) == self.cursor) {
             self.cursor = None;
             if self.view.is_visible() {
-                self.choose_for(shown);
+                self.choose_for(shown, folder);
             }
         }
         if let Some(confirming) = self.confirming.take() {
@@ -385,6 +391,11 @@ impl List {
         self.projects.values().find(|project| project.folder == folder)
     }
 
+    /// The project first in the list but `besides`, in which T3 Code's home starts a new thread.
+    pub fn home(&self, besides: ProjectId) -> Option<&Project> {
+        projects_in_order(self.projects.values().filter(|project| project.id != besides)).first().copied()
+    }
+
     /// The newest thread of the project `id` that shows in a row of its own.
     pub fn newest_in(&self, id: ProjectId) -> Option<ThreadId> {
         let rows = rows(&self.projects, &self.threads);
@@ -423,11 +434,11 @@ impl List {
     }
 
     /// Shows the list in place of whatever shows, a page `behind` it or none, choosing the first thread that asks,
-    /// but `shown`, the thread the screen shows; else `shown`; else the row chosen before; and draws it as
-    /// [`Self::draw`] does.
-    pub fn show(&mut self, app: &App, behind: bool, shown: Option<ThreadId>, down: Option<&str>) {
+    /// but `shown`, the thread the screen shows; else `shown`, or else the project whose folder is `folder`, where the
+    /// screen shows a new thread; else the row chosen before; and draws it as [`Self::draw`] does.
+    pub fn show(&mut self, app: &App, behind: bool, shown: Option<ThreadId>, folder: &str, down: Option<&str>) {
         self.behind = behind;
-        self.choose_for(shown);
+        self.choose_for(shown, folder);
         self.view.visible(true);
         self.draw(app, down);
     }
@@ -515,9 +526,11 @@ impl List {
 
     /// Chooses the first thread that asks, but `shown`, the thread the screen shows; else `shown`; else the row
     /// chosen before; else the first.
-    fn choose_for(&mut self, shown: Option<ThreadId>) {
-        let shown =
-            shown.filter(|shown| self.threads.contains_key(shown)).map(|shown| Spot::Thread(self.row_of(shown)));
+    fn choose_for(&mut self, shown: Option<ThreadId>, folder: &str) {
+        let shown = match shown.filter(|shown| self.threads.contains_key(shown)) {
+            Some(shown) => Some(Spot::Thread(self.row_of(shown))),
+            None => self.project_in(folder).map(|project| Spot::Project(project.id)),
+        };
         let rows = rows(&self.projects, &self.threads);
         let asking = rows.iter().find_map(|row| match row {
             Row::Thread(thread) if Some(Spot::Thread(thread.id)) != shown && self.asks(thread.id, None) => {
