@@ -28,6 +28,7 @@ mod jsonrpc;
 mod machines;
 mod projects;
 mod remembered;
+mod search;
 mod socket;
 mod store;
 mod terminal;
@@ -37,8 +38,8 @@ mod tools;
 mod watch;
 
 pub use agent::{
-    Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, ListFuture, Lister, OpenItem, Start, Turn,
-    TurnFailed, TurnFuture, WakeFuture,
+    Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, Given, ListFuture, Lister, OpenItem, Start,
+    Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use attachments::Attached;

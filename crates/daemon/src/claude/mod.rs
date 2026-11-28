@@ -928,6 +928,11 @@ impl ClaudeAgent {
                         turn.append(item, &text);
                     }
                 }
+                Step::Input { key, given } => {
+                    if let Some(item) = items.get(&key) {
+                        turn.give_input(item, given).await;
+                    }
+                }
                 Step::Complete { key } => {
                     if let Some(item) = items.remove(&key) {
                         turn.complete(item);

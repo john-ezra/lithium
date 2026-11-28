@@ -3,18 +3,18 @@
 //! it, so that a client that opens the thread late draws what one that watched every event come draws. It knows
 //! nothing of other threads, and says what the user's keys asked of the daemon rather than send it.
 
-use crate::attach;
+use crate::find::{self, Look};
 use crate::fit::{broken, columns, cut_end, least, one_line, printable, printable_line, wrapped, wrapped_within};
-use crate::page;
+use crate::{attach, input, page};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, ContentHash, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
+    Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
     TaskStatus, Thread, ThreadEvent, ThreadId,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
-use opentui::widget::MarkdownColors;
+use opentui::widget::{InlineSpan, MarkdownColors};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
@@ -78,6 +78,8 @@ pub struct Conversation {
     waiting_messages: Vec<WaitingRow>,
     /// The user's waiting message the message box edits, if it edits one.
     editing: Option<Editing>,
+    /// What find found, while it looks for something.
+    finding: Option<Finding>,
     scroll: ScrollBox,
     panel: Panel,
     /// The conversation, scrolled, above the panel.
@@ -125,6 +127,7 @@ impl Conversation {
                 waiting,
                 waiting_messages: Vec::new(),
                 editing: None,
+                finding: None,
                 scroll: scroll.clone(),
                 panel,
                 view,
@@ -233,10 +236,15 @@ impl Conversation {
         }
     }
 
-    /// Shows `thread`, as the daemon tells it whole, in place of everything shown.
+    /// Shows `thread`, as the daemon tells it whole, in place of everything shown, and finds again in it what find
+    /// looked for, if it looked for anything.
     pub fn show(&mut self, app: &App, thread: Thread) {
         self.thread = thread;
+        let sought = self.finding.take().map(|finding| finding.marking.borrow().sought.iter().collect::<String>());
         self.draw_afresh(app);
+        if let Some(sought) = sought {
+            self.find(app, &sought, None);
+        }
     }
 
     /// Draws again, for the terminal's width, what is cut to it: the rows of calls, of requests, and of questions, in
@@ -250,6 +258,7 @@ impl Conversation {
             marked: self.marked,
             opened: &self.opened,
             contents: &self.contents,
+            folder: &thread.folder,
             theme: &self.theme,
         };
         let mut open: HashMap<ItemId, &Item> = HashMap::new();
@@ -503,6 +512,7 @@ impl Conversation {
                     marked: self.marked,
                     opened: &self.opened,
                     contents: &self.contents,
+                    folder: &thread.folder,
                     theme,
                 };
                 draw_rows(body, app, item, open_request_about(thread, id), &drawing);
@@ -763,7 +773,7 @@ impl Conversation {
     /// and says whether it did: page up and page down by its rows but two, as T3 Code pages by its height but a margin
     /// that keeps a line of what was there in sight; alt+up and alt+down by a row; and ctrl+home and ctrl+end to its
     /// start and its end, where it follows the conversation again as it grows. None of them is the message box's.
-    fn scroll_key(&self, key: &KeyEvent) -> bool {
+    pub fn scroll_key(&self, key: &KeyEvent) -> bool {
         let rows = f64::from(self.given.conversation);
         if rows == 0.0 {
             return false;
@@ -848,8 +858,8 @@ impl Conversation {
         }
     }
 
-    /// Opens the call `call`, asking the daemon for the whole of each text it keeps of what came of it and that has
-    /// not been read, or closes it.
+    /// Opens the call `call`, asking the daemon for the whole of each text it keeps of what the call was given and
+    /// of what came of it, and that has not been read, or closes it.
     fn open_or_close(&mut self, app: &App, call: ItemId) -> Key {
         let mut asks = Vec::new();
         if self.opened.remove(&call) {
@@ -857,8 +867,10 @@ impl Conversation {
             return Key::Taken;
         }
         self.opened.insert(call);
-        let attachments = item(&self.thread, call).map(|item| item.attachments.as_slice()).unwrap_or_default();
-        for attachment in attachments {
+        let held = item(&self.thread, call);
+        let given = held.and_then(|held| held.input.as_ref()).and_then(Input::attachment);
+        let attachments = held.map(|held| held.attachments.as_slice()).unwrap_or_default();
+        for attachment in given.into_iter().chain(attachments) {
             let Attachment::Stored { sha256, preview: Some(_), .. } = attachment else { continue };
             if matches!(self.contents.get(sha256), Some(Fetched::Reading | Fetched::Read(_))) {
                 continue;
@@ -885,8 +897,10 @@ impl Conversation {
             Err(reason) => Fetched::Failed(reason.to_owned()),
         };
         let holds = |item: &Item| {
-            item.attachments
-                .iter()
+            let given = item.input.as_ref().and_then(Input::attachment);
+            given
+                .into_iter()
+                .chain(&item.attachments)
                 .any(|attachment| matches!(attachment, Attachment::Stored { sha256: kept, .. } if *kept == sha256))
         };
         let calls: Vec<ItemId> =
@@ -970,6 +984,183 @@ impl Conversation {
         self.end_edit(app)
     }
 
+    /// Finds `query` in the conversation as it reads, ignoring case, marking each match, and steps to the first at or
+    /// after the top of what shows, or, `from` a message, the first in it or after it; or, where none is, the first.
+    /// It says which match it stepped to of how many, or nothing where nothing is looked for. What it found stays as
+    /// found until it is asked again, as T3 Code's find answers for the thread as it stood when asked.
+    ///
+    /// It finds in the user's messages and in the agent's finished replies, in a reply's prose but not its code
+    /// blocks, which are drawn without a way to mark what they hold.
+    pub fn find(&mut self, app: &App, query: &str, from: Option<ItemId>) -> Option<(usize, usize)> {
+        self.end_find();
+        let sought = find::sought(query);
+        if sought.is_empty() {
+            return None;
+        }
+        let look = Look::new(&self.theme);
+        let marking = Rc::new(RefCell::new(Marking { sought, active: None, look, counting: None }));
+        let mut finding = Finding { matches: Vec::new(), at: None, marking, hooked: Vec::new() };
+        for item in &self.thread.items {
+            // Text holding no match holds none as it reads.
+            let ranges = find::occurrences(&item.text, &finding.marking.borrow().sought);
+            if ranges.is_empty() {
+                continue;
+            }
+            match self.items.get(&item.id) {
+                Some(Shown::Own { body: Body::Plain(_), .. }) => {
+                    finding.matches.extend(ranges.iter().map(|range| Match { item: item.id, offset: range.start }));
+                }
+                Some(Shown::Own { body: Body::Markdown(markdown, _), .. })
+                    if item.kind == ItemKind::AssistantText && item.state != ItemState::Open =>
+                {
+                    let (marking, id) = (Rc::downgrade(&finding.marking), item.id);
+                    finding.marking.borrow_mut().counting = Some(Counting { item: id, from: 0, found: Vec::new() });
+                    let text = item.text.clone();
+                    markdown.inline_hook(move |spans, context| mark_reply(&marking, id, &text, spans, context.source));
+                    finding.hooked.push(id);
+                    let counted = finding.marking.borrow_mut().counting.take();
+                    let found = counted.map(|counted| counted.found).unwrap_or_default();
+                    finding.matches.extend(found.into_iter().map(|offset| Match { item: id, offset }));
+                }
+                _ => {}
+            }
+        }
+        let order: HashMap<ItemId, usize> =
+            self.thread.items.iter().enumerate().map(|(at, item)| (item.id, at)).collect();
+        let start = match from.and_then(|from| order.get(&from)) {
+            Some(&from) => {
+                finding.matches.iter().position(|found| order.get(&found.item).is_some_and(|at| *at >= from))
+            }
+            None => {
+                let top = self.scroll.scroll_position().1;
+                finding.matches.iter().position(|found| self.row_of(app, found).is_some_and(|row| row >= top))
+            }
+        };
+        let total = finding.matches.len();
+        let plain: Vec<ItemId> =
+            finding.matches.iter().map(|found| found.item).filter(|id| !finding.hooked.contains(id)).collect();
+        self.finding = Some(finding);
+        for id in dedup(plain) {
+            self.mark_found(id);
+        }
+        if total == 0 {
+            return Some((0, 0));
+        }
+        let at = start.unwrap_or(0);
+        self.step_to(app, at);
+        Some((at, total))
+    }
+
+    /// Steps find to the next match, `forward`, or the one before, round from the last to the first, and says which it
+    /// stepped to of how many; or nothing where nothing is looked for.
+    pub fn find_step(&mut self, app: &App, forward: bool) -> Option<(usize, usize)> {
+        let finding = self.finding.as_ref()?;
+        let total = finding.matches.len();
+        let Some(at) = finding.at else { return Some((0, total)) };
+        let at = if forward { (at + 1) % total } else { (at + total - 1) % total };
+        self.step_to(app, at);
+        Some((at, total))
+    }
+
+    /// Which match find stepped to of how many, while it looks for something.
+    pub fn found(&self) -> Option<(usize, usize)> {
+        self.finding.as_ref().map(|finding| (finding.at.unwrap_or(0), finding.matches.len()))
+    }
+
+    /// Ends find, which marks nothing more.
+    pub fn end_find(&mut self) {
+        let Some(finding) = self.finding.take() else { return };
+        for id in &finding.hooked {
+            if let Some(Shown::Own { body: Body::Markdown(markdown, _), .. }) = self.items.get(id) {
+                markdown.remove_inline_hook();
+            }
+        }
+        for found in dedup(finding.matches.iter().map(|found| found.item).collect()) {
+            if let (Some(Shown::Own { body: Body::Plain(text), .. }), Some(item)) =
+                (self.items.get(&found), item(&self.thread, found))
+            {
+                text.set_text(item.text.as_str());
+            }
+        }
+    }
+
+    /// Steps find to the match numbered `at`, marking it more strongly than the rest, and scrolls to it.
+    fn step_to(&mut self, app: &App, at: usize) {
+        let Some(finding) = self.finding.as_mut() else { return };
+        let was = finding.at.replace(at).map(|was| finding.matches[was].item);
+        let now = finding.matches[at].item;
+        let nth = finding.matches[..at].iter().rev().take_while(|found| found.item == now).count();
+        finding.marking.borrow_mut().active = Some((now, nth));
+        if let Some(was) = was.filter(|was| *was != now) {
+            self.mark_found(was);
+        }
+        self.mark_found(now);
+        // Laid out as it now stands only by the next frame, which the scroll then follows.
+        let (me, asked) = (self.me.clone(), app.frame_number());
+        app.animate(move |cx, _| {
+            if cx.app().frame_number() <= asked {
+                return true;
+            }
+            let Some(conversation) = me.upgrade() else { return false };
+            let Ok(conversation) = conversation.try_borrow() else { return true };
+            conversation.scroll_to_found(cx.app());
+            false
+        });
+    }
+
+    /// Marks the matches find found in the item `id`, the one stepped to more strongly.
+    fn mark_found(&self, id: ItemId) {
+        let (Some(finding), Some(item)) = (&self.finding, item(&self.thread, id)) else { return };
+        match self.items.get(&id) {
+            Some(Shown::Own { body: Body::Plain(text), .. }) => {
+                let marking = finding.marking.borrow();
+                let ranges = find::occurrences(&item.text, &marking.sought);
+                let active = marking.active.filter(|(at, _)| *at == id).map(|(_, nth)| nth);
+                let pieces =
+                    find::marked(vec![Span::raw(item.text.clone())], |piece| piece, &ranges, active, &marking.look);
+                text.set_text(pieces);
+            }
+            Some(Shown::Own { body: Body::Markdown(markdown, _), .. }) if finding.hooked.contains(&id) => {
+                // The hook numbers the matches only as it runs over the whole reply.
+                finding.marking.borrow_mut().counting = Some(Counting { item: id, from: 0, found: Vec::new() });
+                markdown.rerun_inline_hook(|_| true);
+                finding.marking.borrow_mut().counting = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Scrolls the conversation to bring the match find stepped to to the middle of its rows, as T3 Code's find does.
+    fn scroll_to_found(&self, app: &App) {
+        let Some(finding) = &self.finding else { return };
+        let Some(row) = finding.at.and_then(|at| self.row_of(app, &finding.matches[at])) else { return };
+        let rows = f64::from(self.scroll.rect().height);
+        self.scroll.scroll_to(0.0, (row - (rows - 1.0) / 2.0).max(0.0).floor());
+    }
+
+    /// The row of the conversation `found` is on, from its first row, as the last frame laid the conversation out: in
+    /// a message, the row its wrapping puts it on, and in a reply, which Markdown lays out, as far down its rows as the
+    /// paragraph holding it is down its lines.
+    fn row_of(&self, app: &App, found: &Match) -> Option<f64> {
+        let top = self.scroll.content_view().rect().screen_y;
+        let item = item(&self.thread, found.item)?;
+        match self.items.get(&found.item)? {
+            Shown::Own { body: Body::Plain(text), .. } => {
+                let rect = text.rect();
+                let room = rect.width.max(0.0) as usize;
+                let above = wrapped(app, &item.text[..found.offset], room).len().saturating_sub(1);
+                Some(rect.screen_y - top + above as f64)
+            }
+            Shown::Own { body: Body::Markdown(markdown, _), .. } => {
+                let rect = markdown.rect();
+                let lines = item.text.lines().count().max(1);
+                let above = item.text[..found.offset].matches('\n').count();
+                Some(rect.screen_y - top + f64::from(rect.height) * above as f64 / lines as f64)
+            }
+            _ => None,
+        }
+    }
+
     /// The user's messages that wait, oldest first, which the user may edit, remove, or send into the turn.
     pub fn users_waiting(&self) -> Vec<ItemId> {
         let waiting = self.thread.waiting.iter().map(|message| message.id);
@@ -995,15 +1186,91 @@ impl Conversation {
     }
 }
 
+/// What find found: each match, in the order the conversation reads, the one stepped to, and what marks them.
+struct Finding {
+    matches: Vec<Match>,
+    at: Option<usize>,
+    marking: Rc<RefCell<Marking>>,
+    /// The replies whose Markdown marks the matches in them, which it does by the hook find gives it.
+    hooked: Vec<ItemId>,
+}
+
+/// A match find found in the item `item`, at the byte `offset` of its text, or, in a reply, of the paragraph holding
+/// it.
+struct Match {
+    item: ItemId,
+    offset: usize,
+}
+
+/// What the hooks that mark the matches in the agent's replies read: what is looked for, the match stepped to, by
+/// its item and its number among the item's matches, and, while a reply is marked afresh, where its matches are.
+struct Marking {
+    sought: Vec<char>,
+    active: Option<(ItemId, usize)>,
+    look: Look,
+    counting: Option<Counting>,
+}
+
+/// The matches of the reply `item` as its hook runs over it whole, by the offset in its text of the paragraph that
+/// holds each, found from `from` on, as its paragraphs come in order.
+struct Counting {
+    item: ItemId,
+    from: usize,
+    found: Vec<usize>,
+}
+
+/// The pieces of a paragraph of the reply `item`, whose text is `text`, with the matches in them marked, as the hook
+/// gets them with the paragraph's `source`.
+fn mark_reply(
+    marking: &Weak<RefCell<Marking>>,
+    item: ItemId,
+    text: &str,
+    pieces: Vec<InlineSpan>,
+    source: &str,
+) -> Vec<InlineSpan> {
+    let Some(marking) = marking.upgrade() else { return pieces };
+    let Ok(mut marking) = marking.try_borrow_mut() else { return pieces };
+    let read: String = pieces.iter().map(|piece| piece.span.content.as_ref()).collect();
+    let ranges = find::occurrences(&read, &marking.sought);
+    if ranges.is_empty() {
+        return pieces;
+    }
+    let first = match &mut marking.counting {
+        Some(counting) if counting.item == item => {
+            let at = text
+                .get(counting.from..)
+                .and_then(|rest| rest.find(source))
+                .map_or(counting.from, |at| counting.from + at);
+            counting.from = at;
+            let first = counting.found.len();
+            counting.found.extend(std::iter::repeat_n(at, ranges.len()));
+            Some(first)
+        }
+        _ => None,
+    };
+    let active = match (first, marking.active) {
+        (Some(first), Some((at, nth))) if at == item => nth.checked_sub(first).filter(|nth| *nth < ranges.len()),
+        _ => None,
+    };
+    find::marked(pieces, |piece| &mut piece.span, &ranges, active, &marking.look)
+}
+
+/// `ids` in their order, each once.
+fn dedup(mut ids: Vec<ItemId>) -> Vec<ItemId> {
+    ids.dedup();
+    ids
+}
+
 /// What drawing the rows of a call, a request, or questions takes besides the item: the columns they have, what asks
-/// if anything does, the call marked while the user chooses among them, the calls opened, and the content read for
-/// those.
+/// if anything does, the call marked while the user chooses among them, the calls opened, the content read for
+/// those, and the thread's folder, which an edit's files are named from.
 struct Drawing<'a> {
     room: usize,
     asking: Option<ItemId>,
     marked: Option<ItemId>,
     opened: &'a HashSet<ItemId>,
     contents: &'a HashMap<ContentHash, Fetched>,
+    folder: &'a str,
     theme: &'a Theme,
 }
 
@@ -1023,7 +1290,7 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: 
                 let output = if item.state == ItemState::Failed { theme.error } else { theme.muted };
                 if drawing.opened.contains(&item.id) {
                     lines.show_whole(app, room, mark.fg(color), &item.text);
-                    lines.unfold(app, room, &item.attachments, drawing.contents, output);
+                    lines.unfold(app, room, item, drawing, output);
                 } else {
                     lines.show(app, room, mark.fg(color), &item.text, "", false);
                     lines.glance(app, room, &item.attachments, output);
@@ -1473,41 +1740,53 @@ impl Lines {
         self.line.set_text(vec![mark, format!(" {rest}").into()]);
     }
 
-    /// Shows under the line, in rows of `room` columns, all of each of `attachments`, from the tool, in `color`: a text
-    /// whole, broken where its rows end, and one the daemon keeps once `contents` holds it read, and until then its
-    /// preview, or why it cannot be read; and what else the daemon keeps as what it is and how large. With nothing
-    /// from the tool, it says so.
-    fn unfold(
-        &self,
-        app: &App,
-        room: usize,
-        attachments: &[Attachment],
-        contents: &HashMap<ContentHash, Fetched>,
-        color: Color,
-    ) {
+    /// Shows under the line, in rows of `room` columns, what the call `item` was given, as [`input::lines`] lays it
+    /// out, and under that all of each of its attachments, from the tool, in `color`: a text whole, broken where its
+    /// rows end, and one the daemon keeps once `drawing` holds it read, and until then its preview, or why it cannot
+    /// be read; and what else the daemon keeps as what it is and how large. With nothing from the tool, it says so.
+    fn unfold(&self, app: &App, room: usize, item: &Item, drawing: &Drawing, color: Color) {
         let room = room.saturating_sub(GLANCE_INDENT.into());
-        let mut rows: Vec<String> = Vec::new();
-        let mut text = |text: &str| rows.extend(printable(text).lines().flat_map(|line| broken(app, line, room)));
-        for attachment in attachments {
-            match attachment {
-                Attachment::Inline { text: whole, .. } => text(whole),
-                Attachment::Stored { sha256, preview: Some(preview), media_type, size } => match contents.get(sha256) {
-                    Some(Fetched::Read(whole)) => text(whole),
-                    Some(Fetched::Reading) => text("Loading output…"),
-                    Some(Fetched::Failed(reason)) => text(&format!("Couldn't load output: {reason}")),
-                    None => text(&format!("{preview}\n… {media_type} · {}", size_in_words(*size))),
-                },
-                Attachment::Stored { media_type, size, preview: None, .. } => {
-                    text(&format!("{media_type} · {}", size_in_words(*size)));
+        let (mut rows, mut spans): (Vec<String>, Vec<Span<'static>>) = (Vec::new(), Vec::new());
+        let held = |what: &str, attachment: &Attachment| match attachment {
+            Attachment::Inline { text, .. } => Ok(text.clone()),
+            Attachment::Stored { sha256, preview: Some(preview), media_type, size } => {
+                match drawing.contents.get(sha256) {
+                    Some(Fetched::Read(whole)) => Ok(whole.clone()),
+                    Some(Fetched::Reading) => Err(format!("Loading {what}…")),
+                    Some(Fetched::Failed(reason)) => Err(format!("Couldn't load {what}: {reason}")),
+                    None => Err(format!("{preview}\n… {media_type} · {}", size_in_words(*size))),
                 }
-                // A tool's output is never a file the user attached, but shows as one would.
-                Attachment::File { .. } => text(&attachment_text(attachment)),
+            }
+            Attachment::Stored { media_type, size, preview: None, .. } => {
+                Err(format!("{media_type} · {}", size_in_words(*size)))
+            }
+            // A tool's output is never a file the user attached, but shows as one would.
+            Attachment::File { .. } => Err(attachment_text(attachment)),
+        };
+        let given =
+            item.input.as_ref().map(|given| input::lines(given, drawing.folder, |held_in| held("input", held_in)));
+        for input::Line { muted, rest } in given.into_iter().flatten() {
+            let (muted, rest) = (printable(&muted), printable(&rest));
+            for (row, broken) in broken(app, &format!("{muted}{rest}"), room).into_iter().enumerate() {
+                let shown_muted = if row == 0 { broken.get(..muted.len().min(broken.len())).unwrap_or("") } else { "" };
+                let (muted_part, rest_part) = broken.split_at(shown_muted.len());
+                spans.push(format!("{}{muted_part}", if spans.is_empty() { "" } else { "\n" }).fg(drawing.theme.muted));
+                spans.push(rest_part.to_owned().into());
             }
         }
-        if attachments.is_empty() {
+        let mut text = |text: &str| rows.extend(printable(text).lines().flat_map(|line| broken(app, line, room)));
+        for attachment in &item.attachments {
+            match held("output", attachment) {
+                Ok(whole) => text(&whole),
+                Err(instead) => text(&instead),
+            }
+        }
+        if item.attachments.is_empty() {
             text("No output.");
         }
-        self.under.set_text(rows.join("\n").fg(color));
+        let gap = if spans.is_empty() { "" } else { "\n" };
+        spans.push(format!("{gap}{}", rows.join("\n")).fg(color));
+        self.under.set_text(spans);
         self.under.visible(true);
     }
 
@@ -1665,6 +1944,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
     match event {
         ThreadEvent::TextAppended { item, .. }
         | ThreadEvent::AttachmentAdded { item, .. }
+        | ThreadEvent::InputGiven { item, .. }
         | ThreadEvent::ItemCompleted { item }
         | ThreadEvent::ItemFailed { item }
         | ThreadEvent::Answered { item, .. }
@@ -1674,6 +1954,13 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Steered { .. }
         | ThreadEvent::WaitingEdited { .. }
         | ThreadEvent::WaitingRemoved { .. }
+        | ThreadEvent::Renamed { .. }
+        | ThreadEvent::Pinned { .. }
+        | ThreadEvent::Unpinned
+        | ThreadEvent::Settled { .. }
+        | ThreadEvent::Unsettled
+        | ThreadEvent::Archived { .. }
+        | ThreadEvent::Unarchived
         | ThreadEvent::Woke { .. }
         | ThreadEvent::TurnCompleted
         | ThreadEvent::ItemStarted { .. }
@@ -1688,6 +1975,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::TaskEnded { .. }
         | ThreadEvent::TaskDelivered { .. }
         | ThreadEvent::WakeWaiting { .. }
+        | ThreadEvent::Seen { .. }
         | ThreadEvent::PullRequestLinked { .. }
         | ThreadEvent::PullRequestUnlinked { .. }
         | ThreadEvent::PullRequestSynced { .. }
@@ -2141,7 +2429,7 @@ mod tests {
         assert!(away.contains("Earlier question") && !away.contains("Message 29"), "not scrolled away:\n{away}");
         assert_eq!(panel(&away).first().map(String::as_str), Some(&format!("? {WRITE}") as &str), "{away}");
         assert_eq!(panel(&away).last().map(String::as_str), Some(ALLOW), "{away}");
-        assert_eq!(unnamed(&sent.borrow()), [answer(32, Answer::Allow)]);
+        assert_eq!(besides_visits(&sent.borrow()), [answer(32, Answer::Allow)]);
     }
 
     /// On a narrow terminal the request's line and its keys wrap, and none of them is lost.
@@ -2811,7 +3099,7 @@ mod tests {
 
         assert!(frame.contains("Turn failed: The agent's program stopped before the turn finished."), "{frame}");
         assert!(frame.lines().next().unwrap().ends_with("failed"), "the thread looks busy:\n{frame}");
-        assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "Ping again")]);
+        assert_eq!(besides_visits(&sent.borrow()), [message(THREAD, "Ping again")]);
     }
 
     /// What a tool returned is a glance under the call, not the whole of it, and never the terminal's own codes.
@@ -2851,16 +3139,21 @@ mod tests {
     /// A tool call chosen by its keys opens to what ran, whole, and all that came of it, what the daemon keeps read
     /// from it, and closes again to its glance; choosing ends without the key that ends it doing anything else.
     #[test]
-    fn a_call_chosen_by_its_keys_opens_to_all_its_output_read_from_the_daemon_and_closes_again() {
+    fn a_call_chosen_by_its_keys_opens_to_all_its_input_and_output_read_from_the_daemon_and_closes_again() {
         let (app, sent) = screen_of_height(40);
+        let given = |item: u64, input: Input| event(ThreadEvent::InputGiven { item: ItemId(item), input });
+        let command = Input::Command { command: inline("cargo test\n  --locked") };
+        let read_input = Input::Tool { input: inline(r#"{"offset":5,"file_path":"/home/someone/project/long.txt"}"#) };
         let output: Vec<String> = (1..=6).map(|n| format!("line {n}")).collect();
         let kept = stored("text/plain", 12_000, Some("first\nsecond"));
         let Attachment::Stored { sha256, .. } = kept else { unreachable!("stored") };
         for message in [
             started(2, ItemKind::ToolCall, "Bash cargo test"),
+            given(2, command),
             attached(2, inline(&output.join("\n"))),
             event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
             started(3, ItemKind::ToolCall, "Read /home/someone/project/long.txt"),
+            given(3, read_input),
             attached(3, kept),
             event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
         ] {
@@ -2883,13 +3176,15 @@ mod tests {
         app.press("escape");
         let closed = app.render().text();
 
-        let shown = ["✓ Bash cargo test", "  line 5", "  line 6", "✓ Read"];
+        let shown = ["✓ Bash cargo test", "  cargo test", "    --locked", "  line 5", "  line 6", "✓ Read"];
         assert!(in_order(&opened, &shown) && !opened.contains("more lines"), "not opened whole:\n{opened}");
+        let read_whole = ["✓ Read", "  offset 5", "  file_path /home/someone/project/long.txt", "  row 1", "  row 10"];
         assert_eq!(asked, Some(ClientMessage::Content { sha256 }));
         assert!(reading.contains("  Loading output…"), "not shown as read:\n{reading}");
-        assert!(in_order(&read, &["✓ Read", "  row 1", "  row 10"]) && !read.contains("first"), "not read:\n{read}");
+        assert!(in_order(&read, &read_whole) && !read.contains("first"), "not read:\n{read}");
         assert!(in_order(&closed, &["  first", "  … text/plain · 12.0 kB"]), "not closed:\n{closed}");
         assert!(!closed.contains("row 1") && in_order(&closed, &["line 6", "✓ Read"]), "not closed:\n{closed}");
+        assert!(!closed.contains("offset"), "input shown closed:\n{closed}");
         assert_eq!(sent.borrow().len(), 1, "a key that chose asked for more: {:?}", sent.borrow());
     }
 

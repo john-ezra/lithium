@@ -566,7 +566,7 @@ fn gave_up(number: u64, url: &str) -> News {
     }
 }
 
-/// Whether one of `calls`, tool calls of the agent's, ran the user's `gh` to merge or close the pull request `number`,
+/// Whether one of `calls`, command lines the agent ran, ran the user's `gh` to merge or close the pull request `number`,
 /// naming it or naming none, as on the thread's own branch, as T3 Code reads such a command. T3 Code counts one only
 /// until the read as it ends; these are counted from the watch's start, so a merge left to GitHub, `--auto`, which
 /// merges later and is news, is not counted.
@@ -722,7 +722,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
         for member in &members {
             if read.state != PullRequestState::Open {
                 let watch = PullRequestWatch { ended: true, ..member.watch.clone() };
-                let by_agent = closed_by_agent(&member.thread.calls_since(watch.since), member.link.number);
+                let by_agent = closed_by_agent(&member.thread.commands_since(watch.since), member.link.number);
                 let news = (!by_agent).then(|| ended(member.link.number, &member.link.url, &read));
                 tell(member, watch, Some(snapshot.clone()), news);
                 continue;
