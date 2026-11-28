@@ -363,6 +363,19 @@ impl Adapter {
         thread: ThreadId,
         groups: &Groups,
     ) -> io::Result<Self> {
+        Self::spawn_holding(command, named, thread, groups, ()).await
+    }
+
+    /// Starts `command` as [`Self::spawn`] does, holding `held` until the adapter's group has ended and the adapter
+    /// has been reaped, or the daemon's runtime has ended, whichever comes first, so that what `held` stands for
+    /// lives exactly as long as the program.
+    pub(crate) async fn spawn_holding(
+        command: &mut Command,
+        named: &'static str,
+        thread: ThreadId,
+        groups: &Groups,
+        held: impl Send + 'static,
+    ) -> io::Result<Self> {
         // Made first, so that no exit goes unnoticed.
         let exits = signal(SignalKind::child())?;
         let command = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -373,7 +386,11 @@ impl Adapter {
             unreachable!("all three were asked to be piped");
         };
         let (end, asked) = oneshot::channel();
-        let reaped = tokio::spawn(groups.clone().end_when(child, asked));
+        let ending = groups.clone().end_when(child, asked);
+        let reaped = tokio::spawn(async move {
+            let _held = held;
+            ending.await
+        });
         let tail = Arc::default();
         let reading = Reading(tokio::spawn(keep_the_end(stderr, named, thread, Arc::clone(&tail))));
         Ok(Self {

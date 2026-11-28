@@ -1,6 +1,7 @@
 use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
 use nullcoded::{
-    Agents, Antigravity, Claude, Codex, Git, LocalSocket, Store, Terminals, TestAgent, serve, state_directory,
+    Agents, Antigravity, Bridge, Claude, Codex, Git, LocalSocket, Store, TOOLS_MODE, Terminals, TestAgent, bridge,
+    serve, state_directory,
 };
 use std::io::Write;
 use std::process::ExitCode;
@@ -11,8 +12,17 @@ use tokio::signal::unix::{SignalKind, signal};
 /// own, well within this; this bounds whatever no one foresaw.
 const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
+/// Runs the daemon, or, as `nullcoded tools`, the bridge a provider's program reaches the daemon's tools through, which
+/// starts no runtime.
+fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_some_and(|mode| mode == TOOLS_MODE) {
+        return bridge();
+    }
+    daemon()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn daemon() -> ExitCode {
     log_panics_by_place_only("nullcoded");
     let store = match state_directory().and_then(|directory| Ok((Store::open(&directory)?, directory))) {
         Ok((store, directory)) => {
@@ -38,9 +48,20 @@ async fn main() -> ExitCode {
         eprintln!("nullcoded: cannot watch for signals");
         return ExitCode::FAILURE;
     };
-    let (claude, codex, antigravity) = (Claude::installed(), Codex::installed(), Antigravity::installed());
+    let agents = Agents::new();
+    // The bridge is this program, and runs in a thread's folder, so the socket is named from the root.
+    let bridge =
+        std::env::current_exe().and_then(|program| Bridge::new(agents.tools(), program, std::path::absolute(&path)?));
+    let claude = match bridge {
+        Ok(bridge) => Claude::installed().offering(bridge),
+        Err(_) => {
+            eprintln!("nullcoded: cannot name its own program and socket to agents, so they are offered no tools");
+            Claude::installed()
+        }
+    };
+    let (codex, antigravity) = (Codex::installed(), Antigravity::installed());
     let (git, terminals) = (Git::installed(), Terminals::login());
-    let agents = agents(&claude, &codex, &antigravity);
+    let agents = registered(agents, &claude, &codex, &antigravity);
     tokio::select! {
         result = serve(socket, store.clone(), agents, git.clone(), terminals.clone()) => {
             let Err(error) = result;
@@ -114,11 +135,11 @@ async fn end_agents(
     }
 }
 
-/// The agents a client can start threads on, by name, the first also for a client that names none. Each provider is
-/// registered here and nowhere else.
-fn agents(claude: &Claude, codex: &Codex, antigravity: &Antigravity) -> Agents {
+/// `agents` with every agent a client can start threads on, by name, the first also for a client that names none.
+/// Each provider is registered here and nowhere else.
+fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Antigravity) -> Agents {
     let (claude, codex, antigravity) = (claude.clone(), codex.clone(), antigravity.clone());
-    Agents::new()
+    agents
         .register("claude", move |folder, session| Box::new(claude.agent(folder, session)))
         .register("codex", move |folder, conversation| Box::new(codex.agent(folder, conversation)))
         .register("antigravity", move |folder, session| Box::new(antigravity.agent(folder, session)))

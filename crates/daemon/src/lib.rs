@@ -25,6 +25,7 @@ mod store;
 mod terminal;
 mod test_agent;
 mod thread;
+mod tools;
 
 pub use agent::{Agent, Constructor, EndedFuture, FromUser, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
 pub use antigravity::{Antigravity, AntigravityAgent};
@@ -38,6 +39,7 @@ pub use socket::LocalSocket;
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread, state_directory};
 pub use terminal::Terminals;
 pub use test_agent::{REPLY, TestAgent};
+pub use tools::{Bridge, MODE as TOOLS_MODE, Tools, bridge};
 
 use daemon::Daemon;
 use std::convert::Infallible;

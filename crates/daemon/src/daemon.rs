@@ -5,6 +5,7 @@ use crate::head::Heads;
 use crate::store::{Origin, Store, StoredThread};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
+use crate::tools::Tools;
 use nullcode_protocol::{
     Diff, NewWorktree, SendId, TerminalId, TerminalSession, TerminalSize, ThreadId, ThreadSummary,
 };
@@ -17,17 +18,25 @@ use tokio::sync::{broadcast, watch};
 /// The most changes to the list a client may fall behind by before it is sent the whole list again instead.
 const LIST_BACKLOG: usize = 1024;
 
-/// The agents a daemon can start threads on, each under the name a client asks for it by.
+/// The agents a daemon can start threads on, each under the name a client asks for it by, and the tools the daemon
+/// serves their programs.
 #[derive(Default)]
 pub struct Agents {
     constructors: BTreeMap<String, Constructor>,
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
+    tools: Tools,
 }
 
 impl Agents {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The tools the daemon serving these agents serves, for an agent to issue its programs tokens for, through a
+    /// [`Bridge`](crate::Bridge) to them.
+    pub fn tools(&self) -> Tools {
+        self.tools.clone()
     }
 
     /// Makes `name` start threads on the agent `constructor` makes for each thread's folder and what the thread's
@@ -416,6 +425,11 @@ impl Daemon {
     /// The names of the agents threads start on, the first being the one a start that names none is on.
     pub(crate) fn agents(&self) -> Vec<String> {
         self.agents.names()
+    }
+
+    /// The tools the daemon serves its agents' programs.
+    pub(crate) fn tools(&self) -> &Tools {
+        &self.agents.tools
     }
 
     /// Every thread's summary, in increasing order of id, and every change to the list from then on: the summary of

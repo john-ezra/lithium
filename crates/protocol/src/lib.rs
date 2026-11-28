@@ -74,6 +74,9 @@
 //! follows the thread's terminal is told it ended as for any terminal, by the terminal's own [`TerminalEvent::Ended`],
 //! which may come before the thread's end or after it.
 //!
+//! A connection whose client opens with a [`tools::ToolsHello`] in place of its `Hello` speaks the [`tools`] protocol
+//! instead, for good: what the daemon's bridge says for a provider's program, whose tools the daemon serves.
+//!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!
 //! Both sides' logs hold no conversation content, so a [`DecodeError`] describes a line by how and where it fails,
@@ -87,6 +90,7 @@ mod local;
 mod log;
 mod send_id;
 mod terminal;
+pub mod tools;
 
 pub use attachment::{Attachment, ContentHash};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
