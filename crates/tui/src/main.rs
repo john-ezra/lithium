@@ -9,6 +9,7 @@ mod limits;
 mod link;
 mod list;
 mod machines;
+mod menu;
 mod page;
 mod recall;
 #[cfg(test)]
