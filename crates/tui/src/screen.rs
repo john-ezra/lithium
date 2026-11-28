@@ -326,6 +326,10 @@ pub fn build(
         let screen = screen.clone();
         move |cx, Clipped(outcome): &Clipped| screen.borrow_mut().clipped(cx.app(), outcome.clone())
     });
+    app.on_message({
+        let screen = screen.clone();
+        move |cx, RewindLate(id, message): &RewindLate| screen.borrow_mut().rewind_late(cx.app(), *id, *message)
+    });
     app.on_resize({
         let screen = screen.clone();
         move |cx, _, _| screen.borrow_mut().redraw(cx.app())
@@ -408,6 +412,9 @@ fn after_pause(
 
 /// What the clipboard gave when ctrl+v read it for an image.
 struct Clipped(ClipboardOutcome);
+
+/// That [`REWIND_WITHIN`] has passed since the rewind of a thread to before a message was asked here.
+struct RewindLate(ThreadAt, ItemId);
 
 /// The thread the screen shows.
 enum Shown {
@@ -680,6 +687,12 @@ const DELETED: &str = "this conversation was deleted";
 /// Where the thread shown stands, in the bar, while a rewind asked here has yet to be answered, in T3 Code's words.
 const REWINDING: &str = "rewinding conversation";
 
+/// How long a rewind asked here is waited on before its thread takes messages again, as long as T3 Code waits.
+const REWIND_WITHIN: Duration = Duration::from_secs(120);
+
+/// What the page says of a rewind it gave up waiting on, in T3 Code's words.
+const REWIND_LATE: &str = "Timed out waiting for the thread to rewind.";
+
 /// What the page says once the link will not come back, of what it put back in the box that the daemon had yet to
 /// show it took: a message, or a new thread's start.
 const GAVE_UP: &str = "The link to the daemon dropped for good before the daemon showed it took what is back in the box. \
@@ -734,8 +747,8 @@ struct Screen {
     rewind: Rewind,
     /// Each rewind asked of a daemon and not yet answered, by its thread and the message it rewinds to before, with
     /// that message's prompt, which goes back to the thread's box once the thread is rewound, as T3 Code tracks a
-    /// rewind by its thread.
-    rewinding: HashMap<(ThreadAt, ItemId), String>,
+    /// rewind by its thread, and the timer that gives up on it after [`REWIND_WITHIN`].
+    rewinding: HashMap<(ThreadAt, ItemId), (String, TimerId)>,
     issues: Issues,
     /// The machine whose Linear connection and issues the issues view holds: the page's when it last showed.
     issues_on: Machine,
@@ -2259,7 +2272,11 @@ impl Screen {
         match self.rewind.key(app, key) {
             Some(rewind::Chosen::Rewind { thread, message, files, prompt }) => {
                 if self.reachable() && (self.send)(self.on, ClientMessage::Rewind { thread, message, files }) {
-                    self.rewinding.insert((At::new(self.on, thread), message), prompt);
+                    let id = At::new(self.on, thread);
+                    let late = app.set_timeout(REWIND_WITHIN, move |cx| {
+                        let _ = cx.app().proxy().send(RewindLate(id, message));
+                    });
+                    self.rewinding.insert((id, message), (prompt, late));
                 }
                 self.reveal(app);
             }
@@ -2273,7 +2290,8 @@ impl Screen {
     /// prompt of a rewind asked here goes back to the thread's box below what it holds, as T3 Code puts it back, or
     /// the page says why not.
     fn rewound(&mut self, app: &App, id: ThreadAt, message: ItemId, refused: Option<&str>) {
-        let Some(prompt) = self.rewinding.remove(&(id, message)) else { return };
+        let Some((prompt, late)) = self.rewinding.remove(&(id, message)) else { return };
+        app.cancel_timer(late);
         match refused {
             Some(reason) => self.tell(id, &format!("Not rewound: {}", shown_reason(app, reason))),
             None => {
@@ -2289,6 +2307,15 @@ impl Screen {
             }
         }
         self.refresh(app);
+    }
+
+    /// Gives up waiting on the rewind of the thread `id` to before `message`, if it is still waited on, as T3 Code
+    /// gives up on one: the thread takes messages again, and the page says why.
+    fn rewind_late(&mut self, app: &App, id: ThreadAt, message: ItemId) {
+        if self.rewinding.remove(&(id, message)).is_some() {
+            self.tell(id, REWIND_LATE);
+            self.refresh(app);
+        }
     }
 
     /// Gives the scheduled tasks view the tasks of the page's machine, as Linear's view acts there, asking its daemon to
@@ -2973,13 +3000,20 @@ impl Screen {
     }
 
     /// Puts `thread`, as the daemon sends it whole, in place of the screen's copy of it, shown or followed, which is
-    /// the one way a copy is replaced: what it holds settles what was handed to the daemon for it.
+    /// the one way a copy is replaced: what it holds settles what was handed to the daemon for it, and a rewind asked
+    /// here that it shows done, whose event came in what the screen fell behind on or while the link was down.
     fn install(&mut self, app: &App, machine: Machine, thread: Thread) {
         let id = At::new(machine, thread.id);
         if self.held(id).is_none() {
             return;
         }
         self.settle(id, |send_id| thread.holds(send_id));
+        let rewound: Vec<ItemId> = self
+            .rewinding
+            .keys()
+            .filter(|(at, message)| *at == id && !thread.items.iter().any(|item| item.id == *message))
+            .map(|(_, message)| *message)
+            .collect();
         match self.conversation_of(id) {
             Some(conversation) => {
                 conversation.borrow_mut().show(app, thread);
@@ -2987,6 +3021,9 @@ impl Screen {
                 self.refresh(app);
             }
             None => drop(self.followed.insert(id, thread)),
+        }
+        for message in rewound {
+            self.rewound(app, id, message, None);
         }
     }
 
@@ -3499,13 +3536,13 @@ impl Screen {
     /// Takes it that the link to the daemon is down, as `disconnected` says. The connection that ended will answer
     /// nothing it was asked: an open the user waits for is refused, and a thread opened again is opened again on the
     /// next connection, which follows nothing until it is asked. What the daemon has yet to show it took, a start
-    /// among it, is sent again on that connection, or, if none is to come, goes back in the box it came from.
+    /// among it, is sent again on that connection, or, if none is to come, goes back in the box it came from. A rewind
+    /// asked is still waited on, until its thread, opened again, shows it done, or [`REWIND_WITHIN`] passes.
     fn disconnect(&mut self, app: &App, machine: Machine, disconnected: Disconnected) {
         let retrying = disconnected.retrying;
         self.list.set_down(machine, Some(down_word(&disconnected)));
         self.disconnected.insert(machine, disconnected);
         self.following.retain(|thread| thread.machine != machine);
-        self.rewinding.retain(|(thread, _), _| thread.machine != machine);
         self.list.unlist(machine);
         for (_, submitted) in self.submitted.iter_mut().filter(|(thread, _)| thread.machine == machine) {
             submitted.iter_mut().for_each(|submitted| submitted.handed = false);

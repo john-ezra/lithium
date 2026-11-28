@@ -183,8 +183,9 @@ impl Rewind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::Reconnected;
     use crate::testing::*;
-    use nullcode_protocol::{ClientMessage, Item, ItemState, ThreadEvent};
+    use nullcode_protocol::{ClientMessage, DaemonMessage, Item, ItemState, ThreadEvent};
 
     /// [`earlier`] with a second exchange after the first, its message the item 2.
     fn two_turns() -> Thread {
@@ -230,5 +231,27 @@ mod tests {
         assert_eq!(rewinds, [ClientMessage::Rewind { thread: THREAD, message: ItemId(2), files: false }]);
         assert!(rewound.contains("Earlier answer") && !rewound.contains("Second answer"), "{rewound}");
         assert!(rows(&rewound).iter().any(|row| row.contains("Second question")), "{rewound}");
+    }
+
+    /// A rewind the daemon finished while the link was down, so that its word of it never came, is taken as done once
+    /// the thread, opened again, shows it so: the message's text is back in the box, and the thread sends it.
+    #[test]
+    fn a_rewind_done_while_the_link_was_down_gives_its_text_back_once_the_thread_shows_it() {
+        let (app, sent) = showing(100, 24, two_turns());
+        app.press("ctrl+e");
+        app.advance(ARM_AFTER);
+        settled(&app);
+        app.press("ctrl+y");
+        settled(&app);
+        app.proxy().send(dropped()).unwrap();
+        settled(&app);
+        app.proxy().send(Reconnected).unwrap();
+        settled(&app);
+        app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
+        settled(&app);
+        app.press("enter");
+        settled(&app);
+
+        assert_eq!(besides_visits(&sent.borrow()).last(), Some(&message(THREAD, "Second question")));
     }
 }

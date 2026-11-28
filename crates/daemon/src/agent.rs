@@ -444,11 +444,21 @@ impl Turn {
         self.opening
     }
 
-    /// Starts an item that holds `text` so far.
+    /// Starts an item that holds `text` so far, as [`Self::recorded`] keeps it.
     pub fn start_item(&mut self, kind: ItemKind, text: &str) -> OpenItem {
         self.record.take_up();
-        let text = text.to_owned();
+        let text = self.recorded(kind, text);
         OpenItem(self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text }))
+    }
+
+    /// `text`, of an item of `kind`, as the turn keeps it: for an item that tells the user how the turn went, which
+    /// may carry what the agent's program or its provider said of a failure, without the values of the agent's
+    /// account, as [`Account::hidden`] says.
+    fn recorded(&self, kind: ItemKind, text: &str) -> String {
+        match kind {
+            ItemKind::Failure | ItemKind::Notice | ItemKind::Compaction => self.account.hidden(text),
+            _ => text.to_owned(),
+        }
     }
 
     pub fn append(&mut self, item: &OpenItem, text: &str) {
@@ -530,9 +540,8 @@ impl Turn {
 
     /// Ends the turn as `ending` says. The items the agent left open are completed, and those of a turn that failed
     /// or was interrupted fail with it, since they never finished, as do requests and questions no one answered; an
-    /// item of its own then says why the turn ended, without the values of the agent's account, as
-    /// [`Account::hidden`] says. A turn that completes releases the held messages no person wrote, as
-    /// [`Record::release_unattended`] says.
+    /// item of its own then says why the turn ended, as [`Self::recorded`] keeps it. A turn that completes releases
+    /// the held messages no person wrote, as [`Record::release_unattended`] says.
     pub(crate) fn finish(self, ending: Ending) {
         self.record.take_up();
         let why = match ending {
@@ -540,7 +549,7 @@ impl Turn {
                 self.record.release_unattended();
                 None
             }
-            Ending::Failed(TurnFailed(reason)) => Some((ItemKind::Failure, self.account.hidden(&reason))),
+            Ending::Failed(TurnFailed(reason)) => Some((ItemKind::Failure, self.recorded(ItemKind::Failure, &reason))),
             Ending::Interrupted(reason) => Some((ItemKind::Interruption, reason)),
         };
         self.record.end_open(|item, kind| match why {

@@ -177,12 +177,12 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                                 let (chosen, unattended) = (selection.clone(), false);
                                 let message = Sent { text, send_id, selection: chosen, steer, attachments: kept, unattended };
                                 let sent = crate::delegation::send(daemon, &thread, message, None);
-                                // One sent again carries what it carried before, and changes nothing remembered.
-                                if let (Ok(_), Some(selection)) = (&sent, &selection) {
-                                    daemon.remember(&thread.runs_on().0, selection);
-                                }
-                                // What the user writes is what T3 Code counts as a project's activity.
-                                if sent.is_ok() {
+                                // One sent again, after a link that dropped, is answered as it was, and starts nothing.
+                                if let Ok(Some(_)) = &sent {
+                                    if let Some(selection) = &selection {
+                                        daemon.remember(&thread.runs_on().0, selection);
+                                    }
+                                    // What the user writes is what T3 Code counts as a project's activity.
                                     daemon.touch(thread.project());
                                     crate::naming::title_first(daemon, &thread, send_id);
                                 }
