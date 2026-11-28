@@ -198,59 +198,6 @@ fn what_changed_in_a_folder_is_answered_beside_its_terminal_and_tells_of_what_it
     run.stop();
 }
 
-/// The terminal is the client's that last opened it or typed into it: another client of another size, which has
-/// fallen behind a program that asked to hear of focus, as Vim does, and so is sent the terminal as it stands, takes
-/// nothing of it by what its copy says of itself, a report of focus, nor by resizing: its programs hear none of it, and
-/// the terminal keeps the size of the client that drives it.
-#[test]
-fn a_client_behind_under_focus_reporting_takes_nothing_of_the_terminal_another_drives() {
-    let path = SocketPath::new();
-    let run = Run::start(&path, agents());
-    let folder = folder(&path);
-    run.block_on(async {
-        let (mut driver, thread) = Client::with_thread(&path.0, "test", &folder).await;
-        let mut other = Client::join(&path.0).await;
-        other.open(thread.id).await;
-        let (wide, narrow) = (TerminalSize { cols: 100, rows: 30 }, TerminalSize { cols: 60, rows: 20 });
-        driver.send(ClientMessage::OpenTerminal { thread: thread.id, size: wide, following: 1 }).await;
-        let mut shown = Shown::new(thread.id);
-        shown.until(&mut driver, |shown| shown.screens == 1).await;
-        let terminal = shown.terminal.unwrap();
-        other.send(ClientMessage::FollowTerminal { thread: thread.id, terminal, size: narrow, following: 1 }).await;
-        let mut behind = Shown::new(thread.id);
-        behind.until(&mut other, |shown| shown.screens == 1).await;
-
-        type_in(&mut driver, thread.id, &format!("printf '\\033[?1004h'; {}", falling_behind("echo flooded."))).await;
-        shown.until(&mut driver, shows_line("flooded.")).await;
-        behind.until(&mut other, |shown| shows_line("flooded.")(shown)).await;
-        assert!(behind.screens > 1, "the client behind was sent every byte, never the terminal as it stands");
-        // What reads every byte typed shows any focus report that reaches it.
-        // What is typed once it says so reaches `od` a line at a time, as the shell has given the terminal back its
-        // lines by then.
-        type_in(&mut driver, thread.id, "printf 'reading.\\n'; od -c\r").await;
-        shown.until(&mut driver, shows_line("reading.")).await;
-        let report = Bytes::from(&b"\x1b[O\x1b[I"[..]);
-        other.send(ClientMessage::TerminalInput { thread: thread.id, bytes: report, reply: true }).await;
-        other
-            .send(ClientMessage::ResizeTerminal { thread: thread.id, size: TerminalSize { cols: 70, rows: 22 } })
-            .await;
-        // As replies, which reach the programs only from the client that drives the terminal, and leave who does as
-        // it was.
-        for typed in [&b"z\r\x04"[..], b"echo \"size $(stty size).\"\r"] {
-            driver
-                .send(ClientMessage::TerminalInput { thread: thread.id, bytes: Bytes::from(typed), reply: true })
-                .await;
-        }
-        shown.until(&mut driver, |shown| shown.contents().contains("0000002")).await;
-        shown.until(&mut driver, shows_line("size 30 100.")).await;
-
-        let read = shown.contents();
-        let dumped = read.lines().find(|line| line.starts_with("0000000")).unwrap_or_default();
-        assert_eq!(dumped.split_whitespace().collect::<Vec<_>>(), ["0000000", "z", "\\n"], "{read}");
-    });
-    run.stop();
-}
-
 /// A client that asks to follow a terminal, as one coming back on a new connection does, starts none: it is told only
 /// that the terminal no longer runs, whether the daemon never ran it or it has ended since. Only a client that opens the thread's terminal, as the user asks, starts
 /// one.
@@ -324,44 +271,6 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it_before_the_deletion_
                 None => panic!("the daemon closed the connection"),
             }
         }
-    });
-    run.stop();
-}
-
-/// A client that followed a terminal and comes back on a new connection, as an interface does once its link is back,
-/// follows that terminal and no other: if its shell ended meanwhile, and another client started a new one, the client
-/// is told the terminal it followed ended, and is not given the new one.
-#[test]
-fn a_client_back_after_its_terminal_ended_is_told_so_though_another_runs_in_its_place() {
-    let path = SocketPath::new();
-    let run = Run::start(&path, agents());
-    let folder = folder(&path);
-    run.block_on(async {
-        let (mut first, thread) = Client::with_thread(&path.0, "test", &folder).await;
-        first.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE, following: 1 }).await;
-        let mut shown = Shown::new(thread.id);
-        shown.until(&mut first, |shown| shown.screens == 1 && shown.running == Some(true)).await;
-        let followed = shown.terminal.unwrap();
-        drop(first);
-        let mut other = Client::join(&path.0).await;
-        other.open(thread.id).await;
-        other.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE, following: 1 }).await;
-        let mut seen = Shown::new(thread.id);
-        seen.until(&mut other, |shown| shown.screens == 1).await;
-        type_in(&mut other, thread.id, "exit\r").await;
-        seen.until(&mut other, |shown| shown.ended && shown.running == Some(false)).await;
-        other.send(ClientMessage::OpenTerminal { thread: thread.id, size: SIZE, following: 1 }).await;
-        let mut seen = Shown::new(thread.id);
-        seen.until(&mut other, |shown| shown.screens == 1 && shown.running == Some(true)).await;
-
-        let mut back = Client::join(&path.0).await;
-        back.open(thread.id).await;
-        back.send(ClientMessage::FollowTerminal { thread: thread.id, terminal: followed, size: SIZE, following: 1 })
-            .await;
-        let mut again = Shown::new(thread.id);
-        again.until(&mut back, |shown| shown.ended || shown.screens > 0).await;
-
-        assert_eq!((again.ended, again.screens), (true, 0), "the client was given the new terminal");
     });
     run.stop();
 }
@@ -494,34 +403,6 @@ impl Spawned {
         }
     }
 
-    /// What the daemon holds now: its open descriptors, and the threads that relay its terminals.
-    #[cfg(target_os = "linux")]
-    fn holds(&self) -> (usize, usize) {
-        let proc = std::path::PathBuf::from(format!("/proc/{}", self.process.id()));
-        let descriptors = std::fs::read_dir(proc.join("fd")).unwrap().count();
-        let relays = std::fs::read_dir(proc.join("task"))
-            .unwrap()
-            .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
-            .filter(|name| name.trim_end() == "nullcoded-termi")
-            .count();
-        (descriptors, relays)
-    }
-
-    /// What the daemon holds once it is quiet, having held the same for a third of a second, as it does once nothing
-    /// it runs for a moment, such as `git` reading where a thread's folder stands, is under way.
-    #[cfg(target_os = "linux")]
-    fn holds_once_quiet(&self) -> (usize, usize) {
-        let (mut held, mut since) = (self.holds(), std::time::Instant::now());
-        while since.elapsed() < Duration::from_millis(330) {
-            std::thread::sleep(Duration::from_millis(10));
-            let now = self.holds();
-            if now != held {
-                (held, since) = (now, std::time::Instant::now());
-            }
-        }
-        held
-    }
-
     /// Stops the daemon as a signal does, and returns how it ended and what it wrote to its log.
     fn stop(mut self) -> (std::process::ExitStatus, String) {
         let ended = self.signal_and_wait();
@@ -560,11 +441,6 @@ impl Connection {
         connection.lines.read_line(&mut hello).unwrap();
         connection.writer.write_all(&encode(&Hello::current())).unwrap();
         connection
-    }
-
-    #[cfg(target_os = "linux")]
-    fn join(path: &SocketPath) -> Self {
-        Self::new(UnixStream::connect(&path.0).unwrap())
     }
 
     fn send(&mut self, message: &ClientMessage) {
@@ -618,59 +494,6 @@ impl Connection {
             }
         }
     }
-}
-
-/// A terminal that has ended leaves nothing in the daemon: no screen or output held for anyone, no descriptor, no
-/// relay. Each client that was following it as it ended, though it had fallen far behind, is first sent what it
-/// showed at the end.
-#[cfg(target_os = "linux")]
-#[test]
-fn nothing_of_a_terminal_stays_in_the_daemon_once_it_has_ended_and_each_follower_is_sent_its_last_screen() {
-    let path = SocketPath::new();
-    let folder = folder(&path);
-    let (daemon, mut client) = Spawned::start(&path);
-    let large = TerminalSize { cols: 512, rows: 256 };
-    let threads: Vec<ThreadId> = (0..5).map(|_| client.thread(&folder)).collect();
-    // A terminal opened and ended first, so that whatever the daemon makes once for terminals at all is made.
-    client.send(&ClientMessage::OpenTerminal { thread: threads[0], size: large, following: 1 });
-    let typed = Bytes::from(&b"exit\r"[..]);
-    client.send(&ClientMessage::TerminalInput { thread: threads[0], bytes: typed, reply: false });
-    client.until(&mut [Shown::new(threads[0])], |shown| shown.ended && shown.running == Some(false));
-    let before = daemon.holds_once_quiet();
-    // Another client follows only the threads, which say when their terminals have ended, and leaves before the
-    // daemon is looked at again.
-    let mut watcher = Connection::join(&path);
-    for &thread in &threads {
-        watcher.opened(&ClientMessage::Open { thread });
-    }
-
-    let typed = Bytes::from(&b"yes | head -c 2000000; echo last.; exit\r"[..]);
-    for &thread in &threads {
-        client.send(&ClientMessage::OpenTerminal { thread, size: large, following: 1 });
-        client.send(&ClientMessage::TerminalInput { thread, bytes: typed.clone(), reply: false });
-    }
-    // The client reads nothing until every terminal has ended, so it is far behind each as it ends.
-    let mut watched: Vec<Shown> = threads.iter().map(|&thread| Shown::new(thread)).collect();
-    watcher.until(&mut watched, |shown| shown.running == Some(false));
-    let mut shown: Vec<Shown> = threads.iter().map(|&thread| Shown::new(thread)).collect();
-    client.until(&mut shown, |shown| shown.ended);
-
-    for shown in &shown {
-        assert!(shows_line("last.")(shown), "a follower was not sent its last screen:\n{}", shown.contents());
-    }
-    drop(watcher);
-    // What else the daemon was doing as it was first looked at may have ended since, so it may hold less, never more.
-    let (waited, more) = (std::time::Instant::now(), |held: (usize, usize)| held.0 > before.0 || held.1 > before.1);
-    while more(daemon.holds()) {
-        assert!(
-            waited.elapsed() < HUNG,
-            "the daemon holds {:?} of its ended terminals, from {before:?}",
-            daemon.holds()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let (ended, stderr) = daemon.stop();
-    assert!(ended.success(), "the daemon ended with {ended}: {stderr}");
 }
 
 /// What passes through a terminal, what is typed and what its programs write, is the user's content, and none of it

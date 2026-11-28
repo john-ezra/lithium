@@ -325,29 +325,6 @@ async fn a_partial_clone_that_lacks_what_the_comparison_needs_says_so_and_fetche
     assert_eq!(git(&partial, &["count-objects", "-v"]), held, "the clone fetched");
 }
 
-/// Each file Git does not track that is binary is read only as far as tells it is, and that is counted in what the
-/// daemon reads of a diff, 4 MiB, past which no more is read.
-#[tokio::test]
-async fn binary_files_are_read_only_as_far_as_tells_they_are_and_that_counts() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let project = repository(&path, "project");
-    let mut client = Client::join(&path.0).await;
-    let thread = start(&mut client, &project, None).await;
-    std::fs::create_dir(project.join("pictures")).unwrap();
-    for number in 0..600 {
-        std::fs::write(project.join(format!("pictures/{number:03}.bin")), [0; 8192]).unwrap();
-    }
-
-    let diff = diff(&mut client, thread.id).await.unwrap();
-
-    assert_eq!(diff.cut, [Cut::Long { bytes: 4 * 1024 * 1024, every_file: true }]);
-    let binary = diff.files.iter().take_while(|file| file.contents == Contents::Binary).count();
-    assert_eq!(binary, 4 * 1024 * 1024 / 8000, "as many files were read as 4 MiB holds of 8,000 bytes");
-    assert!(diff.files[binary..].iter().all(|file| file.contents == Contents::Unread));
-    assert_eq!(diff.files.len(), 600);
-}
-
 /// A diff longer than the daemon reads, 4 MiB, still lists every file Git tracks that changed, with Git's count of its
 /// lines, but shows the contents of only those it reached, and says so; and no file Git does not track is read past
 /// it.

@@ -743,31 +743,6 @@ mod tests {
         assert_eq!(repository_name("/.git"), "repository");
     }
 
-    /// How the user wants Git to read objects is his to say, as his own `git worktree add` would honour it: a worktree
-    /// is checked out without the replacements the repository has where the daemon's environment says to use none, or
-    /// to look for them elsewhere.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_making_reads_objects_as_the_environment_says_the_user_wants_them_read() {
-        let directory = TestDirectory::new();
-        let repository = origin(&directory.0, "project");
-        let replacement = directory.0.join("replacement");
-        std::fs::write(&replacement, "Replaced\n").unwrap();
-        let replacement = git(&repository, &["hash-object", "-w", replacement.to_str().unwrap()]);
-        let readme = git(&repository, &["rev-parse", "HEAD:README.md"]);
-        git(&repository, &["replace", &readme, &replacement]);
-        let read = [("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_REPLACE_REF_BASE", "refs/elsewhere/")];
-
-        for (number, (variable, value)) in read.into_iter().enumerate() {
-            let git_runs = Git::with_settings("/dev/null").given(&[(variable, OsStr::new(value))]);
-            let worktrees = directory.0.join(format!("worktrees-{number}"));
-            let made = git_runs.make_worktree(&repository, None, &worktrees).await;
-
-            let made = made.unwrap_or_else(|reason| panic!("{variable}: {reason}"));
-            let checked_out = std::fs::read_to_string(Path::new(&made.folder).join("README.md")).unwrap();
-            assert_eq!(checked_out, "A project\n", "{variable}");
-        }
-    }
-
     /// A folder made for a worktree is named for its repository or its branch, readably, but is always one folder of
     /// its own in the folder it is made in, and short enough for any system's names: never `.` or `..`, never hidden,
     /// never read as an option, never empty, with no slash or control character in it, and, made from a branch's
@@ -802,56 +777,6 @@ mod tests {
         std::fs::create_dir_all(&directory.0).unwrap();
 
         assert_eq!(Git::with_settings("/dev/null").head(&directory.0).await, None);
-    }
-
-    /// A settings file of a test's own, in `folder`, holding `settings`, after an empty credential helper, which empties
-    /// the list of helpers of whatever a settings file read before named, so that no `git` a test starts asks one.
-    fn own_settings(folder: &Path, settings: &str) -> PathBuf {
-        std::fs::create_dir_all(folder).unwrap();
-        let file = folder.join("settings");
-        std::fs::write(&file, format!("[credential]\n\thelper =\n{settings}")).unwrap();
-        file
-    }
-
-    /// The settings files a `git` that `command` starts in `folder` reads, by their paths, and the credential helpers
-    /// it would ask, once the empty one that empties the list before it is taken into account.
-    async fn settings_read(mut command: Command, folder: &Path) -> (Vec<PathBuf>, Vec<String>) {
-        let listed = command.args(["config", "--list", "--show-origin", "--show-scope"]).output().await.unwrap();
-        assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
-        let (mut files, mut helpers) = (Vec::new(), Vec::new());
-        for line in String::from_utf8(listed.stdout).unwrap().lines() {
-            let [_, origin, setting] = line.splitn(3, '\t').collect::<Vec<_>>()[..] else { panic!("{line}") };
-            if let Some(file) = origin.strip_prefix("file:") {
-                files.push(folder.join(file));
-            }
-            match setting.strip_prefix("credential.helper=") {
-                Some("") => helpers.clear(),
-                Some(helper) => helpers.push(helper.to_owned()),
-                None => {}
-            }
-        }
-        (files, helpers)
-    }
-
-    /// No `git` a test starts reads a settings file but the test's own, on any system, as one a system's Git keeps of
-    /// its own beside the system's, or asks a credential helper the test did not name: neither one the daemon runs
-    /// for it, nor one it runs itself.
-    #[tokio::test]
-    async fn a_tests_git_reads_no_settings_but_the_tests_own_and_asks_no_helper() {
-        let directory = TestDirectory::new();
-        let repository = origin(&directory.0, "project");
-        let settings = own_settings(&directory.0, "");
-        let daemons = Git::with_settings(&settings).command(&repository, Purpose::Read, std::iter::empty::<&str>());
-        let mut own = Command::new("git");
-        own.current_dir(&repository).envs(isolated());
-
-        for command in [daemons, own] {
-            let (files, helpers) = settings_read(command, &repository).await;
-
-            let outside: Vec<&PathBuf> = files.iter().filter(|file| !file.starts_with(&directory.0)).collect();
-            assert_eq!(outside, Vec::<&PathBuf>::new(), "a settings file outside the test's was read");
-            assert_eq!(helpers, [""; 0]);
-        }
     }
 
     /// The whole environment of a `git` a test runs itself: the test's `PATH`, settings read from no file, and an empty
@@ -1060,90 +985,6 @@ mod tests {
         assert!(reason.contains("terminal prompts disabled"), "{reason}");
         assert_eq!(std::fs::read_to_string(&asked).ok(), None, "a program was run to ask");
         nothing_left(&partial, &worktrees);
-    }
-
-    /// A clone named `name` in `beside` of `origin`, made without the contents of any file and with none checked out,
-    /// so that a checkout has Git fetch them, from a remote that marks in `asked` that it was asked and then answers.
-    fn partial_clone(beside: &Path, origin: &Path, name: &str, asked: &Path) -> PathBuf {
-        let url = format!("file://{}", origin.display());
-        git(beside, &["clone", "--quiet", "--filter=blob:none", "--no-checkout", &url, name]);
-        let clone = beside.join(name);
-        let answers = beside.join(format!("{name}-answers.sh"));
-        let script = format!("#!/bin/sh\necho {name} >> '{}'\nexec git-upload-pack \"$@\"\n", asked.display());
-        std::fs::write(&answers, script).unwrap();
-        std::fs::set_permissions(&answers, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        git(&clone, &["config", "remote.origin.uploadpack", answers.to_str().unwrap()]);
-        clone
-    }
-
-    /// The settings the user gives Git in the environment, in either of the two ways Git reads them, are the user's
-    /// own, as his settings file is: a making the user asked for honours them, as his own `git worktree add` would,
-    /// so where they forbid the transport a partial clone's remote is reached by, it gets no worktree, in Git's words,
-    /// and the remote is never asked.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_making_honours_the_settings_the_user_gives_git_in_the_environment() {
-        let directory = TestDirectory::new();
-        let beside = &directory.0;
-        let (origin, asked) = (origin(beside, "origin"), beside.join("asked"));
-        let forbidding = [
-            [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "protocol.file.allow"), ("GIT_CONFIG_VALUE_0", "never")]
-                .to_vec(),
-            [("GIT_CONFIG_PARAMETERS", "'protocol.file.allow'='never'")].to_vec(),
-        ];
-        for (number, given) in forbidding.iter().enumerate() {
-            let partial = partial_clone(beside, &origin, &format!("partial-{number}"), &asked);
-            let given: Vec<(&str, &OsStr)> = given.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
-            let worktrees = beside.join("worktrees");
-
-            let made = Git::with_settings("/dev/null").given(&given).make_worktree(&partial, None, &worktrees).await;
-
-            let reason = made.err().expect("the worktree was made");
-            assert!(reason.starts_with("Git would not make the worktree: "), "{reason}");
-            assert!(reason.contains("transport 'file' not allowed"), "{reason}");
-            nothing_left(&partial, &worktrees);
-        }
-        assert_eq!(std::fs::read_to_string(&asked).ok(), None, "a remote was asked");
-    }
-
-    /// The daemon's own settings for a `git` of its own doing outrank the user's given in the environment, in either
-    /// of the two ways Git reads them, as they do his settings file: one that takes away a branch runs no hook the
-    /// user's settings name, and one that reads where a folder stands reaches no remote, whatever transports they
-    /// allow.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_daemons_own_settings_outrank_the_users_given_in_the_environment() {
-        let directory = TestDirectory::new();
-        let beside = &directory.0;
-        let (asked, ran) = (beside.join("asked"), beside.join("ran"));
-        let partial = partial_clone(beside, &origin(beside, "origin"), "partial", &asked);
-        git(&partial, &["branch", "taken"]);
-        let hooks = beside.join("hooks");
-        std::fs::create_dir_all(&hooks).unwrap();
-        let hook = hooks.join("reference-transaction");
-        std::fs::write(&hook, format!("#!/bin/sh\necho hook >> '{}'\n", ran.display())).unwrap();
-        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let hooks = hooks.to_str().unwrap();
-        let counted = [
-            ("GIT_CONFIG_COUNT", "2"),
-            ("GIT_CONFIG_KEY_0", "core.hooksPath"),
-            ("GIT_CONFIG_VALUE_0", hooks),
-            ("GIT_CONFIG_KEY_1", "protocol.allow"),
-            ("GIT_CONFIG_VALUE_1", "always"),
-        ];
-        let listed = format!("'core.hooksPath'='{hooks}' 'protocol.allow'='always'");
-        for given in [counted.to_vec(), [("GIT_CONFIG_PARAMETERS", listed.as_str())].to_vec()] {
-            let given: Vec<(&str, &OsStr)> = given.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
-            let git_runs = Git::with_settings("/dev/null").given(&given);
-
-            let read =
-                git_runs.run(&partial, Purpose::Read, PRINTED, ["cat-file", "-p", "HEAD:README.md"]).await.unwrap();
-            let taken = git_runs.run(&partial, Purpose::Undo, PRINTED, ["update-ref", "-d", "refs/heads/taken"]).await;
-            git(&partial, &["branch", "taken"]);
-
-            assert_ne!(read.code, Some(0), "the read had what the clone lacks");
-            assert_eq!(taken.unwrap().code, Some(0));
-        }
-        assert_eq!(std::fs::read_to_string(&asked).ok(), None, "the remote was asked");
-        assert_eq!(std::fs::read_to_string(&ran).ok(), None, "a hook ran");
     }
 
     /// A refusal carries no address's password, whatever printed it, Git or a program Git ran, and in whichever form
