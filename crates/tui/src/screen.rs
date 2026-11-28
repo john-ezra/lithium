@@ -2,7 +2,8 @@
 //! shows, what has changed in the thread's folder, which ctrl+o shows, the thread's terminal, which ctrl+] shows, and
 //! the chooser of what the thread runs on, which ctrl+p shows, the agents of the thread, which ctrl+a shows: the
 //! thread it was delegated from and the tasks it delegated, and the Git actions of the thread's folder, which ctrl+g
-//! shows.
+//! shows. Ctrl+k shows the search of the daemon's threads in place of any of them but the terminal, and ctrl+f opens
+//! find on the thread shown, a line above its message box.
 //!
 //! The screen follows the threads under the one shown, the tasks it delegated that have yet to end and theirs, so
 //! that what they ask the user asks on its page too.
@@ -20,6 +21,7 @@ use crate::changes::{Asked, Changes};
 use crate::chooser::{self, Chooser, Chose};
 use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled};
 use crate::drafts::Drafts;
+use crate::find::{self, FindLine};
 use crate::fit::{
     columns, cut_end, cut_start, fitted_yielding, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
@@ -31,6 +33,7 @@ use crate::notify::{Notifications, Watched};
 use crate::page;
 use crate::recall::{self, Direction};
 use crate::rewind::{self, Rewind};
+use crate::search::{self, Search};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
@@ -45,7 +48,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 /// What the screen shows first.
@@ -113,6 +116,7 @@ pub fn build(
         .child(&message);
     let others = Text::new(app, "").fg(theme.warning).padding_x(2).wrap(WrapMode::None).visible(false);
     let choice = Choice::new(app, &message);
+    let find = FindLine::new(app);
     let menu = Menu::new(app);
     let body = View::new(app).column();
     let page = View::new(app)
@@ -124,6 +128,7 @@ pub fn build(
         .child(&body)
         .child(&others)
         .child(&choice.view)
+        .child(&find.view)
         .child(&menu.view)
         .child(&message_box);
     let now = Rc::new(now);
@@ -138,8 +143,9 @@ pub fn build(
     let agents = Agents::new(app);
     let actions = Actions::new(app);
     let rewind = Rewind::new(app);
+    let search = Search::new(app);
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
-    app.root().add(&actions.view).add(&rewind.view);
+    app.root().add(&actions.view).add(&rewind.view).add(&search.view);
     let mut following = HashSet::new();
     let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
@@ -183,6 +189,9 @@ pub fn build(
         actions,
         rewind,
         rewinding: None,
+        search,
+        searched_from: None,
+        find_after: None,
         home,
         machine,
         disconnected: None,
@@ -202,6 +211,9 @@ pub fn build(
         tray,
         others,
         choice,
+        find,
+        find_typed: 0,
+        find_ran: 0,
         menu,
         menu_rows: Cell::new(0),
         body,
@@ -379,6 +391,11 @@ pub fn build(
                     screen.menu.found(*request, entries.clone());
                     screen.refresh(app);
                 }
+                DaemonMessage::Found { request, threads, messages } => {
+                    if screen.search.found(*request, threads, messages) && screen.over == Some(Over::Search) {
+                        screen.draw_over(app);
+                    }
+                }
             }
             if !matches!(message, DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. }) {
                 screen.follow_delegated(app);
@@ -460,8 +477,38 @@ pub fn build(
         let screen = screen.clone();
         move |cx, _, _| screen.borrow_mut().follow_box(cx.app(), false)
     });
+    // A change the screen makes itself, as it opens either, finds the screen in use, and waits for nothing.
+    screen.borrow().search.on_typed(after_pause(
+        &screen,
+        search::PAUSE,
+        |screen| screen.search.typed(),
+        Screen::search_due,
+    ));
+    screen.borrow().find.on_typed(after_pause(&screen, find::PAUSE, Screen::find_changed, Screen::find_due));
     message.on_submit(move |cx, text| screen.borrow_mut().send_typed(cx.app(), text, true));
     message.focus();
+}
+
+/// What has typing in the screen's search or find number its change by `typed`, and, once typing has paused for
+/// `pause` after it, has `due` act on that change, which it does only if it is the last.
+fn after_pause(
+    screen: &Rc<RefCell<Screen>>,
+    pause: Duration,
+    typed: impl Fn(&mut Screen) -> u64 + 'static,
+    due: fn(&mut Screen, &App, u64),
+) -> impl FnMut(&mut Cx<'_>) + 'static {
+    let screen: Weak<RefCell<Screen>> = Rc::downgrade(screen);
+    move |cx| {
+        let Some(held) = screen.upgrade() else { return };
+        let Ok(mut held) = held.try_borrow_mut() else { return };
+        let change = typed(&mut held);
+        let screen = screen.clone();
+        cx.app().set_timeout(pause, move |cx| {
+            if let Some(screen) = screen.upgrade() {
+                due(&mut screen.borrow_mut(), cx.app(), change);
+            }
+        });
+    }
 }
 
 /// What the clipboard gave when ctrl+v read it for an image.
@@ -493,13 +540,15 @@ enum Over {
     Actions,
     /// T3 Code's question to rewind the thread shown to before one of its messages.
     Rewind,
+    /// The search of the daemon's threads.
+    Search,
 }
 
 impl Over {
     /// Whether it is about the thread shown, and so goes when the thread does.
     fn is_about_the_thread(self) -> bool {
         match self {
-            Self::List => false,
+            Self::List | Self::Search => false,
             Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions | Self::Rewind => true,
         }
     }
@@ -703,6 +752,11 @@ struct Screen {
     /// The rewind asked of the daemon and not yet answered: of which thread, to before which message, and that
     /// message's prompt, which goes back to the thread's box once the thread is rewound.
     rewinding: Option<(ThreadId, ItemId, String)>,
+    search: Search,
+    /// The view the search shows in place of, which escape goes back to.
+    searched_from: Option<Over>,
+    /// What find is to look for in a thread chosen in the search once it shows, from the message that matched.
+    find_after: Option<(ThreadId, String, ItemId)>,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     /// The other machine the daemon runs on, by the name this one knows it by, if it runs on one.
@@ -736,6 +790,11 @@ struct Screen {
     others: Text,
     /// Above the message box of a new thread, whether it is to start in a new worktree.
     choice: Choice,
+    /// Above the message box of a thread, the line find is typed in, while it is open.
+    find: FindLine,
+    /// Counts each change typed in the find line, and the last that find has looked for.
+    find_typed: u64,
+    find_ran: u64,
     /// Above the message box, the menu of what the word being typed may be: a command, a skill, or a file.
     menu: Menu,
     /// The rows the menu was given as the page was last laid out.
@@ -757,7 +816,8 @@ struct Screen {
 
 /// The keys under the message box that give way first where the row has no room for every key, so that quitting, the
 /// tool calls, and the Git actions stay named on a terminal of 80 columns: views the user finds again from the list
-/// of threads, help with typing, attaching, and scrolling, and the other ways to send a message than enter.
+/// of threads, help with typing, attaching, and scrolling, the other ways to send a message than enter, and find
+/// and search.
 const YIELDING: &[&str] = &[
     "backspace unattach",
     "ctrl+end latest",
@@ -771,6 +831,8 @@ const YIELDING: &[&str] = &[
     "pgup pgdn scroll",
     "ctrl+shift+enter send now",
     "ctrl+enter queue",
+    "ctrl+f find",
+    "ctrl+k search",
 ];
 
 /// The most lines of the message box's text that show at once.
@@ -899,6 +961,11 @@ impl Screen {
         if key.matches("ctrl+c") {
             self.kept_drafts.flush();
         }
+        // As T3 Code opens its command palette from anywhere but the terminal.
+        if key.matches("ctrl+k") && !matches!(self.over, Some(Over::Terminal | Over::Search)) {
+            self.show_search(app);
+            return true;
+        }
         if let Some(over) = self.over {
             return match over {
                 // The app's own keys, such as ctrl+c, still reach it.
@@ -909,9 +976,11 @@ impl Screen {
                 Over::Agents => self.agents_key(app, key) && !key.matches("ctrl+c"),
                 Over::Actions => self.actions_key(app, key) && !key.matches("ctrl+c"),
                 Over::Rewind => self.rewind_key(app, key) && !key.matches("ctrl+c"),
+                Over::Search => self.search_key(app, key) && !key.matches("ctrl+c"),
             };
         }
-        if let Some(keyed) = self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0) {
+        let menu = (!self.find.is_open()).then(|| self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0));
+        if let Some(keyed) = menu.flatten() {
             if let Keyed::Chose { text, cursor, chooser } = keyed {
                 self.message.set_text(&text);
                 if let Ok(cell) = self.message.buffer().byte_index_to_cell_offset(cursor) {
@@ -924,16 +993,8 @@ impl Screen {
             self.follow_box(app, false);
             return true;
         }
-        if key.matches("ctrl+g")
-            && let Some(thread) = self.shown_id()
-        {
-            if self.reachable() {
-                let request = self.actions.show(thread);
-                if !(self.send)(ClientMessage::GitStatus { thread, request }) {
-                    self.actions.unanswered(DROPPED);
-                }
-                self.cover(app, Over::Actions);
-            }
+        if key.matches("ctrl+g") && self.shown_id().is_some() {
+            self.show_actions(app);
             return true;
         }
         if key.matches("ctrl+a") {
@@ -972,6 +1033,13 @@ impl Screen {
         if key.matches("ctrl+p") {
             self.show_chooser(app);
             return true;
+        }
+        if key.matches("ctrl+f") {
+            self.open_find(app, None, None);
+            return true;
+        }
+        if self.find.is_open() {
+            return self.find_key(app, key);
         }
         if self.attaching() && key.matches("ctrl+v") {
             app.read_clipboard_as(&attach::CLIPBOARD_IMAGES, |cx, outcome| {
@@ -1166,14 +1234,19 @@ impl Screen {
             conversation.borrow_mut().set_typed(app, typed);
         }
         let width = usize::from(app.size().0);
-        let (title, folder, branch, agent, state, (running, delegates), (scrolls, away), queue) = match &self.shown {
+        let (title, folder, branch, agent, state, (running, stops), (scrolls, away), queue) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
                 let state = state_word(thread.state(), &self.theme).0;
+                let watched: Vec<String> = thread.watched().map(|link| format!("#{}", link.number)).collect();
+                let state = match watched.is_empty() {
+                    true => state.to_owned(),
+                    false => format!("{state} · watching {}", watched.join(", ")),
+                };
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
-                let stops = (conversation.interrupts(), conversation.delegates());
+                let stops = (conversation.interrupts(), conversation.stops());
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
                 let queue = Queue {
                     turn: thread.running_turn.is_some(),
@@ -1183,7 +1256,7 @@ impl Screen {
                 (title, folder, branch, agent, state, stops, scrolled, queue)
             }
             Shown::New(New { agent, folder, stage, .. }) => {
-                let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
+                let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" }.to_owned();
                 let agent = agent.as_ref().or(self.first_agent.as_ref()).cloned().unwrap_or_default();
                 let nothing = (false, false);
                 (String::new(), folder.clone(), String::new(), agent, state, nothing, nothing, Queue::default())
@@ -1200,7 +1273,7 @@ impl Screen {
         let status = match &self.disconnected {
             Some(disconnected) => down_word(disconnected).to_owned(),
             None if terminal => format!("{state} · terminal open"),
-            None => state.to_owned(),
+            None => state,
         };
         let status = match &self.machine {
             Some(machine) => format!("on {} · {status}", one_line(app, machine)),
@@ -1228,8 +1301,8 @@ impl Screen {
         let Queue { turn, waits, editing } = queue;
         let queue = reachable && !editing;
         let hints = [
-            (queue && delegates).then_some("esc stop"),
-            (queue && running && !delegates).then_some("esc interrupt"),
+            (queue && stops).then_some("esc stop"),
+            (queue && running && !stops).then_some("esc interrupt"),
             (reachable && editing).then_some("esc cancel"),
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
@@ -1254,16 +1327,30 @@ impl Screen {
             scrolls.then_some("pgup pgdn scroll"),
             (reachable && turn && (editing || waits)).then_some("ctrl+shift+enter send now"),
             (queue && turn).then_some("ctrl+enter queue"),
+            self.shown_id().is_some().then_some("ctrl+f find"),
+            self.disconnected.is_none().then_some("ctrl+k search"),
         ];
         let menu = (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu);
         let hints = hints.into_iter().flatten().filter(|hint| {
             let key = hint.split(' ').next().unwrap_or_default();
             menu.is_none_or(|menu| !menu.takes(key))
         });
-        let hints: Vec<&str> = match among_calls {
-            true => vec!["↑↓ call", "enter open or close", "esc back", "ctrl+c quit"],
-            false => menu.map_or(&[][..], Menu::hints).iter().copied().chain(hints).collect(),
+        let finding = self.find.is_open() && self.shown_id().is_some();
+        let hints: Vec<&str> = match (among_calls, finding) {
+            (true, _) => vec!["↑↓ call", "enter open or close", "esc back", "ctrl+c quit"],
+            (false, true) => {
+                let scroll = scrolls.then_some("pgup pgdn scroll");
+                ["enter next", "shift+enter previous", "esc close"]
+                    .into_iter()
+                    .chain(scroll)
+                    .chain(["ctrl+c quit"])
+                    .collect()
+            }
+            (false, false) => menu.map_or(&[][..], Menu::hints).iter().copied().chain(hints).collect(),
         };
+        if let Shown::Thread(conversation) = &self.shown {
+            self.find.show_count(conversation.borrow().found());
+        }
         // The border's two corners, and a stretch of it on each side of the title.
         self.message_box.bottom_title(fitted_yielding(app, hints, YIELDING, width.saturating_sub(4)));
         let others = match self.disconnected {
@@ -1409,7 +1496,7 @@ impl Screen {
             refusal: refusal.as_ref().map_or(0, |(_, lines)| rows(lines.len())),
             notice,
             menu: self.menu.wants(),
-            choice: u16::from(conversation.is_none() && self.choice.is_on()),
+            choice: u16::from(if conversation.is_none() { self.choice.is_on() } else { self.find.is_open() }),
             message: typed
                 .map_or(1, |(typed, _)| u16::try_from(typed).unwrap_or(MESSAGE_LINES))
                 .clamp(1, MESSAGE_LINES)
@@ -1426,7 +1513,8 @@ impl Screen {
             conversation.borrow_mut().fit(app, given);
         }
         self.others.height(given.notice).visible(given.notice > 0);
-        self.choice.lay_out(app, given.choice);
+        self.choice.lay_out(app, if conversation.is_none() { given.choice } else { 0 });
+        self.find.lay_out(app, if conversation.is_some() { given.choice } else { 0 });
         self.menu_rows.set(given.menu);
         self.menu.lay_out(app, given.menu);
         // The text keeps the box's one row when it has no more, and the files attached show above it in the next.
@@ -1437,9 +1525,10 @@ impl Screen {
         self.message.height(given.message - tray);
         self.message_box.height(given.message + 2).visible(given.message > 0);
         // A widget hidden loses the keyboard, which the message box has whenever the page shows but while the branch
-        // of a worktree is typed.
+        // of a worktree is typed, or find is open.
         let naming = self.choice.has_keyboard();
-        if given.message > 0 && self.page.is_visible() && !self.message.is_focused() && !naming {
+        if given.message > 0 && self.page.is_visible() && !self.message.is_focused() && !naming && !self.find.is_open()
+        {
             self.message.focus();
         }
     }
@@ -1531,6 +1620,7 @@ impl Screen {
         self.notes = notes;
         self.reveal(app);
         self.follow_delegated(app);
+        self.find_waiting(app);
     }
 
     /// Shows the list in place of the thread, choosing the first thread that asks the user's permission, if another
@@ -1576,6 +1666,10 @@ impl Screen {
                     self.rewind.show(app, conversation.borrow().thread());
                 }
             }
+            Over::Search => {
+                self.search.show(self.shown_id());
+                self.draw_over(app);
+            }
         }
     }
 
@@ -1587,6 +1681,18 @@ impl Screen {
         if let Some(agent) = self.shown_agent().filter(|_| chooses) {
             (self.send)(ClientMessage::Models { agent });
             self.cover(app, Over::Chooser);
+        }
+    }
+
+    /// Shows the Git actions of the folder of the thread shown in the page's place, asking the daemon where the folder
+    /// stands, if a thread the daemon has shows and the daemon can be asked.
+    fn show_actions(&mut self, app: &App) {
+        if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
+            let request = self.actions.show(thread);
+            if !(self.send)(ClientMessage::GitStatus { thread, request }) {
+                self.actions.unanswered(DROPPED);
+            }
+            self.cover(app, Over::Actions);
         }
     }
 
@@ -1844,6 +1950,8 @@ impl Screen {
     /// the thread goes, since the thread it is about is no longer the one shown, and the page shows in its place.
     fn replace_shown(&mut self, app: &App, shown: Shown) -> Shown {
         let was = std::mem::replace(&mut self.shown, shown);
+        // Find is the thread's it was opened on.
+        self.find.close();
         self.visited = None;
         if self.over.is_some_and(Over::is_about_the_thread) {
             self.reveal(app);
@@ -1869,6 +1977,7 @@ impl Screen {
             Over::Agents => self.agents.hide(),
             Over::Actions => self.actions.hide(),
             Over::Rewind => self.rewind.hide(),
+            Over::Search => self.search.hide(),
         }
     }
 
@@ -1893,6 +2002,7 @@ impl Screen {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.draw(app, &title, agents);
             }
+            Some(Over::Search) => self.search.draw(app, &self.list, down),
             Some(Over::Actions) => {
                 if let Shown::Thread(conversation) = &self.shown {
                     let conversation = conversation.borrow();
@@ -1926,7 +2036,11 @@ impl Screen {
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, true);
         }
-        self.message.focus();
+        if self.find.is_open() {
+            self.find.focus()
+        } else {
+            self.message.focus()
+        }
         self.refresh(app);
         self.visit();
     }
@@ -2128,7 +2242,7 @@ impl Screen {
             self.wanted = Some(id);
             self.opening.push_back(Opening::Thread(id));
         } else {
-            self.list.refuse(app, "the daemon cannot be reached");
+            self.refuse_open(app, "the daemon cannot be reached");
         }
     }
 
@@ -2249,7 +2363,7 @@ impl Screen {
             }
             Opening::Thread(id) if self.wanted == Some(id) => {
                 self.wanted = None;
-                self.list.refuse(app, reason);
+                self.refuse_open(app, reason);
             }
             Opening::Thread(_) => {}
             Opening::Again(id) => self.let_go(app, id, shown_reason(app, reason)),
@@ -2644,6 +2758,7 @@ impl Screen {
         }
         self.changes.unanswered(app, DROPPED);
         self.actions.unanswered(DROPPED);
+        self.search.unanswered(DROPPED);
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_reachable(app, false);
         }
@@ -2673,6 +2788,134 @@ impl Screen {
         self.redraw(app);
     }
 
+    /// Shows the search in place of the page or of the view that shows there, which escape goes back to.
+    fn show_search(&mut self, app: &App) {
+        self.searched_from = self.over;
+        self.cover(app, Over::Search);
+    }
+
+    /// Acts on `key` while the search shows, and says whether it did: a key it does not take is typed.
+    fn search_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let Some(chosen) = self.search.key(key, &self.list) else { return false };
+        match chosen {
+            // Each view comes back as its key shows it.
+            Some(search::Chosen::Back) => match self.searched_from.take() {
+                Some(Over::Actions) => self.show_actions(app),
+                Some(Over::Chooser) => self.show_chooser(app),
+                Some(over) => self.cover(app, over),
+                None => self.reveal(app),
+            },
+            Some(search::Chosen::Open(id)) => {
+                self.find_after = None;
+                self.open(app, id);
+            }
+            Some(search::Chosen::Find { thread, item, find }) => {
+                self.find_after = Some((thread, find, item));
+                self.open(app, thread);
+                self.find_waiting(app);
+            }
+            None => self.draw_over(app),
+        }
+        true
+    }
+
+    /// Asks the daemon to search for what is typed in the search, for its change numbered `typed`, if that is the
+    /// last, and draws the search.
+    fn search_due(&mut self, app: &App, typed: u64) {
+        if let Some(ask) = self.search.due(typed)
+            && !(self.disconnected.is_none() && (self.send)(ask))
+        {
+            self.search.unanswered("the daemon cannot be reached");
+        }
+        if self.over == Some(Over::Search) {
+            self.draw_over(app);
+        }
+    }
+
+    /// Says, where the user waits to open it, why the daemon would not open the thread chosen: in the search, while
+    /// it shows, and else in the list.
+    fn refuse_open(&mut self, app: &App, reason: &str) {
+        self.find_after = None;
+        if self.over == Some(Over::Search) {
+            self.search.tell(format!("Cannot open it: {}", shown_reason(app, reason)));
+            self.draw_over(app);
+        } else {
+            self.list.refuse(app, reason);
+        }
+    }
+
+    /// Opens find on the thread shown, if a thread the daemon has shows, holding `query` if one is given, and looks
+    /// for what it holds: from the message `from`, if one is given, and else from the top of what shows. Opened
+    /// already, it looks again from there.
+    fn open_find(&mut self, app: &App, query: Option<&str>, from: Option<ItemId>) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        self.find.open(query);
+        conversation.borrow_mut().find(app, &self.find.query(), from);
+        self.find_ran = self.find_typed;
+        self.refresh(app);
+    }
+
+    /// Opens find on the thread chosen in the search, once it shows, at the message that matched there.
+    fn find_waiting(&mut self, app: &App) {
+        if let Some((thread, query, item)) = self.find_after.take() {
+            if self.shown_id() == Some(thread) && self.over.is_none() {
+                self.open_find(app, Some(&query), Some(item));
+            } else if self.wanted == Some(thread) {
+                self.find_after = Some((thread, query, item));
+            }
+        }
+    }
+
+    /// Takes it that what is typed in the find line has changed, and says the number of the change.
+    fn find_changed(&mut self) -> u64 {
+        self.find_typed += 1;
+        self.find_typed
+    }
+
+    /// Has find look for what is typed in its line, for the change numbered `typed`, if that is the last and find
+    /// has yet to look for it.
+    fn find_due(&mut self, app: &App, typed: u64) {
+        if typed != self.find_typed || self.find_ran == typed || !self.find.is_open() {
+            return;
+        }
+        if let Shown::Thread(conversation) = &self.shown {
+            conversation.borrow_mut().find(app, &self.find.query(), None);
+        }
+        self.find_ran = typed;
+        self.refresh(app);
+    }
+
+    /// Acts on `key` while find is open, and says whether it did: enter steps to the next match and shift+enter to
+    /// the one before, once find has looked for what was typed last; escape closes find; and the conversation's
+    /// scrolling keys scroll it. Every other key is typed in the line.
+    fn find_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let Shown::Thread(conversation) = &self.shown else { return false };
+        let conversation = conversation.clone();
+        let forward = match () {
+            () if key.matches("escape") => {
+                self.find.close();
+                conversation.borrow_mut().end_find();
+                self.message.focus();
+                self.refresh(app);
+                return true;
+            }
+            () if key.matches("enter") => true,
+            () if key.matches("shift+enter") => false,
+            () if conversation.borrow().scroll_key(key) => {
+                self.refresh(app);
+                return true;
+            }
+            () => return false,
+        };
+        if self.find_ran == self.find_typed {
+            conversation.borrow_mut().find_step(app, forward);
+        } else {
+            self.find_due(app, self.find_typed);
+        }
+        self.refresh(app);
+        true
+    }
+
     /// Redraws what shows the list: the list, if it is shown, and the thread's word of the others that ask; and tells
     /// the user of each thread that has come to want them.
     fn list_changed(&mut self, app: &App) {
@@ -2680,7 +2923,7 @@ impl Screen {
             (thread.id, thread.title.as_str(), Watched { state: thread.state, asks, unseen: thread.unseen })
         });
         self.notifications.watch(app, self.focused, rows);
-        if self.over == Some(Over::List) {
+        if matches!(self.over, Some(Over::List | Over::Search)) {
             self.draw_over(app);
         }
         self.refresh(app);
@@ -4562,6 +4805,112 @@ mod tests {
         let allow = ClientMessage::Answer { thread: ThreadId(5), item: ItemId(2), answer: Answer::Allow };
         assert_eq!(answered.last(), Some(&allow), "{answered:?}");
         assert!(!after.contains("Write notes.txt"), "{after}");
+    }
+
+    /// The threads ctrl+k finds for what was typed: asked for once typing pauses, and shown only as the daemon
+    /// answers the last request, however late an answer to one before comes. Enter on a thread whose message matched
+    /// opens it with find looking for the match there.
+    #[test]
+    fn ctrl_k_shows_what_the_daemon_found_for_the_last_query_and_opens_a_message_match_at_find() {
+        use nullcode_protocol::{FoundMessage, FoundThread};
+        let (app, sent) = listing(100, 24, threads());
+        let found = |thread: u64| vec![FoundThread { thread: ThreadId(thread), hint: None }];
+        let snippet = "I wrote the release notes for the site.";
+        let marks = vec![nullcode_protocol::Marked { start: 22, end: 27 }];
+        let message = FoundMessage {
+            thread: ThreadId(3),
+            item: ItemId(1),
+            user: false,
+            snippet: snippet.to_owned(),
+            marks,
+            find: "notes".to_owned(),
+        };
+
+        app.press("ctrl+k");
+        app.type_text("notes");
+        app.advance(search::PAUSE);
+        app.type_text(" file");
+        app.advance(search::PAUSE);
+        let asked: Vec<ClientMessage> =
+            unnamed(&sent.borrow()).into_iter().filter(|sent| matches!(sent, ClientMessage::Search { .. })).collect();
+        app.proxy().send(DaemonMessage::Found { request: 2, threads: found(4), messages: vec![message] }).unwrap();
+        app.proxy().send(DaemonMessage::Found { request: 1, threads: found(2), messages: Vec::new() }).unwrap();
+        let shown = settled(&app);
+        app.press("down");
+        app.press("enter");
+        let mut site = earlier();
+        site.id = ThreadId(3);
+        site.items[1].text =
+            "First the plan.\n\nI wrote the release notes for the site, and **more notes** after.".to_owned();
+        app.proxy().send(DaemonMessage::Opened { thread: site }).unwrap();
+        let opened = settled(&app);
+
+        let search = |query: &str, request| ClientMessage::Search { query: query.to_owned(), request };
+        assert_eq!(asked, [search("notes", 1), search("notes file", 2)]);
+        assert!(
+            in_order(&shown, &["Threads", "Write the notes", "In messages", "Deploy the site", snippet]),
+            "{shown}"
+        );
+        assert!(!shown.contains("Fix the flaky test"), "a late answer replaced the last:\n{shown}");
+        assert_eq!(unnamed(&sent.borrow()).last(), Some(&ClientMessage::Open { thread: ThreadId(3) }));
+        assert!(rows(&opened).iter().any(|row| row == "Find notes 1/2"), "{opened}");
+    }
+
+    /// Ctrl+f finds what is typed in the conversation as it reads, in the user's messages and in a reply's prose,
+    /// starting at what shows, and enter steps to each match after, round from the last to the first, marking it more
+    /// strongly than the rest and scrolling the conversation to it.
+    #[test]
+    fn ctrl_f_steps_through_each_match_in_the_conversation_round_from_the_last_scrolling_to_it() {
+        let (app, _) = showing(100, 24, earlier());
+        let reply: String = (0..40)
+            .map(|line| match line % 10 {
+                3 => format!("Line {line} names the **NOTES** file.\n\n"),
+                _ => format!("Line {line} is filler.\n\n"),
+            })
+            .collect();
+        for message in [
+            waiting(2, "Where are the notes?"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            started(3, ItemKind::AssistantText, &reply),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+            event(ThreadEvent::TurnCompleted),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        settled(&app);
+        let active = app.app().theme().warning;
+        // The row the match stepped to is marked on, and the count.
+        let stepped = || {
+            let frame = settled(&app);
+            let capture = app.render();
+            let marked = (0..capture.height)
+                .find(|&row| (0..capture.width).any(|x| capture.cell(x, row).is_some_and(|cell| cell.bg == active)));
+            let row = marked.map(|row| capture.row(row).split_whitespace().collect::<Vec<_>>().join(" "));
+            let count = rows(&frame).into_iter().find(|row| row.starts_with("Find "));
+            (row, count)
+        };
+
+        app.press("ctrl+f");
+        app.type_text("notes");
+        app.advance(find::PAUSE);
+        let mut steps = vec![stepped()];
+        for _ in 0..5 {
+            app.press("enter");
+            steps.push(stepped());
+        }
+
+        let expected = [
+            ("Line 33 names the NOTES file.", "5/5"),
+            ("Where are the notes?", "1/5"),
+            ("Line 3 names the NOTES file.", "2/5"),
+            ("Line 13 names the NOTES file.", "3/5"),
+            ("Line 23 names the NOTES file.", "4/5"),
+            ("Line 33 names the NOTES file.", "5/5"),
+        ];
+        for ((row, count), (line, at)) in steps.iter().zip(expected) {
+            assert!(row.as_ref().is_some_and(|row| row.contains(line)), "{line} is not the match marked: {steps:?}");
+            assert_eq!(count.as_deref(), Some(format!("Find notes {at}").as_str()), "{steps:?}");
+        }
     }
 
     /// A turn that ends while the list covers the thread is unseen there, done in its row, until the thread shows

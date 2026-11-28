@@ -194,6 +194,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                     }
                     ClientMessage::Stop { thread: id } => {
                         if let Some(thread) = daemon.thread(id) {
+                            // As T3 Code's stop does, it ends the thread's pull request watches too.
+                            thread.end_watches();
                             crate::delegation::stop(daemon, &thread);
                         }
                         continue;
@@ -398,6 +400,15 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             if let Err(reason) = rewinding.await {
                                 let _ = outbox.send(DaemonMessage::NotRewound { thread: id, message, reason }).await;
                             }
+                        });
+                        continue;
+                    }
+                    ClientMessage::Search { query, request } => {
+                        let (found, outbox) = (daemon.search(query), outbox.clone());
+                        reading.spawn(async move {
+                            let found = found.await;
+                            let (threads, messages) = (found.threads, found.messages);
+                            let _ = outbox.send(DaemonMessage::Found { request, threads, messages }).await;
                         });
                         continue;
                     }

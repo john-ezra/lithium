@@ -839,6 +839,7 @@ pub(crate) mod tests {
             renamed: None,
             place: Default::default(),
             pull_requests: Vec::new(),
+            watch_wakes: Vec::new(),
             items: vec![
                 Item {
                     id: ItemId(0),

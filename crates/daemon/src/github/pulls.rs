@@ -133,7 +133,7 @@ pub(crate) struct Comment {
     pub(crate) review_state: Option<String>,
 }
 
-const CHECK_FIELDS: &str = "
+pub(super) const CHECK_FIELDS: &str = "
     __typename
     ... on StatusContext { context state targetUrl description createdAt isRequired(pullRequestNumber: $number) }
     ... on CheckRun {
@@ -326,7 +326,7 @@ fn status_of(check: &RawCheck) -> &'static str {
 
 /// The checks of a head, as T3 Code makes them of GitHub's list: each named check once, its latest run, and a
 /// cancelled run of a pull request's workflow left out where a later run of that workflow replaced it.
-fn checks(contexts: &[Value]) -> Vec<Check> {
+pub(super) fn checks(contexts: &[Value]) -> Vec<Check> {
     let raw: Vec<RawCheck> = contexts.iter().filter_map(|context| RawCheck::deserialize(context).ok()).collect();
     let lineage = |run: &WorkflowRun| format!("{} {}", run.workflow.id, run.event);
     let mut newest: HashMap<String, u64> = HashMap::new();
