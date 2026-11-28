@@ -630,6 +630,32 @@ async fn a_thread_an_agent_launches_answers_its_message_and_is_waited_on_and_rea
     assert_eq!(items[1]["runId"], launched["runId"], "{read}");
 }
 
+/// Messages an agent reorders in a thread's queue are given to its agent in their new order.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_messages_an_agent_reorders_are_sent_in_their_new_order() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some() && !thread.items.is_empty()).await;
+    for text in ["A", "B", "C"] {
+        send(&mut client, &thread, text).await;
+    }
+    client.follow_until(&mut thread, |thread| thread.waiting.len() == 3).await;
+    let queued: Vec<u64> = thread.waiting.iter().map(|message| message.id.0).collect();
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    for (moved, before) in [(queued[2], json!(queued[0])), (queued[0], Value::Null)] {
+        let arguments = json!({"action": "reorder", "queuedRunId": moved, "beforeRunId": before});
+        let answer = bridge.ask("tools/call", json!({"name": "queue", "arguments": arguments})).await;
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+    }
+    interrupt(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, |thread| thread.waiting.is_empty() && thread.running_turn.is_none()).await;
+
+    let sent = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage).map(|item| item.text.as_str());
+    assert_eq!(sent.collect::<Vec<_>>(), [HOLD, "C", "B", "A"]);
+}
+
 /// A daemon stopped while a child runs comes back with the child's turn failed, as every such turn is, and so its
 /// task failed, with why, and the parent woken with that.
 #[test]

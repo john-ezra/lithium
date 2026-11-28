@@ -445,6 +445,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Steered { message: item },
         ThreadEvent::WaitingEdited { item, text: text.clone() },
         ThreadEvent::WaitingRemoved { item },
+        ThreadEvent::WaitingMoved { item, before: Some(ItemId(2)) },
+        ThreadEvent::WaitingMoved { item, before: None },
         ThreadEvent::Seen { turn: Some(item) },
         ThreadEvent::Seen { turn: None },
         ThreadEvent::Renamed { title: text.clone() },

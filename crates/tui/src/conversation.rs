@@ -307,7 +307,8 @@ impl Conversation {
     }
 
     /// Shows each item and each waiting message of the thread not yet shown, each waiting message as it now reads,
-    /// marking the one edited, and stops showing each message that no longer waits.
+    /// marking the one edited, and stops showing each message that no longer waits; those from the first that has
+    /// moved among the waiting are drawn again in their new order.
     fn add_new(&mut self, app: &App) {
         let waiting = &self.thread.waiting;
         self.waiting_messages.retain(|row| {
@@ -317,6 +318,11 @@ impl Conversation {
             }
             waits
         });
+        let in_place = self.waiting_messages.iter().zip(waiting).take_while(|(row, message)| row.id == message.id);
+        let in_place = in_place.count();
+        for row in self.waiting_messages.drain(in_place..) {
+            row.view.detach();
+        }
         let muted = self.theme.muted;
         for message in &waiting[self.waiting_messages.len()..] {
             let text = Text::new(app, "").fg(muted);
@@ -1954,6 +1960,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Steered { .. }
         | ThreadEvent::WaitingEdited { .. }
         | ThreadEvent::WaitingRemoved { .. }
+        | ThreadEvent::WaitingMoved { .. }
         | ThreadEvent::Renamed { .. }
         | ThreadEvent::Pinned { .. }
         | ThreadEvent::Unpinned

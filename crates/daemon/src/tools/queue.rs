@@ -21,7 +21,7 @@ const LIST_LIMIT: (usize, usize) = (20, 100);
 /// The longest text an edit may give a queued message, in characters.
 const TEXT_LIMIT: usize = 100_000;
 
-const QUEUE_ACTIONS: &[&str] = &["list", "read", "edit", "cancel", "promote_to_steer"];
+const QUEUE_ACTIONS: &[&str] = &["list", "read", "edit", "cancel", "reorder", "promote_to_steer"];
 const REQUEST_ACTIONS: &[&str] = &["list", "read", "respond"];
 
 pub(super) const QUEUE: Tool = Tool {
@@ -29,8 +29,8 @@ pub(super) const QUEUE: Tool = Tool {
     title: "Manage a thread's queue",
     description: "Manage a thread's queued messages. Omit `threadId` for this thread. list: send order, paged by \
                   `cursor` and `limit`. read: up to 16,000 chars of one. edit: replace its `text`; attachments stay. \
-                  cancel. promote_to_steer: send it now as steering to active `targetRunId`. Writes fail once the \
-                  run is no longer queued.",
+                  cancel. reorder: before `beforeRunId`, or to the end with null. promote_to_steer: send it now as \
+                  steering to active `targetRunId`. Writes fail once the run is no longer queued.",
     input: || {
         json!({
             "type": "object",
@@ -39,6 +39,7 @@ pub(super) const QUEUE: Tool = Tool {
                 "threadId": {"type": "integer", "minimum": 0},
                 "queuedRunId": {"type": "integer", "minimum": 0},
                 "text": {"type": "string", "maxLength": TEXT_LIMIT},
+                "beforeRunId": {"type": ["integer", "null"], "minimum": 0},
                 "targetRunId": {"type": "integer", "minimum": 0},
                 "cursor": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "description": "Max 100."},
@@ -120,8 +121,8 @@ fn queue(caller: Caller, arguments: Map<String, Value>) -> Calling {
             let not_found = || invalid("The queued message was not found.".to_owned());
             return found.map(|(id, text)| entry(*id, text, READ_CHARS)).ok_or_else(not_found);
         }
-        let not_queued =
-            || Failure { code: "orchestration_error", message: format!("Queued run {} is not queued.", run.0) };
+        let refused = |message| Failure { code: "orchestration_error", message };
+        let not_queued = || refused(format!("Queued run {} is not queued.", run.0));
         found.ok_or_else(not_queued)?;
         let still = |thread: &Snapshot| queued(thread).into_iter().find(|(id, _)| *id == run);
         match action {
@@ -141,13 +142,33 @@ fn queue(caller: Caller, arguments: Map<String, Value>) -> Calling {
                     Some(_) => Err(not_queued()),
                 }
             }
+            "reorder" => {
+                needed(arguments.get("beforeRunId"), "beforeRunId")?;
+                let before = item(&arguments, "beforeRunId")?;
+                if let Some(before) = before {
+                    let wake = |thread: &Snapshot| {
+                        thread.waiting.iter().any(|waiting| waiting.id == before) && thread.is_wake(before)
+                    };
+                    if target.read(wake).ok_or_else(|| gone(&target))? {
+                        let message = "Queued messages cannot be reordered ahead of automatic completion delivery.";
+                        return Err(refused(message.to_owned()));
+                    }
+                    if before == run || !waiting.iter().any(|(id, _)| *id == before) {
+                        return Err(refused(format!("Queue target {} is not queued.", before.0)));
+                    }
+                }
+                if !target.move_waiting(run, before) {
+                    return Err(not_queued());
+                }
+                Ok(json!({"queuedRunId": run.0, "beforeRunId": before.map(|before| before.0)}))
+            }
             _ => {
                 let turn = needed(item(&arguments, "targetRunId")?, "targetRunId")?;
                 let runs = target.read(Snapshot::runs).ok_or_else(|| gone(&target))?;
                 let active = |status| matches!(status, RunStatus::Running | RunStatus::Waiting);
                 if !runs.iter().any(|found| found.id == turn && active(found.status)) {
                     let message = format!("Run {} is not active, so nothing can steer it.", turn.0);
-                    return Err(Failure { code: "orchestration_error", message });
+                    return Err(refused(message));
                 }
                 target.send_now(run, turn);
                 Ok(json!({"queuedRunId": run.0, "targetRunId": turn.0}))

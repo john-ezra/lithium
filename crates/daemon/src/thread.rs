@@ -472,6 +472,13 @@ impl Thread {
         self.record.change_waiting(message, ThreadEvent::WaitingRemoved { item: message });
     }
 
+    /// Moves the user's waiting message `message` just before the user's waiting message `before`, or, with none, to
+    /// the end of those that wait, if the agent has yet to be given either; and says whether the order is now so, which
+    /// it is not should the thread's file not take the change.
+    pub fn move_waiting(&self, message: ItemId, before: Option<ItemId>) -> bool {
+        self.record.move_waiting(message, before)
+    }
+
     /// Renames, pins, settles, or archives the thread, or undoes one of those, as `change` says and T3 Code's menu of a
     /// thread does, once the thread's file holds the change; or says why not, for the user, changing nothing. A change
     /// that leaves the thread as it was, as a pin of one pinned already, is no change, and is not recorded.
@@ -1265,6 +1272,27 @@ impl Record {
         if Self::users_waiting(&state, message).is_some() && state.journal.record_whole(&change).is_ok() {
             Self::tell_locked(&mut state, change);
         }
+    }
+
+    /// Moves the waiting message `message` as [`Thread::move_waiting`] says, recording the move only where it changes
+    /// the order.
+    fn move_waiting(&self, message: ItemId, before: Option<ItemId>) -> bool {
+        let mut state = self.lock();
+        let users = |id| Self::users_waiting(&state, id).is_some();
+        if !users(message) || before.is_some_and(|before| before == message || !users(before)) {
+            return false;
+        }
+        let waiting = &state.thread.waiting;
+        let next = waiting.iter().skip_while(|waiting| waiting.id != message).nth(1).map(|waiting| waiting.id);
+        if next == before {
+            return true;
+        }
+        let moved = ThreadEvent::WaitingMoved { item: message, before };
+        if state.journal.record_whole(&moved).is_err() {
+            return false;
+        }
+        Self::tell_locked(&mut state, moved);
+        true
     }
 
     /// The message that has waited longest, if any waits.
