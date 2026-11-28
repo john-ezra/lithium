@@ -182,6 +182,34 @@ pub fn wrapped_within(app: &App, text: &str, room: usize, rows: usize) -> Vec<St
     lines
 }
 
+/// `line`, of no line break and as [`printable`] leaves it, in pieces of at most `room` columns, as a browser wraps text
+/// whose spaces all count, as T3 Code shows a tool's output: each piece ends at the last word that fits, the spaces
+/// after it going with the break, and a word longer than `room` is broken as [`broken`] breaks it.
+pub fn pre_wrapped(app: &App, line: &str, room: usize) -> Vec<String> {
+    let room = room.max(1);
+    let (mut pieces, mut rest) = (Vec::new(), line);
+    while columns(app, rest) > room {
+        let fits = longest(app, cuts(app, rest).map(|at| &rest[..at]), room);
+        // A character wider than the line goes in a piece of its own, where the row clips it.
+        let fits = if fits.is_empty() { &rest[..cuts(app, rest).next().unwrap_or(rest.len())] } else { fits };
+        let word_ends = |at: &usize| rest[*at..].starts_with(' ') && !fits[..*at].ends_with(' ');
+        match (1..=fits.len()).rev().filter(|at| fits.is_char_boundary(*at)).find(word_ends) {
+            Some(at) => {
+                pieces.push(rest[..at].to_owned());
+                rest = rest[at..].trim_start_matches(' ');
+            }
+            None => {
+                pieces.push(fits.to_owned());
+                rest = &rest[fits.len()..];
+            }
+        }
+    }
+    if pieces.is_empty() || !rest.is_empty() {
+        pieces.push(rest.to_owned());
+    }
+    pieces
+}
+
 /// `line`, of no line break and as [`printable`] leaves it, in pieces of at most `room` columns, each as full as it
 /// can be, broken wherever a character starts, as code reads, whose spaces all count: at least one piece, empty for an
 /// empty line, and a character wider than `room` alone in one, where the row clips it.
