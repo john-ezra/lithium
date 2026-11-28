@@ -452,7 +452,7 @@ fn slot(part: Part) -> usize {
 const PARTS: [Part; 2] = [Part::Model, Part::Mode];
 
 /// Why a choice did not take, where the program it was handed to, or started on it, names another it put in force.
-const ANOTHER_IN_FORCE: &str = "The agent put another in force in its place, which the thread now runs on.";
+const ANOTHER_IN_FORCE: &str = "The agent put another in force.";
 
 /// A running turn, as the record hands it what the user does. What the record takes in, it hands over under the same
 /// lock, so the agent hears in the record's order, and hears nothing the record refused.

@@ -63,7 +63,7 @@ const MARK: &str = "MARK-7Q";
 const CHANGE_REFUSED: &str = "Claude Code refused the change, so what Claude runs on is as it was.";
 
 /// Why a choice did not take where Claude says another mode is in force, in Null Code's words.
-const ANOTHER_IN_FORCE: &str = "The agent put another in force in its place, which the thread now runs on.";
+const ANOTHER_IN_FORCE: &str = "The agent put another in force.";
 
 /// How a stand-in behaves, and what each of its adapters was sent, in order, as they were sent.
 #[derive(Clone, Default)]
