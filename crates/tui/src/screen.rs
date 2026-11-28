@@ -312,11 +312,9 @@ pub fn build(
                 DaemonMessage::Deleted { thread, not_removed } => {
                     match screen.opening.pop_front() {
                         Some(Opening::Delete(asked)) if asked == *thread => {
-                            if let Some(started_by) = screen.list.summary(asked).and_then(|summary| summary.started_by)
-                            {
+                            if let Some(started_by) = screen.list.deleted(app, asked, not_removed.as_deref()) {
                                 screen.kept_drafts.forget(started_by);
                             }
-                            screen.list.deleted(app, asked, not_removed.as_deref());
                         }
                         Some(Opening::Delete(asked)) => screen.list.not_deleted(asked),
                         _ => {}

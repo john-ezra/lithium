@@ -16,7 +16,9 @@ use crate::conversation::ARM_AFTER;
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
-use nullcode_protocol::{Head, Project, ProjectId, Removable, ThreadId, ThreadState, ThreadSummary, Uncommitted};
+use nullcode_protocol::{
+    Head, Project, ProjectId, Removable, SendId, ThreadId, ThreadState, ThreadSummary, Uncommitted,
+};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -114,6 +116,8 @@ struct Deletion {
     title: String,
     /// Whether it removes the thread's worktree.
     remove_worktree: bool,
+    /// The start that made the thread, which names its draft, kept since the daemon may unlist the thread first.
+    started_by: Option<SendId>,
 }
 
 /// What the list says under its threads, and how.
@@ -464,15 +468,17 @@ impl List {
     /// Takes it that the deletion of `thread`, with its worktree if `remove_worktree`, has been sent to the daemon,
     /// which has yet to answer it.
     pub fn deleting(&mut self, thread: ThreadId, remove_worktree: bool) {
-        let title = self.threads.get(&thread).map(|thread| thread.title.clone()).unwrap_or_default();
-        self.deleting.insert(thread, Deletion { title, remove_worktree });
+        let summary = self.threads.get(&thread);
+        let title = summary.map(|thread| thread.title.clone()).unwrap_or_default();
+        let started_by = summary.and_then(|thread| thread.started_by);
+        self.deleting.insert(thread, Deletion { title, remove_worktree, started_by });
     }
 
     /// Takes it that the daemon has carried out the deletion of `thread`, which the list then says, taking the
     /// thread out if it has yet to, and, of a deletion with its worktree, whether the worktree went, which
-    /// `not_removed` says why not.
-    pub fn deleted(&mut self, app: &App, thread: ThreadId, not_removed: Option<&str>) {
-        let Some(Deletion { title, remove_worktree, .. }) = self.deleting.remove(&thread) else { return };
+    /// `not_removed` says why not; and gives the start that made the thread, which names its draft.
+    pub fn deleted(&mut self, app: &App, thread: ThreadId, not_removed: Option<&str>) -> Option<SendId> {
+        let Deletion { title, remove_worktree, started_by } = self.deleting.remove(&thread)?;
         self.remove(thread);
         let named = named(app, &title);
         let what = if remove_worktree && not_removed.is_none() { format!("{named} and its worktree") } else { named };
@@ -481,6 +487,7 @@ impl List {
             said += &format!(" Its worktree was not removed: {}.", shown_reason(app, why));
         }
         self.said = Some(Said { text: said, refusing: not_removed.is_some() });
+        started_by
     }
 
     /// Ends the confirmation asked, as one whose question could not reach the daemon.
