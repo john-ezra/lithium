@@ -20,8 +20,8 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 /// there and is sent a fresh snapshot, or the whole list.
 const MESSAGES_IN_FLIGHT: usize = 16;
 
-/// Serves one client over `stream`, whatever carries it, until the client leaves, abruptly or not. A client whose
-/// hello names another protocol gets the daemon's hello and nothing more.
+/// Serves one client over `stream`, whatever carries it, until the client leaves, abruptly or not: as `daemon`'s threads, or
+/// as its tools if its first line opens the tools protocol. A client whose hello names another version gets the daemon's hello and nothing more.
 pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
     match exchange(stream, daemon).await {
         Err(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => Ok(()),
@@ -43,6 +43,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
         Opening::Threads(hello) if hello.is_compatible() => {}
         Opening::Threads(_) => return Ok(()),
         Opening::Machines(hello) => return machines(lines, writer, hello, daemon).await,
+        Opening::Tools(hello) => return crate::tools::serve(hello, lines, writer, daemon).await,
     }
 
     let (outbox, mut queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
@@ -249,13 +250,13 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> 
 }
 
 /// What writes to the client.
-struct Writer<W> {
+pub(crate) struct Writer<W> {
     half: W,
 }
 
 impl<W: AsyncWrite + Unpin> Writer<W> {
     /// Writes `message` to the client as a line.
-    async fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
+    pub(crate) async fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
         self.half.write_all(&encode(message)).await
     }
 }
@@ -413,7 +414,7 @@ async fn machines(
 }
 
 /// What a client writes, read a line at a time, each line a request only once its newline has come.
-struct Lines<R> {
+pub(crate) struct Lines<R> {
     reader: BufReader<R>,
     /// The line being read, as much of it as has been taken from `reader`.
     partial: Vec<u8>,
@@ -422,7 +423,7 @@ struct Lines<R> {
 }
 
 impl<R: AsyncRead + Unpin> Lines<R> {
-    fn new(reader: R) -> Self {
+    pub(crate) fn new(reader: R) -> Self {
         Self { reader: BufReader::new(reader), partial: Vec::new(), number: 0 }
     }
 
@@ -430,7 +431,7 @@ impl<R: AsyncRead + Unpin> Lines<R> {
     /// part way through was cut short, as by the client going away as it wrote it, and is never read, so that a
     /// client can know that a line it did not write whole asked nothing. Dropped before it returns, it has lost
     /// nothing.
-    async fn next_line(&mut self) -> io::Result<Option<String>> {
+    pub(crate) async fn next_line(&mut self) -> io::Result<Option<String>> {
         self.reader.read_until(b'\n', &mut self.partial).await?;
         if self.partial.last() != Some(&b'\n') {
             if self.partial.is_empty() {

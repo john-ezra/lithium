@@ -78,6 +78,9 @@
 //! [`ClientMessage::Worktree`] finds it [`Removable`]: Git removes it once nothing of the thread runs, before the
 //! daemon answers, and the answer says why not if it was not removed. Its branch stays.
 //!
+//! A connection whose client opens with a [`tools::ToolsHello`] in place of its `Hello` speaks the [`tools`] protocol
+//! instead, for good: what the daemon's bridge says for a provider's program, whose tools the daemon serves.
+//!
 //! Nothing here opens a socket, so any transport that carries lines can carry the protocol.
 //!
 //! Both sides' logs hold no conversation content, so a [`DecodeError`] describes a line by how and where it fails,
@@ -92,6 +95,7 @@ mod log;
 pub mod machines;
 mod send_id;
 mod terminal;
+pub mod tools;
 
 pub use attachment::{Attachment, ContentHash};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};

@@ -58,11 +58,12 @@ impl MachinesHello {
 }
 
 /// A client's first line, which says which protocol its connection speaks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum Opening {
     Threads(crate::Hello),
     Machines(MachinesHello),
+    Tools(crate::tools::ToolsHello),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
