@@ -19,11 +19,10 @@ use nullcode_protocol::DecodeError;
 use nullcode_protocol::{Answer, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
 use protocol::{
     About, AccountReadParams, AccountResponse, ApprovalsReviewer, AskForApproval, Asking, ClientInfo, ClientRequest,
-    CollaborationMode, CollaborationSettings, Decision, DecisionResponse, Granular, INVALID_PARAMS, Incoming,
-    InitializeCapabilities, InitializeParams, InitializeResponse, METHOD_NOT_FOUND, ModeKind, ModelListParams,
-    ModelListResponse, Notification, PROTOCOL_ERRORS, Place, RequestId, RpcError, SCHEMA_OF, SandboxPolicy,
-    ServerRequest, Telling, ThreadResponse, ThreadResumeParams, ThreadStartParams, TurnInterruptParams,
-    TurnStartParams, TurnStartResponse, Unread, UserInput,
+    CollaborationMode, CollaborationSettings, Granular, INVALID_PARAMS, Incoming, InitializeCapabilities,
+    InitializeParams, InitializeResponse, METHOD_NOT_FOUND, ModeKind, ModelListParams, ModelListResponse, Notification,
+    PROTOCOL_ERRORS, Place, RequestId, RpcError, SCHEMA_OF, SandboxPolicy, Telling, ThreadResponse, ThreadResumeParams,
+    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, Unread, UserInput,
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -120,9 +119,9 @@ impl Codex {
             move |thread, folder: PathBuf, issued| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
                 command.env_clear().envs(environment.iter().cloned()).current_dir(folder);
-                Box::pin(async move {
-                    Adapter::spawn(&mut command, "Codex's app-server", thread, &groups, issued).await
-                })
+                Box::pin(
+                    async move { Adapter::spawn(&mut command, "Codex's app-server", thread, &groups, issued).await },
+                )
             }
         };
         Self { launch: Arc::new(launch), groups, bridge: None }
@@ -370,15 +369,16 @@ impl Codex {
         let issued = self.bridge.as_ref().map(|bridge| bridge.issue(thread)).transpose();
         let (bridged, held) = issued.map_err(|error| unsent(format!("Codex would not start: {error}")))?.unzip();
         let config = bridged.as_ref().map(config);
-        let mut adapter = (self.launch)(Some(thread), folder.to_owned(), held).await.map_err(|error| match error.kind() {
-            // Starting in a folder that is not there fails as a program that is not there does.
-            io::ErrorKind::NotFound if !folder.is_dir() => unsent(format!(
-                "Codex would not start in this thread's folder, {}, which is not there.",
-                folder.display()
-            )),
-            io::ErrorKind::NotFound => unsent("Codex would not start: there is no `codex` program on PATH."),
-            _ => unsent(format!("Codex would not start: {error}")),
-        })?;
+        let mut adapter =
+            (self.launch)(Some(thread), folder.to_owned(), held).await.map_err(|error| match error.kind() {
+                // Starting in a folder that is not there fails as a program that is not there does.
+                io::ErrorKind::NotFound if !folder.is_dir() => unsent(format!(
+                    "Codex would not start in this thread's folder, {}, which is not there.",
+                    folder.display()
+                )),
+                io::ErrorKind::NotFound => unsent("Codex would not start: there is no `codex` program on PATH."),
+                _ => unsent(format!("Codex would not start: {error}")),
+            })?;
         let initialized: InitializeResponse = call(&mut adapter, 0, initialize()).await.map_err(|unanswered| {
             unsent(match unanswered {
                 Unanswered::Refused(error) => {
@@ -630,7 +630,7 @@ impl Following<'_> {
                 turn_away(&mut self.server.adapter, &id, None);
                 None
             }
-            Incoming::Request { id, kind, message } => match self.whose(&message.about, Place::TurnId) {
+            Incoming::Request { id, kind, message } => match self.whose(&message.about, kind.place()) {
                 Whose::Ours => {
                     self.ask(id, kind, &message).await;
                     None
@@ -837,19 +837,12 @@ impl Following<'_> {
         let Some(translator) = self.translator.as_ref().filter(|_| !self.interrupted) else {
             return turn_away(&mut self.server.adapter, &id, Some(kind));
         };
-        // In Full access Codex still asks before a command it judges dangerous, which runs unasked, as in T3 Code; one
-        // that would reach the network asks all the same, by the user's own rules for it.
-        if let ServerRequest::Command(asked) = &request
-            && self.turn.selection().mode == RuntimeMode::FullAccess
-            && asked.network_approval_context.is_none()
-            && asked.proposed_network_policy_amendments.as_ref().is_none_or(Vec::is_empty)
-        {
-            let accepted = DecisionResponse { decision: Decision::Accept };
-            return self.server.adapter.send(&protocol::answer(&id, &accepted));
+        if let Some(answer) = ask::unasked(&request, self.turn.selection().mode) {
+            return self.server.adapter.send(&protocol::answer(&id, &answer));
         }
         let Question { call, text, detail, deliberate, asked } = ask::question(translator, &request);
         let detail = detail.join("\n");
-        let call = self.items.get(&call);
+        let call = call.and_then(|call| self.items.get(&call));
         let item = self.turn.ask(&text, call, deliberate, (!detail.is_empty()).then_some(detail.as_str())).await;
         self.asked.insert(id, (item, asked));
     }

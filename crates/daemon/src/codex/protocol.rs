@@ -157,7 +157,7 @@ impl Incoming {
                 Self::Response { id, outcome }
             }
             Message::Request { id, method, params } => match Asking::of(&method) {
-                Some(kind) => Self::Request { id, kind, message: Unread::new(params, Place::TurnId) },
+                Some(kind) => Self::Request { id, kind, message: Unread::new(params, kind.place()) },
                 None => Self::Unanswered { id },
             },
             Message::Notification { method, params } => match Telling::of(&method) {
@@ -554,6 +554,7 @@ pub enum Asking {
     Command,
     FileChange,
     Permissions,
+    Elicitation,
 }
 
 impl Asking {
@@ -563,8 +564,18 @@ impl Asking {
             "item/commandExecution/requestApproval" => Self::Command,
             "item/fileChange/requestApproval" => Self::FileChange,
             "item/permissions/requestApproval" => Self::Permissions,
+            "mcpServer/elicitation/request" => Self::Elicitation,
             _ => return None,
         })
+    }
+
+    /// Where a request of this kind names its turn: a tool server's request is of the conversation, as Codex names
+    /// its turn only where it can tell which turn the tool server asked in.
+    pub fn place(self) -> Place {
+        match self {
+            Self::Elicitation => Place::Conversation,
+            _ => Place::TurnId,
+        }
     }
 
     /// The whole of `message`, a request of this kind.
@@ -573,6 +584,7 @@ impl Asking {
             Self::Command => ServerRequest::Command(message.read()?),
             Self::FileChange => ServerRequest::FileChange(message.read()?),
             Self::Permissions => ServerRequest::Permissions(message.read()?),
+            Self::Elicitation => ServerRequest::Elicitation(message.read()?),
         })
     }
 }
@@ -588,6 +600,24 @@ pub enum ServerRequest {
     FileChange(FileChangeApprovalParams),
     #[cfg_attr(test, serde(rename = "item/permissions/requestApproval"))]
     Permissions(PermissionsApprovalParams),
+    #[cfg_attr(test, serde(rename = "mcpServer/elicitation/request"))]
+    Elicitation(ElicitationParams),
+}
+
+/// Definition `McpServerElicitationRequestParams`, as far as answering it: a tool server's request for the user's
+/// word, which Codex makes before it calls one of the server's tools.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct ElicitationParams {
+    pub server_name: String,
+    /// What the user is to fill in: a form, or a page to visit, or another of Codex's.
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// For a form, what it asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_schema: Option<Value>,
 }
 
 /// Definition `CommandExecutionRequestApprovalParams`.
@@ -750,6 +780,26 @@ pub enum Decision {
 pub struct PermissionsResponse<'a> {
     pub permissions: &'a Value,
     pub scope: Scope,
+}
+
+/// Definition `McpServerElicitationRequestResponse`.
+#[derive(Debug, Serialize)]
+pub struct ElicitationResponse {
+    pub action: ElicitationAction,
+    /// What an accepted form is filled in with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<Value>,
+}
+
+/// Definition `McpServerElicitationAction`.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ElicitationAction {
+    Accept,
+    /// The user's refusal, which a tool server may keep.
+    Decline,
+    /// No answer, which nothing keeps.
+    Cancel,
 }
 
 /// Definition `PermissionGrantScope`, of which Null Code grants for the turn alone.
@@ -1319,8 +1369,18 @@ mod tests {
         };
         let policies = [
             (AskForApproval::Untrusted, ApprovalsReviewer::User, SandboxPolicy::ReadOnly, ModeKind::Plan),
-            (AskForApproval::OnRequest, ApprovalsReviewer::AutoReview, SandboxPolicy::WorkspaceWrite, ModeKind::Default),
-            (AskForApproval::Granular(granular), ApprovalsReviewer::User, SandboxPolicy::DangerFullAccess, ModeKind::Plan),
+            (
+                AskForApproval::OnRequest,
+                ApprovalsReviewer::AutoReview,
+                SandboxPolicy::WorkspaceWrite,
+                ModeKind::Default,
+            ),
+            (
+                AskForApproval::Granular(granular),
+                ApprovalsReviewer::User,
+                SandboxPolicy::DangerFullAccess,
+                ModeKind::Plan,
+            ),
         ];
         for (approval_policy, approvals_reviewer, sandbox_policy, mode) in policies {
             let settings = CollaborationSettings { model: "gpt-6.2-sol".to_owned() };
@@ -1340,6 +1400,12 @@ mod tests {
             let response = value(DecisionResponse { decision });
             written.push(("CommandExecutionRequestApprovalResponse", response.clone()));
             written.push(("FileChangeRequestApprovalResponse", response));
+        }
+        // What a form is filled in with is the tool server's, which Codex's schema leaves open.
+        let filled = [Some(json!({})), None];
+        let actions = [ElicitationAction::Accept, ElicitationAction::Decline, ElicitationAction::Cancel];
+        for (action, content) in actions.into_iter().zip(filled.into_iter().cycle()) {
+            written.push(("McpServerElicitationRequestResponse", value(ElicitationResponse { action, content })));
         }
         for asked in [json!({"fileSystem": {"write": ["/work/out"]}, "network": {"enabled": true}}), json!({})] {
             let response = value(PermissionsResponse { permissions: &asked, scope: Scope::Turn });
@@ -1365,7 +1431,7 @@ mod tests {
             Ok(Incoming::Request { id, kind, message }) => {
                 let mut read = value(kind.read(&message).map_err(|error| error.to_string())?);
                 read["id"] = value(id);
-                (read, message.about, Place::TurnId)
+                (read, message.about, kind.place())
             }
             Ok(Incoming::Notification { kind, message }) => {
                 (value(kind.read(&message).map_err(|error| error.to_string())?), message.about, kind.place())
@@ -1560,8 +1626,28 @@ mod tests {
             network: Some(NetworkPermissions { enabled: Some(true) }),
         };
         read.push(("v2/RequestPermissionProfile", value(profile), typed::<PermissionProfile>));
+        let form = json!({"type": "object", "properties": {"approve": {"type": "string", "enum": ["accept", "always"]}},
+            "required": ["approve"]});
+        requests.extend([
+            ServerRequest::Elicitation(ElicitationParams {
+                server_name: "nullcode".to_owned(),
+                mode: "form".to_owned(),
+                message: some("Allow the nullcode MCP server to run tool \"delegate_task\"?"),
+                requested_schema: Some(form),
+            }),
+            ServerRequest::Elicitation(ElicitationParams {
+                server_name: "docs".to_owned(),
+                mode: "openai/form".to_owned(),
+                message: some("Sign in"),
+                requested_schema: Some(json!({})),
+            }),
+        ]);
         for request in requests {
-            let mut line = with_ids(value(request), "thread", Some("turn"), Place::TurnId);
+            let place = match request {
+                ServerRequest::Elicitation(_) => Place::Conversation,
+                _ => Place::TurnId,
+            };
+            let mut line = with_ids(value(request), "thread", Some("turn"), place);
             line["id"] = json!(0);
             read.push(("ServerRequest", line, incoming));
         }
