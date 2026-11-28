@@ -19,6 +19,7 @@ mod bridge;
 mod capabilities;
 mod delegate;
 mod mcp;
+mod send;
 
 pub use bridge::bridge;
 pub(crate) use mcp::serves;

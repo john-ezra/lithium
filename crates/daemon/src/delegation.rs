@@ -15,6 +15,10 @@
 //! A daemon that stops while a child runs comes back with the child's turn failed, as every such turn is, which
 //! settles it and so ends its task; and with every ended task its parent's agent was not told of woken for.
 
+mod followup;
+
+pub(crate) use followup::send;
+
 use crate::daemon::Daemon;
 use crate::store::Store;
 use crate::thread::{Begun, Thread};
@@ -80,16 +84,8 @@ pub(crate) async fn delegate(daemon: &Daemon, parent: ThreadId, asked: Asked) ->
         return Err(Refusal::new("invalid_request", message));
     }
     let mode = asked.mode.unwrap_or(held.mode);
-    if mode > held.mode {
-        let message =
-            format!("Child runtime mode {} is broader than parent mode {}.", mode_name(mode), mode_name(held.mode));
-        return Err(Refusal::new("runtime_mode_escalation_denied", message));
-    }
     let plan = asked.plan.unwrap_or(held.plan);
-    if held.plan && !plan {
-        let message = "Child interaction mode default is broader than parent mode plan.";
-        return Err(Refusal::new("interaction_mode_escalation_denied", message));
-    }
+    within(&held, mode, plan)?;
     let model = match asked.model {
         Some(id) => Some(daemon.model_named(&agent, id)),
         None if agent == parent_agent => held.model,
@@ -132,6 +128,20 @@ pub(crate) async fn delegate(daemon: &Daemon, parent: ThreadId, asked: Asked) ->
         }
     }
     Ok(parent.task(task.id).unwrap_or(task))
+}
+
+/// Refuses a child in runtime mode `mode`, planning first if `plan`, that would be broader than a parent holding `held`.
+pub(crate) fn within(held: &Selection, mode: RuntimeMode, plan: bool) -> Result<(), Refusal> {
+    if mode > held.mode {
+        let message =
+            format!("Child runtime mode {} is broader than parent mode {}.", mode_name(mode), mode_name(held.mode));
+        return Err(Refusal::new("runtime_mode_escalation_denied", message));
+    }
+    if held.plan && !plan {
+        let message = "Child interaction mode default is broader than parent mode plan.";
+        return Err(Refusal::new("interaction_mode_escalation_denied", message));
+    }
+    Ok(())
 }
 
 /// Follows each task of each thread among `threads` that has not ended, as a daemon that comes back does: one whose
