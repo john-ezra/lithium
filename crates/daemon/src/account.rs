@@ -1,14 +1,18 @@
 //! The user's account with an agent's provider, as far as the daemon hears of it: its usage limits, which the
 //! provider's own program tells of during the turns the user starts. They are the account's and not a thread's, so the
 //! daemon holds one copy for each agent, which every thread of that agent shows. It holds them in memory alone, and
-//! asks the provider for none: after the daemon restarts they are not yet known until a turn hears of them again.
+//! asks the provider for none: after the daemon restarts they are not yet known until a turn hears of them again. It
+//! knows how the account's program is started, so that none of the account's values reaches a thread through what that
+//! program says of why it failed.
 
+use crate::accounts::Launching;
 use crate::thread::{ListChange, Listing, Record};
 use nullcode_protocol::{Heard, Limit, Limits};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The limits of the account an agent's threads run under, and the threads that show them. Clones share them.
+/// The limits of the account an agent's threads run under, the threads that show them, and how its program is
+/// started. Clones share them.
 #[derive(Clone)]
 pub(crate) struct Account(Arc<Mutex<Held>>);
 
@@ -19,6 +23,7 @@ struct Held {
     /// Every thread that shows them, each by the key its [`Following`] holds.
     threads: Vec<(u64, Arc<Record>)>,
     next: u64,
+    launching: Launching,
 }
 
 /// A thread's place among those that show an account's limits, which it keeps until this is dropped.
@@ -38,7 +43,8 @@ impl Account {
     /// or else of one with no source for them.
     pub(crate) fn new(told: bool) -> Self {
         let limits = if told { Limits::NotYetKnown } else { Limits::NoSource };
-        Self(Arc::new(Mutex::new(Held { limits, list: None, threads: Vec::new(), next: 0 })))
+        let launching = Launching::default();
+        Self(Arc::new(Mutex::new(Held { limits, list: None, threads: Vec::new(), next: 0, launching })))
     }
 
     /// The account as [`Self::new`] makes it, each change to whose limits is also told to `list`.
@@ -46,6 +52,19 @@ impl Account {
         let account = Self::new(told);
         account.lock().list = Some(list);
         account
+    }
+
+    /// Has the account's program be started as `launching` says from now on, as the user's account of that id now
+    /// is.
+    pub(crate) fn launched(&self, launching: Launching) {
+        self.lock().launching = launching;
+    }
+
+    /// `said`, what the account's program or its provider said of why it failed, with none of the account's values in
+    /// it, as [`Setup::hidden`](crate::Setup::hidden) says.
+    pub(crate) fn hidden(&self, said: &str) -> String {
+        let launching = self.lock().launching.clone();
+        launching.now().hidden(said)
     }
 
     /// Its limits, as they stand now.

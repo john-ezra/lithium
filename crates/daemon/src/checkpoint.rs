@@ -76,29 +76,44 @@ impl Checkpoints {
     }
 
     /// Puts `folder` back as the checkpoint numbered `n` holds it, first keeping what it holds now, which
-    /// [`Self::undo_restore`] puts back. The error says why it could not, when it is as it was.
+    /// [`Self::undo_restore`] puts back; unless an earlier restore that could not be undone left what the folder held
+    /// before it, which, as in T3 Code, is the one copy of that and is kept as it is. The error says why it could not,
+    /// and whether the folder is as it was.
     pub(crate) async fn restore(&self, folder: &Path, n: usize) -> Result<(), String> {
         let rewinding = self.rewinding();
-        self.git.capture(folder, &rewinding, None).await?;
+        if !self.git.has_checkpoint(folder, &rewinding).await {
+            self.git.capture(folder, &rewinding, None).await?;
+        }
         if let Err(why) = self.git.restore(folder, &self.reference(n)).await {
-            self.undo_restore(folder).await;
-            return Err(why);
+            return Err(match self.undo_restore(folder).await {
+                Ok(()) => why,
+                Err(undoing) => format!("{why}; {undoing}"),
+            });
         }
         Ok(())
     }
 
-    /// Puts `folder` back as it was before the last [`Self::restore`], as far as Git can.
-    pub(crate) async fn undo_restore(&self, folder: &Path) {
+    /// Puts `folder` back as it was before the last [`Self::restore`], and lets go of what that kept of it. The error
+    /// says, for the user, that Git could not, and where what the folder held is kept, which is kept until a restore
+    /// is undone or a rewind is done.
+    pub(crate) async fn undo_restore(&self, folder: &Path) -> Result<(), String> {
         let rewinding = self.rewinding();
-        let _ = self.git.restore(folder, &rewinding).await;
+        if let Err(why) = self.git.restore(folder, &rewinding).await {
+            return Err(format!(
+                "putting the folder back as it was failed too, so it may be partly reverted ({why}); what it held is \
+                 kept in its repository as {rewinding}"
+            ));
+        }
         self.git.forget_checkpoints(folder, &[rewinding]).await;
+        Ok(())
     }
 
     /// Lets go of the checkpoints a rewind to before turn `kept + 1` leaves behind: those after the `kept` turns that
-    /// stay, up to `turns`, as many as there were, and what the folder held as the rewind began.
-    pub(crate) async fn rewound(&self, folder: &Path, kept: usize, turns: usize) {
+    /// stay, up to `turns`, as many as there were, and, where it `restored` the folder, what the folder held as the
+    /// rewind began.
+    pub(crate) async fn rewound(&self, folder: &Path, kept: usize, turns: usize, restored: bool) {
         let mut left: Vec<String> = (kept + 1..=turns).map(|n| self.reference(n)).collect();
-        left.push(self.rewinding());
+        left.extend(restored.then(|| self.rewinding()));
         self.git.forget_checkpoints(folder, &left).await;
     }
 
