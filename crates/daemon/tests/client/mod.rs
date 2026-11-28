@@ -5,10 +5,10 @@
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, Hello, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary, decode, encode,
 };
+use nullcode_testing::TestFolder;
 use nullcoded::{Agents, Git, LocalSocket, Store, Terminals, serve};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
@@ -19,23 +19,17 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// daemon may send nothing, and a refused start's every `git` among it.
 pub const HUNG: Duration = Duration::from_secs(120);
 
-/// The longest a socket's path may be: macOS allows 104 bytes with the zero that ends it, and Linux 108.
-const LONGEST_SOCKET: usize = 104 - 1;
+/// The name of the socket in a [`SocketPath`]'s folder.
+const SOCKET: &str = "nullcoded.sock";
 
-/// A socket path in a directory of its own, removed with the directory when dropped.
-pub struct SocketPath(pub PathBuf);
+/// A socket path in a [`TestFolder`] of its own, and every daemon [`start_daemon`] serves at it, which are stopped
+/// when it is dropped, and waited for, before the folder goes.
+pub struct SocketPath(pub PathBuf, std::sync::Mutex<Vec<Run>>, TestFolder);
 
 impl SocketPath {
-    /// One in the temporary directory or, where the path there would be too long for the system, in `/tmp`.
     pub fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let own = format!("nullcoded-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let path = std::env::temp_dir().join(&own).join("nullcoded.sock");
-        if path.as_os_str().len() <= LONGEST_SOCKET {
-            Self(path)
-        } else {
-            Self(Path::new("/tmp").join(own).join("nullcoded.sock"))
-        }
+        let folder = TestFolder::new("nullcoded-test", "/".len() + SOCKET.len());
+        Self(folder.socket(SOCKET), Default::default(), folder)
     }
 
     /// The daemon's state directory, beside the socket.
@@ -46,20 +40,26 @@ impl SocketPath {
 
 impl Drop for SocketPath {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        let runs = std::mem::take(self.1.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        // Stopped on a thread of its own, since a runtime can be neither waited on nor dropped inside the test's.
+        let stopped = std::thread::spawn(|| runs.into_iter().for_each(|run| _ = run.stop())).join();
+        if let Err(panicked) = stopped
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(panicked);
+        }
     }
 }
 
-/// Serves a daemon on `agents` at `path`, keeping its state beside the socket, until the test's runtime ends.
+/// Serves a daemon on `agents` at `path`, keeping its state beside the socket, until `path` is dropped.
 pub fn start_daemon(path: &SocketPath, agents: Agents) {
     start_daemon_with(path, agents, isolated_git());
 }
 
 /// Serves a daemon as [`start_daemon`] does, running `git` as `git` says.
 pub fn start_daemon_with(path: &SocketPath, agents: Agents, git: Git) {
-    let socket = LocalSocket::bind(&path.0).expect("bind the socket");
-    let store = Store::open(&path.state()).expect("open the state");
-    tokio::spawn(serve(socket, store, agents, git, isolated_terminals(path)));
+    let run = Run::start_with(path, agents, git);
+    path.1.lock().unwrap().push(run);
 }
 
 /// The terminals a test's daemon opens, whose shell is `sh` at home beside the socket, so that it reads no one's
@@ -96,10 +96,18 @@ pub struct Run {
 
 impl Run {
     pub fn start(path: &SocketPath, agents: Agents) -> Self {
+        Self::start_with(path, agents, isolated_git())
+    }
+
+    /// Starts a daemon as [`Self::start`] does, running `git` as `git` says.
+    pub fn start_with(path: &SocketPath, agents: Agents, git: Git) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let store = Store::open(&path.state()).expect("open the state");
-        let socket = runtime.block_on(async { LocalSocket::bind(&path.0) }).expect("bind the socket");
-        let (git, terminals) = (isolated_git(), isolated_terminals(path));
+        let socket = {
+            let _entered = runtime.enter();
+            LocalSocket::bind(&path.0).expect("bind the socket")
+        };
+        let terminals = isolated_terminals(path);
         let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone()));
         Self { runtime, store, git, terminals, serving }
     }

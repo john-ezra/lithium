@@ -16,7 +16,7 @@ const HUNG: Duration = Duration::from_secs(30);
 /// A folder of a test's own, which a test's shell runs in and takes as its home, so that it reads no one's start-up
 /// files and keeps any history there.
 struct Scratch {
-    directory: TestDirectory,
+    _directory: TestDirectory,
     folder: PathBuf,
 }
 
@@ -25,7 +25,7 @@ impl Scratch {
         let directory = TestDirectory::new();
         std::fs::create_dir_all(&directory.0).unwrap();
         let folder = std::fs::canonicalize(&directory.0).unwrap();
-        Self { directory, folder }
+        Self { _directory: directory, folder }
     }
 
     /// Terminals whose shell is `sh`, interactive, at home here, run with `arguments`.
@@ -33,12 +33,6 @@ impl Scratch {
         let home = format!("HOME={}", self.folder.display());
         let shell = ["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=$ ", "/bin/sh"];
         Terminals::with_shell(shell.iter().chain(arguments))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory.0);
     }
 }
 
