@@ -517,7 +517,7 @@ pub(super) mod tests {
 
     /// A thread's file is synced to disk only as the store closes, so closing must write and sync the file of every
     /// thread the store has opened, whether or not anything still holds the thread: one in the middle of a reply, one
-    /// let go with its reply held back, and one let go while a write that failed waits to be tried again.
+    /// let go with its reply held back, and one let go while a write that failed waits for the next.
     #[tokio::test]
     async fn closing_the_store_writes_and_syncs_every_threads_file_whether_or_not_its_thread_is_still_held() {
         let directory = TestDirectory::new();
