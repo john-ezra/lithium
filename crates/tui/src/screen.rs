@@ -31,14 +31,15 @@ use crate::recall::{self, Direction};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
-    Answer, ClientMessage, ContentHash, DaemonMessage, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent,
-    ThreadId, ThreadState,
+    Answer, ClientMessage, ContentHash, DaemonMessage, NewWorktree, Remembered, Reply, RuntimeMode, Selection, SendId,
+    Thread, ThreadEvent, ThreadId, ThreadState,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::{EditorQuery, WrapMode};
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::rc::Rc;
@@ -151,6 +152,7 @@ pub fn build(
         kept: Vec::new(),
         first_agent: None,
         choosing: Vec::new(),
+        remembered: BTreeMap::new(),
         list,
         changes,
         terminal,
@@ -229,11 +231,16 @@ pub fn build(
                         screen.refused(app, asked, reason);
                     }
                 }
-                DaemonMessage::List { agents, choosing, threads } => {
+                DaemonMessage::List { agents, choosing, remembered, threads } => {
                     screen.first_agent = agents.first().cloned();
                     screen.choosing.clone_from(choosing);
+                    screen.remembered.clone_from(remembered);
                     screen.list.replace(threads.clone());
                     screen.list_changed(app);
+                }
+                DaemonMessage::Remembered { agent, remembered } => {
+                    screen.remembered.insert(agent.clone(), remembered.clone());
+                    screen.refresh(app);
                 }
                 DaemonMessage::Listed { thread } => {
                     screen.list.update(thread.clone());
@@ -574,6 +581,8 @@ struct Screen {
     first_agent: Option<String>,
     /// The agents that take the user's choice of what they run on, as the daemon has said.
     choosing: Vec<String>,
+    /// What the daemon remembers of the user's choices on each agent, which a new thread starts on, as it last said.
+    remembered: BTreeMap<String, Remembered>,
     list: List,
     changes: Changes,
     terminal: TerminalPage,
@@ -1086,10 +1095,14 @@ impl Screen {
         let shown = |part: Option<&str>| part.map(|part| cut_end(app, &one_line(app, part), SETTING_MOST));
         // A thread whose agent takes the user's choice shows what a message sent now would run on, with the model the
         // program says it runs on where none is chosen.
-        let chosen = |Selection { model, mode, plan }: Selection, reported: Option<&str>| {
+        let chosen = |Selection { model, mode, plan, options }: Selection, reported: Option<&str>| {
             let mode = chooser::mode_name(mode);
             let mode = if plan { format!("{mode} · {}", chooser::PLAN) } else { mode.to_owned() };
-            (shown(model.as_ref().map(|model| model.name.as_str()).or(reported)).unwrap_or_default(), mode)
+            let model = shown(model.as_ref().map(|model| model.name.as_str()).or(reported)).unwrap_or_default();
+            // As T3 Code names the options beside the model, those chosen otherwise than they would be unchosen.
+            let options = options.values().filter(|value| !value.default).map(|value| shown(Some(&value.label)));
+            let model = [Some(model)].into_iter().chain(options).flatten().filter(|part| !part.is_empty());
+            (model.collect::<Vec<_>>().join(" · "), mode)
         };
         let (model, mode, said) = match &self.shown {
             Shown::Thread(conversation) => {
@@ -1318,7 +1331,10 @@ impl Screen {
                 self.terminal.view.visible(true);
                 self.draw_over(app);
             }
-            Over::Chooser => self.chooser.show(app, self.selection().unwrap_or_default()),
+            Over::Chooser => {
+                let remembered = self.shown_agent().and_then(|agent| self.remembered.get(&agent).cloned());
+                self.chooser.show(app, self.selection().unwrap_or_default(), remembered.unwrap_or_default());
+            }
             Over::Agents => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.show(app, &title, agents);
@@ -1379,9 +1395,16 @@ impl Screen {
             }
             Shown::New(New { agent, choice, .. }) => {
                 let agent = agent.as_ref().or(self.first_agent.as_ref())?;
-                self.choosing.contains(agent).then(|| choice.as_deref().cloned().unwrap_or_default())
+                choice.as_deref().cloned().or_else(|| self.starts_on(agent))
             }
         }
+    }
+
+    /// What a new thread on `agent` starts on with nothing chosen for it, if the agent takes the user's choice: what
+    /// the daemon remembers of the user's choices on the agent.
+    fn starts_on(&self, agent: &str) -> Option<Selection> {
+        let remembered = self.remembered.get(agent).map(Remembered::selection);
+        self.choosing.iter().any(|choosing| choosing == agent).then(|| remembered.unwrap_or_default())
     }
 
     /// Acts on `key` while the agents of the thread shown show, and says whether it did, as it does every key: enter
@@ -1628,7 +1651,14 @@ impl Screen {
         match self.list.key(app, key, (&folder, agent.as_deref())) {
             Some(Chosen::Open(id)) => self.open(app, id),
             Some(Chosen::New { agent, folder }) => {
-                self.show_page(app, Shown::New(New::typing(agent, folder)));
+                // As T3 Code carries the model, its options, and Plan of the thread shown into a new thread on the same
+                // agent, which runs in the mode new threads run in.
+                let carried = self
+                    .selection()
+                    .filter(|_| agent.as_ref().or(self.first_agent.as_ref()) == self.shown_agent().as_ref());
+                let mut new = New::typing(agent, folder);
+                new.choice = carried.map(|selection| Box::new(Selection { mode: RuntimeMode::default(), ..selection }));
+                self.show_page(app, Shown::New(new));
             }
             Some(Chosen::Back) => self.reveal(app),
             Some(Chosen::Ask(id)) => {
@@ -1738,6 +1768,7 @@ impl Screen {
             Some(Opening::Start) => {
                 // The choice was the new thread's, which is now started.
                 self.choice.reset();
+                let agent = thread.agent.clone();
                 let conversation = Conversation::new(app, thread, true);
                 self.body.add(&conversation.borrow().view);
                 let (Starting { first, first_id, .. }, choice) =
@@ -1746,9 +1777,10 @@ impl Screen {
                         _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
                     };
                 self.reveal(app);
-                // A choice made for the new thread is the thread's now, and its first message carries it.
-                if let Some(selection) = choice {
-                    self.chosen.insert(id, *selection);
+                // A choice made for the new thread, or else what a new thread of its agent starts on, is the thread's
+                // now, and its first message carries it.
+                if let Some(selection) = choice.map(|choice| *choice).or_else(|| self.starts_on(&agent)) {
+                    self.chosen.insert(id, selection);
                 }
                 let selection = self.chosen.get(&id).cloned();
                 let (text, send_id) = (first.clone(), first_id);
@@ -2350,7 +2382,12 @@ mod tests {
         let sent_back = sent.borrow()[sent_down.len()..].to_vec();
         let answered = [ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow }, ThreadEvent::TurnCompleted];
         for message in [
-            DaemonMessage::List { agents: vec!["test".to_owned()], threads: threads(), choosing: Vec::new() },
+            DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads: threads(),
+                choosing: Vec::new(),
+            },
             DaemonMessage::Opened { thread: earlier_and_meanwhile() },
             DaemonMessage::Opened { thread: changed(notes(4), &answered) },
         ] {
@@ -2527,7 +2564,12 @@ mod tests {
         app.proxy().send(dropped()).unwrap();
         app.proxy().send(Reconnected).unwrap();
         app.proxy()
-            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads, choosing: Vec::new() })
+            .send(DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads,
+                choosing: Vec::new(),
+            })
             .unwrap();
     }
 
@@ -2902,7 +2944,12 @@ mod tests {
     fn what_was_typed_for_a_new_thread_left_or_one_with_no_message_yet_is_kept_and_named_by_what_it_has() {
         let (app, _) = new_thread(Some("test"), PROJECT);
         app.proxy()
-            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: threads(), choosing: Vec::new() })
+            .send(DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads: threads(),
+                choosing: Vec::new(),
+            })
             .unwrap();
         app.type_text("An idea for later");
         app.press("ctrl+t");
@@ -2962,7 +3009,12 @@ mod tests {
         let down = settled(&app);
         app.proxy().send(Reconnected).unwrap();
         app.proxy()
-            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: Vec::new(), choosing: Vec::new() })
+            .send(DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads: Vec::new(),
+                choosing: Vec::new(),
+            })
             .unwrap();
         let back = settled(&app);
         app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) }).unwrap();
@@ -3032,7 +3084,12 @@ mod tests {
         let mut threads = threads();
         threads.push(summary(5, PROJECT, "Write the notes", ThreadState::Asking));
         app.proxy()
-            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads, choosing: Vec::new() })
+            .send(DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads,
+                choosing: Vec::new(),
+            })
             .unwrap();
         app.advance(ARM_AFTER);
         settled(&app);
@@ -3249,7 +3306,14 @@ mod tests {
         let (app, sent) = new_thread(None, PROJECT);
         let no_agent = settled(&app);
         let agents = vec!["claude".to_owned(), "test".to_owned()];
-        app.proxy().send(DaemonMessage::List { agents, threads: threads(), choosing: Vec::new() }).unwrap();
+        app.proxy()
+            .send(DaemonMessage::List {
+                remembered: Default::default(),
+                agents,
+                threads: threads(),
+                choosing: Vec::new(),
+            })
+            .unwrap();
         let named = settled(&app);
         app.type_text("Hello");
         app.press("enter");
@@ -3773,7 +3837,12 @@ mod tests {
         let sent_before = unnamed(&sent.borrow());
         let elsewhere = vec![summary(4, "/srv/other", "Another store's thread", ThreadState::Idle)];
         app.proxy()
-            .send(DaemonMessage::List { agents: vec!["test".to_owned()], threads: elsewhere, choosing: Vec::new() })
+            .send(DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads: elsewhere,
+                choosing: Vec::new(),
+            })
             .unwrap();
         settled(&app);
         app.press("d");
@@ -3811,7 +3880,16 @@ mod tests {
         let mut listed = summary(5, PROJECT, "Write the notes", ThreadState::Asking);
         listed.parent = Some(THREAD);
         let threads = vec![summary(THREAD.0, PROJECT, "Earlier question", ThreadState::Working), listed];
-        (parent, child, DaemonMessage::List { agents: vec!["test".to_owned()], threads, choosing: Vec::new() })
+        (
+            parent,
+            child,
+            DaemonMessage::List {
+                remembered: Default::default(),
+                agents: vec!["test".to_owned()],
+                threads,
+                choosing: Vec::new(),
+            },
+        )
     }
 
     /// A child's permission request asks on its parent's page too, led by the child's title, and the answer keys

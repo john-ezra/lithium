@@ -24,6 +24,7 @@ mod git_actions;
 mod head;
 mod jsonrpc;
 mod machines;
+mod remembered;
 mod socket;
 mod store;
 mod terminal;

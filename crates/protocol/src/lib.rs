@@ -40,10 +40,12 @@
 //! keeps only while it runs, for every thread of that agent at once.
 //!
 //! A thread whose agent takes the user's choice of what it runs on holds that choice, its [`Selection`]: a model, a
-//! [`RuntimeMode`], and whether it plans first. Each message the user sends carries the choice in force as it was
-//! sent, which the message's turn runs on, and which the thread holds from the moment that message is handed to the
-//! agent. A [`ClientMessage::Models`] asks which models an agent offers, which the daemon asks the agent's provider
-//! once and then holds, and answers with a [`DaemonMessage::Models`].
+//! [`RuntimeMode`], whether it plans first, and the [`Options`] chosen beside the model. Each message the user sends
+//! carries the choice in force as it was sent, which the message's turn runs on, and which the thread holds from the
+//! moment that message is handed to the agent. A [`ClientMessage::Models`] asks which models an agent offers, with the
+//! [`ModelOption`]s of each, which the daemon asks the agent's provider once and then holds, and answers with a
+//! [`DaemonMessage::Models`]. The daemon remembers, for each agent, the model and options of the last message the user
+//! sent on it, which a new thread of it starts on, as [`Remembered`] says, and tells the list of it.
 //!
 //! An agent may delegate a task to a child thread through the daemon's tools. The parent holds each task it delegated
 //! as a [`Task`], from [`ThreadEvent::TaskStarted`] to [`ThreadEvent::TaskEnded`], which carries the result; the child
@@ -107,6 +109,7 @@
 //! never by what it held, and [`log_panics_by_place_only`] has a program log its panics by where they happened.
 
 mod attachment;
+mod choice;
 mod diff;
 mod frame;
 mod git;
@@ -119,6 +122,7 @@ mod terminal;
 pub mod tools;
 
 pub use attachment::{Attachment, ContentHash};
+pub use choice::{ModelOption, OptionValue, Options, Remembered};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
 pub use git::{ChangedFile, GitAct, GitAction, GitDone, GitStatus};
@@ -129,6 +133,7 @@ pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::ops::Deref;
 
@@ -371,13 +376,22 @@ pub enum DaemonMessage {
     },
     /// Every thread the daemon has, in increasing order of id, which replaces the client's list, and the names of the
     /// agents it can start threads on, the first being the one a [`ClientMessage::Start`] that names none starts on,
-    /// and of those that take the user's choice of what they run on. It answers a [`ClientMessage::List`], and may come
-    /// again at any time.
+    /// and of those that take the user's choice of what they run on, with what it remembers of the user's choices on
+    /// each, by the agent's name, for those it remembers anything of. It answers a [`ClientMessage::List`], and may
+    /// come again at any time.
     List {
         agents: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         choosing: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        remembered: BTreeMap<String, Remembered>,
         threads: Vec<ThreadSummary>,
+    },
+    /// What the daemon now remembers of the user's choices on the agent named `agent`, which replaces what the client
+    /// was told of it before, for a connection that follows the list.
+    Remembered {
+        agent: String,
+        remembered: Remembered,
     },
     /// A thread that started, or whose summary changed, which replaces any summary of it the client's list holds.
     Listed {
@@ -810,7 +824,7 @@ pub struct Thread {
     pub delegated_from: Option<DelegatedFrom>,
 }
 
-/// What the user chose for a thread's agent to run on. A new thread runs on the provider's own model in
+/// What the user chose for a thread's agent to run on. A thread that holds none runs on the provider's own model in
 /// [`RuntimeMode::FullAccess`], not planning first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {
@@ -822,6 +836,10 @@ pub struct Selection {
     /// Whether the agent plans before it acts, whatever `mode` says, which then holds again once it no longer plans.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plan: bool,
+    /// The values chosen for the options the model's provider offers beside it, as the [`ModelOption`]s listed with
+    /// the model name them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: Options,
 }
 
 /// What the agent may do without asking the user, the same four for every provider, each of which its agent puts
@@ -860,8 +878,13 @@ pub struct Model {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelList {
-    /// In the order the provider gives them.
-    Listed { models: Vec<Model> },
+    /// In the order the provider gives them, with the options the provider offers beside each, by the model's id, for
+    /// each that has any.
+    Listed {
+        models: Vec<Model>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        options: BTreeMap<String, Vec<ModelOption>>,
+    },
     /// None can be listed now, for this reason, in words for the user.
     Unavailable { reason: String },
 }

@@ -318,7 +318,7 @@ impl Action<'_> {
         let models = self.models.get_mut().expect("the listing is never held across a panic").take();
         let offered = match models {
             Some(models) => {
-                matches!(models.await, ModelList::Listed { models } if models.iter().any(|model| model.id == writer::MODEL))
+                matches!(models.await, ModelList::Listed { models, .. } if models.iter().any(|model| model.id == writer::MODEL))
             }
             None => false,
         };

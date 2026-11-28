@@ -30,8 +30,8 @@ use crate::daemon::Daemon;
 use crate::store::Store;
 use crate::thread::{Begun, Thread};
 use nullcode_protocol::{
-    Attachment, Item, ItemKind, Model, NewWorktree, RuntimeMode, Selection, Task, TaskStatus, Thread as Snapshot,
-    ThreadEvent, ThreadId, ThreadState,
+    Attachment, Item, ItemKind, Model, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
+    Thread as Snapshot, ThreadEvent, ThreadId, ThreadState,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,12 +93,13 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
     let mode = asked.mode.unwrap_or(held.mode);
     let plan = asked.plan.unwrap_or(held.plan);
     within(&held, mode, plan)?;
-    let model = match asked.model {
-        Some(id) => Some(daemon.model_named(&agent, id)),
-        None if agent == parent_agent => held.model,
-        None => None,
+    // The parent's options go with its model, which they were chosen for.
+    let (model, options) = match asked.model {
+        Some(id) => (Some(daemon.model_named(&agent, id)), Options::new()),
+        None if agent == parent_agent => (held.model, held.options),
+        None => (None, Options::new()),
     };
-    let selection = daemon.chooses(&agent).then_some(Selection { model, mode, plan });
+    let selection = daemon.chooses(&agent).then_some(Selection { model, mode, plan, options });
     let not_kept = |why: String| Refusal::new("internal_error", format!("Null Code could not keep the task: {why}"));
     let child = daemon.store().reserve().map_err(|error| not_kept(error.to_string()))?;
     let title = title(asked.title.as_deref(), &asked.task);
