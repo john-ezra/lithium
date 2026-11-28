@@ -370,7 +370,7 @@ impl Git {
         let merge = merge.as_deref().and_then(|merge| merge.strip_prefix("refs/heads/")).map(str::to_owned);
         let (remote, target, base) = match (status.upstream.is_some(), remote, merge) {
             (true, Some(remote), Some(merge)) if remote != "." && branch == merge => {
-                if status.ahead == 0 && status.behind == 0 {
+                if status.ahead == 0 && status.behind == 0 && self.pushes_only_to_fetch_url(folder, &remote).await {
                     return Ok(Pushed::UpToDate);
                 }
                 (remote, merge, None)
@@ -381,7 +381,9 @@ impl Git {
                 };
                 let base = merge.filter(|merge| branch != merge || remote.as_deref() == Some("."));
                 let remote = remote.filter(|remote| remote != ".").unwrap_or(primary);
-                if self.contains_head(folder, &format!("refs/remotes/{remote}/{branch}")).await {
+                if self.contains_head(folder, &format!("refs/remotes/{remote}/{branch}")).await
+                    && self.pushes_only_to_fetch_url(folder, &remote).await
+                {
                     return Ok(Pushed::UpToDate);
                 }
                 (remote, branch.to_owned(), base)
@@ -404,6 +406,18 @@ impl Git {
         let pushed = self.output(folder, Purpose::Reach, PRINTED, pushing).await?;
         ran(pushed).succeeded("Git would not push")?;
         Ok(Pushed::Pushed { upstream: format!("{remote}/{target}") })
+    }
+
+    /// Whether a push to `remote` goes only to the place it is fetched from, which a branch fetched from it can only
+    /// then say has every commit already: a fetch reads the remote's first URL, where a push writes to each of its push
+    /// URLs, or else to each of its URLs.
+    async fn pushes_only_to_fetch_url(&self, folder: &Path, remote: &str) -> bool {
+        let fetched = self.run(folder, Purpose::Read, PRINTED, ["remote", "get-url", "--", remote]).await;
+        let pushed = self.run(folder, Purpose::Read, PRINTED, ["remote", "get-url", "--push", "--all", "--", remote]);
+        let (Ok(fetched), Ok(pushed)) = (fetched, pushed.await) else { return false };
+        // Compared as printed, so that a URL keeps any space in it, and a fetch URL of more than one line is refused.
+        let one_line = fetched.stdout.strip_suffix('\n').is_some_and(|url| !url.contains('\n'));
+        fetched.code == Some(0) && pushed.code == Some(0) && one_line && pushed.stdout == fetched.stdout
     }
 
     /// Whether `reference` names a commit that has the folder's.
