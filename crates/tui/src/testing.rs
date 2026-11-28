@@ -4,6 +4,7 @@
 use crate::conversation::ARM_AFTER;
 use crate::drafts::Drafts;
 use crate::link::Disconnected;
+use crate::notify::{Notifications, Tell};
 use crate::screen::{Start, build};
 use nullcode_protocol::{
     Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Project, ProjectId, Question,
@@ -34,6 +35,11 @@ pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
         other => other,
     };
     sent.iter().map(unnamed).collect()
+}
+
+/// `sent` as [`unnamed`] has it, without the visits that say the user saw a turn end, for a test about the rest.
+pub(crate) fn besides_visits(sent: &[ClientMessage]) -> Vec<ClientMessage> {
+    unnamed(sent).into_iter().filter(|message| !matches!(message, ClientMessage::Seen { .. })).collect()
 }
 
 /// The message `text` for the thread `thread`, as [`unnamed`] has it.
@@ -79,11 +85,14 @@ pub(crate) fn earlier() -> Thread {
         folder: "/home/someone/project".to_owned(),
         tasks: Vec::new(),
         delegated_from: None,
+        issues: Vec::new(),
+        context: None,
         renamed: None,
         titled: None,
         titling: false,
         place: Default::default(),
         pull_requests: Vec::new(),
+        watch_wakes: Vec::new(),
         items: vec![
             Item {
                 id: ItemId(0),
@@ -116,6 +125,8 @@ pub(crate) fn earlier() -> Thread {
         settings: Default::default(),
         limits: nullcode_protocol::Limits::NotYetKnown,
         selection: None,
+        ended: Some(ItemId(0)),
+        seen: Some(ItemId(0)),
     }
 }
 
@@ -140,7 +151,8 @@ pub(crate) fn starting_with(
 ) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let app = TestApp::new(width, height);
     let sent = Rc::new(RefCell::new(Vec::new()));
-    build(&app, start, Some("/home/someone".to_owned()), None, drafts, || NOW.get(), {
+    let notifications = Notifications::kept_nowhere(Box::new(Told));
+    build(&app, start, Some("/home/someone".to_owned()), None, drafts, notifications, || NOW.get(), {
         let sent = sent.clone();
         move |message| {
             let taken = LINK_TAKES.get();
@@ -159,6 +171,31 @@ thread_local! {
     static LINK_TAKES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// The time the screens of this test's thread take it to be, in seconds since the Unix epoch.
     static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(EPOCH) };
+    /// What the screens of this test's thread have told the user, as [`told`] gives it.
+    static TOLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A terminal that shows desktop notifications, whose bell and notifications this test's thread records.
+struct Told;
+
+impl Tell for Told {
+    fn ring(&mut self, _: &opentui::prelude::App) {
+        TOLD.with_borrow_mut(|told| told.push("bell".to_owned()));
+    }
+
+    fn show(&mut self, _: &opentui::prelude::App, title: &str, body: &str) {
+        TOLD.with_borrow_mut(|told| told.push(format!("{title}: {body}")));
+    }
+
+    fn shows(&self, _: &opentui::prelude::App) -> bool {
+        true
+    }
+}
+
+/// What the screens of this test's thread have told the user since this was last asked: `bell` for each ring of the
+/// bell, and each desktop notification as its title and body.
+pub(crate) fn told() -> Vec<String> {
+    TOLD.take()
 }
 
 /// The time each test's screens take it to be at first: 2026-01-01 00:00:00 UTC.
@@ -341,14 +378,16 @@ pub(crate) fn projects_of(threads: &[ThreadSummary]) -> Vec<Project> {
 /// The project of `folder`, titled by its last name.
 pub(crate) fn project(folder: &str) -> Project {
     let title = folder.rsplit('/').next().unwrap_or(folder).to_owned();
-    Project { id: project_of(folder), title, folder: folder.to_owned(), added: None, active: None }
+    let defaults = Default::default();
+    Project { id: project_of(folder), title, folder: folder.to_owned(), added: None, active: None, defaults }
 }
 
 pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) -> ThreadSummary {
     let (id, agent, folder, title) = (ThreadId(id), "test".to_owned(), folder.to_owned(), title.to_owned());
     let project = project_of(&folder);
-    let started_by = None;
+    let (started_by, unseen) = (None, state == ThreadState::Failed);
     let (head, worktree, parent, place) = (None, false, None, Default::default());
+    let titling = false;
     ThreadSummary {
         id,
         project,
@@ -361,7 +400,8 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
         worktree,
         parent,
         place,
-        titling: false,
+        unseen,
+        titling,
     }
 }
 

@@ -158,7 +158,7 @@ impl WriterPage {
     fn listing(&self) -> (&[Model], &[nullcode_protocol::ModelOption]) {
         let Some(writer) = &self.writer else { return (&[], &[]) };
         match self.models.get(&writer.agent) {
-            Some(ModelList::Listed { models, options }) => {
+            Some(ModelList::Listed { models, options, .. }) => {
                 let chosen = writer.model.as_ref().and_then(|model| options.get(&model.id));
                 (models, chosen.map_or(&[], Vec::as_slice))
             }
@@ -245,7 +245,7 @@ mod tests {
         let model =
             |id: &str, name: &str| Model { id: id.to_owned(), name: name.to_owned(), description: String::new() };
         let models = vec![model("gpt-6-luna", "GPT-6 Luna"), model("gpt-6", "GPT-6")];
-        let listed = ModelList::Listed { models, options: Default::default() };
+        let listed = ModelList::Listed { models, options: Default::default(), default: None };
         app.proxy().send(DaemonMessage::Models { agent: "codex".to_owned(), models: listed }).unwrap();
         let frame = settled(&app);
         app.press("up");

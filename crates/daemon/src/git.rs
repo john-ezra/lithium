@@ -706,6 +706,16 @@ impl Git {
         written.map_err(cannot)
     }
 
+    /// The top folder of the repository whose Git directory is `directory`, where Git's records of a Git directory
+    /// kept apart from its folder, as a submodule's is, name one; else `None`. It is read at once, for the daemon as it
+    /// starts, rather than awaited, and so without the limit a read is given: Git reads only the directory's settings.
+    pub(crate) fn recorded_top(&self, directory: &Path) -> Option<PathBuf> {
+        let mut command = self.command(directory, Purpose::Read, ["rev-parse", "--show-toplevel"]);
+        let read = command.as_std_mut().output().ok().filter(|read| read.status.success())?;
+        let top = String::from_utf8(read.stdout).ok()?;
+        top.strip_suffix('\n').filter(|top| !top.is_empty()).map(PathBuf::from)
+    }
+
     /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables that
     /// name a repository or a program to ask with, and as this
     /// module says Git may run for Null Code.

@@ -1,0 +1,598 @@
+//! The Linear issues of the teams the user's projects are bound to, which ctrl+l shows in the thread's place, grouped
+//! by team, as T3 Code's issues page lists them, with what its settings say of the connection: the personal API key,
+//! taken here and shown only as dots while it is typed, and the teams the project shown reads its issues from.
+//!
+//! An issue chosen is linked to the thread shown, or unlinked, as T3 Code's "Link to this thread" does, and a new
+//! thread can be started from it, in the project bound to its team, with the issue in its box.
+
+use crate::actions::Line;
+use crate::fit::{columns, cut_end, fitted, one_line, shown_reason, wrapped};
+use nullcode_protocol::{
+    IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues, ThreadId,
+};
+use opentui::input::{KeyCode, KeyEvent, Modifiers};
+use opentui::native::WrapMode;
+use opentui::prelude::*;
+
+/// What the screen is to do for a key in the view.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Asked {
+    Back,
+    /// Ask `ask` of the daemon, as the request numbered `request`.
+    Ask {
+        request: u64,
+        ask: LinearAsk,
+    },
+    /// Show a new thread in `project`, with `text` in its box.
+    Start {
+        project: ProjectId,
+        text: String,
+    },
+}
+
+/// Where the view shows from: the thread shown, if the daemon has one, with the issues linked to it, and the project
+/// of the page shown, by its id and title, if it is in one.
+pub struct Here<'a> {
+    pub thread: Option<ThreadId>,
+    pub linked: &'a [IssueLink],
+    pub project: Option<(ProjectId, &'a str)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Issues,
+    /// The key being typed.
+    Key,
+    /// The teams of the project shown, the one chosen at `cursor`.
+    Teams {
+        cursor: usize,
+    },
+}
+
+/// Where Linear's users make a personal API key, as T3 Code links to it.
+const KEY_HELP: &str = "https://linear.app/settings/account/security";
+
+pub struct Issues {
+    pub view: View,
+    title: Text,
+    status: Text,
+    rows: View,
+    keys: Text,
+    theme: Theme,
+    stage: Stage,
+    /// How the connection stands, once the daemon has said.
+    said: Option<LinearStatus>,
+    /// The issues of each team, once the daemon has listed them.
+    listed: Option<Vec<TeamIssues>>,
+    /// The issue chosen, counted through every team's.
+    cursor: usize,
+    /// The key being typed, which nothing draws but as dots, and which goes once it is sent.
+    typed: String,
+    requests: u64,
+    /// The latest ask whose answer says how the connection stands, the latest for the issues, and the latest link.
+    asked: u64,
+    listing: u64,
+    linking: u64,
+    /// Whether an ask the view waits on is yet to be answered.
+    waiting: bool,
+    /// Why the last ask failed, until the next.
+    failed: Option<String>,
+}
+
+impl Issues {
+    pub fn new(app: &App) -> Self {
+        let theme = app.theme();
+        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
+        let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
+        let bar = View::new(app)
+            .row()
+            .justify(Justify::SpaceBetween)
+            .padding_x(1)
+            .bg(theme.highlight_bg)
+            .child(&title)
+            .child(&status);
+        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&keys);
+        view.visible(false);
+        Self {
+            view,
+            title,
+            status,
+            rows,
+            keys,
+            theme,
+            stage: Stage::Issues,
+            said: None,
+            listed: None,
+            cursor: 0,
+            typed: String::new(),
+            requests: 0,
+            asked: 0,
+            listing: 0,
+            linking: 0,
+            waiting: false,
+            failed: None,
+        }
+    }
+
+    /// Shows the view, and gives what to ask the daemon: how the connection stands, after which the issues are
+    /// listed again.
+    pub fn show(&mut self) -> Asked {
+        self.view.visible(true);
+        self.stage = Stage::Issues;
+        self.failed = None;
+        self.status_ask(LinearAsk::Status)
+    }
+
+    pub fn hide(&mut self) {
+        self.view.visible(false);
+        self.typed.clear();
+    }
+
+    fn ask(&mut self, ask: LinearAsk) -> Asked {
+        self.requests += 1;
+        self.waiting = true;
+        Asked::Ask { request: self.requests, ask }
+    }
+
+    /// Asks `ask`, which the daemon answers with how the connection stands.
+    fn status_ask(&mut self, ask: LinearAsk) -> Asked {
+        let asked = self.ask(ask);
+        self.asked = self.requests;
+        asked
+    }
+
+    /// Takes what the daemon answered to the request numbered `request`, and gives what to ask next, if anything.
+    pub fn answered(&mut self, request: u64, answer: &LinearAnswer) -> Option<Asked> {
+        if ![self.asked, self.listing, self.linking].contains(&request) {
+            return None;
+        }
+        self.waiting = false;
+        match answer {
+            LinearAnswer::Status { status } if request == self.asked => {
+                self.said = Some(status.clone());
+                self.failed = None;
+                match () {
+                    () if !status.connected => self.stage = Stage::Key,
+                    () if self.stage == Stage::Key => self.stage = Stage::Issues,
+                    () => {}
+                }
+                if status.account.is_some() && !status.bindings.is_empty() {
+                    let asked = self.ask(LinearAsk::Issues { state: IssueListState::Open });
+                    self.listing = self.requests;
+                    return Some(asked);
+                }
+                self.listed = Some(Vec::new());
+            }
+            LinearAnswer::Issues { teams } if request == self.listing => {
+                self.listed = Some(teams.clone());
+                self.cursor = self.cursor.min(self.rows_listed().len().saturating_sub(1));
+            }
+            LinearAnswer::Failed { reason } => self.failed = Some(reason.clone()),
+            _ => {}
+        }
+        None
+    }
+
+    /// That what the view waits on will not be answered, as the link has dropped.
+    pub fn unanswered(&mut self, why: &str) {
+        if std::mem::take(&mut self.waiting) {
+            self.failed = Some(why.to_owned());
+        }
+    }
+
+    /// Takes `text`, pasted, into the key being typed.
+    pub fn paste(&mut self, text: &str) {
+        if self.stage == Stage::Key {
+            self.typed.extend(text.chars().filter(|character| !character.is_control()));
+        }
+    }
+
+    fn connected(&self) -> bool {
+        self.said.as_ref().is_some_and(|said| said.account.is_some())
+    }
+
+    /// Every team's issues, in the order they show, each with its team.
+    fn rows_listed(&self) -> Vec<(&TeamIssues, &IssueRow)> {
+        let teams = self.listed.iter().flatten();
+        teams.flat_map(|team| team.issues.iter().map(move |issue| (team, issue))).collect()
+    }
+
+    /// The teams the project `project` reads its issues from, the first being where agents file new ones.
+    fn bound(&self, project: ProjectId) -> Vec<String> {
+        let bindings = self.said.iter().flat_map(|said| &said.bindings);
+        bindings.filter(|binding| binding.project == project).flat_map(|binding| binding.teams.clone()).collect()
+    }
+
+    /// Acts on `key`, given where the view shows from and whether the daemon can be reached, and says what the screen
+    /// is to do, if anything.
+    pub fn key(&mut self, key: &KeyEvent, here: &Here, reachable: bool) -> Option<Asked> {
+        match self.stage {
+            Stage::Key => self.key_typed(key, reachable),
+            Stage::Teams { cursor } => self.team_key(key, here, cursor, reachable),
+            Stage::Issues => self.issue_key(key, here, reachable),
+        }
+    }
+
+    fn key_typed(&mut self, key: &KeyEvent, reachable: bool) -> Option<Asked> {
+        if key.matches("escape") {
+            self.typed.clear();
+            if !self.said.as_ref().is_some_and(|said| said.connected) {
+                return Some(Asked::Back);
+            }
+            self.stage = Stage::Issues;
+            return None;
+        }
+        if key.matches("enter") {
+            if !reachable || self.typed.trim().is_empty() {
+                return None;
+            }
+            let key = std::mem::take(&mut self.typed).trim().to_owned();
+            return Some(self.status_ask(LinearAsk::Connect { key }));
+        }
+        match key.code {
+            KeyCode::Backspace => {
+                self.typed.pop();
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(Modifiers::CTRL) && !key.modifiers.contains(Modifiers::ALT) =>
+            {
+                self.typed.push(character);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn team_key(&mut self, key: &KeyEvent, here: &Here, cursor: usize, reachable: bool) -> Option<Asked> {
+        let teams = self.said.as_ref().map_or(0, |said| said.teams.len());
+        if key.matches("escape") || key.matches("enter") {
+            self.stage = Stage::Issues;
+            return None;
+        }
+        if key.matches("up") {
+            self.stage = Stage::Teams { cursor: cursor.saturating_sub(1) };
+        }
+        if key.matches("down") {
+            self.stage = Stage::Teams { cursor: (cursor + 1).min(teams.saturating_sub(1)) };
+        }
+        let (Some((project, _)), true) = (here.project, key.matches("space") && reachable) else { return None };
+        let team = self.said.as_ref()?.teams.get(cursor)?.key.clone();
+        let mut bound = self.bound(project);
+        match bound.iter().position(|held| held.eq_ignore_ascii_case(&team)) {
+            Some(at) => {
+                bound.remove(at);
+            }
+            None => bound.push(team),
+        }
+        // Shown so at once, as T3 Code shows a pick before the daemon has kept it.
+        if let Some(said) = &mut self.said {
+            said.bindings.retain(|binding| binding.project != project);
+            if !bound.is_empty() {
+                said.bindings.push(nullcode_protocol::Binding { project, teams: bound.clone() });
+            }
+        }
+        Some(self.status_ask(LinearAsk::Bind { project, teams: bound }))
+    }
+
+    fn issue_key(&mut self, key: &KeyEvent, here: &Here, reachable: bool) -> Option<Asked> {
+        if key.matches("escape") || key.matches("ctrl+l") {
+            return Some(Asked::Back);
+        }
+        let count = self.rows_listed().len();
+        if key.matches("up") {
+            self.cursor = self.cursor.saturating_sub(1);
+        }
+        if key.matches("down") {
+            self.cursor = (self.cursor + 1).min(count.saturating_sub(1));
+        }
+        if !reachable {
+            return None;
+        }
+        let connected = self.said.as_ref().is_some_and(|said| said.connected);
+        match () {
+            () if key.matches("k") => self.stage = Stage::Key,
+            () if key.matches("r") => return Some(self.status_ask(LinearAsk::Status)),
+            () if key.matches("x") && connected => return Some(self.status_ask(LinearAsk::Disconnect)),
+            () if key.matches("t") && self.connected() && here.project.is_some() => {
+                self.stage = Stage::Teams { cursor: 0 };
+            }
+            () if key.matches("l") => return self.link(here),
+            () if key.matches("n") => {
+                let (team, issue) = self.rows_listed().get(self.cursor).copied()?;
+                let text = format!("{} {}\n{}", issue.key, issue.title, issue.url);
+                return Some(Asked::Start { project: team.project, text });
+            }
+            () => {}
+        }
+        None
+    }
+
+    /// Links the issue chosen to the thread shown, or unlinks it if it is linked.
+    fn link(&mut self, here: &Here) -> Option<Asked> {
+        let thread = here.thread?;
+        let (team, issue) = self.rows_listed().get(self.cursor).copied()?;
+        let (team, issue) = (team.clone(), issue.clone());
+        let ask = match here.linked.iter().find(|link| link.names(&team.team, &issue.key)) {
+            Some(link) => LinearAsk::Unlink { thread, team: link.team.clone(), key: link.key.clone() },
+            None => LinearAsk::Link { thread, project: team.project, team: team.team, issue },
+        };
+        let asked = self.ask(ask);
+        self.linking = self.requests;
+        Some(asked)
+    }
+
+    /// Draws the view as it stands, from `here`, saying `down` of the link while it is down.
+    pub fn draw(&mut self, app: &App, here: &Here, down: Option<&str>, reachable: bool) {
+        let (width, height) = app.size();
+        let inside = usize::from(width).saturating_sub(2);
+        let heading = match self.stage {
+            Stage::Issues => "Issues".to_owned(),
+            Stage::Key => "Linear · Personal API key".to_owned(),
+            Stage::Teams { .. } => match here.project {
+                Some((_, title)) => format!("Linear · {}", one_line(app, title)),
+                None => "Linear".to_owned(),
+            },
+        };
+        let state = cut_end(app, down.unwrap_or(if self.waiting { "asking" } else { "" }), inside);
+        let room = inside.saturating_sub(columns(app, &state) + usize::from(!state.is_empty()));
+        self.title.set_text(cut_end(app, &heading, room));
+        self.status.set_text(state);
+        let mut lines = vec![self.summary_line(app, inside)];
+        if let Some(failed) = &self.failed {
+            lines.push(Line::text(cut_end(app, &format!(" {}", shown_reason(app, failed)), inside), self.theme.error));
+        }
+        lines.push(Line::blank());
+        let (body, chosen) = match self.stage {
+            Stage::Issues => self.issue_lines(app, here, inside),
+            Stage::Key => (self.key_lines(app, inside), None),
+            Stage::Teams { cursor } => self.team_lines(app, here, cursor, inside),
+        };
+        let room = usize::from(height).saturating_sub(2);
+        let top = lines.len();
+        // The lines above the body stay, and the body scrolls to keep the line chosen in view.
+        let shown = room.saturating_sub(top).max(1);
+        let skip = chosen.map_or(0, |chosen| (chosen + 1).saturating_sub(shown));
+        lines.extend(body.into_iter().skip(skip));
+        self.rows.clear();
+        for line in lines.into_iter().take(room) {
+            self.rows.add(&line.view(app));
+        }
+        self.keys.set_text(fitted(app, &self.key_names(here, reachable), usize::from(width)));
+    }
+
+    /// How the connection stands, as T3 Code's settings sum it up.
+    fn summary_line(&self, app: &App, inside: usize) -> Line {
+        let theme = &self.theme;
+        let Some(said) = &self.said else { return Line::text(" Linear", theme.muted) };
+        let workspace = said.workspace.as_deref().map(|workspace| format!(" · {}", one_line(app, workspace)));
+        let summary = match (&said.account, said.connected) {
+            (_, false) => "Not connected. Add a personal api key to list its issues.".to_owned(),
+            (None, true) => said.detail.clone().unwrap_or_else(|| "The saved credential was rejected.".to_owned()),
+            (Some(account), true) => {
+                let account = one_line(app, account);
+                match said.bindings.len() {
+                    0 => format!(
+                        "Connected as {account} · no projects linked yet. Pick a team for a project to list its \
+                         issues."
+                    ),
+                    1 => format!("Connected as {account} · 1 project linked"),
+                    linked => format!("Connected as {account} · {linked} projects linked"),
+                }
+            }
+        };
+        let color = if said.connected && said.account.is_none() { theme.error } else { theme.muted };
+        let text = format!(" Linear{} · {}", workspace.unwrap_or_default(), shown_reason(app, &summary));
+        Line::text(cut_end(app, &text, inside), color)
+    }
+
+    /// The issues of each team, and the line of the issue chosen among them.
+    fn issue_lines(&self, app: &App, here: &Here, inside: usize) -> (Vec<Line>, Option<usize>) {
+        let theme = &self.theme;
+        let mut lines = Vec::new();
+        let Some(listed) = &self.listed else {
+            return (vec![Line::text(" Loading…", theme.muted)], None);
+        };
+        let names = self.said.iter().flat_map(|said| &said.teams);
+        let (mut at, mut chosen) = (0, None);
+        for team in listed {
+            let name = names.clone().find(|named| named.key.eq_ignore_ascii_case(&team.team));
+            let heading = match name {
+                Some(named) => format!(" {} ({})", one_line(app, &named.name), team.team),
+                None => format!(" {}", team.team),
+            };
+            lines.push(Line::text(cut_end(app, &heading, inside), theme.muted));
+            if let Some(error) = &team.error {
+                lines.push(Line::text(cut_end(app, &format!("   {}", shown_reason(app, error)), inside), theme.error));
+            } else if team.issues.is_empty() {
+                lines.push(Line::text("   No issues under these filters.", theme.muted));
+            }
+            for issue in &team.issues {
+                let mark = if at == self.cursor { "›" } else { " " };
+                chosen = chosen.or((at == self.cursor).then_some(lines.len()));
+                let glyph = if issue.closed { "●" } else { "○" };
+                let linked = here.linked.iter().any(|link| link.names(&team.team, &issue.key));
+                let state = one_line(app, &issue.state);
+                let end = if linked { format!("{state} · linked") } else { state };
+                let lead = format!(" {mark} {glyph} {:<9}", one_line(app, &issue.key));
+                let room = inside.saturating_sub(columns(app, &lead) + columns(app, &end) + 2);
+                let text = format!("{lead}{}", cut_end(app, &one_line(app, &issue.title), room));
+                let color = if issue.closed { theme.muted } else { theme.foreground };
+                lines.push(Line::text(text, color).ending(Some(&end), theme.muted));
+                at += 1;
+            }
+            lines.push(Line::blank());
+        }
+        (lines, chosen)
+    }
+
+    fn key_lines(&self, app: &App, inside: usize) -> Vec<Line> {
+        let theme = &self.theme;
+        let dots = "•".repeat(self.typed.chars().count());
+        let typed = if dots.is_empty() { "Paste or type the key".to_owned() } else { dots };
+        let color = if self.typed.is_empty() { theme.muted } else { theme.foreground };
+        vec![
+            Line::text(" Personal API key", theme.foreground),
+            Line::text(cut_end(app, &format!(" Stored on the server. Create one: {KEY_HELP}"), inside), theme.muted),
+            Line::blank(),
+            Line::text(cut_end(app, &format!(" › {typed}"), inside), color),
+        ]
+    }
+
+    /// The teams of the connected workspace, each marked if the project shown reads its issues from it, and the line
+    /// of the team chosen.
+    fn team_lines(&self, app: &App, here: &Here, cursor: usize, inside: usize) -> (Vec<Line>, Option<usize>) {
+        let theme = &self.theme;
+        let said = "Pick one or more Linear teams for each project. Their issues list beside the repository's own, and \
+                    agents file new issues in the first one unless asked for another.";
+        let mut lines: Vec<Line> = wrapped(app, said, inside.saturating_sub(1))
+            .into_iter()
+            .map(|line| Line::text(format!(" {line}"), theme.muted))
+            .collect();
+        lines.push(Line::blank());
+        let bound = here.project.map(|(project, _)| self.bound(project)).unwrap_or_default();
+        let teams: Vec<_> = self.said.iter().flat_map(|said| &said.teams).collect();
+        let name = |key: &String| {
+            let named = teams.iter().find(|team| team.key.eq_ignore_ascii_case(key));
+            named.map_or_else(|| key.clone(), |team| one_line(app, &team.name))
+        };
+        // As T3 Code's picker shows what a project reads, in the order agents file new issues by.
+        let value = if bound.is_empty() {
+            "Not bound".to_owned()
+        } else {
+            bound.iter().map(name).collect::<Vec<_>>().join(", ")
+        };
+        let title = here.project.map(|(_, title)| one_line(app, title)).unwrap_or_default();
+        lines.push(
+            Line::text(cut_end(app, &format!(" {title}"), inside), theme.foreground).ending(Some(&value), theme.muted),
+        );
+        let chosen = lines.len() + cursor;
+        for (at, team) in teams.iter().enumerate() {
+            let mark = if at == cursor { "›" } else { " " };
+            let check = if bound.iter().any(|held| held.eq_ignore_ascii_case(&team.key)) { "[x]" } else { "[ ]" };
+            let text = format!("   {mark} {check} {} ({})", one_line(app, &team.name), team.key);
+            lines.push(Line::text(cut_end(app, &text, inside), theme.foreground));
+        }
+        (lines, Some(chosen))
+    }
+
+    fn key_names(&self, here: &Here, reachable: bool) -> Vec<&'static str> {
+        let connected = self.said.as_ref().is_some_and(|said| said.connected);
+        let chosen = self.rows_listed().get(self.cursor).map(|(team, issue)| (team.team.clone(), issue.key.clone()));
+        match self.stage {
+            Stage::Key => [
+                (reachable && !self.typed.is_empty()).then_some("enter connect"),
+                Some(if connected { "esc cancel" } else { "esc back" }),
+                Some("ctrl+c quit"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            Stage::Teams { .. } => {
+                vec!["↑↓ team", if reachable { "space bind" } else { "" }, "esc done", "ctrl+c quit"]
+                    .into_iter()
+                    .filter(|hint| !hint.is_empty())
+                    .collect()
+            }
+            Stage::Issues => {
+                let linked =
+                    chosen.as_ref().is_some_and(|(team, key)| here.linked.iter().any(|link| link.names(team, key)));
+                [
+                    chosen.is_some().then_some("↑↓ issue"),
+                    (reachable && chosen.is_some() && here.thread.is_some()).then_some(if linked {
+                        "l unlink"
+                    } else {
+                        "l link"
+                    }),
+                    (reachable && chosen.is_some()).then_some("n new thread"),
+                    (reachable && self.connected() && here.project.is_some()).then_some("t teams"),
+                    reachable.then_some("r refresh"),
+                    reachable.then_some(if connected { "k replace key" } else { "k key" }),
+                    (reachable && connected).then_some("x disconnect"),
+                    Some("esc back"),
+                    Some("ctrl+c quit"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
+            }
+        }
+    }
+}
+
+/// What the thread's bar says of the issues linked to it, as T3 Code's badge on a thread says it: the key of the one,
+/// or how many.
+pub fn badge(links: &[IssueLink]) -> String {
+    match links {
+        [] => String::new(),
+        [link] => link.display_key.clone(),
+        links => format!("{} issues", links.len()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::*;
+    use nullcode_protocol::{Binding, ClientMessage, DaemonMessage, Team};
+    use opentui::testing::TestApp;
+    use std::cell::RefCell;
+
+    const KEY: &str = "lin_api_stand_in_0123456789";
+
+    /// The daemon's `answer` to the screen's latest ask of Linear, and the frame drawn once it has taken it.
+    fn answer(app: &TestApp, sent: &RefCell<Vec<ClientMessage>>, answer: LinearAnswer) -> String {
+        let Some(ClientMessage::Linear { request, .. }) = sent.borrow().last().cloned() else { panic!("not asked") };
+        app.proxy().send(DaemonMessage::Linear { request, answer }).unwrap();
+        settled(app)
+    }
+
+    fn asked(sent: &RefCell<Vec<ClientMessage>>) -> LinearAsk {
+        match sent.borrow().last().cloned() {
+            Some(ClientMessage::Linear { ask, .. }) => ask,
+            other => panic!("not asked of Linear: {other:?}"),
+        }
+    }
+
+    /// The key typed shows only as dots, reaches the daemon whole, and shows nowhere after; and once Linear is
+    /// connected, an issue chosen among its team's is linked to the thread shown.
+    #[test]
+    fn the_key_shows_only_as_dots_and_an_issue_chosen_links_to_the_thread_shown() {
+        let (app, sent) = listing(100, 24, threads());
+        app.press("ctrl+l");
+        settled(&app);
+        assert_eq!(asked(&sent), LinearAsk::Status);
+        answer(&app, &sent, LinearAnswer::Status { status: LinearStatus::default() });
+        app.paste(KEY);
+        let typed = settled(&app);
+        assert!(typed.contains(&"•".repeat(KEY.len())) && !typed.contains(KEY), "{typed}");
+        app.press("enter");
+        assert_eq!(asked(&sent), LinearAsk::Connect { key: KEY.to_owned() });
+        let project = project_of(PROJECT);
+        let status = LinearStatus {
+            connected: true,
+            account: Some("ada".to_owned()),
+            workspace: Some("stand-in".to_owned()),
+            detail: None,
+            teams: vec![Team { key: "ENG".to_owned(), name: "Engineering".to_owned() }],
+            bindings: vec![Binding { project, teams: vec!["ENG".to_owned()] }],
+        };
+        answer(&app, &sent, LinearAnswer::Status { status });
+        assert_eq!(asked(&sent), LinearAsk::Issues { state: IssueListState::Open });
+        let issue = IssueRow {
+            key: "ENG-7".to_owned(),
+            title: "The flaky test".to_owned(),
+            url: "https://linear.app/stand-in/issue/ENG-7".to_owned(),
+            state: "Todo".to_owned(),
+            closed: false,
+            assignee: None,
+            updated_at: "2026-01-01T00:00:00.000Z".to_owned(),
+        };
+        let teams = vec![TeamIssues { team: "ENG".to_owned(), project, issues: vec![issue.clone()], error: None }];
+        let listed = answer(&app, &sent, LinearAnswer::Issues { teams });
+        assert!(listed.contains("ENG-7") && !listed.contains(KEY), "{listed}");
+        app.press("l");
+        assert_eq!(asked(&sent), LinearAsk::Link { thread: THREAD, project, team: "ENG".to_owned(), issue });
+    }
+}

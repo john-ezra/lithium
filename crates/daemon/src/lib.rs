@@ -25,16 +25,19 @@ mod git_actions;
 mod github;
 mod head;
 mod jsonrpc;
+mod linear;
 mod machines;
 mod naming;
 mod projects;
 mod remembered;
+mod search;
 mod socket;
 mod store;
 mod terminal;
 mod test_agent;
 mod thread;
 mod tools;
+mod watch;
 mod writer;
 
 pub use agent::{
@@ -86,6 +89,8 @@ pub async fn serve(
     for address in listen {
         listening.spawn(daemon.machines.clone().listen(address, linked.clone()));
     }
+    let mut watching = tokio::task::JoinSet::new();
+    watching.spawn(watch::run(daemon.clone()));
     loop {
         tokio::select! {
             accepted = socket.accept() => match accepted {

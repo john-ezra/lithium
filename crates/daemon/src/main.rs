@@ -181,6 +181,7 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         .listing_commands("claude", commanders.0)
         .listing_commands("codex", commanders.1)
         .listing_commands("antigravity", commanders.2)
+        .listing_live("antigravity")
         .writing("claude", writers.0)
         .writing("codex", writers.1)
         .writing("antigravity", writers.2)

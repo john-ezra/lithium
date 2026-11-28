@@ -293,6 +293,7 @@ fn after_one_exchange(thread: &Thread, message: &str, send_id: SendId) -> Thread
     Thread {
         items: vec![said(0, message, send_id), item(1, ItemKind::AssistantText, REPLY, Complete)],
         running_turn: None,
+        ended: Some(ItemId(0)),
         ..thread.clone()
     }
 }
@@ -1042,9 +1043,15 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         head: None,
         worktree: false,
         parent: None,
+        unseen: false,
         place: Default::default(),
         titling: false,
     }
+}
+
+/// `summary` of a thread whose last turn ended after the user last saw one.
+fn ended(summary: ThreadSummary) -> ThreadSummary {
+    ThreadSummary { unseen: true, ..summary }
 }
 
 /// A client picks one thread out of many, and sees which want the user, without following any of them: the list
@@ -1089,8 +1096,8 @@ async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_ev
     assert_eq!(
         listed,
         [
-            summary(&idle, "Say hello", ThreadState::Idle),
-            summary(&failed, "Break", ThreadState::Failed),
+            ended(summary(&idle, "Say hello", ThreadState::Idle)),
+            ended(summary(&failed, "Break", ThreadState::Failed)),
             summary(&asking, "Take notes", ThreadState::Asking),
         ]
     );
@@ -1101,11 +1108,31 @@ async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_ev
         [
             summary(&fresh, "", ThreadState::Idle),
             summary(&fresh, "Another", ThreadState::Working),
-            summary(&fresh, "Another", ThreadState::Idle),
+            ended(summary(&fresh, "Another", ThreadState::Idle)),
             summary(&asking, "Take notes", ThreadState::Working),
-            summary(&asking, "Take notes", ThreadState::Idle),
+            ended(summary(&asking, "Take notes", ThreadState::Idle)),
         ]
     );
+}
+
+/// A thread whose turn has ended shows so in the list until a client says the user has seen it, and again once the
+/// user marks it unread.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_shows_a_thread_unseen_from_when_its_turn_ends_until_it_is_seen_and_again_once_marked_unread() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents(Duration::ZERO));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "test", &temp_folder()).await;
+    client.exchange(&mut thread, "Hi").await;
+    let mut watcher = Client::join(&path.0).await;
+    let listed = watcher.list().await;
+
+    client.send(ClientMessage::Seen { thread: thread.id, turn: thread.ended.unwrap() }).await;
+    let seen = watcher.listed().await;
+    client.send(ClientMessage::MarkUnread { thread: thread.id }).await;
+    let marked = watcher.listed().await;
+
+    assert_eq!(listed, [ended(summary(&thread, "Hi", ThreadState::Idle))]);
+    assert_eq!((seen.unseen, marked.unseen), (false, true));
 }
 
 /// An agent whose turn takes [`RELAY_STEPS`] steps, each appended to its reply only once the agent of another thread
@@ -1258,13 +1285,9 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
     }
 
     let title = "Ring the bell";
-    let moves = [(Working, title), (Asking, title), (Working, title), (Idle, title)];
-    let expected: Vec<_> = [(Idle, "")]
-        .into_iter()
-        .chain(moves)
-        .chain(moves)
-        .map(|(state, title)| summary(&thread, title, state))
-        .collect();
+    let moves = [Working, Asking, Working].map(|state| summary(&thread, title, state));
+    let moves = moves.into_iter().chain([ended(summary(&thread, title, Idle))]);
+    let expected: Vec<_> = [summary(&thread, "", Idle)].into_iter().chain(moves.clone()).chain(moves).collect();
     assert_eq!(changes, expected, "the woken turn did not move the thread in the list as a message's turn does");
 
     let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
@@ -1293,11 +1316,15 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
     }
 
     let title = "After the wake";
-    let expected: Vec<_> = [(Idle, ""), (Working, ""), (Failed, "")]
-        .into_iter()
-        .chain([(Working, title), (Asking, title), (Working, title), (Idle, title)])
-        .map(|(state, title)| summary(&thread, title, state))
-        .collect();
+    let expected = vec![
+        summary(&thread, "", Idle),
+        summary(&thread, "", Working),
+        ended(summary(&thread, "", Failed)),
+        summary(&thread, title, Working),
+        summary(&thread, title, Asking),
+        summary(&thread, title, Working),
+        ended(summary(&thread, title, Idle)),
+    ];
     assert_eq!(changes, expected, "a woken turn that failed did not show as failed, or took the title");
 }
 
@@ -1543,7 +1570,7 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
     use ThreadState::{Asking, Failed, Idle, Working};
     assert_eq!(states, [Idle, Failed, Asking, Working], "the first run did not leave each state: {before:#?}");
     let stopped_in = |summary: &ThreadSummary| match summary.state {
-        Asking | Working => ThreadSummary { state: Failed, ..summary.clone() },
+        Asking | Working => ThreadSummary { state: Failed, unseen: true, ..summary.clone() },
         _ => summary.clone(),
     };
     assert_eq!(after, before.iter().map(stopped_in).collect::<Vec<_>>());
@@ -1551,6 +1578,6 @@ fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on(
         carried_on.items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
         ["First", REPLY, "Again", REPLY]
     );
-    let carrying_on = [ThreadSummary { state: Working, ..after[0].clone() }, after[0].clone()];
+    let carrying_on = [ThreadSummary { state: Working, unseen: false, ..after[0].clone() }, after[0].clone()];
     assert_eq!(listed, carrying_on, "the list did not follow the thread carrying on");
 }

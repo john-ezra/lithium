@@ -24,7 +24,7 @@ impl<'a> Daemon<'a> {
         // The test agent, which writes nothing, writes in place of the user's provider, whose program would run.
         std::fs::create_dir_all(path.state()).unwrap();
         let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
-        std::fs::write(path.state().join("writer"), serde_json::to_vec(&writer).unwrap()).unwrap();
+        std::fs::write(path.state().join("writer.json"), serde_json::to_vec(&writer).unwrap()).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_nullcoded"))
             .env("NULLCODE_STATE_DIR", path.state())
             .env("NULLCODE_SOCKET", &path.0)

@@ -532,7 +532,7 @@ impl DaemonRuns {
         let chosen = std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&places.state)
-            .and_then(|()| std::fs::write(places.state.join("writer"), serde_json::to_vec(&writer)?));
+            .and_then(|()| std::fs::write(places.state.join("writer.json"), serde_json::to_vec(&writer)?));
         chosen.map_err(|error| format!("cannot choose who writes for the daemon: {error}"))?;
         let shell = std::fs::canonicalize(shell).map_err(|error| format!("{}: {error}", shell.display()))?;
         let mut runs = Self { bin, path, git: PathBuf::new(), git_programs: PathBuf::new(), settings, shell };
