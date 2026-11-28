@@ -94,9 +94,6 @@ impl Target for OnDisk {
 /// daemon that stops lets its threads go as it stops taking clients, before its store closes.
 pub(super) struct Shared(Arc<Mutex<Open>>);
 
-/// How long a journal whose last write failed waits before trying again, if no change comes first.
-const RETRY_AFTER: Duration = Duration::from_secs(1);
-
 struct Open {
     path: PathBuf,
     target: Arc<dyn Target>,
@@ -110,10 +107,6 @@ struct Open {
     /// The lines recorded and not yet known to be in the file, in order. However long writing fails, they are no
     /// more than the part of the thread the daemon holds anyway.
     pending: Vec<u8>,
-    /// Why the last write failed, if it did, so the file lacks changes clients have seen.
-    behind: Option<String>,
-    /// Whether a timer will try the write again.
-    retrying: bool,
     /// Set when the store closes: nothing more is recorded or written.
     closed: bool,
     /// Text appended to one item and not yet a line.
@@ -138,8 +131,6 @@ impl Journal {
             whole,
             unsynced: false,
             pending: Vec::new(),
-            behind: None,
-            retrying: false,
             closed: false,
             run: None,
             runs: 0,
@@ -152,7 +143,7 @@ impl Journal {
     /// Records `event` in the file. Consecutive appends to one item are held back and written as one change: when
     /// any other change is recorded, once [`COMBINE_FOR`] has passed since the first of them, or when the store
     /// closes. A write that fails loses nothing: what it held is written, whole and in order, by the next write
-    /// that succeeds, tried with the next change, a run's end, every [`RETRY_AFTER`], and at close. Returns false,
+    /// that succeeds, tried with the next change, a run's end, and at close. Returns false,
     /// recording nothing, once the store has closed. Must be called inside a Tokio runtime.
     pub(crate) fn record(&self, event: &ThreadEvent) -> bool {
         let mut open = lock(&self.0);
@@ -170,16 +161,16 @@ impl Journal {
             open.run = Some(Run { item: *item, text: text.clone() });
             open.runs += 1;
             let run = open.runs;
-            later(Arc::downgrade(&self.0), COMBINE_FOR, move |journal, open| {
-                if open.runs == run {
+            later(Arc::downgrade(&self.0), COMBINE_FOR, move |open| {
+                if open.runs == run && !open.closed {
                     open.end_run();
-                    catch_up(journal, open);
+                    let _ = open.catch_up();
                 }
             });
         } else {
             open.pending.extend(encode(&Change::Thread(event.clone())));
         }
-        catch_up(&Arc::downgrade(&self.0), &mut open);
+        let _ = open.catch_up();
         true
     }
 
@@ -192,7 +183,7 @@ impl Journal {
         }
         open.end_run();
         open.pending.extend(encode(&Change::Kept(Kept { kept: kept.to_owned() })));
-        catch_up(&Arc::downgrade(&self.0), &mut open);
+        let _ = open.catch_up();
         true
     }
 
@@ -222,29 +213,16 @@ impl Journal {
         open.end_run();
         let line = encode(change);
         open.pending.extend(&line);
-        catch_up(&Arc::downgrade(&self.0), &mut open);
-        if open.pending.is_empty() {
-            return Ok(());
-        }
+        let Err(why) = open.catch_up() else { return Ok(()) };
         // Still whole in what is pending, as only lines that landed whole leave it, and last.
         let unwritten = open.pending.len() - line.len();
         open.pending.truncate(unwritten);
-        let why = open.behind.clone().expect("a write that failed says why");
-        if open.pending.is_empty() {
-            open.behind = None;
-        }
         Err(Unrecorded::Failed(why))
     }
 
     /// Whether the store has closed, after which nothing is recorded.
     pub(crate) fn closed(&self) -> bool {
         lock(&self.0).closed
-    }
-
-    /// Why changes clients have seen are missing from the file, if they are: how writing it last failed.
-    #[cfg(test)]
-    pub(crate) fn behind(&self) -> Option<String> {
-        lock(&self.0).behind.clone()
     }
 
     /// Removes the journal's file, once a write it has under way has ended, and ends the journal: it records nothing
@@ -261,16 +239,6 @@ impl Journal {
         open.pending.clear();
         open.unsynced = false;
         Ok(())
-    }
-
-    /// Why changes clients have seen are missing from the file, if they still are once the journal has tried to write
-    /// them now. Must be called inside a Tokio runtime.
-    pub(crate) fn behind_now(&self) -> Option<String> {
-        let mut open = lock(&self.0);
-        if !open.closed {
-            catch_up(&Arc::downgrade(&self.0), &mut open);
-        }
-        open.behind.clone()
     }
 }
 
@@ -292,7 +260,7 @@ impl Shared {
         let mut open = lock(&self.0);
         open.closed = true;
         open.end_run();
-        let written = open.write_pending();
+        let written = open.catch_up().is_ok();
         if open.unsynced {
             match open.target.sync(&open.path) {
                 Ok(()) => open.unsynced = false,
@@ -316,16 +284,14 @@ impl Open {
 
     /// Writes every pending line after the file's whole lines, first cutting away the part of a line a crash or a
     /// failed write left after them, so the file never has a gap, nor a broken line anywhere but its end. Every
-    /// line that lands whole counts as written, even when the write then fails, so no cut removes it. Returns
-    /// whether nothing is left pending.
-    fn write_pending(&mut self) -> bool {
+    /// line that lands whole counts as written, even when the write then fails, so no cut removes it. The error says
+    /// why something is left pending.
+    fn write_pending(&mut self) -> io::Result<()> {
         if self.pending.is_empty() {
-            return true;
+            return Ok(());
         }
         if self.length > self.whole {
-            if let Err(error) = self.target.cut(&self.path, self.whole) {
-                return self.failed(error);
-            }
+            self.target.cut(&self.path, self.whole)?;
             (self.length, self.unsynced) = (self.whole, true);
         }
         let (landed, failure) = match self.target.append(&self.path, &self.pending) {
@@ -337,52 +303,25 @@ impl Open {
         let whole_lines = self.pending[..landed].iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
         self.whole += whole_lines as u64;
         self.pending.drain(..whole_lines);
-        match failure {
-            Some(error) => self.failed(error),
-            None => {
-                if self.behind.take().is_some() {
-                    eprintln!("nullcoded: {} is being saved again", self.path.display());
-                }
-                true
-            }
-        }
+        failure.map_or(Ok(()), Err)
     }
 
-    /// Notes that writing failed, saying so if it had not been failing, and returns that something is pending.
-    fn failed(&mut self, error: io::Error) -> bool {
-        if self.behind.is_none() {
-            eprintln!(
-                "nullcoded: cannot write to {}, so its thread is not being saved until it can be: {error}",
-                self.path.display()
-            );
-        }
-        self.behind = Some(error.to_string());
-        false
+    /// Writes what is pending, as [`Self::write_pending`] does, saying on stderr why it could not, in which case the
+    /// next write tries again. The error says why, in words for the user.
+    fn catch_up(&mut self) -> Result<(), String> {
+        self.write_pending().map_err(|error| {
+            eprintln!("nullcoded: cannot write to {}: {error}", self.path.display());
+            error.to_string()
+        })
     }
-}
-
-/// Writes what `open` has pending, and if that fails, has it tried again before long.
-fn catch_up(journal: &Weak<Mutex<Open>>, open: &mut Open) {
-    if open.closed || open.write_pending() || open.retrying {
-        return;
-    }
-    open.retrying = true;
-    later(journal.clone(), RETRY_AFTER, |journal, open| {
-        open.retrying = false;
-        catch_up(journal, open);
-    });
 }
 
 /// Does `then` to the journal once `delay` has passed, if the journal is still there.
-fn later(
-    journal: Weak<Mutex<Open>>,
-    delay: Duration,
-    then: impl FnOnce(&Weak<Mutex<Open>>, &mut Open) + Send + 'static,
-) {
+fn later(journal: Weak<Mutex<Open>>, delay: Duration, then: impl FnOnce(&mut Open) + Send + 'static) {
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
         if let Some(open) = journal.upgrade() {
-            then(&journal, &mut lock(&open));
+            then(&mut lock(&open));
         }
     });
 }
@@ -511,19 +450,15 @@ pub(super) mod tests {
         let (journal, _) = failing_journal(&directory, &store, 1, vec![Fault::Refused, Fault::Refused]);
         let events = [exchange(0, "One", &["Hel", "lo"]), exchange(2, "Two", &["Again"])].concat();
 
-        journal.record(&events[0]);
-        let behind = journal.behind().is_some();
-        for event in &events[1..] {
+        for event in &events {
             journal.record(event);
         }
-        let caught_up = journal.behind().is_none();
         store.close();
         drop(store);
 
         let stored = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
         assert_eq!(stored.thread, replayed(&events));
         assert_eq!(stored.next_item, 4, "an item id would be handed out again");
-        assert!(behind && caught_up, "the journal does not tell when it is behind");
     }
 
     /// A write that lands some bytes of a line and then fails leaves a broken line, which must never end up
@@ -544,26 +479,6 @@ pub(super) mod tests {
         let stored = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
         assert_eq!(stored.thread, replayed(&events));
         assert_eq!(stored.next_item, 4);
-    }
-
-    /// A write that lands whole lines and then part of another has put those lines on disk, so no later attempt may
-    /// cut them away again: a crash after it still finds them.
-    #[tokio::test]
-    async fn whole_lines_a_failed_write_landed_stay_in_the_file_when_the_next_attempt_fails() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let waiting = "{\"type\":\"message_waiting\",\"item\":0,\"text\":\"One\"}\n".len();
-        let faults = vec![Fault::Refused, Fault::CutShort(waiting + 5), Fault::Refused];
-        let (journal, _) = failing_journal(&directory, &store, 1, faults);
-        let events = exchange(0, "One", &[]);
-
-        // Refused; then that line and part of the next land; then refused again.
-        for event in &events[..3] {
-            journal.record(event);
-        }
-
-        // Read as a crash would leave the file, without closing the journal.
-        assert_eq!(store.load(ThreadId(1)).unwrap().thread, replayed(&events[..1]));
     }
 
     /// A hand-over the file could not take is one the daemon never made, as the agent is never sent the message, so
@@ -600,41 +515,6 @@ pub(super) mod tests {
         }
     }
 
-    /// A hand-over the file could not take leaves nothing of itself behind, so the journal is behind afterwards only
-    /// if something else is still to be written.
-    #[tokio::test]
-    async fn a_hand_over_the_file_could_not_take_leaves_the_journal_behind_only_with_something_else_to_write() {
-        for (faults, behind) in [(vec![Fault::Succeeds, Fault::Refused], false), (vec![Fault::Refused; 2], true)] {
-            let directory = TestDirectory::new();
-            let store = Store::open(&directory.0).unwrap();
-            let (journal, _) = failing_journal(&directory, &store, 1, faults);
-            journal.record(&ThreadEvent::MessageWaiting { item: ItemId(0), text: "One".to_owned(), send_id: None });
-
-            let handed = journal.hand_over(ItemId(0));
-
-            assert!(handed.is_err(), "the hand-over was taken as written");
-            assert_eq!(journal.behind().is_some(), behind, "the journal says otherwise of whether it is behind");
-        }
-    }
-
-    /// The end of a turn is the last write before a thread sits idle, perhaps for hours, so a failure there must not
-    /// wait for the next change to be tried again.
-    #[tokio::test(start_paused = true)]
-    async fn a_failed_write_is_tried_again_while_the_thread_is_idle() {
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        let (journal, _) = failing_journal(&directory, &store, 1, vec![Fault::Refused]);
-        let events = exchange(0, "One", &[]);
-        for event in &events[..events.len() - 1] {
-            journal.record(event);
-        }
-
-        journal.record(events.last().unwrap());
-        tokio::time::sleep(Duration::from_secs(5)).await;
-
-        assert_eq!(store.load(ThreadId(1)).unwrap().thread, replayed(&events));
-    }
-
     /// A thread's file is synced to disk only as the store closes, so closing must write and sync the file of every
     /// thread the store has opened, whether or not anything still holds the thread: one in the middle of a reply, one
     /// let go with its reply held back, and one let go while a write that failed waits to be tried again.
@@ -666,10 +546,6 @@ pub(super) mod tests {
 
     fn appended_line(item: u64, text: &str) -> String {
         format!("{{\"type\":\"text_appended\",\"item\":{item},\"text\":\"{text}\"}}")
-    }
-
-    fn waiting(item: u64, text: &str) -> ThreadEvent {
-        ThreadEvent::MessageWaiting { item: ItemId(item), text: text.to_owned(), send_id: None }
     }
 
     #[tokio::test(start_paused = true)]
@@ -745,24 +621,18 @@ pub(super) mod tests {
         assert_eq!(directory.changes(1), [appended_line(0, "held back")]);
     }
 
-    /// Text held back to be written as one change, and a write waiting to be tried again, would each be written by a
-    /// timer after the thread was deleted, putting a file back at its path; neither is.
+    /// Text held back to be written as one change would be written by a timer after the thread was deleted, putting a
+    /// file back at its path; it is not.
     #[tokio::test(start_paused = true)]
-    async fn what_a_deleted_thread_held_back_or_waited_to_try_again_is_never_written() {
+    async fn what_a_deleted_thread_held_back_is_never_written() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let held_back = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
         held_back.journal.record(&appended(0, "held back"));
-        let (failed, _) = failing_journal(&directory, &store, 2, vec![Fault::Refused]);
-        failed.record(&waiting(0, "Failed"));
-        let waited = failed.behind().is_some();
 
         store.delete(held_back.thread.id, &held_back.journal).unwrap();
-        store.delete(ThreadId(2), &failed).unwrap();
         tokio::time::sleep(Duration::from_secs(10)).await;
 
-        assert!(waited, "the failed write was not waiting to be tried again");
         assert!(!directory.thread_file(1).exists(), "the text held back was written after the deletion");
-        assert!(!directory.thread_file(2).exists(), "the failed write was tried again after the deletion");
     }
 }
