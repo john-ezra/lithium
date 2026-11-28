@@ -6,8 +6,8 @@
 //! content/<sha256>       an image or a long output, kept once however many conversations refer to it
 //! last-thread            the highest id a thread has been given, once a thread has been deleted
 //! worktrees/<repository>/<branch>
-//!                        each Git worktree the daemon made for a thread, by its repository's name and its branch's,
-//!                        each made a folder's own name
+//!                        each Git worktree the daemon made for a thread, by its repository's name and its branch's
+//!                        as it was made, each made a folder's own name
 //! machines/              this machine's key and its pairings with others, which the daemon's pairing keeps
 //! projects.json          the projects, the folders the user added, which the daemon's projects keep
 //! accounts.json          the user's accounts with the providers, with the values of their variables and their API
