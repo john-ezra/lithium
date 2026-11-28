@@ -239,6 +239,17 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
+                    ClientMessage::Content { sha256 } => {
+                        let (content, outbox) = (daemon.content(sha256), outbox.clone());
+                        reading.spawn(async move {
+                            let answer = match content.await {
+                                Ok(text) => DaemonMessage::Content { sha256, text },
+                                Err(reason) => DaemonMessage::NoContent { sha256, reason },
+                            };
+                            let _ = outbox.send(answer).await;
+                        });
+                        continue;
+                    }
                     ClientMessage::Diff { thread: id, request } => {
                         if let Some(earlier) = asked.take() {
                             earlier.abort();

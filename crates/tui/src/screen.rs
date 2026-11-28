@@ -28,7 +28,8 @@ use crate::recall::{self, Direction};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState,
+    ClientMessage, ContentHash, DaemonMessage, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent, ThreadId,
+    ThreadState,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::{EditorQuery, WrapMode};
@@ -229,6 +230,8 @@ pub fn build(
                 }
                 DaemonMessage::Diff { request, diff, .. } => screen.answered(app, *request, Ok(diff)),
                 DaemonMessage::NoDiff { request, reason, .. } => screen.answered(app, *request, Err(reason)),
+                DaemonMessage::Content { sha256, text } => screen.took_content(app, *sha256, Ok(text)),
+                DaemonMessage::NoContent { sha256, reason } => screen.took_content(app, *sha256, Err(reason)),
                 DaemonMessage::Unlisted { thread } => {
                     screen.list.remove(*thread);
                     screen.list_changed(app);
@@ -761,8 +764,10 @@ impl Screen {
         match did {
             Key::Passed => recalled,
             Key::Taken => true,
-            Key::Sends(message) => {
-                (self.send)(message);
+            Key::Sends(messages) => {
+                for message in messages {
+                    (self.send)(message);
+                }
                 true
             }
         }
@@ -841,6 +846,13 @@ impl Screen {
             }
         };
         let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
+        let (calls, among_calls) = match &self.shown {
+            Shown::Thread(conversation) => {
+                let conversation = conversation.borrow();
+                (conversation.has_calls(), conversation.chooses_calls())
+            }
+            Shown::New(_) => (false, false),
+        };
         let status = match &self.disconnected {
             Some(disconnected) => down_word(disconnected).to_owned(),
             None if terminal => format!("{state} · terminal open"),
@@ -884,10 +896,14 @@ impl Screen {
             choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
             Some("ctrl+c quit"),
             views.then_some("ctrl+] terminal"),
+            calls.then_some("ctrl+x calls"),
             (!naming).then_some("shift+enter new line"),
             scrolls.then_some("pgup pgdn scroll"),
         ];
-        let hints: Vec<&str> = hints.into_iter().flatten().collect();
+        let hints: Vec<&str> = match among_calls {
+            true => vec!["↑↓ call", "enter open or close", "esc back", "ctrl+c quit"],
+            false => hints.into_iter().flatten().collect(),
+        };
         // The border's two corners, and a stretch of it on each side of the title.
         self.message_box.bottom_title(fitted(app, &hints, width.saturating_sub(4)));
         let others = match self.disconnected {
@@ -1466,6 +1482,15 @@ impl Screen {
     fn answered(&mut self, app: &App, request: u64, said: Result<&nullcode_protocol::Diff, &String>) {
         if self.changes.answered(app, request, said.map_err(String::as_str)) && self.over == Some(Over::Changes) {
             self.draw_over(app);
+        }
+    }
+
+    /// Takes the whole of the content kept by `sha256`, or why it cannot be read, as the daemon answered, which the
+    /// conversation shown asked for if it shows it.
+    fn took_content(&mut self, app: &App, sha256: ContentHash, content: Result<&String, &String>) {
+        if let Shown::Thread(conversation) = &self.shown {
+            let content = content.map(String::as_str).map_err(String::as_str);
+            conversation.borrow_mut().took_content(app, sha256, content);
         }
     }
 
