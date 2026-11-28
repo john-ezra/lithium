@@ -2,6 +2,7 @@ use crate::account::Account;
 use crate::agent::{Agent, Constructor};
 use crate::git::Git;
 use crate::head::Heads;
+use crate::machines::Machines;
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
@@ -57,6 +58,7 @@ pub(crate) struct Daemon {
     store: Store,
     git: Git,
     terminals: Terminals,
+    pub(crate) machines: Arc<Machines>,
     /// Held while a thread joins it and while the list is taken, so that a client that asks for the list is told
     /// of every thread, as it stands or as it joins.
     threads: Mutex<HashMap<ThreadId, Served>>,
@@ -188,6 +190,7 @@ impl Daemon {
         })?;
         Ok(Self {
             agents,
+            machines: Arc::new(Machines::new(store.machines().to_owned())),
             store,
             git,
             terminals,

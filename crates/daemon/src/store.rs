@@ -8,6 +8,7 @@
 //! worktrees/<repository>/<branch>
 //!                        each Git worktree the daemon made for a thread, by its repository's name and its branch's,
 //!                        each made a folder's own name
+//! machines/              this machine's key and its pairings with others, which the daemon's pairing keeps
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
@@ -77,6 +78,7 @@ pub struct Store(Arc<Inner>);
 struct Inner {
     threads: PathBuf,
     worktrees: PathBuf,
+    machines: PathBuf,
     content: Content,
     next_thread: AtomicU64,
     /// Where the highest id given is written, and the highest written there, held while it is written.
@@ -248,6 +250,7 @@ impl Store {
         let threads = private_directory(directory, "threads")?;
         let content = private_directory(directory, "content")?;
         let worktrees = private_directory(directory, "worktrees")?;
+        let machines = private_directory(directory, "machines")?;
         let last_thread = directory.join("last-thread");
         // What a daemon that died as it wrote `last-thread` left.
         let _ = std::fs::remove_file(incoming(&last_thread));
@@ -258,6 +261,7 @@ impl Store {
         Ok(Self(Arc::new(Inner {
             threads,
             worktrees,
+            machines,
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -305,6 +309,11 @@ impl Store {
             eprintln!("nullcoded: cannot remove the stored content no thread refers to: {error}");
         }
         Ok(())
+    }
+
+    /// Where the daemon keeps this machine's key and its pairings.
+    pub(crate) fn machines(&self) -> &Path {
+        &self.0.machines
     }
 
     /// Where the daemon makes the worktrees it makes for threads.
@@ -463,18 +472,7 @@ impl Store {
         if last <= *written {
             return Ok(());
         }
-        let incoming = incoming(path);
-        let write = || {
-            let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&incoming)?;
-            file.write_all(format!("{last}\n").as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&incoming, path)?;
-            sync_directory(path.parent().expect("the file is in the state directory"))
-        };
-        if let Err(error) = write() {
-            let _ = std::fs::remove_file(&incoming);
-            return Err(error);
-        }
+        replace(path, format!("{last}\n").as_bytes())?;
         *written = last;
         Ok(())
     }
@@ -496,9 +494,34 @@ impl Store {
     }
 }
 
-/// Where `last-thread`, at `path`, is written before it is renamed into place.
+/// Where a file at `path` is written before it is renamed into place.
 fn incoming(path: &Path) -> PathBuf {
     path.with_extension("incoming")
+}
+
+/// Puts `bytes` at `path` in place of whatever is there, so that `path` never names less than all of them, even across
+/// a power cut: they are written to a file beside it, made private to the user, synced, and renamed over `path`, and
+/// then the directory is synced. What a failure leaves of that file is removed.
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let incoming = incoming(path);
+    let write = || {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&incoming)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&incoming, path)?;
+        sync_directory(path.parent().expect("a file replaced is in a directory"))
+    };
+    let written = write();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&incoming);
+    }
+    written
 }
 
 /// The id `last-thread`, at `path`, says was the highest given, or 0 if it is not there. Any other it cannot read an
