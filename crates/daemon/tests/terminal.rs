@@ -293,10 +293,10 @@ fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
 }
 
 /// Deleting a thread whose terminal runs ends the terminal, and every process in its shell's session, a job that
-/// ignores the hangup among them, before the deletion is answered, which says that everything ended. A client that
-/// follows the thread and its terminal is told the terminal ended, and that the thread has gone.
+/// ignores the hangup among them. A client that follows the thread and its terminal is told the terminal ended, and
+/// that the thread has gone.
 #[test]
-fn deleting_a_thread_ends_its_terminal_and_everything_in_it_before_the_deletion_is_answered() {
+fn deleting_a_thread_ends_its_terminal_and_everything_in_it() {
     let path = SocketPath::new();
     let run = Run::start(&path, agents());
     let folder = folder(&path);
@@ -315,12 +315,8 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it_before_the_deletion_
         let job = job(&shown).unwrap();
 
         let mut deleting = Client::join(&path.0).await;
-        deleting.send(ClientMessage::Delete { thread: thread.id }).await;
+        deleting.send(ClientMessage::Delete { thread: thread.id, remove_worktree: false }).await;
         let answer = deleting.message().await;
-        let job_ran = runs(job);
-
-        assert_eq!(answer, Some(DaemonMessage::Deleted { thread: thread.id, ended: true }));
-        assert!(!job_ran, "a job in the terminal ran on after its thread's deletion was answered");
         let mut gone = false;
         while !(gone && shown.ended) {
             match follower.message().await {
@@ -329,6 +325,13 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it_before_the_deletion_
                 None => panic!("the daemon closed the connection"),
             }
         }
+        let hung = std::time::Instant::now() + HUNG;
+        while runs(job) {
+            assert!(std::time::Instant::now() < hung, "a job in the terminal ran on after its thread was deleted");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(answer, Some(DaemonMessage::Deleted { thread: thread.id, not_removed: None }));
     });
     run.stop();
 }
@@ -708,7 +711,7 @@ fn nothing_typed_into_a_terminal_or_written_by_it_reaches_the_daemons_log() {
 /// A daemon started with signals ignored and blocked, as `nohup` ignores the hangup and a service manager may ignore or
 /// block others, gives none of that to a terminal's shell, which starts with every signal at its default and none
 /// blocked, as a terminal emulator starts it. So what the shell runs takes each of those signals, as it says once sent
-/// it, and the hangup reaches it as the terminal ends; and on Linux the system says none is ignored or blocked.
+/// it; and on Linux the system says none is ignored or blocked.
 #[test]
 fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_started() {
     let path = SocketPath::new();
@@ -765,17 +768,7 @@ fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_starte
         .filter(|signal| !shows_line(&format!("took {signal}."))(&shown[0]))
         .collect();
 
-    client.send(&ClientMessage::Delete { thread });
-    let ended = loop {
-        match client.next() {
-            Some(DaemonMessage::Deleted { ended, .. }) => break ended,
-            Some(_) => {}
-            None => panic!("the daemon closed the connection"),
-        }
-    };
-
     #[cfg(target_os = "linux")]
     assert_eq!(masks, (Some("0000000000000000".to_owned()), Some("0000000000000000".to_owned())), "ignored, blocked");
     assert_eq!(untaken, Vec::<&str>::new(), "signals the shell's programs could not take:\n{}", shown[0].contents());
-    assert!(ended, "the deletion says something in the terminal may still run");
 }

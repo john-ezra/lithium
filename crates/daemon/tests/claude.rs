@@ -826,10 +826,10 @@ fn running_in(group: libc::pid_t) -> Vec<String> {
         .collect()
 }
 
-/// A conversation deleted is answered only once nothing of it runs: its adapter, which here will not end when
-/// asked, and what the adapter started have ended by the time the daemon says the thread is deleted.
+/// A conversation deleted leaves nothing of it running: its adapter, which here will not end when asked, and what the
+/// adapter started end.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_thread_deleted_as_its_adapter_runs_is_answered_only_once_the_adapter_and_what_it_started_have_ended() {
+async fn a_thread_deleted_as_its_adapter_runs_ends_the_adapter_and_what_it_started() {
     let path = SocketPath::new();
     let launches: PathBuf = path.0.with_file_name("launches");
     start_daemon(&path, stand_in(&launches, "ignores"));
@@ -840,7 +840,7 @@ async fn a_thread_deleted_as_its_adapter_runs_is_answered_only_once_the_adapter_
     client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Partial")).await;
     let started = started_by(&launches);
 
-    client.send(ClientMessage::Delete { thread: thread.id }).await;
+    client.send(ClientMessage::Delete { thread: thread.id, remove_worktree: false }).await;
     loop {
         match client.message().await {
             Some(DaemonMessage::Deleted { .. }) => break,
@@ -850,8 +850,7 @@ async fn a_thread_deleted_as_its_adapter_runs_is_answered_only_once_the_adapter_
         }
     }
 
-    let running = running_in(started.group);
-    assert!(running.is_empty(), "deleted while these of its adapter's group still ran: {running:?}");
+    assert!(emptied(started.group).await, "these of its adapter's group ran on: {:?}", running_in(started.group));
 }
 
 /// An adapter that stops by itself is gone, and so is whatever it left running.

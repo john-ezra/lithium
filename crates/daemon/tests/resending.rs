@@ -281,7 +281,7 @@ async fn a_start_refused_or_whose_thread_was_deleted_is_carried_out_afresh_when_
     client.send(start(&later, send_id)).await;
     let started = opened(&mut client).await;
     let mut other = Client::join(&path.0).await;
-    other.send(ClientMessage::Delete { thread: started.as_ref().unwrap().id }).await;
+    other.send(ClientMessage::Delete { thread: started.as_ref().unwrap().id, remove_worktree: false }).await;
     assert!(matches!(other.message().await, Some(DaemonMessage::Deleted { .. })));
     other.send(start(&later, send_id)).await;
     let after_deleting = opened(&mut other).await;
