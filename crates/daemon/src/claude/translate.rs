@@ -789,6 +789,8 @@ impl Translator {
                     self.unshown.insert(id, input.summary(name));
                     continue;
                 }
+                // Its plan shows as Claude proposes it, and the call, which is always denied, is no failure.
+                ContentBlock::ToolUse { name, .. } if name == PLAN_EXIT_TOOL => continue,
                 ContentBlock::ToolUse { id, name, input } => {
                     let key = self.keys.next();
                     self.tools.insert(id, key);

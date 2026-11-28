@@ -339,6 +339,21 @@ impl Kept {
         Self { adapter, on, said: None, calls: 0, held: VecDeque::new(), notified: Vec::new(), background: false }
     }
 
+    /// Whether its adapter still runs and has not reported its own failure in what it has written and is yet to be
+    /// read, having taken from that whether Claude runs work in the background.
+    async fn caught_up(&mut self) -> bool {
+        let Some(written) = self.adapter.written().await else { return false };
+        for line in written {
+            if translate::reports_failure(line) {
+                return false;
+            }
+            if let Between::Background(works) = translate::between(line) {
+                self.background = works;
+            }
+        }
+        true
+    }
+
     /// Whether it may run a turn on `on`: a permission mode is taken only as a query starts, so it must have started in
     /// the mode, and not have gone into plan mode by itself since, as Claude does where its leaving plan is denied.
     fn runs(&self, on: &On) -> bool {
@@ -554,7 +569,7 @@ impl ClaudeAgent {
     async fn deliver(&mut self, turn: &mut Turn, message: &Value) -> Result<(Kept, bool), TurnFailed> {
         let on = On::of(turn.selection());
         if let Some(mut kept) = self.kept.take()
-            && kept.adapter.written().await.is_some_and(|mut lines| !lines.any(translate::reports_failure))
+            && kept.caught_up().await
         {
             // Replacing the program would end what it runs in the background.
             if !kept.runs(&on) && kept.background {

@@ -109,7 +109,7 @@ pub fn build(
             following.insert(thread.id);
             Shown::Thread(Conversation::new(app, *thread, true))
         }
-        Start::New { agent, folder } => Shown::New(New { agent, folder, stage: Stage::Typing }),
+        Start::New { agent, folder } => Shown::New(New::typing(agent, folder)),
     };
     if let Shown::Thread(conversation) = &shown {
         body.add(&conversation.borrow().view);
@@ -124,7 +124,6 @@ pub fn build(
         wanted: None,
         drafts: HashMap::new(),
         chosen: HashMap::new(),
-        new_choice: None,
         notes: Vec::new(),
         kept: Vec::new(),
         first_agent: None,
@@ -303,7 +302,7 @@ pub fn build(
             // What is sent and not taken, the connection having ended, is sent again on the next, as is what the
             // daemon has yet to show it took.
             let sent = match &mut screen.shown {
-                Shown::New(New { agent, folder, stage }) => Starting::new(worktree, text).map(|starting| {
+                Shown::New(New { agent, folder, stage, .. }) => Starting::new(worktree, text).map(|starting| {
                     if (screen.send)(starting.message(agent, folder)) {
                         screen.opening.push_back(Opening::Start);
                     }
@@ -364,6 +363,15 @@ struct New {
     agent: Option<String>,
     folder: String,
     stage: Stage,
+    /// What the user chose for it to run on, which goes with it, and which its first message carries.
+    choice: Option<Box<Selection>>,
+}
+
+impl New {
+    /// The thread yet to start on `agent` in `folder`, its first message being typed, with nothing chosen for it.
+    fn typing(agent: Option<String>, folder: String) -> Self {
+        Self { agent, folder, stage: Stage::Typing, choice: None }
+    }
 }
 
 /// How far a new thread has come.
@@ -398,12 +406,6 @@ impl Starting {
         let (agent, folder, worktree) = (agent.clone(), folder.to_owned(), self.worktree.clone());
         ClientMessage::Start { agent, folder, worktree, send_id: self.start }
     }
-}
-
-/// What the user chose in the chooser for a thread to run on, and whether a message has carried it since.
-struct Picked {
-    selection: Selection,
-    sent: bool,
 }
 
 /// A message handed to the link for a thread, named as it was sent, which the daemon has yet to show it took. Any
@@ -594,10 +596,8 @@ struct Screen {
     /// What was typed in the message box of each thread followed and not shown, and not sent.
     drafts: HashMap<ThreadId, Draft>,
     /// What the user chose in the chooser for each thread to run on, which each message sent from the thread's page
-    /// then carries.
-    chosen: HashMap<ThreadId, Picked>,
-    /// What the user chose for the new thread shown to run on, which its first message carries.
-    new_choice: Option<Selection>,
+    /// carries until the daemon takes one that carried it. A message sent with none runs on what the thread holds.
+    chosen: HashMap<ThreadId, Selection>,
     /// What the page shown says, under the bar, of what is in its box, besides why each message back in it is: what
     /// was put in it, or why nothing was sent. They stay until a message is sent from it.
     notes: Vec<String>,
@@ -849,7 +849,7 @@ impl Screen {
                     (thread.title().into_owned(), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 (title, folder, branch, agent, state, conversation.interrupts(), conversation.enter_allows())
             }
-            Shown::New(New { agent, folder, stage }) => {
+            Shown::New(New { agent, folder, stage, .. }) => {
                 let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
                 let agent = agent.as_ref().or(self.first_agent.as_ref()).cloned().unwrap_or_default();
                 (String::new(), folder.clone(), String::new(), agent, state, false, false)
@@ -937,8 +937,8 @@ impl Screen {
     /// What the session row would say now of the thread shown, if a thread is, in a terminal `width` columns wide.
     fn session_says(&self, app: &App, width: usize) -> Option<SessionSaid> {
         let shown = |part: Option<&str>| part.map(|part| cut_end(app, &one_line(app, part), SETTING_MOST));
-        // A thread whose agent takes the user's choice shows a choice no message has carried yet, and else what it
-        // runs on, with the model the program says it runs on where none is chosen.
+        // A thread whose agent takes the user's choice shows what a message sent now would run on, with the model the
+        // program says it runs on where none is chosen.
         let chosen = |Selection { model, mode, plan }: Selection, reported: Option<&str>| {
             let mode = chooser::mode_name(mode);
             let mode = if plan { format!("{mode} · {}", chooser::PLAN) } else { mode.to_owned() };
@@ -948,8 +948,7 @@ impl Screen {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let unsent = self.choice().filter(|(_, unsent)| *unsent).map(|(selection, _)| selection);
-                let (model, mode) = match unsent.or_else(|| thread.selection.clone()) {
+                let (model, mode) = match self.selection() {
                     Some(selection) => chosen(selection, thread.settings.model.as_deref()),
                     None => {
                         let (model, mode) = (thread.settings.model.as_deref(), thread.settings.mode.as_deref());
@@ -1116,7 +1115,6 @@ impl Screen {
             }
             Shown::New(_) => {
                 self.choice.reset();
-                self.new_choice = None;
                 None
             }
         };
@@ -1201,9 +1199,12 @@ impl Screen {
     fn chooser_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         match self.chooser.key(app, key) {
             Some(Chose::Took(selection)) => {
-                match self.shown_id() {
-                    Some(thread) => drop(self.chosen.insert(thread, Picked { selection, sent: false })),
-                    None => self.new_choice = Some(selection),
+                match &mut self.shown {
+                    Shown::Thread(conversation) => {
+                        let thread = conversation.borrow().thread().id;
+                        self.chosen.insert(thread, selection);
+                    }
+                    Shown::New(new) => new.choice = Some(Box::new(selection)),
                 }
                 self.reveal(app);
             }
@@ -1213,38 +1214,23 @@ impl Screen {
         true
     }
 
-    /// What the thread shown is to run on, as the user chose it here, or else as the daemon holds it, if its agent
-    /// takes the user's choice; and whether that is a choice no message has carried yet.
-    fn choice(&self) -> Option<(Selection, bool)> {
+    /// What a message sent now from the page shown would run on, if the thread's agent takes the user's choice: what
+    /// the user chose here, or else what the last message waiting was sent to run on, or else what the thread holds,
+    /// as the daemon hands each its turn in order.
+    fn selection(&self) -> Option<Selection> {
         match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let held = thread.selection.clone()?;
-                Some(match self.chosen.get(&thread.id) {
-                    Some(Picked { selection, sent }) => (selection.clone(), !sent),
-                    None => (held, false),
-                })
+                let waiting = thread.waiting.iter().rev().find_map(|waiting| waiting.selection.as_ref());
+                let held = thread.selection.as_ref()?;
+                Some(self.chosen.get(&thread.id).or(waiting).unwrap_or(held).clone())
             }
-            Shown::New(New { agent, .. }) => {
+            Shown::New(New { agent, choice, .. }) => {
                 let agent = agent.as_ref().or(self.first_agent.as_ref())?;
-                let chosen = self.new_choice.clone();
-                self.choosing.contains(agent).then(|| (chosen.clone().unwrap_or_default(), chosen.is_some()))
+                self.choosing.contains(agent).then(|| choice.as_deref().cloned().unwrap_or_default())
             }
         }
-    }
-
-    /// What the thread shown is to run on, if its agent takes the user's choice, as [`Self::choice`] says.
-    fn selection(&self) -> Option<Selection> {
-        self.choice().map(|(selection, _)| selection)
-    }
-
-    /// What a message sent now from the page of the thread `id` is to run on, if the user chose it here, which from
-    /// then the message has carried.
-    fn sent_choice(&mut self, id: ThreadId) -> Option<Selection> {
-        let picked = self.chosen.get_mut(&id)?;
-        picked.sent = true;
-        Some(picked.selection.clone())
     }
 
     /// Shows the terminal of the thread shown in the page's place, or in the place of the view that shows there,
@@ -1341,7 +1327,7 @@ impl Screen {
         match self.list.key(app, key, (&folder, agent.as_deref())) {
             Some(Chosen::Open(id)) => self.open(app, id),
             Some(Chosen::New { agent, folder }) => {
-                self.show_page(app, Shown::New(New { agent, folder, stage: Stage::Typing }));
+                self.show_page(app, Shown::New(New::typing(agent, folder)));
             }
             Some(Chosen::Back) => self.reveal(app),
             Some(Chosen::Ask(id)) => {
@@ -1445,16 +1431,17 @@ impl Screen {
                 self.choice.reset();
                 let conversation = Conversation::new(app, thread, true);
                 self.body.add(&conversation.borrow().view);
-                let Starting { first, first_id, .. } = match self.replace_shown(app, Shown::Thread(conversation)) {
-                    Shown::New(New { stage: Stage::Starting(starting), .. }) => starting,
-                    _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
-                };
+                let (Starting { first, first_id, .. }, choice) =
+                    match self.replace_shown(app, Shown::Thread(conversation)) {
+                        Shown::New(New { stage: Stage::Starting(starting), choice, .. }) => (starting, choice),
+                        _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
+                    };
                 self.reveal(app);
                 // A choice made for the new thread is the thread's now, and its first message carries it.
-                if let Some(selection) = self.new_choice.take() {
-                    self.chosen.insert(id, Picked { selection, sent: false });
+                if let Some(selection) = choice {
+                    self.chosen.insert(id, *selection);
                 }
-                let selection = self.sent_choice(id);
+                let selection = self.chosen.get(&id).cloned();
                 let (text, send_id) = (first.clone(), first_id);
                 let handed =
                     (self.send)(ClientMessage::Send { thread: id, text, send_id, selection: selection.clone() });
@@ -1612,16 +1599,22 @@ impl Screen {
             return;
         }
         let rest = self.split_box(Some(id));
-        let (mut out_of_box, mut changed) = (false, false);
+        let (mut out_of_box, mut changed, mut carried) = (false, false, false);
+        let chosen = self.chosen.get(&id);
         let submitted = self.submitted.entry(id).or_default();
         submitted.retain(|submitted| {
             let taken = holds(submitted.send_id);
             if taken {
                 out_of_box |= matches!(submitted.way, Way::Back(_));
                 changed |= submitted.way == Way::Changed;
+                carried |= chosen.is_some() && submitted.selection.as_ref() == chosen;
             }
             !taken
         });
+        // The daemon has what was chosen with a message it took, which from then is what the thread runs on.
+        if carried {
+            self.chosen.remove(&id);
+        }
         if out_of_box {
             self.fill_box(Some(id), Vec::new(), &rest);
             self.tell(id, DELIVERED_AFTER_ALL);
@@ -1644,7 +1637,7 @@ impl Screen {
             true => None,
             false => Some((SendId::new()?, rest.to_owned())),
         };
-        let selection = self.sent_choice(id);
+        let selection = self.chosen.get(&id).cloned();
         let send = &mut self.send;
         let submitted = self.submitted.entry(id).or_default();
         for back in submitted.iter_mut().filter(|submitted| matches!(submitted.way, Way::Back(_))) {
@@ -1780,6 +1773,7 @@ impl Screen {
     /// took is kept by the screen, saying whose it was, until the user puts it in a box. If it shows, its page becomes
     /// a new thread where it worked.
     fn let_go(&mut self, app: &App, id: ThreadId, why: String) {
+        self.chosen.remove(&id);
         // What is back in the box, or was, is in what the box holds.
         let sent = self.submitted.remove(&id).into_iter().flatten();
         let mut texts: Vec<String> =
@@ -1790,7 +1784,7 @@ impl Screen {
                 texts.push(self.message.text());
                 self.body.clear();
                 let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
-                self.replace_shown(app, Shown::New(New { agent, folder, stage: Stage::Typing }));
+                self.replace_shown(app, Shown::New(New::typing(agent, folder)));
                 self.empty_box();
                 self.notes =
                     vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
@@ -1900,7 +1894,7 @@ impl Screen {
             self.opening.push_back(Opening::Again(id));
             (self.send)(ClientMessage::Open { thread: id });
         }
-        if let Shown::New(New { agent, folder, stage: Stage::Starting(starting) }) = &self.shown
+        if let Shown::New(New { agent, folder, stage: Stage::Starting(starting), .. }) = &self.shown
             && (self.send)(starting.message(agent, folder))
         {
             self.opening.push_back(Opening::Start);
