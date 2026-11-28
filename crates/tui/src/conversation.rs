@@ -6,7 +6,8 @@
 use crate::fit::{columns, cut_end, least, one_line, printable, wrapped, wrapped_within};
 use crate::page;
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Question, Reply, Thread, ThreadEvent,
+    Answer, Attachment, ClientMessage, Item, ItemId, ItemKind, ItemState, Question, Reply, Task, TaskStatus, Thread,
+    ThreadEvent,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -55,6 +56,8 @@ pub struct Conversation {
     items: HashMap<ItemId, Shown>,
     /// How many of the thread's items have been given a way to show, which they are in order.
     drawn: usize,
+    /// The card of each task the thread delegated, by the task's number, under the item it started after.
+    cards: HashMap<u32, Card>,
     /// Under the conversation, shown only while a message waits.
     waiting: View,
     /// The messages that wait, oldest first, by their ids, each with the widget that shows it.
@@ -98,6 +101,7 @@ impl Conversation {
                 column,
                 items: HashMap::new(),
                 drawn: 0,
+                cards: HashMap::new(),
                 waiting,
                 waiting_messages: Vec::new(),
                 scroll: scroll.clone(),
@@ -242,6 +246,7 @@ impl Conversation {
         self.width = app.size().0;
         self.column.clear();
         self.items.clear();
+        self.cards.clear();
         self.drawn = 0;
         self.waiting.clear();
         self.waiting_messages.clear();
@@ -255,6 +260,9 @@ impl Conversation {
         self.add_new(app);
         if let Some(item) = changed_by(event) {
             self.draw(app, item);
+        }
+        if let ThreadEvent::TaskEnded { task, .. } = event {
+            self.draw_card(app, *task);
         }
         self.follow_asking(app);
     }
@@ -272,9 +280,10 @@ impl Conversation {
         });
         let muted = self.theme.muted;
         for message in &waiting[self.waiting_messages.len()..] {
+            let text = wake_line(app, &self.thread, message.id).unwrap_or_else(|| message.text.clone());
             let column = View::new(app)
                 .column()
-                .child(&Text::new(app, message.text.as_str()).fg(muted))
+                .child(&Text::new(app, text).fg(muted))
                 .child(&Text::new(app, "waiting").fg(muted).italic());
             let view = quote(app, muted, &column);
             self.waiting.add(&view);
@@ -286,7 +295,46 @@ impl Conversation {
             self.items.insert(id, shown);
             self.drawn += 1;
             self.draw(app, id);
+            self.add_cards(app, Some(id));
         }
+        self.add_cards(app, None);
+    }
+
+    /// Shows the card of each task the thread delegated after the item `after` that has none yet, or, with `None`, of
+    /// every task that has none yet, at the conversation's end.
+    fn add_cards(&mut self, app: &App, after: Option<ItemId>) {
+        let new = |task: &&Task| !self.cards.contains_key(&task.id) && (after.is_none() || task.after == after);
+        let tasks: Vec<u32> = self.thread.tasks.iter().filter(new).map(|task| task.id).collect();
+        for task in tasks {
+            let (heading, result) = (Text::new(app, ""), Text::new(app, "").fg(self.theme.muted));
+            let inside = View::new(app).column().child(&heading).child(&result);
+            self.column.add(&View::new(app).column().child(&quote(app, self.theme.muted, &inside)));
+            self.cards.insert(task, Card { heading, result });
+            self.draw_card(app, task);
+        }
+    }
+
+    /// Draws the card of the task `id` as the thread now has it: where it stands, what it is, what it runs on, and
+    /// once it has ended, the opening of what it came to.
+    fn draw_card(&self, app: &App, id: u32) {
+        let (Some(card), Some(task)) = (self.cards.get(&id), self.thread.task(id)) else { return };
+        let state = task.ended.as_ref().map_or("running", |ended| outcome(ended.status));
+        let on = match &task.selection {
+            Some(selection) => selection.model.as_ref().map_or("its default model", |model| model.name.as_str()),
+            None => "its own defaults",
+        };
+        let lines = [
+            format!("Delegated task · {state}"),
+            one_line(app, &task.title),
+            format!("{} · {}", one_line(app, &task.agent), one_line(app, on)),
+        ];
+        card.heading.set_text(lines.join("\n"));
+        let result = task.ended.as_ref().map(|ended| match &ended.result {
+            Attachment::Inline { text, .. } => printable(text),
+            Attachment::Stored { preview, .. } => preview.as_deref().map(printable).unwrap_or_default(),
+        });
+        let opening: Vec<&str> = result.iter().flat_map(|result| result.lines()).take(RESULT_LINES).collect();
+        card.result.set_text(opening.join("\n")).visible(!opening.is_empty());
     }
 
     /// The way to show `item`, which joins the end of the conversation.
@@ -299,6 +347,11 @@ impl Conversation {
         }
         let column = View::new(app).column();
         let body = match item.kind {
+            ItemKind::UserMessage if self.thread.woken_by(item.id).next().is_some() => {
+                let words = Text::new(app, "").fg(theme.muted);
+                column.add(&quote(app, theme.muted, &words));
+                Body::Wake(words)
+            }
             ItemKind::UserMessage => {
                 let typed = Text::new(app, "");
                 column.add(&quote(app, theme.accent, &typed));
@@ -379,6 +432,9 @@ impl Conversation {
             Body::Note(text) => {
                 text.set_text(printable(&item.text));
             }
+            Body::Wake(text) => {
+                text.set_text(wake_line(app, thread, item.id).unwrap_or_default());
+            }
             Body::Failure(text) => {
                 text.set_text(format!("Turn failed: {}", printable(&item.text)));
             }
@@ -394,7 +450,7 @@ impl Conversation {
                 draw_rows(body, app, room, item, open_request_about(thread, id), asking, theme);
             }
         }
-        if let Body::Plain(_) | Body::Note(_) | Body::Failure(_) | Body::Markdown(..) = body {
+        if let Body::Plain(_) | Body::Note(_) | Body::Wake(_) | Body::Failure(_) | Body::Markdown(..) = body {
             for attachment in &item.attachments[*attached..] {
                 column.add(&Text::new(app, attachment_text(attachment)).fg(theme.muted));
             }
@@ -674,7 +730,7 @@ fn draw_rows(
             line.border_color(if asks { theme.warning } else { theme.muted });
             rows.set_text(questions_shown(app, room.saturating_sub(QUOTED), item, asks, theme));
         }
-        Body::Plain(_) | Body::Note(_) | Body::Failure(_) | Body::Markdown(..) => {}
+        Body::Plain(_) | Body::Note(_) | Body::Wake(_) | Body::Failure(_) | Body::Markdown(..) => {}
     }
 }
 
@@ -943,11 +999,19 @@ enum Shown {
 enum Body {
     Plain(Text),
     Note(Text),
+    /// The daemon's message telling the agent what delegated tasks came to, shown as which they were.
+    Wake(Text),
     Failure(Text),
     Markdown(Markdown, usize),
     Tool(Lines),
-    Request { line: View, lines: Lines },
-    Question { line: View, rows: Text },
+    Request {
+        line: View,
+        lines: Lines,
+    },
+    Question {
+        line: View,
+        rows: Text,
+    },
 }
 
 impl Body {
@@ -959,10 +1023,50 @@ impl Body {
             Body::Markdown(..) => !item.text.trim().is_empty() || !item.attachments.is_empty(),
             Body::Plain(_)
             | Body::Note(_)
+            | Body::Wake(_)
             | Body::Failure(_)
             | Body::Tool(_)
             | Body::Request { .. }
             | Body::Question { .. } => true,
+        }
+    }
+}
+
+/// A delegated task's card: where it stands, what it is, and what it runs on, and under that the opening of what it
+/// came to.
+struct Card {
+    heading: Text,
+    result: Text,
+}
+
+/// How many lines of a delegated task's result its card shows.
+const RESULT_LINES: usize = 3;
+
+/// How a task that ended as `status` is said to have ended.
+fn outcome(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Completed => "finished",
+        TaskStatus::Failed => "failed",
+        TaskStatus::Cancelled | TaskStatus::Interrupted => "stopped",
+    }
+}
+
+/// What the daemon's message `message` in `thread` shows as, if it is the one telling its agent of ended tasks: the
+/// task's title and how it ended, or how many ended and theirs.
+fn wake_line(app: &App, thread: &Thread, message: ItemId) -> Option<String> {
+    let tasks: Vec<&Task> = thread.woken_by(message).collect();
+    let statuses = || tasks.iter().filter_map(|task| task.ended.as_ref().map(|ended| ended.status));
+    let verb = match () {
+        () if statuses().any(|status| status == TaskStatus::Failed) => "failed",
+        () if statuses().any(|status| outcome(status) == "stopped") => "stopped",
+        () => "finished",
+    };
+    match &tasks[..] {
+        [] => None,
+        [task] => Some(format!("Delegated task \"{}\" {verb}", one_line(app, &task.title))),
+        tasks => {
+            let titles: Vec<String> = tasks.iter().map(|task| one_line(app, &task.title)).collect();
+            Some(format!("{} delegated tasks {verb}: {}", tasks.len(), titles.join(", ")))
         }
     }
 }
@@ -1327,6 +1431,46 @@ mod tests {
         assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");
         assert!(keys(&frame).contains("esc interrupt"), "no interrupt is offered:\n{frame}");
         assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
+    }
+
+    /// A delegated task shows as a card under the item it started after, ahead of what came later, saying it runs,
+    /// and is drawn again in place once it ends, with the opening of its result; the daemon's message telling the
+    /// agent of it shows as which task ended, never as the words given the agent.
+    #[test]
+    fn a_delegated_task_shows_as_a_card_where_it_started_that_says_how_it_ended_and_its_wake_names_it() {
+        let (app, _) = screen();
+        let task = nullcode_protocol::Task {
+            id: 1,
+            child: nullcode_protocol::ThreadId(7),
+            title: "Review the diff".to_owned(),
+            agent: "test".to_owned(),
+            selection: None,
+            request: None,
+            after: Some(ItemId(1)),
+            ended: None,
+            delivered: None,
+        };
+        app.proxy().send(event(ThreadEvent::TaskStarted { task: Box::new(task) })).unwrap();
+        app.proxy().send(started(3, ItemKind::AssistantText, "Asked a reviewer.")).unwrap();
+        let running = settled(&app);
+        let result = inline("First line\nSecond line\nThird line\nFourth line");
+        let wake = "Delegated task 1 (Review the diff) in child thread 7 [completed]:\nFirst line";
+        for message in [
+            event(ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Completed, result }),
+            event(ThreadEvent::WakeWaiting { item: ItemId(4), text: wake.to_owned(), tasks: vec![1] }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        let ended = settled(&app);
+
+        let card = ["Earlier answer", "Delegated task · running", "Review the diff", "test · its own defaults"];
+        assert!(in_order(&running, &[&card[..], &["Asked a reviewer."]].concat()), "{running}");
+        let card =
+            ["Earlier answer", "Delegated task · finished", "Review the diff", "Third line", "Asked a reviewer."];
+        assert!(in_order(&ended, &card), "{ended}");
+        assert!(!ended.contains("Fourth line") && !ended.contains("running"), "{ended}");
+        assert!(ended.contains("Delegated task \"Review the diff\" finished"), "{ended}");
+        assert!(!ended.contains("in child thread"), "the wake shows as the words given the agent:\n{ended}");
     }
 
     /// Why the agent started a turn is its own words about a task, which may hold the terminal's codes, and shows
