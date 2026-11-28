@@ -1,7 +1,7 @@
 //! `nullcode-reach <nullcoded> <nullcode> <reach-claude> <reach-shell>` holds a conversation through the two
 //! programs, with `reach-shell` standing in for the user's shell in a thread's terminal, and, where the Agent SDK is
 //! installed, another with Claude through its adapter, with `reach-claude` standing in for `claude`, and fails if any
-//! program makes a system call, names a path, or reaches an address it is not allowed. It ends with 0 when everything
+//! program reaches what `crates/reach/src/allowed.rs` does not allow. It ends with 0 when everything
 //! was observed and allowed, 1 when something was not allowed or a conversation failed, 2 when nothing was observed,
 //! and 3 when everything the two programs reached was observed and allowed but Claude's adapter was not observed,
 //! since the SDK is not installed.
