@@ -324,8 +324,11 @@ impl Connection {
 fn mcp_server(tools: &Server) -> McpServer {
     let env = tools.env.iter().map(|(name, value)| EnvVariable::new(*name, value)).collect();
     let args = tools.args.iter().map(|arg| (*arg).to_owned()).collect();
-    McpServer::Stdio(McpServerStdio::new("nullcode", &tools.command).args(args).env(env))
+    McpServer::Stdio(McpServerStdio::new(TOOL_SERVER, &tools.command).args(args).env(env))
 }
+
+/// The name Antigravity knows the daemon's tool server by.
+const TOOL_SERVER: &str = "nullcode";
 
 /// The answer to a permission request that allows nothing, as the protocol answers one whose turn is cancelled.
 fn cancelled() -> RequestPermissionResponse {
@@ -597,7 +600,9 @@ impl AntigravityAgent {
                     };
                     taken = true;
                     turn.taken_up();
-                    if !interrupted && translate::allowed_unasked(turn.selection().mode, request.kind.as_deref()) {
+                    if !interrupted
+                        && translate::allowed_unasked(turn.selection().mode, request.kind.as_deref(), request.ours)
+                    {
                         connection.adapter.send(&rpc::reply(id, chosen(request.allow_once)));
                         continue;
                     }

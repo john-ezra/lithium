@@ -55,6 +55,11 @@ pub(super) struct Failure {
 /// Every tool the daemon serves, in the order they are listed.
 const TOOLS: &[Tool] = &[capabilities::TOOL, delegate::DELEGATE, delegate::STATUS];
 
+/// Whether the daemon serves a tool named `name`.
+pub(crate) fn serves(name: &str) -> bool {
+    TOOLS.iter().any(|tool| tool.name == name)
+}
+
 /// A request's id, as the protocol has them: a number or a string, never `null`.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]

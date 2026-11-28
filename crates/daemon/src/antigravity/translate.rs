@@ -65,6 +65,8 @@ pub(crate) struct Asked {
     pub call: Option<Key>,
     /// What kind of call it is, as Antigravity says, such as `read` or `execute`, if it says.
     pub kind: Option<String>,
+    /// Whether it is to call a tool of the daemon's own tool server.
+    pub ours: bool,
     /// The options that allow the call once and reject it once, by their ids, if Antigravity offers them.
     pub allow_once: Option<String>,
     pub reject_once: Option<String>,
@@ -240,8 +242,8 @@ impl Translator {
     /// The request the parameters of a `session/request_permission` request make, or else where it failed to read.
     pub(crate) fn permission(&mut self, params: Option<&RawValue>) -> Result<Asked, String> {
         let unreadable = || "a permission request that is not of the expected shape".to_owned();
-        let params: PermissionParams =
-            serde_json::from_str(params.ok_or_else(unreadable)?.get()).map_err(|_| unreadable())?;
+        let params_text = params.ok_or_else(unreadable)?.get();
+        let params: PermissionParams = serde_json::from_str(params_text).map_err(|_| unreadable())?;
         if params.session_id != self.session {
             return Err("a permission request for another session".to_owned());
         }
@@ -260,8 +262,9 @@ impl Translator {
         let (allow_once, reject_once) = (option("allow_once"), option("reject_once"));
         let deliberate = input.is_none();
         let detail = input.map_or_else(|| UNSAID.to_owned(), |input| input.0);
-        let kind = params.tool_call.kind;
-        Ok(Asked { text, detail, deliberate, call: call.map(|call| call.key), kind, allow_once, reject_once })
+        let naming = serde_json::from_str::<Naming>(params_text);
+        let (kind, ours) = (params.tool_call.kind, naming.is_ok_and(|naming| naming.tool_call.ours()));
+        Ok(Asked { text, detail, deliberate, call: call.map(|call| call.key), kind, ours, allow_once, reject_once })
     }
 
     /// Ends what the turn left open as it ends well: the text or thinking streaming, and each call, with what it had
@@ -455,16 +458,17 @@ pub(crate) fn mode_for(selection: &Selection, modes: &[String]) -> String {
     planning.or(auto).cloned().unwrap_or_else(|| "default".to_owned())
 }
 
-/// Whether a permission request for a call of the kind `kind` is allowed without asking the user in `mode`, as T3
-/// Code decides it: a read never asks but in Auto, where Antigravity's own Auto has judged already what it asks, an
-/// edit does not in Auto-accept edits, and nothing does in Full access.
-pub(crate) fn allowed_unasked(mode: RuntimeMode, kind: Option<&str>) -> bool {
+/// Whether a permission request for a call of the kind `kind`, of the daemon's own tool server if `ours`, is allowed
+/// without asking the user in `mode`, as T3 Code decides it: a read never asks but in Auto, where Antigravity's own
+/// Auto has judged already what it asks, an edit does not in Auto-accept edits, the daemon's own tools do not in
+/// either, as the daemon checks what they may do itself, and nothing does in Full access.
+pub(crate) fn allowed_unasked(mode: RuntimeMode, kind: Option<&str>, ours: bool) -> bool {
     let reads = matches!(kind, Some("read" | "search" | "think"));
     let edits = matches!(kind, Some("edit" | "delete" | "move"));
     match mode {
         RuntimeMode::ApprovalRequired => reads,
-        RuntimeMode::AutoAcceptEdits => reads || edits,
-        RuntimeMode::Auto => false,
+        RuntimeMode::AutoAcceptEdits => reads || edits || ours,
+        RuntimeMode::Auto => ours,
         RuntimeMode::FullAccess => true,
     }
 }
@@ -691,6 +695,58 @@ struct RequestedCall {
     raw_input: Option<Input>,
     #[serde(default, deserialize_with = "lenient")]
     kind: Option<String>,
+}
+
+/// A permission request's call, as far as telling whether it is of the daemon's own tool server.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Naming {
+    tool_call: NamedCall,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NamedCall {
+    #[serde(default, deserialize_with = "lenient")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    raw_input: Option<Named>,
+}
+
+/// What a call's input names: the server and tool of a call through Antigravity's `call_mcp_tool`, or the command a
+/// call runs.
+#[derive(Deserialize)]
+struct Named {
+    #[serde(default, rename = "ServerName", deserialize_with = "lenient")]
+    server: Option<String>,
+    #[serde(default, rename = "ToolName", deserialize_with = "lenient")]
+    tool: Option<String>,
+    #[serde(default, rename = "CommandLine", deserialize_with = "lenient")]
+    command: Option<String>,
+}
+
+impl NamedCall {
+    /// Whether the call is of a tool of the daemon's own tool server, as T3 Code tells one of its own: by the server
+    /// and tool the input of `call_mcp_tool`, titled `MCP Tool <tool>`, names, or else by a title of `Run
+    /// mcp_<server>_<tool>` on a call that runs no command.
+    fn ours(&self) -> bool {
+        let title = self.title.as_deref().unwrap_or("").trim();
+        let tool = |prefix: &str| {
+            let tool = title.strip_prefix(prefix)?;
+            let tool = tool.strip_suffix('?').unwrap_or(tool);
+            let named = !tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            (named && crate::tools::serves(tool)).then_some(tool)
+        };
+        let named = self.raw_input.as_ref();
+        if title.starts_with("MCP Tool ") {
+            return tool("MCP Tool ").is_some_and(|tool| {
+                named.is_some_and(|named| {
+                    named.server.as_deref() == Some(super::TOOL_SERVER) && named.tool.as_deref() == Some(tool)
+                })
+            });
+        }
+        named.is_none_or(|named| named.command.is_none()) && tool(&format!("Run mcp_{}_", super::TOOL_SERVER)).is_some()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1003,6 +1059,7 @@ mod tests {
                 deliberate: false,
                 call: Some(Key(1)),
                 kind: None,
+                ours: false,
                 allow_once: Some("allow".to_owned()),
                 reject_once: Some("deny".to_owned()),
             }
@@ -1045,6 +1102,26 @@ mod tests {
         let asked = translator.permission(Some(&request)).unwrap();
 
         assert_eq!((asked.text.as_str(), asked.detail.as_str(), asked.deliberate), ("Run command", UNSAID, true));
+    }
+
+    /// A call is of the daemon's own tool server, which Auto and Auto-accept edits allow unasked, only as T3 Code
+    /// tells one: by its title naming the server and one of the daemon's tools, or by the server and tool
+    /// `call_mcp_tool` names; never a command, another server's tool, or a tool the daemon does not serve.
+    #[test]
+    fn only_a_call_of_one_of_the_daemons_own_tools_is_taken_for_one() {
+        let ours = |title: &str, input: Value| {
+            let request = json!({"sessionId": "s", "toolCall": {"toolCallId": "c", "title": title, "rawInput": input},
+                "options": []});
+            Translator::new("s").permission(Some(&raw(&request))).unwrap().ours
+        };
+        let through = |server: &str| json!({"ServerName": server, "ToolName": "task_status"});
+
+        assert!(ours("Run mcp_nullcode_task_status?", json!({"task": "t"})));
+        assert!(ours("MCP Tool task_status", through("nullcode")));
+        assert!(!ours("MCP Tool task_status", through("docs")));
+        assert!(!ours("Run mcp_nullcode_task_status", json!({"CommandLine": "rm -rf x"})));
+        assert!(!ours("Run mcp_docs_task_status", json!({})));
+        assert!(!ours("Run mcp_nullcode_rm", json!({})));
     }
 
     /// What is known of a call is kept until the turn ends, so a request about a call that has already ended still
