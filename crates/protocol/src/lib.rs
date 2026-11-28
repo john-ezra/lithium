@@ -300,7 +300,7 @@ pub enum ClientMessage {
     Delete { thread: ThreadId, remove_worktree: bool },
     /// Rewinds the conversation of `thread` to before the user's message `message`, as T3 Code's "Edit from here"
     /// does, if no turn runs and the agent's provider can: the provider's conversation goes back with it, and the
-    /// thread's clients are told with a [`ThreadEvent::Rewound`]. With `files`, the thread's folder is first put back
+    /// thread's clients are told with a [`ThreadEvent::Rewound`]. With `files`, the thread's folder is then put back
     /// as its checkpoint before that turn holds it, which only a thread in a worktree no other thread works in may
     /// ask. The daemon says why it did not with a [`DaemonMessage::NotRewound`].
     Rewind { thread: ThreadId, message: ItemId, files: bool },
@@ -636,7 +636,7 @@ pub enum DaemonMessage {
         diff: Diff,
     },
     /// Why the [`ClientMessage::Rewind`] of `thread` to before `message` was not done, in words for the user, when
-    /// nothing of the thread, its provider's conversation, or its folder was changed.
+    /// nothing of the thread was changed, nor of its folder or its provider's conversation unless the words say so.
     NotRewound {
         thread: ThreadId,
         message: ItemId,

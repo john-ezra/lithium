@@ -55,6 +55,8 @@ struct Registry {
     changing: BTreeMap<String, broadcast::Receiver<PathBuf>>,
     /// The agents whose providers learn the models they offer as they go, whose lists are not held.
     live: BTreeSet<String>,
+    /// How the program of each agent that is one of the user's accounts is started.
+    launchings: BTreeMap<String, Launching>,
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
 }
@@ -121,8 +123,9 @@ impl Agents {
     /// Registers the account `id` of the provider named `kind`, whose program is started as `launching` says.
     pub(crate) fn add(&self, id: &str, kind: &str, launching: Launching) {
         let Some((_, provider, _)) = self.providers.iter().find(|(named, ..)| named == kind) else { return };
-        let Provided { constructor, lister, commander, changed, live } = (provider.agent)(launching);
+        let Provided { constructor, lister, commander, changed, live } = (provider.agent)(launching.clone());
         let mut registry = self.registry.write().expect("the agents are consistent");
+        registry.launchings.insert(id.to_owned(), launching);
         registry.first.get_or_insert_with(|| id.to_owned());
         registry.constructors.insert(id.to_owned(), constructor);
         registry.listers.insert(id.to_owned(), lister);
@@ -143,6 +146,7 @@ impl Agents {
         registry.commanders.remove(id);
         registry.changing.remove(id);
         registry.live.remove(id);
+        registry.launchings.remove(id);
     }
 
     /// The agents whose provider says when their commands change, each with how they are listed and where it says
@@ -162,6 +166,12 @@ impl Agents {
     /// How the agent named `name` is made for a thread, if there is one.
     fn constructor(&self, name: &str) -> Option<Constructor> {
         self.read().constructors.get(name).cloned()
+    }
+
+    /// How the program of the agent named `name` is started, as one of the user's accounts says, or as an agent that
+    /// is none is.
+    fn launching(&self, name: &str) -> Launching {
+        self.read().launchings.get(name).cloned().unwrap_or_default()
     }
 
     fn lister(&self, name: &str) -> Option<Lister> {
@@ -272,12 +282,14 @@ const NOT_CHOSEN: &str = "Null Code cannot change the model or the permission mo
 struct AccountLimits(Mutex<HashMap<String, Account>>, Listing);
 
 impl AccountLimits {
-    /// The account of the agent registered as `name`, of which `agent` is one, made as `agent` says its provider
-    /// tells of limits if no thread of it has started before.
-    fn of(&self, name: &str, agent: &dyn Agent) -> Account {
+    /// The account of the agent registered as `name`, of which `agent` is one, whose program is started as
+    /// `launching` says, made as `agent` says its provider tells of limits if no thread of it has started before.
+    fn of(&self, name: &str, agent: &dyn Agent, launching: Launching) -> Account {
         let mut accounts = self.0.lock().expect("the accounts are consistent");
         let made = || Account::telling(agent.hears_limits(), self.1.clone());
-        accounts.entry(name.to_owned()).or_insert_with(made).clone()
+        let account = accounts.entry(name.to_owned()).or_insert_with(made).clone();
+        account.launched(launching);
+        account
     }
 
     /// The limits of the account of the agent named `name`, once a thread of it has started.
@@ -367,20 +379,20 @@ struct Served {
 
 impl Served {
     /// The thread `stored` in `store`, answered by `agent`, as the daemon serves it, whether it has just made it or
-    /// found it on starting, telling `list` of its changes, run under the account of its agent's among `accounts`.
+    /// found it on starting, telling `list` of its changes, run under `account`, its agent's.
     fn taken_up(
         mut stored: StoredThread,
         agent: Box<dyn Agent>,
         chooses: bool,
         store: &Store,
         list: &Listing,
-        accounts: &AccountLimits,
+        account: Account,
         git: &Git,
     ) -> Self {
         // A thread whose file holds no choice runs on the defaults, if its agent takes one.
         let held = stored.thread.selection.take();
         stored.thread.selection = chooses.then(|| held.unwrap_or_default());
-        let (account, origin) = (accounts.of(&stored.thread.agent, agent.as_ref()), std::mem::take(&mut stored.origin));
+        let origin = std::mem::take(&mut stored.origin);
         let checkpoints = Checkpoints::of(git.clone(), stored.thread.id, stored.thread.started_by);
         let thread = Arc::new(Thread::start_with(
             stored,
@@ -434,8 +446,9 @@ impl Daemon {
             let constructor = agents.constructor(&stored.thread.agent).expect("only a thread of an agent is loaded");
             let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
             let chooses = agents.chooses(&stored.thread.agent);
+            let account = limits.of(&stored.thread.agent, agent.as_ref(), agents.launching(&stored.thread.agent));
             let id = stored.thread.id;
-            threads.insert(id, Served::taken_up(stored, agent, chooses, &store, &list, &limits, &git));
+            threads.insert(id, Served::taken_up(stored, agent, chooses, &store, &list, account, &git));
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &Served| served.thread.clone()).collect();
         crate::delegation::resume(&store, &loaded);
@@ -533,7 +546,7 @@ impl Daemon {
             let known = known.join(", ");
             return Err(format!("this daemon has no agent named \"{agent}\"; it has {known}"));
         };
-        let chooses = self.agents.chooses(agent);
+        let (chooses, launching) = (self.agents.chooses(agent), self.agents.launching(agent));
         let folder = resolve_folder(folder)?;
         let project = self.project_of(folder.clone()).await?;
         let (path, mut origin, made) = self.place(folder, worktree).await?;
@@ -551,7 +564,8 @@ impl Daemon {
         let id = stored.thread.id;
         let mut starting = self.starting();
         let mut threads = self.lock();
-        let served = Served::taken_up(stored, agent, chooses, &self.store, &self.list, &self.limits, &self.git);
+        let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
+        let served = Served::taken_up(stored, agent, chooses, &self.store, &self.list, account, &self.git);
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
@@ -594,7 +608,7 @@ impl Daemon {
         let Some(constructor) = self.agents.constructor(&task.agent) else {
             return Err(format!("this daemon has no agent named \"{}\"", task.agent));
         };
-        let chooses = self.agents.chooses(&task.agent);
+        let (chooses, launching) = (self.agents.chooses(&task.agent), self.agents.launching(&task.agent));
         let ids = SendId::new().and_then(|start| Ok((start, SendId::new()?)));
         let (start, message) = ids.map_err(|error| format!("the daemon cannot name the child's start: {error}"))?;
         let (folder, mut origin, made) = self.place(parent.folder(), worktree).await?;
@@ -623,7 +637,8 @@ impl Daemon {
             }
         };
         let mut threads = self.lock();
-        let served = Served::taken_up(stored, agent, chooses, &self.store, &self.list, &self.limits, &self.git);
+        let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
+        let served = Served::taken_up(stored, agent, chooses, &self.store, &self.list, account, &self.git);
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
@@ -1239,7 +1254,8 @@ fn resolve_folder(folder: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::{Start, Turn, TurnFuture};
+    use crate::accounts::Setup;
+    use crate::agent::{Start, Turn, TurnFailed, TurnFuture};
     use crate::git::tests::git;
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
@@ -1637,6 +1653,63 @@ mod tests {
         assert_eq!(*started.lock().unwrap(), [variables.clone(), variables]);
         let mode = std::fs::metadata(directory.0.join("accounts.json")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// An agent whose program, as it fails, says every value and key its account started it with.
+    struct Echoing(Launching);
+
+    impl Agent for Echoing {
+        fn run_turn<'a>(&'a mut self, _: Start<'a>, _: &'a mut Turn) -> TurnFuture<'a> {
+            let Setup { variables, key, .. } = self.0.now();
+            let said: Vec<String> =
+                variables.iter().map(|(name, value)| format!("{name}={value}")).chain(key).collect();
+            Box::pin(std::future::ready(Err(TurnFailed(format!("Could not sign in: {}", said.join(", "))))))
+        }
+    }
+
+    /// What an account's program says as its turn fails is kept in the thread, and so told to its clients and to a
+    /// parent's agent, with each of the account's values and its key hidden, but for a value too short to be told
+    /// from words, and the rest of what it said kept.
+    #[test]
+    fn a_turns_failure_is_kept_without_the_values_and_key_of_its_account() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let folder = directory.0.to_str().unwrap().to_owned();
+        let agent = Arc::new(|launching: Launching| {
+            let constructor: Constructor =
+                Arc::new(move |_: &Path, _| Box::new(Echoing(launching.clone())) as Box<dyn Agent>);
+            let commander: Commander = Arc::new(|_: &Path| {
+                Box::pin(std::future::ready(CommandList::Listed { commands: Vec::new(), skills: Vec::new() }))
+                    as crate::agent::CommandsFuture
+            });
+            Provided { constructor, lister: TestAgent::lister(), commander, changed: None, live: false }
+        });
+        let provider = Provider {
+            name: "Antigravity".to_owned(),
+            hears_limits: false,
+            takes_arguments: false,
+            takes_key: true,
+            agent,
+        };
+        let agents = Agents::new().provide("antigravity", provider);
+        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
+        let add = AccountChange::Add { provider: "antigravity".to_owned(), name: "Work".to_owned() };
+        let account = daemon.change_account(add).unwrap();
+        for (name, value) in [("HTTPS_PROXY", "http://user:a-long-password@127.0.0.1:8"), ("SHORT", "seven77")] {
+            let (account, name, value) = (account.clone(), name.to_owned(), value.to_owned());
+            daemon.change_account(AccountChange::SetVariable { account, name, value }).unwrap();
+        }
+        let key = "AIza-a-key-no-one-is-told".to_owned();
+        daemon.change_account(AccountChange::SignInWithApiKey { account: account.clone(), key }).unwrap();
+        let thread = runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&account), &folder, None)).unwrap();
+
+        thread.send(Sent::typed("Hello")).unwrap();
+        until("the turn's failure", &|| thread.hold_summary().unwrap().summary().state == ThreadState::Failed);
+
+        let items = thread.subscribe().unwrap().0.items;
+        let failure = items.iter().find(|item| item.kind == ItemKind::Failure).map(|item| item.text.as_str());
+        assert_eq!(failure, Some("Could not sign in: HTTPS_PROXY=[hidden], SHORT=seven77, [hidden]"));
     }
 
     /// Removing a project deletes every thread of it, and no other's, and leaves its folder as it was.
