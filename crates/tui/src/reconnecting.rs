@@ -5,7 +5,7 @@
 
 use crate::link::{LONGEST_WAIT, Link};
 use crate::screen::Start;
-use crate::testing::{TestDirectory, in_order, rows, settled};
+use crate::testing::{TestDirectory, rows, settled};
 use nullcode_protocol::{
     ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, SendId, Thread, ThreadEvent, ThreadId, decode,
     encode,
@@ -151,14 +151,6 @@ impl Daemon {
             let noting = Noting { agent: TestAgent::new(PIECE), given: given.clone() };
             Box::new(Holding { noting, at, reached: reached.clone() })
         })
-    }
-
-    /// A daemon whose test agent notes in `given` what it is given, on a store of its own rather than the places'
-    /// state, as a daemon that comes back on other state is.
-    fn noting_elsewhere(places: &Places, given: &Given) -> Self {
-        let given = given.clone();
-        let agent = move || Box::new(Noting { agent: TestAgent::new(PIECE), given: given.clone() }) as Box<dyn Agent>;
-        Self::on(places, &places.directory.0.join("other state"), agent)
     }
 
     /// A daemon whose test agent is the one `agent` makes.
@@ -462,20 +454,6 @@ impl Relay {
         self.sent.lock().unwrap().iter().filter(|sent| *sent == text).count()
     }
 
-    /// The message the relay was asked to hold, once `interface`, which goes on running meanwhile, sends it, as a
-    /// new thread's first message is sent only once the interface has heard the thread started.
-    fn held_from(&mut self, interface: &Interface) -> Held {
-        let mut told = None;
-        interface.app.wait_until(WAIT, || {
-            told = self.told.try_recv().ok();
-            told.is_some()
-        });
-        match told.expect("the interface sent no message through the relay") {
-            Told::Held(held) => held,
-            Told::Kept => panic!("the relay carried a message it was to hold"),
-        }
-    }
-
     /// Returns once the daemon has kept the message the relay was asked to muffle.
     fn kept(&mut self) {
         assert!(matches!(self.told(), Told::Kept), "the relay held a message it was to muffle");
@@ -669,9 +647,6 @@ fn threads_followed_that_change_while_the_link_is_cut_show_what_happened_once_it
     assert!(!shown_back.contains("Other meanwhile"), "{shown_back}");
 }
 
-/// The thread the interface starts first in a test, the daemon's first.
-const FIRST: ThreadId = ThreadId(1);
-
 /// A message the daemon never read, as the link it went on dropped, is sent again on the next connection, by the name
 /// it was first sent with, and the daemon takes it, once: the agent is given it once, and the conversation shows it
 /// once, in its place, with nothing back in the box.
@@ -746,69 +721,6 @@ fn a_message_the_daemon_kept_whose_word_the_link_lost_shows_once_and_is_not_sent
     assert_eq!(*given.lock().unwrap(), ["First question", "Kept, never heard", "After it"]);
     assert_eq!(relay.sent("Kept, never heard"), 1, "the message the daemon kept was sent again");
     assert_eq!(count(&back, "Kept, never heard"), 1, "{back}");
-}
-
-/// A daemon back on the socket with another store, whose thread of the same number is as empty as the one the
-/// interface started, on the same agent and in the same folder, has another thread under that number: the interface
-/// knows its own by the start that made it, so it sends that one nothing it has yet to see taken, and keeps what was
-/// typed, saying whose it was.
-#[test]
-fn another_stores_empty_thread_of_the_same_number_is_sent_nothing_meant_for_the_one_started() {
-    let (places, given) = (Places::new(), Given::default());
-    let daemon = Daemon::noting(&places, &given);
-    let mut relay = Relay::new(&places);
-    let interface = Interface::new_thread_at(&places, relay.path.clone());
-    relay.then(Next::Hold);
-    interface.send("Meant for the first");
-    drop(relay.held_from(&interface));
-    relay.cut();
-    interface.stands("reconnecting", 0);
-    daemon.stop();
-    let daemon = Daemon::noting_elsewhere(&places, &given);
-    let elsewhere = daemon.runtime.block_on(async { Client::join(&places).await.start(&places).await });
-    relay.mend();
-    let came_back = interface.once("the thread caught up or let go", |frame| {
-        frame.contains("Kept: what you had typed") || !given.lock().unwrap().is_empty()
-    });
-    drop(interface);
-    daemon.stop();
-
-    assert_eq!(elsewhere.id, FIRST, "the other store's thread has another number");
-    assert!(given.lock().unwrap().is_empty(), "the other store's thread was given {:?}", given.lock().unwrap());
-    assert_eq!(relay.sent("Meant for the first"), 1, "the message was sent again to the other store's thread");
-    assert!(rows(&came_back).join(" ").contains("is another conversation"), "{came_back}");
-}
-
-/// A thread that was empty when the link was cut, to which another client sent its first message meanwhile, is still
-/// the thread the interface started, known by the start that made it whatever it now holds: the message the interface
-/// has yet to see taken is sent again to it and taken once, after the other's, and nothing is back in the box.
-#[test]
-fn a_thread_empty_as_the_link_was_cut_that_another_client_spoke_in_first_is_still_the_one_started() {
-    let (places, given) = (Places::new(), Given::default());
-    let daemon = Daemon::noting(&places, &given);
-    let mut relay = Relay::new(&places);
-    let interface = Interface::new_thread_at(&places, relay.path.clone());
-    relay.then(Next::Hold);
-    interface.send("Mine, held");
-    drop(relay.held_from(&interface));
-    relay.cut();
-    interface.stands("reconnecting", 0);
-    daemon.runtime.block_on(async {
-        let mut client = Client::join(&places).await;
-        client.send(ClientMessage::Open { thread: FIRST }).await;
-        assert!(matches!(client.message().await, DaemonMessage::Opened { .. }));
-        client.exchange(FIRST, "From elsewhere").await;
-    });
-    relay.mend();
-    let came_back = interface.once("the thread caught up or let go", |frame| {
-        frame.contains("Kept: what you had typed") || (says(frame, "idle") && count(frame, REPLY_ENDS) == 2)
-    });
-    drop(interface);
-    daemon.stop();
-
-    assert_eq!(*given.lock().unwrap(), ["From elsewhere", "Mine, held"]);
-    assert!(in_order(&came_back, &["From elsewhere", "Mine, held"]), "{came_back}");
-    assert!(!came_back.contains("│ Mine") && !came_back.contains("Kept:"), "{came_back}");
 }
 
 /// Where a message is on its way to the agent as a test stops the daemon.

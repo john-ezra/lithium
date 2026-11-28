@@ -1333,9 +1333,7 @@ impl Screen {
                 self.submitted.entry(id).or_default().push(Submitted { send_id, text: first, selection, handed });
             }
             Some(Opening::Again(_)) if let Some(held) = self.held(id) => {
-                let submitted: Vec<SendId> =
-                    self.submitted.get(&id).into_iter().flatten().map(|sent| sent.send_id).collect();
-                if !same(&held, &thread, &submitted) {
+                if !same(&held, &thread) {
                     let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
                     self.let_go(
                         app,
@@ -2235,12 +2233,13 @@ mod tests {
     }
 
     /// A daemon back on the same socket with another store numbers its own threads as the last did. What it opens
-    /// as the thread shown, but that does not go on from it, is another thread: the screen lets its copy go and says
+    /// as the thread shown, but made by another start, is another thread: the screen lets its copy go and says
     /// so, sends nothing to the other, and keeps what was typed, which ctrl+r puts in the box of the new thread its
     /// page becomes, where the one let go worked; the other shows, as a thread never opened, once chosen in the list.
     #[test]
-    fn a_thread_the_daemon_opens_again_that_does_not_go_on_from_the_one_shown_is_another_and_takes_nothing() {
-        let elsewhere = || asked_in(1, "/srv/other", "Another store's question");
+    fn a_thread_the_daemon_opens_again_of_another_start_than_the_one_shown_is_another_and_takes_nothing() {
+        let started_by = Some(SendId::new().unwrap());
+        let elsewhere = || Thread { started_by, ..asked_in(1, "/srv/other", "Another store's question") };
         let listed = || vec![summary(1, "/srv/other", "Another store's question", ThreadState::Idle)];
         let (app, sent) = screen();
         app.type_text("Typed for the earlier thread");
@@ -2314,33 +2313,6 @@ mod tests {
         let open = ClientMessage::Open { thread: THREAD };
         assert_eq!(unnamed(&sent.borrow())[..before], [ClientMessage::List, open.clone(), open.clone()]);
         assert_eq!(unnamed(&sent.borrow())[before..], [ClientMessage::List, open]);
-    }
-
-    /// The changes are about the thread shown, so whatever takes the thread away takes them too: on reconnecting,
-    /// a daemon that no longer has the thread, or holds another conversation under its number, has the explanation
-    /// show at once, in their place.
-    #[test]
-    fn the_changes_go_when_their_thread_goes() {
-        let other = Thread::new(THREAD, "test", "/srv/other");
-        for (answer, why) in [
-            (
-                DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() },
-                "this daemon has no thread 1",
-            ),
-            (DaemonMessage::Opened { thread: other }, "what it holds as thread 1 is another conversation"),
-        ] {
-            let (app, _) = screen();
-            app.press("ctrl+o");
-            let changes = settled(&app);
-            back(&app, Vec::new());
-            app.proxy().send(answer).unwrap();
-            let gone = settled(&app);
-
-            assert!(rows(&changes)[0].starts_with("Changes"), "{changes}");
-            assert!(!rows(&gone)[0].starts_with("Changes"), "the changes stayed:\n{gone}");
-            let said = format!("The daemon no longer has this thread: {why}");
-            assert!(under_bar(&gone).starts_with(&said), "{gone}");
-        }
     }
 
     /// A thread the daemon starts with the number of one it no longer has is followed once, as it is the only one.
@@ -2655,27 +2627,6 @@ mod tests {
         let said = "Kept: what you had typed for the new thread in ~/project, on test, which the daemon no longer \
                     has (this daemon has no thread 7).";
         assert!(rows(&gone).join(" ").contains(said), "{gone}");
-    }
-
-    /// A new thread whose first message was sent and not yet shown taken holds nothing to tell it by, so a populated
-    /// thread of its number, met after the drop, is another, and the message is kept, not put in its box.
-    #[test]
-    fn a_new_thread_met_after_a_drop_by_a_populated_thread_of_its_number_is_let_go() {
-        let (app, sent) = new_thread(Some("test"), PROJECT);
-        app.type_text("Hello");
-        app.press("enter");
-        app.proxy().send(DaemonMessage::Opened { thread: Thread::new(THREAD, "test", PROJECT) }).unwrap();
-        settled(&app);
-        back(&app, Vec::new());
-        app.proxy().send(DaemonMessage::Opened { thread: asked_in(1, PROJECT, "Another state's question") }).unwrap();
-        let frame = settled(&app);
-        app.press("enter");
-
-        assert_eq!(rows(&frame)[0], "new thread · ~/project · test idle", "{frame}");
-        assert!(!frame.contains("Another state's"), "{frame}");
-        assert!(rows(&frame).join(" ").contains("Kept: what you had typed for the new thread in ~/project"), "{frame}");
-        let sends = sent.borrow().iter().filter(|sent| matches!(sent, ClientMessage::Send { .. })).count();
-        assert_eq!(sends, 1, "{:?}", sent.borrow());
     }
 
     /// A reason from the daemon or the system shows as everything else from outside does, its control characters

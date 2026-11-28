@@ -709,7 +709,9 @@ mod tests {
     /// explanation show at once in its place, and nothing asks for the terminal of a thread that is not the one shown.
     #[test]
     fn the_terminal_goes_when_its_thread_goes() {
-        let other = nullcode_protocol::Thread::new(THREAD, "test", "/srv/other");
+        let started_by = Some(nullcode_protocol::SendId::new().unwrap());
+        let other =
+            nullcode_protocol::Thread { started_by, ..nullcode_protocol::Thread::new(THREAD, "test", "/srv/other") };
         for (answer, why) in [
             (
                 DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() },
