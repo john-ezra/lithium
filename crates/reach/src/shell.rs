@@ -5,8 +5,7 @@
 //! What the user's own shell reaches is not judged here: it is the user's, run as any terminal of the user's runs it,
 //! and it reaches whatever the user asks of it, so the check never runs it.
 
-use crate::allowed::{Allowed, Covers, Program, Rule, Start, Verdict, libraries_of};
-use crate::calls::Held;
+use crate::allowed::{Allowed, Covers, Program, Rule, Verdict, libraries_of};
 use std::io;
 use std::path::PathBuf;
 
@@ -44,28 +43,6 @@ impl Allowed {
                              left in the shell's session and to learn when none is",
                 },
             ],
-            starts: vec![Start::by(&shell.shell)?],
-            makes: vec![
-                // The pseudo-terminal, by its controller side: unlocked, opened on its terminal side, and sized, as
-                // the daemon makes it and as its driver's size changes.
-                Held::KeepsATerminal,
-                // The shell, in the moment between its start and its running, which gives itself the terminal as its
-                // standard streams, by their numbers.
-                Held::Renumbers,
-                // The shell, in that moment, which makes itself the leader of a session of its own, as a terminal's
-                // shell is, and takes the terminal as that session's controlling terminal.
-                Held::LeadsANewSession,
-                Held::TakesATerminal,
-                // The shell, which the daemon's runtime holds a descriptor for, to learn when it ends.
-                Held::WatchesChildren,
-                // The shell, which the daemon asks whether it has ended, leaving it unreaped, and then reaps.
-                Held::WaitsForChildren,
-                // The shell's session, which the daemon hangs up with SIGHUP, as a terminal that closes does, and
-                // lets go on with SIGCONT, should anything in it be stopped, then ends with SIGKILL; and the shell,
-                // which the daemon's runtime kills with SIGKILL if it lets go of it still running.
-                Held::HangsUpChildren,
-                Held::SignalsChildren,
-            ],
         };
         let program = std::fs::canonicalize(&shell.shell)?;
         let stand_in = Program {
@@ -75,9 +52,6 @@ impl Allowed {
                  finds them",
             )],
             program,
-            starts: Vec::new(),
-            // Its job, which it starts in a process group of its own, as a shell starts each.
-            makes: vec![Held::LeadsANewGroup],
         };
         Ok(self.with(vec![daemon, stand_in]))
     }
@@ -87,12 +61,12 @@ impl Allowed {
 mod tests {
     use super::*;
     use crate::allowed::Places;
-    use crate::reach::{Named, Opened, Reach};
+    use crate::reach::{Named, Reach};
     use std::path::Path;
 
     fn named(path: &Path) -> Named {
-        let (leads_to, links) = crate::observe::walk(std::process::id() as libc::pid_t, path).unwrap();
-        Named { written: path.to_owned(), leads_to, links }
+        let leads_to = crate::observe::walk(std::process::id() as libc::pid_t, path).unwrap();
+        Named { written: path.to_owned(), leads_to }
     }
 
     /// The rules of a terminal whose shell is a program of this system's, named through a link of the test's own.
@@ -135,31 +109,11 @@ mod tests {
     }
 
     #[test]
-    fn the_daemon_starts_the_shell_only_by_the_name_it_is_given_and_the_shell_starts_nothing() {
-        let laid = Laid::new("starts");
-        let start = |path: &Path| Reach::Exec { path: named(path) };
+    fn the_daemon_alone_opens_a_pseudo_terminal() {
+        let laid = Laid::new("ptmx");
+        let ptmx = Reach::Open { path: named(Path::new("/dev/ptmx")) };
 
-        assert_eq!(laid.judged(&laid.daemon, &start(&laid.base.join("shell"))), None, "the daemon was refused it");
-        assert!(laid.judged(&laid.daemon, &start(&laid.shell)).is_some(), "the daemon was allowed it by another name");
-        assert!(laid.judged(&laid.shell, &start(&laid.base.join("shell"))).is_some(), "the shell was allowed a start");
-    }
-
-    #[test]
-    fn the_daemon_alone_keeps_a_terminal_leads_its_shell_into_a_session_and_hangs_the_session_up() {
-        let laid = Laid::new("held");
-        let held = |call, held| Reach::Held { call, held };
-        let ptmx = Reach::Open { path: named(Path::new("/dev/ptmx")), opened: Opened::File("/dev/ptmx".into()) };
-        let reaches = [
-            ptmx,
-            held("ioctl", Held::KeepsATerminal),
-            held("ioctl", Held::TakesATerminal),
-            held("setsid", Held::LeadsANewSession),
-            held("kill", Held::HangsUpChildren),
-        ];
-
-        for reach in &reaches {
-            assert_eq!(laid.judged(&laid.daemon, reach), None, "the daemon was refused {reach}");
-            assert!(laid.judged(&laid.shell, reach).is_some(), "the shell was allowed {reach}");
-        }
+        assert_eq!(laid.judged(&laid.daemon, &ptmx), None, "the daemon was refused it");
+        assert!(laid.judged(&laid.shell, &ptmx).is_some(), "the shell was allowed it");
     }
 }

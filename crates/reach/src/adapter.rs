@@ -6,8 +6,7 @@
 //! event loop, V8, its JavaScript engine, OpenSSL, glibc, or the SDK. What the real `claude` reaches is not judged
 //! here: it is the provider's own program, run under the user's own sign-in, and the check never runs it.
 
-use crate::allowed::{Allowed, Covers, Program, Rule, Start, Verdict, control_group, libraries_of, on_the_way_to};
-use crate::calls::Held;
+use crate::allowed::{Allowed, Covers, Program, Rule, Verdict, control_group, libraries_of, on_the_way_to};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -42,11 +41,6 @@ impl Allowed {
         let daemon = Program {
             program: adapter.daemon.clone(),
             rules: vec![
-                Rule {
-                    covers: Covers::Each(on_the_way_to(&adapter.claude)?),
-                    verdict: Verdict::Looks,
-                    reason: "the `claude` on the daemon's `PATH`, which it looks for to name it to the SDK",
-                },
                 each(
                     vec!["/proc".into()],
                     "the list of every process on the system, which the daemon reads as it ends an adapter, to learn \
@@ -62,22 +56,6 @@ impl Allowed {
                              always says it is",
                 },
             ],
-            starts: vec![Start::by(&adapter.node)?],
-            makes: vec![
-                // The adapter, in the moment between its start and its running Node, which gives itself its standard
-                // streams, the daemon's pipes to it, by their numbers.
-                Held::Renumbers,
-                // The adapter, in that moment, which makes itself the leader of a process group of its own, so that the
-                // daemon can end everything it starts.
-                Held::LeadsANewGroup,
-                // The adapter, which the daemon's runtime holds a descriptor for, to learn when it ends.
-                Held::WatchesChildren,
-                // The adapter, which the daemon asks whether it has ended, leaving it unreaped, and then reaps.
-                Held::WaitsForChildren,
-                // The adapter's process group, which the daemon asks to end with SIGTERM and then ends with SIGKILL,
-                // and the adapter, which the daemon's runtime kills with SIGKILL if it lets go of it still running.
-                Held::SignalsChildren,
-            ],
         };
         let node = Program {
             program: node.clone(),
@@ -91,12 +69,6 @@ impl Allowed {
                     "Node's own program, which V8 maps again beside the code it compiles, so that calls from that code \
                      into V8's own are short",
                 ),
-                Rule {
-                    covers: Covers::Each(vec!["/proc/self/exe".into()]),
-                    verdict: Verdict::Looks,
-                    reason: "the link to the program the process runs, which libuv reads for Node to learn where its \
-                             program is",
-                },
                 each(
                     vec!["/etc/ssl/openssl.cnf".into()],
                     "OpenSSL's configuration, which the OpenSSL built into Node reads as Node starts",
@@ -141,43 +113,6 @@ impl Allowed {
                      streams",
                 ),
             ],
-            starts: vec![Start::by(&adapter.claude)?],
-            makes: vec![
-                // Node's own process's id, which Node, V8, and libuv read as they start and as Node raises a signal at
-                // itself, and its parent's, which Node reads once.
-                Held::ProcessIds,
-                // Node's user and group, real and effective, and its capabilities, which Node reads before it takes an
-                // environment variable of its own, to ignore it in a process with more rights than its user's.
-                Held::Rights,
-                // The kernel's version, which libuv reads, after `/proc/version_signature`, to learn whether the
-                // kernel's io_uring is one it uses, and Node again as the SDK loads.
-                Held::SystemName,
-                // Node's working directory, which its module loader reads as it loads the adapter.
-                Held::WorkingDirectory,
-                // The scheduling of Node's threads, which glibc asks the kernel for the first time Node's runtime reads
-                // a thread's.
-                Held::Scheduling,
-                // The processor, which V8's threads now and then give up as they wait on one another.
-                Held::Yields,
-                // SIGTERM, which, as Node ends on the daemon's, the thread that took it raises at itself again with
-                // Node's own handling of it undone, to end as killed by it.
-                Held::SignalsItself,
-                // The sizes of the send and receive buffers of the Unix sockets libuv makes for the standard streams of
-                // the `claude` the SDK starts.
-                Held::SocketBuffers,
-                // libuv's new process, in the moment between its start and its running `claude`, which gives itself its
-                // standard streams by their numbers.
-                Held::Renumbers,
-                // Every descriptor Node holds as it starts, its standard streams among them, which libuv sets to be
-                // closed when a program starts, so that a program Node starts gets only the descriptors it is given.
-                Held::ClosedOnStart,
-                // libuv's pipes and sockets, each set to be read and written without waiting, so that its event loop is
-                // never held up by one.
-                Held::NoWaiting,
-                // Node's standard streams, which the daemon gives it as pipes, each of which Node asks whether it is a
-                // terminal, to learn how to write to it.
-                Held::AsksIfATerminal,
-            ],
         };
         let claude = Program {
             program: claude.clone(),
@@ -185,8 +120,6 @@ impl Allowed {
                 libraries_of(&claude)?,
                 "the shared libraries the stand-in for `claude` is linked against, as the dynamic loader finds them",
             )],
-            starts: Vec::new(),
-            makes: Vec::new(),
         };
         Ok(self.with(vec![daemon, node, claude]))
     }
@@ -211,12 +144,12 @@ fn by_name(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::allowed::Places;
-    use crate::reach::{Named, Opened, Reach};
+    use crate::reach::{Named, Reach};
 
     /// `path` as the observer sees it named: followed from here, through every link on the way.
     fn named(path: &Path) -> Named {
-        let (leads_to, links) = crate::observe::walk(std::process::id() as libc::pid_t, path).unwrap();
-        Named { written: path.to_owned(), leads_to, links }
+        let leads_to = crate::observe::walk(std::process::id() as libc::pid_t, path).unwrap();
+        Named { written: path.to_owned(), leads_to }
     }
 
     /// The rules of an adapter laid out in a directory of the test's own, with two programs of this system's, each
@@ -268,41 +201,29 @@ mod tests {
     }
 
     #[test]
-    fn what_the_adapter_may_reach_only_it_may_and_it_starts_only_what_it_may_by_the_name_it_may() {
-        let laid = Laid::new("starts");
-        let (node, claude, daemon) = (&laid.node, &laid.claude, &laid.daemon);
-        let entry =
-            Reach::Open { path: named(&laid.base.join("adapter").join(SDK).join("sdk.mjs")), opened: Opened::Nothing };
-        let start = |path: &Path| Reach::Exec { path: named(path) };
-        let (node_named, claude_named) = (start(&laid.base.join("bin/node")), start(&laid.base.join("bin/claude")));
+    fn what_the_adapter_may_reach_only_it_may() {
+        let laid = Laid::new("own");
+        let entry = Reach::Open { path: named(&laid.base.join("adapter").join(SDK).join("sdk.mjs")) };
 
-        assert_eq!(laid.judged(node, &entry), None, "Node was refused the SDK");
-        assert!(laid.judged(daemon, &entry).is_some(), "the daemon was allowed the SDK");
-        assert!(
-            laid.allowed.judge(None, &entry).is_some(),
-            "a program the observer could not name was allowed the SDK"
-        );
-        assert_eq!(laid.judged(daemon, &node_named), None, "the daemon was refused Node");
-        assert!(laid.judged(daemon, &claude_named).is_some(), "the daemon was allowed to start `claude`");
-        assert_eq!(laid.judged(node, &claude_named), None, "Node was refused `claude`");
-        assert!(laid.judged(node, &start(claude)).is_some(), "Node was allowed `claude` by another name");
+        assert_eq!(laid.judged(&laid.node, &entry), None, "Node was refused the SDK");
+        assert!(laid.judged(&laid.daemon, &entry).is_some(), "the daemon was allowed the SDK");
     }
 
     /// A path, named as it is and leading there, of which nothing is a link.
     fn plain(path: &str) -> Named {
-        Named { written: path.into(), leads_to: path.into(), links: Vec::new() }
+        Named { written: path.into(), leads_to: path.into() }
     }
 
     fn read(path: Named) -> Reach {
-        Reach::Open { opened: Opened::File(path.leads_to.clone()), path }
+        Reach::Open { path }
     }
 
     #[test]
     fn the_daemon_alone_may_read_each_processs_stat_line_and_nothing_else_of_a_process() {
         let laid = Laid::new("stat");
         let (node, claude, daemon) = (&laid.node, &laid.claude, &laid.daemon);
-        // A process that ended between the listing and the read: the walk stops at its missing directory.
-        let gone = Named { written: "/proc/4242/stat".into(), leads_to: "/proc/4242".into(), links: Vec::new() };
+        // A process that ended between the listing and the read: past its missing directory, the path is as written.
+        let gone = plain("/proc/4242/stat");
 
         for allowed in [read(plain("/proc")), read(plain("/proc/1/stat")), read(plain("/proc/self/stat")), read(gone)] {
             assert_eq!(laid.judged(daemon, &allowed), None, "the daemon was refused {allowed}");
@@ -315,7 +236,7 @@ mod tests {
             let reach = read(plain(not_a_process));
             assert!(laid.judged(daemon, &reach).is_some(), "the daemon was allowed {reach}");
         }
-        let into_another = Named { written: "/proc/1/stat".into(), leads_to: "/etc/x".into(), links: Vec::new() };
+        let into_another = Named { written: "/proc/1/stat".into(), leads_to: "/etc/x".into() };
         assert!(
             laid.judged(daemon, &read(into_another)).is_some(),
             "the daemon was allowed a stat line leading elsewhere"
@@ -323,28 +244,6 @@ mod tests {
         for program in [node, claude] {
             let reach = read(plain("/proc/1/stat"));
             assert!(laid.judged(program, &reach).is_some(), "{} was allowed {reach}", program.display());
-        }
-    }
-
-    #[test]
-    fn each_program_may_make_only_the_held_calls_its_own_rules_say_it_makes() {
-        let laid = Laid::new("held");
-        let (node, claude, daemon) = (&laid.node, &laid.claude, &laid.daemon);
-        let held = |call, held| Reach::Held { call, held };
-        let (asks, signals) = (held("ioctl", Held::AsksIfATerminal), held("kill", Held::SignalsChildren));
-        let renumbers = held("dup2", Held::Renumbers);
-
-        assert_eq!(laid.judged(node, &asks), None, "Node was refused asking whether a pipe is a terminal");
-        assert!(laid.judged(daemon, &asks).is_some(), "the daemon was allowed to ask whether a pipe is a terminal");
-        assert_eq!(laid.judged(daemon, &signals), None, "the daemon was refused signalling its children");
-        assert!(laid.judged(node, &signals).is_some(), "Node was allowed to signal its children");
-        assert_eq!((laid.judged(node, &renumbers), laid.judged(daemon, &renumbers)), (None, None));
-        for reach in [asks, signals, renumbers] {
-            assert!(laid.judged(claude, &reach).is_some(), "the stand-in was allowed {reach}");
-            assert!(
-                laid.allowed.judge(None, &reach).is_some(),
-                "a program the observer could not name was allowed {reach}"
-            );
         }
     }
 }

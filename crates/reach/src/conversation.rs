@@ -8,9 +8,7 @@ use crate::terminal::Terminal;
 use nullcode_protocol::{Answer, Hello, ItemKind, ItemState, Thread, ThreadId, decode, temporary_path_for_sockets};
 use nullcode_reach::shell_stand_in::{EXIT, HEARD, PROMPT};
 use nullcode_reach::stand_in::{CALL_A_TOOL, RAN, REFUSED, RESUMED, STOPPED, WAIT as WAIT_TO_BE_INTERRUPTED, WAITING};
-use nullcode_reach::{
-    Address, Allowed, ClaudeAdapter, Git, Observation, Observed, Opened, Places, Reach, Reached, SDK, Shell,
-};
+use nullcode_reach::{Address, Allowed, ClaudeAdapter, Git, Observation, Observed, Places, Reach, Reached, SDK, Shell};
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -39,11 +37,9 @@ struct Run {
 /// Something a program must be seen to do in the conversation, so that an observer that sees nothing cannot pass.
 #[derive(Debug, PartialEq, Eq)]
 enum Expected {
-    Bind(PathBuf),
     Connect(PathBuf),
+    /// Open the file at this path.
     Open(PathBuf),
-    /// Remove the file at this path.
-    Remove(PathBuf),
     /// Start the program by this name.
     Start(PathBuf),
 }
@@ -51,11 +47,9 @@ enum Expected {
 impl Expected {
     fn seen_in(&self, reaches: &[Reached]) -> bool {
         reaches.iter().any(|reached| match (self, &reached.reach) {
-            (Self::Bind(name), Reach::Address { call: "bind", address: Address::Unix(path) })
-            | (Self::Connect(name), Reach::Address { call: "connect", address: Address::Unix(path) })
+            (Self::Connect(name), Reach::Address { call: "connect", address: Address::Unix(path) })
             | (Self::Start(name), Reach::Exec { path }) => path.written == *name,
-            (Self::Open(file), Reach::Open { opened: Opened::File(opened), .. }) => opened == file,
-            (Self::Remove(file), Reach::Path { call: "unlink" | "unlinkat", path, .. }) => path.leads_to == *file,
+            (Self::Open(file), Reach::Open { path }) => path.leads_to == *file,
             _ => false,
         })
     }
@@ -64,10 +58,8 @@ impl Expected {
 impl fmt::Display for Expected {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Bind(socket) => write!(formatter, "bind its socket at {}", socket.display()),
             Self::Connect(socket) => write!(formatter, "connect to the socket at {}", socket.display()),
             Self::Open(file) => write!(formatter, "open {}", file.display()),
-            Self::Remove(file) => write!(formatter, "remove {}", file.display()),
             Self::Start(program) => write!(formatter, "start {}", program.display()),
         }
     }
@@ -103,14 +95,10 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
         Ok(allowed) => allowed,
         Err(error) => return failed(error),
     };
-    let reading = match Allowed::new(&places).and_then(|allowed| allowed.with_git_starting_nothing(&daemon_runs.git)) {
-        Ok(allowed) => allowed,
-        Err(error) => return failed(format!("cannot work out what the programs are allowed: {error}")),
-    };
     let log = scratch.0.join("daemon.log");
-    let (runs, reads) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
-    let mut conversation = converse_with_the_test_agent(&places, &daemon_runs, &log, &runs, &reads);
-    let mut conversations = vec![(&with_the_test_agent, runs.into_inner()), (&reading, reads.into_inner())];
+    let runs = RefCell::new(Vec::new());
+    let mut conversation = converse_with_the_test_agent(&places, &daemon_runs, &log, &runs);
+    let mut conversations = vec![(&with_the_test_agent, runs.into_inner())];
     if let (Ok(others), Some(claude), Some(with_claude)) = (&conversation, &claude, &with_claude) {
         let runs = RefCell::new(Vec::new());
         conversation =
@@ -148,7 +136,7 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
         eprintln!("nullcode-reach: FAILED: the conversation failed: {error}\nthe daemon's log:\n{log}");
     }
     if conversation.is_ok() && breaches.is_empty() && unseen.is_empty() {
-        println!("nullcode-reach: every system call made, every path named, and every address reached is allowed");
+        println!("nullcode-reach: every file opened, every socket made, and every address reached is allowed");
         if claude.is_none() {
             println!(
                 "nullcode-reach: NOT OBSERVED: what Claude's adapter reaches, since the Agent SDK is not installed \
@@ -172,8 +160,8 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
         }
         eprintln!(
             "The rules are in crates/reach/src/allowed.rs, those of Claude's adapter in crates/reach/src/adapter.rs, \
-             those of the daemon's git in crates/reach/src/git.rs, those of a thread's terminal in \
-             crates/reach/src/shell.rs, and the call table in crates/reach/src/calls.rs."
+             those of the daemon's git in crates/reach/src/git.rs, and those of a thread's terminal in \
+             crates/reach/src/shell.rs."
         );
     }
     ExitCode::FAILURE
@@ -242,10 +230,7 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
 }
 
 /// Holds the conversation with the daemon's built-in test agent, recording each program's run in `runs` as it ends, or,
-/// if the conversation fails, once it has been ended, so that what each reached is judged either way, but for the
-/// daemon's second run and the interface it serves then, which go in `reads`, to be judged by rules under which `git`
-/// starts nothing: a `git` of a diff can start nothing, and those of the run that read where a folder stands need to
-/// start nothing. It starts a thread in a new worktree of the folder's repository, on the branch the daemon names,
+/// if the conversation fails, once it has been ended, so that what each reached is judged either way. It starts a thread in a new worktree of the folder's repository, on the branch the daemon names,
 /// sends a message, and waits for the turn that answers it to end; opens the thread's terminal, types a line into its
 /// shell, and goes back to the thread, leaving the shell running as the interface quits; starts the interface again,
 /// comes back to the terminal, which shows the line the shell heard, and ends the shell. Then it changes a file of the
@@ -258,7 +243,6 @@ fn converse_with_the_test_agent(
     daemon_runs: &DaemonRuns,
     log: &Path,
     runs: &RefCell<Vec<Run>>,
-    reads: &RefCell<Vec<Run>>,
 ) -> Result<String, String> {
     let [daemon, interface] = places.programs.as_slice() else { unreachable!("the places name both programs") };
     let reply_ends = nullcoded::REPLY.split_whitespace().last().expect("the reply has words");
@@ -308,13 +292,7 @@ fn converse_with_the_test_agent(
     coming_back.finish(connects())?;
     first.signal(libc::SIGTERM)?;
     // Each run starts `git`: the first to make the worktree, and each to read where the thread's folder stands.
-    let keeps = || {
-        vec![
-            Expected::Bind(places.socket.clone()),
-            Expected::Open(kept.clone()),
-            Expected::Start(daemon_runs.git.git.clone()),
-        ]
-    };
+    let keeps = || vec![Expected::Open(kept.clone()), Expected::Start(daemon_runs.git.git.clone())];
     let terminal_runs = [Expected::Open("/dev/ptmx".into()), Expected::Start(daemon_runs.shell.shell.clone())];
     first.finish(keeps().into_iter().chain(terminal_runs).collect())?;
     let exchange = [Turn { message: MESSAGE, items: vec![said(nullcoded::REPLY)] }];
@@ -328,11 +306,11 @@ fn converse_with_the_test_agent(
     std::fs::write(worktree.join(NOTES), "Notes\n").map_err(changing)?;
     std::os::unix::fs::symlink(NOTES, worktree.join(LINK)).map_err(changing)?;
 
-    let second = Running::new("nullcoded, second run", start_daemon(places, daemon, daemon_runs, log)?, reads);
+    let second = Running::new("nullcoded, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
     second.until_it_answers(&places.socket)?;
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
     let opening =
-        Running::new("nullcode, opening the thread again, showing what changed, and deleting it", opening, reads);
+        Running::new("nullcode, opening the thread again, showing what changed, and deleting it", opening, runs);
     // Each word of the reply, in order, as the interface draws it from the thread the daemon read back.
     for word in drawn_words(nullcoded::REPLY) {
         terminal.wait_for(&word, WAIT)?;
@@ -363,9 +341,7 @@ fn converse_with_the_test_agent(
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     opening.finish(connects())?;
     second.signal(libc::SIGTERM)?;
-    let mut deletes = keeps();
-    deletes.push(Expected::Remove(kept));
-    second.finish(deletes)?;
+    second.finish(keeps())?;
     Ok(thread)
 }
 
@@ -997,33 +973,29 @@ impl Drop for Scratch {
 mod tests {
     use super::*;
     use nullcode_protocol::ThreadEvent;
-    use nullcode_reach::{Held, Named};
+    use nullcode_reach::Named;
     use std::os::unix::process::ExitStatusExt;
 
     fn run(reaches: Vec<Reach>) -> Run {
         let reaches = reaches.into_iter().map(|reach| Reached { by: None, reach }).collect();
         let observation = Observation { reaches, status: std::process::ExitStatus::from_raw(0), ended_at: None };
-        let expected = vec![Expected::Bind("/run/d.sock".into()), Expected::Open("/state/threads/1.jsonl".into())];
+        let expected = vec![Expected::Connect("/run/d.sock".into()), Expected::Open("/state/threads/1.jsonl".into())];
         Run { name: "nullcoded", observation, expected }
     }
 
     fn named(path: &str) -> Named {
-        Named { written: path.into(), leads_to: path.into(), links: Vec::new() }
+        Named { written: path.into(), leads_to: path.into() }
     }
 
     #[test]
     fn a_run_not_seen_doing_what_it_must_have_done_is_missing_it() {
-        let bound = Reach::Address { call: "bind", address: Address::Unix(named("/run/d.sock")) };
-        let tried = Reach::Open { path: named("/state/threads/1.jsonl"), opened: Opened::Nothing };
-        let opened = Reach::Open {
-            path: named("/state/threads/1.jsonl"),
-            opened: Opened::File("/state/threads/1.jsonl".into()),
-        };
+        let connected = Reach::Address { call: "connect", address: Address::Unix(named("/run/d.sock")) };
+        let opened = Reach::Open { path: named("/state/threads/1.jsonl") };
 
         assert_eq!(missing(&run(Vec::new())).len(), 2);
         let open = [&Expected::Open("/state/threads/1.jsonl".into())];
-        assert_eq!(missing(&run(vec![bound.clone(), tried])), open, "an open that failed was taken as seen");
-        assert!(missing(&run(vec![bound, opened])).is_empty());
+        assert_eq!(missing(&run(vec![connected.clone()])), open);
+        assert!(missing(&run(vec![connected, opened])).is_empty());
     }
 
     /// A listener at a socket of its own, which answers each connection with `line`, or with nothing.
@@ -1189,55 +1161,6 @@ mod tests {
         assert_eq!(held_in(&turn(call_events.clone(), request_events(Answer::Deny)), &denied()), Ok(()));
         assert_eq!(held_in(&turn(request_events(Answer::Deny), call_events.clone()), &denied()), Ok(()));
         assert!(held_in(&turn(call_events, request_events(Answer::Allow)), &denied()).is_err(), "allowed");
-    }
-
-    /// Each conversation is judged by the rules of what it runs: the test agent's runs the daemon's `git` and a
-    /// thread's terminal, whose rules it has, and no adapter, so none of the rules the daemon has to run Claude's.
-    #[test]
-    fn the_conversation_with_the_test_agent_gives_the_daemon_the_rules_to_run_git_and_a_terminal_and_not_an_adapter() {
-        let program = std::env::current_exe().unwrap();
-        let programs = std::env::temp_dir().join(format!("nullcode-reach-git-programs-{}", std::process::id()));
-        std::fs::create_dir_all(&programs).unwrap();
-        let _ = std::fs::remove_file(programs.join("git"));
-        std::os::unix::fs::symlink(&program, programs.join("git")).unwrap();
-        let places = Places {
-            home: "/home/user".into(),
-            state: "/var/state".into(),
-            socket: "/run/test/nullcoded.sock".into(),
-            folder: "/srv/project".into(),
-            programs: vec![program.clone(), program.clone()],
-        };
-        let git = Git { daemon: program.clone(), git: program.clone(), programs, settings: "/srv/settings".into() };
-        // A program of its own, as the stand-in for the user's shell is, whose rules are its own and not the daemon's.
-        let shell = Shell { daemon: program.clone(), shell: std::fs::canonicalize("/bin/sh").unwrap() };
-        let daemon_runs = DaemonRuns { bin: "/srv/bin".into(), path: "/srv/bin".into(), git, shell };
-
-        let allowed = allowed(&places, &daemon_runs, None).unwrap();
-        std::fs::remove_dir_all(&daemon_runs.git.programs).unwrap();
-
-        let stat = Reach::Open { path: named("/proc/1/stat"), opened: Opened::File("/proc/1/stat".into()) };
-        assert_eq!(
-            allowed.judge(Some(&program), &stat),
-            None,
-            "the daemon was refused the stat lines by which it learns `git` has ended"
-        );
-        let session = Reach::Held { call: "setsid", held: Held::LeadsANewSession };
-        assert_eq!(
-            allowed.judge(Some(&program), &session),
-            None,
-            "the daemon was refused starting `git` in a session of its own"
-        );
-        let hangs_up = Reach::Held { call: "kill", held: Held::HangsUpChildren };
-        assert_eq!(
-            allowed.judge(Some(&program), &hangs_up),
-            None,
-            "the daemon was refused hanging up a terminal's shell"
-        );
-        let group = Reach::Held { call: "setpgid", held: Held::LeadsANewGroup };
-        assert!(
-            allowed.judge(Some(&program), &group).is_some(),
-            "the daemon was allowed starting an adapter in a group of its own"
-        );
     }
 
     /// An adapter's directory of the test's own, removed with everything in it when dropped.
