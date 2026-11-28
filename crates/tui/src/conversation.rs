@@ -403,7 +403,7 @@ impl Conversation {
         }
         let column = View::new(app).column();
         let body = match item.kind {
-            ItemKind::UserMessage if self.thread.woken_by(item.id).next().is_some() => {
+            ItemKind::UserMessage if self.thread.is_wake(item.id) => {
                 let words = Text::new(app, "").fg(theme.muted);
                 column.add(&quote(app, theme.muted, &words));
                 Body::Wake(words)
@@ -676,7 +676,7 @@ impl Conversation {
         if let Some(did) = self.calls_key(app, key) {
             return did;
         }
-        if key.matches("escape") && self.reachable && self.delegates() {
+        if key.matches("escape") && self.reachable && self.stops() {
             return Key::Sends(vec![ClientMessage::Stop { thread: self.thread.id }]);
         }
         if key.matches("escape")
@@ -1181,9 +1181,10 @@ impl Conversation {
         self.interruptible().is_some()
     }
 
-    /// Whether a task the thread delegated has yet to end, which escape then stops, down the tree, with the turn.
-    pub fn delegates(&self) -> bool {
-        self.thread.tasks.iter().any(|task| task.ended.is_none())
+    /// Whether escape stops the thread now: a task it delegated has yet to end, which the stop ends, down the tree,
+    /// with the turn, or it watches a pull request, whose watch the stop ends, as T3 Code's stop does.
+    pub fn stops(&self) -> bool {
+        self.thread.tasks.iter().any(|task| task.ended.is_none()) || self.thread.watched().next().is_some()
     }
 }
 
@@ -1670,9 +1671,13 @@ pub(crate) fn outcome(status: TaskStatus) -> &'static str {
     }
 }
 
-/// What the daemon's message `message` in `thread` shows as, if it is the one telling its agent of ended tasks: the
-/// task's title and how it ended, or how many ended and theirs.
+/// What the daemon's message `message` in `thread` shows as, if it is one telling its agent of ended tasks, the
+/// task's title and how it ended, or how many ended and theirs, or of changes on the pull requests it watches, what
+/// changed.
 fn wake_line(app: &App, thread: &Thread, message: ItemId) -> Option<String> {
+    if let Some(wake) = thread.watch_wake(message) {
+        return Some(format!("Pull request watch: {}", one_line(app, &wake.summary)));
+    }
     let tasks: Vec<&Task> = thread.woken_by(message).collect();
     let statuses = || tasks.iter().filter_map(|task| task.ended.as_ref().map(|ended| ended.status));
     let verb = match () {
@@ -1988,7 +1993,9 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::WakeWaiting { .. }
         | ThreadEvent::Seen { .. }
         | ThreadEvent::PullRequestLinked { .. }
-        | ThreadEvent::PullRequestUnlinked { .. } => None,
+        | ThreadEvent::PullRequestUnlinked { .. }
+        | ThreadEvent::PullRequestSynced { .. }
+        | ThreadEvent::PullRequestWatched { .. } => None,
     }
 }
 
@@ -2253,7 +2260,7 @@ mod tests {
         let wake = "Delegated task 1 (Review the diff) in child thread 7 [completed]:\nFirst line";
         for message in [
             event(ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Completed, result }),
-            event(ThreadEvent::WakeWaiting { item: ItemId(4), text: wake.to_owned(), tasks: vec![1] }),
+            event(ThreadEvent::WakeWaiting { item: ItemId(4), text: wake.to_owned(), tasks: vec![1], news: None }),
         ] {
             app.proxy().send(message).unwrap();
         }

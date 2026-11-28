@@ -35,6 +35,7 @@ mod terminal;
 mod test_agent;
 mod thread;
 mod tools;
+mod watch;
 
 pub use agent::{
     Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, Given, ListFuture, Lister, OpenItem, Start,
@@ -84,6 +85,8 @@ pub async fn serve(
     for address in listen {
         listening.spawn(daemon.machines.clone().listen(address, linked.clone()));
     }
+    let mut watching = tokio::task::JoinSet::new();
+    watching.spawn(watch::run(daemon.clone()));
     loop {
         tokio::select! {
             accepted = socket.accept() => match accepted {

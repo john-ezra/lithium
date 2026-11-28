@@ -515,6 +515,11 @@ impl Daemon {
         removed.unwrap_or_else(|_| Err("the daemon failed in removing the project".to_owned()))
     }
 
+    /// Every thread the daemon serves.
+    pub(crate) fn threads(&self) -> Vec<Arc<Thread>> {
+        self.lock().values().map(|served| served.thread.clone()).collect()
+    }
+
     pub(crate) fn thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
         self.lock().get(&id).map(|served| served.thread.clone())
     }

@@ -965,6 +965,8 @@ esac
             number: 7,
             url: URL.to_owned(),
             source: LinkSource::Created,
+            snapshot: None,
+            watch: None,
         };
         let (snapshot, _) = thread.subscribe().unwrap();
         assert_eq!(snapshot.pull_requests, [link]);

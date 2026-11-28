@@ -1214,14 +1214,19 @@ impl Screen {
             conversation.borrow_mut().set_typed(app, typed);
         }
         let width = usize::from(app.size().0);
-        let (title, folder, branch, agent, state, (running, delegates), (scrolls, away), queue) = match &self.shown {
+        let (title, folder, branch, agent, state, (running, stops), (scrolls, away), queue) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
                 let state = state_word(thread.state(), &self.theme).0;
+                let watched: Vec<String> = thread.watched().map(|link| format!("#{}", link.number)).collect();
+                let state = match watched.is_empty() {
+                    true => state.to_owned(),
+                    false => format!("{state} · watching {}", watched.join(", ")),
+                };
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
-                let stops = (conversation.interrupts(), conversation.delegates());
+                let stops = (conversation.interrupts(), conversation.stops());
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
                 let queue = Queue {
                     turn: thread.running_turn.is_some(),
@@ -1231,7 +1236,7 @@ impl Screen {
                 (title, folder, branch, agent, state, stops, scrolled, queue)
             }
             Shown::New(New { agent, folder, stage, .. }) => {
-                let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
+                let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" }.to_owned();
                 let agent = agent.as_ref().or(self.first_agent.as_ref()).cloned().unwrap_or_default();
                 let nothing = (false, false);
                 (String::new(), folder.clone(), String::new(), agent, state, nothing, nothing, Queue::default())
@@ -1248,7 +1253,7 @@ impl Screen {
         let status = match &self.disconnected {
             Some(disconnected) => down_word(disconnected).to_owned(),
             None if terminal => format!("{state} · terminal open"),
-            None => state.to_owned(),
+            None => state,
         };
         let status = match &self.machine {
             Some(machine) => format!("on {} · {status}", one_line(app, machine)),
@@ -1276,8 +1281,8 @@ impl Screen {
         let Queue { turn, waits, editing } = queue;
         let queue = reachable && !editing;
         let hints = [
-            (queue && delegates).then_some("esc stop"),
-            (queue && running && !delegates).then_some("esc interrupt"),
+            (queue && stops).then_some("esc stop"),
+            (queue && running && !stops).then_some("esc interrupt"),
             (reachable && editing).then_some("esc cancel"),
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
