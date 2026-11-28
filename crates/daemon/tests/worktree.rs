@@ -155,12 +155,15 @@ async fn a_new_worktrees_branch_is_named_from_the_first_message_and_keeps_its_na
     let path = SocketPath::new();
     let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let writing = written.clone();
-    let write: Write = std::sync::Arc::new(move |_: Writing| {
-        let first = writing.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+    let write: Write = std::sync::Arc::new(move |asked: Writing| {
+        // Each thread is titled too, which is answered at once, so that only the names written count.
+        let naming = asked.prompt.starts_with("You generate concise git branch names.");
+        let first = naming && writing.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
         Box::pin(async move {
-            match first {
-                true => Err("The model did not answer.".to_owned()),
-                false => Ok(serde_json::json!({ "branch": "Fix the Flaky Test!" })),
+            match (naming, first) {
+                (false, _) => Ok(serde_json::json!({ "title": "Titled" })),
+                (true, true) => Err("The model did not answer.".to_owned()),
+                (true, false) => Ok(serde_json::json!({ "branch": "Fix the Flaky Test!" })),
             }
         })
     });
@@ -172,6 +175,8 @@ async fn a_new_worktrees_branch_is_named_from_the_first_message_and_keeps_its_na
 
     let mut kept = start_in_worktree(&mut client, &project, None).await;
     client.exchange(&mut kept, "Hi").await;
+    // Its title is written beside its turn, and told of before the next thread's events are read.
+    client.follow_until(&mut kept, |thread| thread.titled.is_some() && !thread.titling).await;
     let mut named = start_in_worktree(&mut client, &project, None).await;
     client.exchange(&mut named, "Fix the flaky test").await;
     until_on(&mut client, &mut named, branch("nullcode/fix-the-flaky-test")).await;
