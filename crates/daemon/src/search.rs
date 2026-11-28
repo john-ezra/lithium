@@ -123,7 +123,7 @@ impl Searching {
         self.subjects.push(Subject { id: thread.id, title, branch, project: project.map(str::to_owned) });
         let Some(matcher) = &self.matcher else { return };
         let messages = thread.items.iter().rev().filter(|item| match item.kind {
-            ItemKind::UserMessage => thread.woken_by(item.id).next().is_none(),
+            ItemKind::UserMessage => !thread.is_wake(item.id),
             ItemKind::AssistantText => item.state != ItemState::Open,
             _ => false,
         });

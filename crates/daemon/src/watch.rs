@@ -4,8 +4,8 @@
 //! it, when a check fails or waits for a maintainer, when the checks that gate a merge pass or every check has
 //! finished after a failure, when someone else comments or reviews, when no check has reported fifteen minutes after
 //! a push, when the branch starts to conflict, when the merge queue drops it, and once when it merges or closes,
-//! unless the agent's own `gh pr merge` or `gh pr close` did that. What the watch has told is kept with the link, so
-//! each change is told once, across the daemon's restarts too.
+//! unless the agent's own `gh pr merge` or `gh pr close` did that, as the first read after the command finds. What
+//! the watch has told is kept with the link, so each change is told once, across the daemon's restarts too.
 //!
 //! A watch ends once its pull request merges or closes, after ten wakes in a row that told only of comments, after
 //! eight reads in a row failed for a reason other than GitHub being out of reach, on the agent's `unwatch`, and on the
@@ -17,7 +17,7 @@ use crate::github::Target;
 use crate::github::pulls::Check;
 use crate::github::watch::{Read, Remark, Validators, read};
 use crate::thread::Thread;
-use nullcode_protocol::{PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch};
+use nullcode_protocol::{ItemId, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -566,13 +566,23 @@ fn gave_up(number: u64, url: &str) -> News {
     }
 }
 
-/// Whether one of `calls`, command lines the agent ran, ran the user's `gh` to merge or close the pull request `number`,
-/// naming it or naming none, as on the thread's own branch, as T3 Code reads such a command. T3 Code counts one only
-/// until the read as it ends; these are counted from the watch's start, so a merge left to GitHub, `--auto`, which
-/// merges later and is news, is not counted.
-fn closed_by_agent(calls: &[String], number: u64) -> bool {
-    let commands = calls.iter().flat_map(|call| call.split(['\n', ';', '&', '|']));
-    commands.into_iter().any(|command| {
+/// The items of the agent's tool calls, completed since `member`'s watch began, that ran the user's `gh` to merge or
+/// close its pull request, as [`closes`] reads each.
+fn closing_calls(member: &Watched) -> Vec<ItemId> {
+    let commands = member.thread.commands_since(member.watch.since).into_iter();
+    commands.filter(|(_, call)| closes(call, member.link.number)).map(|(item, _)| item).collect()
+}
+
+/// Whether one of `closing`, the items of the agent's commands to merge or close a pull request, is not among those
+/// `answered`, which had completed by a read that found the pull request open.
+fn unanswered(closing: &[ItemId], answered: &[ItemId]) -> bool {
+    closing.iter().any(|item| !answered.contains(item))
+}
+
+/// Whether `call`, a command line the agent ran, ran the user's `gh` to merge or close the pull request `number`,
+/// naming it or naming none, as on the thread's own branch, as T3 Code reads such a command.
+fn closes(call: &str, number: u64) -> bool {
+    call.split(['\n', ';', '&', '|']).any(|command| {
         let words: Vec<&str> = command.split_whitespace().map(|word| word.trim_matches(['"', '\''])).collect();
         let gh = |word: &str| word == "gh" || word.ends_with("/gh");
         let Some(at) = words
@@ -582,9 +592,6 @@ fn closed_by_agent(calls: &[String], number: u64) -> bool {
             return false;
         };
         let args = &words[at + 3..];
-        if args.contains(&"--auto") {
-            return false;
-        }
         // A comment ends the command, and the first pull request it names is the one it merges or closes.
         let named = (args.iter())
             .take_while(|word| !word.strip_prefix('#').is_some_and(|rest| rest.parse::<u64>().is_err()))
@@ -627,8 +634,12 @@ pub(crate) struct Memory(HashMap<String, Kept>);
 #[derive(Default)]
 struct Kept {
     validators: Validators,
+    /// When it was last read, or none where it is to be read on the next look.
     read_at: Option<u64>,
-    watches: Vec<u64>,
+    /// The watches it was last read for, by when each began, each with the agent's commands to merge or close it that
+    /// had completed by that read, which found it open: as T3 Code counts such a command only until the read at its
+    /// end, they merged or closed nothing, as a merge left to GitHub or a merge queue does.
+    watches: HashMap<u64, Vec<ItemId>>,
     failures: u32,
 }
 
@@ -693,9 +704,11 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
         let folder = PathBuf::from(members[0].thread.folder());
         let git = daemon.git();
         let changed = kept.validators.changed(git, &folder, &target).await.unwrap_or(true);
+        let closing: Vec<Vec<ItemId>> = members.iter().map(closing_calls).collect();
+        // A command that merges or closes is followed by a read, which tells whether it did.
         let due = kept.read_at.is_none_or(|at| now.saturating_sub(at) >= REREAD_MS)
-            || members.iter().any(|member| {
-                !kept.watches.contains(&member.watch.started)
+            || members.iter().zip(&closing).any(|(member, closing)| {
+                kept.watches.get(&member.watch.started).is_none_or(|answered| unanswered(closing, answered))
                     || member.watch.checks_pending.is_none()
                     || member.watch.checks_awaited_since.is_some_and(|since| now.saturating_sub(since) >= NO_CHECKS_MS)
             });
@@ -705,6 +718,8 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
         let read = match read(git, &folder, &target).await {
             Ok(read) => read,
             Err(why) => {
+                // The validators may already have taken the change this read was to see, so the next look reads.
+                kept.read_at = None;
                 kept.failures = if out_of_reach(&why) { 0 } else { kept.failures + 1 };
                 if kept.failures >= READ_FAILURE_LIMIT {
                     kept.failures = 0;
@@ -716,13 +731,15 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
                 continue;
             }
         };
-        (kept.read_at, kept.watches, kept.failures) =
-            (Some(now), members.iter().map(|member| member.watch.started).collect(), 0);
+        let answered = members.iter().map(|member| member.watch.started).zip(closing).collect();
+        let answered_before = std::mem::replace(&mut kept.watches, answered);
+        (kept.read_at, kept.failures) = (Some(now), 0);
         let snapshot = read.snapshot();
         for member in &members {
             if read.state != PullRequestState::Open {
                 let watch = PullRequestWatch { ended: true, ..member.watch.clone() };
-                let by_agent = closed_by_agent(&member.thread.commands_since(watch.since), member.link.number);
+                let answered = answered_before.get(&member.watch.started).map_or(&[][..], Vec::as_slice);
+                let by_agent = unanswered(&closing_calls(member), answered);
                 let news = (!by_agent).then(|| ended(member.link.number, &member.link.url, &read));
                 tell(member, watch, Some(snapshot.clone()), news);
                 continue;

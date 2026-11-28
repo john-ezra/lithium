@@ -72,7 +72,8 @@ fn running(model: Option<&str>, policy: Option<&Approval>, sandbox: Option<&Sand
         SandboxKind::Other => None,
     });
     let mode: Vec<&str> = policy.into_iter().chain(sandbox).collect();
-    Settings { model: model.and_then(Setting::new), mode: Setting::new(mode.join(", ")), runtime_mode: None }
+    let mode = Setting::new(mode.join(", "));
+    Settings { model: model.and_then(Setting::new), mode, runtime_mode: None, plan: false }
 }
 
 /// The windows `snapshot` tells of, each by its length, if they are of Codex's own limit. Those of the other limits a
@@ -423,6 +424,7 @@ mod tests {
             model: model.and_then(Setting::new),
             mode: mode.and_then(Setting::new),
             runtime_mode: None,
+            plan: false,
         };
 
         let modes = [
