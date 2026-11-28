@@ -45,8 +45,8 @@ mod writer;
 
 pub use accounts::{Launching, Provided, Provider, Setup};
 pub use agent::{
-    Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, Given, ListFuture, Lister, OpenItem,
-    RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+    Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, Given, ListFuture, Lister, NotRewound,
+    OpenItem, RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use attachments::Attached;

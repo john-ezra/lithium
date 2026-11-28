@@ -70,10 +70,10 @@ pub trait Agent: Send + 'static {
 
     /// Takes the provider's conversation back to before the turn that the item `to` opened, between turns, so that the
     /// next turn follows on from the turn before that one, or starts the conversation afresh if there was none: the
-    /// thread keeps its first `kept` turns. The error says, for the user, why it could not, when the conversation is as
-    /// it was. Only an agent that [rewinds](Self::rewinds) is asked.
+    /// thread keeps its first `kept` turns. The error says why it could not, when the conversation is as it was. Only
+    /// an agent that [rewinds](Self::rewinds) is asked.
     fn rewind(&mut self, _to: ItemId, _kept: usize) -> RewindFuture<'_> {
-        Box::pin(std::future::ready(Err(CANNOT_REWIND.to_owned())))
+        Box::pin(std::future::ready(Err(NotRewound::Cannot(CANNOT_REWIND.to_owned()))))
     }
 }
 
@@ -87,7 +87,16 @@ pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
 
 pub type EndedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 
-pub type RewindFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+pub type RewindFuture<'a> = Pin<Box<dyn Future<Output = Result<(), NotRewound>> + Send + 'a>>;
+
+/// Why an agent's provider's conversation was not taken back, in words for the user.
+#[derive(Debug)]
+pub enum NotRewound {
+    /// The provider was asked and failed to.
+    Failed(String),
+    /// The agent knows without asking the provider that it cannot, so asking again will not change it.
+    Cannot(String),
+}
 
 /// Lists the models an agent offers, asking its provider, for no thread.
 pub type Lister = Arc<dyn Fn() -> ListFuture + Send + Sync>;
@@ -205,8 +214,8 @@ pub(crate) async fn wake(agent: &mut dyn Agent) -> Option<String> {
 
 /// Has `agent` take its provider's conversation back to before the turn the item `to` opened, as [`Agent::rewind`]
 /// says, and says why not, as when the agent panics.
-pub(crate) async fn rewind(agent: &mut dyn Agent, to: ItemId, kept: usize) -> Result<(), String> {
-    caught(move || agent.rewind(to, kept)).await.unwrap_or_else(|panic| Err(panicked(panic).0))
+pub(crate) async fn rewind(agent: &mut dyn Agent, to: ItemId, kept: usize) -> Result<(), NotRewound> {
+    caught(move || agent.rewind(to, kept)).await.unwrap_or_else(|panic| Err(NotRewound::Failed(panicked(panic).0)))
 }
 
 /// What the future `start` makes comes to, or the panic of the call that makes it or of the future.
