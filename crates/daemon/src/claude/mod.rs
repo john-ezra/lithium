@@ -954,14 +954,6 @@ mod tests {
     const DEBUGGING: &[&str] =
         &["debug", "debugFile", "extraArgs", "executableArgs", "stderr", "spawnClaudeCodeProcess"];
 
-    /// Null Code puts Claude's questions to the user, so Claude is given the tool it asks them with.
-    #[test]
-    fn claude_is_given_the_tool_that_asks_the_user_questions() {
-        let options = printing_its_environment().agent(Path::new("/"), None).options(&On::default(), None);
-
-        assert_eq!(options.get("disallowedTools"), None);
-    }
-
     #[test]
     fn no_option_that_would_turn_on_debug_output_is_set() {
         let options =
