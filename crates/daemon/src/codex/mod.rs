@@ -15,6 +15,7 @@ mod translate;
 use crate::agent::{
     Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
+use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use crate::tools::{self, Bridge, Issued};
@@ -302,20 +303,21 @@ impl Server {
         self.next - 1
     }
 
-    /// Asks Codex to start a turn as `begin` says, for the message `turn` answers, on what the user chose, returning
-    /// the request's id and the answer Codex owes it.
+    /// Asks Codex to start a turn as `begin` says, for the message `turn` answers, with what it attaches, on what the
+    /// user chose, returning the request's id and the answer Codex owes it.
     async fn start(&mut self, turn: &mut Turn, begin: Begin<'_>) -> Result<(RequestId, Owed), TurnFailed> {
-        turn.handing_over()?;
         let input = match begin {
-            Begin::Message(text) => vec![UserInput::Text { text: text.to_owned() }],
+            Begin::Message(text) => input(text, turn.attachments()).await?,
             Begin::Resume => Vec::new(),
             Begin::Compact => {
+                turn.handing_over()?;
                 let id = self.next_id();
                 let params = ThreadParams { thread_id: self.conversation.clone() };
                 let owed = self.adapter.ask(&protocol::request(id, ClientRequest::ThreadCompactStart(params)));
                 return Ok((RequestId::Number(id), owed));
             }
         };
+        turn.handing_over()?;
         let Selection { model, mode, plan, mut options } = turn.selection();
         let model = model.map(|model| model.id);
         let (approval_policy, approvals_reviewer, sandbox_policy) = policy(mode);
@@ -343,12 +345,8 @@ impl Server {
     }
 
     /// Sends `text` into the running turn, which Codex named `turn`, and returns the request's id.
-    fn steer(&mut self, turn: &str, text: String) -> RequestId {
-        let params = TurnSteerParams {
-            thread_id: self.conversation.clone(),
-            expected_turn_id: turn.to_owned(),
-            input: vec![UserInput::Text { text }],
-        };
+    fn steer(&mut self, turn: &str, input: Vec<UserInput>) -> RequestId {
+        let params = TurnSteerParams { thread_id: self.conversation.clone(), expected_turn_id: turn.to_owned(), input };
         let id = self.next_id();
         self.adapter.send(&protocol::request(id, ClientRequest::TurnSteer(params)));
         RequestId::Number(id)
@@ -375,6 +373,18 @@ impl Server {
         self.adapter.send(&protocol::request(id, ClientRequest::TurnInterrupt(params)));
         RequestId::Number(id)
     }
+}
+
+/// What a turn hands Codex of the message `text` and the files `attached` to it, as T3 Code hands it: the text,
+/// pointing Codex to every file, then each image of a type Codex takes, inline, as the URL of its data.
+async fn input(text: &str, attached: &[Attached]) -> Result<Vec<UserInput>, TurnFailed> {
+    let text = attachments::with_paths(text, attached);
+    let mut input: Vec<UserInput> = (!text.is_empty()).then_some(UserInput::Text { text }).into_iter().collect();
+    for image in attached.iter().filter(|file| file.is_native_image()) {
+        let data = image.base64().await.map_err(TurnFailed)?;
+        input.push(UserInput::Image { url: format!("data:{};base64,{data}", image.essence()) });
+    }
+    Ok(input)
 }
 
 /// What Null Code says, after a failure that may be Codex not following the protocol Null Code speaks, of the Codex
@@ -860,7 +870,7 @@ impl Following<'_> {
         let waited = tokio::time::sleep_until(continuing.unwrap_or_else(tokio::time::Instant::now));
         let awaited = tokio::select! {
             awaited = self.server.adapter.awaiting(self.owed.as_ref()) => awaited,
-            action = self.turn.from_user() => return self.act(action).map_or(Ok(None), Err),
+            action = self.turn.from_user() => return self.act(action).await.map_or(Ok(None), Err),
             () = waited, if continuing.is_some() => {
                 // Codex did not go on with the goal, which is paused, so that it is not left active with no turn.
                 self.pause_goal();
@@ -1103,7 +1113,7 @@ impl Following<'_> {
     /// turn has no turn to name to Codex, and ends it at once, as does one after Codex has ended it. Once the user has
     /// interrupted, the requests still open can no longer be answered, and are denied. A message sent into the turn
     /// goes to Codex once Codex has named the turn, and until the turn ends or is interrupted, as T3 Code sends one.
-    fn act(&mut self, action: FromUser) -> Option<Ending> {
+    async fn act(&mut self, action: FromUser) -> Option<Ending> {
         match action {
             FromUser::Interrupt if self.ended.is_some() => return self.ended.take(),
             FromUser::Interrupt => {
@@ -1136,7 +1146,17 @@ impl Following<'_> {
                     && self.ended.is_none()
                     && let Some(message) = self.turn.steer(message)
                 {
-                    self.steering.push(self.server.steer(&turn, message.text));
+                    let attached = self.turn.attached(&message.attachments);
+                    let input = match input(&message.text, &attached).await {
+                        Ok(input) => input,
+                        // The message is the turn's now, so it goes, pointing Codex to every file, as Codex would
+                        // find no file whose stored copy cannot be read.
+                        Err(TurnFailed(why)) => {
+                            eprintln!("nullcoded: steered Codex without an image inline: {why}");
+                            vec![UserInput::Text { text: attachments::with_paths(&message.text, &attached) }]
+                        }
+                    };
+                    self.steering.push(self.server.steer(&turn, input));
                 }
             }
         }
@@ -1267,16 +1287,19 @@ impl Agent for CodexAgent {
             let Start::Message(text) = start else {
                 return Ok(());
             };
-            if let Some(command) = commands::goal(text) {
+            // A message that attaches files is an ordinary prompt, as T3 Code reads one.
+            let bare = turn.attachments().is_empty();
+            if let Some(command) = commands::goal(text).filter(|_| bare) {
                 return self.goal(command, turn).await;
             }
-            let begin = if commands::compacts(text) { Begin::Compact } else { Begin::Message(text) };
+            let begin = if bare && commands::compacts(text) { Begin::Compact } else { Begin::Message(text) };
             self.run(turn, begin, false).await
         })
     }
 
     /// Reads what the kept app-server writes between turns, turning away what Codex asks, until it ends, when it is
-    /// dropped, and the next message starts another, which resumes the conversation. Codex starts no turn by itself.
+    /// dropped, and the next message starts another, which resumes the conversation. A turn Codex starts by itself
+    /// between turns is passed over.
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(async move {
             loop {
@@ -1328,6 +1351,19 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn an_image_attached_goes_to_codex_after_the_text_that_points_to_it() {
+        let directory = crate::store::tests::TestDirectory::new();
+        let image = crate::attachments::tests::image(&directory);
+
+        let input = input("Look", std::slice::from_ref(&image)).await.unwrap();
+
+        let data = nullcode_protocol::Bytes(crate::attachments::tests::PIXELS.to_vec()).base64();
+        let text = crate::attachments::tests::pointed(&image);
+        let wanted = [UserInput::Text { text }, UserInput::Image { url: format!("data:image/png;base64,{data}") }];
+        assert_eq!(json!(input), json!(wanted));
+    }
 
     /// The lines with which Codex 0.999.0, with someone signed in, answers the first `n` requests of a conversation it
     /// starts as "conversation", the fourth naming the turn "turn", each as a write of its own.

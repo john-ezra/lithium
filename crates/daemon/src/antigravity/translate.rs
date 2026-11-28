@@ -6,6 +6,7 @@
 //! version Null Code was built with would fail to read whole. So they are read here with types of this module's own,
 //! which read only what Null Code uses and pass over the rest, a part at a time.
 
+use super::attach::Prompts;
 use nullcode_protocol::{Command, ItemKind, Model, RuntimeMode, Selection, Setting, Settings};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -326,6 +327,8 @@ pub(crate) struct Agreed {
     /// Whether it resumes a session without replaying it, or else loads one, replaying it.
     pub resume: bool,
     pub load: bool,
+    /// What it takes in a prompt besides text.
+    pub prompts: Prompts,
     /// Whether a prompt sent while a turn runs joins that turn, as `agy` from 1.5.0 takes one, where before it
     /// refused one.
     pub steers: bool,
@@ -338,8 +341,20 @@ pub(crate) fn initialized(result: &RawValue) -> Option<Agreed> {
     let capabilities = answer.agent_capabilities.unwrap_or_default();
     let resume = capabilities.session_capabilities.and_then(|session| session.resume);
     let resume = matches!(resume, Some(serde_json::Value::Object(_) | serde_json::Value::Bool(true)));
+    let prompts = capabilities.prompt_capabilities.unwrap_or_default();
+    let prompts = Prompts {
+        image: prompts.image.unwrap_or(false),
+        audio: prompts.audio.unwrap_or(false),
+        embedded: prompts.embedded_context.unwrap_or(false),
+    };
     let steers = answer.agent_info.and_then(|info| info.version).is_some_and(|version| steers(&version));
-    Some(Agreed { version: answer.protocol_version, resume, load: capabilities.load_session.unwrap_or(false), steers })
+    Some(Agreed {
+        version: answer.protocol_version,
+        resume,
+        load: capabilities.load_session.unwrap_or(false),
+        prompts,
+        steers,
+    })
 }
 
 /// Whether `agy` of `version` takes a prompt sent while a turn runs into that turn, as T3 Code reads the version:
@@ -544,6 +559,19 @@ struct AgentCapabilities {
     load_session: Option<bool>,
     #[serde(default, deserialize_with = "lenient")]
     session_capabilities: Option<SessionCapabilities>,
+    #[serde(default, deserialize_with = "lenient")]
+    prompt_capabilities: Option<PromptCapabilities>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptCapabilities {
+    #[serde(default, deserialize_with = "lenient")]
+    image: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    audio: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    embedded_context: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1253,13 +1281,25 @@ mod tests {
 
         let resumes = json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true,
             "sessionCapabilities": {"resume": {}, "made_up": 7}}, "authMethods": [{"made": "up"}]});
-        assert_eq!(read(resumes), Some(Agreed { version: 1, resume: true, load: true, steers: false }));
+        assert_eq!(
+            read(resumes),
+            Some(Agreed { version: 1, resume: true, load: true, prompts: Prompts::default(), steers: false })
+        );
         let odd = json!({"protocolVersion": 2, "agentCapabilities": {"loadSession": "yes", "sessionCapabilities": 7}});
-        assert_eq!(read(odd), Some(Agreed { version: 2, resume: false, load: false, steers: false }));
+        assert_eq!(
+            read(odd),
+            Some(Agreed { version: 2, resume: false, load: false, prompts: Prompts::default(), steers: false })
+        );
         let turned_off = json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": false}}});
-        assert_eq!(read(turned_off), Some(Agreed { version: 1, resume: false, load: false, steers: false }));
+        assert_eq!(
+            read(turned_off),
+            Some(Agreed { version: 1, resume: false, load: false, prompts: Prompts::default(), steers: false })
+        );
         let null = json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": null}}});
-        assert_eq!(read(null), Some(Agreed { version: 1, resume: false, load: false, steers: false }));
+        assert_eq!(
+            read(null),
+            Some(Agreed { version: 1, resume: false, load: false, prompts: Prompts::default(), steers: false })
+        );
         let steers = |version: &str| {
             let answer = json!({"protocolVersion": 1, "agentInfo": {"name": "agy", "version": version}});
             read(answer).is_some_and(|agreed| agreed.steers)

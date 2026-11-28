@@ -2,6 +2,7 @@
 //! JSON. Everything Null Code decides about Claude is decided here: the options the adapter hands the SDK, and
 //! what each SDK message means for the conversation.
 
+mod attach;
 mod commands;
 mod options;
 mod translate;
@@ -11,6 +12,7 @@ pub use translate::takes_up;
 use crate::agent::{
     Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
+use crate::attachments;
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
 use crate::tools::{Bridge, Issued, Server};
@@ -335,6 +337,7 @@ impl Claude {
             kept: None,
             handed: None,
             not_bypassing: false,
+            sent: 0,
         }
     }
 }
@@ -366,6 +369,9 @@ pub struct ClaudeAgent {
     handed: Option<String>,
     /// Whether the thread has said that Claude Code would not bypass permissions, which it says once.
     not_bypassing: bool,
+    /// How much of the session's requests, in bytes, the messages the daemon has sent take, by which an image
+    /// attached is handed to Claude inline only while the requests have room for it. Counted while the daemon runs.
+    sent: u64,
 }
 
 /// An adapter kept from the last turn, with what it wrote that is still to be read, which goes with it.
@@ -673,6 +679,7 @@ impl ClaudeAgent {
             json!({"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": null,
                 "uuid": uuid})
         };
+        let prompt = &attachments::with_paths(prompt, turn.attachments());
         let on = On::of(turn.selection());
         if let Some(mut kept) = self.kept.take()
             && kept.caught_up().await
@@ -686,7 +693,15 @@ impl ClaudeAgent {
                 && let Some(model) = kept.set_model(&on.model).await
                 && let Some(flags) = kept.set_flags(&on).await
             {
-                let message = message(kept.content(prompt).await);
+                let content = kept.content(prompt).await;
+                let content = match attach::content(content, turn.attachments(), &mut self.sent).await {
+                    Ok(content) => content,
+                    Err(failed) => {
+                        self.kept = Some(kept);
+                        return Err(TurnFailed(failed));
+                    }
+                };
+                let message = message(content);
                 let handing = match (model, flags) {
                     (true, true) => turn.handing_over(),
                     (false, _) => Err(TurnFailed(MODEL_REFUSED.to_owned())),
@@ -708,7 +723,8 @@ impl ClaudeAgent {
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&self.options(&on, tools.as_ref()));
         let mut kept = Kept::new(adapter, on);
-        let message = message(kept.content(prompt).await);
+        let content = kept.content(prompt).await;
+        let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
         turn.handing_over()?;
         kept.adapter.send(&message);
         match kept.adapter.write_out().await {

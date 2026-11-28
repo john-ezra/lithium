@@ -338,7 +338,13 @@ mod tests {
         let Some(ClientMessage::Send { send_id, .. }) = sent.borrow().last().cloned() else { panic!("not sent") };
         let (item, selection) = (ItemId(2), Some(supervised.clone()));
         for taken in [
-            ThreadEvent::MessageWaiting { item, text: "First".to_owned(), send_id: Some(send_id), selection },
+            ThreadEvent::MessageWaiting {
+                item,
+                text: "First".to_owned(),
+                send_id: Some(send_id),
+                selection,
+                attachments: Vec::new(),
+            },
             ThreadEvent::TurnStarted { message: item },
             ThreadEvent::Selected { selection: supervised.clone() },
             // Another interface's message, handed over since.
@@ -364,6 +370,7 @@ mod tests {
         let agents = vec!["test".to_owned()];
         app.proxy()
             .send(DaemonMessage::List {
+                projects: Vec::new(),
                 remembered: Default::default(),
                 agents: agents.clone(),
                 choosing: agents,
@@ -396,7 +403,13 @@ mod tests {
         let remembered = Remembered { model: Some(model("first")), options: BTreeMap::new() };
         let remembered = BTreeMap::from([("test".to_owned(), remembered)]);
         app.proxy()
-            .send(DaemonMessage::List { agents: agents.clone(), choosing: agents, remembered, threads })
+            .send(DaemonMessage::List {
+                agents: agents.clone(),
+                choosing: agents,
+                remembered,
+                projects: Vec::new(),
+                threads,
+            })
             .unwrap();
         let before = runs_on(&settled(&app));
 
