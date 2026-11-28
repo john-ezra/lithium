@@ -2,18 +2,21 @@
 //! JSON. Everything Null Code decides about Claude is decided here: the options the adapter hands the SDK, and
 //! what each SDK message means for the conversation.
 
+mod commands;
 mod options;
 mod translate;
 
 pub use translate::takes_up;
 
-use crate::agent::{Agent, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture};
+use crate::agent::{
+    Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+};
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
 use crate::tools::{Bridge, Issued, Server};
-use nullcode_protocol::{Answer, ItemId, ItemKind, ModelList, RuntimeMode, Selection, ThreadId};
+use nullcode_protocol::{Answer, CommandList, ItemId, ItemKind, ModelList, RuntimeMode, Selection, ThreadId};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -288,6 +291,26 @@ impl Claude {
         })
     }
 
+    /// How Claude lists the commands and skills it offers a message in a folder: as its own program says there, from
+    /// an adapter started only to ask, for no thread, which is sent no prompt.
+    pub fn commander(&self) -> Commander {
+        let claude = self.clone();
+        Arc::new(move |folder: &Path| {
+            let (claude, folder) = (claude.clone(), folder.to_owned());
+            Box::pin(async move {
+                let Ok(adapter) = (claude.launch)(None, None).await else {
+                    let reason = "Claude's adapter would not start to say which commands Claude offers.";
+                    return CommandList::Unavailable { reason: reason.to_owned() };
+                };
+                let mut kept = Kept::new(adapter, On::default());
+                kept.adapter.send(&claude.agent(&folder, None).options(&On { mode: "default", ..On::default() }, None));
+                let commands = kept.listed("supported_commands", &commands::COMMAND_FIELDS).await;
+                let skills = kept.listed("skills", &commands::SKILL_FIELDS).await;
+                commands::listed(commands, skills)
+            })
+        })
+    }
+
     /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `session`, the
     /// identifier of the thread's session, if it has one.
     pub fn agent(&self, folder: &Path, session: Option<String>) -> ClaudeAgent {
@@ -415,6 +438,27 @@ impl Kept {
             }
         }
         Some(true)
+    }
+
+    /// What the adapter's call `call`, asking for `fields`, came to, or `None` if it did not answer or was refused.
+    async fn listed(&mut self, call: &str, fields: &[&str]) -> Option<Value> {
+        match self.call(json!({"type": call, "fields": fields})).await {
+            Some(Answered::With(listed)) => Some(listed),
+            Some(Answered::Refused) | None => None,
+        }
+    }
+
+    /// The content of the user message `text`, with each of Claude's skills it names run as Claude Code runs one,
+    /// as [`commands::content`] says, asking the adapter which skills Claude has only where `text` names any.
+    async fn content(&mut self, text: &str) -> Value {
+        if !commands::names_skills(text) {
+            return json!(text);
+        }
+        let skills = match commands::listed(Some(json!([])), self.listed("skills", &commands::SKILL_FIELDS).await) {
+            CommandList::Listed { skills, .. } => skills.into_iter().map(|skill| skill.name).collect(),
+            CommandList::Unavailable { .. } => HashSet::new(),
+        };
+        commands::content(text, &skills)
     }
 
     /// How the adapter answers `call`, between turns, an answer it owes at once, as [`Adapter::ask`] says, or `None` if
@@ -600,12 +644,16 @@ impl ClaudeAgent {
         options
     }
 
-    /// An adapter that has taken `message`, the message `turn` answers, on what the user chose: the one kept from the
-    /// last turn, unless it is known to have ended or reported its own failure since, or cannot run in the mode
-    /// chosen, or else a new one, which resumes the session if there is one. The message is written once, whichever
-    /// it is. The turn fails, and the adapter is kept, where Claude Code would not change to the model
-    /// chosen, or where a new adapter would end what Claude runs in the background.
-    async fn deliver(&mut self, turn: &mut Turn, message: &Value) -> Result<Kept, TurnFailed> {
+    /// An adapter that has taken `prompt`, the message `turn` answers, as the user message identified as `uuid`, on
+    /// what the user chose: the one kept from the last turn, unless it is known to have ended or reported its own
+    /// failure since, or cannot run in the mode chosen, or else a new one, which resumes the session if there is one.
+    /// The message is written once, whichever it is. The turn fails, and the adapter is kept, where Claude Code would
+    /// not change to the model chosen, or where a new adapter would end what Claude runs in the background.
+    async fn deliver(&mut self, turn: &mut Turn, prompt: &str, uuid: &str) -> Result<Kept, TurnFailed> {
+        let message = |content: Value| {
+            json!({"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": null,
+                "uuid": uuid})
+        };
         let on = On::of(turn.selection());
         if let Some(mut kept) = self.kept.take()
             && kept.caught_up().await
@@ -619,6 +667,7 @@ impl ClaudeAgent {
                 && let Some(model) = kept.set_model(&on.model).await
                 && let Some(flags) = kept.set_flags(&on).await
             {
+                let message = message(kept.content(prompt).await);
                 let handing = match (model, flags) {
                     (true, true) => turn.handing_over(),
                     (false, _) => Err(TurnFailed(MODEL_REFUSED.to_owned())),
@@ -628,7 +677,7 @@ impl ClaudeAgent {
                     self.kept = Some(kept);
                     return Err(failed);
                 }
-                kept.adapter.send(message);
+                kept.adapter.send(&message);
                 if kept.adapter.write_out().await.is_ok() {
                     return Ok(kept);
                 }
@@ -639,11 +688,13 @@ impl ClaudeAgent {
         let (tools, issued) = issued.map_err(would_not_start)?.unzip();
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&self.options(&on, tools.as_ref()));
+        let mut kept = Kept::new(adapter, on);
+        let message = message(kept.content(prompt).await);
         turn.handing_over()?;
-        adapter.send(message);
-        match adapter.write_out().await {
-            Ok(()) => Ok(Kept::new(adapter, on)),
-            Err(_) => Err(TurnFailed(adapter.stopped(None).await)),
+        kept.adapter.send(&message);
+        match kept.adapter.write_out().await {
+            Ok(()) => Ok(kept),
+            Err(_) => Err(TurnFailed(kept.adapter.stopped(None).await)),
         }
     }
 
@@ -921,11 +972,7 @@ impl Agent for ClaudeAgent {
                     Some(kept) => kept,
                     None => return Err(TurnFailed(STOPPED.to_owned())),
                 },
-                _ => {
-                    let message = json!({"type": "user", "message": {"role": "user", "content": prompt},
-                        "parent_tool_use_id": null, "uuid": uuid});
-                    self.deliver(turn, &message).await?
-                }
+                _ => self.deliver(turn, prompt, &uuid).await?,
             };
             self.follow(kept, turn, Some(uuid)).await.map_err(Unfinished::reason)
         })

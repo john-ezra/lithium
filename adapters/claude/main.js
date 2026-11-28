@@ -2,7 +2,8 @@
 // options for one query(), passed on untouched but for the permission callback, which JSON cannot carry. Each later
 // line is {"type":"interrupt"}, which interrupts the query; {"type":"permission_result","id":...,"result":...}, the
 // daemon's answer to a permission request; a call of the query's, {"type":"supported_models","id":...,"fields":...},
-// {"type":"set_model","id":...,"model":...,"fields":...}, or
+// {"type":"supported_commands","id":...,"fields":...}, {"type":"skills","id":...,"fields":...}, which reloads the
+// skills and lists them, {"type":"set_model","id":...,"model":...,"fields":...}, or
 // {"type":"apply_flag_settings","id":...,"settings":...,"fields":...}, which the adapter answers with
 // {"type":"call_result","id":...,"result":...}, holding only the fields named of what the SDK answered, or with
 // {"type":"call_error","id":...}, which says nothing of why, since what the SDK's error says is free-form and may name
@@ -125,6 +126,10 @@ async function dispatch(conversation) {
       asking.delete(message.id);
     } else if (message.type === "supported_models") {
       answer(message.id, message.fields, () => conversation.supportedModels());
+    } else if (message.type === "supported_commands") {
+      answer(message.id, message.fields, () => conversation.supportedCommands());
+    } else if (message.type === "skills") {
+      answer(message.id, message.fields, async () => (await conversation.reloadSkills()).skills);
     } else if (message.type === "set_model") {
       answer(message.id, message.fields, () => conversation.setModel(message.model));
     } else if (message.type === "apply_flag_settings") {

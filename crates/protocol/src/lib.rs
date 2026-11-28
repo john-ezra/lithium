@@ -128,7 +128,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +233,15 @@ pub enum ClientMessage {
     /// Asks which models the user may choose for the agent the daemon knows by the name `agent`. The daemon answers
     /// with a [`DaemonMessage::Models`], once its provider has said, or at once if it said before.
     Models { agent: String },
+    /// Asks which commands and skills the agent the daemon knows by the name `agent` offers for a message whose
+    /// thread works in `folder`, an absolute path on the daemon's machine, as its provider lists them there. The
+    /// daemon answers with a [`DaemonMessage::Commands`], once its provider has said.
+    Commands { agent: String, folder: String },
+    /// Asks for the files and folders under `folder`, an absolute path on the daemon's machine, whose paths match
+    /// `query`, best first, as the daemon finds them now, leaving out what Git ignores there. `request` is the
+    /// client's number for the request, which the answer, a [`DaemonMessage::Files`], names, and which may come after
+    /// the answers to what was sent after it.
+    Files { folder: String, query: String, request: u64 },
     /// Asks what differs in the repository of the folder of `thread` from the commit the folder was at when the
     /// thread started, or, for a thread with no record of that, from the commit it is at now. The daemon reads it
     /// from Git now, and answers once Git has said, with a [`DaemonMessage::Diff`] or a [`DaemonMessage::NoDiff`],
@@ -340,6 +349,19 @@ pub enum DaemonMessage {
     Models {
         agent: String,
         models: ModelList,
+    },
+    /// The commands and skills the agent named `agent` offers in `folder`, as a [`ClientMessage::Commands`] asked.
+    Commands {
+        agent: String,
+        folder: String,
+        commands: CommandList,
+    },
+    /// The files and folders the [`ClientMessage::Files`] numbered `request` found, best first, and whether there
+    /// were more that match than these. A folder that cannot be read has none.
+    Files {
+        request: u64,
+        entries: Vec<FileEntry>,
+        truncated: bool,
     },
     /// What differs in the repository of the folder of `thread`, as the [`ClientMessage::Diff`] numbered `request`
     /// asked.
@@ -763,6 +785,47 @@ pub enum ModelList {
     },
     /// None can be listed now, for this reason, in words for the user.
     Unavailable { reason: String },
+}
+
+/// The commands and skills an agent offers a message, as its provider lists them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CommandList {
+    /// In the order the provider gives them, each name once.
+    Listed { commands: Vec<Command>, skills: Vec<Skill> },
+    /// None can be listed now, for this reason, in words for the user.
+    Unavailable { reason: String },
+}
+
+/// A command the agent's provider runs when a message starts with `/` and its name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Command {
+    /// Its name, without the `/`.
+    pub name: String,
+    /// What it does, in the provider's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// What it takes after its name, in the provider's words, such as `<file>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// A skill the agent's provider runs where a message names it as `$` and its name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skill {
+    pub name: String,
+    /// What it does, in the provider's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// A file or a folder a [`ClientMessage::Files`] found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    /// Its path from the folder searched, with `/` between its parts.
+    pub path: String,
+    /// Whether it is a folder.
+    pub folder: bool,
 }
 
 /// What a thread's agent runs on, as its provider's own program last said, which is never what Null Code asked it to

@@ -18,6 +18,7 @@ mod codex;
 mod connection;
 mod daemon;
 mod delegation;
+mod files;
 mod git;
 mod head;
 mod jsonrpc;
@@ -31,8 +32,8 @@ mod thread;
 mod tools;
 
 pub use agent::{
-    Agent, Constructor, EndedFuture, FromUser, ListFuture, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture,
-    WakeFuture,
+    Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, ListFuture, Lister, OpenItem, Start, Turn,
+    TurnFailed, TurnFuture, WakeFuture,
 };
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use child::Adapter;
