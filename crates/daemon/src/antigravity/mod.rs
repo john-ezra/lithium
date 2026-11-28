@@ -8,6 +8,7 @@
 mod attach;
 mod rpc;
 mod translate;
+mod write;
 
 use crate::agent::{
     Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
@@ -33,9 +34,9 @@ use std::sync::{Arc, Mutex};
 use tokio::process::Command;
 use translate::{Configurable, Key, Step, Translator};
 
-/// Starts an `agy acp`, or a stand-in for one, for a thread whose folder is given, holding what it is handed for as
-/// long as it runs.
-type Launch = dyn Fn(ThreadId, PathBuf, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
+/// Starts an `agy acp`, or a stand-in for one, for a thread, or for none, as to write, in the folder given, holding
+/// what it is handed for as long as it runs.
+type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
     + Sync;
 
@@ -103,7 +104,7 @@ impl Antigravity {
                 let (mut command, groups) = (command(), groups.clone());
                 command.current_dir(&folder);
                 Box::pin(async move {
-                    Adapter::spawn(&mut command, "Antigravity's agy", Some(thread), &groups, issued)
+                    Adapter::spawn(&mut command, "Antigravity's agy", thread, &groups, issued)
                         .await
                         .map_err(|error| unstarted(error, &command, &folder))
                 })
@@ -456,8 +457,9 @@ impl AntigravityAgent {
         let issued = self.antigravity.bridge.as_ref().map(|bridge| bridge.issue(turn.thread())).transpose();
         let (tools, issued) = issued.map_err(would_not_start)?.unzip();
         let servers: Vec<McpServer> = tools.iter().map(mcp_server).collect();
-        let adapter =
-            (self.antigravity.launch)(turn.thread(), self.folder.clone(), issued).await.map_err(would_not_start)?;
+        let adapter = (self.antigravity.launch)(Some(turn.thread()), self.folder.clone(), issued)
+            .await
+            .map_err(would_not_start)?;
         let mut connection = Connection {
             adapter,
             calls: Calls::default(),

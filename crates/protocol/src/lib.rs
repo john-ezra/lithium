@@ -138,7 +138,7 @@ mod terminal;
 pub mod tools;
 
 pub use attachment::{Attachment, ContentHash, Upload};
-pub use choice::{ModelOption, OptionValue, Options, Remembered};
+pub use choice::{ModelOption, OptionValue, Options, Remembered, Writer};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
 pub use git::{ChangedFile, GitAct, GitAction, GitDone, GitStatus};

@@ -1,5 +1,5 @@
 use crate::account::Account;
-use crate::agent::{Agent, Commander, Constructor, Lister};
+use crate::agent::{Agent, Commander, Constructor, ListFuture, Lister};
 use crate::files;
 use crate::git::{Git, Made};
 use crate::git_actions::Acting;
@@ -11,6 +11,7 @@ use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use crate::tools::Tools;
+use crate::writer::{Write, Writer};
 use nullcode_protocol::{
     CommandList, ContentHash, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model, ModelList, ModelOption,
     NewWorktree, Project, ProjectId, Remembered, Removable, Selection, SendId, Task, TerminalId, TerminalSize,
@@ -34,6 +35,8 @@ pub struct Agents {
     listers: BTreeMap<String, Lister>,
     /// How each agent whose provider lists commands and skills for a message lists them.
     commanders: BTreeMap<String, Commander>,
+    /// How each agent whose provider writes the text Null Code has written for the user writes it.
+    writers: BTreeMap<String, Write>,
     /// The first registered, which starts a thread whose start names no agent.
     first: Option<String>,
     tools: Tools,
@@ -79,6 +82,13 @@ impl Agents {
     /// Has the agent registered as `name` offer the commands and skills `commander` lists in a thread's folder.
     pub fn listing_commands(mut self, name: impl Into<String>, commander: Commander) -> Self {
         self.commanders.insert(name.into(), commander);
+        self
+    }
+
+    /// Has the agent registered as `name` write, where the user chooses its provider to, the text Null Code has
+    /// written for the user, as `write` writes it.
+    pub fn writing(mut self, name: impl Into<String>, write: Write) -> Self {
+        self.writers.insert(name.into(), write);
         self
     }
 
@@ -560,8 +570,20 @@ impl Daemon {
             git: self.git.clone(),
             thread: served.thread.clone(),
             heads: served.head.clone(),
-            models: Box::pin(self.models("codex".to_owned())),
+            writer: self.writer(),
         })
+    }
+
+    /// Who writes the text Null Code has written for the user, as the user chose.
+    pub(crate) fn writer(&self) -> Writer {
+        let chosen = nullcode_protocol::Writer::default();
+        let write = self.agents.writers.get(&chosen.agent).cloned();
+        let (lister, models) = (self.agents.listers.get(&chosen.agent).cloned(), Arc::clone(&self.models));
+        let agent = chosen.agent.clone();
+        let listing = Arc::new(move || -> ListFuture {
+            Box::pin(held_or_listed(agent.clone(), lister.clone(), Arc::clone(&models)))
+        });
+        Writer::new(chosen, write, listing)
     }
 
     /// What reads the whole of the content kept by `hash`, as text. The error says, for the user, why it cannot be
@@ -582,19 +604,7 @@ impl Daemon {
     /// are held from then on.
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static {
         let lister = self.agents.listers.get(&agent).cloned();
-        let held = self.models.lock().expect("the models are consistent").get(&agent).cloned();
-        let models = Arc::clone(&self.models);
-        async move {
-            let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
-            if let Some((models, options)) = held {
-                return ModelList::Listed { models, options };
-            }
-            let listed = lister().await;
-            if let ModelList::Listed { models: listed, options } = &listed {
-                models.lock().expect("the models are consistent").insert(agent, (listed.clone(), options.clone()));
-            }
-            listed
-        }
+        held_or_listed(agent, lister, Arc::clone(&self.models))
     }
 
     /// The commands and skills the agent named `agent` offers a message in `folder`, as its provider lists them now;
@@ -797,6 +807,25 @@ impl Daemon {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.starting.lock().expect("the starts under way are consistent")
     }
+}
+
+/// The models the agent named `agent` offers, among `models`, which holds those each provider listed before, or else
+/// those `lister` lists now, which are held from then on; none for an agent with no lister.
+async fn held_or_listed(
+    agent: String,
+    lister: Option<Lister>,
+    models: Arc<Mutex<HashMap<String, Listed>>>,
+) -> ModelList {
+    let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
+    let held = models.lock().expect("the models are consistent").get(&agent).cloned();
+    if let Some((models, options)) = held {
+        return ModelList::Listed { models, options };
+    }
+    let listed = lister().await;
+    if let ModelList::Listed { models: listed, options } = &listed {
+        models.lock().expect("the models are consistent").insert(agent, (listed.clone(), options.clone()));
+    }
+    listed
 }
 
 /// Gives each of `stored`, the threads loaded as the daemon starts, in increasing order of id, its project: the one its

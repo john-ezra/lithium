@@ -34,6 +34,7 @@ mod terminal;
 mod test_agent;
 mod thread;
 mod tools;
+mod writer;
 
 pub use agent::{
     Agent, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, Given, ListFuture, Lister, OpenItem, Start,
@@ -53,6 +54,7 @@ pub use store::{Store, VERSION as THREAD_VERSION, read_thread};
 pub use terminal::Terminals;
 pub use test_agent::{REPLY, TestAgent};
 pub use tools::{Bridge, MODE as TOOLS_MODE, Tools, bridge};
+pub use writer::{Write, WriteFuture, Writing, claude as claude_writer, codex as codex_writer};
 
 use daemon::Daemon;
 use std::convert::Infallible;

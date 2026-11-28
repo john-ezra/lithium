@@ -1,7 +1,7 @@
 use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
 use nullcoded::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LocalSocket, Store, TOOLS_MODE, Terminals, TestAgent, bridge,
-    serve, state_directory,
+    claude_writer, codex_writer, serve, state_directory,
 };
 use std::io::Write;
 use std::net::SocketAddr;
@@ -69,7 +69,7 @@ async fn daemon() -> ExitCode {
         }
     };
     let (git, terminals) = (Git::installed(), Terminals::login());
-    let agents = registered(agents, &claude, &codex, &antigravity);
+    let agents = registered(agents, &claude, &codex, &antigravity, &git);
     tokio::select! {
         result = serve(socket, store.clone(), agents, git.clone(), terminals.clone(), listen) => {
             let Err(error) = result;
@@ -164,8 +164,9 @@ async fn end_agents(
 
 /// `agents` with every agent a client can start threads on, by name, the first also for a client that names none.
 /// Each provider is registered here and nowhere else.
-fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Antigravity) -> Agents {
+fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Antigravity, git: &Git) -> Agents {
     let listers = (claude.lister(), codex.lister(), antigravity.lister());
+    let writers = (claude_writer(git), codex_writer(git), antigravity.writer());
     let commanders = (claude.commander(), codex.commander(), antigravity.commander());
     let (claude, codex, antigravity) = (claude.clone(), codex.clone(), antigravity.clone());
     agents
@@ -180,6 +181,9 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
         .listing_commands("claude", commanders.0)
         .listing_commands("codex", commanders.1)
         .listing_commands("antigravity", commanders.2)
+        .writing("claude", writers.0)
+        .writing("codex", writers.1)
+        .writing("antigravity", writers.2)
 }
 
 #[cfg(test)]
