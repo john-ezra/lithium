@@ -39,8 +39,7 @@ use translate::{Configurable, Key, Levels, Step, Translator};
 
 /// Starts an `agy acp`, or a stand-in for one, for a thread, or for none, as to write, in the folder given, holding
 /// what it is handed for as long as it runs, started as the account's setup says.
-type Launch =
-    dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
+type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
     + Sync;
 
