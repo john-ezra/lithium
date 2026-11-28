@@ -177,14 +177,17 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     ClientMessage::EditWaiting { thread: id, item, text } => {
-                        if let Some(thread) = daemon.thread(id) {
-                            thread.edit_waiting(item, text);
+                        let Some(thread) = daemon.thread(id) else { continue };
+                        if let Err(reason) = thread.edit_waiting(item, text.clone()) {
+                            let text = Some(text);
+                            writer.send(&DaemonMessage::NotChanged { thread: id, item, text, reason }).await?;
                         }
                         continue;
                     }
                     ClientMessage::RemoveWaiting { thread: id, item } => {
-                        if let Some(thread) = daemon.thread(id) {
-                            thread.remove_waiting(item);
+                        let Some(thread) = daemon.thread(id) else { continue };
+                        if let Err(reason) = thread.remove_waiting(item) {
+                            writer.send(&DaemonMessage::NotChanged { thread: id, item, text: None, reason }).await?;
                         }
                         continue;
                     }

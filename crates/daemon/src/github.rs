@@ -8,6 +8,7 @@
 pub(crate) mod pulls;
 pub(crate) mod watch;
 
+use crate::child::group::Written;
 use crate::git::Git;
 use crate::git::actions::Scratch;
 use serde::Deserialize;
@@ -61,6 +62,15 @@ async fn gh_given(
     input: Option<&[u8]>,
     kept: usize,
 ) -> Result<Printed, String> {
+    let ran = gh_ran(git, folder, args, input, kept).await?;
+    if ran.status.success() || ran.cut {
+        return Ok(Printed { text: String::from_utf8_lossy(&ran.stdout).into_owned(), cut: ran.cut });
+    }
+    Err(failed(&ran))
+}
+
+/// Runs `gh` as [`gh_given`] does, and says what it wrote, however it ended.
+async fn gh_ran(git: &Git, folder: &Path, args: &[&str], input: Option<&[u8]>, kept: usize) -> Result<Written, String> {
     let quiet: Vec<(&str, &OsStr)> = QUIET.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
     // The input goes through a file of the daemon's own, as `gh` reads it whole before it asks GitHub anything.
     let scratch = match input {
@@ -77,15 +87,16 @@ async fn gh_given(
         }
         _ => None,
     };
-    let ran = git.program_keeping("gh", folder, args, file, &quiet, LIMIT, kept).await?;
-    if ran.status.success() || ran.cut {
-        return Ok(Printed { text: String::from_utf8_lossy(&ran.stdout).into_owned(), cut: ran.cut });
-    }
+    git.program_keeping("gh", folder, args, file, &quiet, LIMIT, kept).await
+}
+
+/// Why `gh`, which `ran` ended, failed, for the user.
+fn failed(ran: &Written) -> String {
     let said = String::from_utf8_lossy(&ran.stderr);
-    Err(match said.trim() {
+    match said.trim() {
         "" => format!("GitHub CLI failed with code {}.", ran.status.code().unwrap_or(-1)),
         said => format!("GitHub CLI failed: {said}"),
-    })
+    }
 }
 
 /// Asks GitHub's GraphQL API on `host` `query` with `variables`, and says what its data came to.
@@ -96,12 +107,31 @@ pub(crate) async fn graphql(
     query: &str,
     variables: Value,
 ) -> Result<Value, String> {
+    graphql_tolerating(git, folder, host, query, variables, |_| false).await
+}
+
+/// Asks as [`graphql`] does, but takes the data GitHub answered with where each error it answered with besides is one
+/// `tolerated` passes over.
+pub(crate) async fn graphql_tolerating(
+    git: &Git,
+    folder: &Path,
+    host: &str,
+    query: &str,
+    variables: Value,
+    tolerated: impl Fn(&Value) -> bool,
+) -> Result<Value, String> {
     let body = serde_json::to_vec(&json!({"query": query, "variables": variables})).expect("JSON writes");
     let args = ["api", "graphql", "--hostname", host, "--input", "-"];
-    let printed = gh_given(git, folder, &args, Some(&body), PRINTED).await?;
-    let said: Value =
-        serde_json::from_str(&printed.text).map_err(|_| "GitHub CLI returned invalid GraphQL JSON.".to_owned())?;
-    if let Some(error) = said["errors"].as_array().and_then(|errors| errors.first()) {
+    let ran = gh_ran(git, folder, &args, Some(&body), PRINTED).await?;
+    let said: Option<Value> = serde_json::from_slice(&ran.stdout).ok();
+    let errors = said.as_ref().and_then(|said| said["errors"].as_array());
+    // `gh` fails on an answer that holds errors, though it prints the answer.
+    let tolerable = errors.is_some_and(|errors| !errors.is_empty() && errors.iter().all(&tolerated));
+    if !(ran.status.success() || ran.cut || tolerable) {
+        return Err(failed(&ran));
+    }
+    let said = said.ok_or_else(|| "GitHub CLI returned invalid GraphQL JSON.".to_owned())?;
+    if !tolerable && let Some(error) = said["errors"].as_array().and_then(|errors| errors.first()) {
         let message = error["message"].as_str().unwrap_or("GitHub refused the request.");
         return Err(format!("GitHub refused the request: {message}"));
     }
