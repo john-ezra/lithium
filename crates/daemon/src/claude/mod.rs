@@ -101,6 +101,13 @@ fn permission_mode(selection: &Selection) -> &'static str {
     }
 }
 
+/// The runtime mode Claude Code's permission mode `mode` is, as [`permission_mode`] puts each, if it puts one so.
+fn runtime_mode(mode: &str) -> Option<RuntimeMode> {
+    RuntimeMode::ALL
+        .into_iter()
+        .find(|runtime| permission_mode(&Selection { mode: *runtime, ..Selection::default() }) == mode)
+}
+
 /// What an adapter runs on: the model, by the name the SDK sets it by, or none for Claude Code's own; the permission
 /// mode, which a query takes as it starts; and the effort and fast mode, where they are chosen, or else Claude Code's
 /// own settings for them.

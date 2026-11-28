@@ -72,7 +72,7 @@ fn running(model: Option<&str>, policy: Option<&Approval>, sandbox: Option<&Sand
         SandboxKind::Other => None,
     });
     let mode: Vec<&str> = policy.into_iter().chain(sandbox).collect();
-    Settings { model: model.and_then(Setting::new), mode: Setting::new(mode.join(", ")) }
+    Settings { model: model.and_then(Setting::new), mode: Setting::new(mode.join(", ")), runtime_mode: None }
 }
 
 /// The windows `snapshot` tells of, each by its length, if they are of Codex's own limit. Those of the other limits a
@@ -98,9 +98,9 @@ pub struct Translator {
     /// Codex's id for the turn.
     turn: String,
     texts: HashMap<String, Text>,
-    /// The tool calls started and not yet ended, each with the title it was started with and the whole of what it
-    /// does, as [`whole`] gives it.
-    calls: HashMap<String, (String, Vec<String>)>,
+    /// The tool calls started and not yet ended, each with the title it was started with, the whole of what it does,
+    /// as [`whole`] gives it, and the input it was last given.
+    calls: HashMap<String, (String, Vec<String>, Option<Given>)>,
     /// What Codex last said of a failure it is not trying again, why the turn fails if Codex gives no reason of its
     /// own.
     error: Option<String>,
@@ -221,10 +221,11 @@ impl Translator {
     fn start_call(&mut self, id: &str, title: String, item: &ThreadItem, steps: &mut Vec<Step>) {
         if !self.calls.contains_key(id) {
             steps.push(Step::Start { key: id.to_owned(), kind: ItemKind::ToolCall, text: title.clone() });
-            if let Some(given) = given(item) {
-                steps.push(Step::Input { key: id.to_owned(), given });
+            let input = given(item);
+            if let Some(given) = &input {
+                steps.push(Step::Input { key: id.to_owned(), given: given.clone() });
             }
-            self.calls.insert(id.to_owned(), (title, whole(item)));
+            self.calls.insert(id.to_owned(), (title, whole(item), input));
         }
     }
 
@@ -236,7 +237,11 @@ impl Translator {
                 let Some((id, title)) = call(item) else { return };
                 // A call Codex ends without having said it started is shown whole as it ends.
                 self.start_call(id, title, item, steps);
-                self.calls.remove(id);
+                let started = self.calls.remove(id).and_then(|(_, _, input)| input);
+                // Codex says only as a web search ends what it searched for.
+                if let Some(given) = given(item).filter(|given| started.as_ref() != Some(given)) {
+                    steps.push(Step::Input { key: id.to_owned(), given });
+                }
                 let key = id.to_owned();
                 for content in contents(item) {
                     steps.push(Step::Attach { key: key.clone(), content });
@@ -257,7 +262,7 @@ impl Translator {
     /// The title of the tool call `id`, if the turn has started it and it has not ended, and the whole of what it
     /// does, which its title may be cut from.
     pub fn call(&self, id: &str) -> Option<(&str, &[String])> {
-        self.calls.get(id).map(|(title, held)| (title.as_str(), held.as_slice()))
+        self.calls.get(id).map(|(title, held, _)| (title.as_str(), held.as_slice()))
     }
 
     fn ended(&mut self, turn: Turn) -> Result<(), String> {
@@ -341,7 +346,9 @@ fn given(item: &ThreadItem) -> Option<Given> {
             Given::Edit(changes.iter().map(|change| change.path.clone()).collect())
         }
         ThreadItem::McpToolCall { arguments, .. } => Given::Tool(arguments.as_ref()?.to_string()),
-        ThreadItem::WebSearch { query, .. } => Given::Tool(serde_json::json!({ "query": query }).to_string()),
+        ThreadItem::WebSearch { query, .. } if !query.is_empty() => {
+            Given::Tool(serde_json::json!({ "query": query }).to_string())
+        }
         ThreadItem::ImageView { path, .. } => Given::Tool(serde_json::json!({ "path": path }).to_string()),
         _ => return None,
     })
@@ -390,6 +397,7 @@ mod tests {
         let said = |model: Option<&str>, mode: Option<&str>| Settings {
             model: model.and_then(Setting::new),
             mode: mode.and_then(Setting::new),
+            runtime_mode: None,
         };
 
         let modes = [
@@ -707,18 +715,20 @@ mod tests {
 
     #[test]
     fn a_web_search_shows_what_it_searched_for_and_an_image_view_the_image_it_looked_at() {
-        let search = json!({"type": "webSearch", "id": "w", "query": "rust edition", "action": null});
+        // Codex starts a search with no query, and says what it searched for as it completes.
+        let searching = json!({"type": "webSearch", "id": "w", "query": "", "action": null});
+        let searched = json!({"type": "webSearch", "id": "w", "query": "rust edition", "action": null});
         let view = json!({"type": "imageView", "id": "i", "path": "/work/a.png"});
         let mut translator = named();
         let steps = read_all(
             &mut translator,
-            vec![item("item/started", search.clone()), item("item/completed", search), item("item/completed", view)],
+            vec![item("item/started", searching), item("item/completed", searched), item("item/completed", view)],
         );
 
         assert_eq!(
             steps,
             [
-                start("w", ItemKind::ToolCall, "Search rust edition"),
+                start("w", ItemKind::ToolCall, "Search"),
                 given("w", Given::Tool(r#"{"query":"rust edition"}"#.to_owned())),
                 complete("w"),
                 start("i", ItemKind::ToolCall, "View /work/a.png"),

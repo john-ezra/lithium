@@ -3,10 +3,11 @@ use nullcode_protocol::{
     Context, Cut, DaemonMessage, DefaultModel, Defaults, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry,
     FoundMessage, FoundThread, GitAct, GitAction, GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, Item,
     ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Marked, Model, ModelList, ModelOption, Models,
-    NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestLink, Question, Questions,
-    Remembered, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes,
-    Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode, encode,
+    NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestLink, PullRequestSnapshot,
+    PullRequestState, PullRequestWatch, Question, Questions, Remembered, Removable, Reply, Request, RuntimeMode,
+    Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId,
+    TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage,
+    WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -49,7 +50,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     ];
     let replies = vec![Reply::Wrote(text.clone()), Reply::Chose(vec![0, 1])];
     let send_id = SendId::new().unwrap();
-    let settings = Settings { model: Setting::new(text.clone()), mode: Setting::new(text.clone()) };
+    let settings = Settings {
+        model: Setting::new(text.clone()),
+        mode: Setting::new(text.clone()),
+        runtime_mode: Some(RuntimeMode::AutoAcceptEdits),
+    };
     let window = |minutes, models| Window { minutes: NonZeroU32::new(minutes).unwrap(), models };
     let heard = |window, used: Option<u8>, resets| Heard {
         limit: Limit::new(window, used.map(|used| Used::try_from(used).unwrap()), resets).unwrap(),
@@ -95,9 +100,35 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         number: 7,
         url: "https://github.com/Owner/Name/pull/7".to_owned(),
         source: LinkSource::Created,
+        snapshot: None,
+        watch: None,
+    };
+    let read = PullRequestSnapshot {
+        state: PullRequestState::Merged,
+        title: text.clone(),
+        head_branch: "feat/x".to_owned(),
+        base_branch: "main".to_owned(),
+        is_draft: true,
+    };
+    let watch = PullRequestWatch {
+        started: 1_795_858_200_000,
+        until_merged: true,
+        since: Some(ItemId(2)),
+        head: Some("abc123".to_owned()),
+        failed_checks: vec![text.clone()],
+        checks_pending: Some(false),
+        checks_awaited_since: Some(1),
+        ..PullRequestWatch::default()
+    };
+    let watched = PullRequestLink {
+        source: LinkSource::Agent,
+        snapshot: Some(read.clone()),
+        watch: Some(Box::new(watch.clone())),
+        ..link.clone()
     };
     let snapshot = Thread {
-        pull_requests: vec![link.clone(), PullRequestLink { source: LinkSource::Agent, ..link.clone() }],
+        pull_requests: vec![link.clone(), watched],
+        watch_wakes: vec![WatchWake { item: ItemId(7), summary: text.clone() }],
         id: thread,
         started_by: Some(SendId::new().unwrap()),
         agent: "Test agent".to_owned(),
@@ -414,6 +445,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Unlisted { thread });
     round_trip(&DaemonMessage::Gone { thread });
     round_trip(&DaemonMessage::NotKept { thread, send_id, reason: text.clone() });
+    round_trip(&DaemonMessage::NotChanged { thread, item, text: Some(text.clone()), reason: text.clone() });
     round_trip(&DaemonMessage::Snapshot { thread: Thread { started_by: None, ..snapshot.clone() } });
     round_trip(&DaemonMessage::Snapshot { thread: Thread { selection: None, ..snapshot.clone() } });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });
@@ -483,7 +515,20 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::TaskStarted { task: Box::new(task.clone()) },
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone() },
         ThreadEvent::TaskDelivered { task: 1 },
-        ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: vec![1, 2] },
+        ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: vec![1, 2], news: None },
+        ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: Vec::new(), news: Some(text.clone()) },
+        ThreadEvent::PullRequestSynced {
+            host: link.host.clone(),
+            repository: link.repository.clone(),
+            number: 7,
+            snapshot: read,
+        },
+        ThreadEvent::PullRequestWatched {
+            host: link.host.clone(),
+            repository: link.repository.clone(),
+            number: 7,
+            watch: Box::new(watch),
+        },
         ThreadEvent::PullRequestLinked { link: link.clone() },
         ThreadEvent::PullRequestUnlinked { host: link.host.clone(), repository: link.repository.clone(), number: 7 },
     ] {
@@ -519,8 +564,14 @@ fn a_limit_is_read_only_when_it_says_a_use_or_a_reset_and_only_by_a_window_of_nu
 fn a_blank_setting_is_read_as_one_not_said() {
     let read = |line: &str| decode::<Settings>(line).unwrap();
 
-    assert_eq!(read(r#"{"model":" \n\t","mode":"plan"}"#), Settings { model: None, mode: Setting::new("plan") });
-    assert_eq!(read(r#"{"model":"model one","mode":""}"#), Settings { model: Setting::new("model one"), mode: None });
+    assert_eq!(
+        read(r#"{"model":" \n\t","mode":"plan"}"#),
+        Settings { mode: Setting::new("plan"), ..Settings::default() }
+    );
+    assert_eq!(
+        read(r#"{"model":"model one","mode":""}"#),
+        Settings { model: Setting::new("model one"), ..Settings::default() }
+    );
 }
 
 #[test]

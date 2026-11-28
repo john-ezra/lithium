@@ -730,6 +730,7 @@ impl Translator {
                 let said = Settings {
                     model: model.and_then(Setting::new),
                     mode: permission_mode.clone().map(mode_words).and_then(Setting::new),
+                    runtime_mode: permission_mode.as_deref().and_then(super::runtime_mode),
                 };
                 if said != Settings::default() {
                     let mode = said.mode.as_ref().and(permission_mode);
@@ -739,7 +740,8 @@ impl Translator {
             // As when Claude leaves plan mode in the middle of a turn.
             Message::System { subtype, permission_mode: Some(mode), .. } if subtype == "status" => {
                 if let Some(words) = Setting::new(mode_words(mode.clone())) {
-                    steps.push(Step::Settings { said: Settings { model: None, mode: Some(words) }, mode: Some(mode) });
+                    let said = Settings { model: None, mode: Some(words), runtime_mode: super::runtime_mode(&mode) };
+                    steps.push(Step::Settings { said, mode: Some(mode) });
                 }
             }
             Message::System { subtype, tasks, .. } if subtype == "background_tasks_changed" => {
@@ -1666,6 +1668,7 @@ impl<'de> Deserialize<'de> for Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nullcode_protocol::RuntimeMode;
     use serde_json::json;
 
     fn read_all(lines: &[serde_json::Value]) -> Vec<Step> {
@@ -1797,6 +1800,11 @@ mod tests {
         let said = |model: Option<&str>, mode: Option<&str>| Settings {
             model: model.and_then(Setting::new),
             mode: mode.and_then(Setting::new),
+            runtime_mode: match mode {
+                Some("accept edits") => Some(RuntimeMode::AutoAcceptEdits),
+                Some("bypass permissions") => Some(RuntimeMode::FullAccess),
+                _ => None,
+            },
         };
         let steps: Vec<_> = steps
             .into_iter()
