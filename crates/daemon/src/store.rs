@@ -13,6 +13,7 @@
 //! remembered             what the user last sent on each agent, and the agent last sent on, which new threads start
 //!                        on, as JSON, replaced whole
 //! defaults.json          the permission mode new threads start in, replaced whole
+//! schedules.json         the scheduled tasks, which the daemon's schedules keep, replaced whole at each change
 //! writer.json            who writes the text Null Code has written for the user, as the user chose, replaced whole
 //! ```
 //!
@@ -67,6 +68,7 @@ struct Inner {
     linear: PathBuf,
     defaults: PathBuf,
     writer: PathBuf,
+    schedules: PathBuf,
     content: Content,
     next_thread: AtomicU64,
     /// Where the highest id given is written, and the highest written there, held while it is written.
@@ -256,8 +258,10 @@ impl Store {
         let linear = directory.join("linear.json");
         let defaults = directory.join("defaults.json");
         let writer = directory.join("writer.json");
+        let schedules = directory.join("schedules.json");
         // What a daemon that died as it wrote any of them left.
         let _ = std::fs::remove_file(incoming(&projects));
+        let _ = std::fs::remove_file(incoming(&schedules));
         let _ = std::fs::remove_file(incoming(&last_thread));
         let _ = std::fs::remove_file(incoming(&remembered));
         let _ = std::fs::remove_file(incoming(&linear));
@@ -276,6 +280,7 @@ impl Store {
             linear,
             defaults,
             writer,
+            schedules,
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -353,6 +358,11 @@ impl Store {
     /// Where the daemon keeps who writes the text Null Code has written for the user.
     pub(crate) fn writer(&self) -> &Path {
         &self.0.writer
+    }
+
+    /// Where the daemon keeps its scheduled tasks.
+    pub(crate) fn schedules(&self) -> &Path {
+        &self.0.schedules
     }
 
     /// Where the daemon makes the worktrees it makes for threads.

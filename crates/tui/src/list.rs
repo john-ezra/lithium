@@ -71,6 +71,8 @@ pub enum Chosen {
         thread: ThreadId,
         change: Organize,
     },
+    /// The daemon's scheduled tasks.
+    Schedules,
     /// The writer, to choose who writes the text Null Code has written for the user.
     Writer,
     /// The thread to have titled again by the user's provider.
@@ -261,6 +263,7 @@ const PROJECT_KEYS: &[&str] = &[
     "d remove",
     "s defaults",
     "v archived",
+    SCHEDULED,
     NOTIFY,
     "w writer",
     "↑↓ choose",
@@ -270,11 +273,12 @@ const PROJECT_KEYS: &[&str] = &[
 /// user is told that a thread wants them, named by how they are told now.
 const MARK_UNREAD: &str = "u mark unread";
 const NOTIFY: &str = "b notify";
-const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", "w writer", "ctrl+c quit"];
+const SCHEDULED: &str = "t scheduled tasks";
+const NO_PROJECT_KEYS: &[&str] = &["a add project", "esc back", SCHEDULED, "w writer", "ctrl+c quit"];
 const SHUT_KEYS: &[&str] =
-    &["enter show settled", "esc back", "a add project", "v archived", "↑↓ choose", "ctrl+c quit"];
+    &["enter show settled", "esc back", "a add project", "v archived", SCHEDULED, "↑↓ choose", "ctrl+c quit"];
 const OPEN_KEYS: &[&str] =
-    &["enter hide settled", "esc back", "a add project", "v archived", "↑↓ choose", "ctrl+c quit"];
+    &["enter hide settled", "esc back", "a add project", "v archived", SCHEDULED, "↑↓ choose", "ctrl+c quit"];
 const ARCHIVED_KEYS: &[&str] = &["u unarchive", "d delete", "esc back", "↑↓ choose", "ctrl+c quit"];
 const ARCHIVE_KEYS: &[&str] = &["esc back", "↑↓ choose", "ctrl+c quit"];
 const ADD_KEYS: &[&str] = &["enter add", "esc cancel"];
@@ -492,6 +496,11 @@ impl List {
     }
 
     /// The summary of the thread `id`, row or not, as the daemon last told it.
+    /// Every project, in the order the list shows them.
+    pub fn projects(&self) -> Vec<Project> {
+        projects_in_order(self.projects.values()).into_iter().cloned().collect()
+    }
+
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
         self.threads.get(&id)
     }
@@ -795,6 +804,9 @@ impl List {
             self.top = 0;
             return None;
         }
+        if key.matches("t") {
+            return Some(Chosen::Schedules);
+        }
         let new = |agent: Option<&str>, folder: &str| Chosen::New {
             agent: agent.map(str::to_owned),
             folder: folder.to_owned(),
@@ -826,7 +838,7 @@ impl List {
                 None
             }
             // As T3 Code offers none while a title is being written.
-            Some(Spot::Thread(id)) if key.matches("t") && !self.threads.get(&id)?.titling => Some(Chosen::Retitle(id)),
+            Some(Spot::Thread(id)) if key.matches("g") && !self.threads.get(&id)?.titling => Some(Chosen::Retitle(id)),
             Some(Spot::Settled(project)) if key.matches("enter") => {
                 if !self.open_settled.remove(&project) {
                     self.open_settled.insert(project);
@@ -1270,9 +1282,9 @@ impl List {
                 let still = thread.is_some_and(|thread| !runs(thread.state));
                 let (archive, unread) = (still.then_some("e archive"), still.then_some(MARK_UNREAD));
                 let titling = thread.is_some_and(|thread| thread.titling);
-                let retitle = if titling { "t regenerating…" } else { "t regenerate title" };
+                let retitle = if titling { "g regenerating…" } else { "g regenerate title" };
                 let keys = ["enter open", "n new thread", "esc back", "d delete", "r rename", retitle, pin, settle];
-                let rest = ["a add project", NOTIFY, "v archived", "w writer", "↑↓ choose", "ctrl+c quit"];
+                let rest = ["a add project", NOTIFY, "v archived", SCHEDULED, "w writer", "↑↓ choose", "ctrl+c quit"];
                 keys.into_iter().chain(archive).chain(unread).chain(rest).collect()
             }
         };

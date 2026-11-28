@@ -21,6 +21,7 @@ mod recall;
 #[cfg(test)]
 mod reconnecting;
 mod rewind;
+mod schedules;
 mod screen;
 mod search;
 mod terminal;

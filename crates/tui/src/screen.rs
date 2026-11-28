@@ -34,13 +34,15 @@ use crate::notify::{Notifications, Watched};
 use crate::page;
 use crate::recall::{self, Direction};
 use crate::rewind::{self, Rewind};
+use crate::schedules::{self, Schedules};
 use crate::search::{self, Search};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use nullcode_protocol::{
     Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, NewWorktree, Organize, Project,
-    ProjectId, Remembered, Reply, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
+    ProjectId, Remembered, Reply, RuntimeMode, ScheduleAct, Selection, SendId, Thread, ThreadEvent, ThreadId,
+    ThreadState, Upload,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -148,9 +150,11 @@ pub fn build(
     let rewind = Rewind::new(app);
     let search = Search::new(app);
     let issues = Issues::new(app);
+    let schedules = Schedules::new(app);
     let writer = WriterPage::new(app);
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
-    app.root().add(&actions.view).add(&rewind.view).add(&search.view).add(&issues.view).add(&writer.view);
+    app.root().add(&actions.view).add(&rewind.view).add(&search.view).add(&issues.view).add(&schedules.view);
+    app.root().add(&writer.view);
     let mut following = HashSet::new();
     let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
@@ -201,6 +205,8 @@ pub fn build(
         search,
         searched_from: None,
         find_after: None,
+        schedules,
+        following_schedules: false,
         writer,
         home,
         machine,
@@ -244,7 +250,13 @@ pub fn build(
         let screen = Rc::downgrade(&screen);
         move |cx| {
             if let Some(screen) = screen.upgrade() {
-                screen.borrow().age(cx.app());
+                let mut screen = screen.borrow_mut();
+                // When each task runs next is said by how far off it is, which ages too.
+                if screen.over == Some(Over::Schedules) {
+                    screen.draw_over(cx.app());
+                } else {
+                    screen.age(cx.app());
+                }
             }
         }
     });
@@ -434,6 +446,18 @@ pub fn build(
                         screen.draw_over(app);
                     }
                 }
+                DaemonMessage::Schedules { tasks, time_zone } => {
+                    screen.schedules.listed(tasks.clone(), time_zone);
+                    if screen.over == Some(Over::Schedules) {
+                        screen.draw_over(app);
+                    }
+                }
+                DaemonMessage::ScheduleActed { request, refused } => {
+                    screen.schedules.acted(*request, refused.as_deref());
+                    if screen.over == Some(Over::Schedules) {
+                        screen.draw_over(app);
+                    }
+                }
             }
             if !matches!(message, DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. }) {
                 screen.follow_delegated(app);
@@ -586,6 +610,8 @@ enum Over {
     Issues,
     /// The search of the daemon's threads.
     Search,
+    /// The daemon's scheduled tasks.
+    Schedules,
     /// Who writes the text Null Code has written for the user.
     Writer,
 }
@@ -594,7 +620,7 @@ impl Over {
     /// Whether it is about the thread shown, and so goes when the thread does.
     fn is_about_the_thread(self) -> bool {
         match self {
-            Self::List | Self::Search | Self::Issues | Self::Writer => false,
+            Self::List | Self::Search | Self::Issues | Self::Schedules | Self::Writer => false,
             Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions | Self::Rewind => true,
         }
     }
@@ -834,6 +860,9 @@ struct Screen {
     searched_from: Option<Over>,
     /// What find is to look for in a thread chosen in the search once it shows, from the message that matched.
     find_after: Option<(ThreadId, String, ItemId)>,
+    schedules: Schedules,
+    /// Whether the connection follows the daemon's scheduled tasks, which it does once they have first shown.
+    following_schedules: bool,
     writer: WriterPage,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
@@ -1058,6 +1087,7 @@ impl Screen {
                 Over::Rewind => self.rewind_key(app, key) && !key.matches("ctrl+c"),
                 Over::Issues => self.issues_key(app, key) && !key.matches("ctrl+c"),
                 Over::Search => self.search_key(app, key) && !key.matches("ctrl+c"),
+                Over::Schedules => self.schedules_key(app, key) && !key.matches("ctrl+c"),
                 Over::Writer => self.writer_key(app, key) && !key.matches("ctrl+c"),
             };
         }
@@ -1781,6 +1811,14 @@ impl Screen {
                 self.search.show(self.shown_id());
                 self.draw_over(app);
             }
+            Over::Schedules => {
+                // Asked once, as the list is: the daemon tells of each change from then on.
+                if !self.following_schedules && self.reachable() {
+                    self.following_schedules = (self.send)(ClientMessage::Schedules);
+                }
+                self.schedules.show();
+                self.draw_over(app);
+            }
             Over::Writer => {
                 if let Some(agent) = self.writer.agent() {
                     (self.send)(ClientMessage::Models { agent });
@@ -2005,6 +2043,34 @@ impl Screen {
             }
         }
         self.refresh(app);
+    }
+
+    /// Acts on `key` while the scheduled tasks show, and says whether the view took it: a key it does not take goes on
+    /// to the field of a new task being typed in. Each act the view asks for is sent to the daemon.
+    fn schedules_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        if self.schedules.passes(key) {
+            return false;
+        }
+        let (projects, here) = (self.list.projects(), self.here().2);
+        let now = (self.now)().saturating_mul(1_000);
+        match self.schedules.key(app, key, &projects, here, now, self.reachable()) {
+            Some(schedules::Chosen::Back) => {
+                self.show_list(app);
+                return true;
+            }
+            Some(schedules::Chosen::Act(act)) => {
+                let request = self.schedules.request(Schedules::not_done(&act));
+                let adding = matches!(act, ScheduleAct::Add { .. });
+                if !(self.send)(ClientMessage::Schedule { request, act }) {
+                    self.schedules.unsent(request);
+                } else if adding {
+                    self.schedules.adding_as(request);
+                }
+            }
+            None => {}
+        }
+        self.draw_over(app);
+        true
     }
 
     fn agents_key(&mut self, app: &App, key: &KeyEvent) -> bool {
@@ -2243,6 +2309,7 @@ impl Screen {
             Over::Rewind => self.rewind.hide(),
             Over::Issues => self.issues.hide(),
             Over::Search => self.search.hide(),
+            Over::Schedules => self.schedules.hide(),
             Over::Writer => self.writer.hide(),
         }
     }
@@ -2284,6 +2351,10 @@ impl Screen {
                 let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
                 let reachable = self.reachable();
                 self.issues.draw(app, &issues::Here { thread, linked: &linked, project }, down, reachable);
+            }
+            Some(Over::Schedules) => {
+                let projects = self.list.projects();
+                self.schedules.draw(app, &projects, (self.now)().saturating_mul(1_000), down);
             }
             None => {}
         }
@@ -2373,6 +2444,10 @@ impl Screen {
             }
             Some(Chosen::Defaults(project)) => self.show_defaults(app, project),
             Some(Chosen::Back) => self.reveal(app),
+            Some(Chosen::Schedules) => {
+                self.cover(app, Over::Schedules);
+                return true;
+            }
             Some(Chosen::Add(folder)) => {
                 if (self.send)(ClientMessage::AddProject { folder: folder.clone() }) {
                     self.opening.push_back(Opening::AddProject(folder));
@@ -3100,6 +3175,9 @@ impl Screen {
         self.disconnected = None;
         self.menu.unasked();
         (self.send)(ClientMessage::List);
+        if self.following_schedules {
+            (self.send)(ClientMessage::Schedules);
+        }
         let mut others: Vec<ThreadId> = self.followed.keys().copied().collect();
         others.sort_by_key(|id| id.0);
         for id in self.shown_id().into_iter().chain(others) {

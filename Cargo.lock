@@ -704,6 +704,7 @@ dependencies = [
 name = "nullcode"
 version = "0.1.0"
 dependencies = [
+ "jiff 1.0.3",
  "nullcode-protocol",
  "nullcode-testing",
  "nullcoded",
@@ -745,6 +746,7 @@ name = "nullcoded"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol-schema",
+ "jiff 1.0.3",
  "libc",
  "nullcode-protocol",
  "nullcode-testing",
