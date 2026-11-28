@@ -1175,6 +1175,11 @@ impl Following<'_> {
                     self.turn.append(item, &text);
                 }
             }
+            Step::Input { key, given } => {
+                if let Some(item) = self.items.get(&key) {
+                    self.turn.give_input(item, given).await;
+                }
+            }
             Step::Attach { key, content } => {
                 if let Some(item) = self.items.get(&key) {
                     attach(self.turn, item, content).await;

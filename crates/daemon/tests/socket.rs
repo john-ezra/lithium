@@ -258,7 +258,17 @@ fn a_request_pending_when_the_daemon_stops_comes_back_unanswered() {
 
 fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
     let text = text.to_owned();
-    Item { id: ItemId(id), kind, text, attachments: Vec::new(), state, request: None, questions: None, send_id: None }
+    Item {
+        id: ItemId(id),
+        kind,
+        text,
+        attachments: Vec::new(),
+        input: None,
+        state,
+        request: None,
+        questions: None,
+        send_id: None,
+    }
 }
 
 /// The thread `started` as just started on `agent`, whose agents here have no source for the account's limits.

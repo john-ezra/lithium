@@ -3,9 +3,9 @@ use crate::agent::{self, Agent, EndedFuture, Ending, FromUser, Opening, Start, T
 use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use nullcode_protocol::{
-    Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Project, ProjectId, Question,
-    Remembered, Reply, Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId,
-    ThreadSummary, WaitingMessage,
+    Answer, Attachment, DelegatedFrom, Head, Item, ItemId, ItemKind, ItemState, Limits, Project, ProjectId,
+    PullRequestLink, Question, Remembered, Reply, Selection, SendId, Settings, Takes, Task, TaskStatus,
+    Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, WaitingMessage,
 };
 use std::io;
 use std::path::Path;
@@ -218,6 +218,39 @@ impl Thread {
     /// Whether the task `task` was disposed of before it ended, as [`Self::dispose`] says.
     pub(crate) fn disposed(&self, task: u32) -> bool {
         self.record.lock().thread.task(task).is_some_and(|task| task.ended.is_none() && task.delivered.is_some())
+    }
+
+    /// The pull requests linked to the thread, in the order they were linked.
+    pub(crate) fn pull_requests(&self) -> Vec<PullRequestLink> {
+        self.record.lock().thread.pull_requests.clone()
+    }
+
+    /// Links the pull request `link` names to the thread, unless it is linked already, and says whether it was; or,
+    /// for the agent, why the thread's file could not take it.
+    pub(crate) fn link_pull_request(&self, link: PullRequestLink) -> Result<bool, &'static str> {
+        let mut state = self.record.lock();
+        if state.thread.pull_requests.iter().any(|held| held.names(&link.host, &link.repository, link.number)) {
+            return Ok(true);
+        }
+        match Record::publish_locked(&mut state, ThreadEvent::PullRequestLinked { link }) {
+            true => Ok(false),
+            false => Err("Null Code is stopping, so the link was not kept."),
+        }
+    }
+
+    /// Takes the link to the pull request `number` of `repository` on `host` away from the thread, if it is linked,
+    /// and says whether it was; or, for the agent, why the thread's file could not take it.
+    pub(crate) fn unlink_pull_request(&self, host: &str, repository: &str, number: u64) -> Result<bool, &'static str> {
+        let mut state = self.record.lock();
+        if !state.thread.pull_requests.iter().any(|held| held.names(host, repository, number)) {
+            return Ok(false);
+        }
+        let unlinked =
+            ThreadEvent::PullRequestUnlinked { host: host.to_owned(), repository: repository.to_owned(), number };
+        match Record::publish_locked(&mut state, unlinked) {
+            true => Ok(true),
+            false => Err("Null Code is stopping, so the link was not taken away."),
+        }
     }
 
     /// Whether a turn runs: one the agent began by itself, or one that answers a message, from when the message is
