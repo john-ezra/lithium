@@ -5,7 +5,7 @@
 //! everything they reached judged, each conversation's by the rules of what it runs.
 
 use crate::terminal::Terminal;
-use nullcode_protocol::{Answer, Hello, ItemKind, ItemState, Thread, ThreadId, decode};
+use nullcode_protocol::{Answer, Hello, ItemKind, ItemState, Thread, ThreadId, decode, temporary_path_for_sockets};
 use nullcode_reach::shell_stand_in::{EXIT, HEARD, PROMPT};
 use nullcode_reach::stand_in::{CALL_A_TOOL, RAN, REFUSED, RESUMED, STOPPED, WAIT as WAIT_TO_BE_INTERRUPTED, WAITING};
 use nullcode_reach::{
@@ -222,32 +222,16 @@ fn failed(error: String) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// The longest path a Unix socket's address holds, leaving room for the NUL the kernel's structure ends it with.
-const LONGEST_SOCKET_PATH: usize = 107;
-
-/// Whether `socket` is short enough to be a Unix socket's path.
-fn fits(socket: &Path) -> Result<(), String> {
-    match socket.as_os_str().len() {
-        ..=LONGEST_SOCKET_PATH => Ok(()),
-        length => Err(format!(
-            "the socket's path {} is {length} bytes, longer than the {LONGEST_SOCKET_PATH} a Unix socket's may be",
-            socket.display()
-        )),
-    }
-}
-
 fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, String> {
     let home = std::env::var_os("HOME").ok_or("HOME is not set, so the home directory is unknown")?;
     let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
     let folder = scratch.0.join("folder");
     std::fs::create_dir(&folder).map_err(|error| format!("cannot make the thread's folder: {error}"))?;
-    let run = scratch.0.join("run");
+    let socket = scratch.0.join(SOCKET);
     std::fs::DirBuilder::new()
         .mode(0o700)
-        .create(&run)
+        .create(socket.parent().expect("the socket is in a directory of its own"))
         .map_err(|error| format!("cannot make the socket's directory: {error}"))?;
-    let socket = run.join("nullcoded.sock");
-    fits(&socket)?;
     Ok(Places {
         home: canonical(Path::new(&home))?,
         state: scratch.0.join("state"),
@@ -988,12 +972,16 @@ fn stored_thread(state: &Path, others: &[String]) -> Result<(String, PathBuf), S
     }
 }
 
-/// A directory private to this run, removed with everything in it when dropped.
+/// The daemon's socket, in the scratch directory.
+const SOCKET: &str = "run/nullcoded.sock";
+
+/// A directory private to this run, removed with everything in it when dropped, where the daemon's [`SOCKET`] fits.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> std::io::Result<Self> {
-        let path = std::fs::canonicalize(std::env::temp_dir())?.join(format!("nullcode-reach-{}", std::process::id()));
+        let name = format!("nullcode-reach-{}", std::process::id());
+        let path = temporary_path_for_sockets(&name, "/".len() + SOCKET.len())?;
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
     }
@@ -1045,7 +1033,8 @@ mod tests {
 
     impl Listening {
         fn new(test: &str, line: Option<&'static str>) -> Self {
-            let socket = std::env::temp_dir().join(format!("nullcode-reach-{test}-{}.sock", std::process::id()));
+            let name = format!("nullcode-reach-{test}-{}.sock", std::process::id());
+            let socket = temporary_path_for_sockets(&name, 0).unwrap();
             let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
             std::thread::spawn(move || {
                 let mut held = Vec::new();
@@ -1318,11 +1307,5 @@ mod tests {
 
         assert_eq!(found, Some(base.0.join("bin/node")), "a folder on PATH named relatively");
         assert_eq!(first_on(OsStr::new("nowhere"), "node", &base.0), None);
-    }
-
-    #[test]
-    fn a_socket_path_too_long_for_a_unix_socket_is_refused_at_once() {
-        assert!(fits(Path::new(&format!("/{}", "s".repeat(106)))).is_ok());
-        assert!(fits(Path::new(&format!("/{}", "s".repeat(107)))).is_err());
     }
 }
