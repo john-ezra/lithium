@@ -2,8 +2,8 @@ use nullcode_protocol::{
     Answer, Attachment, Bytes, Change, Choice, ClientMessage, ContentHash, Contents, Cut, DaemonMessage, Diff,
     FileDiff, Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, Models,
     NewWorktree, Question, Questions, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings,
-    Since, TerminalEvent, TerminalId, TerminalSession, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode, encode,
+    Since, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
+    Uncommitted, Used, WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -167,11 +167,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let cuts = every(Cut::Long { bytes: 4 << 20, every_file: false }, |cut| match cut {
         Cut::Long { every_file: false, .. } => Some(Cut::Long { bytes: 4 << 20, every_file: true }),
         Cut::Long { every_file: true, .. } => Some(Cut::Untracked { listed: 1000 }),
-        Cut::Untracked { .. } => Some(Cut::Late { seconds: 10 }),
-        Cut::Late { .. } => Some(Cut::Failed),
-        Cut::Failed => None,
+        Cut::Untracked { .. } => None,
     });
-    assert_eq!((changes.len(), contents.len(), cuts.len()), (8, 6, 5));
+    assert_eq!((changes.len(), contents.len(), cuts.len()), (8, 6, 3));
     let files = changes
         .into_iter()
         .zip(contents.iter().cycle().cloned())
@@ -206,9 +204,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         TerminalEvent::Output { bytes },
         TerminalEvent::Output { bytes: Bytes::default() },
         TerminalEvent::Resized { size },
-        TerminalEvent::Ended { session: TerminalSession::Emptied },
-        TerminalEvent::Ended { session: TerminalSession::GivenUp },
-        TerminalEvent::Ended { session: TerminalSession::Unknown },
+        TerminalEvent::Ended,
         TerminalEvent::Failed { reason: text.clone() },
     ] {
         round_trip(&DaemonMessage::Terminal { thread, following: 3, event });

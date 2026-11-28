@@ -4,7 +4,9 @@
 //! A local connection begins as every one does, with the daemon's [`Hello`](crate::Hello). The client's first line
 //! then says which protocol the connection speaks ([`Opening`]): its own `Hello`, for the thread protocol, or a
 //! [`MachinesHello`], for this one, which the daemon answers with its own. The client then sends [`MachinesRequest`]s,
-//! and the daemon answers each, in order, with a [`MachinesAnswer`].
+//! and the daemon answers each, in order, with a [`MachinesAnswer`], until a [`MachinesRequest::Link`] it answers with
+//! [`MachinesAnswer::Done`] makes the connection one with another machine's daemon. A connection that came over a link
+//! speaks only the thread protocol, so no link is made from the far end of another.
 //!
 //! Pairing is one-way: the machine that pairs, the caller, reaches the other, the target, and not the reverse. Each
 //! side names the other itself, so no name travels between them.
@@ -21,10 +23,10 @@
 //! # The link format
 //!
 //! What one daemon sends another over TCP. The caller's first byte gives the format's version, in its high four
-//! bits, and the kind of connection, in its low four, of which there is one so far, [`PAIRING`]. The Noise prologue
-//! is the ASCII bytes of [`PROLOGUE`] followed by that byte, so that a handshake made for another version or kind
-//! fails. After the byte every message is a frame: a two-byte big-endian length, then that many bytes, one Noise
-//! message of at most [`HANDSHAKE_FRAME`] bytes.
+//! bits, and the kind of connection, in its low four: [`PAIRING`] or [`LINK`]. The Noise prologue is the ASCII bytes
+//! of [`PROLOGUE`] followed by that byte, so that a handshake made for another version or kind fails. After the byte
+//! every message is a frame: a two-byte big-endian length, then that many bytes, one Noise message, of at most
+//! [`HANDSHAKE_FRAME`] bytes while the handshake lasts.
 //!
 //! A pairing is `Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s`, with the pre-shared key the code gives and every handshake
 //! payload empty. A target that cannot read the caller's first message with a code it holds, as for a wrong, used,
@@ -32,6 +34,18 @@
 //! seconds after it accepted the connection. A caller that finds the target's key is its own closes the connection
 //! before its last message. Once the handshake ends, the target sends one transport message, [`GRANTED`] once it
 //! keeps the caller's key, or [`REFUSED`], and closes the connection.
+//!
+//! A link is `Noise_IK_25519_ChaChaPoly_BLAKE2s`, every handshake payload empty: the caller knows the target's key
+//! from pairing, and sends its own in the first message, so that the target learns which of the machines it allows is
+//! calling, if any, before it answers. A target that cannot read the first message, or finds the caller's key not
+//! among those it allows, closes the connection having sent nothing, and so does one whose handshake has not ended
+//! five seconds after it accepted the connection. Once the handshake ends, each side's transport messages carry, in
+//! order, the bytes of the connection the link carries, at most [`LINK_PAYLOAD`] in one: the caller's are what its
+//! client wrote, beginning with the line after its [`MachinesRequest::Link`], and the target's what its daemon wrote,
+//! beginning with its `Hello`. A side that has sent nothing for [`QUIET_FOR`] sends a transport message carrying no
+//! bytes, and one that has heard nothing for [`SILENT_FOR`] takes the link as lost and closes it. A side whose
+//! connection ends closes the link once it has sent what came before the end, and a side whose link closes ends its
+//! connection once it has passed on what came before.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -77,8 +91,14 @@ pub enum MachinesRequest {
     Pair { name: String, address: SocketAddr, code: PairingCode },
     /// Both lists. Answered with [`MachinesAnswer::Machines`].
     List,
-    /// Forgets the machine `name` in the list `side`. Answered with [`MachinesAnswer::Done`].
+    /// Forgets the machine `name` in the list `side`, ending every link a machine forgotten from the machines allowed
+    /// holds to this one. Answered with [`MachinesAnswer::Done`].
     Forget { name: String, side: Side },
+    /// Links this connection to the daemon of the machine `name`, which this one reaches. Answered with
+    /// [`MachinesAnswer::Done`] once linked, after which the connection carries, both ways and unchanged, what the
+    /// far daemon's connection does, which begins, as every connection does, with that daemon's `Hello`; or with
+    /// [`MachinesAnswer::Unreachable`] or [`MachinesAnswer::Refused`].
+    Link { name: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +118,11 @@ pub enum MachinesAnswer {
     Done,
     /// A request the daemon will not carry out, or could not, and why, in words for the user.
     Refused {
+        reason: String,
+    },
+    /// A link the daemon could not make because the other machine did not answer, which may change, and why, in words
+    /// for the user.
+    Unreachable {
         reason: String,
     },
 }
@@ -143,6 +168,19 @@ pub const PROLOGUE: &str = "nullcode link";
 
 /// The first byte of a pairing: format version 1, kind 1.
 pub const PAIRING: u8 = 0x11;
+
+/// The first byte of a link: format version 1, kind 2.
+pub const LINK: u8 = 0x12;
+
+/// The most bytes of the connection one transport message of a link carries, which with its tag fills the largest
+/// frame.
+pub const LINK_PAYLOAD: usize = 65_535 - 16;
+
+/// How long a side of a link that has sent nothing waits before it sends a message carrying no bytes.
+pub const QUIET_FOR: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long a side of a link waits to hear anything before it takes the link as lost.
+pub const SILENT_FOR: std::time::Duration = std::time::Duration::from_secs(75);
 
 /// The most bytes a handshake frame may hold, on both ends.
 pub const HANDSHAKE_FRAME: usize = 256;

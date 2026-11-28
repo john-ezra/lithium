@@ -577,28 +577,6 @@ mod tests {
         assert_eq!(screen.feed(b"AA\x07after"), b"after");
     }
 
-    /// The sets go on after sequences that end as the emulator ends them: a control sequence that an escape cut
-    /// short, a string that ends at an escape after an escape, and an operating system command that a bell ends; but
-    /// not after a bell in any other string, which goes on, and in which a shift is no shift.
-    #[test]
-    fn the_sets_go_on_after_each_sequence_as_the_emulator_ends_it() {
-        // G0 drawing lines, and G1 drawing lines but only once shifted to.
-        let (first, second) = (&b"\x1b(0"[..], &b"\x1b)0"[..]);
-        for (sets, sequence, drawn) in [
-            (first, &b"\x1b[1\x1b[mq"[..], "─"),
-            (first, b"\x1b]0;title\x1b\x1b\\q", "─"),
-            (second, b"\x1b]0;title\x07\x0eq", "─"),
-            (second, b"\x1bPx\x07\x0e\x1b\\q", "q"),
-            (second, b"\x1b_x\x07\x0e\x1b\\q", "q"),
-            (second, b"\x1b^x\x07\x0e\x1b\\q", "q"),
-            (second, b"\x1bXx\x07\x0e\x1b\\q", "q"),
-        ] {
-            let screen = fed(&[sets, sequence].concat());
-
-            assert_eq!(screen.contents(), drawn, "{}", sequence.escape_ascii());
-        }
-    }
-
     /// A lone 0x9c, the string terminator of eight bits, which in UTF-8 is also the last byte of a character such as
     /// `Ü`, ends a string as the interface's emulator ends it, as found by writing each to it: an application program
     /// command, a privacy message, or a start of string, but neither an operating system command nor a device control

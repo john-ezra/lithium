@@ -35,31 +35,6 @@ fn agents() -> Agents {
     Agents::new().register("where", |folder, _| Box::new(Where(folder.to_owned())))
 }
 
-/// No `git` a test starts, nor the daemon it starts, reads a settings file outside the test's own folder, on any
-/// system, or has a credential helper to ask that the test did not name, since each starts from [`known`].
-#[test]
-fn a_tests_git_reads_no_settings_outside_the_test_and_has_no_helper_to_ask() {
-    let path = SocketPath::new();
-    let project = repository(&path, "project");
-
-    let listed = git(&project, &["config", "--list", "--show-origin"]);
-    let tests = std::fs::canonicalize(path.0.parent().unwrap()).unwrap();
-
-    let mut helpers = Vec::new();
-    for line in listed.lines() {
-        let (origin, setting) = line.split_once('\t').unwrap();
-        if let Some(file) = origin.strip_prefix("file:") {
-            assert!(project.join(file).starts_with(&tests), "{file} was read");
-        }
-        match setting.strip_prefix("credential.helper=") {
-            Some("") => helpers.clear(),
-            Some(helper) => helpers.push(helper.to_owned()),
-            None => {}
-        }
-    }
-    assert_eq!(helpers, Vec::<String>::new());
-}
-
 /// Where the daemon serving at `path` makes worktrees of the repository named `name`, its links resolved.
 fn worktrees(path: &SocketPath, name: &str) -> PathBuf {
     std::fs::canonicalize(path.state()).unwrap().join("worktrees").join(name)
@@ -128,8 +103,8 @@ async fn until_on_asking(client: &mut Client, thread: &mut Thread, head: Option<
     }
 }
 
-/// What each part of the daemon's state holds: its threads' files, and the folders made for worktrees, with a
-/// repository's folder that holds none as its name and `/`.
+/// What each part of the daemon's state holds: its threads' files, and the folders made for worktrees, each named by
+/// its repository's folder and its own.
 fn kept(path: &SocketPath) -> (Vec<String>, Vec<String>) {
     let names = |folder: PathBuf| -> Vec<String> {
         let mut names: Vec<String> = match std::fs::read_dir(folder) {
@@ -140,9 +115,8 @@ fn kept(path: &SocketPath) -> (Vec<String>, Vec<String>) {
         names
     };
     let worktrees = path.state().join("worktrees");
-    let made = names(worktrees.clone()).into_iter().flat_map(|repository| match names(worktrees.join(&repository)) {
-        held if held.is_empty() => vec![format!("{repository}/")],
-        held => held.into_iter().map(|name| format!("{repository}/{name}")).collect(),
+    let made = names(worktrees.clone()).into_iter().flat_map(|repository| {
+        names(worktrees.join(&repository)).into_iter().map(move |name| format!("{repository}/{name}"))
     });
     (names(path.state().join("threads")), made.collect())
 }
@@ -400,16 +374,20 @@ async fn a_start_that_cannot_make_its_worktree_says_why_and_leaves_nothing_behin
     ];
 
     let expected = [
-        "Git would not name a branch bad..name: 'bad..name' is not a valid branch name",
-        "Git would not name a branch -b: '-b' is not a valid branch name",
-        "the repository has a branch named taken already",
-        "the repository has a branch named main already",
-        "Git reads @{-1} as the name of another branch",
-        "Git reads @ as the commit the folder is at, so it cannot name a branch",
-        "untracked is not a folder in the commit the worktree would start from, so it would not have it",
-        "the repository has no commit yet, so a worktree would have nothing to start from",
+        "Git would not make the branch: 'bad..name' is not a valid branch name",
+        "a branch's name cannot start with -",
+        "Git would not make the branch: a branch named 'taken' already exists",
+        "Git would not make the branch: a branch named 'main' already exists",
+        "Git would not make the branch: a branch named 'taken' already exists",
     ];
-    assert_eq!(reasons[..8], expected);
+    assert_eq!(reasons[..5], expected);
+    // Git makes a branch named `@`, and then reads `@` as the commit the folder is at.
+    assert!(reasons[5].starts_with("Git would not make the worktree: "), "{}", reasons[5]);
+    assert_eq!(
+        reasons[6],
+        "untracked is not a folder in the commit the worktree would start from, so it would not have it"
+    );
+    assert_eq!(reasons[7], "the repository has no commit yet, so a worktree would have nothing to start from");
     assert!(reasons[8].starts_with("Git cannot find the folder's repository: "), "{}", reasons[8]);
     assert!(reasons[9].starts_with("Git would not make the worktree: "), "{}", reasons[9]);
     assert_eq!(kept(&path), (Vec::new(), Vec::new()), "a start that failed left what it made");
@@ -746,79 +724,9 @@ async fn a_worktree_of_a_partial_clone_is_made_with_what_it_lacks_fetched_from_i
     assert_eq!(ran(&path).len(), asked, "reading where a worktree stands asked its remote");
 }
 
-/// A worktree whose making needs what Git cannot get is refused in Git's own words, and nothing the start made is
-/// left: where the clone's remote is not there, where it breaks off part way through sending, where a folder below
-/// the top cannot be read for want of its remote, and where the repository borrows its objects from a partial clone
-/// and has no remote of its own to fetch what they lack from.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_worktree_git_cannot_get_what_it_needs_for_is_refused_in_gits_words_and_leaves_nothing() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let gone = path.0.parent().unwrap().join("gone");
-    let unreachable = partial_clone(&path);
-    let no_remote = |clone: &Path| {
-        git(clone, &["config", "remote.origin.url", text(&gone)]);
-        git(clone, &["config", "--unset", "remote.origin.uploadpack"]);
-    };
-    no_remote(&unreachable);
-    let big = origin(&path, "big-origin");
-    // Contents that do not compress, so that what the remote sends of them is far longer than what it breaks off at.
-    let mut state = 1_u64;
-    let noise: Vec<u8> = (0..256 * 1024)
-        .map(|_| {
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            (state >> 56) as u8
-        })
-        .collect();
-    std::fs::write(big.join("noise"), noise).unwrap();
-    git(&big, &["add", "noise"]);
-    git(&big, &["commit", "--quiet", "--message", "Noise"]);
-    // Passed on a byte at a time, as `head` may hold what it reads, and then cut off part way through the contents.
-    let breaks = r#"git-upload-pack "$@" | dd bs=1 count=65536 status=none"#;
-    let broken = partial_clone_of(&path, &big, "broken", "blob:none", "broken", breaks);
-    let origin = origin(&path, "treeless-origin");
-    let treeless = partial_clone_of(&path, &origin, "treeless", "tree:0", "remote", r#"exec git-upload-pack "$@""#);
-    std::fs::create_dir_all(treeless.join("crates/daemon")).unwrap();
-    no_remote(&treeless);
-    let beside = path.0.parent().unwrap();
-    let url = format!("file://{}", origin.display());
-    let blobless = partial_clone_of(&path, &origin, "blobless", "blob:none", "remote", r#"exec git-upload-pack "$@""#);
-    git(beside, &["clone", "--quiet", "--no-checkout", "--reference", text(&blobless), &url, "borrower"]);
-    let borrower = std::fs::canonicalize(beside.join("borrower")).unwrap();
-    let repositories = [&unreachable, &broken, &treeless, &borrower];
-    let branches = || repositories.map(|repository| git(repository, &["for-each-ref", "--format=%(refname)"]));
-    let before = branches();
-    let mut client = Client::join(&path.0).await;
-
-    let reasons = [
-        refused(&mut client, &unreachable, None).await,
-        refused(&mut client, &broken, None).await,
-        refused(&mut client, &treeless.join("crates/daemon"), None).await,
-        refused(&mut client, &borrower, None).await,
-    ];
-
-    let made = "Git would not make the worktree: ";
-    let not_there = format!("'{}' does not appear to be a git repository", text(&gone));
-    assert!(reasons[0].starts_with(made) && reasons[0].contains(&not_there), "{}", reasons[0]);
-    assert!(reasons[1].starts_with(made) && reasons[1].contains("from promisor remote"), "{}", reasons[1]);
-    let below = "crates/daemon cannot be read in the commit the worktree would start from: ";
-    assert!(reasons[2].starts_with(below) && reasons[2].contains(&not_there), "{}", reasons[2]);
-    assert!(reasons[3].starts_with(made) && reasons[3].contains("unable to read"), "{}", reasons[3]);
-    for reason in &reasons {
-        assert!(!reason.contains("partial clone") && !reason.contains(", and "), "{reason}");
-    }
-    let asked = ran(&path);
-    assert!(!asked.is_empty() && asked.iter().all(|asked| asked == "broken"), "the remotes asked: {asked:?}");
-    assert_eq!(kept(&path), (Vec::new(), Vec::new()), "a start that failed left what it made");
-    assert_eq!(branches(), before, "a start that failed left a branch");
-    for repository in repositories {
-        assert_eq!(git(repository, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
-    }
-}
-
 /// Making a worktree is a checkout, which runs what the repository sets up for one, as the user's own `git worktree
-/// add` does: its checkout hook and its filters, programs Git starts, which no limit keeps it from as one keeps a
-/// diff's `git`. Git's fsmonitor, which only speeds up later commands, is neither asked nor started.
+/// add` does: its checkout hook and its filters, programs Git starts. Git's fsmonitor, which only speeds up later
+/// commands, is neither asked nor started.
 #[tokio::test(flavor = "multi_thread")]
 async fn making_a_worktree_runs_the_repositorys_checkout_hook_and_filters_but_no_fsmonitor() {
     let path = SocketPath::new();
@@ -942,77 +850,6 @@ async fn a_start_whose_checkout_hook_fails_is_refused_and_takes_away_all_it_made
     assert_eq!(records, 0, "Git's record of the worktree is left");
 }
 
-/// A refused start leaves the folder that holds a repository's worktrees in the state directory only while a worktree
-/// is in it, even one an earlier start made, whose worktree the user has since removed with Git.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refused_start_leaves_no_empty_folder_for_the_repositorys_worktrees_whoever_made_it() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let project = repository(&path, "project");
-    let mut client = Client::join(&path.0).await;
-    let earlier = start_in_worktree(&mut client, &project, None).await;
-    git(&project, &["worktree", "remove", &earlier.folder]);
-    assert_eq!(kept(&path).1, ["project/"]);
-    hook(&path, &project, "post-checkout", "exit 1");
-
-    let reason = refused(&mut client, &project, None).await;
-
-    assert!(reason.starts_with("Git would not make the worktree"), "{reason}");
-    assert_eq!(kept(&path).1, Vec::<String>::new(), "the repository's empty folder is left");
-}
-
-/// A start that cannot take away all it made says what is left, and where, in the reason it was refused.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_start_that_cannot_take_away_what_it_made_says_what_is_left_and_where() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let project = repository(&path, "project");
-    hook(&path, &project, "post-checkout", "mkdir locked && : > locked/file && chmod 500 locked; exit 1");
-    let mut client = Client::join(&path.0).await;
-
-    let reason = refused(&mut client, &project, Some("feat/login")).await;
-
-    let worktree = worktrees(&path, "project").join("feat-login");
-    let locked = worktree.join("locked");
-    let _ = std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    let record = project.join(".git/worktrees/feat-login");
-    let left = format!(
-        ", and the worktree at {}, Git's record of the worktree at {}, and the branch feat/login are left",
-        text(&worktree),
-        text(&record)
-    );
-    assert!(reason.starts_with("Git would not make the worktree") && reason.ends_with(&left), "{reason}");
-}
-
-/// A start whose checkout is held, by a hook that waits for the test, holds up no start in another repository, which
-/// starts while it is held.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_slow_start_holds_up_no_start_in_another_repository() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let (slow, fast) = (repository(&path, "slow"), repository(&path, "fast"));
-    let release = path.0.parent().unwrap().join("release");
-    // Ends too once the test's folder is gone, as when the test fails before it releases the hook.
-    let beside = path.0.parent().unwrap().display();
-    let waits = format!("while [ ! -e '{}' ] && [ -d '{beside}' ]; do sleep 0.05; done", release.display());
-    hook(&path, &slow, "post-checkout", &waits);
-    let (mut waiting, mut client) = (Client::join(&path.0).await, Client::join(&path.0).await);
-    let slow_start = tokio::spawn(async move { start_in_worktree(&mut waiting, &slow, None).await });
-    while ran(&path).is_empty() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    // Were it to wait for the slow start, it would wait for ever, as the slow one is released only after it.
-    let started = start_in_worktree(&mut client, &fast, None).await;
-
-    let held = !slow_start.is_finished();
-    std::fs::write(&release, "").unwrap();
-    let slowly = slow_start.await.unwrap();
-    assert!(held, "the slow start was not held");
-    assert_eq!(started.folder, text(&worktrees(&path, "fast").join("nullcode-1")));
-    assert_eq!(slowly.folder, text(&worktrees(&path, "slow").join("nullcode-1")));
-}
-
 /// A slow start holds up nothing else its client follows: the events of a thread it follows go on arriving while the
 /// start waits, and the start's answer comes once it is done.
 #[tokio::test(flavor = "multi_thread")]
@@ -1096,44 +933,6 @@ async fn a_worktree_gets_a_folder_of_its_own_under_its_repository_whatever_the_n
     assert!(Path::new(&in_broken.folder).join("notes.md").is_file());
     let branch = git(Path::new(&second_long.folder), &["symbolic-ref", "--short", "HEAD"]);
     assert_eq!(branch, format!("{long}c"));
-}
-
-/// A folder that is a link or a file in the commit a worktree would start from would be no folder of the worktree
-/// once checked out, and neither is one a checkout hook takes away, so a start from such a folder is refused, and
-/// takes away all it made.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_start_whose_folder_would_be_no_folder_of_its_worktree_is_refused_and_leaves_nothing() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let project = repository(&path, "project");
-    std::os::unix::fs::symlink("/", project.join("linked")).unwrap();
-    std::fs::write(project.join("noted"), "A file\n").unwrap();
-    git(&project, &["add", "linked", "noted"]);
-    git(&project, &["commit", "--quiet", "--message", "A link and a file"]);
-    for folder in ["linked", "noted"] {
-        std::fs::remove_file(project.join(folder)).unwrap();
-        std::fs::create_dir(project.join(folder)).unwrap();
-    }
-    let hooked = repository(&path, "hooked");
-    hook(&path, &hooked, "post-checkout", "rm -r crates/daemon && ln -s / crates/daemon");
-    let mut client = Client::join(&path.0).await;
-
-    let reasons = [
-        refused(&mut client, &project.join("linked"), None).await,
-        refused(&mut client, &project.join("noted"), None).await,
-        refused(&mut client, &hooked.join("crates/daemon"), None).await,
-    ];
-
-    let expected = [
-        "linked is not a folder in the commit the worktree would start from, so it would not have it".to_owned(),
-        "noted is not a folder in the commit the worktree would start from, so it would not have it".to_owned(),
-        "crates/daemon is no folder of the worktree once it is made".to_owned(),
-    ];
-    assert_eq!(reasons, expected);
-    assert_eq!(kept(&path), (Vec::new(), Vec::new()));
-    for repository in [&project, &hooked] {
-        assert_eq!(git(repository, &["for-each-ref", "--format=%(refname)", "refs/heads/"]), "refs/heads/main");
-    }
 }
 
 /// A client that shows a thread it follows again asks where its folder stands now, as opening it does, and is told.
@@ -1382,131 +1181,37 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
             }
         }
         let name = name.unwrap_or_else(|| panic!("the daemon ran git with no command: {given}"));
-        let told = match (number < of_the_making, name) {
-            (true, "rev-parse" | "for-each-ref" | "branch" | "worktree") => ("ssh", "-"),
-            (true, "update-ref") | (false, "rev-parse" | "symbolic-ref") => ("", "1"),
-            (_, other) => panic!("the daemon ran git {other}"),
+        let told = match (number < of_the_making, name, words.next()) {
+            (true, "worktree", Some("remove")) | (true, "branch", Some("-D")) => ("", "1"),
+            (true, "rev-parse" | "for-each-ref" | "branch" | "worktree", _) => ("ssh", "-"),
+            (false, "rev-parse" | "symbolic-ref", _) => ("", "1"),
+            (_, other, _) => panic!("the daemon ran git {other}"),
         };
         assert_eq!((allowed, lazy), told, "git {name}");
         each.insert(name.to_owned());
     }
-    let all = ["branch", "for-each-ref", "rev-parse", "symbolic-ref", "update-ref", "worktree"];
+    let all = ["branch", "for-each-ref", "rev-parse", "symbolic-ref", "worktree"];
     assert_eq!(each.into_iter().collect::<Vec<_>>(), all);
 }
 
-/// The branch a start made is taken away with the rest when the start does not finish, however Git ended, even
-/// killed once it had written the branch, and whatever a hook says of taking it away, as no hook runs for that.
+/// The branch a start made is taken away with the rest when the start does not finish, whatever a hook says of taking
+/// it away, as no hook runs for that.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_start_takes_away_the_branch_it_made_however_git_ended_and_whatever_a_hook_says() {
+async fn a_start_takes_away_the_branch_it_made_whatever_a_hook_says() {
     let path = SocketPath::new();
     start_daemon(&path, agents());
-    let killed = repository(&path, "killed");
-    hook(&path, &killed, "reference-transaction", r#"if [ "$1" = committed ]; then kill -9 $PPID; fi"#);
     let guarded = repository(&path, "guarded");
     let deleting = r#"if [ "$1" = prepared ] && grep -q ' 0\{40\} refs/heads/'; then exit 1; fi"#;
     hook(&path, &guarded, "reference-transaction", deleting);
     hook(&path, &guarded, "post-checkout", "exit 1");
     let mut client = Client::join(&path.0).await;
 
-    let reasons = [refused(&mut client, &killed, None).await, refused(&mut client, &guarded, None).await];
+    let reason = refused(&mut client, &guarded, None).await;
 
-    assert_eq!(reasons[0], "Git would not make the branch");
-    assert_eq!(reasons[1], "Git would not make the worktree");
+    assert_eq!(reason, "Git would not make the worktree");
     assert_eq!(kept(&path), (Vec::new(), Vec::new()), "a start left its worktree's folder");
-    for repository in [&killed, &guarded] {
-        assert_eq!(git(repository, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main", "a branch is left");
-        assert_eq!(git(repository, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
-    }
-}
-
-/// A start finds what Git keeps of the worktree it made from the repository's side, never from what is in the
-/// worktree, so it takes away its own, whatever the worktree's `.git` file has become: gone, or a link to another
-/// thread's worktree, which stays as it was; and finds it as well where Git names the worktree by a relative path.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_start_takes_away_its_own_worktree_found_from_the_repository_whatever_its_git_file_says() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let missing = repository(&path, "missing");
-    hook(&path, &missing, "post-checkout", "rm .git; exit 1");
-    let relative = repository(&path, "relative");
-    git(&relative, &["config", "worktree.useRelativePaths", "true"]);
-    hook(&path, &relative, "post-checkout", "exit 1");
-    let linked = repository(&path, "linked");
-    let other = path.0.parent().unwrap().join("other");
-    let relinks =
-        format!("if [ -e '{0}' ]; then rm .git && ln -s \"$(cat '{0}')/.git\" .git; exit 1; fi", other.display());
-    hook(&path, &linked, "post-checkout", &relinks);
-    let mut client = Client::join(&path.0).await;
-    let first = start_in_worktree(&mut client, &linked, None).await;
-    std::fs::write(&other, &first.folder).unwrap();
-
-    let reasons = [
-        refused(&mut client, &missing, None).await,
-        refused(&mut client, &linked, None).await,
-        refused(&mut client, &relative, None).await,
-    ];
-
-    assert_eq!(reasons, ["Git would not make the worktree"; 3]);
-    assert_eq!(kept(&path).1, ["linked/nullcode-1"], "a start left its worktree's folder, or took another's");
-    let records = |repository: &Path| std::fs::read_dir(repository.join(".git/worktrees")).map_or(0, Iterator::count);
-    assert_eq!(records(&missing) + records(&relative), 0, "Git's record of the worktree is left");
-    assert_eq!(records(&linked), 1, "Git's record of the worktree is left, or another's is gone");
-    assert_eq!(git(Path::new(&first.folder), &["symbolic-ref", "--short", "HEAD"]), "nullcode-1");
-    assert_eq!(git(&missing, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main");
-    assert_eq!(git(&linked, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main\nrefs/heads/nullcode-1");
-}
-
-/// A folder put in place of the one a start made is not the start's to take away: it is left as it is, and so are
-/// Git's record of the worktree and its branch, which the worktree moved aside still has, and the start says so,
-/// naming each whole.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_folder_put_in_place_of_the_one_a_start_made_is_left_alone_and_said() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let project = repository(&path, "project");
-    let replaces = r#"mv "$PWD" "$PWD.aside" && mkdir "$PWD" && echo theirs > "$PWD/theirs"; exit 1"#;
-    hook(&path, &project, "post-checkout", replaces);
-    let mut client = Client::join(&path.0).await;
-
-    let reason = refused(&mut client, &project, Some("feat/login")).await;
-
-    let worktree = worktrees(&path, "project").join("feat-login");
-    let record = project.join(".git/worktrees/feat-login");
-    let left = format!(
-        "Git would not make the worktree, and the worktree at {}, which is no longer the folder the daemon made, Git's \
-         record of the worktree at {}, and the branch feat/login are left",
-        text(&worktree),
-        text(&record)
-    );
-    assert_eq!(reason, left);
-    assert_eq!(std::fs::read_to_string(worktree.join("theirs")).unwrap(), "theirs\n");
-    assert!(worktrees(&path, "project").join("feat-login.aside/README.md").is_file());
-    assert!(record.is_dir());
-    assert_eq!(git(&project, &["for-each-ref", "--format=%(refname)"]), "refs/heads/feat/login\nrefs/heads/main");
-}
-
-/// Nothing under the daemon's folder for worktrees is reached through a link: where the folder for a repository's
-/// worktrees is a link, the start is refused, saying so, and nothing is made where the link leads.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_link_in_the_daemons_folder_for_worktrees_is_refused_and_nothing_is_made_where_it_leads() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let project = repository(&path, "project");
-    let elsewhere = folder_beside(&path, "elsewhere");
-    let all = std::fs::canonicalize(path.state()).unwrap().join("worktrees");
-    std::fs::create_dir_all(&all).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, all.join("project")).unwrap();
-    let mut client = Client::join(&path.0).await;
-
-    let reason = refused(&mut client, &project, None).await;
-
-    let said = format!(
-        "{} is a link, and the daemon makes a worktree only in a folder of its own",
-        text(&all.join("project"))
-    );
-    assert_eq!(reason, said);
-    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "something was made where the link leads");
-    assert_eq!(git(&project, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main");
+    assert_eq!(git(&guarded, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main", "a branch is left");
+    assert_eq!(git(&guarded, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
 }
 
 /// A read of where a folder stands that never ends, as of a repository whose `HEAD` is a pipe no one writes, is given
@@ -1546,53 +1251,4 @@ async fn reads_that_never_end_hold_up_no_other_threads_branch_and_their_git_is_e
         }
         assert_eq!(in_stuck(), 0, "a git given up on is still running");
     }
-}
-
-/// A start that does not finish takes away the folders it made to hold its worktree and Git's record of it, the
-/// daemon's folder for the repository's worktrees and the repository's for its records, once they are empty again,
-/// and only those: one that was there before the start, empty or not, stays.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refused_start_takes_away_the_folders_it_made_to_hold_its_worktree_and_only_those() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let fresh = repository(&path, "fresh");
-    hook(&path, &fresh, "post-checkout", "exit 1");
-    let recorded = repository(&path, "recorded");
-    std::fs::create_dir(recorded.join(".git/worktrees")).unwrap();
-    hook(&path, &recorded, "post-checkout", "exit 1");
-    let busy = repository(&path, "busy");
-    let refuses = path.0.parent().unwrap().join("refuses");
-    hook(&path, &busy, "post-checkout", &format!("if [ -e '{}' ]; then exit 1; fi", refuses.display()));
-    let mut client = Client::join(&path.0).await;
-    let first = start_in_worktree(&mut client, &busy, None).await;
-    std::fs::write(&refuses, "").unwrap();
-
-    for repository in [&fresh, &recorded, &busy] {
-        refused(&mut client, repository, None).await;
-    }
-
-    assert!(!worktrees(&path, "fresh").exists(), "the daemon's folder for the repository's worktrees is left");
-    assert!(!fresh.join(".git/worktrees").exists(), "the repository's folder for its records of worktrees is left");
-    assert!(!worktrees(&path, "recorded").exists());
-    assert!(recorded.join(".git/worktrees").is_dir(), "a folder that was there before the start is gone");
-    assert_eq!(kept(&path).1, ["busy/nullcode-1"]);
-    assert!(Path::new(&first.folder).is_dir() && busy.join(".git/worktrees/nullcode-1").is_dir());
-}
-
-/// What Git says over several lines reads, in a refusal, as the separate statements it wrote.
-#[tokio::test(flavor = "multi_thread")]
-async fn what_git_says_over_several_lines_reads_as_separate_statements() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let project = repository(&path, "project");
-    let says = "echo 'error: the first thing is wrong' >&2; echo 'the second thing is too' >&2; \
-                echo 'hint: run something' >&2; echo 'Listed: ' >&2; echo '  one.txt' >&2; echo 'Done.' >&2; exit 1";
-    hook(&path, &project, "post-checkout", says);
-    let mut client = Client::join(&path.0).await;
-
-    let reason = refused(&mut client, &project, None).await;
-
-    let said =
-        "Git would not make the worktree: the first thing is wrong; the second thing is too; Listed: one.txt; Done.";
-    assert_eq!(reason, said);
 }

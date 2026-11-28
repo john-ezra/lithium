@@ -26,13 +26,15 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SYNOPSIS: &str = "\
-usage: nullcode [--agent <name>] [<folder>]
-       nullcode --thread <id>";
+usage: nullcode [--on <machine>] [--agent <name>] [<folder>]
+       nullcode [--on <machine>] --thread <id>";
 
 const ABOUT: &str = "\
 Shows a new thread on the agent the daemon knows as <name>, or on the daemon's first agent, working in <folder>, the
 current directory unless given, which starts with the first message sent to it. With --thread, opens the daemon's
-thread <id> instead. Either way, ctrl+t lists every thread the daemon has, to open another or start one.";
+thread <id> instead. Either way, ctrl+t lists every thread the daemon has, to open another or start one. With --on,
+all of it is on the daemon of <machine>, a machine this one pairs with, reached through this machine's daemon, and
+<folder> is a folder there, named by its absolute path.";
 
 /// Every way `nullcode` is run, then what each does.
 fn usage() -> String {
@@ -46,7 +48,7 @@ fn main() -> ExitCode {
     if args.next_if(|first| first == "pair").is_some() {
         return pair(args);
     }
-    let request = match Request::from_args(args) {
+    let (on, request) = match Request::from_args(args) {
         Ok(Some(request)) => request,
         Ok(None) => {
             println!("{}", usage());
@@ -57,7 +59,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match run(request) {
+    match run(on, request) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{}", failure(&error));
@@ -109,8 +111,10 @@ enum Request {
 }
 
 impl Request {
-    /// Reads the arguments after the program's name. `None` asks for the usage.
-    fn from_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Self>, String> {
+    /// Reads the arguments after the program's name: the machine whose daemon is asked, if it is another's, and the
+    /// thread. `None` asks for the usage.
+    fn from_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<(Option<String>, Self)>, String> {
+        let mut on = None;
         let mut agent = None;
         let mut folder = None;
         let mut thread = None;
@@ -118,6 +122,10 @@ impl Request {
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("-h" | "--help") => return Ok(None),
+                Some("--on") => {
+                    let name = args.next().ok_or("--on needs the name of a machine this one pairs with")?;
+                    on = Some(name.into_string().map_err(|_| "the machine's name is not UTF-8")?);
+                }
                 Some("--agent") => {
                     let name = args.next().ok_or("--agent needs the name of an agent")?;
                     agent = Some(name.into_string().map_err(|_| "the agent's name is not UTF-8")?);
@@ -136,7 +144,16 @@ impl Request {
             if agent.is_some() || folder.is_some() {
                 return Err("a thread opened by its id already has its agent and folder".to_owned());
             }
-            return Ok(Some(Self::Open(thread)));
+            return Ok(Some((on, Self::Open(thread))));
+        }
+        if on.is_some() {
+            // The folder is the other machine's, which only its daemon can resolve.
+            let folder = folder.ok_or("with --on, give the folder on that machine")?;
+            let folder = folder.into_string().map_err(|_| "the folder's path is not UTF-8")?;
+            if !folder.starts_with('/') {
+                return Err("with --on, the folder is named by its absolute path on that machine".to_owned());
+            }
+            return Ok(Some((on, Self::Start { agent, folder })));
         }
         let folder = std::fs::canonicalize(folder.unwrap_or_else(|| ".".into()))
             .map_err(|error| format!("cannot find the folder: {error}"))?;
@@ -144,36 +161,40 @@ impl Request {
             return Err("the path given is not a folder".to_owned());
         }
         let folder = folder.into_os_string().into_string().map_err(|_| "the folder's path is not UTF-8")?;
-        Ok(Some(Self::Start { agent, folder }))
+        Ok(Some((None, Self::Start { agent, folder })))
     }
 }
 
-fn run(request: Request) -> Result<(), Box<dyn std::error::Error>> {
+/// Shows the thread `request` asks for, of the daemon of the machine `on`, if it names one, and else of this one's.
+fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::Error>> {
     // The interface owns the runtime and enters it, so the app's own tasks run on it too.
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let _entered = runtime.enter();
     // Connecting, and opening a thread asked for by its id, before the app takes the terminal leaves any failure
     // readable in the shell.
     let path = local_socket_path();
-    let mut link = runtime.block_on(Link::connect(&path))?;
+    let mut link = match &on {
+        Some(on) => runtime.block_on(Link::connect_on(&path, on))?,
+        None => runtime.block_on(Link::connect(&path))?,
+    };
     let start = match request {
         Request::Start { agent, folder } => Start::New { agent, folder },
         Request::Open(thread) => Start::Thread(Box::new(runtime.block_on(link.open(thread))?)),
     };
 
     let app = App::new(AppOptions::default().with_title("Null Code"))?;
-    show(&app, link, path, start, std::env::var("HOME").ok());
+    show(&app, link, path, start, std::env::var("HOME").ok(), on);
     app.run()?;
     Ok(())
 }
 
-/// Fills `app` with the screen, showing `start`, and folders in `home` from a `~`, and carries what passes between it
-/// and the daemon over `link`, and over a new connection to the daemon at `path` each time one ends, on the current
-/// Tokio runtime.
-fn show(app: &App, link: Link, path: PathBuf, start: Start, home: Option<String>) {
+/// Fills `app` with the screen, showing `start`, and folders in `home` from a `~`, naming the machine `on` that the
+/// link is to, if another's, and carries what passes between it and the daemon over `link`, and over a new connection
+/// through the daemon at `path` each time one ends, on the current Tokio runtime.
+fn show(app: &App, link: Link, path: PathBuf, start: Start, home: Option<String>, on: Option<String>) {
     let outbox = link.carry(path, app.proxy());
     outbox.send(ClientMessage::List);
-    screen::build(app, start, home, unix_now, move |message| outbox.send(message));
+    screen::build(app, start, home, on, unix_now, move |message| outbox.send(message));
 }
 
 /// The time, in seconds since the Unix epoch, by the machine's clock.
@@ -187,7 +208,7 @@ mod tests {
     use crate::testing::TestDirectory;
 
     fn request(args: &[&str]) -> Result<Option<Request>, String> {
-        Request::from_args(args.iter().map(OsString::from))
+        Request::from_args(args.iter().map(OsString::from)).map(|asked| asked.map(|(_, request)| request))
     }
 
     fn start(agent: Option<&str>, folder: &str) -> Option<Request> {

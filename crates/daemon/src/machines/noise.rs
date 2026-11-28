@@ -1,7 +1,7 @@
 //! The Noise protocol as the link format uses it, through `snow`: a machine's keys, the pre-shared key a code gives,
 //! and frames.
 
-use nullcode_protocol::machines::{CODE_LABEL, PROLOGUE, PairingCode};
+use nullcode_protocol::machines::{CODE_LABEL, LINK, PROLOGUE, PairingCode};
 use snow::params::{DHChoice, HashChoice};
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 use std::fmt;
@@ -10,6 +10,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The pairing handshake.
 const PAIRING_PATTERN: &str = "Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s";
+
+/// The link handshake.
+const LINK_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 
 /// The tag every transport message carries.
 const TAG: usize = 16;
@@ -64,6 +67,11 @@ fn pattern() -> snow::params::NoiseParams {
     PAIRING_PATTERN.parse().expect("the pairing pattern parses")
 }
 
+/// The prologue of the connection whose first byte is `first`.
+fn prologue(first: u8) -> Vec<u8> {
+    [PROLOGUE.as_bytes(), &[first]].concat()
+}
+
 /// A pairing handshake for the connection whose first byte is `first`, as the machine whose key is `own`, proving
 /// `psk`, as the caller if `initiator`.
 pub(super) fn handshake(
@@ -72,14 +80,27 @@ pub(super) fn handshake(
     psk: &[u8; 32],
     initiator: bool,
 ) -> io::Result<snow::HandshakeState> {
-    let mut prologue = PROLOGUE.as_bytes().to_vec();
-    prologue.push(first);
+    let prologue = prologue(first);
     let builder = snow::Builder::new(pattern())
         .local_private_key(&own.0)
         .and_then(|builder| builder.prologue(&prologue))
         .and_then(|builder| builder.psk(0, psk))
         .map_err(failed)?;
     if initiator { builder.build_initiator() } else { builder.build_responder() }.map_err(failed)
+}
+
+/// A link handshake, as the machine whose key is `own`: the caller's, to the machine whose key is `target`, or, with
+/// none, the target's.
+pub(super) fn link_handshake(own: &PrivateKey, target: Option<&PublicKey>) -> io::Result<snow::HandshakeState> {
+    let prologue = prologue(LINK);
+    let builder = snow::Builder::new(LINK_PATTERN.parse().expect("the link pattern parses"))
+        .local_private_key(&own.0)
+        .and_then(|builder| builder.prologue(&prologue));
+    match target {
+        Some(target) => builder.and_then(|builder| builder.remote_public_key(&target.0)?.build_initiator()),
+        None => builder.and_then(snow::Builder::build_responder),
+    }
+    .map_err(failed)
 }
 
 /// The far side's key, once the handshake has it.
@@ -135,14 +156,7 @@ pub(super) async fn read_transport(
     transport: &mut snow::TransportState,
     limit: usize,
 ) -> io::Result<Vec<u8>> {
-    let frame = read_frame(reader, limit).await?;
-    if frame.len() < TAG {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "a frame is shorter than a transport message's tag"));
-    }
-    let mut plain = vec![0; frame.len()];
-    let length = transport.read_message(&frame, &mut plain).map_err(failed)?;
-    plain.truncate(length);
-    Ok(plain)
+    open(transport, &read_frame(reader, limit).await?)
 }
 
 /// Seals `plain` and writes it as one frame.
@@ -151,7 +165,24 @@ pub(super) async fn write_transport(
     transport: &mut snow::TransportState,
     plain: &[u8],
 ) -> io::Result<()> {
+    write_frame(writer, &seal(transport, plain)?).await
+}
+
+/// The transport message `frame` holds, opened.
+pub(super) fn open(transport: &mut snow::TransportState, frame: &[u8]) -> io::Result<Vec<u8>> {
+    if frame.len() < TAG {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "a frame is shorter than a transport message's tag"));
+    }
+    let mut plain = vec![0; frame.len()];
+    let length = transport.read_message(frame, &mut plain).map_err(failed)?;
+    plain.truncate(length);
+    Ok(plain)
+}
+
+/// `plain`, sealed as the next transport message.
+pub(super) fn seal(transport: &mut snow::TransportState, plain: &[u8]) -> io::Result<Vec<u8>> {
     let mut sealed = vec![0; plain.len() + TAG];
     let length = transport.write_message(plain, &mut sealed).map_err(failed)?;
-    write_frame(writer, &sealed[..length]).await
+    sealed.truncate(length);
+    Ok(sealed)
 }

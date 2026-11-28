@@ -30,7 +30,8 @@ impl Daemon {
 
     /// Listens at a loopback port the system picks, and returns where.
     async fn listen(&mut self) -> SocketAddr {
-        self.listening = Some(tokio::spawn(self.machines.clone().listen("127.0.0.1:0".parse().unwrap())));
+        let (serve, _) = mpsc::unbounded_channel();
+        self.listening = Some(tokio::spawn(self.machines.clone().listen("127.0.0.1:0".parse().unwrap(), serve)));
         loop {
             if let Some(address) = lock(&self.machines.listening).first() {
                 return *address;
@@ -40,7 +41,7 @@ impl Daemon {
     }
 
     async fn ask(&self, request: MachinesRequest) -> MachinesAnswer {
-        self.machines.answer(request).await
+        said_of(&self.machines, request).await
     }
 
     async fn allow(&self, name: &str) -> PairingCode {
@@ -64,6 +65,13 @@ impl Drop for Daemon {
         if let Some(listening) = &self.listening {
             listening.abort();
         }
+    }
+}
+
+async fn said_of(machines: &Machines, request: MachinesRequest) -> MachinesAnswer {
+    match machines.answer(request).await {
+        Answered::Said(answer) => answer,
+        Answered::Linked(_) => panic!("linked where an answer was due"),
     }
 }
 
@@ -93,8 +101,8 @@ async fn a_code_pairs_two_daemons_and_each_lists_the_other_as_kept() {
     assert_eq!(target.list().await, machines(&[], &["Framework"]));
     assert_eq!(caller.list().await, machines(&[("Mac mini", address)], &[]));
     let again = |daemon: &Daemon| Machines::new(daemon.machines.directory.clone());
-    assert_eq!(again(&target).answer(MachinesRequest::List).await, machines(&[], &["Framework"]));
-    assert_eq!(again(&caller).answer(MachinesRequest::List).await, machines(&[("Mac mini", address)], &[]));
+    assert_eq!(said_of(&again(&target), MachinesRequest::List).await, machines(&[], &["Framework"]));
+    assert_eq!(said_of(&again(&caller), MachinesRequest::List).await, machines(&[("Mac mini", address)], &[]));
 }
 
 #[tokio::test]

@@ -1,10 +1,12 @@
-//! Two daemons, each a process of its own, pairing over loopback through their own sockets, as `nullcode pair` asks.
+//! Two daemons, each a process of its own, pairing over loopback through their own sockets, as `nullcode pair` asks,
+//! and a client of one reaching the other's threads over a link, as `nullcode --on` does.
 
 mod client;
 
-use client::SocketPath;
-use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, PairingCode, Reached};
-use nullcode_protocol::{decode, encode};
+use client::{Client, SocketPath, temp_folder};
+use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, PairingCode, Reached, Side};
+use nullcode_protocol::{ItemKind, decode, encode};
+use nullcoded::REPLY;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
@@ -122,4 +124,48 @@ fn neither_daemon_logs_a_code_or_a_key_as_they_pair() {
     for secret in secrets {
         assert!(!logs.contains(&secret), "a daemon logged a secret:\n{logs}");
     }
+}
+
+/// A target listening on loopback and a caller that reaches it as "Mac mini", the target allowing it as "Framework".
+fn paired<'a>(target_path: &'a SocketPath, caller_path: &'a SocketPath) -> (Daemon<'a>, Daemon<'a>) {
+    let (target, caller) = (Daemon::start(target_path, "127.0.0.1:0"), Daemon::start(caller_path, ""));
+    let (code, address) = code_for(&target, "Framework");
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
+    assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
+    (target, caller)
+}
+
+/// The thread files in the state directory of the daemon at `path`.
+fn thread_files(path: &SocketPath) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(path.state().join("threads")) else { return Vec::new() };
+    entries.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_thread_started_over_a_link_runs_on_the_far_machine_and_is_kept_only_there() {
+    let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
+    let (_target, _caller) = paired(&target_path, &caller_path);
+    let mut client = Client::join_on(&caller_path.0, "Mac mini").await;
+
+    let mut thread = client.start("test", &temp_folder()).await;
+    client.exchange(&mut thread, "hello there").await;
+
+    let reply = thread.items.iter().find(|item| item.kind == ItemKind::AssistantText).map(|item| item.text.as_str());
+    assert_eq!(reply, Some(REPLY));
+    assert_eq!(thread_files(&target_path).len(), 1);
+    assert!(thread_files(&caller_path).is_empty());
+}
+
+#[tokio::test]
+async fn a_machine_forgotten_loses_its_link_and_is_refused_another() {
+    let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
+    let (target, _caller) = paired(&target_path, &caller_path);
+    let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
+
+    let forget = MachinesRequest::Forget { name: "Framework".to_owned(), side: Side::Allowed };
+    assert_eq!(target.ask(&forget), MachinesAnswer::Done);
+
+    assert_eq!(linked.line().await, None);
+    let (_, answer) = Client::link(&caller_path.0, "Mac mini").await;
+    assert!(matches!(answer, MachinesAnswer::Refused { .. }), "{answer:?}");
 }

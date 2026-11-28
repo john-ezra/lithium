@@ -105,7 +105,7 @@ pub(crate) fn showing(width: u16, height: u16, thread: Thread) -> (TestApp, Rc<R
 pub(crate) fn starting(width: u16, height: u16, start: Start) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let app = TestApp::new(width, height);
     let sent = Rc::new(RefCell::new(Vec::new()));
-    build(&app, start, Some("/home/someone".to_owned()), || NOW.get(), {
+    build(&app, start, Some("/home/someone".to_owned()), None, || NOW.get(), {
         let sent = sent.clone();
         move |message| {
             let taken = LINK_TAKES.get();
