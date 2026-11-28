@@ -1,11 +1,11 @@
 use nullcode_protocol::{
     Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command, CommandList, ContentHash, Contents,
     Cut, DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, GitAct, GitAction, GitDone, GitStatus,
-    Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, ModelOption, Models,
-    NewWorktree, OptionValue, Options, Project, ProjectId, Question, Questions, Remembered, Removable, Reply, Request,
-    RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent,
-    TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used,
-    WaitingMessage, Window, decode, encode,
+    Head, Heard, Hello, Input, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Model, ModelList,
+    ModelOption, Models, NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestLink,
+    Question, Questions, Remembered, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings,
+    Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent,
+    ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -92,7 +92,15 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         delivered: None,
     };
     let ended = Some(TaskEnd { status: TaskStatus::Interrupted, result: attachments[0].clone() });
+    let link = PullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "owner/name".to_owned(),
+        number: 7,
+        url: "https://github.com/Owner/Name/pull/7".to_owned(),
+        source: LinkSource::Created,
+    };
     let snapshot = Thread {
+        pull_requests: vec![link.clone(), PullRequestLink { source: LinkSource::Agent, ..link.clone() }],
         id: thread,
         started_by: Some(SendId::new().unwrap()),
         agent: "Test agent".to_owned(),
@@ -117,6 +125,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             kind,
             text: text.clone(),
             attachments: if id == 3 { attachments.clone() } else { Vec::new() },
+            input: (kind == ItemKind::ToolCall).then(|| Input::Command { command: attachments[0].clone() }),
             state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
             request: (kind == ItemKind::PermissionRequest).then(|| Request {
                 call: Some(ItemId(3)),
@@ -156,6 +165,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             Task { ended: ended.clone(), delivered: Some(Delivery::Wake(ItemId(6))), ..task.clone() },
         ],
         delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone() }),
+        ended: Some(ItemId(7)),
+        seen: Some(ItemId(5)),
+        renamed: Some(text.clone()),
+        place: Place { pinned: None, settled: Some(5), archived: Some(6) },
     };
 
     round_trip(&Hello::current());
@@ -326,8 +339,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
     round_trip(&ClientMessage::List);
-    let summaries = [ThreadState::Idle, ThreadState::Working, ThreadState::Asking, ThreadState::Failed]
-        .map(|state| ThreadSummary { state, title: text.clone(), ..snapshot.summary() });
+    let summaries = [ThreadState::Idle, ThreadState::Working, ThreadState::Asking, ThreadState::Failed].map(|state| {
+        ThreadSummary { state, title: text.clone(), unseen: state == ThreadState::Idle, ..snapshot.summary() }
+    });
     let agents = vec!["claude".to_owned(), "test".to_owned()];
     let choosing = vec!["claude".to_owned()];
     let folder = "/work/naïve".to_owned();
@@ -345,10 +359,19 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::AddProject { folder: "~/work".to_owned() });
     round_trip(&ClientMessage::RenameProject { project: project.id, title: text.clone() });
     round_trip(&ClientMessage::RemoveProject { project: project.id });
+    round_trip(&ClientMessage::Seen { thread, turn: item });
+    round_trip(&ClientMessage::MarkUnread { thread });
     round_trip(&DaemonMessage::Project { project: project.clone() });
     round_trip(&DaemonMessage::ProjectListed { project: project.clone() });
     round_trip(&DaemonMessage::ProjectUnlisted { project: project.id });
     round_trip(&DaemonMessage::ProjectRemoved { project: project.id });
+    let organized = [Organize::Rename(text.clone()), Organize::Pin, Organize::Unpin, Organize::Settle];
+    for change in organized.into_iter().chain([Organize::Unsettle, Organize::Archive, Organize::Unarchive]) {
+        round_trip(&ClientMessage::Organize { thread, change });
+    }
+    round_trip(&DaemonMessage::Organized { thread });
+    let place = Place { pinned: Some(1), settled: None, archived: Some(u64::MAX) };
+    round_trip(&DaemonMessage::Listed { thread: ThreadSummary { place, ..summaries[0].clone() } });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: false });
     round_trip(&ClientMessage::Delete { thread, remove_worktree: true });
     round_trip(&DaemonMessage::Deleted { thread, not_removed: None });
@@ -386,12 +409,24 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Steered { message: item },
         ThreadEvent::WaitingEdited { item, text: text.clone() },
         ThreadEvent::WaitingRemoved { item },
+        ThreadEvent::Seen { turn: Some(item) },
+        ThreadEvent::Seen { turn: None },
+        ThreadEvent::Renamed { title: text.clone() },
+        ThreadEvent::Pinned { at: 1 },
+        ThreadEvent::Unpinned,
+        ThreadEvent::Settled { at: u64::MAX },
+        ThreadEvent::Unsettled,
+        ThreadEvent::Archived { at: 2 },
+        ThreadEvent::Unarchived,
         ThreadEvent::Woke { item, text: text.clone() },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone() },
         ThreadEvent::TextAppended { item, text: text.clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[0].clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[1].clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[2].clone() },
+        ThreadEvent::InputGiven { item, input: Input::Command { command: attachments[0].clone() } },
+        ThreadEvent::InputGiven { item, input: Input::Edit { paths: vec![text.clone(), "/b".to_owned()] } },
+        ThreadEvent::InputGiven { item, input: Input::Tool { input: attachments[1].clone() } },
         ThreadEvent::ItemCompleted { item },
         ThreadEvent::ItemFailed { item },
         ThreadEvent::Asked {
@@ -421,6 +456,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone() },
         ThreadEvent::TaskDelivered { task: 1 },
         ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: vec![1, 2] },
+        ThreadEvent::PullRequestLinked { link: link.clone() },
+        ThreadEvent::PullRequestUnlinked { host: link.host.clone(), repository: link.repository.clone(), number: 7 },
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
     }

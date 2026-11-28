@@ -6,6 +6,7 @@ use super::protocol::{
     RateLimitSnapshot, RateLimitWindow, RequestId, Sandbox, SandboxKind, SettingsNotification, ThreadItem,
     ThreadResponse, ToolStatus, Turn, TurnStatus,
 };
+use crate::agent::Given;
 use nullcode_protocol::{ItemKind, Limit, Setting, Settings, Used, Window};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -21,6 +22,11 @@ pub enum Step {
     Append {
         key: String,
         text: String,
+    },
+    /// What the tool call `key` was asked to do, whole.
+    Input {
+        key: String,
+        given: Given,
     },
     /// Text content for the item, such as what a command wrote.
     Attach {
@@ -200,16 +206,19 @@ impl Translator {
             }
             item => {
                 if let Some((id, title)) = call(&item) {
-                    self.start_call(id, title, whole(&item), steps);
+                    self.start_call(id, title, &item, steps);
                 }
             }
         }
     }
 
-    fn start_call(&mut self, id: &str, title: String, held: Vec<String>, steps: &mut Vec<Step>) {
+    fn start_call(&mut self, id: &str, title: String, item: &ThreadItem, steps: &mut Vec<Step>) {
         if !self.calls.contains_key(id) {
             steps.push(Step::Start { key: id.to_owned(), kind: ItemKind::ToolCall, text: title.clone() });
-            self.calls.insert(id.to_owned(), (title, held));
+            if let Some(given) = given(item) {
+                steps.push(Step::Input { key: id.to_owned(), given });
+            }
+            self.calls.insert(id.to_owned(), (title, whole(item)));
         }
     }
 
@@ -220,7 +229,7 @@ impl Translator {
             item => {
                 let Some((id, title)) = call(item) else { return };
                 // A call Codex ends without having said it started is shown whole as it ends.
-                self.start_call(id, title, whole(item), steps);
+                self.start_call(id, title, item, steps);
                 self.calls.remove(id);
                 let key = id.to_owned();
                 for content in contents(item) {
@@ -315,6 +324,21 @@ fn whole(item: &ThreadItem) -> Vec<String> {
         ThreadItem::FileChange { changes, .. } => changes_text(changes),
         _ => Vec::new(),
     }
+}
+
+/// What the tool call `item` was asked to do, in the form T3 Code keeps for each kind of call: a command's whole
+/// command line, the files an edit changes, and what any other call was given, as Codex gives it.
+fn given(item: &ThreadItem) -> Option<Given> {
+    Some(match item {
+        ThreadItem::CommandExecution { command, .. } => Given::Command(command.clone()),
+        ThreadItem::FileChange { changes, .. } => {
+            Given::Edit(changes.iter().map(|change| change.path.clone()).collect())
+        }
+        ThreadItem::McpToolCall { arguments, .. } => Given::Tool(arguments.as_ref()?.to_string()),
+        ThreadItem::WebSearch { query, .. } => Given::Tool(serde_json::json!({ "query": query }).to_string()),
+        ThreadItem::ImageView { path, .. } => Given::Tool(serde_json::json!({ "path": path }).to_string()),
+        _ => return None,
+    })
 }
 
 fn status(item: &ThreadItem) -> Option<ToolStatus> {
@@ -456,6 +480,10 @@ mod tests {
         Step::Append { key: key.to_owned(), text: text.to_owned() }
     }
 
+    fn given(key: &str, given: Given) -> Step {
+        Step::Input { key: key.to_owned(), given }
+    }
+
     fn complete(key: &str) -> Step {
         Step::Complete { key: key.to_owned() }
     }
@@ -545,7 +573,8 @@ mod tests {
         })
     }
 
-    /// A command shows as what Codex parsed out of the shell that runs it, and holds what it wrote once it ends.
+    /// A command shows as what Codex parsed out of the shell that runs it, is given the shell's whole command line,
+    /// and holds what it wrote once it ends.
     #[test]
     fn a_command_shows_what_it_runs_and_ends_holding_what_it_wrote() {
         let mut translator = named();
@@ -561,6 +590,7 @@ mod tests {
             steps,
             [
                 start("c", ItemKind::ToolCall, "Run ls -a"),
+                given("c", Given::Command("/bin/bash -lc \"ls -a\"".to_owned())),
                 Step::Attach { key: "c".to_owned(), content: ".\n..\n".to_owned() },
                 complete("c")
             ]
@@ -573,7 +603,8 @@ mod tests {
             let mut translator = named();
             let steps = translator.read(item("item/completed", command(status, None)));
 
-            assert_eq!(steps, [start("c", ItemKind::ToolCall, "Run ls -a"), Step::Fail { key: "c".to_owned() }]);
+            let [start_call, Step::Input { .. }, Step::Fail { key }] = &steps[..] else { panic!("{steps:?}") };
+            assert_eq!((start_call, key.as_str()), (&start("c", ItemKind::ToolCall, "Run ls -a"), "c"));
         }
     }
 
@@ -593,6 +624,7 @@ mod tests {
             steps,
             [
                 start("e", ItemKind::ToolCall, "Edit /work/a.txt and 1 more"),
+                given("e", Given::Edit(vec!["/work/a.txt".to_owned(), "/work/b.txt".to_owned()])),
                 Step::Attach { key: "e".to_owned(), content: "/work/a.txt\nnew\n".to_owned() },
                 Step::Attach { key: "e".to_owned(), content: "/work/b.txt\nold\n".to_owned() },
                 complete("e")
@@ -623,6 +655,7 @@ mod tests {
             steps,
             [
                 start("m", ItemKind::ToolCall, "docs/search"),
+                given("m", Given::Tool(r#"{"q":"rust"}"#.to_owned())),
                 Step::Attach { key: "m".to_owned(), content: "Found".to_owned() },
                 complete("m")
             ]
@@ -634,6 +667,7 @@ mod tests {
             steps,
             [
                 start("m", ItemKind::ToolCall, "docs/search"),
+                given("m", Given::Tool(r#"{"q":"rust"}"#.to_owned())),
                 Step::Attach { key: "m".to_owned(), content: "No such page.".to_owned() },
                 Step::Fail { key: "m".to_owned() }
             ]
@@ -654,8 +688,10 @@ mod tests {
             steps,
             [
                 start("w", ItemKind::ToolCall, "Search rust edition"),
+                given("w", Given::Tool(r#"{"query":"rust edition"}"#.to_owned())),
                 complete("w"),
                 start("i", ItemKind::ToolCall, "View /work/a.png"),
+                given("i", Given::Tool(r#"{"path":"/work/a.png"}"#.to_owned())),
                 complete("i")
             ]
         );
