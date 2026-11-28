@@ -5,8 +5,8 @@ use crate::attachments::Attached;
 use crate::store::Store;
 use crate::thread::Record;
 use nullcode_protocol::{
-    Answer, Attachment, ItemId, ItemKind, Limit, ModelList, Question, Reply, Selection, Settings, ThreadEvent,
-    ThreadId, WaitingMessage,
+    Answer, Attachment, CommandList, ItemId, ItemKind, Limit, ModelList, Question, Reply, Selection, Settings,
+    ThreadEvent, ThreadId, WaitingMessage,
 };
 use std::any::Any;
 use std::future::Future;
@@ -73,6 +73,11 @@ pub type EndedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 pub type Lister = Arc<dyn Fn() -> ListFuture + Send + Sync>;
 
 pub type ListFuture = Pin<Box<dyn Future<Output = ModelList> + Send>>;
+
+/// Lists the commands and skills an agent offers a message in a folder, an absolute path, asking its provider there.
+pub type Commander = Arc<dyn Fn(&Path) -> CommandsFuture + Send + Sync>;
+
+pub type CommandsFuture = Pin<Box<dyn Future<Output = CommandList> + Send>>;
 
 /// What opened a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

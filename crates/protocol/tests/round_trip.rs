@@ -1,9 +1,10 @@
 use nullcode_protocol::{
-    Answer, Attachment, Bytes, Change, Choice, ClientMessage, ContentHash, Contents, Cut, DaemonMessage, DelegatedFrom,
-    Delivery, Diff, FileDiff, Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model,
-    ModelList, Models, NewWorktree, Question, Questions, Removable, Reply, Request, RuntimeMode, Selection, SendId,
-    Setting, Settings, Since, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent,
-    ThreadId, ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, Window, decode, encode,
+    Answer, Attachment, Bytes, Change, Choice, ClientMessage, Command, CommandList, ContentHash, Contents, Cut,
+    DaemonMessage, DelegatedFrom, Delivery, Diff, FileDiff, FileEntry, Head, Heard, Hello, Item, ItemId, ItemKind,
+    ItemState, Limit, Limits, Lines, Model, ModelList, Models, NewWorktree, Question, Questions, Removable, Reply,
+    Request, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Task, TaskEnd, TaskStatus, TerminalEvent,
+    TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Uncommitted, Used,
+    WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -174,6 +175,18 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let models = vec![model, Model { id: text.clone(), name: text.clone(), description: String::new() }];
     round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Listed { models } });
     round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Unavailable { reason: text.clone() } });
+    round_trip(&ClientMessage::Commands { agent: text.clone(), folder: text.clone() });
+    let (commands, skills) = (
+        vec![Command { name: text.clone(), description: Some(text.clone()), hint: Some(text.clone()) }],
+        vec![Skill { name: text.clone(), description: None }],
+    );
+    let listed = CommandList::Listed { commands, skills };
+    for commands in [listed, CommandList::Unavailable { reason: text.clone() }] {
+        round_trip(&DaemonMessage::Commands { agent: text.clone(), folder: text.clone(), commands });
+    }
+    round_trip(&ClientMessage::Files { folder: text.clone(), query: text.clone(), request: u64::MAX });
+    let entries = vec![FileEntry { path: text.clone(), folder: true }];
+    round_trip(&DaemonMessage::Files { request: u64::MAX, entries, truncated: true });
     let changes = every(Change::Added, |change| match change {
         Change::Added => Some(Change::Deleted),
         Change::Deleted => Some(Change::Modified),
