@@ -288,6 +288,8 @@ pub(crate) fn waiting(id: u64, text: &str) -> DaemonMessage {
         send_id: None,
         selection: None,
         attachments: Vec::new(),
+        held: false,
+        unattended: false,
     })
 }
 

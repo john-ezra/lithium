@@ -174,6 +174,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
                 send_id: Some(send_id),
                 selection: selections.last().cloned(),
                 attachments: Vec::new(),
+                held: false,
+                unattended: false,
             },
             WaitingMessage {
                 id: ItemId(6),
@@ -181,6 +183,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
                 send_id: None,
                 selection: None,
                 attachments: Vec::new(),
+                held: false,
+                unattended: false,
             },
         ],
         running_turn: Some(ItemId(0)),
@@ -507,6 +511,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             send_id: Some(send_id),
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         },
         ThreadEvent::MessageWaiting {
             item,
@@ -514,6 +520,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             send_id: None,
             selection: Some(selections[0].clone()),
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         },
         ThreadEvent::TurnStarted { message: item },
         ThreadEvent::Steered { message: item },
@@ -571,8 +579,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::TaskStarted { task: Box::new(task.clone()) },
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone() },
         ThreadEvent::TaskDelivered { task: 1 },
-        ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: vec![1, 2], news: None },
-        ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: Vec::new(), news: Some(text.clone()) },
+        ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: vec![1, 2], news: None, held: false },
+        ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: Vec::new(), news: Some(text.clone()), held: false },
         ThreadEvent::PullRequestSynced {
             host: link.host.clone(),
             repository: link.repository.clone(),
@@ -666,6 +674,8 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
         send_id: None,
         selection: None,
         attachments: Vec::new(),
+        held: false,
+        unattended: false,
     };
     for event in [
         waiting(0, "First"),
@@ -694,7 +704,9 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
             text: "Second".to_owned(),
             send_id: None,
             selection: None,
-            attachments: Vec::new()
+            attachments: Vec::new(),
+            held: false,
+            unattended: false,
         }]
     );
     assert_eq!(while_first_runs.running_turn, Some(ItemId(0)));
@@ -723,6 +735,8 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
             send_id: None,
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         },
         ThreadEvent::ItemStarted { item: ItemId(2), kind: ItemKind::AssistantText, text: "It passed.".to_owned() },
     ] {
@@ -744,7 +758,9 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
             text: "Second".to_owned(),
             send_id: None,
             selection: None,
-            attachments: Vec::new()
+            attachments: Vec::new(),
+            held: false,
+            unattended: false,
         }]
     );
     assert_eq!(
@@ -811,6 +827,8 @@ fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
             send_id: Some(first),
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         },
         ThreadEvent::MessageWaiting {
             item: ItemId(1),
@@ -818,6 +836,8 @@ fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
             send_id: Some(second),
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         },
         ThreadEvent::MessageWaiting {
             item: ItemId(2),
@@ -825,6 +845,8 @@ fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
             send_id: None,
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         },
     ] {
         thread.apply(&event);

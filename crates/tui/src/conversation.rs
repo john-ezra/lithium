@@ -348,12 +348,19 @@ impl Conversation {
         for (row, message) in self.waiting_messages.iter_mut().zip(waiting) {
             let text = wake_line(app, &self.thread, message.id).unwrap_or_else(|| message.text.clone());
             let edited = editing == Some(row.id);
-            if row.shown.as_ref() != Some(&(text.clone(), edited)) {
+            let shown = (text, edited, message.held);
+            if row.shown.as_ref() != Some(&shown) {
                 let color = if edited { self.theme.accent } else { muted };
-                row.text.set_text(text.clone());
-                row.label.set_text(if edited { "editing" } else { "waiting" });
+                row.text.set_text(shown.0.clone());
+                // As T3 Code says of a held queue.
+                let label = match (edited, message.held) {
+                    (true, _) => "editing",
+                    (false, true) => "queue paused",
+                    (false, false) => "waiting",
+                };
+                row.label.set_text(label);
                 row.view.border_color(color);
-                row.shown = Some((text, edited));
+                row.shown = Some(shown);
             }
         }
         self.waiting.visible(!self.waiting_messages.is_empty());
@@ -1189,9 +1196,9 @@ impl Conversation {
     }
 
     /// What the user can interrupt the turn that runs by, if the daemon can be reached: the item that opened it, or,
-    /// while no turn shows as running, the message that waits first, which the daemon may be giving the agent.
+    /// while no turn shows as running, the message answered next, which the daemon may be giving the agent.
     fn interruptible(&self) -> Option<ItemId> {
-        let first = self.thread.waiting.first().map(|message| message.id);
+        let first = self.thread.next_waiting().map(|message| message.id);
         self.thread.running_turn.or(first).filter(|_| self.reachable)
     }
 
@@ -2015,6 +2022,8 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::TaskEnded { .. }
         | ThreadEvent::TaskDelivered { .. }
         | ThreadEvent::WakeWaiting { .. }
+        | ThreadEvent::Held { .. }
+        | ThreadEvent::Released { .. }
         | ThreadEvent::Seen { .. }
         | ThreadEvent::PullRequestLinked { .. }
         | ThreadEvent::PullRequestUnlinked { .. }
@@ -2031,8 +2040,8 @@ struct WaitingRow {
     view: View,
     text: Text,
     label: Text,
-    /// What it shows, and whether as edited, once it shows anything.
-    shown: Option<(String, bool)>,
+    /// What it shows, whether as edited, and whether as held, once it shows anything.
+    shown: Option<(String, bool, bool)>,
 }
 
 /// The user's waiting message that the message box edits.
@@ -2195,6 +2204,8 @@ mod tests {
                 send_id: None,
                 selection: None,
                 attachments: Vec::new(),
+                held: false,
+                unattended: false,
             },
             ThreadEvent::TurnStarted { message: ItemId(0) },
             ThreadEvent::MessageWaiting {
@@ -2203,6 +2214,8 @@ mod tests {
                 send_id: None,
                 selection: None,
                 attachments: Vec::new(),
+                held: false,
+                unattended: false,
             },
         ] {
             thread.apply(&event);
@@ -2286,7 +2299,13 @@ mod tests {
         let wake = "Delegated task 1 (Review the diff) in child thread 7 [completed]:\nFirst line";
         for message in [
             event(ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Completed, result }),
-            event(ThreadEvent::WakeWaiting { item: ItemId(4), text: wake.to_owned(), tasks: vec![1], news: None }),
+            event(ThreadEvent::WakeWaiting {
+                item: ItemId(4),
+                text: wake.to_owned(),
+                tasks: vec![1],
+                news: None,
+                held: false,
+            }),
         ] {
             app.proxy().send(message).unwrap();
         }
@@ -2446,6 +2465,8 @@ mod tests {
                 send_id: None,
                 selection: None,
                 attachments: Vec::new(),
+                held: false,
+                unattended: false,
             });
             thread.apply(&ThreadEvent::TurnStarted { message: ItemId(id) });
             thread.apply(&ThreadEvent::TurnCompleted);
@@ -2948,6 +2969,8 @@ mod tests {
                 send_id: None,
                 selection: None,
                 attachments: Vec::new(),
+                held: false,
+                unattended: false,
             },
             ThreadEvent::TurnStarted { message: item(2) },
             ThreadEvent::MessageWaiting {
@@ -2956,6 +2979,8 @@ mod tests {
                 send_id: None,
                 selection: None,
                 attachments: Vec::new(),
+                held: false,
+                unattended: false,
             },
             ThreadEvent::ItemStarted { item: item(4), kind: ItemKind::Thinking, text: text("Planning") },
             ThreadEvent::TextAppended { item: item(4), text: text(" the notes.") },

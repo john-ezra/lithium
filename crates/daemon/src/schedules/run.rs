@@ -149,6 +149,7 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
             selection: None,
             steer: None,
             attachments: Vec::new(),
+            unattended: true,
         })?;
         return Ok(id);
     }

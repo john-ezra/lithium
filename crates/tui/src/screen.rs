@@ -567,6 +567,8 @@ struct Queue {
     waits: bool,
     /// The box edits a waiting message.
     editing: bool,
+    /// A message waits held, which enter on an empty box resumes.
+    held: bool,
 }
 
 /// How the user ends the edit of a waiting message.
@@ -1534,6 +1536,7 @@ impl Screen {
                     turn: thread.running_turn.is_some(),
                     waits: !conversation.users_waiting().is_empty(),
                     editing: conversation.editing().is_some(),
+                    held: thread.holds_queue(),
                 };
                 (title, folder, branch, agent, state, stops, scrolled, queue)
             }
@@ -1582,17 +1585,23 @@ impl Screen {
         let (worktree, naming) = (choosing && self.choice.is_on(), choosing && self.choice.has_keyboard());
         // The views of a thread the daemon has, which it is asked for.
         let views = reachable && self.shown_id().is_some();
-        let Queue { turn, waits, editing } = queue;
+        let Queue { turn, waits, editing, held } = queue;
         let queue = reachable && !editing;
         // As T3 Code's composer takes no message while a rewind runs.
         let sends = reachable && !naming && !self.rewinding_shown();
+        // As T3 Code's send button turns to Resume thread while the queue is held and the composer has nothing to send.
+        let resumes = held && self.message.text().trim().is_empty() && self.attached.is_empty();
         let hints = [
             (queue && stops).then_some("esc stop"),
             (queue && running && !stops).then_some("esc interrupt"),
             (reachable && editing).then_some("esc cancel"),
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
-            sends.then_some(if editing { "enter save" } else { "enter send" }),
+            sends.then_some(match () {
+                () if editing => "enter save",
+                () if resumes => "enter resume",
+                () => "enter send",
+            }),
             (reachable && editing).then_some("ctrl+x remove"),
             // While a turn runs, the ways to send into it matter more than the help that gives way after them.
             (queue && turn).then_some("ctrl+enter queue"),
@@ -3179,7 +3188,17 @@ impl Screen {
         let submitted = Submitted { send_id, text: text.to_owned(), files, selection, steer, handed: false };
         let handed = (self.send)(id.machine, submitted.message(id.id));
         self.submitted.entry(id).or_default().push(Submitted { handed, ..submitted });
+        // The user's message releases what is held, as in T3 Code; the daemon leaves that to the client that knows a
+        // person sent it.
+        if self.holds_queue() {
+            (self.send)(id.machine, ClientMessage::Resume { thread: id.id });
+        }
         Ok(())
+    }
+
+    /// Whether the thread shown holds messages, which the user may resume.
+    fn holds_queue(&self) -> bool {
+        matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().holds_queue())
     }
 
     /// Sends `text`, typed in the box: as the first message of the new thread shown, or as a message of the thread
@@ -3188,7 +3207,13 @@ impl Screen {
     fn send_typed(&mut self, app: &App, text: &str, steer: bool) {
         // A message that cannot reach the daemon stays in the box rather than vanish.
         let empty = text.trim().is_empty() && (self.attached.is_empty() || self.editing().is_some());
-        if empty || !self.reachable() || self.starting() || self.rewinding_shown() {
+        if !self.reachable() || self.starting() || self.rewinding_shown() {
+            return;
+        }
+        if empty && self.editing().is_none() && self.holds_queue() {
+            return self.resume(app);
+        }
+        if empty {
             return;
         }
         if self.editing().is_some() {
@@ -3225,6 +3250,14 @@ impl Screen {
             }
             Err(error) => self.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
         }
+        self.refresh(app);
+    }
+
+    /// Releases the messages held in the thread shown, as T3 Code's Resume thread does.
+    fn resume(&mut self, app: &App) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let thread = conversation.borrow().thread().id;
+        (self.send)(self.on, ClientMessage::Resume { thread });
         self.refresh(app);
     }
 
@@ -3839,6 +3872,8 @@ mod tests {
             send_id: None,
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         });
         thread.apply(&ThreadEvent::TurnStarted { message: ItemId(2) });
         let (app, sent) = showing(80, 20, thread);
@@ -3934,6 +3969,8 @@ mod tests {
             send_id: None,
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         });
         for width in [6, 10, 30, 52, 80] {
             let (app, _) = showing(width, 10, thread.clone());
@@ -3997,6 +4034,8 @@ mod tests {
                     send_id: None,
                     selection: None,
                     attachments: Vec::new(),
+                    held: false,
+                    unattended: false,
                 },
                 ThreadEvent::TurnStarted { message: ItemId(2) },
                 ThreadEvent::ItemStarted {
@@ -4076,6 +4115,8 @@ mod tests {
                 send_id: None,
                 selection: None,
                 attachments: Vec::new(),
+                held: false,
+                unattended: false,
             },
             ThreadEvent::TurnStarted { message: ItemId(2) },
             ThreadEvent::Questioned { item: ItemId(3), questions },
@@ -4196,6 +4237,8 @@ mod tests {
                     send_id: None,
                     selection: None,
                     attachments: Vec::new(),
+                    held: false,
+                    unattended: false,
                 },
                 ThreadEvent::TurnStarted { message: ItemId(0) },
                 ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: "Its answer".into() },
@@ -4419,6 +4462,8 @@ mod tests {
                 send_id: held(send_id),
                 selection: None,
                 attachments: Vec::new(),
+                held: false,
+                unattended: false,
             };
             app.proxy().send(DaemonMessage::Opened { thread: changed(earlier(), &[waiting]) }).unwrap();
             let frame = settled(&app);
@@ -4514,6 +4559,8 @@ mod tests {
                     send_id: Some(send_id),
                     selection: None,
                     attachments: Vec::new(),
+                    held: false,
+                    unattended: false,
                 },
                 ThreadEvent::TurnStarted { message: ItemId(2) },
                 ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: "Its answer".into() },
@@ -4701,6 +4748,8 @@ mod tests {
             send_id: None,
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         };
         app.proxy().send(DaemonMessage::Event { thread: ThreadId(7), event: hello }).unwrap();
         let started = settled(&app);
@@ -4735,6 +4784,8 @@ mod tests {
                 send_id: None,
                 selection: None,
                 attachments: Vec::new(),
+                held: false,
+                unattended: false,
             },
             ThreadEvent::TurnStarted { message: ItemId(0) },
             ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::ToolCall, text: "Write notes.txt".to_owned() },
@@ -4971,6 +5022,8 @@ mod tests {
             send_id: None,
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         };
         app.proxy().send(DaemonMessage::Event { thread: ThreadId(7), event: hello }).unwrap();
         let started_thread = settled(&app);
@@ -5242,6 +5295,8 @@ mod tests {
             send_id: None,
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         });
         app.proxy().send(DaemonMessage::Opened { thread: fixing }).unwrap();
         let second = settled(&app);
@@ -5259,6 +5314,8 @@ mod tests {
             send_id: None,
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         });
         app.proxy().send(DaemonMessage::Opened { thread: deploying }).unwrap();
         let after_going_back = settled(&app);
@@ -5433,6 +5490,8 @@ mod tests {
             send_id: None,
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         });
         Thread { head: Some(Head::Branch("feat/session-information".to_owned())), settings, limits, ..thread }
     }
@@ -5524,6 +5583,8 @@ mod tests {
             send_id: None,
             selection: Some(full_access),
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         };
         app.proxy().send(event(waiting)).unwrap();
         let chosen = rows(&settled(&app))[1].clone();

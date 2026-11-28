@@ -36,6 +36,8 @@ mod tests {
             send_id: None,
             selection: None,
             attachments: Vec::new(),
+            held: false,
+            unattended: false,
         });
 
         assert!(same(&empty, &sent_meanwhile), "the thread held, sent its first message meanwhile");

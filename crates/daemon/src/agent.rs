@@ -540,11 +540,15 @@ impl Turn {
 
     /// Ends the turn as `ending` says. The items the agent left open are completed, and those of a turn that failed
     /// or was interrupted fail with it, since they never finished, as do requests and questions no one answered; an
-    /// item of its own then says why the turn ended, as [`Self::recorded`] keeps it.
+    /// item of its own then says why the turn ended, as [`Self::recorded`] keeps it. A turn that completes releases
+    /// the held messages no person wrote, as [`Record::release_unattended`] says.
     pub(crate) fn finish(self, ending: Ending) {
         self.record.take_up();
         let why = match ending {
-            Ending::Completed => None,
+            Ending::Completed => {
+                self.record.release_unattended();
+                None
+            }
             Ending::Failed(TurnFailed(reason)) => Some((ItemKind::Failure, self.recorded(ItemKind::Failure, &reason))),
             Ending::Interrupted(reason) => Some((ItemKind::Interruption, reason)),
         };

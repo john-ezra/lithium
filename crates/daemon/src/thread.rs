@@ -95,6 +95,8 @@ pub struct Sent {
     pub steer: Option<ItemId>,
     /// The files the user attached to it, which the store keeps already, and which the agent is handed with it.
     pub attachments: Vec<Attachment>,
+    /// No person wrote it, as [`WaitingMessage::unattended`] says.
+    pub unattended: bool,
 }
 
 #[cfg(test)]
@@ -102,7 +104,7 @@ impl Sent {
     /// The message `text`, named anew, on no choice, into no turn, and with nothing attached.
     pub(crate) fn typed(text: impl Into<String>) -> Self {
         let send_id = SendId::new().unwrap();
-        Self { text: text.into(), send_id, selection: None, steer: None, attachments: Vec::new() }
+        Self { text: text.into(), send_id, selection: None, steer: None, attachments: Vec::new(), unattended: false }
     }
 }
 
@@ -140,7 +142,7 @@ impl Thread {
                 "The daemon stopped during this turn, so it ended here.".to_owned(),
             )));
         }
-        let handed = record.first_waiting().filter(|message| Some(message.id) == handed);
+        let handed = record.next_waiting().filter(|message| Some(message.id) == handed);
         if let Some((turn, _)) = handed
             .and_then(|message| Turn::begin(record.clone(), store.clone(), account.clone(), &Opening::Message(message)))
         {
@@ -451,9 +453,12 @@ impl Thread {
             news.extend(found);
         }
         let Some((text, summary)) = watch::wake(news) else { return };
-        let item = state.next_id();
-        let woken = ThreadEvent::WakeWaiting { item, text, tasks: Vec::new(), news: Some(summary) };
+        let (item, held) = (state.next_id(), Record::arrives_held(&state));
+        let woken = ThreadEvent::WakeWaiting { item, text, tasks: Vec::new(), news: Some(summary), held };
         let queued = Record::publish_locked(&mut state, woken);
+        if queued && !held {
+            Record::ahead_of_held(&mut state, item);
+        }
         drop(state);
         if queued {
             // Fails only once the runtime is shutting down, which ends the thread's task.
@@ -529,11 +534,15 @@ impl Thread {
     /// thread's file has it, before anyone is told it waits: the error says, for the user, why the file could not take
     /// it, when nothing of it is in the thread, or ever comes to be. A thread deleted, or whose daemon is stopping,
     /// takes nothing, and says nothing of it here, as its clients are told of that otherwise. With a `steer`, the
-    /// message is sent into the turn that item opened, as [`Self::send_now`] says. Says whether the message is new
-    /// to the thread.
+    /// message is sent into the turn that item opened, as [`Self::send_now`] says. While messages are held, one that
+    /// comes as a turn runs is held with them, and one that comes while none runs goes ahead of them, as T3 Code
+    /// queues a message behind a stopped turn and starts one at once on an idle thread. Says whether the message is
+    /// new to the thread.
     pub fn send(&self, sent: Sent) -> Result<bool, String> {
-        let Sent { text, send_id, selection, steer, attachments } = sent;
-        let Some(added) = self.record.wait(text, send_id, selection, attachments)? else { return Ok(false) };
+        let Sent { text, send_id, selection, steer, attachments, unattended } = sent;
+        let Some(added) = self.record.wait(text, send_id, selection, attachments, unattended)? else {
+            return Ok(false);
+        };
         // Fails only once the runtime is shutting down, which ends the thread's task.
         let _ = self.waiting.send(());
         if let Some(turn) = steer {
@@ -579,7 +588,7 @@ impl Thread {
     /// Lets the agent have the messages that wait, the first with `notice` at the start of its turn, if any.
     pub(crate) fn release(&self, notice: Option<String>) {
         let mut state = self.record.lock();
-        (state.held, state.notice) = (false, notice);
+        (state.naming, state.notice) = (false, notice);
         drop(state);
         // Fails only once the runtime is shutting down, which ends the thread's task.
         let _ = self.waiting.send(());
@@ -640,12 +649,32 @@ impl Thread {
     /// agent and has yet to be taken up: an interrupt of a turn that has ended, or has yet to start, changes nothing,
     /// then or later.
     pub fn interrupt(&self, turn: ItemId) {
-        self.record.interrupt(Some(turn));
+        self.record.interrupt(Some(turn), false);
+    }
+
+    /// Interrupts the turn that the item `turn` opened, as [`Self::interrupt`] does, holding first every message that
+    /// waits, as [`Self::hold_waiting`] does, if that turn is running: the user's interrupt, which T3 Code makes a stop.
+    pub fn interrupt_holding(&self, turn: ItemId) {
+        self.record.interrupt(Some(turn), true);
     }
 
     /// Interrupts the turn that runs now, whichever it is, as [`Self::interrupt`] does that turn.
     pub fn interrupt_running(&self) {
-        self.record.interrupt(None);
+        self.record.interrupt(None, false);
+    }
+
+    /// Holds every message that waits for the agent now, as T3 Code's stop holds its queue: none of them is given to
+    /// the agent until it is released.
+    pub fn hold_waiting(&self) {
+        Record::hold_locked(&mut self.record.lock());
+    }
+
+    /// Releases every message held, as T3 Code's Resume does, which are then answered in order.
+    pub fn resume(&self) {
+        if Record::release_locked(&mut self.record.lock(), |_| true) {
+            // Fails only once the runtime is shutting down, which ends the thread's task.
+            let _ = self.waiting.send(());
+        }
     }
 
     /// Takes the messages that wait now out of those the agent is given, as once the task the thread works on is
@@ -850,8 +879,8 @@ async fn rewind(
 const NO_CHECKPOINT: &str =
     "The daemon has no checkpoint of the folder from before this message, so its files cannot be reverted.";
 
-/// The message that has waited longest, once one waits and is not held from the agent, or `None` once the thread is
-/// gone.
+/// The message answered next, once one waits that is not held and the agent may be given messages, or `None` once the
+/// thread is gone.
 async fn waiting(record: &Record, waits: &mut mpsc::UnboundedReceiver<()>) -> Option<WaitingMessage> {
     loop {
         if let Some(message) = record.first_to_answer() {
@@ -965,8 +994,8 @@ struct State {
     next_title: u64,
     /// Where the thread's first message goes to have its worktree's branch named from it, until it is sent.
     naming_branch: Option<oneshot::Sender<FirstMessage>>,
-    /// Whether the messages that wait are held from the agent, as while the branch is named.
-    held: bool,
+    /// Whether the messages that wait are kept from the agent while the branch is named, whether held or not.
+    naming: bool,
     /// What the daemon tells the user at the start of the next turn that answers a message.
     notice: Option<String>,
 }
@@ -1014,7 +1043,7 @@ impl Record {
                 titling: None,
                 next_title: 0,
                 naming_branch: None,
-                held: false,
+                naming: false,
                 notice: None,
             }),
         }
@@ -1222,8 +1251,11 @@ impl Record {
             return false;
         }
         let (text, tasks) = (delegation::wake_text(&ended), ended.iter().map(|task| task.id).collect());
-        let item = state.next_id();
-        let woken = Self::publish_locked(state, ThreadEvent::WakeWaiting { item, text, tasks, news: None });
+        let (item, held) = (state.next_id(), Self::arrives_held(state));
+        let woken = Self::publish_locked(state, ThreadEvent::WakeWaiting { item, text, tasks, news: None, held });
+        if woken && !held {
+            Self::ahead_of_held(state, item);
+        }
         Self::unsettle_locked(state);
         woken
     }
@@ -1270,13 +1302,16 @@ impl Record {
     }
 
     /// Records that the user interrupted the turn that the item `turn` opened, or with `None` the turn that runs, if
-    /// that turn is running, taken up or not, and has not been interrupted already, and tells its agent. The requests and questions still open end
-    /// unanswered then.
-    fn interrupt(&self, turn: Option<ItemId>) {
+    /// that turn is running, taken up or not, and has not been interrupted already, and tells its agent, first
+    /// holding every message that waits if `hold`. The requests and questions still open end unanswered then.
+    fn interrupt(&self, turn: Option<ItemId>, hold: bool) {
         let mut state = self.lock();
         let pending = state.turn.as_ref().and_then(|running| running.pending);
         if turn.is_some_and(|turn| state.thread.running_turn != Some(turn) && pending != Some(turn)) {
             return;
+        }
+        if hold && state.turn.as_ref().is_some_and(|running| running.interrupt.is_some()) {
+            Self::hold_locked(&mut state);
         }
         let Some(interrupt) = state.turn.as_mut().and_then(|running| running.interrupt.take()) else {
             return;
@@ -1447,6 +1482,7 @@ impl Record {
         send_id: SendId,
         selection: Option<Selection>,
         attachments: Vec<Attachment>,
+        unattended: bool,
     ) -> Result<Option<ItemId>, String> {
         let mut state = self.lock();
         if state.thread.holds(send_id) {
@@ -1457,9 +1493,9 @@ impl Record {
         }
         // Only a choice the agent takes is kept.
         let selection = selection.filter(|_| state.thread.selection.is_some());
-        let item = ItemId(state.next_item);
+        let (item, held, send_id) = (ItemId(state.next_item), Self::arrives_held(&state), Some(send_id));
         let first = state.naming_branch.is_some().then(|| (text.clone(), attachments.clone()));
-        let waiting = ThreadEvent::MessageWaiting { item, text, send_id: Some(send_id), selection, attachments };
+        let waiting = ThreadEvent::MessageWaiting { item, text, send_id, selection, attachments, held, unattended };
         match state.journal.record_whole(&waiting) {
             Ok(()) => {}
             Err(Unrecorded::Closed) => return Ok(None),
@@ -1467,11 +1503,60 @@ impl Record {
         }
         state.next_id();
         Self::tell_locked(&mut state, waiting);
+        if !held {
+            Self::ahead_of_held(&mut state, item);
+        }
         Self::unsettle_locked(&mut state);
         if let (Some(naming), Some(first)) = (state.naming_branch.take(), first) {
-            state.held = naming.send(first).is_ok();
+            state.naming = naming.send(first).is_ok();
         }
         Ok(Some(item))
+    }
+
+    /// Whether a message that comes now waits held: one does while a turn runs and messages are held, as T3 Code holds
+    /// what comes behind a stopped turn.
+    fn arrives_held(state: &State) -> bool {
+        state.turn.is_some() && state.thread.holds_queue()
+    }
+
+    /// Moves `item`, which has just come while no turn runs, ahead of the messages held, if any are, as T3 Code starts
+    /// such a message at once, ahead of its held queue. A move the file cannot take leaves it last, as it came.
+    fn ahead_of_held(state: &mut State, item: ItemId) {
+        let first = state.thread.waiting.iter().find(|waiting| waiting.held).map(|waiting| waiting.id);
+        if let Some(before) = first {
+            Self::publish_locked(state, ThreadEvent::WaitingMoved { item, before: Some(before) });
+        }
+    }
+
+    /// Holds, as [`Thread::hold_waiting`] says, each message that waits for the agent and is not held already: not one
+    /// the agent has been handed, or that the running turn is giving it, which is the agent's already, nor one
+    /// withdrawn, which is not to be given it at all.
+    fn hold_locked(state: &mut State) {
+        let pending = state.turn.as_ref().and_then(|running| running.pending);
+        let withdrawn = state.withdrawn;
+        let holds = |waiting: &&WaitingMessage| {
+            !waiting.held
+                && Some(waiting.id) != pending
+                && Some(waiting.id) != state.handed
+                && withdrawn.is_none_or(|last| waiting.id.0 > last.0)
+        };
+        let items: Vec<ItemId> = state.thread.waiting.iter().filter(holds).map(|waiting| waiting.id).collect();
+        if !items.is_empty() {
+            Self::publish_locked(state, ThreadEvent::Held { items });
+        }
+    }
+
+    /// Releases the held messages no person wrote, as T3 Code does once a later turn completes without being stopped,
+    /// since nobody reviews them.
+    pub(crate) fn release_unattended(&self) {
+        Self::release_locked(&mut self.lock(), |waiting| waiting.unattended);
+    }
+
+    /// Releases each held message `which` picks, and says whether it released any.
+    fn release_locked(state: &mut State, which: impl Fn(&WaitingMessage) -> bool) -> bool {
+        let released = |waiting: &&WaitingMessage| waiting.held && which(waiting);
+        let items: Vec<ItemId> = state.thread.waiting.iter().filter(released).map(|waiting| waiting.id).collect();
+        !items.is_empty() && Self::publish_locked(state, ThreadEvent::Released { items })
     }
 
     /// Ends every watch of the thread, held as `state`, that is on, as T3 Code's stop, settle, and archive do. A thread
@@ -1683,15 +1768,15 @@ impl Record {
         Self::change_waiting_locked(&mut state, message, ThreadEvent::WaitingMoved { item: message, before })
     }
 
-    /// The message that has waited longest, if any waits.
-    fn first_waiting(&self) -> Option<WaitingMessage> {
-        self.lock().thread.waiting.first().cloned()
+    /// The message answered next, if one waits that is not held.
+    fn next_waiting(&self) -> Option<WaitingMessage> {
+        self.lock().thread.next_waiting().cloned()
     }
 
-    /// The message that has waited longest, if any waits and the messages are not held from the agent.
+    /// The message answered next, if one waits that is not held and the messages are not kept from the agent.
     fn first_to_answer(&self) -> Option<WaitingMessage> {
         let state = self.lock();
-        state.thread.waiting.first().filter(|_| !state.held).cloned()
+        state.thread.next_waiting().filter(|_| !state.naming).cloned()
     }
 
     fn subscribe(&self) -> Option<(Snapshot, broadcast::Receiver<ThreadEvent>)> {
@@ -2095,7 +2180,9 @@ mod tests {
                         let record = Record::open(stored, unlisted());
                         let (_, mut events) = record.subscribe().unwrap();
                         (
-                            record.wait("First".to_owned(), first, None, Vec::new()).map(|added| added.is_some()),
+                            record
+                                .wait("First".to_owned(), first, None, Vec::new(), false)
+                                .map(|added| added.is_some()),
                             events.try_recv().is_ok(),
                         )
                     }
@@ -2106,6 +2193,8 @@ mod tests {
                             send_id: Some(first),
                             selection: None,
                             attachments: Vec::new(),
+                            held: false,
+                            unattended: false,
                         };
                         let mut file = std::fs::OpenOptions::new().append(true).open(directory.thread_file(1)).unwrap();
                         std::io::Write::write_all(&mut file, &nullcode_protocol::encode(&waiting)).unwrap();
@@ -2116,7 +2205,7 @@ mod tests {
             let cut_short = !std::fs::read(directory.thread_file(1)).unwrap().ends_with(b"\n");
             let store = Store::open(&directory.0).unwrap();
             let record = Record::open(store.resume(store.load(ThreadId(1)).unwrap()), unlisted());
-            let again = record.wait("First".to_owned(), first, None, Vec::new()).map(|added| added.is_some());
+            let again = record.wait("First".to_owned(), first, None, Vec::new(), false).map(|added| added.is_some());
             let waiting: Vec<_> = record.subscribe().unwrap().0.waiting.iter().map(|message| message.send_id).collect();
             let file = std::fs::read_to_string(directory.thread_file(1)).unwrap();
 
@@ -3163,7 +3252,9 @@ mod tests {
         while listed.try_recv().is_ok() {}
 
         let told = listed_as_the_thread_is_heard(&record, listed, || {
-            assert!(record.wait("Hello".to_owned(), SendId::new().unwrap(), None, Vec::new()).unwrap().is_some());
+            assert!(
+                record.wait("Hello".to_owned(), SendId::new().unwrap(), None, Vec::new(), false).unwrap().is_some()
+            );
         });
 
         let Ok(ListChange::Listed(summary)) = told else { panic!("the list had not been told: {told:?}") };
@@ -3193,7 +3284,7 @@ mod tests {
         let record =
             Record::open(store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(), unlisted());
         let sent = SendId::new().unwrap();
-        record.wait("Fix the flaky test".to_owned(), sent, None, Vec::new()).unwrap();
+        record.wait("Fix the flaky test".to_owned(), sent, None, Vec::new(), false).unwrap();
 
         let titling = record.begin_title(sent).expect("the thread's first message was not titled");
         record.organize(Organize::Rename("Flaky test".to_owned()), 0).unwrap();
