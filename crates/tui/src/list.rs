@@ -671,6 +671,14 @@ impl List {
         self.typing.visible(false);
     }
 
+    /// Takes it that the list shows again, having been covered, so that a confirmation it asks acts only once it has
+    /// shown for [`ARM_AFTER`] again, as on any showing.
+    pub fn shown_again(&mut self) {
+        if let Some(confirming) = &mut self.confirming {
+            confirming.showing = None;
+        }
+    }
+
     /// Takes the daemon's word on what deleting `thread` could remove of its worktree, `removable`, for the
     /// confirmation that asked it, if it still asks.
     pub fn offered(&mut self, thread: ThreadAt, removable: Option<Removable>) {
