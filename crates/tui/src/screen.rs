@@ -753,6 +753,7 @@ const YIELDING: &[&str] = &[
     "pgup pgdn scroll",
     "ctrl+shift+enter send now",
     "ctrl+enter queue",
+    "ctrl+l accounts",
 ];
 
 /// The most lines of the message box's text that show at once.
@@ -1233,6 +1234,7 @@ impl Screen {
             scrolls.then_some("pgup pgdn scroll"),
             (reachable && turn && (editing || waits)).then_some("ctrl+shift+enter send now"),
             (queue && turn).then_some("ctrl+enter queue"),
+            Some("ctrl+l accounts"),
         ];
         let menu = (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu);
         let hints = hints.into_iter().flatten().filter(|hint| {
