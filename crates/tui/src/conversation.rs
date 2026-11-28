@@ -1949,6 +1949,13 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Steered { .. }
         | ThreadEvent::WaitingEdited { .. }
         | ThreadEvent::WaitingRemoved { .. }
+        | ThreadEvent::Renamed { .. }
+        | ThreadEvent::Pinned { .. }
+        | ThreadEvent::Unpinned
+        | ThreadEvent::Settled { .. }
+        | ThreadEvent::Unsettled
+        | ThreadEvent::Archived { .. }
+        | ThreadEvent::Unarchived
         | ThreadEvent::Woke { .. }
         | ThreadEvent::TurnCompleted
         | ThreadEvent::ItemStarted { .. }

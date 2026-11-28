@@ -107,11 +107,12 @@ impl Searching {
         Self { titles, matcher, query, subjects: Vec::new(), hits_left, best: HashMap::new() }
     }
 
-    /// Reads `thread`, of the project titled `project`, unless an agent delegated a task to it: its title and branch,
+    /// Reads `thread`, of the project titled `project`, unless it is archived or an agent delegated a task to it, as
+    /// T3 Code searches neither: its title and branch,
     /// and its messages, newest first, as far as the search reads, the user's and the agent's finished replies, as
     /// they read, a link as its words. The search reads newest threads first wherever it is given them in that order.
     pub(crate) fn read(&mut self, thread: &Snapshot, project: Option<&str>) {
-        if thread.delegated_from.is_some() {
+        if thread.delegated_from.is_some() || thread.place.archived.is_some() {
             return;
         }
         let branch = match &thread.head {

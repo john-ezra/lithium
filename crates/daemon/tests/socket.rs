@@ -1042,6 +1042,7 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         head: None,
         worktree: false,
         parent: None,
+        place: Default::default(),
     }
 }
 
