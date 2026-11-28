@@ -2525,7 +2525,8 @@ async fn a_model_claude_code_refuses_fails_the_turn_before_its_message_and_the_n
 }
 
 /// A change of mode that would replace the Claude that runs, while Claude runs work of its own in the background,
-/// fails the turn rather than end that work, as T3 Code does, and the Claude that runs is kept.
+/// fails the turn rather than end that work, as T3 Code does, and the Claude that runs is kept: it answers the next
+/// message, in the mode it runs in.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_of_mode_while_claude_works_in_the_background_fails_the_turn_and_keeps_claude() {
     let working = json!({"type": "system", "subtype": "background_tasks_changed",
@@ -2533,14 +2534,19 @@ async fn a_change_of_mode_while_claude_works_in_the_background_fails_the_turn_an
     let mut first = reply("One");
     first.insert(1, working.to_string());
     let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![first, reply("Unsent")], vec![reply("Two")]], Arc::default()));
+    let given = Arc::new(Mutex::new(Vec::new()));
+    start_daemon(&path, scripted(vec![vec![first, reply("Kept")], vec![reply("Replaced")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    exchange_on(&mut client, &mut thread, chosen(None, RuntimeMode::FullAccess, false), "First").await;
+    let full = chosen(None, RuntimeMode::FullAccess, false);
+    exchange_on(&mut client, &mut thread, full.clone(), "First").await;
     exchange_on(&mut client, &mut thread, chosen(None, RuntimeMode::ApprovalRequired, false), "Second").await;
+    exchange_on(&mut client, &mut thread, full, "Third").await;
 
-    let kinds: Vec<_> = conversation(&thread).into_iter().map(|(kind, ..)| kind).collect();
-    assert_eq!(kinds, [UserMessage, AssistantText, UserMessage, Failure]);
+    let said: Vec<_> = conversation(&thread).into_iter().map(|(kind, text, _)| (kind, text.to_owned())).collect();
+    let kinds: Vec<_> = said.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(kinds, [UserMessage, AssistantText, UserMessage, Failure, UserMessage, AssistantText]);
+    assert_eq!((said[5].1.as_str(), given.lock().unwrap().len()), ("Kept", 1));
 }
 
 /// Where Claude Code will not bypass permissions, as where its settings forbid it, the turn says that Full access is
@@ -2564,14 +2570,21 @@ async fn full_access_claude_code_will_not_grant_runs_with_a_notice_and_stays_cho
 }
 
 /// Planning, Claude runs in plan mode, and asking to leave it, it is shown to propose its plan, which the user reads,
-/// and is told to wait for the user, as T3 Code tells it, rather than asking the user.
+/// and is told to wait for the user, as T3 Code tells it, rather than asking the user; the call denied is no failure.
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_asking_to_leave_plan_mode_shows_its_plan_and_is_told_to_wait() {
     let request = json!({"type": "permission_request", "id": 4, "tool_name": "ExitPlanMode",
         "input": {"plan": "1. Read the code.\n2. Change it."}, "options": {"toolUseID": "toolu_plan"}});
+    let call = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [
+        {"type": "tool_use", "id": "toolu_plan", "name": "ExitPlanMode", "input": {"plan": "1. Read the code."}}
+    ]}});
+    let denied = json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_plan", "content": "Stop here.", "is_error": true}
+    ]}});
     let mut turn = reply("Waiting.");
-    let ended = turn.split_off(1);
-    turn.push(request.to_string());
+    let mut ended = turn.split_off(1);
+    turn.extend([call.to_string(), request.to_string()]);
+    ended.insert(0, denied.to_string());
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
     start_daemon(&path, scripted(vec![vec![turn, ended]], given.clone()));
