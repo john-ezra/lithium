@@ -9,10 +9,11 @@ use crate::linear::{self, Linear};
 use crate::machines::Machines;
 use crate::projects::{Projects, home_of, no_such_project};
 use crate::remembered::{DefaultMode, Remembering};
+use crate::schedules::Schedules;
 use crate::search::{Found, Searching};
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
-use crate::thread::{HeldSummary, ListChange, Listing, Thread};
+use crate::thread::{HeldSummary, ListChange, Listing, Sent, Thread};
 use crate::tools::Tools;
 use nullcode_protocol::{
     CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model,
@@ -37,6 +38,8 @@ pub struct Agents {
     listers: BTreeMap<String, Lister>,
     /// How each agent whose provider lists commands and skills for a message lists them.
     commanders: BTreeMap<String, Commander>,
+    /// The folders in which each agent whose provider says when its commands change has had them change.
+    changing: BTreeMap<String, broadcast::Receiver<PathBuf>>,
     /// The agents whose providers learn the models they offer as they go, whose lists are not held.
     live: BTreeSet<String>,
     /// The first registered, which starts a thread whose start names no agent.
@@ -89,6 +92,13 @@ impl Agents {
         self
     }
 
+    /// Has the daemon list again the commands of the agent registered as `name` in each folder `changed` names, and
+    /// tell every client that follows the list, as T3 Code tells its clients each time a provider's commands change.
+    pub fn telling_commands(mut self, name: impl Into<String>, changed: broadcast::Receiver<PathBuf>) -> Self {
+        self.changing.insert(name.into(), changed);
+        self
+    }
+
     /// Has the daemon reach Linear's API at `endpoint` in place of Linear's own, as a test's stand-in for it is.
     pub fn reaching_linear_at(mut self, endpoint: impl Into<String>) -> Self {
         self.linear = Some(endpoint.into());
@@ -135,6 +145,27 @@ pub(crate) struct Daemon {
     remembering: Remembering,
     linear: Arc<Linear>,
     default_mode: DefaultMode,
+    schedules: Schedules,
+}
+
+/// A thread to start, as an agent's launch and a scheduled task's run start one: on `agent`, in `folder` or with
+/// `worktree` in a new worktree of it, as the start `start`, with `message`, sent by the name given, as its first.
+pub(crate) struct Launch<'a> {
+    pub start: SendId,
+    pub agent: &'a str,
+    pub folder: &'a str,
+    pub worktree: Option<&'a NewWorktree>,
+    pub message: Option<(String, SendId)>,
+    /// What the thread runs on, if its agent takes such a choice.
+    pub selection: Option<Selection>,
+}
+
+/// Why a launch left no thread holding its message, in words for the user.
+pub(crate) enum Unlaunched {
+    /// No thread was started.
+    Unstarted(String),
+    /// The thread was started, but its message was not kept.
+    Unkept(Arc<Thread>, String),
 }
 
 /// Why no models are listed for an agent that takes no choice of what it runs on.
@@ -266,11 +297,17 @@ impl Daemon {
     /// as [`Store::load_threads`] says, and opening `terminals` in them. A thread file that cannot be read, or whose
     /// agent is not among them, is reported on stderr and left as it is. Must be called inside a Tokio runtime; the
     /// error is the failure to list the store's threads.
-    pub(crate) fn open(store: Store, agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
+    pub(crate) fn open(store: Store, mut agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
+        for (agent, changed) in std::mem::take(&mut agents.changing) {
+            if let Some(commander) = agents.commanders.get(&agent) {
+                tokio::spawn(tell_commands(agent, commander.clone(), changed, list.downgrade()));
+            }
+        }
         let accounts = Accounts::default();
         let projects = Arc::new(Projects::open(store.projects().to_owned(), list.clone())?);
+        let schedules = Schedules::open(store.schedules().to_owned())?;
         let mut stored = Vec::new();
         store.load_threads(|loaded| {
             let loaded = match loaded {
@@ -318,6 +355,7 @@ impl Daemon {
             projects,
             accounts,
             models: Arc::default(),
+            schedules,
         })
     }
 
@@ -416,6 +454,24 @@ impl Daemon {
         forget(&mut starting, send_id, under_way);
         drop((threads, starting));
         self.touch(project);
+        Ok(thread)
+    }
+
+    /// Starts the thread `launch` describes, as [`Self::start`] does, and sends it the launch's message, to run on the
+    /// launch's selection, or else, with no message, has it hold that selection until one comes.
+    pub(crate) async fn launch(&self, launch: Launch<'_>) -> Result<Arc<Thread>, Unlaunched> {
+        let Launch { start, agent, folder, worktree, message, selection } = launch;
+        let thread = self.start(start, Some(agent), folder, worktree).await.map_err(Unlaunched::Unstarted)?;
+        match (message, selection) {
+            (Some((text, send_id)), selection) => {
+                let sent = Sent { text, send_id, selection, steer: None, attachments: Vec::new() };
+                if let Err(why) = thread.send(sent) {
+                    return Err(Unlaunched::Unkept(thread, why));
+                }
+            }
+            (None, Some(selection)) => thread.select(selection),
+            (None, None) => {}
+        }
         Ok(thread)
     }
 
@@ -584,6 +640,16 @@ impl Daemon {
         let projects = self.projects.clone();
         let removed = tokio::task::spawn_blocking(move || projects.remove(id)).await;
         removed.unwrap_or_else(|_| Err("the daemon failed in removing the project".to_owned()))
+    }
+
+    /// The daemon's scheduled tasks.
+    pub(crate) fn schedules(&self) -> &Schedules {
+        &self.schedules
+    }
+
+    /// Whether `folder` is in a Git repository the daemon could make a worktree of, one with a commit.
+    pub(crate) async fn in_repository(&self, folder: &str) -> bool {
+        self.git.commit(Path::new(folder)).await.is_some()
     }
 
     /// The daemon's connection to Linear.
@@ -839,6 +905,7 @@ impl Daemon {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
         let served = self.lock().remove(&id);
+        self.schedules.forget_thread(id);
         let worktree = served.as_ref().and_then(|served| served.origin.worktree.clone()).filter(|_| remove_worktree);
         let forgetting = served.as_ref().map(|served| {
             let repository = served.origin.worktree.as_ref().map(|worktree| worktree.repository.clone());
@@ -883,6 +950,11 @@ impl Daemon {
     /// What the daemon remembers of the user's choices on each agent, by the agent's name.
     pub(crate) fn remembered(&self) -> BTreeMap<String, Remembered> {
         self.remembering.all()
+    }
+
+    /// The agent the user last sent a message on, if any is remembered.
+    pub(crate) fn last_agent(&self) -> Option<String> {
+        self.remembering.last()
     }
 
     /// Takes `selection` as what the user last sent on the agent named `agent`, which new threads of the agent start
@@ -957,6 +1029,27 @@ impl Daemon {
     fn starting(&self) -> MutexGuard<'_, HashMap<SendId, Arc<Starting>>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.starting.lock().expect("the starts under way are consistent")
+    }
+}
+
+/// Lists the commands `commander` lists in each folder `changed` names, and tells them to every client that follows
+/// `list`, as the commands of `agent`, until the daemon has gone. A folder whose path is not UTF-8 has no client to tell.
+async fn tell_commands(
+    agent: String,
+    commander: Commander,
+    mut changed: broadcast::Receiver<PathBuf>,
+    list: broadcast::WeakSender<ListChange>,
+) {
+    loop {
+        let folder = match changed.recv().await {
+            Ok(folder) => folder,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let Some(named) = folder.to_str().map(str::to_owned) else { continue };
+        let commands = commander(&folder).await;
+        let Some(list) = list.upgrade() else { return };
+        let _ = list.send(ListChange::Commands(agent.clone(), named, commands));
     }
 }
 

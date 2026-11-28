@@ -105,6 +105,63 @@ pub(crate) fn compact() -> Command {
     Command { name: "compact".to_owned(), description: Some(description), hint: None }
 }
 
+/// How a compaction of the conversation's context ended, which shows as T3 Code words it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Compacted {
+    /// Done, with how many tokens the context held before and after, where the provider says.
+    Done(Option<(f64, f64)>),
+    /// Failed, with why, where the provider says.
+    Failed(Option<String>),
+    /// Stopped, as the user interrupted it.
+    Stopped,
+}
+
+impl Compacted {
+    pub(crate) fn words(&self) -> String {
+        match self {
+            Compacted::Done(Some((before, after))) => {
+                format!("Context compacted {} → {} tokens", tokens(*before), tokens(*after))
+            }
+            Compacted::Done(None) => "Context compacted".to_owned(),
+            Compacted::Failed(Some(why)) => format!("Context compaction failed\n{why}"),
+            Compacted::Failed(None) => "Context compaction failed".to_owned(),
+            Compacted::Stopped => "Context compaction stopped".to_owned(),
+        }
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        !matches!(self, Compacted::Done(_))
+    }
+}
+
+/// `count` tokens as T3 Code writes them: whole below a thousand, and else in thousands, millions, billions, or
+/// trillions, to two figures below ten, one below a hundred, and none from there.
+fn tokens(count: f64) -> String {
+    if count.round().abs() < 1e3 {
+        return format!("{}", count.round());
+    }
+    let figures = |value: f64| {
+        let places = if value.abs() >= 100.0 {
+            0
+        } else if value.abs() >= 10.0 {
+            1
+        } else {
+            2
+        };
+        let written = format!("{value:.places$}");
+        match written.split_once('.') {
+            Some((whole, fraction)) if fraction.bytes().all(|digit| digit == b'0') => whole.to_owned(),
+            _ => written,
+        }
+    };
+    let (mut scaled, mut unit) = (count / 1e3, 0);
+    while unit < 3 && figures(scaled).parse::<f64>().is_ok_and(|shown| shown.abs() >= 1e3) {
+        scaled /= 1e3;
+        unit += 1;
+    }
+    format!("{}{}", figures(scaled), ["K", "M", "B", "T"][unit])
+}
+
 /// What opened a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Start<'a> {

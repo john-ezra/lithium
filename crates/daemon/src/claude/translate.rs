@@ -1,7 +1,7 @@
 //! Turns the lines Claude's adapter writes, the Agent SDK's messages and the adapter's own failure, into the
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
-use crate::agent::Given;
+use crate::agent::{Compacted, Given};
 use nullcode_protocol::{
     Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
 };
@@ -28,7 +28,7 @@ pub enum Step {
     Windows(Vec<(String, u64)>),
     /// Claude Code compacted the conversation, which now fills `used` tokens of the context window of the model
     /// Claude last ran on.
-    Compacted(u64),
+    UsedAfterCompaction(u64),
     Start {
         key: Key,
         kind: ItemKind,
@@ -396,6 +396,15 @@ struct EventKind {
     kind: String,
 }
 
+/// How many tokens the context held before and after a compaction, as Claude Code says.
+#[derive(Deserialize)]
+struct CompactMetadata {
+    #[serde(default, deserialize_with = "lenient")]
+    pre_tokens: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    post_tokens: Option<f64>,
+}
+
 /// The parts of a line that say what it means between turns, and for a message Claude has yet to take up.
 #[derive(Deserialize)]
 struct Kind {
@@ -488,6 +497,8 @@ pub struct Translator {
     /// turn holds that call.
     requests: HashMap<u64, (Key, Option<String>)>,
     keys: Keys,
+    /// Whether Claude Code has said it is compacting the context, and has yet to say how that ended.
+    compacting: bool,
 }
 
 #[derive(Default)]
@@ -665,8 +676,8 @@ impl Translator {
     }
 
     /// What `message` says of how full the context window is, as T3 Code reads it: a reply of Claude's own, not a
-    /// subagent's nor one Claude Code makes up, used what its request read and wrote, a compaction leaves what it
-    /// says it kept, and a result says the size of each model's window.
+    /// subagent's nor one Claude Code makes up, used what its request read and wrote, and a result says the size of
+    /// each model's window. What a compaction kept is heard with the compaction.
     fn measure(&self, message: &Message, steps: &mut Vec<Step>) {
         match message {
             Message::Assistant {
@@ -678,11 +689,6 @@ impl Translator {
                 if used.input > 0 {
                     steps.push(Step::Used { model: model.clone(), used: used.input + used.output });
                 }
-            }
-            Message::System {
-                subtype, compact_metadata: Some(CompactMetadata { post_tokens: Some(used) }), ..
-            } if subtype == "compact_boundary" && *used > 0 => {
-                steps.push(Step::Compacted(*used));
             }
             Message::Result { model_usage: Some(models), .. } => {
                 let windows = models.iter().filter_map(|(model, usage)| Some((model.clone(), usage.context_window?)));
@@ -733,6 +739,7 @@ impl Translator {
                 return Ok(steps);
             }
         };
+        self.hear_compaction(&message, &mut steps);
         self.measure(&message, &mut steps);
         match message {
             Message::System { subtype, session_id, model, permission_mode, .. } if subtype == "init" => {
@@ -872,6 +879,38 @@ impl Translator {
             _ => {}
         }
         Ok(steps)
+    }
+
+    /// Shows how a compaction of the context ended, as `message` says, as T3 Code shows it: done at the boundary
+    /// Claude Code marks, with how many tokens the context held before and after where it says both, or, where a
+    /// status after the compaction began says it failed, failed, or stopped if the user interrupted the turn. The
+    /// tokens the context holds after it are how full the context window is, as T3 Code publishes them.
+    fn hear_compaction(&mut self, message: &Message, steps: &mut Vec<Step>) {
+        let Message::System { subtype, status, compact_result, compact_error, compact_metadata, .. } = message else {
+            return;
+        };
+        let ended = match (subtype.as_str(), status.as_deref(), compact_result.as_deref()) {
+            ("status", Some("compacting"), _) => {
+                self.compacting = true;
+                return;
+            }
+            ("compact_boundary", ..) => {
+                let (before, after) =
+                    compact_metadata.as_ref().map_or((None, None), |said| (said.pre_tokens, said.post_tokens));
+                let after = after.filter(|after| after.is_finite() && *after > 0.0);
+                if let Some(after) = after {
+                    steps.push(Step::UsedAfterCompaction(after.round() as u64));
+                }
+                Compacted::Done(before.zip(after))
+            }
+            ("status", _, Some("failed")) if self.compacting && self.interrupted => Compacted::Stopped,
+            ("status", _, Some("failed")) if self.compacting => Compacted::Failed(compact_error.clone()),
+            _ => return,
+        };
+        self.compacting = false;
+        let key = self.keys.next();
+        steps.push(Step::Start { key, kind: ItemKind::Compaction, text: ended.words() });
+        steps.push(if ended.failed() { Step::Fail { key } } else { Step::Complete { key } });
     }
 
     fn stream(&mut self, event: StreamEvent, steps: &mut Vec<Step>) {
@@ -1016,7 +1055,15 @@ enum Message {
         permission_mode: Option<String>,
         #[serde(default, deserialize_with = "lenient")]
         tasks: Option<Vec<Task>>,
-        /// What a compaction came to, which `compact_boundary` gives.
+        /// What `status` says Claude Code is doing, such as compacting the context.
+        #[serde(default, deserialize_with = "lenient")]
+        status: Option<String>,
+        /// How the compaction a `status` follows ended, `success` or `failed`, and why it failed.
+        #[serde(default, deserialize_with = "lenient")]
+        compact_result: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        compact_error: Option<String>,
+        /// What a `compact_boundary` says of the compaction it marks.
         #[serde(default, deserialize_with = "lenient")]
         compact_metadata: Option<CompactMetadata>,
     },
@@ -1425,13 +1472,6 @@ impl Usage {
         let counted = [self.input_tokens, self.cache_creation_input_tokens, self.cache_read_input_tokens];
         Measured { input: counted.into_iter().flatten().sum(), output: self.output_tokens.unwrap_or(0) }
     }
-}
-
-/// What a compaction says it came to: how many tokens the conversation it kept takes.
-#[derive(Deserialize)]
-struct CompactMetadata {
-    #[serde(default, deserialize_with = "lenient")]
-    post_tokens: Option<u64>,
 }
 
 /// What a result says of a model the turn ran on.

@@ -5,10 +5,10 @@ use crate::delegation;
 use crate::store::{Journal, Store, StoredThread, Unrecorded};
 use crate::watch::{self, WatchRead};
 use nullcode_protocol::{
-    Answer, Attachment, Context, DelegatedFrom, Head, Input, IssueLink, Item, ItemId, ItemKind, ItemState, Limits,
-    Organize, Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered, Reply,
-    RuntimeMode, Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId,
-    ThreadState, ThreadSummary, WaitingMessage,
+    Answer, Attachment, CommandList, Context, DelegatedFrom, Head, Input, IssueLink, Item, ItemId, ItemKind, ItemState,
+    Limits, Organize, Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered,
+    Reply, RuntimeMode, Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot, ThreadEvent,
+    ThreadId, ThreadState, ThreadSummary, WaitingMessage,
 };
 use std::io;
 use std::path::Path;
@@ -38,6 +38,8 @@ pub(crate) enum ListChange {
     ProjectGone(ProjectId),
     /// What is now remembered of the user's choices on the agent of this name, the agent last sent on.
     Remembered(String, Remembered),
+    /// The commands and skills the agent of this name now offers in this folder, as its provider has just said.
+    Commands(String, String, CommandList),
     /// What new threads start on where their project says nothing.
     NewThreads(RuntimeMode, Option<String>),
 }

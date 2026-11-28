@@ -5,8 +5,8 @@
 use super::Caller;
 use super::arguments::{interaction_mode, invalid, number, object, one_of, runtime_mode, text};
 use super::mcp::{Access, Calling, Failure, Tool};
+use crate::daemon::{Launch, Unlaunched};
 use crate::delegation::{self, mode_name};
-use crate::thread::Sent;
 use nullcode_protocol::{NewWorktree, Options, ProjectId, RuntimeMode, Selection};
 use serde_json::{Map, Value, json};
 
@@ -104,30 +104,23 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
             message: format!("Null Code could not name the launch: {error}"),
         };
         let named = caller.daemon.tools().launch(caller.thread, key).map_err(unnamed)?;
-        let unstarted =
-            |why: String| Failure { code: "orchestration_error", message: format!("No thread was started: {why}") };
-        let thread =
-            caller.daemon.start(named.start, Some(&agent), &folder, worktree.as_ref()).await.map_err(unstarted)?;
-        // A message carries what its turn runs on; a thread with none holds it until one comes.
-        match message {
-            Some(text) => {
-                let selection = selection.clone();
-                let sent = Sent { text, send_id: named.message, selection, steer: None, attachments: Vec::new() };
-                let not_kept = |why: String| Failure {
-                    code: "internal_error",
-                    message: format!(
-                        "Null Code started thread {} but could not keep its message: {why}",
-                        thread.id().0
-                    ),
-                };
-                delegation::send(&caller.daemon, &thread, sent, Some(caller.thread)).map_err(not_kept)?;
+        let launch = Launch {
+            start: named.start,
+            agent: &agent,
+            folder: &folder,
+            worktree: worktree.as_ref(),
+            message: message.map(|text| (text, named.message)),
+            selection: selection.clone(),
+        };
+        let thread = caller.daemon.launch(launch).await.map_err(|unlaunched| match unlaunched {
+            Unlaunched::Unstarted(why) => {
+                Failure { code: "orchestration_error", message: format!("No thread was started: {why}") }
             }
-            None => {
-                if let Some(selection) = &selection {
-                    thread.select(selection.clone());
-                }
-            }
-        }
+            Unlaunched::Unkept(thread, why) => Failure {
+                code: "internal_error",
+                message: format!("Null Code started thread {} but could not keep its message: {why}", thread.id().0),
+            },
+        })?;
         let gone = || Failure { code: "thread_not_found", message: format!("Thread {} is gone.", thread.id().0) };
         let opened = |snapshot: &nullcode_protocol::Thread| {
             let waiting = snapshot.waiting.iter().find(|waiting| waiting.send_id == Some(named.message));

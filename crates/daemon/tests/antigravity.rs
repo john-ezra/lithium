@@ -8,8 +8,8 @@ use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking
 use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use nullcode_protocol::{
-    Answer, Attachment, ClientMessage, ItemId, ItemKind, ItemState, Limits, Model, OptionValue, Options, Request,
-    RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread,
+    Answer, Attachment, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits, Model,
+    OptionValue, Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread,
 };
 use nullcoded::{Adapter, Agents, Antigravity};
 use serde_json::{Value, json};
@@ -204,6 +204,36 @@ async fn a_recorded_turn_streams_antigravitys_reply_in_a_session_opened_in_the_t
     );
     assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
     assert_eq!(given.lock().unwrap()[0].folder, Path::new(&temp_folder()));
+}
+
+/// A client following the list is told the commands a session reports in its thread's folder as soon as it reports
+/// them, as T3 Code tells its clients, so that what it was told before the session began does not stand.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_following_the_list_is_told_the_commands_a_session_reports_as_it_reports_them() {
+    let first = recorded("resume_after_restart.jsonl").remove(0);
+    let prompts = prompts(&first);
+    let (antigravity, _) = scripted(vec![first]);
+    let agents = agents(&antigravity)
+        .listing_commands("antigravity", antigravity.commander())
+        .telling_commands("antigravity", antigravity.changed_commands());
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents);
+    let mut following = Client::join(&path.0).await;
+    following.list().await;
+
+    converse(&path.0, &prompts).await;
+
+    let (agent, folder, commands) = loop {
+        match following.message().await {
+            Some(DaemonMessage::Commands { agent, folder, commands }) => break (agent, folder, commands),
+            Some(_) => {}
+            None => panic!("the daemon closed the connection"),
+        }
+    };
+    assert_eq!((agent.as_str(), folder), ("antigravity", temp_folder()));
+    let CommandList::Listed { commands, .. } = commands else { panic!("no commands: {commands:?}") };
+    let names: Vec<&str> = commands.iter().map(|command| command.name.as_str()).collect();
+    assert_eq!(names, ["compact", "schedule"]);
 }
 
 /// The client capabilities Null Code declares: none, so that Antigravity reads and writes the user's files and runs

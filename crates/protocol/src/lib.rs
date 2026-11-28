@@ -154,6 +154,7 @@ mod local;
 mod log;
 pub mod machines;
 pub mod runs;
+mod schedule;
 mod search;
 mod send_id;
 mod terminal;
@@ -171,6 +172,9 @@ pub use linear::{
 };
 pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
+pub use schedule::{
+    NewSchedule, RunStatus, SHORTEST_INTERVAL, Schedule, ScheduleAct, ScheduleId, ScheduledTask, ThreadMode,
+};
 pub use search::{FoundMessage, FoundThread, Hint, HintField, Marked, folded};
 pub use send_id::SendId;
 pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
@@ -182,7 +186,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 43;
+pub const PROTOCOL_VERSION: u32 = 45;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,6 +423,13 @@ pub enum ClientMessage {
     /// thread does. The daemon answers with [`DaemonMessage::Organized`] once the thread's file holds the change, or
     /// with [`DaemonMessage::Refused`], saying why not, when nothing changes.
     Organize { thread: ThreadId, change: Organize },
+    /// Follows the daemon's scheduled tasks: the daemon answers with [`DaemonMessage::Schedules`], and sends it again
+    /// at each change to them. A connection follows them once: asking again changes nothing.
+    Schedules,
+    /// Carries out `act` on the daemon's scheduled tasks, as the user asked. The daemon answers with a
+    /// [`DaemonMessage::ScheduleActed`] naming `request`, the client's number for it, which may come after the answers
+    /// to what was sent after it.
+    Schedule { request: u64, act: ScheduleAct },
 }
 
 /// A change to how a thread is kept, as T3 Code's menu of a thread offers it, which [`Thread::place`] and
@@ -574,7 +585,8 @@ pub enum DaemonMessage {
         agent: String,
         models: ModelList,
     },
-    /// The commands and skills the agent named `agent` offers in `folder`, as a [`ClientMessage::Commands`] asked.
+    /// The commands and skills the agent named `agent` offers in `folder`, as a [`ClientMessage::Commands`] asked, or,
+    /// to a client that follows the list, unasked, once the agent's provider has said they changed.
     Commands {
         agent: String,
         folder: String,
@@ -717,6 +729,18 @@ pub enum DaemonMessage {
         item: ItemId,
         text: Option<String>,
         reason: String,
+    },
+    /// Every scheduled task the daemon has, the newest first, and the name of the time zone its machine's clock keeps,
+    /// as the IANA names it, which a task's time of day is in. It replaces what the client was told before.
+    Schedules {
+        tasks: Vec<ScheduledTask>,
+        time_zone: String,
+    },
+    /// What the [`ClientMessage::Schedule`] numbered `request` came to: done, or why not, in words for the user.
+    ScheduleActed {
+        request: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
     },
 }
 
@@ -1841,6 +1865,9 @@ pub enum ItemKind {
     /// What the daemon tells the user of the turn, in its own words, such as that the agent runs in another mode than
     /// the one chosen. It joins the conversation complete.
     Notice,
+    /// That the agent compacted the conversation's context, as `/compact` asks, and how that ended, in words for the
+    /// user. It joins the conversation complete as the compaction ends, and fails where the compaction failed.
+    Compaction,
 }
 
 impl ItemKind {

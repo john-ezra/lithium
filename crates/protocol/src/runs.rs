@@ -175,6 +175,7 @@ pub fn item_type(kind: ItemKind) -> &'static str {
         ItemKind::Wake => "notification",
         ItemKind::Question => "user_input_request",
         ItemKind::Notice => "system_notice",
+        ItemKind::Compaction => "compaction",
     }
 }
 
