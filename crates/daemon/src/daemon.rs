@@ -6,7 +6,7 @@ use crate::store::{Origin, Store, StoredThread};
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Thread};
 use nullcode_protocol::{
-    Diff, NewWorktree, SendId, TerminalId, TerminalSession, TerminalSize, ThreadId, ThreadSummary,
+    Diff, Model, ModelList, NewWorktree, SendId, TerminalId, TerminalSession, TerminalSize, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -66,7 +66,13 @@ pub(crate) struct Daemon {
     list: Listing,
     /// The account each agent's threads run under, by the agent's name, once a thread of it has started.
     accounts: Accounts,
+    /// The models each agent offers, by the agent's name, once its provider has listed them: one list for the agent,
+    /// held while the daemon runs.
+    models: Arc<Mutex<HashMap<String, Vec<Model>>>>,
 }
+
+/// Why no models are listed for a thread whose agent takes no choice of what it runs on.
+const NOT_CHOSEN: &str = "Null Code cannot change the model or the permission mode of this agent yet.";
 
 /// The account each agent's threads run under, by the agent's name.
 #[derive(Default)]
@@ -167,7 +173,7 @@ impl Daemon {
         let (list, _) = broadcast::channel(LIST_BACKLOG);
         let accounts = Accounts::default();
         let unknown = store.load_threads(|loaded| {
-            let mut loaded = match loaded {
+            let loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     eprintln!("nullcoded: {error}");
@@ -182,17 +188,8 @@ impl Daemon {
                 );
                 return;
             };
-            let agent = constructor(Path::new(&loaded.thread.folder), loaded.kept.take());
-            // What lasts only while the program that took it runs is never written as what the thread runs on.
-            if loaded.runs_on.skips_checks(agent.skips_checks()) {
-                eprintln!(
-                    "nullcoded: not loading thread {}, which is left as it is: its file says it runs on a choice that \
-                     skips the permission checks, which the daemon never writes",
-                    id.0
-                );
-                return;
-            }
-            let stored = store.resume(loaded);
+            let mut stored = store.resume(loaded);
+            let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
             threads.insert(id, Served::taken_up(stored, agent, &store, &list, &accounts, &git));
         })?;
         if let Some(why) = unknown {
@@ -210,6 +207,7 @@ impl Daemon {
             starting: Mutex::default(),
             list,
             accounts,
+            models: Arc::default(),
         })
     }
 
@@ -345,6 +343,25 @@ impl Daemon {
         Some(async move { git.diff(Path::new(&folder), started_at.as_deref()).await })
     }
 
+    /// The models the agent of the thread `id` offers, if there is such a thread: those its provider listed before, or
+    /// else those it lists now, which are held from then on.
+    pub(crate) fn models(&self, id: ThreadId) -> Option<impl Future<Output = ModelList> + Send + 'static> {
+        let (agent, lister) = self.lock().get(&id)?.thread.lister();
+        let held = self.models.lock().expect("the models are consistent").get(&agent).cloned();
+        let models = Arc::clone(&self.models);
+        Some(async move {
+            let Some(lister) = lister else { return ModelList::Unavailable { reason: NOT_CHOSEN.to_owned() } };
+            if let Some(models) = held {
+                return ModelList::Listed { models };
+            }
+            let listed = lister(id).await;
+            if let ModelList::Listed { models: listed } = &listed {
+                models.lock().expect("the models are consistent").insert(agent, listed.clone());
+            }
+            listed
+        })
+    }
+
     /// Opens the terminal of the thread `id` for a client whose room for it is `size`: the one that runs, or else one
     /// started in the thread's folder; or `None` if the daemon has no such thread.
     pub(crate) fn open_terminal(&self, id: ThreadId, size: TerminalSize) -> Option<Opened> {
@@ -475,7 +492,7 @@ mod tests {
     use crate::agent::{Start, Turn, TurnFuture};
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
-    use nullcode_protocol::{Attachment, ItemId, ItemKind, Part, Pick, Stands, ThreadEvent, ThreadState};
+    use nullcode_protocol::{Attachment, ItemId, ItemKind, ThreadEvent, ThreadState};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -567,57 +584,6 @@ mod tests {
             let held_for = |id| held.contains(&directory.thread_file(id));
             assert_eq!([1, 2, 3].map(held_for), [false, true, false], "the threads whose files are open are wrong");
         }
-    }
-
-    /// Whether a choice skips the permission checks is the agent's to know by the choice's identity, never what a
-    /// file says of it: a thread whose file says it runs on one is not served, and its file is not held open, though
-    /// the line says it skips nothing, and a pick of one read back lapses; while a thread whose file says, in the same
-    /// way, that it runs on one that skips nothing is served on it.
-    #[test]
-    fn a_choice_that_skips_the_checks_is_known_by_its_identity_whatever_a_file_says_of_it() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let directory = TestDirectory::new();
-        let unmarked = |id: &str| nullcode_protocol::Choosable {
-            id: id.to_owned(),
-            name: id.to_owned(),
-            description: String::new(),
-            said_as: Some(format!("{id} said")),
-        };
-        {
-            let store = Store::open(&directory.0).unwrap();
-            for _ in 0..3 {
-                store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-            }
-            store.close();
-        }
-        let ran_on = |id| crate::store::RanOn { part: Part::Mode, choice: unmarked(id) };
-        let pick = Pick { choice: unmarked("skips"), stands: Stands::Waiting };
-        let picked = ThreadEvent::Picked { part: Part::Mode, pick };
-        let lines = [
-            (1, serde_json::to_string(&ran_on("skips")).unwrap()),
-            (2, serde_json::to_string(&picked).unwrap()),
-            (3, serde_json::to_string(&ran_on("asks")).unwrap()),
-        ];
-        for (id, line) in lines {
-            let line = line.replace(r#""said_as""#, r#""skips_checks":false,"said_as""#);
-            let mut file = std::fs::OpenOptions::new().append(true).open(directory.thread_file(id)).unwrap();
-            std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
-        }
-        let store = Store::open(&directory.0).unwrap();
-        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
-
-        let daemon = Daemon::open(store.clone(), agents, isolated(), no_terminals()).unwrap();
-
-        assert!(
-            daemon.thread(ThreadId(1)).is_none(),
-            "a thread said to run on a choice that skips the checks was served"
-        );
-        assert_eq!(store.recording(), [directory.thread_file(2), directory.thread_file(3)]);
-        let (snapshot, _) = daemon.thread(ThreadId(2)).unwrap().subscribe().unwrap();
-        assert_eq!(snapshot.chosen.mode.map(|pick| pick.stands), Some(Stands::Lapsed));
-        let (snapshot, _) = daemon.thread(ThreadId(3)).unwrap().subscribe().unwrap();
-        assert_eq!(snapshot.settings.mode.as_deref(), Some("asks said"), "a choice that skips nothing was not loaded");
     }
 
     /// An agent whose every turn ends at once, having done nothing.

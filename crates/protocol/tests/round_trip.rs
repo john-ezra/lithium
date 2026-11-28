@@ -1,8 +1,8 @@
 use nullcode_protocol::{
-    Answer, Attachment, Bytes, Change, Choice, Choosable, Chosen, ClientMessage, ContentHash, Contents, Cut,
-    DaemonMessage, Diff, FileDiff, Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Models,
-    NewWorktree, Offer, Offered, Part, Pick, Question, Questions, Reply, Request, SendId, Setting, Settings, Since,
-    Stands, TerminalEvent, TerminalId, TerminalSession, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState,
+    Answer, Attachment, Bytes, Change, Choice, ClientMessage, ContentHash, Contents, Cut, DaemonMessage, Diff,
+    FileDiff, Head, Heard, Hello, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, Model, ModelList, Models,
+    NewWorktree, Question, Questions, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Since,
+    TerminalEvent, TerminalId, TerminalSession, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState,
     ThreadSummary, Used, WaitingMessage, Window, decode, encode,
 };
 use serde::Serialize;
@@ -58,13 +58,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             heard(window(10_080, Some(Models::Sonnet)), Some(100), None),
         ],
     };
-    let choosable =
-        Choosable { id: text.clone(), name: text.clone(), description: text.clone(), said_as: Some(text.clone()) };
-    let offered = |skips_checks| Offered { choice: choosable.clone(), skips_checks };
-    let offer = Offer::Choices { models: vec![offered(false)], modes: vec![offered(false), offered(true)] };
-    let picked = |stands| Pick { choice: choosable.clone(), stands };
-    let chosen = Chosen { model: Some(picked(Stands::Refused { reason: text.clone() })), mode: None };
 
+    let model = Model { id: text.clone(), name: text.clone(), description: text.clone() };
+    let selections: Vec<_> = RuntimeMode::ALL
+        .into_iter()
+        .map(|mode| Selection { model: None, mode, plan: false })
+        .chain([Selection { model: Some(model.clone()), mode: RuntimeMode::Auto, plan: true }])
+        .collect();
     let snapshot = Thread {
         id: thread,
         started_by: Some(SendId::new().unwrap()),
@@ -80,6 +80,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             ItemKind::PermissionRequest,
             ItemKind::Wake,
             ItemKind::Question,
+            ItemKind::Notice,
         ]
         .into_iter()
         .zip(0..)
@@ -109,8 +110,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         terminal: true,
         settings: settings.clone(),
         limits: limits.clone(),
-        offer: offer.clone(),
-        chosen,
+        selection: selections.last().cloned(),
     };
 
     round_trip(&Hello::current());
@@ -133,12 +133,14 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
     round_trip(&ClientMessage::Reply { thread, item, question: 1, reply: replies[0].clone() });
     round_trip(&ClientMessage::Look { thread });
-    round_trip(&ClientMessage::Choices { thread });
-    for confirmed in [false, true] {
-        round_trip(&ClientMessage::Choose { thread, part: Part::Mode, choice: text.clone(), confirmed });
-    }
-    round_trip(&ClientMessage::Choose { thread, part: Part::Model, choice: text.clone(), confirmed: false });
     round_trip(&ClientMessage::Diff { thread, request: u64::MAX });
+    for selection in &selections {
+        round_trip(&ClientMessage::Select { thread, selection: selection.clone() });
+    }
+    round_trip(&ClientMessage::Models { thread });
+    let models = vec![model, Model { id: text.clone(), name: text.clone(), description: String::new() }];
+    round_trip(&DaemonMessage::Models { thread, models: ModelList::Listed { models } });
+    round_trip(&DaemonMessage::Models { thread, models: ModelList::Unavailable { reason: text.clone() } });
     let changes = every(Change::Added, |change| match change {
         Change::Added => Some(Change::Deleted),
         Change::Deleted => Some(Change::Modified),
@@ -221,6 +223,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Gone { thread });
     round_trip(&DaemonMessage::NotKept { thread, send_id, reason: text.clone() });
     round_trip(&DaemonMessage::Snapshot { thread: Thread { started_by: None, ..snapshot.clone() } });
+    round_trip(&DaemonMessage::Snapshot { thread: Thread { selection: None, ..snapshot.clone() } });
     round_trip(&DaemonMessage::Snapshot { thread: snapshot });
     for event in [
         ThreadEvent::MessageWaiting { item, text: text.clone(), send_id: Some(send_id) },
@@ -256,13 +259,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::LimitsChanged { limits },
         ThreadEvent::LimitsChanged { limits: Limits::NotYetKnown },
         ThreadEvent::LimitsChanged { limits: Limits::NoSource },
-        ThreadEvent::Offered { offer },
-        ThreadEvent::Offered { offer: Offer::NotAsked },
-        ThreadEvent::Offered { offer: Offer::Asking },
-        ThreadEvent::Offered { offer: Offer::Unavailable { reason: text.clone() } },
-        ThreadEvent::Picked { part: Part::Model, pick: picked(Stands::Waiting) },
-        ThreadEvent::Picked { part: Part::Mode, pick: picked(Stands::Taken) },
-        ThreadEvent::Picked { part: Part::Mode, pick: picked(Stands::Lapsed) },
+        ThreadEvent::Selected { selection: selections[0].clone() },
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
     }
@@ -288,19 +285,8 @@ fn a_limit_is_read_only_when_it_says_a_use_or_a_reset_and_only_by_a_window_of_nu
     assert_eq!(said, [Some(Some(Used::try_from(40).unwrap())), Some(None), None, None, None, None, None]);
 }
 
-/// A choice is confirmed only where the line says so: a line that leaves it out, as a client that never confirms
-/// writes, is read as unconfirmed, and an unconfirmed choice is written without it.
-#[test]
-fn a_choice_is_confirmed_only_where_its_line_says_so() {
-    let line = r#"{"type":"choose","thread":1,"part":"mode","choice":"plan"}"#;
-    let read = decode::<ClientMessage>(line).unwrap();
-
-    let unconfirmed =
-        ClientMessage::Choose { thread: ThreadId(1), part: Part::Mode, choice: "plan".to_owned(), confirmed: false };
-    assert_eq!(read, unconfirmed);
-    assert_eq!(encode(&unconfirmed), format!("{line}\n").into_bytes());
-}
-
+/// A use is said in whole percent, which is 100 only once all of the window is used, and a number that is no use of
+/// a window is not said, from whichever provider it comes.
 /// A setting that is only white space says nothing, so it is read as one not said, as a thread's file written before
 /// that was held may hold it.
 #[test]
@@ -311,8 +297,6 @@ fn a_blank_setting_is_read_as_one_not_said() {
     assert_eq!(read(r#"{"model":"model one","mode":""}"#), Settings { model: Setting::new("model one"), mode: None });
 }
 
-/// A use is said in whole percent, which is 100 only once all of the window is used, and a number that is no use of
-/// a window is not said, from whichever provider it comes.
 #[test]
 fn a_use_is_a_whole_percentage_that_is_all_of_the_window_only_once_it_is() {
     let said: Vec<Option<u8>> = [0.0, 0.4, 76.5, 99.4, 99.6, 100.0, 140.0, -1.0, f64::NAN, f64::INFINITY]

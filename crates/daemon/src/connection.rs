@@ -2,8 +2,8 @@ use crate::daemon::{Daemon, Opened, no_such_thread};
 use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Thread};
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, SendId, TerminalEvent, ThreadEvent, ThreadId,
-    decode, encode,
+    ClientMessage, DaemonMessage, DecodeError, Hello, ModelList, NewWorktree, SendId, TerminalEvent, ThreadEvent,
+    ThreadId, decode, encode,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -68,9 +68,9 @@ async fn exchange(
     let (outbox, mut queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
     // Dropped with the connection, which stops following its threads.
     let mut followed = JoinSet::new();
-    // The diff the client asked for last, while it is being read. It is answered once it is read, after whatever came
-    // between, which is why its answer names its request. A request ends the one before it, and the connection's end
-    // ends the last, each ending every `git` still reading it.
+    // The diff the client asked for last, while it is being read, and the models it asked for. Each is answered once
+    // it is read, after whatever came between, which is why a diff's answer names its request. A diff's request ends
+    // the one before it, and the connection's end ends the last, each ending every `git` still reading it.
     let mut reading = JoinSet::new();
     let mut asked: Option<AbortHandle> = None;
     // Each thread the connection follows, by what hands its follower a start of it sent again.
@@ -187,18 +187,6 @@ async fn exchange(
                         }
                         continue;
                     }
-                    ClientMessage::Choices { thread: id } => {
-                        if let Some(thread) = daemon.thread(id) {
-                            thread.choices();
-                        }
-                        continue;
-                    }
-                    ClientMessage::Choose { thread: id, part, choice, confirmed } => {
-                        if let Some(thread) = daemon.thread(id) {
-                            thread.choose(part, &choice, confirmed);
-                        }
-                        continue;
-                    }
                     ClientMessage::OpenTerminal { thread: id, size, following } => {
                         if let Some((_, task)) = terminals.remove(&id) {
                             task.abort();
@@ -237,6 +225,24 @@ async fn exchange(
                         if let Some((terminal, _)) = terminals.get(&id) {
                             terminal.resize(size);
                         }
+                        continue;
+                    }
+                    ClientMessage::Select { thread: id, selection } => {
+                        if let Some(thread) = daemon.thread(id) {
+                            thread.select(selection);
+                        }
+                        continue;
+                    }
+                    ClientMessage::Models { thread: id } => {
+                        let Some(models) = daemon.models(id) else {
+                            let models = ModelList::Unavailable { reason: no_such_thread(id) };
+                            writer.send(&DaemonMessage::Models { thread: id, models }).await?;
+                            continue;
+                        };
+                        let outbox = outbox.clone();
+                        reading.spawn(async move {
+                            let _ = outbox.send(DaemonMessage::Models { thread: id, models: models.await }).await;
+                        });
                         continue;
                     }
                     ClientMessage::Diff { thread: id, request } => {

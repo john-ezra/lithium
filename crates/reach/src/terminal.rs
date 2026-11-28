@@ -93,12 +93,6 @@ impl Terminal {
         self.screen.0.lock().expect("the screen is consistent").take(text)
     }
 
-    /// Whether `text` has ever been drawn, whatever an earlier wait matched.
-    pub fn drew(&self, text: &str) -> bool {
-        let drawn = self.screen.0.lock().expect("the screen is consistent");
-        drawn.text.windows(text.len()).any(|window| window == text.as_bytes())
-    }
-
     /// Waits until a line of the screen, as the program shows it, holds `text`, whatever an earlier wait matched.
     pub fn wait_until_shown(&self, text: &str, within: Duration) -> Result<(), String> {
         let deadline = Instant::now() + within;

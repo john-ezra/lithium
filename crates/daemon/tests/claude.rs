@@ -9,7 +9,7 @@ use ItemKind::{
 use client::{Client, Run, SocketPath, temp_folder};
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, DaemonMessage, Heard, Item, ItemId, ItemKind, ItemState, Limit, Limits, Reply,
-    Request, SendId, Setting, Settings, Thread, ThreadEvent, Used, Window,
+    Request, RuntimeMode, Selection, SendId, Setting, Settings, Thread, ThreadEvent, Used, Window,
 };
 use nullcoded::{Adapter, Agents, Claude};
 use serde::Deserialize;
@@ -37,7 +37,14 @@ fn start_daemon(path: &SocketPath, claude: Claude) {
 /// Starts a thread on Claude and sends it `prompts` one turn apart, returning the thread after them and every
 /// event that built it.
 async fn converse(path: &Path, prompts: &[String]) -> (Thread, Vec<ThreadEvent>) {
+    converse_in(path, RuntimeMode::FullAccess, prompts).await
+}
+
+/// As [`converse`], with `mode` chosen for the thread before the first prompt.
+async fn converse_in(path: &Path, mode: RuntimeMode, prompts: &[String]) -> (Thread, Vec<ThreadEvent>) {
     let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
+    let selection = Selection { mode, ..Selection::default() };
+    client.send(ClientMessage::Select { thread: thread.id, selection }).await;
     let mut events = Vec::new();
     for prompt in prompts {
         client
@@ -58,15 +65,16 @@ async fn converse_in_time(path: &Path, prompts: &[&str]) -> Thread {
     tokio::time::timeout(Duration::from_secs(10), conversing).await.expect("a turn never ended").0
 }
 
-/// The options the daemon sends a new adapter for a thread in the temporary directory, resuming `session` if
-/// given.
+/// The options the daemon sends a new adapter for a thread in the temporary directory, in Full access, as a thread
+/// starts, resuming `session` if given.
 fn options(session: Option<&str>) -> Value {
     let mut options = json!({
         "cwd": temp_folder(),
         "includePartialMessages": true,
         "systemPrompt": {"type": "preset", "preset": "claude_code"},
         "settingSources": ["user", "project", "local"],
-        "permissionMode": "default",
+        "permissionMode": "bypassPermissions",
+        "allowDangerouslySkipPermissions": true,
         "pathToClaudeCodeExecutable": PROGRAM,
     });
     if let Some(session) = session {
@@ -277,6 +285,17 @@ impl Recording {
         recording
     }
 
+    /// The mode the recording is replayed in: Full access where Claude Code said as it began that it bypassed
+    /// permissions, and otherwise Supervised, which asks Claude Code for no mode it could refuse.
+    fn mode(&self) -> RuntimeMode {
+        let mut lines =
+            self.processes.iter().flatten().flatten().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        match lines.find(|line| line["subtype"] == "init") {
+            Some(init) if init["permissionMode"] == "bypassPermissions" => RuntimeMode::FullAccess,
+            _ => RuntimeMode::ApprovalRequired,
+        }
+    }
+
     fn prompts(&self) -> Vec<String> {
         self.sent.iter().filter_map(|line| Some(line["message"]["content"].as_str()?.to_owned())).collect()
     }
@@ -285,11 +304,11 @@ impl Recording {
     /// the thread, its events, and what each adapter it started was given, options first.
     async fn replay(self) -> (Thread, Vec<ThreadEvent>, Vec<Vec<Value>>) {
         let path = SocketPath::new();
-        let prompts = self.prompts();
+        let (prompts, mode) = (self.prompts(), self.mode());
         let given = Arc::new(Mutex::new(Vec::new()));
         start_daemon(&path, scripted(self.processes, given.clone()));
 
-        let (thread, events) = converse(&path.0, &prompts).await;
+        let (thread, events) = converse_in(&path.0, mode, &prompts).await;
 
         let given = given.lock().unwrap().clone();
         let sent: Vec<Value> = given.iter().flat_map(|launch: &Vec<Value>| without_ids(&launch[1..])).collect();
@@ -318,7 +337,7 @@ fn scripted(processes: Vec<Vec<Vec<String>>>, given: Arc<Mutex<Vec<Vec<Value>>>>
 /// lines, echoing the identifier of the message last sent where they hold [`MESSAGE_UUID`], and of the one before it,
 /// to this process or to the one `given` noted before it, where they hold [`EARLIER_UUID`]. Its input closes before
 /// the last turn's lines, as a process that has exited stops reading, so that a daemon that writes to it again sees
-/// it gone.
+/// it gone. A process the daemon lets go of before its last turn is noted once it is let go.
 async fn play(
     turns: Vec<Vec<String>>,
     input: DuplexStream,
@@ -331,24 +350,28 @@ async fn play(
     let sent_before =
         given.lock().unwrap().iter().flatten().filter_map(|line| line["uuid"].as_str()).next_back().map(str::to_owned);
     let (mut uuid, mut before) = (sent_before.unwrap_or_default(), String::new());
-    let mut read = async |lines: &mut _, launch: &mut Vec<Value>| {
-        let line = next(lines).await;
+    let mut read = async |lines: &mut Lines<_>, launch: &mut Vec<Value>| {
+        let line: Value = serde_json::from_str(&lines.next_line().await.unwrap()?).unwrap();
         if let Some(sent) = line["uuid"].as_str() {
             before = std::mem::replace(&mut uuid, sent.to_owned());
         }
         launch.push(line);
-        (uuid.clone(), before.clone())
+        Some((uuid.clone(), before.clone()))
     };
     let named = |turn: &[String], before: &str| -> Vec<String> {
         turn.iter().map(|line| line.replace(EARLIER_UUID, before)).collect()
     };
     for turn in earlier {
-        let (uuid, before) = read(&mut lines, &mut launch).await;
+        let Some((uuid, before)) = read(&mut lines, &mut launch).await else {
+            given.lock().unwrap().push(launch);
+            return;
+        };
         write(&mut output, &named(turn, &before), &uuid).await;
     }
-    let (uuid, before) = read(&mut lines, &mut launch).await;
+    let read = read(&mut lines, &mut launch).await;
     drop(lines);
     given.lock().unwrap().push(launch);
+    let Some((uuid, before)) = read else { return };
     write(&mut output, &named(last, &before), &uuid).await;
 }
 
@@ -540,10 +563,12 @@ async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_r
 async fn replay_answering(path: &str, answer: Answer) -> (Thread, Item) {
     let recording = Recording::read(path);
     let (prompt, expected) = (recording.prompts().remove(0), recording.sent.clone());
+    let selection = Selection { mode: recording.mode(), ..Selection::default() };
     let given = Arc::new(Mutex::new(Vec::new()));
     let socket = SocketPath::new();
     start_daemon(&socket, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&socket.0, "claude", &temp_folder()).await;
+    client.send(ClientMessage::Select { thread: thread.id, selection }).await;
 
     client.send(ClientMessage::Send { thread: thread.id, text: prompt, send_id: SendId::new().unwrap() }).await;
     let asked = |thread: &Thread| thread.items.iter().any(|item| item.kind == PermissionRequest);
@@ -3203,4 +3228,147 @@ async fn a_call_that_fails_by_itself_as_the_user_interrupts_still_shows_why() {
     let (call, shown) = interrupted_call(&thread);
     assert_eq!(call.state, ItemState::Failed);
     assert_eq!(shown, ["cat: missing: No such file or directory"], "{thread:#?}");
+}
+
+/// What the user chooses for a thread to run on: `model`, by the name the SDK sets it by, in `mode`.
+fn chosen(model: Option<&str>, mode: RuntimeMode, plan: bool) -> Selection {
+    let model =
+        model.map(|id| nullcode_protocol::Model { id: id.to_owned(), name: id.to_owned(), description: String::new() });
+    Selection { model, mode, plan }
+}
+
+/// Sends `text` to `thread` on what the user chose, as the interface sends a message with a choice made since the
+/// last.
+async fn exchange_on(client: &mut Client, thread: &mut Thread, selection: Selection, text: &str) {
+    client.send(ClientMessage::Select { thread: thread.id, selection }).await;
+    tokio::time::timeout(Duration::from_secs(10), client.exchange(thread, text)).await.expect("a turn never ended");
+}
+
+/// Claude Code takes a permission mode only as its query starts, so a change of mode starts Claude again in it,
+/// resuming the session, as T3 Code does; a change of model is set on the Claude that runs, which answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_is_set_on_the_claude_that_runs() {
+    let set = json!({"type": "call_result", "id": 1, "result": null}).to_string();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    // The first Claude would answer a third message, were it sent one.
+    let first = vec![reply("One"), vec![set], reply("Two"), reply("Unsent")];
+    start_daemon(&path, scripted(vec![first, vec![reply("Three")]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    exchange_on(&mut client, &mut thread, chosen(None, RuntimeMode::FullAccess, false), "First").await;
+    exchange_on(&mut client, &mut thread, chosen(Some("sonnet"), RuntimeMode::FullAccess, false), "Second").await;
+    exchange_on(&mut client, &mut thread, chosen(Some("sonnet"), RuntimeMode::ApprovalRequired, false), "Third").await;
+
+    let replies: Vec<_> = conversation(&thread).into_iter().filter(|(kind, ..)| *kind == AssistantText).collect();
+    assert_eq!(
+        replies,
+        [(AssistantText, "One", false), (AssistantText, "Two", false), (AssistantText, "Three", false)]
+    );
+    let launches: Vec<_> = given.lock().unwrap().iter().map(|launch| without_ids(launch)).collect();
+    let set_model = json!({"type": "set_model", "id": 1, "model": "sonnet", "fields": []});
+    assert_eq!(launches.len(), 2, "{launches:#?}");
+    assert_eq!(launches[0], [options(None), user("First"), set_model, user("Second")]);
+    let mut supervised = options(Some("s"));
+    supervised.as_object_mut().unwrap().remove("allowDangerouslySkipPermissions");
+    (supervised["permissionMode"], supervised["model"]) = (json!("default"), json!("sonnet"));
+    assert_eq!(launches[1], [supervised, user("Third")]);
+}
+
+/// Where Claude Code will not bypass permissions, as where its settings forbid it, the turn says that Full access is
+/// running with approval checks, and the thread keeps the mode chosen.
+#[tokio::test(flavor = "multi_thread")]
+async fn full_access_claude_code_will_not_grant_runs_with_a_notice_and_stays_chosen() {
+    let mut turn = reply("One");
+    turn[0] = {
+        let mut begun = begins();
+        begun["permissionMode"] = json!("default");
+        begun.to_string()
+    };
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![turn]], Arc::default()));
+
+    let thread = converse_in_time(&path.0, &["First"]).await;
+
+    let kinds: Vec<_> = conversation(&thread).into_iter().map(|(kind, ..)| kind).collect();
+    assert_eq!(kinds, [UserMessage, ItemKind::Notice, AssistantText]);
+    assert_eq!(thread.selection, Some(chosen(None, RuntimeMode::FullAccess, false)));
+}
+
+/// Planning, Claude runs in plan mode, and asking to leave it, it is shown to propose its plan, which the user reads,
+/// and is told to wait for the user, as T3 Code tells it, rather than asking the user.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_asking_to_leave_plan_mode_shows_its_plan_and_is_told_to_wait() {
+    let request = json!({"type": "permission_request", "id": 4, "tool_name": "ExitPlanMode",
+        "input": {"plan": "1. Read the code.\n2. Change it."}, "options": {"toolUseID": "toolu_plan"}});
+    let mut turn = reply("Waiting.");
+    let ended = turn.split_off(1);
+    turn.push(request.to_string());
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![turn, ended]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    exchange_on(&mut client, &mut thread, chosen(None, RuntimeMode::FullAccess, true), "Plan it").await;
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "Plan it", false),
+            (AssistantText, "1. Read the code.\n2. Change it.", false),
+            (AssistantText, "Waiting.", false)
+        ]
+    );
+    let launch = given.lock().unwrap()[0].clone();
+    assert_eq!((&launch[0]["permissionMode"], &launch[2]["id"]), (&json!("plan"), &json!(4)));
+    assert_eq!(launch[2]["result"]["behavior"], "deny");
+}
+
+/// In Full access, a command Claude Code's check of removals flags is denied without asking the user, and Claude is
+/// given the check's warning, as T3 Code does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_claude_code_flags_in_full_access_is_denied_with_its_warning_without_asking() {
+    let warning = "Dangerous rm operation detected: rm -rf /";
+    let request = json!({"type": "permission_request", "id": 2, "tool_name": "Bash", "input": {"command": "rm -rf /"},
+        "options": {"toolUseID": "toolu_rm", "decisionReason": format!("\u{1b}[1m{warning}\u{1b}[0m")}});
+    let mut turn = reply("Kept it.");
+    let ended = turn.split_off(1);
+    turn.push(request.to_string());
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![turn, ended]], given.clone()));
+
+    let thread = converse_in_time(&path.0, &["Remove it"]).await;
+
+    assert_eq!(conversation(&thread), [(UserMessage, "Remove it", false), (AssistantText, "Kept it.", false)]);
+    let denied = given.lock().unwrap()[0][2].clone();
+    assert_eq!((&denied["id"], &denied["result"]["behavior"]), (&json!(2), &json!("deny")));
+    let told = denied["result"]["message"].as_str().unwrap();
+    assert!(told.ends_with(warning), "Claude was not given the warning: {told}");
+}
+
+/// The models offered are those Claude's own program lists, but its `default`, which names none, and with nothing
+/// of what Claude says beside them, such as the account; they are asked for once, while the daemon runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_models_offered_are_claudes_own_but_its_default_and_are_asked_for_once() {
+    let listed = json!({"type": "call_result", "id": 1, "result": [
+        {"value": "default", "displayName": "Default (recommended)", "description": "Opus 5"},
+        {"value": "sonnet", "displayName": "Sonnet", "description": "Fast"},
+    ]});
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![vec![listed.to_string()]]], Arc::default()));
+    let (mut client, thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    let mut lists = Vec::new();
+    for _ in 0..2 {
+        client.send(ClientMessage::Models { thread: thread.id }).await;
+        match client.message().await {
+            Some(DaemonMessage::Models { models, .. }) => lists.push(models),
+            other => panic!("the daemon did not list the models: {other:?}"),
+        }
+    }
+
+    let sonnet = nullcode_protocol::Model { id: "sonnet".into(), name: "Sonnet".into(), description: "Fast".into() };
+    let models = nullcode_protocol::ModelList::Listed { models: vec![sonnet] };
+    assert_eq!(lists, [models.clone(), models]);
 }

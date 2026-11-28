@@ -251,46 +251,26 @@ test("an adapter whose query ends exits once every line it wrote is out, though 
 });
 
 // The adapter passes each call on and its answer back, by the id the daemon gave it, with only the fields the daemon
-// asked for: what the SDK holds beside them, such as the account it is signed in to, never reaches the daemon.
-test("the models are listed with only the fields asked for, and a model and a mode are set, by their ids", async () => {
+// asked for, and of a refusal only that it failed: what the SDK holds beside them, or says of why, may name the
+// account, and never reaches the daemon.
+test("the models are listed with only the fields asked for, and a model is set or refused, by the call's id", async () => {
   const running = start();
-  running.send({ ...options, modeInForce: "default" });
+  running.send({ ...options, refuses: ["opus"] });
   await running.next();
 
   running.send({ type: "supported_models", id: 1, fields: ["value", "displayName", "description", "resolvedModel"] });
   const listed = await running.next();
   running.send({ type: "set_model", id: 2, model: "sonnet", fields: [] });
-  const model = await running.next();
-  running.send({ type: "set_permission_mode", id: 3, mode: "acceptEdits", fields: ["mode"] });
-  const mode = await running.next();
-  running.end();
+  const set = await running.next();
+  running.send({ type: "set_model", id: 3, model: "opus", fields: [] });
+  const refused = await running.next();
+  running.send(message("end"));
+  const { lines, stderr } = await running.rest();
 
   const fields = ({ value, displayName, description, resolvedModel }) => ({ value, displayName, description, resolvedModel });
   const expected = MODELS.map(fields).map((model) => JSON.parse(JSON.stringify(model)));
   assert.deepEqual(listed, { type: "call_result", id: 1, result: expected });
-  assert.deepEqual(model, { type: "call_result", id: 2, result: null });
-  assert.deepEqual(mode, { type: "call_result", id: 3, result: { mode: "default" } });
-  assert.doesNotMatch(JSON.stringify([listed, model, mode]), /MARK/);
-});
-
-// What the SDK's error says is free-form and may name the account, so nothing of it crosses: only that the call
-// failed.
-test("a call the SDK refuses is answered as failed, with nothing of why, and the adapter goes on", async () => {
-  const running = start();
-  running.send({ ...options, refuses: ["opus", "plan"] });
-  await running.next();
-
-  running.send({ type: "set_model", id: 7, model: "opus", fields: [] });
-  const model = await running.next();
-  running.send({ type: "set_permission_mode", id: 8, mode: "plan", fields: ["mode"] });
-  const mode = await running.next();
-  running.send(message("After"));
-  const after = await running.next();
-  running.send(message("end"));
-  const { lines, stderr } = await running.rest();
-
-  assert.deepEqual(model, { type: "call_error", id: 7 });
-  assert.deepEqual(mode, { type: "call_error", id: 8 });
-  assert.deepEqual(after, { type: "stand_in_echo", message: message("After") });
-  assert.doesNotMatch(JSON.stringify([model, mode, ...lines]) + stderr, /MARK/);
+  assert.deepEqual(set, { type: "call_result", id: 2, result: null });
+  assert.deepEqual(refused, { type: "call_error", id: 3 });
+  assert.doesNotMatch(JSON.stringify([listed, set, refused, ...lines]) + stderr, /MARK/);
 });

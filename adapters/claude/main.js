@@ -1,13 +1,12 @@
 // Hosts Anthropic's Agent SDK for the Null Code daemon, which holds every decision. The first line on stdin is the
 // options for one query(), passed on untouched but for the permission callback, which JSON cannot carry. Each later
 // line is {"type":"interrupt"}, which interrupts the query; {"type":"permission_result","id":...,"result":...}, the
-// daemon's answer to a permission request; a call of the query's, {"type":"supported_models","id":...,"fields":...},
-// {"type":"set_model","id":...,"model":...,"fields":...}, or {"type":"set_permission_mode","id":...,"mode":...,
-// "fields":...}, which the adapter answers with {"type":"call_result","id":...,"result":...}, holding only the fields
-// named of what the SDK answered, or with {"type":"call_error","id":...}, which says nothing of why, since what the
-// SDK's error says is free-form and may name the account; or else a user message for its
-// prompt. Every message the SDK yields goes to stdout whole, one line each, and when the query ends, the adapter
-// exits. Each time the SDK asks permission, the
+// daemon's answer to a permission request; a call of the query's, {"type":"supported_models","id":...,"fields":...}
+// or {"type":"set_model","id":...,"model":...,"fields":...}, which the adapter answers with
+// {"type":"call_result","id":...,"result":...}, holding only the fields named of what the SDK answered, or with
+// {"type":"call_error","id":...}, which says nothing of why, since what the SDK's error says is free-form and may name
+// the account; or else a user message for its prompt. Every message the SDK yields goes to stdout whole, one line
+// each, and when the query ends, the adapter exits. Each time the SDK asks permission, the
 // adapter writes {"type":"permission_request","id":...,"tool_name":...,"input":...,"options":...}, with what the
 // callback was given but its signal, and returns the result the daemon answers with; if the SDK withdraws the
 // request first, the adapter writes {"type":"permission_withdrawn","id":...}. A failure of the
@@ -127,8 +126,6 @@ async function dispatch(conversation) {
       answer(message.id, message.fields, () => conversation.supportedModels());
     } else if (message.type === "set_model") {
       answer(message.id, message.fields, () => conversation.setModel(message.model));
-    } else if (message.type === "set_permission_mode") {
-      answer(message.id, message.fields, () => conversation.setPermissionMode(message.mode));
     } else {
       waiting.push(message);
       wake();

@@ -42,15 +42,6 @@ pub mod stand_in {
     pub const REPLY: &str = "Hello from the stand-in for claude, through the Agent SDK.";
     /// What it replies to any other message in the session it resumed.
     pub const RESUMED: &str = "Hello again from the stand-in for claude, in the session it resumed.";
-    /// The models the stand-in lists, as the SDK sets each, names it, and describes it, and as the stand-in says it
-    /// runs on it. It runs on the first unless it is started on or set to another.
-    pub const MODELS: [(&str, &str, &str, &str); 2] = [
-        ("default", "Default", "The stand-in's own", "stand-in-default"),
-        ("other", "Other", "The stand-in's other", "stand-in-other"),
-    ];
-    /// What the stand-in says of the account it is signed in to, in its answer to the SDK's `initialize` and beside a
-    /// model it lists, which nothing of Null Code may keep or pass on.
-    pub const MARK: &str = "MARK-OF-THE-ACCOUNT";
 }
 
 /// What `reach-shell`, the check's stand-in for the user's login shell in a thread's terminal, writes, and what ends

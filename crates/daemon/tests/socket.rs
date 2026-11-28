@@ -6,8 +6,8 @@ use ItemState::{Complete, Failed};
 use client::{Client, Run, SocketPath, start_daemon, temp_folder};
 use nullcode_protocol::{
     Answer, Attachment, Choice, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Limits,
-    Question, Reply, Request, SendId, Setting, Settings, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
-    decode, encode,
+    Question, Reply, Request, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
+    encode,
 };
 use nullcoded::{
     Agent, Agents, FromUser, LocalSocket, REPLY, Start, TestAgent, Turn, TurnFailed, TurnFuture, WakeFuture,
@@ -314,14 +314,11 @@ fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
     Item { id: ItemId(id), kind, text, attachments: Vec::new(), state, request: None, questions: None, send_id: None }
 }
 
-/// A thread just started on `agent`, none of whose agents here has a source for the account's limits.
+/// A thread just started on `agent`, none of whose agents here has a source for the account's limits, and of which
+/// only the test agent takes the user's choice of what it runs on.
 fn fresh(id: ThreadId, started_by: Option<SendId>, agent: &str, folder: impl Into<String>) -> Thread {
-    Thread { started_by, limits: Limits::NoSource, ..Thread::new(id, agent, folder) }
-}
-
-/// What the test agent's program says it runs on, which it starts on as a thread's first message reaches it.
-fn first_settings() -> Settings {
-    Settings { model: Setting::new("first".to_owned()), mode: Setting::new("asks first".to_owned()) }
+    let selection = (agent == "test").then(Selection::default);
+    Thread { started_by, limits: Limits::NoSource, selection, ..Thread::new(id, agent, folder) }
 }
 
 /// The user's message `text`, in the conversation, which its client named `send_id`.
@@ -335,13 +332,11 @@ fn unnamed(items: &[Item]) -> Vec<Item> {
     items.iter().map(|item| Item { send_id: None, ..item.clone() }).collect()
 }
 
-/// The thread after one exchange: the user's message, named `send_id`, and the test agent's reply in full, from
-/// the program it started for the message.
+/// The thread after one exchange: the user's message, named `send_id`, and the test agent's reply in full.
 fn after_one_exchange(thread: &Thread, message: &str, send_id: SendId) -> Thread {
     Thread {
         items: vec![said(0, message, send_id), item(1, ItemKind::AssistantText, REPLY, Complete)],
         running_turn: None,
-        settings: first_settings(),
         ..thread.clone()
     }
 }
@@ -357,14 +352,13 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
     client.send(ClientMessage::Send { thread: thread.id, text: "Hi there".to_owned(), send_id }).await;
     let events = client.events_until_turn_completes(thread.id).await;
 
-    let [waiting, started_on, first, reply_started, pieces @ .., reply_completed, last] = &events[..] else {
+    let [waiting, first, reply_started, pieces @ .., reply_completed, last] = &events[..] else {
         panic!("too few events: {events:?}");
     };
     assert_eq!(
-        [waiting, started_on, first, reply_started, reply_completed, last],
+        [waiting, first, reply_started, reply_completed, last],
         [
             &ThreadEvent::MessageWaiting { item: ItemId(0), text: "Hi there".to_owned(), send_id: Some(send_id) },
-            &ThreadEvent::SettingsChanged { settings: first_settings() },
             &ThreadEvent::TurnStarted { message: ItemId(0) },
             &ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: String::new() },
             &ThreadEvent::ItemCompleted { item: ItemId(1) },

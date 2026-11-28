@@ -5,38 +5,28 @@
 //! once the user allows it, or reports that the user refused it; one that runs until the user interrupts it; and one
 //! that replies, in a new session or, started with `--resume`, in the one it resumes. Each turn begins with the
 //! `init` that begins a turn and names the message it takes up, and ends with the result that names the message it
-//! answers, and the `init` says the model and the permission mode the turn runs on. It answers the SDK's `initialize`
-//! with the models it lists, and with an account it is signed in to, marked with [`MARK`], beside one of them too; it
-//! takes a model or a mode it is started on, or set to between turns, as Claude Code does, but for its own model, the
-//! first it lists, which it refuses to be set to in words that name the account; and it ends when its input does. Anything else the SDK sends, or anything it sends in another shape than Claude Code takes, ends it failing,
-//! so that the turn, and the check, fail.
+//! answers. It answers the SDK's `initialize` as done, and ends when its input does. Anything else the SDK sends, or
+//! anything it sends in another shape than Claude Code takes, ends it failing, so that the turn, and the check, fail.
 
 use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
-    let (mut resumed, mut model, mut mode) = (false, MODELS[0].0.to_owned(), "default".to_owned());
+    let mut resumed = false;
     while let Some(argument) = arguments.next() {
-        let mut value = |name: &str| match argument.strip_prefix(&format!("{name}=")) {
-            Some(value) => Some(value.to_owned()),
-            None if argument == name => arguments.next(),
-            None => None,
+        let session = match argument.strip_prefix("--resume=") {
+            Some(session) => Some(session.to_owned()),
+            None if argument == "--resume" => arguments.next(),
+            None => continue,
         };
-        if let Some(chosen) = value("--model") {
-            model = chosen;
-        } else if let Some(chosen) = value("--permission-mode") {
-            mode = chosen;
-        } else if let Some(session) = value("--resume") {
-            if session != nullcode_reach::stand_in::SESSION {
-                eprintln!("reach-claude: asked to resume a session that is not the stand-in's");
-                return ExitCode::FAILURE;
-            }
-            resumed = true;
+        if session.as_deref() != Some(nullcode_reach::stand_in::SESSION) {
+            eprintln!("reach-claude: asked to resume a session that is not the stand-in's");
+            return ExitCode::FAILURE;
         }
+        resumed = true;
     }
-    let input = std::io::stdin().lines();
-    match (StandIn { input, output: std::io::stdout(), resumed, model, mode, made: 0 }).run() {
+    match (StandIn { input: std::io::stdin().lines(), output: std::io::stdout(), resumed, made: 0 }).run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("reach-claude: {error}");
@@ -53,9 +43,7 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "linux")]
 use {
-    nullcode_reach::stand_in::{
-        CALL_A_TOOL, MARK, MODELS, RAN, REFUSED, REPLY, RESUMED, SESSION, STOPPED, WAIT, WAITING,
-    },
+    nullcode_reach::stand_in::{CALL_A_TOOL, RAN, REFUSED, REPLY, RESUMED, SESSION, STOPPED, WAIT, WAITING},
     serde_json::{Value, json},
 };
 
@@ -65,9 +53,6 @@ struct StandIn {
     output: std::io::Stdout,
     /// Whether it was started to resume its session.
     resumed: bool,
-    /// The model it runs on, as the SDK sets it, and the permission mode.
-    model: String,
-    mode: String,
     /// How many ids of its own it has made, for messages, tool calls, and requests.
     made: u32,
 }
@@ -79,7 +64,7 @@ impl StandIn {
             match message["type"].as_str() {
                 // An interrupt that comes once a turn has ended has nothing left to stop.
                 Some("control_request") if subtype_of(&message) == Some("interrupt") => self.done(&message)?,
-                Some("control_request") => self.between(&message)?,
+                Some("control_request") => self.initialized(&message)?,
                 Some("user") => self.turn(&message)?,
                 _ => return Err(unknown("between turns", &message)),
             }
@@ -111,58 +96,17 @@ impl StandIn {
 
     /// Answers the SDK's `request` as done.
     fn done(&mut self, request: &Value) -> Result<(), String> {
-        self.answer(request, json!({}))
-    }
-
-    /// Answers the SDK's `request` with `response`.
-    fn answer(&mut self, request: &Value, response: Value) -> Result<(), String> {
         self.write(json!({
             "type": "control_response",
-            "response": {"subtype": "success", "request_id": request["request_id"], "response": response},
+            "response": {"subtype": "success", "request_id": request["request_id"], "response": {}},
         }))
     }
 
-    /// Answers the SDK's `initialize`, the one request it makes of its own accord, with the models it lists and the
-    /// account it is signed in to.
+    /// Answers the SDK's `initialize`, the one request it makes of its own accord, as done.
     fn initialized(&mut self, request: &Value) -> Result<(), String> {
         match subtype_of(request) {
-            Some("initialize") => {
-                let account = json!({"email": format!("{MARK}@example.com"), "organization": MARK});
-                let models = MODELS.iter().enumerate().map(|(at, (value, name, description, said))| {
-                    let mut model = json!({"value": value, "displayName": name, "description": description,
-                        "resolvedModel": said});
-                    if at == 1 {
-                        model["account"] = account.clone();
-                    }
-                    model
-                });
-                let models: Vec<Value> = models.collect();
-                self.answer(request, json!({"models": models, "account": account}))
-            }
+            Some("initialize") => self.done(request),
             _ => Err(unknown("as a request", request)),
-        }
-    }
-
-    /// Answers a request the SDK makes between turns: its `initialize`, or the user's change of the model or the
-    /// permission mode, which the stand-in takes for the turns after it, or refuses, for its own model, as an error of
-    /// Claude Code's may, in words that name the account.
-    fn between(&mut self, request: &Value) -> Result<(), String> {
-        let asked = &request["request"];
-        match (subtype_of(request), asked["model"].as_str(), asked["mode"].as_str()) {
-            (Some("set_model"), Some(model), _) if model == MODELS[0].0 => self.write(json!({
-                "type": "control_response",
-                "response": {"subtype": "error", "request_id": request["request_id"],
-                    "error": format!("{model} is not available to {MARK} ({MARK}@example.com)")},
-            })),
-            (Some("set_model"), Some(model), _) if MODELS.iter().any(|(value, ..)| *value == model) => {
-                self.model = model.to_owned();
-                self.done(request)
-            }
-            (Some("set_permission_mode"), _, Some(mode)) if mode != "bypassPermissions" => {
-                self.mode = mode.to_owned();
-                self.answer(request, json!({"mode": mode}))
-            }
-            _ => self.initialized(request),
         }
     }
 
@@ -171,14 +115,11 @@ impl StandIn {
         let (text, answered) = user_message(message)?;
         // The version the SDK at its locked version bundles, which names the message a turn takes up in its `init`,
         // as the daemon requires to open the message's turn, and the message it answers in its result.
-        let model = MODELS.iter().find(|(value, ..)| *value == self.model).map_or(self.model.as_str(), |model| model.3);
         self.write(json!({
             "type": "system",
             "subtype": "init",
             "claude_code_version": "2.1.332",
             "session_id": SESSION,
-            "model": model,
-            "permissionMode": self.mode,
             "user_message_uuids": [answered],
         }))?;
         match text.as_str() {

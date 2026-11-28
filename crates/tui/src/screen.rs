@@ -1,6 +1,6 @@
 //! The screen: a thread, or a view that takes its place, as the list of the daemon's threads does, which ctrl+t
 //! shows, what has changed in the thread's folder, which ctrl+o shows, the thread's terminal, which ctrl+] shows, and
-//! what the thread may run on, which ctrl+p shows.
+//! the chooser of what the thread runs on, which ctrl+p shows.
 //!
 //! A thread shows as a bar, a row under it of what its agent runs on and its limits, its conversation, and a message
 //! box. The screen decides which shows, and keeps what the connection follows: a thread opened once stays followed, so
@@ -9,7 +9,7 @@
 
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
-use crate::chooser::{Chooser, Chose, pick_said};
+use crate::chooser::{self, Chooser, Chose};
 use crate::conversation::{Conversation, Key};
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
@@ -21,7 +21,7 @@ use crate::page;
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, NewWorktree, Offer, Part, Reply, SendId, Setting, Thread, ThreadEvent, ThreadId,
+    ClientMessage, DaemonMessage, NewWorktree, Reply, Selection, SendId, Setting, Thread, ThreadEvent, ThreadId,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -98,8 +98,9 @@ pub fn build(
         .child(&choice.view)
         .child(&message_box);
     let list = List::new(app, home.clone());
-    let (changes, chooser) = (Changes::new(app), Chooser::new(app));
+    let changes = Changes::new(app);
     let terminal = TerminalPage::new(app);
+    let chooser = Chooser::new(app);
     app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view);
     let mut following = HashSet::new();
     let shown = match start {
@@ -121,6 +122,7 @@ pub fn build(
         opening: VecDeque::new(),
         wanted: None,
         drafts: HashMap::new(),
+        chosen: HashMap::new(),
         notes: Vec::new(),
         kept: Vec::new(),
         first_agent: None,
@@ -183,7 +185,6 @@ pub fn build(
                     {
                         screen.empty_box();
                     }
-                    screen.draw_chooser(app);
                     screen.refresh(app);
                 }
                 DaemonMessage::Event { thread, event } => {
@@ -227,6 +228,11 @@ pub fn build(
                     screen.draw_over(app);
                 }
                 DaemonMessage::Terminal { .. } => {}
+                DaemonMessage::Models { thread, models } => {
+                    if screen.over == Some(Over::Chooser) && screen.shown_id() == Some(*thread) {
+                        screen.chooser.listed(app, models.clone());
+                    }
+                }
             }
         }
     });
@@ -328,7 +334,7 @@ enum Over {
     Changes,
     /// The terminal of the thread shown, which has ctrl+c too while its shell runs.
     Terminal,
-    /// What the thread shown may run on.
+    /// What the thread shown is to run on.
     Chooser,
 }
 
@@ -561,6 +567,9 @@ struct Screen {
     wanted: Option<ThreadId>,
     /// What was typed in the message box of each thread followed and not shown, and not sent.
     drafts: HashMap<ThreadId, Draft>,
+    /// What the user chose in the chooser for each thread to run on, which goes to the daemon with the thread's next
+    /// message, as the thread runs on it from then.
+    chosen: HashMap<ThreadId, Selection>,
     /// What the page shown says, under the bar, of what is in its box, besides why each message back in it is: what
     /// was put in it, or why nothing was sent. They stay until a message is sent from it.
     notes: Vec<String>,
@@ -572,7 +581,6 @@ struct Screen {
     list: List,
     changes: Changes,
     terminal: TerminalPage,
-    /// What the thread shown may run on, which shows in place of the page while the user chooses.
     chooser: Chooser,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
@@ -675,17 +683,16 @@ const AGES_EVERY: Duration = Duration::from_secs(30);
 /// identifier is, shows where the row has room for it.
 const SETTING_MOST: usize = 24;
 
-/// What the session row says, in `room` columns: on its left the model, the mode, and what became of the user's last
-/// choice of each, if anything is still to say of it, `picks`, and on its right the limits, as much as fits of what
-/// `said` says of them, in one order at every width, so that a narrower row never shows what a wider one did not:
-/// first the limits `said` has give way before the model, down to the first of those it keeps; then the model; then
-/// the mode; then the picks; and then the rest of those kept, one by one.
-fn session<'a>(app: &App, [model, mode, picks]: [&str; 3], said: &'a Said, room: usize) -> (String, Option<&'a Form>) {
-    let joined = |parts: &[&str]| parts.iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" · ");
-    let lefts = [joined(&[model, mode, picks]), joined(&[mode, picks]), picks.to_owned(), String::new()];
+/// What the session row says, in `room` columns: on its left the `model` and the `mode`, and on its right the limits,
+/// as much as fits of what `said` says of them, in one order at every width, so that a narrower row never shows what a
+/// wider one did not: first the limits `said` has give way before the model, down to the first of those it keeps;
+/// then the model; then the mode; and then the rest of those kept, one by one.
+fn session<'a>(app: &App, model: &str, mode: &str, said: &'a Said, room: usize) -> (String, Option<&'a Form>) {
+    let both = [model, mode].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+    let lefts = [both.as_str(), mode, ""];
     let (kept, rest) = said.kept.split_first().map_or((None, &[][..]), |(kept, rest)| (Some(kept), rest));
-    let candidates = said.fuller.iter().map(|form| (lefts[0].as_str(), Some(form)));
-    let candidates = candidates.chain(lefts.iter().map(|left| (left.as_str(), kept)));
+    let candidates = said.fuller.iter().map(|form| (lefts[0], Some(form)));
+    let candidates = candidates.chain(lefts.iter().map(|left| (*left, kept)));
     let mut candidates = candidates.chain(rest.iter().map(|form| ("", Some(form))));
     let fits = |(left, form): &(&str, Option<&Form>)| {
         let right = form.map_or(0, |form| form.columns(app));
@@ -724,8 +731,8 @@ fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) ->
 impl Screen {
     /// Acts on `key` before the message box sees it, and says whether it did: in the view that shows in the page's
     /// place, if one does, and else ctrl+t, which shows the list there, ctrl+o, which shows what changed in the
-    /// thread's folder there, ctrl+], which shows the thread's terminal there, ctrl+p, which shows there what a
-    /// thread the daemon has may run on, a new thread's worktree choice, and the conversation's keys.
+    /// thread's folder there, ctrl+], which shows the thread's terminal there, a new thread's worktree choice, and the
+    /// conversation's keys.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
@@ -745,16 +752,6 @@ impl Screen {
             }
             return true;
         }
-        if key.matches("ctrl+p") {
-            if let Some(thread) = self.shown_id() {
-                // The daemon asks the agent each time.
-                if self.reachable() {
-                    (self.send)(ClientMessage::Choices { thread });
-                }
-                self.cover(app, Over::Chooser);
-            }
-            return true;
-        }
         if key.matches("ctrl+r") {
             self.take_kept(app);
             return true;
@@ -768,6 +765,10 @@ impl Screen {
         }
         if key.matches("ctrl+]") {
             self.show_terminal(app);
+            return true;
+        }
+        if key.matches("ctrl+p") {
+            self.show_chooser(app);
             return true;
         }
         let conversation = match &self.shown {
@@ -859,7 +860,7 @@ impl Screen {
             choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
             Some("ctrl+c quit"),
             views.then_some("ctrl+] terminal"),
-            matches!(self.shown, Shown::Thread(_)).then_some("ctrl+p settings"),
+            (views && self.selection().is_some()).then_some("ctrl+p settings"),
             (!naming).then_some("shift+enter new line"),
         ];
         let hints: Vec<&str> = hints.into_iter().flatten().collect();
@@ -905,16 +906,20 @@ impl Screen {
         let shown = |part: &Option<Setting>| {
             part.as_deref().map(|part| cut_end(app, &one_line(app, part), SETTING_MOST)).unwrap_or_default()
         };
-        let (model, mode) = (shown(&thread.settings.model), shown(&thread.settings.mode));
-        let picks = [Part::Model, Part::Mode].into_iter().filter_map(|part| thread.chosen.of(part));
-        let picks = picks.filter_map(|pick| {
-            let name = cut_end(app, &one_line(app, &pick.choice.name), SETTING_MOST);
-            pick_said(app, pick, &name, false)
-        });
-        let picks = picks.collect::<Vec<_>>().join(" · ");
+        // A thread whose agent takes the user's choice shows the choice, and the model the program says it runs on
+        // only where none is chosen.
+        let (model, mode) = match self.chosen.get(&thread.id).or(thread.selection.as_ref()) {
+            Some(Selection { model, mode, plan }) => {
+                let model = model.as_ref().and_then(|model| Setting::new(model.name.clone()));
+                let mode = chooser::mode_name(*mode);
+                let mode = if *plan { format!("{mode} · {}", chooser::PLAN) } else { mode.to_owned() };
+                (shown(&model.or_else(|| thread.settings.model.clone())), mode)
+            }
+            None => (shown(&thread.settings.model), shown(&thread.settings.mode)),
+        };
         let said = limits::said(&thread.limits, (self.now)(), &self.theme);
         // The row's margins.
-        let (left, right) = session(app, [&model, &mode, &picks], &said, width.saturating_sub(2));
+        let (left, right) = session(app, &model, &mode, &said, width.saturating_sub(2));
         Some((left, right.map(|form| form.0.clone()).unwrap_or_default()))
     }
 
@@ -1119,16 +1124,55 @@ impl Screen {
                 self.changes.view.visible(true);
                 self.draw_over(app);
             }
-            Over::Chooser => {
-                if let Shown::Thread(conversation) = &self.shown {
-                    self.chooser.show(app, conversation.borrow().thread(), self.disconnected.as_ref().map(down_word));
-                }
-            }
             Over::Terminal => {
                 self.terminal.view.visible(true);
                 self.draw_over(app);
             }
+            Over::Chooser => self.chooser.show(app, self.selection().unwrap_or_default()),
         }
+    }
+
+    /// Shows the chooser in the page's place, asking the daemon which models the agent offers, if the thread shown is
+    /// one the daemon has, its agent takes the user's choice of what it runs on, and the daemon can be asked.
+    fn show_chooser(&mut self, app: &App) {
+        if let Some(thread) = self.shown_id().filter(|_| self.reachable() && self.selection().is_some()) {
+            (self.send)(ClientMessage::Models { thread });
+            self.cover(app, Over::Chooser);
+        }
+    }
+
+    /// Acts on `key` while the chooser is shown, and says whether it did, as it does every key.
+    fn chooser_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        match self.chooser.key(app, key) {
+            Some(Chose::Took(selection)) => {
+                if let Some(thread) = self.shown_id() {
+                    self.chosen.insert(thread, selection);
+                }
+                self.reveal(app);
+            }
+            Some(Chose::Back) => self.reveal(app),
+            None => {}
+        }
+        true
+    }
+
+    /// What the thread shown is to run on, as the user chose it here, or else as the daemon holds it, if its agent
+    /// takes the user's choice.
+    fn selection(&self) -> Option<Selection> {
+        let Shown::Thread(conversation) = &self.shown else { return None };
+        let thread = conversation.borrow().thread().selection.clone()?;
+        Some(self.chosen.get(&conversation.borrow().thread().id).cloned().unwrap_or(thread))
+    }
+
+    /// The choice made here of what the thread `id` runs on that its copy does not hold, as the message the daemon
+    /// is told it by before the thread's next message.
+    fn unsent_choice(&self, id: ThreadId) -> Option<ClientMessage> {
+        let chosen = self.chosen.get(&id)?;
+        let held = match self.conversation_of(id) {
+            Some(conversation) => conversation.borrow().thread().selection.clone(),
+            None => self.followed.get(&id).and_then(|thread| thread.selection.clone()),
+        };
+        (held.as_ref() != Some(chosen)).then(|| ClientMessage::Select { thread: id, selection: chosen.clone() })
     }
 
     /// Shows the terminal of the thread shown in the page's place, or in the place of the view that shows there,
@@ -1175,11 +1219,6 @@ impl Screen {
         match self.over {
             Some(Over::List) => self.list.draw(app, down),
             Some(Over::Changes) => self.changes.draw(app, down, self.reachable()),
-            Some(Over::Chooser) => {
-                if let Shown::Thread(conversation) = &self.shown {
-                    self.chooser.draw(app, conversation.borrow().thread(), down);
-                }
-            }
             Some(Over::Terminal) => {
                 // Only while the daemon can be told, so that a new room it was not told is asked for once it can be.
                 if self.reachable()
@@ -1189,6 +1228,7 @@ impl Screen {
                 }
                 self.draw_terminal(app);
             }
+            Some(Over::Chooser) => self.chooser.draw(app),
             None => {}
         }
     }
@@ -1201,38 +1241,6 @@ impl Screen {
             let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
             self.terminal.draw(app, &folder, thread.state(), self.disconnected.as_ref().map(down_word));
         }
-    }
-
-    /// Draws the chooser again, if it shows, as the thread it shows has changed.
-    fn draw_chooser(&mut self, app: &App) {
-        if self.over == Some(Over::Chooser) {
-            self.draw_over(app);
-        }
-    }
-
-    /// Acts on `key` while the chooser shows, and says whether it did, as it does every key. A choice made goes to
-    /// the daemon, and the page shows again.
-    fn chooser_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        let Shown::Thread(conversation) = &self.shown else {
-            self.reveal(app);
-            return true;
-        };
-        let conversation = conversation.clone();
-        let chose = self.chooser.key(app, key, conversation.borrow().thread());
-        match chose {
-            Some(Chose::Back) => self.reveal(app),
-            Some(Chose::Choose { part, choice, confirmed }) => {
-                let thread = conversation.borrow().thread().id;
-                if self.reachable() && (self.send)(ClientMessage::Choose { thread, part, choice, confirmed }) {
-                    self.reveal(app);
-                } else {
-                    self.chooser.tell("Not changed, as the daemon could not be reached.".to_owned());
-                }
-            }
-            None => {}
-        }
-        self.draw_chooser(app);
-        true
     }
 
     /// Shows the page, in the place of the view that shows there if one does, with the conversation on it on screen.
@@ -1393,6 +1401,9 @@ impl Screen {
                     // Caught up, so what the thread does not hold it has yet to take, if ever: sent again, it is
                     // taken now, or, if the daemon is still to read it from a connection that ended, once, whichever
                     // comes first.
+                    if let Some(choice) = self.unsent_choice(id) {
+                        (self.send)(choice);
+                    }
                     for untaken in self.submitted.get_mut(&id).into_iter().flatten() {
                         if untaken.way == Way::Unsent {
                             let again = ClientMessage::Send {
@@ -1414,9 +1425,7 @@ impl Screen {
     }
 
     /// Puts `thread`, as the daemon sends it whole, in place of the screen's copy of it, shown or followed, which is
-    /// the one way a copy is replaced: what it holds settles what was handed to the daemon for it. The chooser, if it
-    /// shows the thread, shows what the thread holds now, and asks the daemon again what the agent offers if the
-    /// thread holds no offer, as one the daemon has loaded again does not.
+    /// the one way a copy is replaced: what it holds settles what was handed to the daemon for it.
     fn install(&mut self, app: &App, thread: Thread) {
         let id = thread.id;
         if self.held(id).is_none() {
@@ -1425,12 +1434,7 @@ impl Screen {
         self.settle(app, id, |send_id| thread.holds(send_id));
         match self.conversation_of(id) {
             Some(conversation) => {
-                let unasked = thread.offer == Offer::NotAsked;
                 conversation.borrow_mut().show(app, thread);
-                if self.over == Some(Over::Chooser) && self.shown_id() == Some(id) && unasked && self.reachable() {
-                    (self.send)(ClientMessage::Choices { thread: id });
-                }
-                self.draw_chooser(app);
                 self.refresh(app);
             }
             None => drop(self.followed.insert(id, thread)),
@@ -1564,6 +1568,9 @@ impl Screen {
             true => None,
             false => Some((SendId::new()?, rest.to_owned())),
         };
+        if let Some(choice) = self.unsent_choice(id) {
+            (self.send)(choice);
+        }
         let send = &mut self.send;
         let submitted = self.submitted.entry(id).or_default();
         for back in submitted.iter_mut().filter(|submitted| matches!(submitted.way, Way::Back(_))) {
@@ -1889,15 +1896,13 @@ mod tests {
     fn the_keys_drop_from_the_least_important_end_until_they_fit_the_terminal() {
         let (app, _) = asked();
         let mut shown = Vec::new();
-        for width in [139, 138, 116, 115, 98, 97, 80, 79, 66, 65, 49, 48, 36, 35, 19, 18] {
+        for width in [121, 120, 98, 97, 80, 79, 66, 65, 49, 48, 36, 35, 19, 18] {
             app.resize(width, 30);
             shown.push(keys(&settled(&app)).to_owned());
         }
 
         let expected = [
-            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · ctrl+] terminal · ctrl+p settings · shift+enter new line",
-            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · ctrl+] terminal · ctrl+p settings",
-            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · ctrl+] terminal · ctrl+p settings",
+            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · ctrl+] terminal · shift+enter new line",
             "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · ctrl+] terminal",
             "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · ctrl+] terminal",
             "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit",
@@ -2969,53 +2974,6 @@ mod tests {
             first_sent.iter().all(|first| !matches!(first, ClientMessage::Send { send_id, .. } if *send_id == typed))
         );
         assert!(!sent_again.contains("│ First") && !sent_again.contains("could not keep it"), "{sent_again}");
-    }
-
-    /// What may run the thread is chosen apart from its box: a model chosen while a message is back in the box leaves
-    /// the box as it was, the message still the one it came back as and said to be there, and what was typed after it
-    /// still new text; the chooser shows whole over the page, the note of the message back in the box nowhere on it,
-    /// and the note shows again with the page.
-    #[test]
-    fn a_choice_made_while_a_message_is_back_in_the_box_leaves_the_box_and_its_note_as_they_were() {
-        let said = "Not taken, as the daemon could not keep it: File too large (os error 27). It is in the box.";
-        let (app, sent) = screen();
-        app.type_text("Not kept");
-        app.press("enter");
-        let ClientMessage::Send { send_id, .. } = sent.borrow()[0] else { panic!("{:?}", sent.borrow()) };
-        let reason = "File too large (os error 27)".to_owned();
-        app.proxy().send(DaemonMessage::NotKept { thread: THREAD, send_id, reason }).unwrap();
-        settled(&app);
-        app.type_text("Typed meanwhile");
-        let choice = |id: &str| nullcode_protocol::Choosable {
-            id: id.to_owned(),
-            name: id.to_owned(),
-            description: String::new(),
-            said_as: None,
-        };
-        let offer = Offer::choices(vec![choice("one"), choice("two")], vec![choice("asks")], |_, _| false);
-        app.proxy().send(event(ThreadEvent::Offered { offer })).unwrap();
-        let back = settled(&app);
-        app.press("ctrl+p");
-        let chooser = settled(&app);
-        app.press("down");
-        app.press("enter");
-        let chosen = settled(&app);
-        let before = sent.borrow().len();
-        app.press("enter");
-
-        assert!(
-            in_order(&back, &["│ Not kept", "│ Typed meanwhile"]) && rows(&back).join(" ").contains(said),
-            "{back}"
-        );
-        assert!(chooser.contains("Model") && !rows(&chooser).join(" ").contains("It is in the box"), "{chooser}");
-        assert!(!chooser.contains("Not kept"), "{chooser}");
-        let choose =
-            ClientMessage::Choose { thread: THREAD, part: Part::Model, choice: "two".to_owned(), confirmed: false };
-        assert!(sent.borrow().contains(&choose), "{:?}", sent.borrow());
-        assert_eq!(rows(&chosen), rows(&back), "the page came back otherwise than it was");
-        let again = sent.borrow()[before..].to_vec();
-        assert_eq!(again[0], ClientMessage::Send { thread: THREAD, text: "Not kept".to_owned(), send_id });
-        assert_eq!(unnamed(&again[1..]), [message(THREAD, "Typed meanwhile")]);
     }
 
     /// A thread kept before starts were named carries no name of its start to be known by, so what the screen has
@@ -4282,8 +4240,8 @@ mod tests {
     }
 
     /// The clock that ages what the session row says of the limits paints nothing while nothing it shows can change:
-    /// on a page with no thread, under the list or the chooser, and on a row whose words do not age, or have not aged;
-    /// once they have, it says them again.
+    /// on a page with no thread, under the list, and on a row whose words do not age, or have not aged; once they
+    /// have, it says them again.
     #[test]
     fn the_clock_repaints_only_a_session_row_whose_words_have_aged() {
         let idle = |app: &TestApp, later: u64| {
@@ -4296,18 +4254,15 @@ mod tests {
         let new = starting(100, 10, Start::New { agent: None, folder: "/home/someone".to_owned() }).0;
         let (listed, _) = showing(100, 10, in_session(claude_settings(), two_windows()));
         listed.press("ctrl+t");
-        let (choosing, _) = showing(100, 10, in_session(claude_settings(), two_windows()));
-        choosing.press("ctrl+p");
         let unaging = showing(100, 10, in_session(claude_settings(), Limits::NoSource)).0;
         let unaged = showing(100, 10, in_session(claude_settings(), two_windows())).0;
         let aging = showing(100, 10, in_session(claude_settings(), two_windows())).0;
 
-        let painted =
-            [idle(&new, 3600), idle(&listed, 3600), idle(&choosing, 3600), idle(&unaging, 3600), idle(&unaged, 0)];
+        let painted = [idle(&new, 3600), idle(&listed, 3600), idle(&unaging, 3600), idle(&unaged, 0)];
         assert_eq!(
             painted,
-            [0, 0, 0, 0, 0],
-            "the page with no thread, the list, the chooser, a row that cannot age, and one not yet aged"
+            [0, 0, 0, 0],
+            "the page with no thread, the list, a row that cannot age, and one not yet aged"
         );
         assert!(idle(&aging, 3600) > 0, "a row whose words aged was not painted");
         set_now(EPOCH + 3600);

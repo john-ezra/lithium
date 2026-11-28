@@ -30,11 +30,13 @@
 //!
 //! A thread also says what its agent runs on, its [`Settings`], as the agent's provider says, which the thread keeps,
 //! and the user's [`Limits`] on the provider's account, as the provider last said during a turn, which the daemon
-//! keeps only while it runs, for every thread of that agent at once. A [`ClientMessage::Choices`] asks what the user
-//! may choose for it to run on instead, which the thread then holds as its [`Offer`]: the offer is the thread's, told
-//! to every client that follows it and carried in its snapshot, whichever client asked. A [`ClientMessage::Choose`]
-//! chooses one, which the thread holds as its [`Pick`] of that [`Part`] until the agent takes it, and after: what the
-//! thread runs on is still only what the provider says, and a pick says only what was asked and how that went.
+//! keeps only while it runs, for every thread of that agent at once.
+//!
+//! A thread whose agent takes the user's choice of what it runs on holds that choice, its [`Selection`]: a model, a
+//! [`RuntimeMode`], and whether it plans first. A client holds a choice the user makes until the user next sends a
+//! message, and sends it before that message as a [`ClientMessage::Select`], so that the message's turn, and each
+//! after it, runs on it. A [`ClientMessage::Models`] asks which models the thread's agent offers, which the daemon asks
+//! the agent's provider once and then holds, and answers with a [`DaemonMessage::Models`].
 //!
 //! A client names each message and each start it sends by a [`SendId`] of its own making, so that what it sends is
 //! safe to send again when it cannot tell whether the daemon took it, as when its connection drops just after it was
@@ -189,25 +191,12 @@ pub enum ClientMessage {
     /// shows a thread it follows again. The daemon answers only with a [`ThreadEvent::HeadChanged`], once Git has
     /// said, if Git says otherwise than before.
     Look { thread: ThreadId },
-    /// Asks what the user may choose for the thread's agent to run on. The daemon answers only with
-    /// [`ThreadEvent::Offered`], told to every client that follows the thread, as the offer is the thread's: at once,
-    /// that it is asking, unless the thread holds choices already, and then what the agent offers, once it has said.
-    /// Between turns the agent is asked at once, and while a turn runs, or the agent holds a message it has yet to
-    /// take up, once that turn ends. Nothing else asks, so a thread offers nothing until a client asks.
-    Choices { thread: ThreadId },
-    /// Chooses `choice`, by its [`Choosable::id`], for the `part` of what the thread's agent runs on, if the thread's
-    /// [`Offer`] holds it, and one that [skips permission checks](Offered::skips_checks) only if `confirmed`, which
-    /// says the user confirmed it by a second, deliberate step. It is then the thread's [`Pick`] of that part, which
-    /// waits until the agent takes it: between turns at once, where the agent's program runs, and while a turn runs,
-    /// or the agent holds a message it has yet to take up, once that turn ends, so that a choice never changes a turn
-    /// that runs; or else as the agent's next program starts. Any other choice changes nothing.
-    Choose {
-        thread: ThreadId,
-        part: Part,
-        choice: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        confirmed: bool,
-    },
+    /// Makes `selection` what the thread's agent runs on from its next turn, if the agent takes such a choice, as
+    /// [`ThreadEvent::Selected`] tells. A turn that runs goes on as it began.
+    Select { thread: ThreadId, selection: Selection },
+    /// Asks which models the user may choose for the agent of `thread`. The daemon answers with a
+    /// [`DaemonMessage::Models`], once its provider has said, or at once if it said before.
+    Models { thread: ThreadId },
     /// Asks what differs in the repository of the folder of `thread` from the commit the folder was at when the
     /// thread started, or, for a thread with no record of that, from the commit it is at now. The daemon reads it
     /// from Git now, with a Git that can start no program, so that nothing of the user's or the repository's runs for
@@ -242,15 +231,6 @@ pub enum ClientMessage {
     /// Says the room this connection has for the terminal of `thread` that it follows is now `size`, which the
     /// terminal is resized to if it takes this connection's room, and else once it does.
     ResizeTerminal { thread: ThreadId, size: TerminalSize },
-}
-
-/// A part of what a thread's agent runs on that the user may choose.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Part {
-    Model,
-    /// The permission mode.
-    Mode,
 }
 
 /// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.
@@ -308,6 +288,11 @@ pub enum DaemonMessage {
     /// A thread that started, or whose summary changed, which replaces any summary of it the client's list holds.
     Listed {
         thread: ThreadSummary,
+    },
+    /// The models the user may choose for the agent of `thread`, as a [`ClientMessage::Models`] asked.
+    Models {
+        thread: ThreadId,
+        models: ModelList,
     },
     /// What differs in the repository of the folder of `thread`, as the [`ClientMessage::Diff`] numbered `request`
     /// asked.
@@ -484,16 +469,9 @@ pub enum ThreadEvent {
     LimitsChanged {
         limits: Limits,
     },
-    /// The daemon now holds `offer` of what the user may choose for the thread's agent to run on, which every client
-    /// that follows the thread is told. It is the agent's program's to say, so the daemon keeps it only while it runs,
-    /// and it is never recorded.
-    Offered {
-        offer: Offer,
-    },
-    /// The user's choice of the `part` now stands as `pick` says, in place of any before it.
-    Picked {
-        part: Part,
-        pick: Pick,
+    /// The user chose `selection` for the thread's agent to run on, which its turns run on from the next.
+    Selected {
+        selection: Selection,
     },
 }
 
@@ -535,133 +513,76 @@ pub struct Thread {
     /// Whether a terminal runs for the thread, on the daemon's machine. It runs as long as its shell does, which no
     /// daemon that stops leaves running, so a thread the daemon has just come back with has none.
     pub terminal: bool,
-    /// What the thread's agent runs on, as [`Settings`] says, which the thread keeps: after the daemon restarts, what
-    /// the next program will start on, which is what the thread last ran on, but for a mode that skipped permission
-    /// checks, which has lapsed.
+    /// What the thread's agent runs on, as its provider last said, which the thread keeps: after the daemon restarts,
+    /// what it last ran on until the provider says otherwise.
     pub settings: Settings,
     /// The user's limits on the agent's provider's account, which the daemon does not keep: after it restarts, they
     /// are not yet known until a turn on the same agent hears of them.
     pub limits: Limits,
-    /// What the user may choose for the agent to run on, as the agent last offered, which the daemon does not keep
-    /// once it stops.
-    pub offer: Offer,
-    /// What the user last chose of each part, and how it stands.
-    pub chosen: Chosen,
+    /// What the user chose for the agent to run on, which the thread keeps, for an agent that takes such a choice:
+    /// none for one that does not.
+    #[serde(default)]
+    pub selection: Option<Selection>,
 }
 
-/// What the user may choose for a thread's agent to run on.
+/// What the user chose for a thread's agent to run on. A new thread runs on the provider's own model in
+/// [`RuntimeMode::FullAccess`], not planning first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Offer {
-    /// No client has asked since the daemon started.
+pub struct Selection {
+    /// The model, or none for the one the provider's program runs on unless told otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Model>,
+    #[serde(default)]
+    pub mode: RuntimeMode,
+    /// Whether the agent plans before it acts, whatever `mode` says, which then holds again once it no longer plans.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan: bool,
+}
+
+/// What the agent may do without asking the user, the same four for every provider, each of which its agent puts
+/// in the provider's own terms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeMode {
+    /// Asks before commands and file changes.
+    ApprovalRequired,
+    /// Makes file changes without asking, and asks before anything else.
+    AutoAcceptEdits,
+    /// The provider approves routine actions, where it can, and asks before the rest.
+    Auto,
+    /// Runs commands and makes changes without asking.
     #[default]
-    NotAsked,
-    /// The daemon is asking the agent, which has not offered anything since the daemon started.
-    Asking,
-    /// The models and the permission modes the agent offers, each in the order its provider gives them, all of them,
-    /// under the provider's own names.
-    Choices { models: Vec<Offered>, modes: Vec<Offered> },
-    /// The agent offers nothing to choose now, for this reason, in words for the user.
-    Unavailable { reason: String },
+    FullAccess,
 }
 
-impl Offer {
-    /// The offer of `models` and `modes`, each said to skip the permission checks where `skips` says so of it.
-    pub fn choices(models: Vec<Choosable>, modes: Vec<Choosable>, skips: impl Fn(Part, &str) -> bool) -> Self {
-        let offered = |part, choices: Vec<Choosable>| {
-            choices.into_iter().map(|choice| Offered { skips_checks: skips(part, &choice.id), choice }).collect()
-        };
-        Offer::Choices { models: offered(Part::Model, models), modes: offered(Part::Mode, modes) }
-    }
-
-    /// The choice of the `part` whose id is `id`, if the offer holds one.
-    pub fn find(&self, part: Part, id: &str) -> Option<&Offered> {
-        let Offer::Choices { models, modes } = self else { return None };
-        let choices = match part {
-            Part::Model => models,
-            Part::Mode => modes,
-        };
-        choices.iter().find(|offered| offered.choice.id == id)
-    }
+impl RuntimeMode {
+    pub const ALL: [RuntimeMode; 4] = [Self::ApprovalRequired, Self::AutoAcceptEdits, Self::Auto, Self::FullAccess];
 }
 
-/// A choice as the agent offers it.
+/// A model the user may choose, as the agent's provider lists it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Offered {
-    #[serde(flatten)]
-    pub choice: Choosable,
-    /// Whether, in force, it lets the agent do anything without asking the user, as a mode that skips every
-    /// permission check does: it is chosen only by a second, deliberate step, and it lasts only as long as the program
-    /// that took it, which nothing but such a choice starts in it. The daemon says it of a choice from what it knows of
-    /// the provider's choices, and says it nowhere else.
-    pub skips_checks: bool,
-}
-
-/// A model or a permission mode the user may choose, as the agent's provider offers it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Choosable {
+pub struct Model {
     /// As the provider's program names it, by which it is chosen.
     pub id: String,
     /// In the provider's words for the user.
     pub name: String,
     /// What it is, in the provider's words, or nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
-    /// What the thread's [`Settings`] say of the part while this is in force, where that is known.
-    pub said_as: Option<String>,
 }
 
-/// What the user last chose of each part of what the thread's agent runs on.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Chosen {
-    pub model: Option<Pick>,
-    pub mode: Option<Pick>,
-}
-
-impl Chosen {
-    pub fn of(&self, part: Part) -> Option<&Pick> {
-        match part {
-            Part::Model => self.model.as_ref(),
-            Part::Mode => self.mode.as_ref(),
-        }
-    }
-
-    fn set(&mut self, part: Part, pick: Pick) {
-        match part {
-            Part::Model => self.model = Some(pick),
-            Part::Mode => self.mode = Some(pick),
-        }
-    }
-}
-
-/// The user's choice of a part of what the thread's agent runs on, and how it stands.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Pick {
-    pub choice: Choosable,
-    pub stands: Stands,
-}
-
-/// How the user's choice stands. What the agent runs on is still only what its [`Settings`] say.
+/// The models the user may choose for an agent, as its provider lists them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum Stands {
-    /// It has yet to be taken, which it is from the next turn: the agent's program has yet to say it runs on it.
-    Waiting,
-    /// The agent's program took it, and has said what it runs on since.
-    Taken,
-    /// The agent's program refused it, for this reason, in Null Code's words, which pass on nothing the program said
-    /// of why: what the thread runs on is as it was. So too where the program named another choice it put in force in
-    /// its place, which the thread then runs on, and which, never having been in force, never lapses.
-    Refused { reason: String },
-    /// It [skips permission checks](Offered::skips_checks), and the program that took it, or would have, has
-    /// stopped, or the daemon has, so it holds no more: the next program starts on what the thread ran on before it.
-    Lapsed,
+pub enum ModelList {
+    /// In the order the provider gives them.
+    Listed { models: Vec<Model> },
+    /// None can be listed now, for this reason, in words for the user.
+    Unavailable { reason: String },
 }
 
-/// What a thread's agent runs on, as the provider's own program that runs its next turn last said, which is never what
-/// Null Code asked it to run on: each part is there only once a program has said it, and of a part a program started
-/// on a [`Pick`] of, only once that program says it, the pick saying meanwhile what it is to run on. Where no program
-/// runs, it is what the next will start on, where the thread knows it: what the thread last ran on, and nothing of a
-/// part a pick waits for.
+/// What a thread's agent runs on, as its provider's own program last said, which is never what Null Code asked it to
+/// run on: each part is there only once the program has said it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "SettingsSaid")]
 pub struct Settings {
@@ -986,6 +907,9 @@ pub enum ItemKind {
     /// replies to every question, when it completes holding the replies, or until its turn ends without them, when it
     /// fails.
     Question,
+    /// What the daemon tells the user of the turn, in its own words, such as that the agent runs in another mode than
+    /// the one chosen. It joins the conversation complete.
+    Notice,
 }
 
 impl ItemKind {
@@ -1010,8 +934,7 @@ impl Thread {
             terminal: false,
             settings: Settings::default(),
             limits: Limits::NotYetKnown,
-            offer: Offer::NotAsked,
-            chosen: Chosen::default(),
+            selection: None,
         }
     }
 
@@ -1056,8 +979,7 @@ impl Thread {
             ThreadEvent::Terminal { running } => self.terminal = *running,
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
             ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
-            ThreadEvent::Offered { offer } => self.offer = offer.clone(),
-            ThreadEvent::Picked { part, pick } => self.chosen.set(*part, pick.clone()),
+            ThreadEvent::Selected { selection } => self.selection = Some(selection.clone()),
             ThreadEvent::ItemStarted { item, kind, text } => {
                 self.items.push(Item {
                     id: *item,

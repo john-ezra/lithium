@@ -454,15 +454,15 @@ mod tests {
         assert_eq!(rows(&shown), ["terminal · ~/project idle · ctrl+] thread", "$ ls", "notes.txt src", "$"]);
     }
 
-    /// Every key but ctrl+] goes to the terminal's programs, as the emulator encodes it, ctrl+c, esc, ctrl+t, ctrl+o,
-    /// and ctrl+p too, which on the thread's page quit, interrupt, and show the list, the changes, and what the thread
-    /// may run on; and what the terminal replies to what its programs ask goes as a reply.
+    /// Every key but ctrl+] goes to the terminal's programs, as the emulator encodes it, ctrl+c, esc, ctrl+t, and
+    /// ctrl+o too, which on the thread's page quit, interrupt, and show the list and the changes; and what the
+    /// terminal replies to what its programs ask goes as a reply.
     #[test]
     fn every_key_but_ctrl_close_bracket_goes_to_the_terminal_and_its_replies_go_as_replies() {
         let (app, sent) = opened(100, 30);
 
         app.type_text("ls");
-        for key in ["enter", "ctrl+c", "esc", "ctrl+t", "ctrl+o", "ctrl+p", "tab"] {
+        for key in ["enter", "ctrl+c", "esc", "ctrl+t", "ctrl+o", "tab"] {
             app.press(key);
         }
         output(&app, b"\x1b[6n");
@@ -470,16 +470,13 @@ mod tests {
         settled(&app);
         settled(&app);
 
-        let expected: Vec<(Vec<u8>, bool)> =
-            [&b"l"[..], b"s", b"\r", b"\x03", b"\x1b", b"\x14", b"\x0f", b"\x10", b"\t"]
-                .into_iter()
-                .map(|bytes| (bytes.to_vec(), false))
-                .chain([(b"\x1b[3;3R".to_vec(), true)])
-                .collect();
+        let expected: Vec<(Vec<u8>, bool)> = [&b"l"[..], b"s", b"\r", b"\x03", b"\x1b", b"\x14", b"\x0f", b"\t"]
+            .into_iter()
+            .map(|bytes| (bytes.to_vec(), false))
+            .chain([(b"\x1b[3;3R".to_vec(), true)])
+            .collect();
         assert_eq!(typed(&sent), expected);
         assert!(!app.is_quitting(), "ctrl+c in the terminal quit");
-        let asked = sent.borrow().iter().any(|message| matches!(message, ClientMessage::Choices { .. }));
-        assert!(!asked, "ctrl+p in the terminal asked what the thread may run on");
     }
 
     /// Ctrl+] from what changed in the thread's folder shows the thread's terminal in its place, asking the daemon for

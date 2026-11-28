@@ -339,6 +339,12 @@ impl Conversation {
                 column.add(&quote(app, theme.muted, &words));
                 Body::Note(words)
             }
+            // Words of Null Code's own, warning of the turn.
+            ItemKind::Notice => {
+                let words = Text::new(app, "").fg(theme.warning);
+                column.add(&quote(app, theme.warning, &words));
+                Body::Note(words)
+            }
             ItemKind::Failure => {
                 let failure = Text::new(app, "").fg(theme.error);
                 column.add(&quote(app, theme.error, &failure));
@@ -1162,8 +1168,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Terminal { .. }
         | ThreadEvent::SettingsChanged { .. }
         | ThreadEvent::LimitsChanged { .. }
-        | ThreadEvent::Offered { .. }
-        | ThreadEvent::Picked { .. } => None,
+        | ThreadEvent::Selected { .. } => None,
     }
 }
 
@@ -1655,7 +1660,7 @@ mod tests {
             app.press(key);
         }
 
-        assert_eq!(keys(&frame), "ctrl+t threads · ctrl+c quit · ctrl+p settings · shift+enter new line");
+        assert_eq!(keys(&frame), "ctrl+t threads · ctrl+c quit · shift+enter new line");
         assert_eq!(panel(&frame).first(), Some(&format!("? {WRITE}")), "the request no longer shows:\n{frame}");
         assert!(!panel(&frame).iter().any(|row| row.contains("ctrl+")), "the panel offers the keys:\n{frame}");
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());

@@ -4,18 +4,23 @@
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
 //!
-//! A thread is deleted from the list only once the user confirms it, as [`crate::confirm`] asks.
+//! A thread is deleted from the list only once the user confirms it, by a key that is never text, pressed once the
+//! confirmation has been on screen, unchanged and whole, for [`ARM_AFTER`], as a request's answer keys are. All of a
+//! confirmation is one value, made as it is asked for and dropped as it ends, however it ends, so that nothing of one
+//! acts for another, or for none.
 
-use crate::confirm::{Answer, Confirmation};
+use crate::conversation::ARM_AFTER;
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
 use nullcode_protocol::{Head, ThreadId, ThreadState, ThreadSummary};
-use opentui::input::KeyEvent;
+use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
 /// What the user chose in the list.
 #[derive(Debug, PartialEq, Eq)]
@@ -40,9 +45,8 @@ pub struct List {
     /// What the list says under its threads until the next key, such as why the daemon would not open or delete a
     /// thread. It stays while the list is hidden, to show when it next shows.
     said: Option<Said>,
-    /// The deletion of the thread the user is asked to confirm, if one is, from the key that asks until a key ends it,
-    /// or the list hides, is listed again, or can no longer carry it out.
-    confirming: Option<Confirmation<ThreadId>>,
+    /// The deletion the user is asked to confirm, if one is.
+    confirming: Option<Confirmation>,
     /// The threads whose deletion the daemon has yet to answer.
     deleting: HashMap<ThreadId, Deletion>,
     notice: Text,
@@ -78,6 +82,22 @@ struct Said {
     text: String,
     /// Whether it says why something was not done, rather than that it was.
     refusing: bool,
+}
+
+/// A deletion of `thread` the user is asked to confirm, from the key that asks until a key ends it, or the list
+/// hides, is listed again, or can no longer carry it out.
+struct Confirmation {
+    thread: ThreadId,
+    /// The confirmation as it shows whole, while it does.
+    showing: Option<Showing>,
+}
+
+/// What a confirmation shows whole, and whether it has shown so, unchanged, for [`ARM_AFTER`], which the timer
+/// started as it came to show so says. Made afresh whenever what shows changes, so that the timer of what showed
+/// before, which holds only a weak hold on it, reaches nothing.
+struct Showing {
+    lines: Vec<String>,
+    armed: Rc<Cell<bool>>,
 }
 
 /// What a confirmation says of a deletion under the line that names the thread.
@@ -346,27 +366,44 @@ impl List {
             } else if self.whole(app, thread.id).is_none() {
                 self.tell(TOO_SMALL.to_owned());
             } else {
-                self.confirming = Some(Confirmation::new(thread.id));
+                self.confirming = Some(Confirmation { thread: thread.id, showing: None });
             }
         }
         None
     }
 
-    /// Acts on `key` while a deletion asks to be confirmed. Ctrl+Y, which is never text, confirms it, once it acts.
-    /// Any other key keeps the thread, and does nothing else, as does Ctrl+Y pressed before then.
+    /// Acts on `key` while a deletion asks to be confirmed. Ctrl+Y, which is never text, confirms it, once it has been
+    /// on screen whole, unchanged, for [`ARM_AFTER`]. Any other key keeps the thread, and does nothing else, as does
+    /// Ctrl+Y pressed before then, so that one held down from then finds nothing to confirm. A key held down, where
+    /// the terminal says so, is pressed once.
     fn confirm(&mut self, key: &KeyEvent) -> Option<Chosen> {
-        let answer = self.confirming.as_ref()?.answer(key, "ctrl+y")?;
-        let thread = self.confirming.take()?.of;
-        match answer {
-            Answer::Confirmed => Some(Chosen::Delete(thread)),
-            Answer::Early => {
+        if key.kind == KeyEventKind::Repeat {
+            return None;
+        }
+        let confirmation = self.confirming.take()?;
+        let armed = confirmation.showing.is_some_and(|showing| showing.armed.get());
+        match () {
+            () if !key.matches("ctrl+y") => None,
+            () if armed => Some(Chosen::Delete(confirmation.thread)),
+            () => {
                 let early = "Kept: ctrl+y deletes only once the question has shown for half a second, and names \
                              itself then.";
                 self.said = Some(Said { text: early.to_owned(), refusing: false });
                 None
             }
-            Answer::Kept => None,
         }
+    }
+
+    /// Has the confirming key act once `showing` has shown for [`ARM_AFTER`], if it is still what shows, and the keys
+    /// then say so.
+    fn arm(&self, app: &App, showing: &Showing) {
+        let (armed, keys): (Weak<Cell<bool>>, Text) = (Rc::downgrade(&showing.armed), self.keys.clone());
+        app.set_timeout(ARM_AFTER, move |cx| {
+            if let Some(armed) = armed.upgrade() {
+                armed.set(true);
+                keys.set_text(fitted(cx.app(), CONFIRM_KEYS, usize::from(cx.app().size().0)));
+            }
+        });
     }
 
     /// The list's threads, in the order of its rows.
@@ -403,7 +440,7 @@ impl List {
     fn notice_rows(&self, app: &App) -> usize {
         let (width, height) = app.size();
         let lines = match (&self.confirming, &self.said) {
-            (Some(confirming), _) => self.confirmation(app, confirming.of).map_or(0, |lines| lines.len()),
+            (Some(confirming), _) => self.confirmation(app, confirming.thread).map_or(0, |lines| lines.len()),
             (None, Some(said)) => wrapped(app, &said.text, inside(width)).len(),
             (None, None) => 0,
         };
@@ -525,22 +562,23 @@ impl List {
     }
 
     /// Draws the notice, what the list says or the confirmation of a deletion, and the keys under it. A confirmation
-    /// the thread is gone from, that cannot reach the daemon, whose thread the daemon has yet to list on the connection
-    /// the link is on, or that no longer shows whole, ends saying why.
+    /// whose showing has changed, or begun, shows anew, its key acting after [`ARM_AFTER`] again. One the thread is
+    /// gone from, that cannot reach the daemon, whose thread the daemon has yet to list on the connection the link is
+    /// on, or that no longer shows whole, ends saying why.
     fn draw_notice(&mut self, app: &App, down: bool) {
         let width = app.size().0;
         let ended = match &self.confirming {
             Some(_) if down => Some("Not deleted, as the daemon could not be reached."),
             Some(_) if !self.listed => Some("Not deleted, as the daemon had yet to list its threads again."),
-            Some(confirming) if !self.threads.contains_key(&confirming.of) => Some("That thread has been deleted."),
-            Some(confirming) if self.whole(app, confirming.of).is_none() => Some(TOO_SMALL),
+            Some(confirming) if !self.threads.contains_key(&confirming.thread) => Some("That thread has been deleted."),
+            Some(confirming) if self.whole(app, confirming.thread).is_none() => Some(TOO_SMALL),
             _ => None,
         };
         if let Some(ended) = ended {
             self.confirming = None;
             self.tell(ended.to_owned());
         }
-        let whole = self.confirming.as_ref().and_then(|confirming| self.whole(app, confirming.of));
+        let whole = self.confirming.as_ref().and_then(|confirming| self.whole(app, confirming.thread));
         let Some(lines) = whole else {
             let (said, refusing) = self.said.as_ref().map_or(("", true), |said| (said.text.as_str(), said.refusing));
             let said = wrapped_within(app, said, inside(width), self.notice_rows(app));
@@ -553,7 +591,13 @@ impl List {
         self.notice.fg(self.theme.warning).visible(true);
         self.notice.set_text(lines.join("\n"));
         let confirming = self.confirming.as_mut().expect("a confirmation is asked");
-        let armed = confirming.show(app, lines, &self.keys, CONFIRM_KEYS);
+        if confirming.showing.as_ref().map(|showing| &showing.lines) != Some(&lines) {
+            let showing = Showing { lines, armed: Rc::default() };
+            self.arm(app, &showing);
+            self.confirming.as_mut().expect("a confirmation is asked").showing = Some(showing);
+        }
+        let armed = self.confirming.as_ref().and_then(|confirming| confirming.showing.as_ref());
+        let armed = armed.is_some_and(|showing| showing.armed.get());
         // Until the key acts its row is kept, so that nothing moves as it comes.
         self.keys.set_text(if armed { keys } else { " ".to_owned() });
     }
@@ -591,14 +635,11 @@ fn rows(threads: &HashMap<ThreadId, ThreadSummary>) -> Vec<Row<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::ARM_AFTER;
     use crate::testing::rows;
     use crate::testing::*;
     use nullcode_protocol::{ClientMessage, DaemonMessage, Head};
-    use opentui::input::KeyEventKind;
     use opentui::testing::TestApp;
     use std::cell::RefCell;
-    use std::rc::Rc;
     use std::time::Duration;
 
     /// The list shows each folder, from home as `~`, above its threads, newest first, each with where it stands, what
