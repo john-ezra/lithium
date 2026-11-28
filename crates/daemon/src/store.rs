@@ -813,12 +813,14 @@ pub(crate) mod tests {
             delegated_from: None,
             renamed: None,
             place: Default::default(),
+            pull_requests: Vec::new(),
             items: vec![
                 Item {
                     id: ItemId(0),
                     kind: ItemKind::UserMessage,
                     text: "Hi".to_owned(),
                     attachments: Vec::new(),
+                    input: None,
                     state: ItemState::Complete,
                     request: None,
                     questions: None,
@@ -829,6 +831,7 @@ pub(crate) mod tests {
                     kind: ItemKind::AssistantText,
                     text: "Hello there.".to_owned(),
                     attachments: Vec::new(),
+                    input: None,
                     state: ItemState::Complete,
                     request: None,
                     questions: None,

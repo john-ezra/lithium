@@ -81,12 +81,14 @@ pub(crate) fn earlier() -> Thread {
         delegated_from: None,
         renamed: None,
         place: Default::default(),
+        pull_requests: Vec::new(),
         items: vec![
             Item {
                 id: ItemId(0),
                 kind: ItemKind::UserMessage,
                 text: "Earlier question".to_owned(),
                 attachments: Vec::new(),
+                input: None,
                 state: ItemState::Complete,
                 request: None,
                 questions: None,
@@ -97,6 +99,7 @@ pub(crate) fn earlier() -> Thread {
                 kind: ItemKind::AssistantText,
                 text: "Earlier answer".to_owned(),
                 attachments: Vec::new(),
+                input: None,
                 state: ItemState::Complete,
                 request: None,
                 questions: None,

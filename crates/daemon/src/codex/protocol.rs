@@ -1047,6 +1047,10 @@ pub enum ThreadItem {
         id: String,
         server: String,
         tool: String,
+        /// Read as a value, since an item is read by way of its kind's tag, which a raw value cannot be; its object's
+        /// fields come in the order of their names.
+        #[serde(default)]
+        arguments: Option<serde_json::Value>,
         status: ToolStatus,
         #[serde(default)]
         result: Option<McpResult>,
@@ -1809,6 +1813,7 @@ mod tests {
                 id: "item".to_owned(),
                 server: "docs".to_owned(),
                 tool: "search".to_owned(),
+                arguments: Some(json!({"q": "rust"})),
                 status: *status,
                 result: Some(McpResult { content: vec![json!({"type": "text", "text": "Found"})] }),
                 error: Some(TurnError { message: "Failed".to_owned() }),

@@ -129,6 +129,7 @@ mod diff;
 mod frame;
 mod git;
 mod hex;
+mod input;
 mod local;
 mod log;
 pub mod machines;
@@ -141,6 +142,7 @@ pub use choice::{ModelOption, OptionValue, Options, Remembered};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
 pub use git::{ChangedFile, GitAct, GitAction, GitDone, GitStatus};
+pub use input::Input;
 pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
 pub use log::log_panics_by_place_only;
 pub use send_id::SendId;
@@ -153,7 +155,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 31;
+pub const PROTOCOL_VERSION: u32 = 33;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -773,6 +775,11 @@ pub enum ThreadEvent {
         item: ItemId,
         attachment: Attachment,
     },
+    /// The [`ItemKind::ToolCall`] `item` was asked to do what `input` says, in place of anything said of it before.
+    InputGiven {
+        item: ItemId,
+        input: Input,
+    },
     ItemCompleted {
         item: ItemId,
     },
@@ -886,6 +893,16 @@ pub enum ThreadEvent {
         at: u64,
     },
     Unarchived,
+    /// The pull request `link` names was linked to the thread.
+    PullRequestLinked {
+        link: PullRequestLink,
+    },
+    /// The pull request `number` of `repository` on `host` is linked to the thread no longer.
+    PullRequestUnlinked {
+        host: String,
+        repository: String,
+        number: u64,
+    },
 }
 
 /// A task a thread's agent delegated to another thread, its child, as the delegating thread holds it.
@@ -1019,6 +1036,37 @@ pub struct Thread {
     /// Where the user keeps the thread among its project's.
     #[serde(default, skip_serializing_if = "Place::is_active")]
     pub place: Place,
+    /// The pull requests linked to the thread, in the order they were linked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<PullRequestLink>,
+}
+
+/// A pull request linked to a thread, as T3 Code links one: named by its host and its repository, as `owner/name`,
+/// both in lowercase, and its number, with its address on the host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestLink {
+    pub host: String,
+    pub repository: String,
+    pub number: u64,
+    pub url: String,
+    pub source: LinkSource,
+}
+
+impl PullRequestLink {
+    /// Whether this names the pull request `number` of `repository` on `host`.
+    pub fn names(&self, host: &str, repository: &str, number: u64) -> bool {
+        self.number == number && self.host == host && self.repository == repository
+    }
+}
+
+/// How a pull request came to be linked to a thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkSource {
+    /// It was opened from the thread, by a Git action or by its agent.
+    Created,
+    /// The thread's agent linked it.
+    Agent,
 }
 
 /// What the user chose for a thread's agent to run on. A thread that holds none runs on the provider's own model in
@@ -1320,6 +1368,10 @@ pub struct Item {
     pub text: String,
     /// In the order they were added.
     pub attachments: Vec<Attachment>,
+    /// What a [`ItemKind::ToolCall`] was asked to do, whole, once its agent has said; nothing for any other kind, and
+    /// nothing for a call kept before calls' inputs were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Input>,
     pub state: ItemState,
     /// What a [`ItemKind::PermissionRequest`] asks beyond its text, and how the user answered; nothing for any other
     /// kind.
@@ -1436,8 +1488,8 @@ pub enum ItemKind {
     AssistantText,
     /// The agent's reasoning on the way to its reply, in Markdown.
     Thinking,
-    /// A tool the agent ran: its name and a one-line summary of its input. What the tool returned comes as the
-    /// item's attachments, which for a call that failed say why.
+    /// A tool the agent ran: its name and a one-line summary of its input. The whole input comes as [`Item::input`],
+    /// and what the tool returned as the item's attachments, which for a call that failed say why.
     ToolCall,
     /// Why the turn ended in failure, in words for the user. The thread takes messages again after it.
     Failure,
@@ -1491,6 +1543,7 @@ impl Thread {
             delegated_from: None,
             renamed: None,
             place: Place::default(),
+            pull_requests: Vec::new(),
         }
     }
 
@@ -1520,6 +1573,14 @@ impl Thread {
             ThreadEvent::Unsettled => self.place.settled = None,
             ThreadEvent::Archived { at } => self.place.archived = Some(*at),
             ThreadEvent::Unarchived => self.place.archived = None,
+            ThreadEvent::PullRequestLinked { link } => {
+                if !self.pull_requests.iter().any(|held| held.names(&link.host, &link.repository, link.number)) {
+                    self.pull_requests.push(link.clone());
+                }
+            }
+            ThreadEvent::PullRequestUnlinked { host, repository, number } => {
+                self.pull_requests.retain(|held| !held.names(host, repository, *number));
+            }
             ThreadEvent::Woke { item, text } => {
                 self.running_turn = Some(*item);
                 self.items.push(Item {
@@ -1527,6 +1588,7 @@ impl Thread {
                     kind: ItemKind::Wake,
                     text: text.clone(),
                     attachments: Vec::new(),
+                    input: None,
                     state: ItemState::Complete,
                     request: None,
                     questions: None,
@@ -1571,6 +1633,7 @@ impl Thread {
                     kind: *kind,
                     text: text.clone(),
                     attachments: Vec::new(),
+                    input: None,
                     state: ItemState::Open,
                     request: None,
                     questions: None,
@@ -1583,6 +1646,7 @@ impl Thread {
                     kind: ItemKind::PermissionRequest,
                     text: text.clone(),
                     attachments: input.iter().cloned().collect(),
+                    input: None,
                     state: ItemState::Open,
                     request: Some(Request { call: *call, answer: None, takes: *takes }),
                     questions: None,
@@ -1597,6 +1661,11 @@ impl Thread {
             ThreadEvent::AttachmentAdded { item, attachment } => {
                 if let Some(item) = self.item_mut(*item) {
                     item.attachments.push(attachment.clone());
+                }
+            }
+            ThreadEvent::InputGiven { item, input } => {
+                if let Some(item) = self.item_mut(*item) {
+                    item.input = Some(input.clone());
                 }
             }
             ThreadEvent::ItemCompleted { item } => {
@@ -1623,6 +1692,7 @@ impl Thread {
                     kind: ItemKind::Question,
                     text: String::new(),
                     attachments: Vec::new(),
+                    input: None,
                     state: ItemState::Open,
                     request: None,
                     questions: Some(Questions { asked: questions.clone(), replies: Vec::new() }),
@@ -1651,6 +1721,7 @@ impl Thread {
             kind: ItemKind::UserMessage,
             text,
             attachments,
+            input: None,
             state: ItemState::Complete,
             request: None,
             questions: None,
