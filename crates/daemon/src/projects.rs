@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The version of the file's shape. A daemon refuses a file of another, which it would misread.
 const VERSION: u32 = 1;
@@ -84,7 +85,8 @@ impl Projects {
         for folder in folders {
             let had = held.projects.iter().chain(&made).find(|project| project.folder == folder).cloned();
             let project = had.unwrap_or_else(|| {
-                let project = Project { id: ProjectId(next), title: title_of(folder), folder: folder.to_owned() };
+                let (title, folder, added) = (title_of(folder), folder.to_owned(), Some(now()));
+                let project = Project { id: ProjectId(next), title, folder, added, active: None };
                 next += 1;
                 made.push(project.clone());
                 project
@@ -128,6 +130,18 @@ impl Projects {
         Ok(project)
     }
 
+    /// Takes it that the project `id` is at work now, as a thread of it started or the user sent a message to one,
+    /// which the file keeps for the list to order the projects by. A file that cannot keep it now keeps it with the
+    /// next change that it can.
+    pub(crate) fn touch(&self, id: ProjectId) {
+        let mut held = self.lock();
+        let Some(project) = held.projects.iter_mut().find(|project| project.id == id) else { return };
+        project.active = Some(now().max(project.active.unwrap_or(0)));
+        let project = project.clone();
+        let _ = self.write(&held);
+        let _ = self.list.send(ListChange::Project(project));
+    }
+
     /// Removes the project `id`, which the file then no longer holds. The error says, for the user, why not.
     pub(crate) fn remove(&self, id: ProjectId) -> Result<(), String> {
         let mut held = self.lock();
@@ -156,6 +170,11 @@ impl Projects {
     }
 }
 
+/// The time, in milliseconds since the Unix epoch, by the machine's clock.
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Why the daemon cannot act on the project `id`, which it does not have, in words for the user.
 pub(crate) fn no_such_project(id: ProjectId) -> String {
     format!("this daemon has no project {}", id.0)
@@ -178,4 +197,30 @@ pub(crate) fn home_of(folder: &str, worktree: Option<&Worktree>) -> String {
     let Some(home) = top.zip(below).map(|(top, below)| top.join(below)) else { return folder.to_owned() };
     let home = std::fs::canonicalize(&home).unwrap_or(home);
     home.into_os_string().into_string().unwrap_or_else(|_| folder.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::TestDirectory;
+    use tokio::sync::broadcast;
+
+    /// A file kept before projects had times loads with none, ordered as added at no known time, and a project at work
+    /// from then on has its time kept, in place of what the file held.
+    #[test]
+    fn a_file_kept_before_projects_had_times_loads_and_keeps_their_activity_from_then() {
+        let directory = TestDirectory::new();
+        let path = directory.beside("projects.json");
+        let earlier = r#"{"version":1,"next":3,"projects":[{"id":2,"title":"site","folder":"/srv/site"}]}"#;
+        std::fs::write(&path, earlier).unwrap();
+        let (list, _) = broadcast::channel(4);
+
+        let projects = Projects::open(path.clone(), list.clone()).unwrap();
+        let loaded = projects.get(ProjectId(2)).unwrap();
+        projects.touch(ProjectId(2));
+        let reopened = Projects::open(path, list).unwrap().get(ProjectId(2)).unwrap();
+
+        assert_eq!((loaded.title.as_str(), loaded.added, loaded.active), ("site", None, None));
+        assert!(reopened.active.is_some_and(|active| active > 0), "{reopened:?}");
+    }
 }

@@ -1084,27 +1084,13 @@ fn inside(width: u16) -> usize {
     usize::from(width).saturating_sub(2)
 }
 
-/// `projects` in the order the list shows them, as T3 Code orders its projects by their latest activity, which Null
-/// Code does not keep: by their newest thread of `threads`, newest first, and a project with none before them all,
-/// as one just added would be, the newest first; and by title where that leaves two even.
-pub fn projects_in_order<'a>(
-    projects: impl IntoIterator<Item = &'a Project>,
-    threads: impl IntoIterator<Item = &'a ThreadSummary>,
-) -> Vec<&'a Project> {
-    let mut newest: HashMap<ProjectId, u64> = HashMap::new();
-    for thread in threads {
-        let newest = newest.entry(thread.project).or_default();
-        *newest = (*newest).max(thread.id.0);
-    }
+/// `projects` in the order the list shows them, as T3 Code orders its projects: the one last at work first, one that
+/// has never been by when it was added, and by title where that leaves two even.
+pub fn projects_in_order<'a>(projects: impl IntoIterator<Item = &'a Project>) -> Vec<&'a Project> {
     let mut projects: Vec<&Project> = projects.into_iter().collect();
     projects.sort_by(|one, other| {
-        let by_threads = match (newest.get(&one.id), newest.get(&other.id)) {
-            (None, None) => other.id.cmp(&one.id),
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (Some(one), Some(other)) => other.cmp(one),
-        };
-        by_threads.then_with(|| one.title.cmp(&other.title))
+        let by_activity = other.activity().cmp(&one.activity());
+        by_activity.then_with(|| one.title.cmp(&other.title)).then_with(|| one.id.cmp(&other.id))
     });
     projects
 }
@@ -1125,7 +1111,7 @@ fn rows<'a>(projects: &'a HashMap<ProjectId, Project>, threads: &'a HashMap<Thre
         under.entry(thread.project).or_default().push(thread);
     }
     let mut rows = Vec::with_capacity(projects.len() + threads.len());
-    for project in projects_in_order(projects.values(), threads.values()) {
+    for project in projects_in_order(projects.values()) {
         rows.push(Row::Project(project));
         let mut threads = under.remove(&project.id).unwrap_or_default();
         threads.sort_unstable_by_key(|thread| std::cmp::Reverse(thread.id.0));
@@ -1145,7 +1131,8 @@ mod tests {
     use std::time::Duration;
 
     /// The list shows each project above its threads, newest first, each with where it stands, what it is about, and
-    /// its agent, the project with the newest thread first; and it follows each change the daemon tells, as it comes.
+    /// its agent, the project last at work first, and else by title; and it follows each change the daemon tells, as
+    /// it comes.
     #[test]
     fn the_list_shows_each_project_above_its_threads_and_follows_each_change_as_it_comes() {
         let (app, _) = listing(80, 24, threads());
@@ -1153,6 +1140,8 @@ mod tests {
         let listed_first = settled(&app);
         app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle))).unwrap();
         app.proxy().send(listed(summary(5, "/srv/site", "Plan the release", ThreadState::Asking))).unwrap();
+        let site = Project { active: Some(1), ..project("/srv/site") };
+        app.proxy().send(DaemonMessage::ProjectListed { project: site }).unwrap();
         let changed = settled(&app);
 
         let expected = [
@@ -1291,21 +1280,19 @@ mod tests {
         app.press("d");
         app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(1) }).unwrap();
         let before = settled(&app);
+        // From the project after it to its thread.
+        app.press("down");
         app.press("d");
         app.proxy().send(dropped()).unwrap();
         let disconnected = settled(&app);
         app.press("d");
         let pressed_disconnected = settled(&app);
 
-        let shown = ["site", "failed Deploy the site test", "project", "› working Fix the flaky test test"];
+        let shown = ["project", "› working Fix the flaky test test", "idle Earlier question test", "site"];
         assert_eq!(rows(&unlisted)[1..5], shown);
         assert!(!unlisted.contains("Delete “"), "{unlisted}");
         assert!(before.contains("That thread has been deleted."), "{before}");
-        // The thread was the last, so the cursor takes the one before.
-        assert!(
-            before.contains("› working  Fix the flaky test"),
-            "the cursor did not take the thread before:\n{before}"
-        );
+        assert!(before.contains("› site"), "the cursor did not take the row after:\n{before}");
         for frame in [&disconnected, &pressed_disconnected] {
             assert!(frame.contains("Not deleted, as the daemon could not be reached."), "{frame}");
             assert!(!frame.contains("Delete “"), "{frame}");

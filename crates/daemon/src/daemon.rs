@@ -362,6 +362,8 @@ impl Daemon {
         let thread = served.thread.clone();
         threads.insert(id, served);
         forget(&mut starting, send_id, under_way);
+        drop((threads, starting));
+        self.touch(project);
         Ok(thread)
     }
 
@@ -451,6 +453,13 @@ impl Daemon {
             Ok(found) => Ok(found[0].id),
             Err(error) => Err(format!("the daemon cannot keep a new project: {error}")),
         }
+    }
+
+    /// Takes it that the project `id` is at work now, as T3 Code counts a project's activity, which its record then
+    /// keeps, without waiting for the disk.
+    pub(crate) fn touch(&self, id: ProjectId) {
+        let projects = self.projects.clone();
+        drop(tokio::task::spawn_blocking(move || projects.touch(id)));
     }
 
     /// Adds the folder at `folder`, as the user typed it, as a project, as [`ClientMessage::AddProject`] says, or

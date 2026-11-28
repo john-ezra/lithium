@@ -536,6 +536,21 @@ pub struct Project {
     pub title: String,
     /// The absolute path, on the daemon's machine, of its folder, with every link resolved.
     pub folder: String,
+    /// When it was added, in milliseconds since the Unix epoch, if its record says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<u64>,
+    /// When it was last at work, as T3 Code counts a project's activity, in milliseconds since the Unix epoch: the
+    /// latest that a thread of it started or that the user sent a message to one, if either has happened since its
+    /// record began to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<u64>,
+}
+
+impl Project {
+    /// When it was last at work, or else when it was added, as T3 Code orders its projects by, if its record says.
+    pub fn activity(&self) -> Option<u64> {
+        self.active.or(self.added)
+    }
 }
 
 /// A project's number, which names it only within one daemon's state, and is never given to another there.

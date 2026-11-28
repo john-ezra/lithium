@@ -266,7 +266,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         .map(|state| ThreadSummary { state, title: text.clone(), ..snapshot.summary() });
     let agents = vec!["claude".to_owned(), "test".to_owned()];
     let choosing = vec!["claude".to_owned()];
-    let project = Project { id: ProjectId(3), title: text.clone(), folder: "/work/naïve".to_owned() };
+    let folder = "/work/naïve".to_owned();
+    let project = Project { id: ProjectId(3), title: text.clone(), folder, added: Some(1), active: Some(u64::MAX) };
     let projects = vec![project.clone()];
     let remembered = Remembered { model: selections.last().unwrap().model.clone(), options: BTreeMap::new() };
     let remembered = BTreeMap::from([(text.clone(), remembered)]);

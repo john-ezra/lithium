@@ -150,6 +150,10 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             if let (Ok(_), Some(selection)) = (&sent, &selection) {
                                 daemon.remember(&thread.runs_on().0, selection);
                             }
+                            // What the user writes is what T3 Code counts as a project's activity.
+                            if sent.is_ok() {
+                                daemon.touch(thread.project());
+                            }
                             sent
                         });
                         let Some(Err(reason)) = sent else {

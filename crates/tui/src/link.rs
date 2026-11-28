@@ -34,9 +34,12 @@ pub struct Link {
     writer: OwnedWriteHalf,
     /// The machine whose daemon the connection is linked to, by the name this one knows it by, if it is linked.
     on: Option<String>,
-    /// The daemon's answer to the list asked for before the link was carried, which the app is handed first, as the
-    /// daemon lists once on a connection.
-    listed: Option<DaemonMessage>,
+    /// What the daemon sent before the link was carried that answered no question the link asked then: the list,
+    /// if it was asked for, which the daemon gives once on a connection, and each change to it since. The app is handed
+    /// them first, in order.
+    held: Vec<DaemonMessage>,
+    /// Whether the list was asked for before the link was carried.
+    listed: bool,
 }
 
 /// The link to the daemon is down, for `reason`, in words for the user: its connection ended, or the latest try to
@@ -240,53 +243,67 @@ impl Link {
                 hello.protocol
             ))));
         }
-        Ok(Self { lines: reader.lines(), received: 1, writer, on: None, listed: None })
+        Ok(Self { lines: reader.lines(), received: 1, writer, on: None, held: Vec::new(), listed: false })
     }
 
     /// Follows the daemon's thread `thread`, and returns it as it stands. The error says, for the user, why there is
-    /// none. It is the first message the link sends, so its answer is the first that comes.
+    /// none.
     pub async fn open(&mut self, thread: ThreadId) -> io::Result<Thread> {
-        match self.ask_first(ClientMessage::Open { thread }).await? {
+        match self
+            .ask_daemon(ClientMessage::Open { thread }, |answer| matches!(answer, DaemonMessage::Opened { .. }))
+            .await?
+        {
             DaemonMessage::Opened { thread } => Ok(thread),
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon did not answer")),
+            _ => unreachable!("only an opened thread answers"),
         }
     }
 
     /// The daemon's projects and its threads, as it lists them, each change to which then comes on the link, and
-    /// which the app is handed whole once the link is carried. It is the first message the link sends.
+    /// which the app is handed whole once the link is carried.
     pub async fn list(&mut self) -> io::Result<(Vec<Project>, Vec<ThreadSummary>)> {
-        let listed = self.ask_first(ClientMessage::List).await?;
-        let DaemonMessage::List { projects, threads, .. } = &listed else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon did not answer"));
-        };
+        let listed =
+            self.ask_daemon(ClientMessage::List, |answer| matches!(answer, DaemonMessage::List { .. })).await?;
+        let DaemonMessage::List { projects, threads, .. } = &listed else { unreachable!("only a list answers") };
         let listed_now = (projects.clone(), threads.clone());
-        self.listed = Some(listed);
+        self.held.push(listed);
+        self.listed = true;
         Ok(listed_now)
     }
 
     /// Whether the daemon has listed its projects and threads on the connection, which it does once.
     pub fn listed(&self) -> bool {
-        self.listed.is_some()
+        self.listed
     }
 
     /// The project of `folder`, which the daemon adds if it has none, making the folder if it is not there. The
-    /// error says, for the user, why there is none. It is the first message the link sends.
+    /// error says, for the user, why there is none.
     pub async fn add_project(&mut self, folder: &str) -> io::Result<Project> {
-        match self.ask_first(ClientMessage::AddProject { folder: folder.to_owned() }).await? {
+        let asked = ClientMessage::AddProject { folder: folder.to_owned() };
+        match self.ask_daemon(asked, |answer| matches!(answer, DaemonMessage::Project { .. })).await? {
             DaemonMessage::Project { project } => Ok(project),
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon did not answer")),
+            _ => unreachable!("only a project answers"),
         }
     }
 
-    /// Sends `message`, the first the link sends, and returns the daemon's answer, which is the first that comes. The
-    /// error says, for the user, why there is none, a refusal among them.
-    async fn ask_first(&mut self, message: ClientMessage) -> io::Result<DaemonMessage> {
+    /// Sends `message`, before the link is carried, and returns the daemon's answer, the first message that
+    /// `answers`, holding for the app each that comes before it, as a change to the list does once it is asked for.
+    /// The error says, for the user, why there is none, a refusal among them, which answers whatever is asked.
+    async fn ask_daemon(
+        &mut self,
+        message: ClientMessage,
+        answers: impl Fn(&DaemonMessage) -> bool,
+    ) -> io::Result<DaemonMessage> {
         self.writer.write_all(&encode(&message)).await?;
-        let line = next_line(&mut self.lines).await?;
-        self.received += 1;
-        match decode(&line).map_err(|error| unreadable(self.received, error))? {
-            DaemonMessage::Refused { reason } => Err(io::Error::other(format!("the daemon refused: {reason}"))),
-            answer => Ok(answer),
+        loop {
+            let line = next_line(&mut self.lines).await?;
+            self.received += 1;
+            match decode(&line).map_err(|error| unreadable(self.received, error))? {
+                DaemonMessage::Refused { reason } => {
+                    return Err(io::Error::other(format!("the daemon refused: {reason}")));
+                }
+                answer if answers(&answer) => return Ok(answer),
+                unasked => self.held.push(unasked),
+            }
         }
     }
 
@@ -299,9 +316,9 @@ impl Link {
     /// over, so that a daemon that keeps dropping it is tried no more often than the longest wait allows. No timer
     /// runs while the link is up.
     pub fn carry(mut self, path: PathBuf, proxy: AppProxy) -> Outbox {
-        if let Some(listed) = self.listed.take() {
+        for held in std::mem::take(&mut self.held) {
             // Only an app that has ended refuses it, and then nothing is to be told.
-            let _ = proxy.send(listed);
+            let _ = proxy.send(held);
         }
         let (connection, queue) = mpsc::unbounded_channel();
         let outbox = Outbox(Arc::new(Mutex::new(connection)));

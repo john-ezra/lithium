@@ -22,7 +22,9 @@ mod worktree;
 
 use drafts::Drafts;
 use link::Link;
-use nullcode_protocol::{ClientMessage, ThreadId, local_socket_path, log_panics_by_place_only, state_directory};
+use nullcode_protocol::{
+    ClientMessage, ProjectId, ThreadId, ThreadSummary, local_socket_path, log_panics_by_place_only, state_directory,
+};
 use opentui::prelude::*;
 use screen::Start;
 use std::ffi::OsString;
@@ -37,8 +39,8 @@ usage: nullcode [--on <machine>] [--agent <name>] [<folder>]
 const ABOUT: &str = "\
 Shows a new thread on the agent the daemon knows as <name>, or on the daemon's first agent, in the project the daemon
 has had most recently at work, which starts with the first message sent to it, or, with no project, the list, to add
-one. Given <folder>, the thread is in the project of <folder>, which the daemon adds if it has none, making the folder
-if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, ctrl+t lists every project the
+one. Given <folder>, shows the oldest thread of the project of <folder>, or a new thread in it where it has none, the
+daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, ctrl+t lists every project the
 daemon has, with its threads, to open another, start one, or add, rename, or remove a project. With --on, all of it
 is on the daemon of <machine>, a machine this one pairs with, reached through this machine's daemon, and <folder> is
 a folder there, named by its absolute path.";
@@ -186,15 +188,20 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     };
     let start = match request {
         Request::Home { agent } => {
-            let (projects, threads) = runtime.block_on(link.list())?;
-            match list::projects_in_order(&projects, &threads).first() {
+            let (projects, _) = runtime.block_on(link.list())?;
+            match list::projects_in_order(&projects).first() {
                 Some(project) => Start::New { agent, folder: project.folder.clone() },
                 None => Start::Projects { agent },
             }
         }
-        // The daemon names the folder as it names a thread's, with every link in its path resolved.
         Request::Start { agent, folder } => {
-            Start::New { agent, folder: runtime.block_on(link.add_project(&folder))?.folder }
+            // The daemon names the folder as it names a thread's, with every link in its path resolved.
+            let project = runtime.block_on(link.add_project(&folder))?;
+            let (_, threads) = runtime.block_on(link.list())?;
+            match first_thread(&threads, project.id) {
+                Some(thread) => Start::Thread(Box::new(runtime.block_on(link.open(thread))?)),
+                None => Start::New { agent, folder: project.folder },
+            }
         }
         Request::Open(thread) => Start::Thread(Box::new(runtime.block_on(link.open(thread))?)),
     };
@@ -203,6 +210,14 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     show(&app, link, path, start, std::env::var("HOME").ok(), on);
     app.run()?;
     Ok(())
+}
+
+/// The thread of the project `project` that `nullcode <folder>` opens, as `t3 <path>` opens the first of the project's
+/// threads in T3 Code's index, which holds them least recently changed first: of the threads in `threads` that no
+/// thread delegated a task to, the oldest, as Null Code does not keep when a thread last changed.
+fn first_thread(threads: &[ThreadSummary], project: ProjectId) -> Option<ThreadId> {
+    let listed = threads.iter().filter(|thread| thread.project == project && thread.parent.is_none());
+    listed.map(|thread| thread.id).min_by_key(|id| id.0)
 }
 
 /// Fills `app` with the screen, showing `start`, and folders in `home` from a `~`, naming the machine `on` that the

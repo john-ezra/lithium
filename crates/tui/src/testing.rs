@@ -314,7 +314,7 @@ pub(crate) fn projects_of(threads: &[ThreadSummary]) -> Vec<Project> {
 /// The project of `folder`, titled by its last name.
 pub(crate) fn project(folder: &str) -> Project {
     let title = folder.rsplit('/').next().unwrap_or(folder).to_owned();
-    Project { id: project_of(folder), title, folder: folder.to_owned() }
+    Project { id: project_of(folder), title, folder: folder.to_owned(), added: None, active: None }
 }
 
 pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) -> ThreadSummary {
