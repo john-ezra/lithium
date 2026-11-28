@@ -16,7 +16,7 @@ use std::sync::Mutex;
 struct Held {
     /// By the agent's name.
     agents: BTreeMap<String, Remembered>,
-    /// The agent the user last sent a message on.
+    /// The agent of the last message the user sent with a choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last: Option<String>,
 }
@@ -51,7 +51,7 @@ impl Remembering {
         self.lock().agents.clone()
     }
 
-    /// The agent the user last sent a message on, if any is remembered.
+    /// The agent of the last message the user sent with a choice, if any is remembered.
     pub(crate) fn last(&self) -> Option<String> {
         self.lock().last.clone()
     }

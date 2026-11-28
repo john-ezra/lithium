@@ -36,7 +36,8 @@ use std::rc::{Rc, Weak};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Chosen {
     Open(ThreadId),
-    /// A new thread on `agent`, or on the daemon's first agent, in `folder`, as the thread chosen has.
+    /// A new thread in `folder`, the project's of the row chosen, carrying `agent`, the page's behind the list, if it has
+    /// one yet.
     New {
         agent: Option<String>,
         folder: String,
@@ -295,16 +296,6 @@ pub struct Here<'a> {
     pub project: Option<ProjectId>,
 }
 
-/// The word for `thread`'s state, as its row shows it, and its color: done once it has finished unseen, and failed
-/// only until its failure is seen, as T3 Code's rows show them.
-fn row_word(thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
-    match thread.state {
-        ThreadState::Idle if thread.unseen => ("done", theme.success),
-        ThreadState::Failed if !thread.unseen => state_word(ThreadState::Idle, theme),
-        state => state_word(state, theme),
-    }
-}
-
 /// The word for `state`, as the list and a thread's bar both show it, and its color.
 pub fn state_word(state: ThreadState, theme: &Theme) -> (&'static str, Color) {
     match state {
@@ -552,6 +543,20 @@ impl List {
         own || self.children(id).any(|child| self.asks(child.id, besides))
     }
 
+    /// The word for `thread`'s state, as its row shows it, and as the search shows it, and its color: deleting while
+    /// its deletion awaits the daemon; asking while it or a thread under it asks; done once it has finished unseen; and
+    /// failed only until its failure is seen, as T3 Code's rows show them.
+    pub fn row_word(&self, thread: &ThreadSummary) -> (&'static str, Color) {
+        let theme = &self.theme;
+        match thread.state {
+            _ if self.deleting.contains_key(&thread.id) => ("deleting", theme.muted),
+            _ if self.asks(thread.id, None) => state_word(ThreadState::Asking, theme),
+            ThreadState::Idle if thread.unseen => ("done", theme.success),
+            ThreadState::Failed if !thread.unseen => state_word(ThreadState::Idle, theme),
+            state => state_word(state, theme),
+        }
+    }
+
     /// How many threads a task of `id` was delegated to still run.
     fn running_children(&self, id: ThreadId) -> usize {
         let runs = |child: &&ThreadSummary| matches!(child.state, ThreadState::Working | ThreadState::Asking);
@@ -753,7 +758,8 @@ impl List {
     }
 
     /// Acts on `key`, and says what the user chose by it, if anything. `here` is where the page the screen shows is,
-    /// for a new thread when the list has no row to take it from, and for a relative path to start from.
+    /// for the agent a new thread carries, its folder when the list has no row to take it from, and a relative path to
+    /// start from.
     pub fn key(&mut self, app: &App, key: &KeyEvent, here: Here) -> Option<Chosen> {
         let room = self.room(app);
         if self.confirming.is_some() {
@@ -817,10 +823,11 @@ impl List {
             Some(Spot::Thread(id)) if key.matches("u") && !runs(self.threads.get(&id)?.state) => {
                 Some(Chosen::MarkUnread(id))
             }
+            // As T3 Code carries into a new thread what the page shown runs on, not what the thread marked does.
             Some(Spot::Thread(id)) if key.matches("n") => {
                 let thread = self.threads.get(&id)?;
                 let folder = self.projects.get(&thread.project).map_or(&thread.folder, |project| &project.folder);
-                Some(new(Some(&thread.agent), folder))
+                Some(new(here.agent, folder))
             }
             Some(Spot::Project(id)) if key.matches("enter") || key.matches("n") => {
                 Some(new(here.agent, &self.projects.get(&id)?.folder))
@@ -1198,11 +1205,7 @@ impl List {
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
                 Row::Thread(thread) => {
-                    let (word, color) = match self.deleting.contains_key(&thread.id) {
-                        true => ("deleting", theme.muted),
-                        false if self.asks(thread.id, None) => state_word(ThreadState::Asking, theme),
-                        false => row_word(thread, theme),
-                    };
+                    let (word, color) = self.row_word(thread);
                     let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
                     // Each shows whole beside the least of the title, or not at all, and the agent only where the

@@ -186,7 +186,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 45;
+pub const PROTOCOL_VERSION: u32 = 46;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1571,6 +1571,11 @@ pub struct Settings {
     /// has moved its session into another mode by itself. It goes with `mode`, and is not there without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_mode: Option<RuntimeMode>,
+    /// Whether `mode` is the agent's planning before it acts, as [`Selection::plan`] chooses, where the agent can
+    /// tell, as where the program has moved its session into planning by itself. It goes with `mode`, and is not
+    /// there without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan: bool,
 }
 
 /// [`Settings`] as a line gives them, before each is known to say anything.
@@ -1580,13 +1585,15 @@ struct SettingsSaid {
     mode: Option<String>,
     #[serde(default)]
     runtime_mode: Option<RuntimeMode>,
+    #[serde(default)]
+    plan: bool,
 }
 
 impl From<SettingsSaid> for Settings {
-    fn from(SettingsSaid { model, mode, runtime_mode }: SettingsSaid) -> Self {
+    fn from(SettingsSaid { model, mode, runtime_mode, plan }: SettingsSaid) -> Self {
         let mode = mode.and_then(Setting::new);
-        let runtime_mode = runtime_mode.filter(|_| mode.is_some());
-        Self { model: model.and_then(Setting::new), mode, runtime_mode }
+        let (runtime_mode, plan) = (runtime_mode.filter(|_| mode.is_some()), plan && mode.is_some());
+        Self { model: model.and_then(Setting::new), mode, runtime_mode, plan }
     }
 }
 
