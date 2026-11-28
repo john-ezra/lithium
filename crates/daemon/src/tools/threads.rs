@@ -6,12 +6,10 @@ use super::Caller;
 use super::arguments::{count, flag, invalid, item, needed, number, one_of, text, thread, timeout};
 use super::delegate::NEXT;
 use super::mcp::{Access, Calling, Failure, Tool};
-use crate::delegation::{self, mode_name};
+use crate::delegation;
 use crate::thread::Thread;
-use nullcode_protocol::runs::{Run, RunStatus, item_status, item_type};
-use nullcode_protocol::{
-    Attachment, Head, Item, ItemId, ItemKind, ProjectId, Question, Task, Thread as Snapshot, ThreadId,
-};
+use nullcode_protocol::runs::{Run, RunStatus, is_message, item_status, item_type};
+use nullcode_protocol::{Attachment, Item, ItemId, ItemKind, ProjectId, Question, Task, Thread as Snapshot, ThreadId};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
@@ -177,7 +175,7 @@ fn list(caller: Caller, arguments: Map<String, Value>) -> Calling {
             .threads()
             .iter()
             .rev()
-            .filter_map(|thread| thread.read(listed))
+            .filter_map(|thread| thread.read(Snapshot::listed))
             .filter(|listed| project.is_none_or(|project| listed["projectId"] == project.0))
             .filter(|listed| subagents || listed["parentThreadId"].is_null())
             .filter(|listed| statuses.is_empty() || statuses.iter().any(|status| listed["status"] == *status))
@@ -196,33 +194,6 @@ fn list(caller: Caller, arguments: Map<String, Value>) -> Calling {
             "nextCursor": (end < total).then_some(end),
             "total": total,
         }))
-    })
-}
-
-/// `thread` as a list of threads gives it.
-fn listed(thread: &Snapshot) -> Value {
-    let runs = thread.runs();
-    let mut said = shared(thread);
-    said["latestRunId"] = json!(runs.last().map(|run| run.id.0));
-    said
-}
-
-/// What a list and a read both say of `thread`.
-fn shared(thread: &Snapshot) -> Value {
-    let selection = thread.selection.as_ref();
-    let model = selection.and_then(|selection| selection.model.as_ref()).map(|model| model.id.as_str());
-    json!({
-        "threadId": thread.id.0,
-        "projectId": thread.project.0,
-        "title": thread.title(),
-        "status": thread.status().map_or("idle", RunStatus::name),
-        "providerInstanceId": thread.agent,
-        "model": model.or(thread.settings.model.as_deref()),
-        "runtimeMode": selection.map(|selection| mode_name(selection.mode)),
-        "interactionMode": selection.map(|selection| if selection.plan { "plan" } else { "default" }),
-        "parentThreadId": thread.delegated_from.as_ref().map(|from| from.thread.0),
-        "relationshipToParent": thread.delegated_from.as_ref().map(|_| "subagent"),
-        "itemCount": thread.items.len(),
     })
 }
 
@@ -276,8 +247,7 @@ fn delivered_by(parent: &Thread, child: ThreadId) -> Option<Task> {
 fn read_page(thread: &Snapshot, page: &Page) -> Result<(Value, Option<ItemId>), Failure> {
     let runs = thread.runs();
     let run_of = |at: usize| runs.iter().find(|run| run.items.contains(&at)).map(|run| run.id.0);
-    let shown =
-        |item: &Item| !page.messages_only || matches!(item.kind, ItemKind::UserMessage | ItemKind::AssistantText);
+    let shown = |item: &Item| !page.messages_only || is_message(item.kind);
     let positions: Vec<usize> = (0..thread.items.len()).filter(|&at| shown(&thread.items[at])).collect();
     let newest_first = page.before.is_some() || page.after.is_none();
     let (chosen, earlier, later): (Vec<usize>, bool, bool) = match page.item {
@@ -300,18 +270,6 @@ fn read_page(thread: &Snapshot, page: &Page) -> Result<(Value, Option<ItemId>), 
             (newer.into_iter().take(page.limit).collect(), earlier, more)
         }
     };
-    let latest = runs.last();
-    let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
-    let mut detail = shared(thread);
-    detail["latestRunId"] = json!(latest.map(|run| run.id.0));
-    detail["activeRunId"] = json!(active.map(|run| run.id.0));
-    detail["branch"] = json!(match &thread.head {
-        Some(Head::Branch(branch)) => Some(branch),
-        _ => None,
-    });
-    detail["worktreePath"] = json!(thread.worktree.then_some(&thread.folder));
-    detail["runCount"] = json!(runs.len());
-    detail["pendingRequestCount"] = json!(thread.pending_requests());
     let recent: Vec<Value> = runs
         .iter()
         .rev()
@@ -320,7 +278,7 @@ fn read_page(thread: &Snapshot, page: &Page) -> Result<(Value, Option<ItemId>), 
             json!({"runId": run.id.0, "ordinal": run.ordinal, "status": run.status.name(), "providerInstanceId": thread.agent})
         })
         .collect();
-    let envelope = json!({"thread": detail, "recentRuns": recent});
+    let envelope = json!({"thread": thread.detail(), "recentRuns": recent});
     let budget = READ_BUDGET.saturating_sub(envelope.to_string().len()).max(READ_BUDGET / 2);
     let offset = if page.item.is_some() { page.text_offset } else { 0 };
     let entry = |at: usize, chars: usize| timeline_item(&thread.items[at], at, run_of(at), offset, chars);
@@ -370,12 +328,11 @@ fn timeline_item(item: &Item, position: usize, run: Option<u64>, offset: usize, 
     let end = offset.saturating_add(chars).min(length);
     let shown: String = whole.chars().skip(offset).take(end.saturating_sub(offset)).collect();
     let truncated = end < length;
-    let message = matches!(item.kind, ItemKind::UserMessage | ItemKind::AssistantText);
     json!({
         "position": position,
         "itemId": item.id.0,
         "runId": run,
-        "messageId": message.then_some(item.id.0),
+        "messageId": is_message(item.kind).then_some(item.id.0),
         "type": item_type(item.kind),
         "status": item_status(item),
         "text": shown,
@@ -457,7 +414,7 @@ fn wait(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let deadline = tokio::time::Instant::now() + timeout;
         let evaluate = |thread: &Snapshot| {
             let status = standing(thread, run);
-            let done = ended(status) && (!settling || delegation::settled(thread));
+            let done = ended(status) && (!settling || thread.settled());
             let result = (settling && done).then(|| thread.runs().into_iter().rfind(|run| run.status.ended()));
             (status, done, result.flatten(), thread.pending_requests())
         };

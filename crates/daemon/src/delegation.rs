@@ -212,7 +212,7 @@ async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32
     let (status, text) = 'followed: loop {
         let Some((mut snapshot, mut events)) = child.subscribe() else { break deleted() };
         loop {
-            if settled(&snapshot) {
+            if snapshot.settled() {
                 break 'followed result(&snapshot, requested.as_deref());
             }
             match events.recv().await {
@@ -229,13 +229,6 @@ async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32
 /// How a task ends whose child was deleted first.
 fn deleted() -> (TaskStatus, String) {
     (TaskStatus::Cancelled, "The child thread was deleted before its task ended.".to_owned())
-}
-
-/// Whether the child `thread` has settled: it runs no turn, no message waits, and every task it delegated has ended
-/// and been told of, so nothing more of the task is to come.
-pub(crate) fn settled(thread: &Snapshot) -> bool {
-    let told = |task: &Task| task.ended.is_some() && task.delivered.is_some();
-    thread.running_turn.is_none() && thread.waiting.is_empty() && thread.tasks.iter().all(told)
 }
 
 /// What the settled child `thread` came to, as its task's status and text for the parent's agent: its last reply,

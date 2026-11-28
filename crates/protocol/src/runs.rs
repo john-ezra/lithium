@@ -6,7 +6,8 @@
 //! A message the user sends into a running turn joins that turn as a message of its own, and a thread keeps no mark of
 //! which turn a message opened, so such a message is told as opening a run of its own, which ends where the turn does.
 
-use crate::{Item, ItemId, ItemKind, ItemState, Thread};
+use crate::{Head, Item, ItemId, ItemKind, ItemState, Task, Thread};
+use serde_json::{Value, json};
 
 /// Where a run stands, in T3 Code's words for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +107,56 @@ impl Thread {
     pub fn pending_requests(&self) -> usize {
         self.items.iter().filter(|item| item.kind.asks_the_user() && item.state == ItemState::Open).count()
     }
+
+    /// Whether the thread has settled: no turn runs, no message waits, and every task it delegated has ended and been
+    /// told of, so nothing more is to come of what it was asked.
+    pub fn settled(&self) -> bool {
+        let told = |task: &Task| task.ended.is_some() && task.delivered.is_some();
+        self.running_turn.is_none() && self.waiting.is_empty() && self.tasks.iter().all(told)
+    }
+
+    /// The thread as a list of threads gives it.
+    pub fn listed(&self) -> Value {
+        let selection = self.selection.as_ref();
+        let model = selection.and_then(|selection| selection.model.as_ref()).map(|model| model.id.as_str());
+        json!({
+            "threadId": self.id.0,
+            "projectId": self.project.0,
+            "title": self.title(),
+            "status": self.status().map_or("idle", RunStatus::name),
+            "providerInstanceId": self.agent,
+            "model": model.or(self.settings.model.as_deref()),
+            "runtimeMode": selection.map(|selection| selection.mode),
+            "interactionMode": selection.map(|selection| if selection.plan { "plan" } else { "default" }),
+            "parentThreadId": self.delegated_from.as_ref().map(|from| from.thread.0),
+            "relationshipToParent": self.delegated_from.as_ref().map(|_| "subagent"),
+            "itemCount": self.items.len(),
+            "latestRunId": self.runs().last().map(|run| run.id.0),
+        })
+    }
+
+    /// The thread as a read of it gives it: as a list does, and where its folder stands, its active run, how many
+    /// runs it has had, and how many requests wait for the user.
+    pub fn detail(&self) -> Value {
+        let runs = self.runs();
+        let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
+        let mut detail = self.listed();
+        detail["activeRunId"] = json!(active.map(|run| run.id.0));
+        detail["branch"] = json!(match &self.head {
+            Some(Head::Branch(branch)) => Some(branch),
+            _ => None,
+        });
+        detail["worktreePath"] = json!(self.worktree.then_some(&self.folder));
+        detail["runCount"] = json!(runs.len());
+        detail["pendingRequestCount"] = json!(self.pending_requests());
+        detail
+    }
+}
+
+/// Whether an item of `kind` is a message, as a read of a thread's messages gives them: the user's, the agent's
+/// replies, and the daemon's telling the agent of ended tasks.
+pub fn is_message(kind: ItemKind) -> bool {
+    matches!(kind, ItemKind::UserMessage | ItemKind::AssistantText | ItemKind::Wake)
 }
 
 /// The name T3 Code's thread tools give an item of `kind`.

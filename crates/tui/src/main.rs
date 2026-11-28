@@ -20,6 +20,7 @@ mod screen;
 mod terminal;
 #[cfg(test)]
 mod testing;
+mod thread_command;
 mod worktree;
 
 use drafts::Drafts;
@@ -49,7 +50,8 @@ a folder there, named by its absolute path.";
 
 /// Every way `nullcode` is run, then what each does.
 fn usage() -> String {
-    format!("{SYNOPSIS}\n{}\n\n{ABOUT}\n\n{}", machines::SYNOPSIS, machines::ABOUT)
+    let (machines, threads) = (machines::SYNOPSIS, thread_command::SYNOPSIS);
+    format!("{SYNOPSIS}\n{machines}\n{threads}\n\n{ABOUT}\n\n{}\n\n{}", machines::ABOUT, thread_command::ABOUT)
 }
 
 fn main() -> ExitCode {
@@ -58,6 +60,9 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1).peekable();
     if args.next_if(|first| first == "pair").is_some() {
         return pair(args);
+    }
+    if args.next_if(|first| first == "thread").is_some() {
+        return thread(args);
     }
     let (on, request) = match Request::from_args(args) {
         Ok(Some(request)) => request,
@@ -101,6 +106,35 @@ fn pair(args: impl Iterator<Item = OsString>) -> ExitCode {
         Err(error) => {
             eprintln!("{}", failure(&error));
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Carries out `nullcode thread` as the arguments after it say.
+fn thread(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let command = match thread_command::command(args) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("{}\n\n{}", failure(&error), usage());
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("{}", failure(&error));
+            return ExitCode::FAILURE;
+        }
+    };
+    let outcome = runtime.block_on(thread_command::run(command, &local_socket_path()));
+    if let Some(printed) = outcome.printed {
+        println!("{printed}");
+    }
+    match outcome.failed {
+        None => ExitCode::SUCCESS,
+        Some((code, why)) => {
+            eprintln!("{}", failure(&why));
+            ExitCode::from(code)
         }
     }
 }

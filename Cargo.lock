@@ -681,6 +681,7 @@ dependencies = [
  "nullcode-testing",
  "nullcoded",
  "opentui",
+ "serde_json",
  "tokio",
 ]
 
