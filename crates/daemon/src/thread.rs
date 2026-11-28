@@ -394,6 +394,17 @@ impl Thread {
     pub fn reply(&self, item: ItemId, question: u32, reply: Reply) {
         self.record.reply(item, question, reply);
     }
+
+    /// Records that the user has seen how the turn that `turn` opened ended, if it is the last turn to end and was not
+    /// seen already.
+    pub fn seen(&self, turn: ItemId) {
+        self.record.see(Some(turn));
+    }
+
+    /// Marks the thread unread, if a turn of it has ended, so that it is unseen until the user next sees it.
+    pub fn mark_unread(&self) {
+        self.record.see(None);
+    }
 }
 
 /// Answers each message that waits in `record`, oldest first, one turn at a time, and between them runs each turn
@@ -856,6 +867,16 @@ impl Record {
         }
     }
 
+    /// Records that the user has seen the end of the turn `turn` opened, or with `None` none, if a turn has ended,
+    /// `turn` is the last to, and the thread does not say so already.
+    fn see(&self, turn: Option<ItemId>) {
+        let mut state = self.lock();
+        let ended = state.thread.ended;
+        if ended.is_some() && turn.is_none_or(|turn| ended == Some(turn)) && turn != state.thread.seen {
+            Self::publish_locked(&mut state, ThreadEvent::Seen { turn });
+        }
+    }
+
     /// Hands `action` to the agent of the running turn, if one is listening.
     fn tell_agent(state: &State, action: FromUser) {
         if let Some(running) = &state.turn {
@@ -1137,6 +1158,7 @@ impl Record {
         if state.thread.state() != summary.state
             || state.thread.title() != summary.title
             || state.thread.head != summary.head
+            || state.thread.unseen() != summary.unseen
             || state.thread.place != summary.place
         {
             state.summary = state.thread.summary();
