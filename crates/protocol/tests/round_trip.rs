@@ -145,10 +145,14 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             send_id,
         });
     }
-    round_trip(&ClientMessage::Send { thread, text: text.clone(), send_id, selection: None });
+    round_trip(&ClientMessage::Send { thread, text: text.clone(), send_id, selection: None, steer: Some(item) });
     for selection in &selections {
-        round_trip(&ClientMessage::Send { thread, text: text.clone(), send_id, selection: Some(selection.clone()) });
+        let selection = Some(selection.clone());
+        round_trip(&ClientMessage::Send { thread, text: text.clone(), send_id, selection, steer: None });
     }
+    round_trip(&ClientMessage::SendNow { thread, item, turn: item });
+    round_trip(&ClientMessage::EditWaiting { thread, item, text: text.clone() });
+    round_trip(&ClientMessage::RemoveWaiting { thread, item });
     round_trip(&ClientMessage::Open { thread });
     round_trip(&ClientMessage::Interrupt { thread, turn: item });
     round_trip(&ClientMessage::Stop { thread });
@@ -256,6 +260,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::MessageWaiting { item, text: text.clone(), send_id: Some(send_id), selection: None },
         ThreadEvent::MessageWaiting { item, text: text.clone(), send_id: None, selection: Some(selections[0].clone()) },
         ThreadEvent::TurnStarted { message: item },
+        ThreadEvent::Steered { message: item },
+        ThreadEvent::WaitingEdited { item, text: text.clone() },
+        ThreadEvent::WaitingRemoved { item },
         ThreadEvent::Woke { item, text: text.clone() },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone() },
         ThreadEvent::TextAppended { item, text: text.clone() },

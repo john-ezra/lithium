@@ -228,14 +228,42 @@ impl Thread {
     /// thread's file has it, before anyone is told it waits: the error says, for the user, why the file could not take
     /// it, when nothing of it is in the thread, or ever comes to be. A thread deleted, or whose daemon is stopping,
     /// takes nothing, and says nothing of it here, as its clients are told of that otherwise. The message's turn runs
-    /// on `selection`, if the agent takes such a choice. Says whether the message is new to the thread.
-    pub fn send(&self, text: String, send_id: SendId, selection: Option<Selection>) -> Result<bool, String> {
-        let added = self.record.wait(text, send_id, selection)?;
-        if added {
-            // Fails only once the runtime is shutting down, which ends the thread's task.
-            let _ = self.waiting.send(());
+    /// on `selection`, if the agent takes such a choice, and, with `steer`, is sent into the turn that item opened, as
+    /// [`Self::send_now`] says. Says whether the message is new to the thread.
+    pub fn send(
+        &self,
+        text: String,
+        send_id: SendId,
+        selection: Option<Selection>,
+        steer: Option<ItemId>,
+    ) -> Result<bool, String> {
+        let Some(added) = self.record.wait(text, send_id, selection)? else { return Ok(false) };
+        // Fails only once the runtime is shutting down, which ends the thread's task.
+        let _ = self.waiting.send(());
+        if let Some(turn) = steer {
+            self.send_now(added, turn);
         }
-        Ok(added)
+        Ok(true)
+    }
+
+    /// Offers the user's waiting message `message` to the agent of the turn that the item `turn` opened, to take into
+    /// that turn, if the turn runs, its agent has taken up what opened it, and the user has not interrupted it, and
+    /// the message is not a command, which would replace the turn's task. A message the agent does not take, as one
+    /// that cannot steer leaves it, waits for a turn of its own.
+    pub fn send_now(&self, message: ItemId, turn: ItemId) {
+        self.record.offer(message, turn);
+    }
+
+    /// Puts `text` in place of the text of the user's waiting message `message`, if the agent has yet to be given it;
+    /// or, should the thread's file not take the change, changes nothing.
+    pub fn edit_waiting(&self, message: ItemId, text: String) {
+        self.record.change_waiting(message, ThreadEvent::WaitingEdited { item: message, text });
+    }
+
+    /// Takes the user's waiting message `message` out of those that wait, if the agent has yet to be given it, so that
+    /// it is never sent; or, should the thread's file not take the change, changes nothing.
+    pub fn remove_waiting(&self, message: ItemId) {
+        self.record.change_waiting(message, ThreadEvent::WaitingRemoved { item: message });
     }
 
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's reason for starting it,
@@ -386,6 +414,14 @@ async fn run(running: impl Future<Output = Result<(), TurnFailed>>, mut interrup
             }
         }
     }
+}
+
+/// Whether `text` is a command to the agent's program, such as `/compact`, which, given in the middle of a turn, would
+/// take the place of the turn's task, as T3 Code tells one.
+fn is_command(text: &str) -> bool {
+    let rest = text.trim().strip_prefix('/').unwrap_or_default();
+    let name = rest.split(char::is_whitespace).next().unwrap_or_default();
+    !name.is_empty() && name.chars().all(|character| character.is_ascii_alphanumeric() || "_:-".contains(character))
 }
 
 /// What recording a delegated task came to.
@@ -839,11 +875,11 @@ impl Record {
     }
 
     /// Adds the user's message to those that wait for a turn, unless the thread holds one of its name already, and
-    /// says whether it added it, or why the file could not take it.
-    fn wait(&self, text: String, send_id: SendId, selection: Option<Selection>) -> Result<bool, String> {
+    /// returns its id if it added it, or says why the file could not take it.
+    fn wait(&self, text: String, send_id: SendId, selection: Option<Selection>) -> Result<Option<ItemId>, String> {
         let mut state = self.lock();
         if state.thread.holds(send_id) {
-            return Ok(false);
+            return Ok(None);
         }
         // Only a choice the agent takes is kept.
         let selection = selection.filter(|_| state.thread.selection.is_some());
@@ -851,12 +887,59 @@ impl Record {
         let waiting = ThreadEvent::MessageWaiting { item, text, send_id: Some(send_id), selection };
         match state.journal.record_whole(&waiting) {
             Ok(()) => {}
-            Err(Unrecorded::Closed) => return Ok(false),
+            Err(Unrecorded::Closed) => return Ok(None),
             Err(Unrecorded::Failed(why)) => return Err(why),
         }
         state.next_id();
         Self::tell_locked(&mut state, waiting);
-        Ok(true)
+        Ok(Some(item))
+    }
+
+    /// The user's waiting message `message`, if it waits and is not the agent's already: neither handed to the agent,
+    /// before a turn that answers it takes it up, nor withdrawn.
+    fn users_waiting(state: &State, message: ItemId) -> Option<&WaitingMessage> {
+        let given =
+            state.turn.as_ref().is_some_and(|turn| turn.pending == Some(message)) || state.handed == Some(message);
+        let withdrawn = state.withdrawn.is_some_and(|last| message.0 <= last.0);
+        let waits = state.thread.users_waiting(message) && !given && !withdrawn;
+        waits.then(|| state.thread.waiting.iter().find(|waiting| waiting.id == message)).flatten()
+    }
+
+    /// Offers the waiting message `message` to the agent of the turn `turn` opened, as [`Thread::send_now`] says.
+    fn offer(&self, message: ItemId, turn: ItemId) {
+        let state = self.lock();
+        let Some(running) = &state.turn else { return };
+        let taken_up = running.pending.is_none() && state.thread.running_turn == Some(turn);
+        let Some(waiting) = Self::users_waiting(&state, message) else { return };
+        if taken_up && running.interrupt.is_some() && !is_command(&waiting.text) {
+            let _ = running.to_agent.send(FromUser::Steer(message));
+        }
+    }
+
+    /// Records that the agent of the running turn takes the waiting message `message` into it, and returns the
+    /// message, if it is the user's still and the turn has taken up what opened it and has not been interrupted, and
+    /// the file has the change whole: from then the message is the agent's, part of the turn, and never given again.
+    pub(crate) fn steer(&self, message: ItemId) -> Option<WaitingMessage> {
+        let mut state = self.lock();
+        let running = state.turn.as_ref()?;
+        if running.pending.is_some() || running.interrupt.is_none() {
+            return None;
+        }
+        let waiting = Self::users_waiting(&state, message)?.clone();
+        let steered = ThreadEvent::Steered { message };
+        state.journal.record_whole(&steered).ok()?;
+        Self::tell_locked(&mut state, steered);
+        Some(waiting)
+    }
+
+    /// Makes `change`, an edit or a removal of the user's waiting message `message`, if the message is the user's
+    /// still and the file has the change whole, so that a daemon that comes back never gives the agent what the user
+    /// changed.
+    fn change_waiting(&self, message: ItemId, change: ThreadEvent) {
+        let mut state = self.lock();
+        if Self::users_waiting(&state, message).is_some() && state.journal.record_whole(&change).is_ok() {
+            Self::tell_locked(&mut state, change);
+        }
     }
 
     /// The message that has waited longest, if any waits.
@@ -996,7 +1079,7 @@ mod tests {
         let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
         let thread = Thread::start(stored, store.clone(), Box::new(Slow), unlisted(), Account::new(false));
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send("First".to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send("First".to_owned(), SendId::new().unwrap(), None, None).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::AssistantText, .. }) {}
 
         let asked = Instant::now();
@@ -1032,8 +1115,8 @@ mod tests {
             Account::new(false),
         );
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send("First".to_owned(), SendId::new().unwrap(), None).unwrap();
-        thread.send("Second".to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send("First".to_owned(), SendId::new().unwrap(), None, None).unwrap();
+        thread.send("Second".to_owned(), SendId::new().unwrap(), None, None).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
 
         let asked = Instant::now();
@@ -1150,9 +1233,9 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let (thread, gate, prompts) = gated(&store);
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send("First".to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send("First".to_owned(), SendId::new().unwrap(), None, None).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
-        thread.send("Second".to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send("Second".to_owned(), SendId::new().unwrap(), None, None).unwrap();
         waits(&mut events, "Second").await;
 
         store.close();
@@ -1261,7 +1344,10 @@ mod tests {
                     Some(_) => {
                         let record = Record::open(stored, unlisted());
                         let (_, mut events) = record.subscribe().unwrap();
-                        (record.wait("First".to_owned(), first, None), events.try_recv().is_ok())
+                        (
+                            record.wait("First".to_owned(), first, None).map(|added| added.is_some()),
+                            events.try_recv().is_ok(),
+                        )
                     }
                     None => {
                         let waiting = ThreadEvent::MessageWaiting {
@@ -1279,7 +1365,7 @@ mod tests {
             let cut_short = !std::fs::read(directory.thread_file(1)).unwrap().ends_with(b"\n");
             let store = Store::open(&directory.0).unwrap();
             let record = Record::open(store.resume(store.load(ThreadId(1)).unwrap()), unlisted());
-            let again = record.wait("First".to_owned(), first, None);
+            let again = record.wait("First".to_owned(), first, None).map(|added| added.is_some());
             let waiting: Vec<_> = record.subscribe().unwrap().0.waiting.iter().map(|message| message.send_id).collect();
             let file = std::fs::read_to_string(directory.thread_file(1)).unwrap();
 
@@ -1302,11 +1388,11 @@ mod tests {
             let store = Store::open(&directory.0).unwrap();
             let (thread, [gate, bell], opened) = ringing(&store);
             let (_, mut events) = thread.subscribe().unwrap();
-            thread.send("First".to_owned(), SendId::new().unwrap(), None).unwrap();
+            thread.send("First".to_owned(), SendId::new().unwrap(), None, None).unwrap();
             while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
 
             bell.notify_one();
-            thread.send("Second".to_owned(), SendId::new().unwrap(), None).unwrap();
+            thread.send("Second".to_owned(), SendId::new().unwrap(), None, None).unwrap();
             waits(&mut events, "Second").await;
             gate.notify_one();
             let three_turns = async {
@@ -1407,7 +1493,7 @@ mod tests {
         };
 
         let before = asked_at_least(1).await;
-        thread.send("First".to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send("First".to_owned(), SendId::new().unwrap(), None, None).unwrap();
         let answered = async {
             while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
             asked_at_least(2).await
@@ -1458,10 +1544,158 @@ mod tests {
         // Long enough for the thread to be waiting for a message as the agent reads.
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        thread.send("First".to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send("First".to_owned(), SendId::new().unwrap(), None, None).unwrap();
         let answered = async { while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {} };
 
         assert!(tokio::time::timeout(Duration::from_secs(5), answered).await.is_ok(), "the message was never answered");
+    }
+
+    /// An agent that notes in `given` the message each turn opens with and each message it takes into the turn, which
+    /// it takes as soon as it is offered one, and whose turns run until the user interrupts them.
+    struct Steered {
+        given: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Agent for Steered {
+        fn run_turn<'a>(&'a mut self, start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                if let Start::Message(text) = start {
+                    self.given.lock().unwrap().push(text.to_owned());
+                }
+                turn.handing_over()?;
+                let reply = turn.start_item(ItemKind::AssistantText, "Working");
+                loop {
+                    match turn.from_user().await {
+                        FromUser::Interrupt => break,
+                        FromUser::Steer(message) => {
+                            if let Some(message) = turn.steer(message) {
+                                self.given.lock().unwrap().push(format!("steered {}", message.text));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                turn.complete(reply);
+                Ok(())
+            })
+        }
+    }
+
+    /// A thread on a [`Steered`] agent, its events from before its first message, and the turn that message opened,
+    /// once the agent has taken it up.
+    async fn steering(store: &Store) -> (Thread, Arc<Mutex<Vec<String>>>, broadcast::Receiver<ThreadEvent>, ItemId) {
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let agent = Steered { given: Arc::clone(&given) };
+        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+        let thread = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
+        let (_, mut events) = thread.subscribe().unwrap();
+        thread.send("First".to_owned(), SendId::new().unwrap(), None, None).unwrap();
+        let mut turn = None;
+        loop {
+            match events.recv().await.unwrap() {
+                ThreadEvent::TurnStarted { message } => turn = Some(message),
+                ThreadEvent::ItemStarted { .. } => break,
+                _ => {}
+            }
+        }
+        (thread, given, events, turn.unwrap())
+    }
+
+    /// Waits for the turn that `events` tell of to end, and returns what opened each turn that started meanwhile.
+    async fn turn_ends(events: &mut broadcast::Receiver<ThreadEvent>) -> Vec<ItemId> {
+        let mut started = Vec::new();
+        loop {
+            match events.recv().await.unwrap() {
+                ThreadEvent::TurnStarted { message } => started.push(message),
+                ThreadEvent::TurnCompleted => return started,
+                _ => {}
+            }
+        }
+    }
+
+    /// A message sent into the running turn joins it, in the conversation and in the agent's hands, and is never given
+    /// again: no turn of its own answers it, and a daemon that comes back finds it in the conversation, waiting for
+    /// nothing. A command, which would replace the turn's task, is not sent into it, and waits for a turn of its own.
+    #[tokio::test]
+    async fn a_message_sent_into_the_running_turn_joins_it_and_is_never_given_again() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, given, mut events, turn) = steering(&store).await;
+
+        thread.send("Second".to_owned(), SendId::new().unwrap(), None, Some(turn)).unwrap();
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::Steered { .. }) {}
+        thread.send("/compact".to_owned(), SendId::new().unwrap(), None, Some(turn)).unwrap();
+        thread.interrupt(turn);
+        let started = turn_ends(&mut events).await;
+        let command = thread.subscribe().unwrap().0.running_turn;
+        thread.interrupt(command.unwrap());
+        let started = [started, turn_ends(&mut events).await].concat();
+        let ended = thread.stop().await;
+        let closed = store.close();
+        drop((thread, store));
+        let store = Store::open(&directory.0).unwrap();
+        let loaded = Record::open(store.resume(store.load(ThreadId(1)).unwrap()), unlisted()).subscribe().unwrap().0;
+
+        assert_eq!(*given.lock().unwrap(), ["First", "steered Second", "/compact"]);
+        assert_eq!(started, [command.unwrap()], "a turn other than the command's started after the first");
+        let users: Vec<_> = loaded
+            .items
+            .iter()
+            .filter(|item| item.kind == ItemKind::UserMessage)
+            .map(|item| item.text.as_str())
+            .collect();
+        assert_eq!(users, ["First", "Second", "/compact"]);
+        assert!(loaded.waiting.is_empty(), "a message waits again: {:?}", loaded.waiting);
+        assert!(ended && closed);
+    }
+
+    /// A waiting message the user edits is given to the agent as edited, and one the user removes is never given, also
+    /// to a daemon that comes back; neither reaches a message the agent already has.
+    #[tokio::test]
+    async fn the_agent_is_given_a_waiting_message_as_edited_and_never_one_removed() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, given, events, turn) = steering(&store).await;
+
+        thread.send("Second".to_owned(), SendId::new().unwrap(), None, None).unwrap();
+        thread.send("Third".to_owned(), SendId::new().unwrap(), None, None).unwrap();
+        let waiting: Vec<ItemId> = thread.subscribe().unwrap().0.waiting.iter().map(|message| message.id).collect();
+        thread.edit_waiting(waiting[0], "Second, edited".to_owned());
+        thread.remove_waiting(waiting[1]);
+        thread.edit_waiting(turn, "First, edited".to_owned());
+        thread.remove_waiting(turn);
+        let ended = thread.stop().await;
+        let closed = store.close();
+        drop((thread, store, events));
+        let store = Store::open(&directory.0).unwrap();
+        let thread = Thread::start(
+            store.resume(store.load(ThreadId(1)).unwrap()),
+            store.clone(),
+            Box::new(Steered { given: Arc::clone(&given) }),
+            unlisted(),
+            Account::new(false),
+        );
+        let (snapshot, mut events) = thread.subscribe().unwrap();
+        let next = snapshot.running_turn;
+        let next = match next {
+            Some(next) => next,
+            None => loop {
+                if let ThreadEvent::TurnStarted { message } = events.recv().await.unwrap() {
+                    break message;
+                }
+            },
+        };
+        thread.interrupt(next);
+        turn_ends(&mut events).await;
+
+        assert_eq!(*given.lock().unwrap(), ["First", "Second, edited"]);
+        let texts: Vec<_> = thread.subscribe().unwrap().0.items.into_iter().map(|item| item.text).collect();
+        assert!(
+            texts.contains(&"First".to_owned()) && !texts.iter().any(|text| text.starts_with("Third")),
+            "{texts:?}"
+        );
+        assert!(thread.subscribe().unwrap().0.waiting.is_empty());
+        assert!(ended && closed && thread.stop().await);
     }
 
     /// An agent whose every turn asks once and then notes what the user does, in `heard`, until the user interrupts.
@@ -1515,7 +1749,7 @@ mod tests {
 
         // The two meet in a window of a few instructions, which enough rounds are all but certain to hit.
         for _ in 0..3000 {
-            thread.send("List".to_owned(), SendId::new().unwrap(), None).unwrap();
+            thread.send("List".to_owned(), SendId::new().unwrap(), None, None).unwrap();
             let (mut turn, mut request) = (None, None);
             while request.is_none() {
                 match events.recv().await.unwrap() {
@@ -1605,7 +1839,7 @@ mod tests {
             while !matches!(events.recv().await.unwrap(), ThreadEvent::Questioned { .. }) {}
         };
 
-        thread.send("First".to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send("First".to_owned(), SendId::new().unwrap(), None, None).unwrap();
         asked(&mut events).await;
         let (request, questions) = (ItemId(1), ItemId(2));
         thread.answer(questions, Answer::Allow);
@@ -1620,7 +1854,7 @@ mod tests {
         thread.reply(questions, 0, Reply::Chose(vec![0]));
         thread.interrupt(ItemId(0));
         while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
-        thread.send("Second".to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send("Second".to_owned(), SendId::new().unwrap(), None, None).unwrap();
         asked(&mut events).await;
         thread.interrupt(ItemId(4));
         while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
@@ -1657,8 +1891,8 @@ mod tests {
             let store = Store::open(&directory.0).unwrap();
             let (thread, gate, _) = gated(&store);
             let (_, mut events) = thread.subscribe().unwrap();
-            thread.send("First".to_owned(), SendId::new().unwrap(), None).unwrap();
-            thread.send("Second".to_owned(), SendId::new().unwrap(), None).unwrap();
+            thread.send("First".to_owned(), SendId::new().unwrap(), None, None).unwrap();
+            thread.send("Second".to_owned(), SendId::new().unwrap(), None, None).unwrap();
             let second = waits(&mut events, "Second").await;
 
             gate.notify_one();
@@ -1712,14 +1946,14 @@ mod tests {
             Account::new(false),
         );
         let (_, mut events) = thread.subscribe().unwrap();
-        thread.send("First".to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send("First".to_owned(), SendId::new().unwrap(), None, None).unwrap();
         while !matches!(events.recv().await.unwrap(), ThreadEvent::ItemStarted { kind: ItemKind::ToolCall, .. }) {}
 
         thread.delete(store.clone()).await.unwrap();
         thread.stop().await;
         let mut is_dropped = is_dropped;
         let agent_dropped = is_dropped.try_recv().is_ok();
-        thread.send("After".to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send("After".to_owned(), SendId::new().unwrap(), None, None).unwrap();
         thread.interrupt(ItemId(0));
         let after = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
 
@@ -1812,7 +2046,7 @@ mod tests {
             Account::new(false),
         );
         let (_, events) = thread.subscribe().unwrap();
-        thread.send("First".to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send("First".to_owned(), SendId::new().unwrap(), None, None).unwrap();
         while opened.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
@@ -1945,7 +2179,7 @@ mod tests {
             let store = Store::open(&directory.0).unwrap();
             let (thread, gate, _, _) = overtaken(&store, "/", &origin).await;
             let id = thread.id();
-            thread.send("Second".to_owned(), SendId::new().unwrap(), None).unwrap();
+            thread.send("Second".to_owned(), SendId::new().unwrap(), None, None).unwrap();
             store.close();
             // Lets the agent's turn end, and with it the thread's hold on the store.
             gate.notify_one();
@@ -2019,7 +2253,7 @@ mod tests {
     /// Sends `text` and waits for its turn to end.
     async fn exchange(thread: &Thread, text: &str) {
         let mut events = thread.events().unwrap();
-        thread.send(text.to_owned(), SendId::new().unwrap(), None).unwrap();
+        thread.send(text.to_owned(), SendId::new().unwrap(), None, None).unwrap();
         while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
     }
 
@@ -2178,7 +2412,7 @@ mod tests {
         while listed.try_recv().is_ok() {}
 
         let told = listed_as_the_thread_is_heard(&record, listed, || {
-            assert_eq!(record.wait("Hello".to_owned(), SendId::new().unwrap(), None), Ok(true));
+            assert!(record.wait("Hello".to_owned(), SendId::new().unwrap(), None).unwrap().is_some());
         });
 
         let Ok(ListChange::Listed(summary)) = told else { panic!("the list had not been told: {told:?}") };

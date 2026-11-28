@@ -15,7 +15,16 @@ use std::collections::BTreeSet;
 const UNIONS: &[(&str, &[&str])] = &[
     (
         "ClientRequest",
-        &["initialize", "account/read", "model/list", "thread/start", "thread/resume", "turn/start", "turn/interrupt"],
+        &[
+            "initialize",
+            "account/read",
+            "model/list",
+            "thread/start",
+            "thread/resume",
+            "turn/start",
+            "turn/steer",
+            "turn/interrupt",
+        ],
     ),
     ("ClientNotification", &["initialized"]),
     (

@@ -164,6 +164,10 @@ pub enum FromUser {
     /// The user replied to the questions [`Turn::ask_questions`] asked as the item `questions`, one reply each, in
     /// their order, each fitting its question.
     Reply { questions: ItemId, replies: Vec<Reply> },
+    /// The user sends the waiting message of this id into the turn, to steer it. An agent that can give it to its
+    /// program as part of the running turn takes it with [`Turn::steer`]; one that cannot passes over this, and the
+    /// message waits for a turn of its own.
+    Steer(ItemId),
 }
 
 /// What opens a turn in the thread's record.
@@ -295,6 +299,14 @@ impl Turn {
         OpenItem(self.record.ask_questions(questions))
     }
 
+    /// Takes the waiting message `message`, which the user sends into this turn with [`FromUser::Steer`], and returns
+    /// it as it stands, edits and all, once the thread's file records that the message joins the conversation here,
+    /// as part of this turn. Only then may the agent give it to its program, and it never gives it again. `None` says
+    /// the message is not to be given: the user has removed it or interrupted the turn, or the file cannot be written.
+    pub fn steer(&mut self, message: ItemId) -> Option<WaitingMessage> {
+        self.record.steer(message)
+    }
+
     /// What the user chose for the agent to run on, for an agent that takes such a choice: what the message the turn
     /// answers was sent to run on, or else what the thread runs on.
     pub fn selection(&self) -> Selection {
@@ -422,7 +434,7 @@ pub(crate) mod tests {
         let sent = Instant::now();
         for batch in batches {
             for message in *batch {
-                thread.send((*message).to_owned(), SendId::new().unwrap(), None).unwrap();
+                thread.send((*message).to_owned(), SendId::new().unwrap(), None, None).unwrap();
             }
             for _ in *batch {
                 tokio::time::timeout(within, ended(&mut events)).await.ok()?;

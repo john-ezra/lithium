@@ -176,14 +176,29 @@ pub enum ClientMessage {
     /// nothing, whatever its text: the thread shows the one it holds, as it would have had this been the first. One
     /// the daemon cannot keep in the thread's file is not taken, and the daemon says so with
     /// [`DaemonMessage::NotKept`].
-    /// It carries `selection`, what its turn runs on, if the thread's agent takes such a choice.
+    /// It carries `selection`, what its turn runs on, if the thread's agent takes such a choice. With `steer`, the
+    /// message is sent to steer the running turn that item opened, as [`ClientMessage::SendNow`] sends a waiting one.
     Send {
         thread: ThreadId,
         text: String,
         send_id: SendId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<Selection>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steer: Option<ItemId>,
     },
+    /// Sends the user's message `item`, which waits in `thread`, into the turn that the item `turn` opened, if that
+    /// turn is running and its agent has taken up what opened it: the agent is given the message as part of that
+    /// turn, and the message joins the conversation there, as [`ThreadEvent::Steered`], once the agent takes it. An
+    /// agent that cannot take a message into a running turn, a turn that ends first, and a message that is a command,
+    /// as `/compact` is, which would replace the turn's task, leave the message waiting for a turn of its own.
+    SendNow { thread: ThreadId, item: ItemId, turn: ItemId },
+    /// Puts `text` in place of the text of the user's message `item`, which waits in `thread`, if it still waits and
+    /// its agent has yet to be given it, as [`ThreadEvent::WaitingEdited`].
+    EditWaiting { thread: ThreadId, item: ItemId, text: String },
+    /// Takes the user's message `item` out of those that wait in `thread`, if it still waits and its agent has yet to
+    /// be given it, as [`ThreadEvent::WaitingRemoved`]: it is never sent, and leaves no trace in the conversation.
+    RemoveWaiting { thread: ThreadId, item: ItemId },
     /// Interrupts the turn that the item `turn` opened, the message it answers or the agent's [`ItemKind::Wake`], if
     /// that turn is running when the daemon receives the interrupt: its agent is asked to stop, the permission
     /// requests still open end unanswered at once, as does any it asks after, and the turn ends as interrupted,
@@ -559,6 +574,20 @@ pub enum ThreadEvent {
         item: ItemId,
         text: String,
         tasks: Vec<u32>,
+    },
+    /// The waiting message `message` steers the running turn: its agent was given it as part of that turn, and it
+    /// joins the conversation here, complete, as a [`ItemKind::UserMessage`] among the turn's items.
+    Steered {
+        message: ItemId,
+    },
+    /// The user put `text` in place of the text of the waiting message `item`.
+    WaitingEdited {
+        item: ItemId,
+        text: String,
+    },
+    /// The user took the waiting message `item` out of those that wait. It leaves no trace.
+    WaitingRemoved {
+        item: ItemId,
     },
 }
 
@@ -1111,20 +1140,15 @@ impl Thread {
             }
             ThreadEvent::TurnStarted { message } => {
                 self.running_turn = Some(*message);
-                if let Some(position) = self.waiting.iter().position(|waiting| waiting.id == *message) {
-                    let WaitingMessage { id, text, send_id, .. } = self.waiting.remove(position);
-                    self.items.push(Item {
-                        id,
-                        kind: ItemKind::UserMessage,
-                        text,
-                        attachments: Vec::new(),
-                        state: ItemState::Complete,
-                        request: None,
-                        questions: None,
-                        send_id,
-                    });
+                self.join(*message);
+            }
+            ThreadEvent::Steered { message } => self.join(*message),
+            ThreadEvent::WaitingEdited { item, text } => {
+                if let Some(waiting) = self.waiting.iter_mut().find(|waiting| waiting.id == *item) {
+                    waiting.text.clone_from(text);
                 }
             }
+            ThreadEvent::WaitingRemoved { item } => self.waiting.retain(|waiting| waiting.id != *item),
             ThreadEvent::Woke { item, text } => {
                 self.running_turn = Some(*item);
                 self.items.push(Item {
@@ -1239,6 +1263,28 @@ impl Thread {
                 }
             }
         }
+    }
+
+    /// Moves the waiting message `message`, if it waits, into the conversation, after every item so far.
+    fn join(&mut self, message: ItemId) {
+        let Some(position) = self.waiting.iter().position(|waiting| waiting.id == message) else { return };
+        let WaitingMessage { id, text, send_id, .. } = self.waiting.remove(position);
+        self.items.push(Item {
+            id,
+            kind: ItemKind::UserMessage,
+            text,
+            attachments: Vec::new(),
+            state: ItemState::Complete,
+            request: None,
+            questions: None,
+            send_id,
+        });
+    }
+
+    /// Whether the user may change or remove the waiting message `message`, or send it into a running turn: it is
+    /// the user's, not the daemon's message telling the agent of ended tasks.
+    pub fn users_waiting(&self, message: ItemId) -> bool {
+        self.waiting.iter().any(|waiting| waiting.id == message) && self.woken_by(message).next().is_none()
     }
 
     fn task_mut(&mut self, id: u32) -> Option<&mut Task> {

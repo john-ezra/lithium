@@ -24,8 +24,8 @@ pub(crate) fn unnamed_id() -> SendId {
 /// names.
 pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
     let unnamed = |message: &ClientMessage| match message.clone() {
-        ClientMessage::Send { thread, text, selection, .. } => {
-            ClientMessage::Send { thread, text, send_id: unnamed_id(), selection }
+        ClientMessage::Send { thread, text, selection, steer, .. } => {
+            ClientMessage::Send { thread, text, send_id: unnamed_id(), selection, steer }
         }
         ClientMessage::Start { agent, folder, worktree, .. } => {
             ClientMessage::Start { agent, folder, worktree, send_id: unnamed_id() }
@@ -37,7 +37,7 @@ pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
 
 /// The message `text` for the thread `thread`, as [`unnamed`] has it.
 pub(crate) fn message(thread: ThreadId, text: &str) -> ClientMessage {
-    ClientMessage::Send { thread, text: text.to_owned(), send_id: unnamed_id(), selection: None }
+    ClientMessage::Send { steer: None, thread, text: text.to_owned(), send_id: unnamed_id(), selection: None }
 }
 
 /// A screen for a thread that already holds one exchange, and the messages it hands to the daemon.

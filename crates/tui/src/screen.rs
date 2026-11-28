@@ -15,7 +15,7 @@ use crate::agents::{self, Agent, Agents};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
 use crate::chooser::{self, Chooser, Chose};
-use crate::conversation::{self, Conversation, Delegated, Key};
+use crate::conversation::{self, Conversation, Delegated, Editing, Key};
 use crate::fit::{
     columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
@@ -26,7 +26,8 @@ use crate::page;
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use nullcode_protocol::{
-    ClientMessage, DaemonMessage, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadState,
+    ClientMessage, DaemonMessage, ItemId, NewWorktree, Reply, Selection, SendId, Thread, ThreadEvent, ThreadId,
+    ThreadState,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -188,6 +189,7 @@ pub fn build(
                 DaemonMessage::Snapshot { thread } => screen.install(app, thread.clone()),
                 DaemonMessage::Event { thread, event } if let Some(conversation) = screen.conversation_of(*thread) => {
                     conversation.borrow_mut().apply(app, event);
+                    screen.follow_edit(app);
                     // Words sent as a reply leave the box only once the thread has taken them, so a reply refused
                     // loses nothing typed.
                     if let ThreadEvent::Replied { reply: Reply::Wrote(words), .. } = event
@@ -300,39 +302,7 @@ pub fn build(
         let screen = screen.clone();
         move |cx, _| screen.borrow().refresh(cx.app())
     });
-    message.on_submit({
-        move |cx, text| {
-            let mut screen = screen.borrow_mut();
-            let screen = &mut *screen;
-            // A message that cannot reach the daemon stays in the box rather than vanish.
-            if text.trim().is_empty() || !screen.reachable() || screen.starting() {
-                return;
-            }
-            let worktree = screen.choice.wanted();
-            // What is sent and not taken, the connection having ended, is sent again on the next, as is what the
-            // daemon has yet to show it took.
-            let sent = match &mut screen.shown {
-                Shown::New(New { agent, folder, stage, .. }) => Starting::new(worktree, text).map(|starting| {
-                    if (screen.send)(starting.message(agent, folder)) {
-                        screen.opening.push_back(Opening::Start);
-                    }
-                    *stage = Stage::Starting(starting);
-                }),
-                Shown::Thread(conversation) => {
-                    let thread = conversation.borrow().thread().id;
-                    screen.submit(thread, text)
-                }
-            };
-            match sent {
-                Ok(()) => {
-                    screen.empty_box();
-                    screen.notes.clear();
-                }
-                Err(error) => screen.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
-            }
-            screen.refresh(cx.app());
-        }
-    });
+    message.on_submit(move |cx, text| screen.borrow_mut().send_typed(cx.app(), text, true));
     message.focus();
 }
 
@@ -425,6 +395,8 @@ struct Submitted {
     text: String,
     /// What it was sent to run on, as the choice in force then.
     selection: Option<Selection>,
+    /// The turn it was sent into, which it joins if that turn still runs, and else waits for its own.
+    steer: Option<ItemId>,
     /// Whether the connection now up took it, and else it is to be sent again to the next.
     handed: bool,
 }
@@ -432,9 +404,33 @@ struct Submitted {
 impl Submitted {
     /// The message, for the thread `thread`, as it is sent each time.
     fn message(&self, thread: ThreadId) -> ClientMessage {
-        let (text, send_id, selection) = (self.text.clone(), self.send_id, self.selection.clone());
-        ClientMessage::Send { thread, text, send_id, selection }
+        let (text, send_id, selection, steer) = (self.text.clone(), self.send_id, self.selection.clone(), self.steer);
+        ClientMessage::Send { thread, text, send_id, selection, steer }
     }
+}
+
+/// Where the thread shown stands for the keys of its waiting messages.
+#[derive(Clone, Copy, Default)]
+struct Queue {
+    /// A turn runs, which a message can be sent into.
+    turn: bool,
+    /// A message of the user's waits.
+    waits: bool,
+    /// The box edits a waiting message.
+    editing: bool,
+}
+
+/// How the user ends the edit of a waiting message.
+#[derive(Clone, Copy)]
+enum Edited {
+    /// The message takes what the box holds.
+    Saved,
+    /// The message stays as it was.
+    Cancelled,
+    /// The message goes, never to be sent.
+    Removed,
+    /// The message takes what the box holds and joins the turn that runs.
+    SentNow,
 }
 
 /// What was typed for a page that no longer holds it and was not sent, which the screen keeps until the user puts it
@@ -710,6 +706,9 @@ impl Screen {
             self.show_chooser(app);
             return true;
         }
+        if self.queue_key(app, key) {
+            return true;
+        }
         let conversation = match &self.shown {
             Shown::Thread(conversation) => conversation,
             Shown::New(New { stage: Stage::Starting(_), .. }) => return false,
@@ -746,7 +745,7 @@ impl Screen {
             conversation.borrow_mut().set_typed(app, self.message.text());
         }
         let width = usize::from(app.size().0);
-        let (title, folder, branch, agent, state, (running, delegates)) = match &self.shown {
+        let (title, folder, branch, agent, state, (running, delegates), queue) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
@@ -754,12 +753,17 @@ impl Screen {
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 let stops = (conversation.interrupts(), conversation.delegates());
-                (title, folder, branch, agent, state, stops)
+                let queue = Queue {
+                    turn: thread.running_turn.is_some(),
+                    waits: !conversation.users_waiting().is_empty(),
+                    editing: conversation.editing().is_some(),
+                };
+                (title, folder, branch, agent, state, stops, queue)
             }
             Shown::New(New { agent, folder, stage, .. }) => {
                 let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
                 let agent = agent.as_ref().or(self.first_agent.as_ref()).cloned().unwrap_or_default();
-                (String::new(), folder.clone(), String::new(), agent, state, (false, false))
+                (String::new(), folder.clone(), String::new(), agent, state, (false, false), Queue::default())
             }
         };
         let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
@@ -791,12 +795,17 @@ impl Screen {
         let (worktree, naming) = (choosing && self.choice.is_on(), choosing && self.choice.has_keyboard());
         // The views of a thread the daemon has, which it is asked for.
         let views = reachable && self.shown_id().is_some();
+        let Queue { turn, waits, editing } = queue;
+        let queue = reachable && !editing;
         let hints = [
-            (reachable && delegates).then_some("esc stop"),
-            (reachable && running && !delegates).then_some("esc interrupt"),
+            (queue && delegates).then_some("esc stop"),
+            (queue && running && !delegates).then_some("esc interrupt"),
+            (reachable && editing).then_some("esc cancel"),
             Some("ctrl+t threads"),
             (!self.kept.is_empty()).then_some("ctrl+r kept"),
-            (reachable && !naming).then_some("enter send"),
+            (reachable && !naming).then_some(if editing { "enter save" } else { "enter send" }),
+            (reachable && editing).then_some("ctrl+x remove"),
+            (queue && waits).then_some("alt+up edit"),
             views.then_some("ctrl+o changes"),
             (views && self.has_agents()).then_some("ctrl+a agents"),
             (reachable && !self.starting() && self.selection().is_some()).then_some("ctrl+p settings"),
@@ -804,6 +813,8 @@ impl Screen {
             (worktree && !naming).then_some("tab branch"),
             choosing.then_some(if worktree { "ctrl+g no worktree" } else { "ctrl+g worktree" }),
             Some("ctrl+c quit"),
+            (reachable && turn && (editing || waits)).then_some("ctrl+shift+enter send now"),
+            (queue && turn).then_some("ctrl+enter queue"),
             views.then_some("ctrl+] terminal"),
             (!naming).then_some("shift+enter new line"),
         ];
@@ -1005,7 +1016,13 @@ impl Screen {
     /// Shows `shown` in place of the thread shown, which stays followed with what was typed for it and what its page
     /// says of that, or which is forgotten if it had yet to start.
     fn show_page(&mut self, app: &App, shown: Shown) {
-        let typed = Draft { text: self.message.text(), notes: std::mem::take(&mut self.notes) };
+        // An edit of a waiting message ends with its page, which keeps what its box held before the edit.
+        let edited = match &self.shown {
+            Shown::Thread(conversation) => conversation.borrow_mut().end_edit(app),
+            Shown::New(_) => None,
+        };
+        let text = edited.map_or_else(|| self.message.text(), |edited| edited.draft);
+        let typed = Draft { text, notes: std::mem::take(&mut self.notes) };
         self.body.clear();
         let draft = match &shown {
             Shown::Thread(conversation) => {
@@ -1442,9 +1459,20 @@ impl Screen {
                 }
                 let selection = self.chosen.get(&id).cloned();
                 let (text, send_id) = (first.clone(), first_id);
-                let handed =
-                    (self.send)(ClientMessage::Send { thread: id, text, send_id, selection: selection.clone() });
-                self.submitted.entry(id).or_default().push(Submitted { send_id, text: first, selection, handed });
+                let handed = (self.send)(ClientMessage::Send {
+                    steer: None,
+                    thread: id,
+                    text,
+                    send_id,
+                    selection: selection.clone(),
+                });
+                self.submitted.entry(id).or_default().push(Submitted {
+                    send_id,
+                    text: first,
+                    selection,
+                    steer: None,
+                    handed,
+                });
             }
             Some(Opening::Again(_)) if let Some(held) = self.held(id) => {
                 if !same(&held, &thread) {
@@ -1487,6 +1515,7 @@ impl Screen {
         match self.conversation_of(id) {
             Some(conversation) => {
                 conversation.borrow_mut().show(app, thread);
+                self.follow_edit(app);
                 self.refresh(app);
             }
             None => drop(self.followed.insert(id, thread)),
@@ -1586,16 +1615,151 @@ impl Screen {
         }
     }
 
-    /// Sends `text`, typed in the box of the thread `id`, as a new message, or says why the system gave nothing to
-    /// name it by.
-    fn submit(&mut self, id: ThreadId, text: &str) -> io::Result<()> {
+    /// Sends `text`, typed in the box of the thread `id`, as a new message, into the turn `steer` names if it is
+    /// given, or says why the system gave nothing to name it by.
+    fn submit(&mut self, id: ThreadId, text: &str, steer: Option<ItemId>) -> io::Result<()> {
         let send_id = SendId::new()?;
         let selection = self.chosen.get(&id).cloned();
-        let text = text.to_owned();
-        let handed =
-            (self.send)(ClientMessage::Send { thread: id, text: text.clone(), send_id, selection: selection.clone() });
-        self.submitted.entry(id).or_default().push(Submitted { send_id, text, selection, handed });
+        let submitted = Submitted { send_id, text: text.to_owned(), selection, steer, handed: false };
+        let handed = (self.send)(submitted.message(id));
+        self.submitted.entry(id).or_default().push(Submitted { handed, ..submitted });
         Ok(())
+    }
+
+    /// Sends `text`, typed in the box: as the first message of the new thread shown, or as a message of the thread
+    /// shown, which joins the turn that runs if `steer`, as T3 Code sends one by default, and else waits for a turn
+    /// of its own; or, while the box edits a waiting message, saves the edit.
+    fn send_typed(&mut self, app: &App, text: &str, steer: bool) {
+        // A message that cannot reach the daemon stays in the box rather than vanish.
+        if text.trim().is_empty() || !self.reachable() || self.starting() {
+            return;
+        }
+        if self.editing().is_some() {
+            return self.end_edit(app, Edited::Saved);
+        }
+        let worktree = self.choice.wanted();
+        // What is sent and not taken, the connection having ended, is sent again on the next, as is what the
+        // daemon has yet to show it took.
+        let sent = match &mut self.shown {
+            Shown::New(New { agent, folder, stage, .. }) => Starting::new(worktree, text).map(|starting| {
+                if (self.send)(starting.message(agent, folder)) {
+                    self.opening.push_back(Opening::Start);
+                }
+                *stage = Stage::Starting(starting);
+            }),
+            Shown::Thread(conversation) => {
+                let (thread, running) = {
+                    let conversation = conversation.borrow();
+                    (conversation.thread().id, conversation.thread().running_turn)
+                };
+                self.submit(thread, text, running.filter(|_| steer))
+            }
+        };
+        match sent {
+            Ok(()) => {
+                self.empty_box();
+                self.notes.clear();
+            }
+            Err(error) => self.note(format!("Not sent, as the system gave nothing to name it by: {error}.")),
+        }
+        self.refresh(app);
+    }
+
+    /// The thread shown and the waiting message its box edits, if it edits one.
+    fn editing(&self) -> Option<(ThreadId, ItemId)> {
+        let Shown::Thread(conversation) = &self.shown else { return None };
+        let conversation = conversation.borrow();
+        conversation.editing().map(|editing| (conversation.thread().id, editing.message))
+    }
+
+    /// Acts on `key` for the user's waiting messages of the thread shown, as T3 Code's keys and its buttons for them
+    /// act, and says whether it did: alt+up edits the message that waited last in the box, or, while one is edited,
+    /// the one before it, and alt+down the one after, or, after the last, what the box held; while one is edited,
+    /// escape cancels the edit and ctrl+x removes the message; ctrl+shift+enter sends the one edited, as saved, or
+    /// else the one that waited first, into the turn that runs; and ctrl+enter sends what the box holds to wait for
+    /// a turn of its own, where enter would send it into the turn.
+    fn queue_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let Shown::Thread(conversation) = &self.shown else { return false };
+        let conversation = conversation.clone();
+        if !self.reachable() {
+            return false;
+        }
+        let editing = self.editing().is_some();
+        let into_box = |screen: &mut Self, text: Option<String>| {
+            let Some(text) = text else { return };
+            screen.message.set_text(text);
+            screen.refresh(app);
+        };
+        if key.matches("alt+up") {
+            let text = conversation.borrow_mut().edit_older(app, self.message.text());
+            into_box(self, text);
+            true
+        } else if key.matches("alt+down") && editing {
+            let text = conversation.borrow_mut().edit_newer(app);
+            into_box(self, text);
+            true
+        } else if key.matches("escape") && editing {
+            self.end_edit(app, Edited::Cancelled);
+            true
+        } else if key.matches("ctrl+x") && editing {
+            self.end_edit(app, Edited::Removed);
+            true
+        } else if key.matches("ctrl+shift+enter") {
+            if editing {
+                self.end_edit(app, Edited::SentNow);
+            } else {
+                let (thread, first) = {
+                    let conversation = conversation.borrow();
+                    (conversation.thread().clone(), conversation.users_waiting().first().copied())
+                };
+                if let (Some(item), Some(turn)) = (first, thread.running_turn) {
+                    (self.send)(ClientMessage::SendNow { thread: thread.id, item, turn });
+                }
+            }
+            true
+        } else if key.matches("ctrl+enter") && !editing {
+            let text = self.message.text();
+            self.send_typed(app, &text, false);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ends the edit of a waiting message, as `how` says, and puts back in the box what it held before.
+    fn end_edit(&mut self, app: &App, how: Edited) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let (thread, running) = {
+            let conversation = conversation.borrow();
+            (conversation.thread().id, conversation.thread().running_turn)
+        };
+        let Some(Editing { message: item, original, draft }) = conversation.borrow_mut().end_edit(app) else { return };
+        let text = self.message.text();
+        if matches!(how, Edited::Saved | Edited::SentNow) && text != original && !text.trim().is_empty() {
+            (self.send)(ClientMessage::EditWaiting { thread, item, text });
+        }
+        match how {
+            Edited::Removed => drop((self.send)(ClientMessage::RemoveWaiting { thread, item })),
+            Edited::SentNow => {
+                if let Some(turn) = running {
+                    (self.send)(ClientMessage::SendNow { thread, item, turn });
+                }
+            }
+            Edited::Saved | Edited::Cancelled => {}
+        }
+        self.message.set_text(draft);
+        self.refresh(app);
+    }
+
+    /// Ends the edit in the box of the thread shown if the message edited no longer waits, as when its turn started:
+    /// what was typed for it stays in the box, to be sent as a new message, if it was changed and the box held nothing
+    /// before, as T3 Code keeps it, and else the box holds again what it held before.
+    fn follow_edit(&mut self, app: &App) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let Some(Editing { original, draft, .. }) = conversation.borrow_mut().edit_gone(app) else { return };
+        if !draft.is_empty() || self.message.text() == original {
+            self.message.set_text(draft);
+        }
     }
 
     /// Empties the box shown.
@@ -2320,6 +2484,7 @@ mod tests {
         assert_eq!(sent_again, [], "a message the thread holds was sent again");
         assert_eq!(taken.matches("Asked as it dropped").count(), 1, "{taken}");
         let again = |send_id| ClientMessage::Send {
+            steer: None,
             thread: THREAD,
             text: "Asked as it dropped".to_owned(),
             send_id,

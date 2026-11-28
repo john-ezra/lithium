@@ -884,6 +884,7 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
     let mut other = Client::join(&path.0).await;
     other
         .send(ClientMessage::Send {
+            steer: None,
             thread: followed.id,
             text: "Hi".to_owned(),
             send_id: SendId::new().unwrap(),

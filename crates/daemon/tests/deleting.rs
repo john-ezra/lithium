@@ -101,6 +101,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         watcher.open(thread.id).await;
         deleter
             .send(ClientMessage::Send {
+                steer: None,
                 thread: thread.id,
                 text: "Run it".to_owned(),
                 send_id: SendId::new().unwrap(),
@@ -133,6 +134,7 @@ fn a_thread_deleted_as_its_turn_runs_is_gone_from_disk_and_each_client_following
         for client in [&mut deleter, &mut watcher] {
             client
                 .send(ClientMessage::Send {
+                    steer: None,
                     thread: running.id,
                     text: "After".to_owned(),
                     send_id: SendId::new().unwrap(),

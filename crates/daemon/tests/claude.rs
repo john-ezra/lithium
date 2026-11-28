@@ -54,7 +54,7 @@ async fn converse_in(path: &Path, mode: RuntimeMode, prompts: &[String]) -> (Thr
     let mut events = Vec::new();
     for prompt in prompts {
         let (text, send_id, selection) = (prompt.clone(), SendId::new().unwrap(), selection.clone());
-        client.send(ClientMessage::Send { thread: thread.id, text, send_id, selection }).await;
+        client.send(ClientMessage::Send { steer: None, thread: thread.id, text, send_id, selection }).await;
         for event in client.events_until_turn_completes(thread.id).await {
             thread.apply(&event);
             events.push(event);
@@ -538,6 +538,7 @@ async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_r
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: prompt.clone(),
             send_id: SendId::new().unwrap(),
@@ -582,7 +583,13 @@ async fn replay_answering(path: &str, answer: Answer) -> (Thread, Item) {
     let (mut client, mut thread) = Client::with_thread(&socket.0, "claude", &temp_folder()).await;
 
     client
-        .send(ClientMessage::Send { thread: thread.id, text: prompt, send_id: SendId::new().unwrap(), selection })
+        .send(ClientMessage::Send {
+            steer: None,
+            thread: thread.id,
+            text: prompt,
+            send_id: SendId::new().unwrap(),
+            selection,
+        })
         .await;
     let asked = |thread: &Thread| thread.items.iter().any(|item| item.kind == PermissionRequest);
     client.follow_until(&mut thread, asked).await;
@@ -669,6 +676,7 @@ async fn a_turn_claude_ends_once_interrupted_keeps_its_adapter_for_the_next_mess
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -705,6 +713,7 @@ async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_me
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -829,6 +838,7 @@ fn a_daemon_that_stops_ends_its_adapters_and_the_processes_they_started() {
         let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
         client
             .send(ClientMessage::Send {
+                steer: None,
                 thread: thread.id,
                 text: "First".to_owned(),
                 send_id: SendId::new().unwrap(),
@@ -852,6 +862,7 @@ async fn partly_replied(path: &Path) -> (Client, Thread) {
     let (mut client, mut thread) = Client::with_thread(path, "claude", &temp_folder()).await;
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -1278,6 +1289,7 @@ async fn turns_claude_starts_by_itself_between_the_users_show_why_as_their_own_a
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -1321,6 +1333,7 @@ async fn converse_settled(path: &Path, prompts: &[&str]) -> Thread {
         for &prompt in prompts {
             client
                 .send(ClientMessage::Send {
+                    steer: None,
                     thread: thread.id,
                     text: prompt.to_owned(),
                     send_id: SendId::new().unwrap(),
@@ -1687,6 +1700,7 @@ async fn a_recorded_session_in_which_claude_asks_questions_replays_with_the_repl
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: prompt.clone(),
             send_id: SendId::new().unwrap(),
@@ -1856,6 +1870,7 @@ async fn an_adapter_that_writes_while_not_reading_is_still_read_and_hears_the_in
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -1900,6 +1915,7 @@ async fn a_turn_claude_starts_by_itself_ends_only_at_a_result_of_its_own() {
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -1956,6 +1972,7 @@ async fn a_turn_claude_starts_by_itself_asks_permission_and_hears_the_answer() {
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -2004,6 +2021,7 @@ async fn a_turn_claude_starts_by_itself_is_interrupted_by_naming_what_opened_it(
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: "First".to_owned(),
             send_id: SendId::new().unwrap(),
@@ -2069,6 +2087,7 @@ async fn a_recorded_session_in_which_claude_wakes_by_itself_replays_each_turn_in
     start_daemon(&path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     let send = |text: &String| ClientMessage::Send {
+        steer: None,
         thread: thread.id,
         text: text.clone(),
         send_id: SendId::new().unwrap(),
@@ -2307,6 +2326,7 @@ fn a_message_handed_to_claude_as_the_daemon_stopped_is_never_sent_again_and_its_
         client.exchange(&mut thread, "First").await;
         client
             .send(ClientMessage::Send {
+                steer: None,
                 thread: thread.id,
                 text: "Second".to_owned(),
                 send_id: SendId::new().unwrap(),
@@ -2381,6 +2401,7 @@ async fn replay_interrupted_call(changed: impl FnOnce(&mut Vec<String>)) -> Thre
 
     client
         .send(ClientMessage::Send {
+            steer: None,
             thread: thread.id,
             text: prompts[0].clone(),
             send_id: SendId::new().unwrap(),

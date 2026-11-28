@@ -40,14 +40,29 @@ impl Default for TestAgent {
 }
 
 impl Agent for TestAgent {
+    /// A message sent into the turn ends the reply where it is and starts the reply to it, in the same turn.
     fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             turn.handing_over()?;
-            let reply = turn.start_item(ItemKind::AssistantText, "");
-            for piece in REPLY.split_inclusive(' ') {
+            let mut reply = turn.start_item(ItemKind::AssistantText, "");
+            let mut pieces = REPLY.split_inclusive(' ');
+            let mut piece = pieces.next();
+            while let Some(next) = piece {
                 tokio::select! {
-                    () = tokio::time::sleep(self.piece_delay) => turn.append(&reply, piece),
-                    FromUser::Interrupt = turn.from_user() => return Ok(()),
+                    () = tokio::time::sleep(self.piece_delay) => {
+                        turn.append(&reply, next);
+                        piece = pieces.next();
+                    }
+                    action = turn.from_user() => match action {
+                        FromUser::Interrupt => return Ok(()),
+                        FromUser::Steer(message) if turn.steer(message).is_some() => {
+                            let answering = turn.start_item(ItemKind::AssistantText, "");
+                            turn.complete(std::mem::replace(&mut reply, answering));
+                            pieces = REPLY.split_inclusive(' ');
+                            piece = pieces.next();
+                        }
+                        _ => {}
+                    },
                 }
             }
             turn.complete(reply);
