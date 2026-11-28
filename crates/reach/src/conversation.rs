@@ -5,13 +5,16 @@
 //! everything they reached judged.
 
 use crate::terminal::Terminal;
-use nullcode_protocol::{Answer, Hello, ItemKind, ItemState, Thread, ThreadId, decode, temporary_path_for_sockets};
+use nullcode_protocol::{
+    Answer, Delivery, Hello, ItemKind, ItemState, TaskStatus, Thread, ThreadId, decode, temporary_path_for_sockets,
+};
 use nullcode_reach::shell_stand_in::{EXIT, HEARD, PROMPT};
 use nullcode_reach::stand_in::{
-    ASK_WHAT_TO_DELEGATE_TO, CALL_A_TOOL, RAN, REFUSED, RESUMED, STOPPED, WAIT as WAIT_TO_BE_INTERRUPTED, WAITING,
+    ASK_WHAT_TO_DELEGATE_TO, CALL_A_TOOL, DELEGATE, DELEGATED, RAN, REFUSED, RESUMED, STOPPED, TOLD,
+    WAIT as WAIT_TO_BE_INTERRUPTED, WAITING,
 };
 use nullcode_reach::{Address, Allowed, Observation, Observed, Places, Reach, Reached};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
@@ -368,6 +371,8 @@ fn converse_with_claude(
     file.press_until(&mut terminal, ESCAPE, "the end of its turn, interrupted", |thread| turns_ended(thread) == 3)?;
     send(&mut terminal, ASK_WHAT_TO_DELEGATE_TO)?;
     file.wait_until("the end of its turn", |thread| turns_ended(thread) == 4)?;
+    send(&mut terminal, DELEGATE)?;
+    file.wait_until("the end of its turn, and of the turn the task's end woke", |thread| turns_ended(thread) == 6)?;
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     starting.finish(connects())?;
     started.signal(libc::SIGTERM)?;
@@ -389,11 +394,12 @@ fn converse_with_claude(
     let opening = Running::new("nullcode, opening the thread on Claude again and sending a message", opening, runs);
     terminal.wait_for("idle", WAIT)?;
     send(&mut terminal, MESSAGE)?;
-    file.wait_until("the end of its turn", |thread| turns_ended(thread) == 5)?;
+    file.wait_until("the end of its turn", |thread| turns_ended(thread) == 7)?;
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     opening.finish(connects())?;
     resumed.signal(libc::SIGTERM)?;
     resumed.finish(adapter())?;
+    let woken = woken(&file.read()?)?;
     file.holds(&[
         Turn { message: CALL_A_TOOL, items: vec![called(ItemState::Complete), asked(Answer::Allow), said(RAN)] },
         Turn { message: CALL_A_TOOL, items: vec![called(ItemState::Failed), asked(Answer::Deny), said(REFUSED)] },
@@ -401,8 +407,21 @@ fn converse_with_claude(
         // gave up waiting on never does.
         Turn { message: WAIT_TO_BE_INTERRUPTED, items: vec![said(WAITING), said(STOPPED), interrupted()] },
         Turn { message: ASK_WHAT_TO_DELEGATE_TO, items: vec![called(ItemState::Complete), said(DELEGATES_TO)] },
+        Turn { message: DELEGATE, items: vec![called(ItemState::Complete), said(DELEGATED)] },
+        Turn { message: &woken, items: vec![said(TOLD)] },
         Turn { message: MESSAGE, items: vec![said(RESUMED)] },
     ])
+}
+
+/// The message the daemon woke `thread` with once the task it delegated ended, which must have completed.
+fn woken(thread: &Thread) -> Result<String, String> {
+    let task = thread.task(1).ok_or("the thread holds no delegated task")?;
+    let Some(Delivery::Wake(message)) = task.delivered else { return Err("the task's end woke no turn".into()) };
+    if task.ended.as_ref().map(|ended| ended.status) != Some(TaskStatus::Completed) {
+        return Err(format!("the delegated task did not complete, but ended as {:?}", task.ended));
+    }
+    let message = thread.items.iter().find(|item| item.id == message).ok_or("the wake is not in the thread")?;
+    Ok(message.text.clone())
 }
 
 /// What the stand-in for `claude` replies once the daemon's tool, which it calls through the bridge, has named the
@@ -640,8 +659,8 @@ fn drawn_words(text: &str) -> Vec<String> {
 /// A turn a thread must hold: the message that opened it, and the items that answered it, in any order, since a tool's
 /// call and the request to use it may come either way round.
 #[derive(Debug)]
-struct Turn {
-    message: &'static str,
+struct Turn<'a> {
+    message: &'a str,
     items: Vec<Expect>,
 }
 
@@ -687,6 +706,8 @@ fn interrupted() -> Expect {
 struct ThreadFile {
     state: PathBuf,
     others: Vec<String>,
+    /// The thread once found, which stays the one as the threads it delegates to are made.
+    found: OnceCell<(String, PathBuf)>,
 }
 
 /// How long Esc is given to interrupt a turn before it is pressed again, should the interface not yet have known the
@@ -699,12 +720,17 @@ const ANSWER_KEYS: &str = "ctrl+n deny";
 
 impl ThreadFile {
     fn new(state: &Path, others: &[&str]) -> Self {
-        Self { state: state.to_owned(), others: others.iter().map(|other| (*other).to_owned()).collect() }
+        let others = others.iter().map(|other| (*other).to_owned()).collect();
+        Self { state: state.to_owned(), others, found: OnceCell::new() }
     }
 
     /// The thread's id and its file, once the daemon keeps it.
     fn found(&self) -> Result<(String, PathBuf), String> {
-        stored_thread(&self.state, &self.others)
+        if let Some(found) = self.found.get() {
+            return Ok(found.clone());
+        }
+        let found = stored_thread(&self.state, &self.others)?;
+        Ok(self.found.get_or_init(|| found).clone())
     }
 
     /// The thread, as the file holds it, read as the daemon reads it back.

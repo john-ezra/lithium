@@ -281,21 +281,12 @@ async fn discard(output: &mut Output) {
 impl Adapter {
     /// Starts `command` as the adapter of `thread`, named as `named`, such as "Claude's adapter", with its input and
     /// output piped to the daemon, in a process group of its own, which `groups` holds, once any adapter `thread` had
-    /// before has ended. Its stderr may quote the conversation, so it never reaches the daemon's: the daemon keeps
-    /// the end of it, to say why the adapter failed, and logs only that the adapter wrote there.
+    /// before has ended, or for no thread, beside any number of others. Its stderr may quote the conversation, so it
+    /// never reaches the daemon's: the daemon keeps the end of it, to say why the adapter failed, and logs only that
+    /// the adapter wrote there. It holds `held` until the adapter's group has ended and the adapter has been reaped,
+    /// or the daemon's runtime has ended, whichever comes first, so that what `held` stands for lives exactly as long
+    /// as the program.
     pub(crate) async fn spawn(
-        command: &mut Command,
-        named: &'static str,
-        thread: ThreadId,
-        groups: &Groups,
-    ) -> io::Result<Self> {
-        Self::spawn_holding(command, named, Some(thread), groups, ()).await
-    }
-
-    /// Starts `command` as [`Self::spawn`] does, or for no thread, beside any number of others, holding `held` until
-    /// the adapter's group has ended and the adapter has been reaped, or the daemon's runtime has ended, whichever
-    /// comes first, so that what `held` stands for lives exactly as long as the program.
-    pub(crate) async fn spawn_holding(
         command: &mut Command,
         named: &'static str,
         thread: Option<ThreadId>,
@@ -782,7 +773,8 @@ pub(crate) mod tests {
     async fn an_adapter_that_stops_is_spoken_of_by_the_name_it_was_given() {
         let mut command = Command::new("sh");
         command.args(["-c", "exit 3"]);
-        let mut adapter = Adapter::spawn(&mut command, "Some program", ThreadId(1), &Groups::default()).await.unwrap();
+        let mut adapter =
+            Adapter::spawn(&mut command, "Some program", Some(ThreadId(1)), &Groups::default(), ()).await.unwrap();
 
         let ended = tokio::time::timeout(Duration::from_secs(5), adapter.line()).await;
         let why = adapter.stopped(None).await;

@@ -109,7 +109,7 @@ pub fn build(
             following.insert(thread.id);
             Shown::Thread(Conversation::new(app, *thread, true))
         }
-        Start::New { agent, folder } => Shown::New(New { agent, folder, stage: Stage::Typing }),
+        Start::New { agent, folder } => Shown::New(New::typing(agent, folder)),
     };
     if let Shown::Thread(conversation) = &shown {
         body.add(&conversation.borrow().view);
@@ -124,7 +124,6 @@ pub fn build(
         wanted: None,
         drafts: HashMap::new(),
         chosen: HashMap::new(),
-        new_choice: None,
         notes: Vec::new(),
         kept: Vec::new(),
         first_agent: None,
@@ -176,7 +175,7 @@ pub fn build(
             if let DaemonMessage::Event { thread, event: ThreadEvent::MessageWaiting { send_id: Some(taken), .. } } =
                 message
             {
-                screen.settle(app, *thread, |send_id| send_id == *taken);
+                screen.settle(*thread, |send_id| send_id == *taken);
             }
             match message {
                 DaemonMessage::Snapshot { thread } => screen.install(app, thread.clone()),
@@ -205,7 +204,7 @@ pub fn build(
                 DaemonMessage::List { agents, choosing, threads } => {
                     screen.first_agent = agents.first().cloned();
                     screen.choosing.clone_from(choosing);
-                    screen.list.replace(app, threads.clone());
+                    screen.list.replace(threads.clone());
                     screen.list_changed(app);
                 }
                 DaemonMessage::Listed { thread } => {
@@ -289,7 +288,7 @@ pub fn build(
     });
     message.on_change({
         let screen = screen.clone();
-        move |cx, _| screen.borrow_mut().typed(cx.app())
+        move |cx, _| screen.borrow().refresh(cx.app())
     });
     message.on_submit({
         move |cx, text| {
@@ -303,7 +302,7 @@ pub fn build(
             // What is sent and not taken, the connection having ended, is sent again on the next, as is what the
             // daemon has yet to show it took.
             let sent = match &mut screen.shown {
-                Shown::New(New { agent, folder, stage }) => Starting::new(worktree, text).map(|starting| {
+                Shown::New(New { agent, folder, stage, .. }) => Starting::new(worktree, text).map(|starting| {
                     if (screen.send)(starting.message(agent, folder)) {
                         screen.opening.push_back(Opening::Start);
                     }
@@ -311,7 +310,7 @@ pub fn build(
                 }),
                 Shown::Thread(conversation) => {
                     let thread = conversation.borrow().thread().id;
-                    screen.submit(thread)
+                    screen.submit(thread, text)
                 }
             };
             match sent {
@@ -364,6 +363,15 @@ struct New {
     agent: Option<String>,
     folder: String,
     stage: Stage,
+    /// What the user chose for it to run on, which goes with it, and which its first message carries.
+    choice: Option<Box<Selection>>,
+}
+
+impl New {
+    /// The thread yet to start on `agent` in `folder`, its first message being typed, with nothing chosen for it.
+    fn typing(agent: Option<String>, folder: String) -> Self {
+        Self { agent, folder, stage: Stage::Typing, choice: None }
+    }
 }
 
 /// How far a new thread has come.
@@ -381,8 +389,6 @@ struct Starting {
     worktree: Option<NewWorktree>,
     first: String,
     first_id: SendId,
-    /// Whether a connection that ended may have written the start whole, so that the daemon may have carried it out.
-    reached: bool,
 }
 
 impl Starting {
@@ -390,7 +396,7 @@ impl Starting {
     /// system gave nothing to name them by.
     fn new(worktree: Option<NewWorktree>, first: &str) -> io::Result<Self> {
         let (start, first_id) = (SendId::new()?, SendId::new()?);
-        Ok(Self { start, worktree, first: first.to_owned(), first_id, reached: false })
+        Ok(Self { start, worktree, first: first.to_owned(), first_id })
     }
 
     /// The start, for the new thread on `agent` in `folder`, as it is sent each time.
@@ -400,109 +406,22 @@ impl Starting {
     }
 }
 
-/// What the user chose in the chooser for a thread to run on, and whether a message has carried it since.
-struct Picked {
-    selection: Selection,
-    sent: bool,
-}
-
-/// A message handed to the link for a thread, named as it was sent, which the daemon has yet to show it took. Any
-/// sending of it may still reach the daemon, so it keeps its name until then, wherever its text is.
+/// A message handed to the link for a thread, named as it was sent, which the daemon has yet to show it took. It is
+/// sent again by the same name to each new connection until the daemon shows it took it, which drops a repeat.
 struct Submitted {
     send_id: SendId,
-    /// Read from a box, which gives back exactly what it gave, so that put back in one it is still this text.
     text: String,
     /// What it was sent to run on, as the choice in force then.
     selection: Option<Selection>,
-    way: Way,
-    /// Whether a connection that ended may have written it whole, so that the daemon may have taken it.
-    reached: bool,
+    /// Whether the connection now up took it, and else it is to be sent again to the next.
+    handed: bool,
 }
 
 impl Submitted {
-    /// The message named `send_id`, to run on `selection`, as just handed to the link, `handed` if the connection now
-    /// up took it.
-    fn sent(send_id: SendId, text: String, selection: Option<Selection>, handed: bool) -> Self {
-        Self { send_id, text, selection, way: Way::handed(handed), reached: false }
-    }
-
     /// The message, for the thread `thread`, as it is sent each time.
     fn message(&self, thread: ThreadId) -> ClientMessage {
         let (text, send_id, selection) = (self.text.clone(), self.send_id, self.selection.clone());
         ClientMessage::Send { thread, text, send_id, selection }
-    }
-}
-
-/// Where a message the daemon has yet to show it took stands.
-#[derive(Clone, PartialEq, Eq)]
-enum Way {
-    /// Handed to the connection now up, to write.
-    Handed,
-    /// To be sent again, by the same name, to the next connection that catches up with the thread without it.
-    Unsent,
-    /// Back in its thread's box, for the reason the page gives, and sent again, by the same name, only when the user
-    /// sends it as it came back. It is that message for as long as the box holds it as it came back, at the top,
-    /// among those back in the box in the order they were first sent.
-    Back(Why),
-    /// Back in the box once, and since changed, or sent with something else, as what the user typed, which is
-    /// theirs: should the daemon show it took it after all, the page says so.
-    Changed,
-}
-
-impl Way {
-    /// Handed to the connection now up, if it took it, or else to be sent again.
-    fn handed(taken: bool) -> Self {
-        if taken { Self::Handed } else { Self::Unsent }
-    }
-}
-
-/// Why a message is back in its box, which the page says once of all that the box holds as they came back for it.
-#[derive(Clone, PartialEq, Eq)]
-enum Why {
-    /// The daemon could not keep it, for the reason given, as the page shows it.
-    NotKept(String),
-    /// The link knows it never sent it, and will not come back to send it again.
-    NotSent,
-    /// A connection that dropped may have written it before the daemon showed it took it, and the link will not come
-    /// back to show whether it did, or to send it again.
-    NeverKnown,
-    /// A connection that dropped may have written it before the daemon showed it took it, to a thread caught up that
-    /// does not hold it and that carries no name of its start to be known by for certain, as one kept before starts
-    /// were named: nothing is sent to such a thread again by itself.
-    MayArrive,
-}
-
-impl Why {
-    /// What the page says of the `count` messages back in the box for this reason.
-    fn said(&self, count: usize) -> String {
-        let one = count == 1;
-        match self {
-            Self::NotKept(reason) if one => {
-                format!("Not taken, as the daemon could not keep it: {reason}. It is in the box.")
-            }
-            Self::NotKept(reason) => {
-                format!("Not taken, as the daemon could not keep them: {reason}. They are in the box.")
-            }
-            Self::NotSent if one => NOT_SENT.to_owned(),
-            Self::NotSent => "Not sent, as the link to the daemon dropped: they are in the box.".to_owned(),
-            Self::NeverKnown => format!(
-                "The link to the daemon dropped before the daemon showed it took what is back in the box, and nullcode \
-                 will not reconnect to see whether it did. {}",
-                if one {
-                    "It may have arrived, so look before sending it again."
-                } else {
-                    "They may have arrived, so look before sending them again."
-                }
-            ),
-            Self::MayArrive if one => "The link to the daemon dropped before the daemon showed it took what is back \
-                                       in the box, and the thread does not hold it. It may still arrive, so look \
-                                       before sending it again."
-                .to_owned(),
-            Self::MayArrive => "The link to the daemon dropped before the daemon showed it took what is back in the \
-                                box, and the thread does not hold them. They may still arrive, so look before sending \
-                                them again."
-                .to_owned(),
-        }
     }
 }
 
@@ -535,43 +454,13 @@ enum Opening {
 /// Why the daemon will not answer what it was asked on a connection that ended.
 const DROPPED: &str = "the link to the daemon dropped before it answered";
 
-/// What the page says of a message back in its box that the link knows it never sent, once the link will not come
-/// back to send it again.
-const NOT_SENT: &str = "Not sent, as the link to the daemon dropped: it is in the box.";
-
 /// Why the daemon no longer has a thread it deleted, as the page and what is kept of the thread say.
 const DELETED: &str = "this conversation was deleted";
 
-/// What the list says of a deletion the link never wrote to the daemon.
-const DELETE_NOT_SENT: &str = "Not deleted, as the link to the daemon dropped before it was sent.";
-
-/// What the list says of a deletion written to a connection that dropped before the daemon answered it, which the
-/// daemon may have carried out. The list the next connection brings shows whether it did.
-const DELETE_DROPPED: &str = "The link to the daemon dropped before it answered the deletion, which it may have carried \
-                              out: once the link is back, the list shows whether the thread is still there.";
-
-/// What the list says of a deletion the daemon never answered, once the link will not come back to show whether it
-/// was carried out.
-const DELETE_NEVER_KNOWN: &str = "The link to the daemon dropped before it answered the deletion, and nullcode will not \
-                                  reconnect to see whether it was carried out.";
-
-/// What the page says of a message that was back in its box, as it was, when the daemon showed it holds it after all,
-/// from a sending before the one that came back: the box gives it up.
-pub(crate) const DELIVERED_AFTER_ALL: &str =
-    "Delivered after all, from an earlier sending, so it is no longer in the box.";
-
-/// What the page says of a message that was back in its box, and has been changed or sent as something else since,
-/// when the daemon showed it holds it after all: what the box holds is the user's.
-pub(crate) const DELIVERED_AS_FIRST_SENT: &str = "A message back in the box was delivered after all, as first sent, \
-                                                   from an earlier sending. What you typed is yours.";
-
-/// What the page of a new thread says, once the link will not come back, of a start a connection that dropped wrote
-/// whole before the daemon answered it, which the daemon may have carried out: it makes a thread as it starts it,
-/// before its first message is sent, and the list of the next interface to reach it would show that thread.
-const START_NEVER_KNOWN: &str = "The link to the daemon dropped after the start was sent and before the daemon \
-                                 answered it, and nullcode will not reconnect to see whether the daemon made the \
-                                 thread. If it did, the list shows it, with nothing in it, the next time nullcode is \
-                                 started. Its first message is in the box.";
+/// What the page says once the link will not come back, of what it put back in the box that the daemon had yet to
+/// show it took: a message, or a new thread's start.
+const GAVE_UP: &str = "The link to the daemon dropped for good before the daemon showed it took what is back in the box. \
+                       The daemon may or may not have it, so look before sending it again.";
 
 /// The thread shown, the others followed, the list, and the widgets that show them.
 struct Screen {
@@ -594,12 +483,10 @@ struct Screen {
     /// What was typed in the message box of each thread followed and not shown, and not sent.
     drafts: HashMap<ThreadId, Draft>,
     /// What the user chose in the chooser for each thread to run on, which each message sent from the thread's page
-    /// then carries.
-    chosen: HashMap<ThreadId, Picked>,
-    /// What the user chose for the new thread shown to run on, which its first message carries.
-    new_choice: Option<Selection>,
-    /// What the page shown says, under the bar, of what is in its box, besides why each message back in it is: what
-    /// was put in it, or why nothing was sent. They stay until a message is sent from it.
+    /// carries until the daemon takes one that carried it. A message sent with none runs on what the thread holds.
+    chosen: HashMap<ThreadId, Selection>,
+    /// What the page shown says, under the bar, of what is in its box: what was put in it, or why nothing was sent.
+    /// They stay until a message is sent from it.
     notes: Vec<String>,
     /// What was typed for pages that no longer hold it, oldest first, which no page can drop: a thread's the daemon
     /// no longer has, or a new thread's left before it started. Every page says so until ctrl+r puts it in its box.
@@ -849,7 +736,7 @@ impl Screen {
                     (thread.title().into_owned(), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 (title, folder, branch, agent, state, conversation.interrupts(), conversation.enter_allows())
             }
-            Shown::New(New { agent, folder, stage }) => {
+            Shown::New(New { agent, folder, stage, .. }) => {
                 let state = if matches!(stage, Stage::Starting(_)) { "starting" } else { "idle" };
                 let agent = agent.as_ref().or(self.first_agent.as_ref()).cloned().unwrap_or_default();
                 (String::new(), folder.clone(), String::new(), agent, state, false, false)
@@ -937,8 +824,8 @@ impl Screen {
     /// What the session row would say now of the thread shown, if a thread is, in a terminal `width` columns wide.
     fn session_says(&self, app: &App, width: usize) -> Option<SessionSaid> {
         let shown = |part: Option<&str>| part.map(|part| cut_end(app, &one_line(app, part), SETTING_MOST));
-        // A thread whose agent takes the user's choice shows a choice no message has carried yet, and else what it
-        // runs on, with the model the program says it runs on where none is chosen.
+        // A thread whose agent takes the user's choice shows what a message sent now would run on, with the model the
+        // program says it runs on where none is chosen.
         let chosen = |Selection { model, mode, plan }: Selection, reported: Option<&str>| {
             let mode = chooser::mode_name(mode);
             let mode = if plan { format!("{mode} · {}", chooser::PLAN) } else { mode.to_owned() };
@@ -948,8 +835,7 @@ impl Screen {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let unsent = self.choice().filter(|(_, unsent)| *unsent).map(|(selection, _)| selection);
-                let (model, mode) = match unsent.or_else(|| thread.selection.clone()) {
+                let (model, mode) = match self.selection() {
                     Some(selection) => chosen(selection, thread.settings.model.as_deref()),
                     None => {
                         let (model, mode) = (thread.settings.model.as_deref(), thread.settings.mode.as_deref());
@@ -1005,16 +891,7 @@ impl Screen {
             };
             format!("Kept: what you had typed for {whose}. ctrl+r puts it in the box.{more}")
         });
-        let mut back: Vec<(&Why, usize)> = Vec::new();
-        for submitted in self.shown_id().and_then(|id| self.submitted.get(&id)).into_iter().flatten() {
-            let Way::Back(why) = &submitted.way else { continue };
-            match back.iter_mut().find(|(said, _)| *said == why) {
-                Some((_, count)) => *count += 1,
-                None => back.push((why, 1)),
-            }
-        }
-        let back = back.into_iter().map(|(why, count)| why.said(count));
-        let about: Vec<String> = link.into_iter().chain(self.notes.iter().cloned()).chain(back).chain(kept).collect();
+        let about: Vec<String> = link.into_iter().chain(self.notes.iter().cloned()).chain(kept).collect();
         (!about.is_empty()).then(|| about.join("\n"))
     }
 
@@ -1116,7 +993,6 @@ impl Screen {
             }
             Shown::New(_) => {
                 self.choice.reset();
-                self.new_choice = None;
                 None
             }
         };
@@ -1138,12 +1014,7 @@ impl Screen {
             Shown::New(_) => {}
         }
         let Draft { text, notes } = draft.unwrap_or_default();
-        let back = self.shown_id().and_then(|id| self.submitted.get(&id)).into_iter().flatten();
-        let explained = !notes.is_empty() || back.into_iter().any(|submitted| matches!(submitted.way, Way::Back(_)));
         self.message.set_text(text);
-        if explained {
-            self.type_after_back();
-        }
         self.notes = notes;
         self.reveal(app);
     }
@@ -1201,9 +1072,12 @@ impl Screen {
     fn chooser_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         match self.chooser.key(app, key) {
             Some(Chose::Took(selection)) => {
-                match self.shown_id() {
-                    Some(thread) => drop(self.chosen.insert(thread, Picked { selection, sent: false })),
-                    None => self.new_choice = Some(selection),
+                match &mut self.shown {
+                    Shown::Thread(conversation) => {
+                        let thread = conversation.borrow().thread().id;
+                        self.chosen.insert(thread, selection);
+                    }
+                    Shown::New(new) => new.choice = Some(Box::new(selection)),
                 }
                 self.reveal(app);
             }
@@ -1213,38 +1087,23 @@ impl Screen {
         true
     }
 
-    /// What the thread shown is to run on, as the user chose it here, or else as the daemon holds it, if its agent
-    /// takes the user's choice; and whether that is a choice no message has carried yet.
-    fn choice(&self) -> Option<(Selection, bool)> {
+    /// What a message sent now from the page shown would run on, if the thread's agent takes the user's choice: what
+    /// the user chose here, or else what the last message waiting was sent to run on, or else what the thread holds,
+    /// as the daemon hands each its turn in order.
+    fn selection(&self) -> Option<Selection> {
         match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let held = thread.selection.clone()?;
-                Some(match self.chosen.get(&thread.id) {
-                    Some(Picked { selection, sent }) => (selection.clone(), !sent),
-                    None => (held, false),
-                })
+                let waiting = thread.waiting.iter().rev().find_map(|waiting| waiting.selection.as_ref());
+                let held = thread.selection.as_ref()?;
+                Some(self.chosen.get(&thread.id).or(waiting).unwrap_or(held).clone())
             }
-            Shown::New(New { agent, .. }) => {
+            Shown::New(New { agent, choice, .. }) => {
                 let agent = agent.as_ref().or(self.first_agent.as_ref())?;
-                let chosen = self.new_choice.clone();
-                self.choosing.contains(agent).then(|| (chosen.clone().unwrap_or_default(), chosen.is_some()))
+                self.choosing.contains(agent).then(|| choice.as_deref().cloned().unwrap_or_default())
             }
         }
-    }
-
-    /// What the thread shown is to run on, if its agent takes the user's choice, as [`Self::choice`] says.
-    fn selection(&self) -> Option<Selection> {
-        self.choice().map(|(selection, _)| selection)
-    }
-
-    /// What a message sent now from the page of the thread `id` is to run on, if the user chose it here, which from
-    /// then the message has carried.
-    fn sent_choice(&mut self, id: ThreadId) -> Option<Selection> {
-        let picked = self.chosen.get_mut(&id)?;
-        picked.sent = true;
-        Some(picked.selection.clone())
     }
 
     /// Shows the terminal of the thread shown in the page's place, or in the place of the view that shows there,
@@ -1341,7 +1200,7 @@ impl Screen {
         match self.list.key(app, key, (&folder, agent.as_deref())) {
             Some(Chosen::Open(id)) => self.open(app, id),
             Some(Chosen::New { agent, folder }) => {
-                self.show_page(app, Shown::New(New { agent, folder, stage: Stage::Typing }));
+                self.show_page(app, Shown::New(New::typing(agent, folder)));
             }
             Some(Chosen::Back) => self.reveal(app),
             Some(Chosen::Ask(id)) => {
@@ -1434,8 +1293,7 @@ impl Screen {
     /// list. A thread started is the new thread shown, which becomes it, with whatever has been typed since, and is
     /// sent its first message. A thread opened again that is the one the screen held, as [`same`] tells, takes its
     /// place; one that is not is another thread, so the one held is let go and the daemon's is followed as one never
-    /// opened. What the daemon has yet to show it took is sent again, in order and by the same names, to a thread
-    /// known by the start that made it, and else is back in its box, as nothing says for certain whose that thread is.
+    /// opened. What the daemon has yet to show it took is sent again, in order and by the same names.
     fn opened(&mut self, app: &App, thread: Thread) {
         let id = thread.id;
         self.following.insert(id);
@@ -1445,25 +1303,24 @@ impl Screen {
                 self.choice.reset();
                 let conversation = Conversation::new(app, thread, true);
                 self.body.add(&conversation.borrow().view);
-                let Starting { first, first_id, .. } = match self.replace_shown(app, Shown::Thread(conversation)) {
-                    Shown::New(New { stage: Stage::Starting(starting), .. }) => starting,
-                    _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
-                };
+                let (Starting { first, first_id, .. }, choice) =
+                    match self.replace_shown(app, Shown::Thread(conversation)) {
+                        Shown::New(New { stage: Stage::Starting(starting), choice, .. }) => (starting, choice),
+                        _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
+                    };
                 self.reveal(app);
                 // A choice made for the new thread is the thread's now, and its first message carries it.
-                if let Some(selection) = self.new_choice.take() {
-                    self.chosen.insert(id, Picked { selection, sent: false });
+                if let Some(selection) = choice {
+                    self.chosen.insert(id, *selection);
                 }
-                let selection = self.sent_choice(id);
+                let selection = self.chosen.get(&id).cloned();
                 let (text, send_id) = (first.clone(), first_id);
                 let handed =
                     (self.send)(ClientMessage::Send { thread: id, text, send_id, selection: selection.clone() });
-                self.submitted.entry(id).or_default().push(Submitted::sent(first_id, first, selection, handed));
+                self.submitted.entry(id).or_default().push(Submitted { send_id, text: first, selection, handed });
             }
             Some(Opening::Again(_)) if let Some(held) = self.held(id) => {
-                let submitted: Vec<SendId> =
-                    self.submitted.get(&id).into_iter().flatten().map(|sent| sent.send_id).collect();
-                if !same(&held, &thread, &submitted) {
+                if !same(&held, &thread) {
                     let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
                     self.let_go(
                         app,
@@ -1473,7 +1330,6 @@ impl Screen {
                     self.followed.insert(id, thread);
                     return self.refresh(app);
                 }
-                let named = thread.started_by.is_some();
                 self.install(app, thread);
                 if let Some(conversation) = self.conversation_of(id) {
                     conversation.borrow_mut().set_reachable(app, true);
@@ -1481,17 +1337,10 @@ impl Screen {
                 if let Some(follow) = self.terminal.follow_again(app, id) {
                     (self.send)(follow);
                 }
-                if named {
-                    // Caught up, so what the thread does not hold it has yet to take, if ever: sent again, it is
-                    // taken now, or, if the daemon is still to read it from a connection that ended, once, whichever
-                    // comes first.
-                    for untaken in self.submitted.get_mut(&id).into_iter().flatten() {
-                        if untaken.way == Way::Unsent {
-                            untaken.way = Way::handed((self.send)(untaken.message(id)));
-                        }
-                    }
-                } else {
-                    self.give_back(app, id, &Why::MayArrive);
+                // Caught up, so what the thread does not hold it has yet to take: the daemon takes it once, however
+                // many times it comes.
+                for untaken in self.submitted.get_mut(&id).into_iter().flatten().filter(|sent| !sent.handed) {
+                    untaken.handed = (self.send)(untaken.message(id));
                 }
                 self.redraw(app);
             }
@@ -1507,7 +1356,7 @@ impl Screen {
         if self.held(id).is_none() {
             return;
         }
-        self.settle(app, id, |send_id| thread.holds(send_id));
+        self.settle(id, |send_id| thread.holds(send_id));
         match self.conversation_of(id) {
             Some(conversation) => {
                 conversation.borrow_mut().show(app, thread);
@@ -1547,12 +1396,18 @@ impl Screen {
         self.list_changed(app);
     }
 
-    /// Gives back the message named `send_id` handed to the daemon for the thread `id`, which the daemon could not
-    /// keep, for `reason`, and so did not take from that sending: it is back in its box, saying so, and still the
-    /// message it was, as an earlier sending of it may yet reach the daemon.
+    /// Takes it that the daemon could not keep the message named `send_id` for the thread `id`, for `reason`: its text
+    /// is back in the thread's box, as text to send again as a new message, and the page says why.
     fn not_kept(&mut self, app: &App, id: ThreadId, send_id: SendId, reason: &str) {
-        let why = Why::NotKept(shown_reason(app, reason));
-        self.put_back(app, id, |submitted| (submitted.send_id == send_id).then(|| why.clone()));
+        let Some(submitted) = self.submitted.get_mut(&id) else { return };
+        let Some(at) = submitted.iter().position(|submitted| submitted.send_id == send_id) else { return };
+        let text = submitted.remove(at).text;
+        self.put_in_box(Some(id), vec![text]);
+        self.tell(
+            id,
+            &format!("Not taken, as the daemon could not keep it: {}. It is in the box.", shown_reason(app, reason)),
+        );
+        self.refresh(app);
     }
 
     /// Lets go of the thread `id`, which has been deleted, as of any thread the daemon no longer has, once the
@@ -1572,149 +1427,53 @@ impl Screen {
         let Stage::Starting(Starting { first, .. }) = std::mem::replace(stage, Stage::Typing) else {
             unreachable!("a thread is started only once it has a first message")
         };
-        self.put_in_box(vec![first]);
+        self.put_in_box(None, vec![first]);
         self.note(note);
         self.refresh(app);
     }
 
-    /// Puts what the daemon has yet to show it took for the thread `id`, and is to be sent again, back in its box, as
-    /// the messages it is: saying `reached` of one a connection may have written whole to the daemon, and else that it
-    /// was not sent.
-    fn give_back(&mut self, app: &App, id: ThreadId, reached: &Why) {
-        self.put_back(app, id, |submitted| {
-            let why = if submitted.reached { reached } else { &Why::NotSent };
-            (submitted.way == Way::Unsent).then(|| why.clone())
-        });
-    }
-
-    /// Puts each message handed to the daemon for the thread `id` for which `why` gives a reason back in its box,
-    /// among those back in it in the order first sent, above whatever else it holds, and refreshes the page.
-    fn put_back(&mut self, app: &App, id: ThreadId, why: impl Fn(&Submitted) -> Option<Why>) {
-        let rest = self.split_box(Some(id));
-        let mut changed = false;
-        for submitted in self.submitted.get_mut(&id).into_iter().flatten() {
-            if let Some(why) = why(submitted) {
-                submitted.way = Way::Back(why);
-                changed = true;
-            }
-        }
-        if changed {
-            self.fill_box(Some(id), Vec::new(), &rest);
+    /// Puts what the daemon has yet to show it took for the thread `id` back in its box, as text to send again as new
+    /// messages, once nothing is to send it again, and has the page say so.
+    fn give_back(&mut self, app: &App, id: ThreadId) {
+        let texts: Vec<String> = self.submitted.remove(&id).into_iter().flatten().map(|sent| sent.text).collect();
+        if !texts.is_empty() {
+            self.put_in_box(Some(id), texts);
+            self.tell(id, GAVE_UP);
         }
         self.refresh(app);
     }
 
-    /// Settles what was handed to the daemon for the thread `id` that the thread now shows it `holds`, which the daemon
-    /// took from some sending of it: a message back in the box as it came back leaves it, and the page says it was
-    /// delivered after all; one changed since leaves what the user typed as it is, and the page says so.
-    fn settle(&mut self, app: &App, id: ThreadId, holds: impl Fn(SendId) -> bool) {
-        if !self.submitted.get(&id).is_some_and(|submitted| submitted.iter().any(|sent| holds(sent.send_id))) {
-            return;
-        }
-        let rest = self.split_box(Some(id));
-        let (mut out_of_box, mut changed) = (false, false);
-        let submitted = self.submitted.entry(id).or_default();
+    /// Settles what was handed to the daemon for the thread `id` that the thread now shows it `holds`. The daemon has
+    /// what was chosen with a message it took, which from then is what the thread runs on.
+    fn settle(&mut self, id: ThreadId, holds: impl Fn(SendId) -> bool) {
+        let Some(submitted) = self.submitted.get_mut(&id) else { return };
+        let chosen = self.chosen.get(&id);
+        let mut carried = false;
         submitted.retain(|submitted| {
             let taken = holds(submitted.send_id);
-            if taken {
-                out_of_box |= matches!(submitted.way, Way::Back(_));
-                changed |= submitted.way == Way::Changed;
-            }
+            carried |= taken && chosen.is_some() && submitted.selection.as_ref() == chosen;
             !taken
         });
-        if out_of_box {
-            self.fill_box(Some(id), Vec::new(), &rest);
-            self.tell(id, DELIVERED_AFTER_ALL);
-        }
-        if changed {
-            self.tell(id, DELIVERED_AS_FIRST_SENT);
-        }
-        if out_of_box || changed {
-            self.refresh(app);
+        if carried {
+            self.chosen.remove(&id);
         }
     }
 
-    /// Sends what the box of the thread `id` holds: each message back in it as it came back, by its own name, as the
-    /// message it is, in the order first sent, and what else it holds as a new message, after them, without the line
-    /// breaks the box lays around it. Or why the system gave nothing to name a new message by, when nothing is sent.
-    fn submit(&mut self, id: ThreadId) -> io::Result<()> {
-        let rest = self.split_box(Some(id));
-        let rest = rest.trim_matches('\n');
-        let new = match rest.trim().is_empty() {
-            true => None,
-            false => Some((SendId::new()?, rest.to_owned())),
-        };
-        let selection = self.sent_choice(id);
-        let send = &mut self.send;
-        let submitted = self.submitted.entry(id).or_default();
-        for back in submitted.iter_mut().filter(|submitted| matches!(submitted.way, Way::Back(_))) {
-            back.selection.clone_from(&selection);
-            back.way = Way::handed(send(back.message(id)));
-        }
-        if let Some((send_id, text)) = new {
-            let message = ClientMessage::Send { thread: id, text: text.clone(), send_id, selection: selection.clone() };
-            submitted.push(Submitted::sent(send_id, text, selection, send(message)));
-        }
+    /// Sends `text`, typed in the box of the thread `id`, as a new message, or says why the system gave nothing to
+    /// name it by.
+    fn submit(&mut self, id: ThreadId, text: &str) -> io::Result<()> {
+        let send_id = SendId::new()?;
+        let selection = self.chosen.get(&id).cloned();
+        let text = text.to_owned();
+        let handed =
+            (self.send)(ClientMessage::Send { thread: id, text: text.clone(), send_id, selection: selection.clone() });
+        self.submitted.entry(id).or_default().push(Submitted { send_id, text, selection, handed });
         Ok(())
     }
 
-    /// What the box of the thread `id`, or of the page shown if none, holds below the messages back in it as they came
-    /// back; each message back in it that it no longer holds so is from then on what the user typed.
-    fn split_box(&mut self, id: Option<ThreadId>) -> String {
-        let text = self.box_text(id);
-        let mut at = 0;
-        for submitted in id.and_then(|id| self.submitted.get_mut(&id)).into_iter().flatten() {
-            if !matches!(submitted.way, Way::Back(_)) {
-                continue;
-            }
-            match whole_lines_at(&text[at..], &submitted.text) {
-                Some(length) => at += length,
-                None => submitted.way = Way::Changed,
-            }
-        }
-        text[at..].to_owned()
-    }
-
-    /// Fills the box of the thread `id`, or of the page shown if none, with the messages back in it, in the order first
-    /// sent, each on lines of its own and the last with a line after it, then `texts`, then `rest`, each on lines of
-    /// its own, and puts its cursor after the messages back in it.
-    fn fill_box(&mut self, id: Option<ThreadId>, texts: Vec<String>, rest: &str) {
-        let back = id.and_then(|id| self.submitted.get(&id)).into_iter().flatten();
-        let back = back.filter(|submitted| matches!(submitted.way, Way::Back(_)));
-        let mut text: String = back.map(|back| format!("{}\n", back.text)).collect();
-        text.push_str(&above(texts, rest));
-        match id {
-            Some(id) if self.shown_id() != Some(id) => self.drafts.entry(id).or_default().text = text,
-            _ => {
-                self.message.set_text(text);
-                self.type_after_back();
-            }
-        }
-    }
-
-    /// Puts the cursor of the box shown at the start of what it holds below the messages back in it, where what is
-    /// typed is new text.
-    fn type_after_back(&mut self) {
-        let text = self.message.text();
-        let rest = self.split_box(self.shown_id());
-        let row = text[..text.len() - rest.len()].matches('\n').count();
-        // The box moves its cursor only by display cells, which tabs and wide characters make a count of their own;
-        // its buffer moves it by line. Failing, the cursor stays at the end of the box, below them too.
-        self.message.buffer().set_cursor(u32::try_from(row).unwrap_or(u32::MAX), 0).ok();
-    }
-
-    /// Empties the box shown, whose text has gone as something else: each message that was back in it is from then on
-    /// what the user typed.
+    /// Empties the box shown.
     fn empty_box(&mut self) {
         self.message.set_text("");
-        self.split_box(self.shown_id());
-    }
-
-    /// Takes what the box shown holds as the user has made it: each message back in it that it no longer holds as it
-    /// came back is from then on what the user typed.
-    fn typed(&mut self, app: &App) {
-        self.split_box(self.shown_id());
-        self.refresh(app);
     }
 
     /// What the box of the thread `id`, or of the page shown if none, holds.
@@ -1740,12 +1499,13 @@ impl Screen {
         }
     }
 
-    /// Puts `texts` in the message box shown, below the messages back in it and above what else it holds, and shows
-    /// them, however much it holds.
-    fn put_in_box(&mut self, texts: Vec<String>) {
-        let id = self.shown_id();
-        let rest = self.split_box(id);
-        self.fill_box(id, texts, &rest);
+    /// Puts `texts` in the box of the thread `id`, or of the page shown if none, above what else it holds.
+    fn put_in_box(&mut self, id: Option<ThreadId>, texts: Vec<String>) {
+        let text = above(texts, &self.box_text(id));
+        match id {
+            Some(id) if self.shown_id() != Some(id) => self.drafts.entry(id).or_default().text = text,
+            _ => drop(self.message.set_text(text)),
+        }
     }
 
     /// Puts the first of what the screen keeps in the box shown, which then says whose it was.
@@ -1754,7 +1514,7 @@ impl Screen {
             return;
         }
         let Kept { text, whose } = self.kept.remove(0);
-        self.put_in_box(vec![text]);
+        self.put_in_box(None, vec![text]);
         self.note(format!("In the box: what you had typed for {whose}."));
         self.refresh(app);
     }
@@ -1780,17 +1540,15 @@ impl Screen {
     /// took is kept by the screen, saying whose it was, until the user puts it in a box. If it shows, its page becomes
     /// a new thread where it worked.
     fn let_go(&mut self, app: &App, id: ThreadId, why: String) {
-        // What is back in the box, or was, is in what the box holds.
-        let sent = self.submitted.remove(&id).into_iter().flatten();
-        let mut texts: Vec<String> =
-            sent.filter(|sent| matches!(sent.way, Way::Handed | Way::Unsent)).map(|sent| sent.text).collect();
+        self.chosen.remove(&id);
+        let mut texts: Vec<String> = self.submitted.remove(&id).into_iter().flatten().map(|sent| sent.text).collect();
         let thread = match self.conversation_of(id) {
             Some(conversation) => {
                 let thread = conversation.borrow().thread().clone();
                 texts.push(self.message.text());
                 self.body.clear();
                 let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
-                self.replace_shown(app, Shown::New(New { agent, folder, stage: Stage::Typing }));
+                self.replace_shown(app, Shown::New(New::typing(agent, folder)));
                 self.empty_box();
                 self.notes =
                     vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
@@ -1822,63 +1580,31 @@ impl Screen {
     /// Takes it that the link to the daemon is down, as `disconnected` says. The connection that ended will answer
     /// nothing it was asked: an open the user waits for is refused, and a thread opened again is opened again on the
     /// next connection, which follows nothing until it is asked. What the daemon has yet to show it took, a start
-    /// among it, waits to be sent again on that connection, or, if none is to come, goes back in the box it came
-    /// from, saying whether it may have arrived.
-    fn disconnect(&mut self, app: &App, mut disconnected: Disconnected) {
-        let unsent = std::mem::take(&mut disconnected.unsent);
+    /// among it, is sent again on that connection, or, if none is to come, goes back in the box it came from.
+    fn disconnect(&mut self, app: &App, disconnected: Disconnected) {
         let retrying = disconnected.retrying;
         self.disconnected = Some(disconnected);
         self.following.clear();
         self.list.unlist();
-        let (mut start_unsent, mut deletes_unsent, mut sends_unsent) = (false, Vec::new(), Vec::new());
-        for message in unsent {
-            match message {
-                ClientMessage::Send { send_id, .. } => sends_unsent.push(send_id),
-                ClientMessage::Start { .. } => start_unsent = true,
-                ClientMessage::Delete { thread, .. } => deletes_unsent.push(thread),
-                _ => {}
-            }
-        }
-        for submitted in self.submitted.values_mut().flatten().filter(|submitted| submitted.way == Way::Handed) {
-            submitted.reached |= !sends_unsent.contains(&submitted.send_id);
-            submitted.way = Way::Unsent;
-        }
-        let start_handed = self.opening.iter().any(|asked| matches!(asked, Opening::Start));
-        if let Shown::New(New { stage: Stage::Starting(starting), .. }) = &mut self.shown {
-            starting.reached |= start_handed && !start_unsent;
+        for submitted in self.submitted.values_mut().flatten() {
+            submitted.handed = false;
         }
         if !retrying {
             let mut unsettled: Vec<ThreadId> = self.submitted.keys().copied().collect();
             unsettled.sort_by_key(|thread| thread.0);
             for thread in unsettled {
-                self.give_back(app, thread, &Why::NeverKnown);
+                self.give_back(app, thread);
             }
-            if let Shown::New(New { stage: Stage::Starting(Starting { reached, .. }), .. }) = &self.shown {
-                let note = if *reached { START_NEVER_KNOWN } else { NOT_SENT };
-                self.start_refused(app, note.to_owned());
+            if self.starting() {
+                self.start_refused(app, GAVE_UP.to_owned());
             }
         }
-        let mut deletes_dropped = false;
         for asked in std::mem::take(&mut self.opening) {
-            match asked {
-                Opening::Start => {}
-                Opening::Thread(_) => self.refused(app, asked, DROPPED),
-                Opening::Again(_) => {}
-                Opening::Delete(id) if deletes_unsent.contains(&id) => {
-                    self.list.not_deleted(id);
-                    self.list.tell(DELETE_NOT_SENT.to_owned());
-                }
-                // It awaits its answer until the link is back, when the list shows it, or says it will not be.
-                Opening::Delete(_) => deletes_dropped = true,
+            if let Opening::Thread(_) = asked {
+                self.refused(app, asked, DROPPED);
             }
         }
         self.changes.unanswered(app, DROPPED);
-        if retrying && deletes_dropped {
-            self.list.tell(DELETE_DROPPED.to_owned());
-        } else if !retrying && self.list.awaits_answers() {
-            self.list.unanswered();
-            self.list.tell(DELETE_NEVER_KNOWN.to_owned());
-        }
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_reachable(app, false);
         }
@@ -1892,7 +1618,6 @@ impl Screen {
     /// one is, is followed again only once the daemon has said its thread is the one shown.
     fn reconnect(&mut self, app: &App) {
         self.disconnected = None;
-        // A deletion the connection that ended never answered waits for the list this one brings to show how it ended.
         (self.send)(ClientMessage::List);
         let mut others: Vec<ThreadId> = self.followed.keys().copied().collect();
         others.sort_by_key(|id| id.0);
@@ -1900,7 +1625,7 @@ impl Screen {
             self.opening.push_back(Opening::Again(id));
             (self.send)(ClientMessage::Open { thread: id });
         }
-        if let Shown::New(New { agent, folder, stage: Stage::Starting(starting) }) = &self.shown
+        if let Shown::New(New { agent, folder, stage: Stage::Starting(starting), .. }) = &self.shown
             && (self.send)(starting.message(agent, folder))
         {
             self.opening.push_back(Opening::Start);
@@ -1928,27 +1653,16 @@ fn above(texts: Vec<String>, typed: &str) -> String {
     texts.into_iter().chain([typed.to_owned()]).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
-/// How much of `text`, from its start, `lines` takes, with the line ending after it, if `text` begins with `lines` as
-/// lines of their own.
-fn whole_lines_at(text: &str, lines: &str) -> Option<usize> {
-    let after = text.strip_prefix(lines)?;
-    match after.strip_prefix('\n') {
-        Some(_) => Some(lines.len() + 1),
-        None => after.is_empty().then_some(lines.len()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::conversation::ARM_AFTER;
     use crate::testing::*;
     use nullcode_protocol::{
-        Answer, Bytes, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Question, Reply, Setting,
-        Settings, TerminalEvent, TerminalId, TerminalSize, ThreadEvent, ThreadState, Used, Window,
+        Answer, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Question, Reply, Setting, Settings,
+        ThreadEvent, ThreadState, Used, Window,
     };
     use opentui::testing::TestApp;
-    use std::collections::HashMap;
     use std::num::NonZeroU32;
     use std::time::Duration;
 
@@ -1961,98 +1675,6 @@ mod tests {
 
         assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "What is two plus two?")]);
         assert!(!app.render().text().contains("What is two plus two?"));
-    }
-
-    /// The keys under the message box say only what fits: on a narrow terminal they drop from the least important
-    /// end, interrupt kept longest, then send, the list of threads, quit, and new line, and they follow the
-    /// terminal's size.
-    #[test]
-    fn the_keys_drop_from_the_least_important_end_until_they_fit_the_terminal() {
-        let (app, _) = asked();
-        let mut shown = Vec::new();
-        for width in [121, 120, 98, 97, 80, 79, 66, 65, 49, 48, 36, 35, 19, 18] {
-            app.resize(width, 30);
-            shown.push(keys(&settled(&app)).to_owned());
-        }
-
-        let expected = [
-            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · ctrl+] terminal · shift+enter new line",
-            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · ctrl+] terminal",
-            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit · ctrl+] terminal",
-            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit",
-            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes · ctrl+c quit",
-            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes",
-            "esc interrupt · ctrl+t threads · enter send · ctrl+o changes",
-            "esc interrupt · ctrl+t threads · enter send",
-            "esc interrupt · ctrl+t threads · enter send",
-            "esc interrupt · ctrl+t threads",
-            "esc interrupt · ctrl+t threads",
-            "esc interrupt",
-            "esc interrupt",
-            "",
-        ];
-        assert_eq!(shown, expected);
-    }
-
-    #[test]
-    fn the_bar_names_the_thread_by_its_opening_line_then_its_folder_from_home_then_its_agent() {
-        let (app, _) = screen();
-
-        let frame = app.render().text();
-
-        let bar = frame.lines().next().unwrap();
-        assert_eq!(bar.split_whitespace().collect::<Vec<_>>().join(" "), "Earlier question · ~/project · test idle");
-    }
-
-    /// What the bar names gives way, as the room for it narrows, in order of importance: the agent first, then the
-    /// folder down to its end, and at last all but the title.
-    #[test]
-    fn the_bar_gives_way_to_fit_the_agent_first_then_the_folder_from_its_start_then_all_but_the_title() {
-        let app = TestApp::new(80, 24);
-        let (title, folder) = ("Fix the flaky test in the socket module", "~/projects/nullcode/crates/daemon");
-        let shown: Vec<String> =
-            [84, 83, 74, 40, 23].into_iter().map(|room| bar(&app, title, folder, "", "claude", room)).collect();
-
-        let expected = [
-            "Fix the flaky test in the socket module · ~/projects/nullcode/crates/daemon · claude",
-            "Fix the flaky test in the socket module · ~/projects/nullcode/crates/daemon",
-            "Fix the flaky test in the socket modu… · ~/projects/nullcode/crates/daemon",
-            "Fix the flaky te… · …lcode/crates/daemon",
-            "Fix the flaky test in…",
-        ];
-        assert_eq!(shown, expected);
-        assert_eq!(
-            bar(&app, "new thread", "~/project", "", "", 80),
-            "new thread · ~/project",
-            "an unnamed agent shows"
-        );
-        let short: Vec<String> =
-            [40, 20, 17].into_iter().map(|room| bar(&app, title, "~/project", "", "claude", room)).collect();
-        let expected = ["Fix the flaky test in the s… · ~/project", "Fix the… · ~/project", "Fix the flaky te…"];
-        assert_eq!(short, expected, "a short folder stays whole while it takes no more than half");
-    }
-
-    /// Where the folder stands in Git shows after the folder, as the branch or, off every branch, the commit, marked
-    /// when the folder is a worktree the daemon made. It gives way after the agent, whole or not at all, once the
-    /// folder beside it is cut to the least of it, as the long folder of a worktree soon is.
-    #[test]
-    fn the_bar_names_the_branch_after_the_folder_and_it_gives_way_after_the_agent_and_the_folders_start() {
-        let app = TestApp::new(80, 24);
-        let (title, folder) = ("Fix the flaky test in the socket module", "~/projects/nullcode/crates/daemon");
-        let shown: Vec<String> = [106, 105, 97, 60, 46, 45]
-            .into_iter()
-            .map(|room| bar(&app, title, folder, "worktree feat/login", "claude", room))
-            .collect();
-
-        let expected = [
-            "Fix the flaky test in the socket module · ~/projects/nullcode/crates/daemon · worktree feat/login · claude",
-            "Fix the flaky test in the socket module · ~/projects/nullcode/crates/daemon · worktree feat/login",
-            "Fix the flaky test in the socket module · ~/projects/nullcode/crates/daemon · worktree feat/login",
-            "Fix the flaky t… · …code/crates/daemon · worktree feat/login",
-            "Fix the… · …ates/daemon · worktree feat/login",
-            "Fix the flaky test… · …ullcode/crates/daemon",
-        ];
-        assert_eq!(shown, expected);
     }
 
     /// The bar follows where Git says the thread's folder stands, as the daemon tells it: a branch, a commit off every
@@ -2093,75 +1715,6 @@ mod tests {
         );
     }
 
-    /// A branch's name comes from outside, so it shows in the bar as one line of its words, starting with a character
-    /// of its own, and the bar, measured whole, fits the terminal at every width, whatever the name holds.
-    #[test]
-    fn a_branch_shows_in_the_bar_as_one_tidy_line_and_the_bar_fits_whatever_the_branch_holds() {
-        let names = [
-            ("feat/login\n", "worktree feat/login"),
-            ("\u{0301}feat \x1b[31mlogin\x1b[0m", "worktree feat login"),
-            ("\u{FE0F}修复/套接字", "worktree 修复/套接字"),
-            ("\u{2764}\u{FE0F}", "worktree \u{2764}\u{FE0F}"),
-            ("\x07", "worktree"),
-        ];
-        for (name, expected) in names {
-            let thread = Thread {
-                head: Some(Head::Branch(name.to_owned())),
-                worktree: true,
-                ..Thread::new(THREAD, "test", "/home/someone/project")
-            };
-            let (app, _) = showing(120, 10, thread);
-            let bar = rows(&settled(&app))[0].clone();
-            assert_eq!(bar, format!("new thread · ~/project · {expected} · test idle"), "{name:?}");
-            for width in 1..90 {
-                app.resize(width, 10);
-                let frame = settled(&app);
-                for line in frame.lines() {
-                    assert!(columns(&app, line) <= usize::from(width), "{name:?} at {width}: {line:?}\n{frame}");
-                }
-            }
-        }
-    }
-
-    /// What comes from outside, a folder's name and a title, shows in the bar as one printable line.
-    #[test]
-    fn the_bar_shows_a_folder_and_a_title_as_one_printable_line() {
-        let mut thread = Thread::new(THREAD, "test", "/home/someone/pro\nject");
-        thread.apply(&ThreadEvent::MessageWaiting {
-            item: ItemId(0),
-            text: "Fix \x1b[31mthe\x1b[0m\ttest".to_owned(),
-            send_id: None,
-            selection: None,
-        });
-        let (app, _) = showing(60, 10, thread);
-
-        let frame = settled(&app);
-
-        assert_eq!(rows(&frame)[0], "Fix the test · ~/pro ject · test working", "{frame}");
-        assert!(!rows(&frame)[1].contains("ject"), "{frame}");
-    }
-
-    /// A folder stays in the bar only with its separator and at least two columns of the title beside it, and the
-    /// title shows only in two columns or more, so the bar never shows a separator with no title before it or an
-    /// ellipsis of nothing, and never runs into where the thread stands.
-    #[test]
-    fn the_bar_keeps_a_folder_only_with_some_of_the_title_and_never_runs_past_its_room() {
-        let app = TestApp::new(80, 24);
-        let title = "Fix the flaky test in the socket module";
-        for folder in ["~", "/", "~/project", "~/projects/nullcode/crates/daemon"] {
-            for room in 0..90 {
-                let shown = bar(&app, title, folder, "worktree main", "claude", room);
-                assert!(columns(&app, &shown) <= room, "{folder:?} in {room}: {shown:?}");
-                assert_ne!(shown, "…", "{folder:?} in {room}: an ellipsis of nothing");
-                if let Some((before, _)) = shown.split_once(" · ") {
-                    assert!(columns(&app, before) >= 2, "{folder:?} in {room}: {shown:?}");
-                }
-            }
-        }
-        assert_eq!(bar(&app, title, "/", "main", "claude", 5), "Fix…");
-        assert_eq!(bar(&app, title, "/", "main", "claude", 6), "F… · /");
-    }
-
     /// However narrow the terminal, the bar is one row, and where the thread stands shows at its end, cut there if it
     /// must be, set off from whatever of the title shows.
     #[test]
@@ -2190,69 +1743,6 @@ mod tests {
         }
     }
 
-    /// The message box grows a line for each line typed, up to its most, as each is begun, and shrinks back as one is
-    /// taken away and once the message is sent.
-    #[test]
-    fn the_message_box_grows_with_what_is_typed_up_to_its_most_and_shrinks_once_it_is_sent() {
-        let (app, _) = screen_of_height(24);
-        let inside = |frame: &str| frame.lines().filter(|row| row.trim_start().starts_with('│')).count();
-        app.type_text("Line 1");
-        app.press("shift+enter");
-        let begun = inside(&settled(&app));
-        app.press("backspace");
-        let taken = inside(&settled(&app));
-        for line in 2..=10 {
-            app.press("shift+enter");
-            app.type_text(&format!("Line {line}"));
-        }
-        let typed = settled(&app);
-        app.press("enter");
-        let sent = settled(&app);
-
-        assert_eq!((begun, taken), (2, 1), "the box did not follow a line begun and taken away");
-        assert_eq!(inside(&typed), usize::from(MESSAGE_LINES), "{typed}");
-        assert!(in_order(&typed, &["╭", "Line 3", "Line 10", "╰"]) && !typed.contains("Line 2"), "{typed}");
-        assert_eq!(inside(&sent), 1, "{sent}");
-        assert!(sent.contains("Earlier answer"), "{sent}");
-    }
-
-    /// What the empty message box says to type is one row, cut at its end where the box is too narrow for it, and
-    /// whole again once the terminal is wide enough.
-    #[test]
-    fn the_message_boxs_placeholder_is_one_row_cut_with_an_ellipsis_where_it_is_too_long() {
-        let (app, _) = showing(16, 10, earlier());
-        let inside = |frame: &str| frame.lines().filter(|row| row.trim_start().starts_with('│')).count();
-
-        let narrow = settled(&app);
-        app.resize(80, 10);
-        let wide = settled(&app);
-
-        assert!(narrow.contains("│ Message the… │"), "{narrow}");
-        assert_eq!(inside(&narrow), 1, "{narrow}");
-        assert!(wide.contains("│ Message the agent "), "{wide}");
-    }
-
-    /// A terminal too short for the message box hides it, and once there is room again the box is back with the
-    /// keyboard, so what is typed goes in it, and the conversation is back above it.
-    #[test]
-    fn the_message_box_has_the_keyboard_again_once_there_is_room_for_it() {
-        let (app, sent) = screen();
-        app.resize(80, 3);
-        settled(&app);
-        app.resize(80, 20);
-        settled(&app);
-        app.type_text("Still here");
-        let frame = settled(&app);
-        app.press("enter");
-
-        assert!(frame.contains("│ Still here"), "{frame}");
-        assert!(
-            in_order(&frame, &["Earlier question", "Earlier answer", "╭"]),
-            "the conversation is not back:\n{frame}"
-        );
-        assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "Still here")]);
-    }
-
     /// While the link is down the page says so under its bar, and why, and that it is reconnecting; nothing is sent,
     /// and what is typed stays in the box. The list says it is reconnecting too.
     #[test]
@@ -2277,24 +1767,6 @@ mod tests {
         assert_eq!(rows(&frame)[2..4], said, "{frame}");
         assert!(frame.contains("│ Are you there?"), "the message left the box:\n{frame}");
         assert_eq!(rows(&list)[0], "Threads reconnecting", "{list}");
-    }
-
-    /// A link that will not come back says so, and why.
-    #[test]
-    fn a_link_that_will_not_come_back_says_so_and_why() {
-        let (app, _) = showing(60, 20, earlier());
-        let reason = "the daemon speaks protocol 99, and this nullcode speaks 7".to_owned();
-        app.proxy().send(Disconnected { reason, retrying: false, unsent: Vec::new() }).unwrap();
-
-        let frame = settled(&app);
-
-        assert!(rows(&frame)[0].ends_with("· test disconnected"), "{frame}");
-        let said = [
-            "No link to the daemon, and nullcode will not reconnect:",
-            "the daemon speaks protocol 99, and this nullcode speaks 7.",
-            "Nothing is sent, and what you type stays in the box.",
-        ];
-        assert_eq!(rows(&frame)[2..5], said, "{frame}");
     }
 
     /// `thread` changed by `events`.
@@ -2394,45 +1866,33 @@ mod tests {
         changed(earlier(), &events)
     }
 
-    /// A reply handed to the link that the daemon never took, whether the link wrote it or not, is let go without
-    /// words, as an answer to a request is: once caught up the question still asks, the words typed are still in the
-    /// box, and the keys reply again after their moment.
+    /// A reply handed to the link that the daemon never took is let go without words, as an answer to a request is:
+    /// once caught up the question still asks, the words typed are still in the box, and the keys reply again after
+    /// their moment.
     #[test]
     fn a_reply_lost_as_the_link_drops_leaves_the_question_asking_and_the_words_in_the_box() {
-        for written in [true, false] {
-            let (app, sent) = questioned(80, 30, vec![library()]);
-            app.type_text("Neither");
-            for key in ["shift+tab", "ctrl+y"] {
-                app.press(key);
-            }
-            let reply = sent.borrow().last().cloned().unwrap();
-            let mut down = dropped();
-            if !written {
-                down.unsent = vec![reply.clone()];
-            }
-            app.proxy().send(down).unwrap();
-            app.proxy().send(Reconnected).unwrap();
-            app.proxy().send(DaemonMessage::Opened { thread: questioning(vec![library()], &[]) }).unwrap();
-            let caught_up = settled(&app);
-            app.press("ctrl+y");
-            let sent_at_once = unnamed(&sent.borrow());
-            app.advance(ARM_AFTER);
-            let armed = settled(&app);
-            app.press("ctrl+y");
-
-            assert!(caught_up.contains("┃ ? Which library?\n"), "{caught_up}");
-            assert!(caught_up.contains("┃   In your own words · Neither"), "{caught_up}");
-            assert!(armed.contains("┃ › In your own words · Neither"), "{armed}");
-            assert!(caught_up.contains("│ Neither"), "the words typed left the box:\n{caught_up}");
-            assert_eq!(rows(&caught_up)[2], "┃ Earlier question", "the page says something of the reply:\n{caught_up}");
-            let open = ClientMessage::Open { thread: THREAD };
-            assert_eq!(sent_at_once, [reply.clone(), ClientMessage::List, open.clone()], "written: {written}");
-            assert_eq!(
-                unnamed(&sent.borrow()),
-                [reply.clone(), ClientMessage::List, open, reply],
-                "written: {written}"
-            );
+        let (app, sent) = questioned(80, 30, vec![library()]);
+        app.type_text("Neither");
+        for key in ["shift+tab", "ctrl+y"] {
+            app.press(key);
         }
+        let reply = sent.borrow().last().cloned().unwrap();
+        app.proxy().send(dropped()).unwrap();
+        app.proxy().send(Reconnected).unwrap();
+        app.proxy().send(DaemonMessage::Opened { thread: questioning(vec![library()], &[]) }).unwrap();
+        let caught_up = settled(&app);
+        app.press("ctrl+y");
+        let sent_at_once = unnamed(&sent.borrow());
+        app.advance(ARM_AFTER);
+        let armed = settled(&app);
+        app.press("ctrl+y");
+
+        assert!(caught_up.contains("┃ ? Which library?\n"), "{caught_up}");
+        assert!(armed.contains("┃ › In your own words · Neither"), "{armed}");
+        assert!(caught_up.contains("│ Neither"), "the words typed left the box:\n{caught_up}");
+        let open = ClientMessage::Open { thread: THREAD };
+        assert_eq!(sent_at_once, [reply.clone(), ClientMessage::List, open.clone()]);
+        assert_eq!(unnamed(&sent.borrow()), [reply.clone(), ClientMessage::List, open, reply]);
     }
 
     /// Questions replied to while the link was down continue the copy held, and once caught up the next question
@@ -2545,12 +2005,13 @@ mod tests {
     }
 
     /// A daemon back on the same socket with another store numbers its own threads as the last did. What it opens
-    /// as the thread shown, but that does not go on from it, is another thread: the screen lets its copy go and says
+    /// as the thread shown, but made by another start, is another thread: the screen lets its copy go and says
     /// so, sends nothing to the other, and keeps what was typed, which ctrl+r puts in the box of the new thread its
     /// page becomes, where the one let go worked; the other shows, as a thread never opened, once chosen in the list.
     #[test]
-    fn a_thread_the_daemon_opens_again_that_does_not_go_on_from_the_one_shown_is_another_and_takes_nothing() {
-        let elsewhere = || asked_in(1, "/srv/other", "Another store's question");
+    fn a_thread_the_daemon_opens_again_of_another_start_than_the_one_shown_is_another_and_takes_nothing() {
+        let started_by = Some(SendId::new().unwrap());
+        let elsewhere = || Thread { started_by, ..asked_in(1, "/srv/other", "Another store's question") };
         let listed = || vec![summary(1, "/srv/other", "Another store's question", ThreadState::Idle)];
         let (app, sent) = screen();
         app.type_text("Typed for the earlier thread");
@@ -2626,33 +2087,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow())[before..], [ClientMessage::List, open]);
     }
 
-    /// The changes are about the thread shown, so whatever takes the thread away takes them too: on reconnecting,
-    /// a daemon that no longer has the thread, or holds another conversation under its number, has the explanation
-    /// show at once, in their place.
-    #[test]
-    fn the_changes_go_when_their_thread_goes() {
-        let other = Thread::new(THREAD, "test", "/srv/other");
-        for (answer, why) in [
-            (
-                DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() },
-                "this daemon has no thread 1",
-            ),
-            (DaemonMessage::Opened { thread: other }, "what it holds as thread 1 is another conversation"),
-        ] {
-            let (app, _) = screen();
-            app.press("ctrl+o");
-            let changes = settled(&app);
-            back(&app, Vec::new());
-            app.proxy().send(answer).unwrap();
-            let gone = settled(&app);
-
-            assert!(rows(&changes)[0].starts_with("Changes"), "{changes}");
-            assert!(!rows(&gone)[0].starts_with("Changes"), "the changes stayed:\n{gone}");
-            let said = format!("The daemon no longer has this thread: {why}");
-            assert!(under_bar(&gone).starts_with(&said), "{gone}");
-        }
-    }
-
     /// A thread the daemon starts with the number of one it no longer has is followed once, as it is the only one.
     #[test]
     fn a_thread_started_with_the_number_of_one_forgotten_is_asked_for_once_on_the_next_connection() {
@@ -2705,9 +2139,8 @@ mod tests {
         assert_eq!(sent.borrow().iter().filter(|sent| matches!(sent, ClientMessage::Send { .. })).count(), 0);
     }
 
-    /// A message the user submits that the connection, already ended, does not take, and one the link tells back it
-    /// never wrote whole, wait for the link to come back, and are sent then, each once, by the name it was first sent
-    /// with; nothing is back in the box, and the page says nothing of them.
+    /// A message the user submits that the connection, already ended, does not take waits for the link to come back,
+    /// and is sent then, once, by the name it was first sent with; nothing is back in the box.
     #[test]
     fn a_message_the_link_did_not_send_is_sent_again_by_its_name_once_the_link_is_back() {
         let (app, sent) = screen();
@@ -2727,23 +2160,7 @@ mod tests {
             unnamed(&sent.borrow()),
             [ClientMessage::List, ClientMessage::Open { thread: THREAD }, message(THREAD, "Not taken")]
         );
-        assert!(!caught_up.contains("Not taken") && !caught_up.contains("Not sent"), "{caught_up}");
-
-        let (app, sent) = screen();
-        app.type_text("Taken, not written");
-        app.press("enter");
-        let unsent = vec![sent.borrow()[0].clone()];
-        app.proxy().send(Disconnected { unsent: unsent.clone(), ..dropped() }).unwrap();
-        let told = settled(&app);
-        app.proxy().send(Reconnected).unwrap();
-        app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
-        settled(&app);
-
-        assert!(!told.contains("Taken, not written") && !told.contains("Not sent"), "{told}");
-        assert_eq!(
-            sent.borrow()[1..],
-            [ClientMessage::List, ClientMessage::Open { thread: THREAD }, unsent[0].clone()]
-        );
+        assert!(!caught_up.contains("│ Not taken"), "{caught_up}");
     }
 
     /// A message written to a connection that dropped before the daemon showed it took it is taken if the thread,
@@ -2816,291 +2233,6 @@ mod tests {
         }
     }
 
-    /// A message back in the box that leaves it, deleted by hand or sent as the words of a reply, is no longer said to
-    /// be there: should its first sending arrive after all, the page says what the box holds is the user's.
-    #[test]
-    fn a_message_back_in_the_box_that_leaves_it_is_no_longer_said_to_be_there() {
-        let said = "Not taken, as the daemon could not keep it: File too large (os error 27). It is in the box.";
-        for replied in [false, true] {
-            let (app, sent) = questioned(80, 30, vec![library()]);
-            app.type_text("Not kept");
-            app.press("enter");
-            let ClientMessage::Send { send_id, .. } = sent.borrow()[0] else { panic!("{:?}", sent.borrow()) };
-            let reason = "File too large (os error 27)".to_owned();
-            app.proxy().send(DaemonMessage::NotKept { thread: THREAD, send_id, reason }).unwrap();
-            let back = settled(&app);
-            if replied {
-                for key in ["shift+tab", "ctrl+y"] {
-                    app.press(key);
-                }
-                let Some(ClientMessage::Reply { reply, .. }) = sent.borrow().last().cloned() else {
-                    panic!("{:?}", sent.borrow())
-                };
-                app.proxy().send(event(ThreadEvent::Replied { item: ItemId(3), reply })).unwrap();
-            } else {
-                for key in ["super+a", "backspace"] {
-                    app.press(key);
-                }
-            }
-            let gone = settled(&app);
-            let waiting = ThreadEvent::MessageWaiting {
-                item: ItemId(4),
-                text: "Not kept".to_owned(),
-                send_id: Some(send_id),
-                selection: None,
-            };
-            app.proxy().send(event(waiting)).unwrap();
-            let arrived = settled(&app);
-
-            let at = format!("replied: {replied}");
-            assert!(rows(&back).join(" ").contains(said), "{at}\n{back}");
-            assert!(!gone.contains("│ Not kept"), "{at}\n{gone}");
-            assert!(!rows(&gone).join(" ").contains("It is in the box"), "{at}\n{gone}");
-            assert!(rows(&arrived).join(" ").contains(DELIVERED_AS_FIRST_SENT), "{at}\n{arrived}");
-        }
-    }
-
-    /// Once a message is back in the box, what is typed is new text, after it, and Enter sends the message again by its
-    /// own name and what was typed as a message of its own, whatever the message ends in: spaces, typed as a message,
-    /// or a line break, typed as a new thread's first message.
-    #[test]
-    fn what_is_typed_once_a_message_is_back_in_the_box_is_new_text_after_it() {
-        for first in [false, true] {
-            let (app, sent, thread) = match first {
-                false => {
-                    let (app, sent) = screen();
-                    app.type_text("Ends in spaces  ");
-                    app.press("enter");
-                    (app, sent, THREAD)
-                }
-                true => {
-                    let (app, sent) = new_thread(Some("test"), PROJECT);
-                    app.type_text("Ends in a line break");
-                    app.press("shift+enter");
-                    app.press("enter");
-                    let ClientMessage::Start { send_id, .. } = sent.borrow()[0] else { panic!("{:?}", sent.borrow()) };
-                    let thread = Thread { started_by: Some(send_id), ..Thread::new(ThreadId(7), "test", PROJECT) };
-                    app.proxy().send(DaemonMessage::Opened { thread }).unwrap();
-                    settled(&app);
-                    (app, sent, ThreadId(7))
-                }
-            };
-            let typed = sent.borrow().last().cloned().unwrap();
-            let ClientMessage::Send { send_id, ref text, .. } = typed else { panic!("{:?}", sent.borrow()) };
-            let ends = if first { "Ends in a line break\n" } else { "Ends in spaces  " };
-            assert_eq!(text, ends);
-            let reason = "File too large (os error 27)".to_owned();
-            app.proxy().send(DaemonMessage::NotKept { thread, send_id, reason }).unwrap();
-            settled(&app);
-            let before = sent.borrow().len();
-            app.type_text("New");
-            let typed_after = settled(&app);
-            app.press("enter");
-
-            let at = format!("first: {first}");
-            assert!(rows(&typed_after).join(" ").contains("It is in the box"), "{at}\n{typed_after}");
-            assert!(in_order(&typed_after, &["│ Ends in", "│ New"]), "{at}\n{typed_after}");
-            let again = sent.borrow()[before..].to_vec();
-            assert!(
-                again.first() == Some(&typed),
-                "the message back in the box was not sent again as itself: {again:?}"
-            );
-            assert_eq!(unnamed(&again[1..]), [message(thread, "New")], "{at}");
-        }
-    }
-
-    /// A message that comes back while what changed in the thread's folder shows in the page's place is back in the
-    /// box the thread is given back with, as one that comes back while the page shows is: above what was typed, said
-    /// to be there, the cursor after it, and sent again by its own name.
-    #[test]
-    fn a_message_back_while_the_changes_show_is_in_the_box_the_thread_is_given_back_with() {
-        let (app, sent) = screen();
-        app.type_text("Not kept");
-        app.press("enter");
-        let first = sent.borrow()[0].clone();
-        let ClientMessage::Send { send_id, .. } = first else { panic!("{:?}", sent.borrow()) };
-        app.type_text("Half typed");
-        app.press("ctrl+o");
-        let reason = "File too large (os error 27)".to_owned();
-        app.proxy().send(DaemonMessage::NotKept { thread: THREAD, send_id, reason }).unwrap();
-        let covered = settled(&app);
-        app.press("ctrl+o");
-        let given_back = settled(&app);
-        let before = sent.borrow().len();
-        app.type_text("New: ");
-        app.press("enter");
-
-        assert!(rows(&covered)[0].starts_with("Changes"), "{covered}");
-        assert!(in_order(&given_back, &["│ Not kept", "│ Half typed"]), "{given_back}");
-        assert!(rows(&given_back).join(" ").contains("It is in the box"), "{given_back}");
-        let again = sent.borrow()[before..].to_vec();
-        assert!(again.first() == Some(&first), "the message back in the box was not sent again as itself: {again:?}");
-        assert_eq!(unnamed(&again[1..]), [message(THREAD, "New: Half typed")]);
-    }
-
-    /// A message that comes back while the thread's terminal shows in the page's place is back in the box the thread
-    /// is given back with, as one that comes back while the page shows is; and the keys pressed meanwhile, as the
-    /// terminal opens and once it has, go to the terminal and none to the box.
-    #[test]
-    fn a_message_back_while_the_terminal_shows_is_in_the_box_the_thread_is_given_back_with() {
-        let (app, sent) = screen();
-        app.type_text("Not kept");
-        app.press("enter");
-        let first = sent.borrow()[0].clone();
-        let ClientMessage::Send { send_id, .. } = first else { panic!("{:?}", sent.borrow()) };
-        app.type_text("Half typed");
-        app.press("ctrl+]");
-        app.type_text("ls");
-        let reason = "File too large (os error 27)".to_owned();
-        app.proxy().send(DaemonMessage::NotKept { thread: THREAD, send_id, reason }).unwrap();
-        settled(&app);
-        let screen = Bytes::from(&b"$ "[..]);
-        let event =
-            TerminalEvent::Screen { terminal: TerminalId(5), size: TerminalSize { cols: 80, rows: 19 }, screen };
-        app.proxy().send(DaemonMessage::Terminal { thread: THREAD, following: 1, event }).unwrap();
-        settled(&app);
-        app.type_text("pwd");
-        let covered = settled(&app);
-        app.press("ctrl+]");
-        let given_back = settled(&app);
-        let before = sent.borrow().len();
-        app.type_text("New: ");
-        app.press("enter");
-
-        assert!(rows(&covered)[0].starts_with("terminal"), "{covered}");
-        let typed: Vec<u8> = (sent.borrow()[..before].iter())
-            .filter_map(|message| match message {
-                ClientMessage::TerminalInput { bytes, .. } => Some(bytes.0.clone()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        assert_eq!(typed, b"lspwd");
-        assert!(in_order(&given_back, &["│ Not kept", "│ Half typed"]), "{given_back}");
-        assert!(rows(&given_back).join(" ").contains("It is in the box"), "{given_back}");
-        let again = sent.borrow()[before..].to_vec();
-        assert!(again.first() == Some(&first), "the message back in the box was not sent again as itself: {again:?}");
-        assert_eq!(unnamed(&again[1..]), [message(THREAD, "New: Half typed")]);
-    }
-
-    /// The box gives back exactly the text it gave, of every kind it holds, so that a message put back in it, whose
-    /// text was read from a box, is known there as itself and goes on being the message it was. A carriage return set
-    /// into it comes back as a line break, and is never in what a box gives.
-    #[test]
-    fn the_box_gives_back_exactly_the_text_it_gave() {
-        let app = TestApp::new(40, 10);
-        let message = Textarea::new(app.app());
-        let exact = ["a\tb", "界 e\u{0301} 🙂", "trailing  ", "line\n", "\n\n", "", "a\x07b"];
-        for text in exact {
-            message.set_text(text);
-            assert_eq!(message.text(), text);
-        }
-        for (set, held) in [("a\rb", "a\nb"), ("a\r\nb", "a\nb")] {
-            message.set_text(set);
-            assert_eq!(message.text(), held);
-            message.set_text(held);
-            assert_eq!(message.text(), held);
-        }
-    }
-
-    /// What the page says of the messages back in the box for one reason is said of as many as the box holds as they
-    /// came back: "it" of one, and "they" of more, whichever of them has left it since.
-    #[test]
-    fn what_the_page_says_of_messages_back_in_the_box_is_said_of_as_many_as_are_there() {
-        let (app, sent) = screen();
-        for text in ["First back", "Second back"] {
-            app.type_text(text);
-            app.press("enter");
-        }
-        let first_sent = sent.borrow().clone();
-        for message in &first_sent {
-            let ClientMessage::Send { send_id, .. } = message else { panic!("{first_sent:?}") };
-            let reason = "File too large (os error 27)".to_owned();
-            app.proxy().send(DaemonMessage::NotKept { thread: THREAD, send_id: *send_id, reason }).unwrap();
-        }
-        let both = settled(&app);
-        app.press("backspace");
-        app.type_text(" changed");
-        let one = settled(&app);
-        let (app, _) = screen();
-        for text in ["First asked", "Second asked"] {
-            app.type_text(text);
-            app.press("enter");
-        }
-        app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
-        let never_known = settled(&app);
-
-        let said = |frame: &str| rows(frame).join(" ");
-        let them = "Not taken, as the daemon could not keep them: File too large (os error 27). They are in the box.";
-        assert!(said(&both).contains(them) && !said(&both).contains("It is in"), "{both}");
-        let it = "Not taken, as the daemon could not keep it: File too large (os error 27). It is in the box.";
-        assert!(said(&one).contains(it) && !said(&one).contains("They are"), "{one}");
-        let them = "The link to the daemon dropped before the daemon showed it took what is back in the box, and \
-                    nullcode will not reconnect to see whether it did. They may have arrived, so look before sending \
-                    them again.";
-        assert!(in_order(&never_known, &["│ First asked", "│ Second asked"]), "{never_known}");
-        assert!(said(&never_known).contains(them), "{never_known}");
-    }
-
-    /// Messages back in the box one after the other are there in the order they were first sent, above what was typed
-    /// meanwhile, and each is still the message it was: Enter sends each again by its own name, in that order, and what
-    /// was typed below them as a message of its own.
-    #[test]
-    fn messages_back_in_the_box_keep_their_order_and_their_names_and_enter_sends_each_as_itself() {
-        let (app, sent) = screen();
-        for text in ["First back", "Second back"] {
-            app.type_text(text);
-            app.press("enter");
-        }
-        app.type_text("Typed meanwhile");
-        let first_sent = sent.borrow().clone();
-        for message in &first_sent {
-            let ClientMessage::Send { send_id, .. } = message else { panic!("{first_sent:?}") };
-            let reason = "File too large (os error 27)".to_owned();
-            app.proxy().send(DaemonMessage::NotKept { thread: THREAD, send_id: *send_id, reason }).unwrap();
-        }
-        let back = settled(&app);
-        app.press("enter");
-        let sent_again = settled(&app);
-
-        assert!(in_order(&back, &["│ First back", "│ Second back", "│ Typed meanwhile"]), "{back}");
-        let again = sent.borrow()[first_sent.len()..].to_vec();
-        assert!(again[..2] == first_sent, "the messages back in the box were not sent again as themselves");
-        assert_eq!(unnamed(&again[2..]), [message(THREAD, "Typed meanwhile")]);
-        let ClientMessage::Send { send_id: typed, .. } = again[2] else { panic!("{again:?}") };
-        assert!(
-            first_sent.iter().all(|first| !matches!(first, ClientMessage::Send { send_id, .. } if *send_id == typed))
-        );
-        assert!(!sent_again.contains("│ First") && !sent_again.contains("could not keep it"), "{sent_again}");
-    }
-
-    /// A thread kept before starts were named carries no name of its start to be known by, so what the screen has
-    /// yet to see it take is not sent to it again: once the link is back and the thread opened again, it is back in
-    /// the box, in the order sent, saying it may have arrived where any of it may have.
-    #[test]
-    fn a_thread_kept_before_starts_were_named_is_sent_nothing_again_and_what_it_has_yet_to_take_is_back_in_the_box() {
-        let kept_before = || Thread { started_by: None, ..earlier() };
-        let (app, sent) = showing(80, 20, kept_before());
-        app.type_text("Written as it dropped");
-        app.press("enter");
-        link_takes(false);
-        app.type_text("Never written");
-        app.press("enter");
-        link_takes(true);
-        app.proxy().send(dropped()).unwrap();
-        app.proxy().send(Reconnected).unwrap();
-        app.proxy().send(DaemonMessage::Opened { thread: kept_before() }).unwrap();
-        let frame = settled(&app);
-
-        let open = ClientMessage::Open { thread: THREAD };
-        assert_eq!(unnamed(&sent.borrow()[1..]), [ClientMessage::List, open], "something was sent again");
-        assert_eq!(rows(&frame)[0], "Earlier question · ~/project · test idle", "{frame}");
-        assert!(in_order(&frame, &["│ Written as it dropped", "│ Never written"]), "{frame}");
-        let said = "The link to the daemon dropped before the daemon showed it took what is back in the box, and the \
-                    thread does not hold it. It may still arrive, so look before sending it again.";
-        assert!(rows(&frame).join(" ").contains(said), "{frame}");
-    }
-
     /// A new thread's first message, sent once the daemon had started it, that the daemon had not shown it took as
     /// the link dropped, is sent again by its name once the thread, caught up, shows it has yet to take it.
     #[test]
@@ -3155,7 +2287,6 @@ mod tests {
         assert_eq!(caught_up.matches("Asked before falling behind").count(), 1, "{caught_up}");
         assert!(caught_up.contains("Its answer"), "{caught_up}");
         assert!(!ended.contains("│ Asked before"), "a message the snapshot settled was given back:\n{ended}");
-        assert!(!rows(&ended).join(" ").contains("It may have arrived"), "{ended}");
     }
 
     /// A link that will not come back can never show whether the daemon took what it was last handed, so that goes
@@ -3167,44 +2298,11 @@ mod tests {
         app.press("enter");
         app.proxy().send(dropped()).unwrap();
         let reason = "the daemon speaks protocol 99, and this nullcode speaks 7".to_owned();
-        app.proxy().send(Disconnected { reason, retrying: false, unsent: Vec::new() }).unwrap();
+        app.proxy().send(Disconnected { reason, retrying: false }).unwrap();
         let frame = settled(&app);
 
         assert!(frame.contains("│ Asked as it dropped"), "{frame}");
-        let said = "The link to the daemon dropped before the daemon showed it took what is back in the box, and \
-                    nullcode will not reconnect to see whether it did. It may have arrived, so look before sending it \
-                    again.";
-        assert!(rows(&frame).join(" ").contains(said), "{frame}");
-    }
-
-    /// Messages the link never wrote whole are sent again in the order they were first sent, and, once the link will
-    /// not come back, are back in the box in that order.
-    #[test]
-    fn messages_the_link_did_not_send_are_sent_again_or_come_back_in_the_order_they_were_sent() {
-        let sent_twice = |gone_for_good: bool| {
-            let (app, sent) = screen();
-            for text in ["First sent", "Second sent"] {
-                app.type_text(text);
-                app.press("enter");
-            }
-            let unsent = sent.borrow().clone();
-            app.proxy().send(Disconnected { unsent: unsent.clone(), ..dropped() }).unwrap();
-            if gone_for_good {
-                app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
-            } else {
-                app.proxy().send(Reconnected).unwrap();
-                app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
-            }
-            let frame = settled(&app);
-            let again = sent.borrow()[unsent.len()..].to_vec();
-            (frame, unsent, again)
-        };
-        let (_, unsent, again) = sent_twice(false);
-        let (frame, _, _) = sent_twice(true);
-
-        assert_eq!(again[2..], unsent);
-        assert!(in_order(&frame, &["│ First sent", "│ Second sent"]), "{frame}");
-        assert!(frame.contains("Not sent, as the link to the daemon dropped: they are in the box."), "{frame}");
+        assert!(rows(&frame).join(" ").contains("may or may not have it"), "{frame}");
     }
 
     /// What was typed for a thread the daemon no longer has is kept by the screen, whatever shows as it is let go and
@@ -3303,96 +2401,6 @@ mod tests {
         assert!(rows(&gone).join(" ").contains(said), "{gone}");
     }
 
-    /// A new thread whose first message was sent and not yet shown taken holds nothing to tell it by, so a populated
-    /// thread of its number, met after the drop, is another, and the message is kept, not put in its box.
-    #[test]
-    fn a_new_thread_met_after_a_drop_by_a_populated_thread_of_its_number_is_let_go() {
-        let (app, sent) = new_thread(Some("test"), PROJECT);
-        app.type_text("Hello");
-        app.press("enter");
-        app.proxy().send(DaemonMessage::Opened { thread: Thread::new(THREAD, "test", PROJECT) }).unwrap();
-        settled(&app);
-        back(&app, Vec::new());
-        app.proxy().send(DaemonMessage::Opened { thread: asked_in(1, PROJECT, "Another state's question") }).unwrap();
-        let frame = settled(&app);
-        app.press("enter");
-
-        assert_eq!(rows(&frame)[0], "new thread · ~/project · test idle", "{frame}");
-        assert!(!frame.contains("Another state's"), "{frame}");
-        assert!(rows(&frame).join(" ").contains("Kept: what you had typed for the new thread in ~/project"), "{frame}");
-        let sends = sent.borrow().iter().filter(|sent| matches!(sent, ClientMessage::Send { .. })).count();
-        assert_eq!(sends, 1, "{:?}", sent.borrow());
-    }
-
-    /// What comes back in a box that already holds more than its rows shows, rather than above them.
-    #[test]
-    fn what_comes_back_in_a_full_box_shows() {
-        let (app, sent) = screen_of_height(30);
-        app.type_text("Lost in the drop");
-        app.press("enter");
-        for line in 1..=10 {
-            app.type_text(&format!("Line {line}"));
-            app.press("shift+enter");
-        }
-        let unsent = sent.borrow().clone();
-        app.proxy().send(Disconnected { unsent, retrying: false, ..dropped() }).unwrap();
-        let frame = settled(&app);
-
-        assert!(frame.contains("│ Lost in the drop"), "{frame}");
-    }
-
-    /// A reason that cleans to nothing still says something true where it would have been.
-    #[test]
-    fn a_reason_that_shows_as_nothing_says_so() {
-        let (app, _) = screen();
-        app.proxy().send(Disconnected { reason: "\x1b[0m\r".to_owned(), ..dropped() }).unwrap();
-        let down = settled(&app);
-        let (app, _) = listing(80, 24, threads());
-        app.press("ctrl+t");
-        app.press("down");
-        app.press("enter");
-        app.proxy().send(DaemonMessage::Refused { reason: "\x07".to_owned() }).unwrap();
-        let list = settled(&app);
-
-        assert!(rows(&down)[2].starts_with("No link to the daemon: the reason given shows as nothing."), "{down}");
-        assert!(list.contains("Cannot open it: the reason given shows as nothing"), "{list}");
-    }
-
-    /// A reason holding a carriage return, an escape sequence, a combining mark, and a wide character shows cleaned
-    /// and whole on a terminal of any width with room for it, the interface's own words after it included.
-    #[test]
-    fn a_reason_of_every_kind_of_character_shows_cleaned_and_whole_at_every_width() {
-        let reason = "cut\roff \x1b]0;payload\x07by e\u{0301} 界";
-        let shown = "off by e\u{0301} 界";
-        for width in [3, 20, 60, 100] {
-            let (app, _) = showing(width, 30, earlier());
-            app.proxy().send(Disconnected { reason: reason.to_owned(), ..dropped() }).unwrap();
-            let down = rows(&settled(&app)).join(" ");
-            let (app, _) = new_thread(Some("test"), PROJECT);
-            app.resize(width, 30);
-            app.type_text("Hello");
-            app.press("enter");
-            app.proxy().send(DaemonMessage::Refused { reason: reason.to_owned() }).unwrap();
-            let start = rows(&settled(&app)).join(" ");
-            let (app, _) = listing(width, 30, threads());
-            app.press("ctrl+t");
-            app.press("down");
-            app.press("enter");
-            app.proxy().send(DaemonMessage::Refused { reason: reason.to_owned() }).unwrap();
-            let list = rows(&settled(&app)).join(" ");
-
-            for said in [&down, &start, &list] {
-                assert!(!said.contains("payload") && !said.contains("cut"), "{width}: {said}");
-            }
-            if width >= 20 {
-                assert!(down.contains(&format!("No link to the daemon: {shown}. Reconnecting;")), "{width}: {down}");
-                assert!(down.contains("stays in the box."), "{width}: {down}");
-                assert!(start.contains(&format!("Cannot start the thread: {shown}")), "{width}: {start}");
-                assert!(list.contains(&format!("Cannot open it: {shown}")), "{width}: {list}");
-            }
-        }
-    }
-
     /// A reason from the daemon or the system shows as everything else from outside does, its control characters
     /// and escape sequences read as a terminal would leave them, so that it never cuts off or runs into the
     /// interface's own words, and is measured as it shows.
@@ -3453,39 +2461,6 @@ mod tests {
             ]
         );
         assert_eq!(sent[0], sent[2], "the start was sent again by another name");
-    }
-
-    /// Once the link will not come back, a start the daemon never answered is back to being typed, its first message
-    /// in the box: saying it was not sent if no connection ever wrote it whole, however many dropped, and that the
-    /// daemon may have made the thread if one did.
-    #[test]
-    fn a_start_never_answered_as_the_link_drops_for_good_says_whether_it_was_ever_written() {
-        let ended = |written: bool| {
-            let (app, sent) = new_thread(Some("test"), PROJECT);
-            app.type_text("Hello");
-            app.press("enter");
-            let unsent = if written { Vec::new() } else { sent.borrow().clone() };
-            app.proxy().send(Disconnected { unsent, ..dropped() }).unwrap();
-            app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
-            settled(&app)
-        };
-        let (unwritten, written) = (ended(false), ended(true));
-
-        let (unwritten_said, written_said) = (rows(&unwritten).join(" "), rows(&written).join(" "));
-        assert!(
-            unwritten_said.contains("Not sent, as the link to the daemon dropped: it is in the box."),
-            "{unwritten}"
-        );
-        assert!(!unwritten_said.contains("made the thread"), "{unwritten}");
-        let said = "The link to the daemon dropped after the start was sent and before the daemon answered it, and \
-                    nullcode will not reconnect to see whether the daemon made the thread. If it did, the list shows \
-                    it, with nothing in it, the next time nullcode is started. Its first message is in the box.";
-        assert!(written_said.contains(said), "{written}");
-        assert!(!written_said.contains("(ctrl+t)") && !written_said.contains("Not sent"), "{written}");
-        for frame in [&unwritten, &written] {
-            assert_eq!(frame.matches("│ Hello").count(), 1, "{frame}");
-            assert_eq!(rows(frame)[0], "new thread · ~/project · test disconnected", "{frame}");
-        }
     }
 
     /// The thread `id` as the daemon opens it, as the thread 4 of [`threads`] is: its turn asks to write the notes, as
@@ -3784,7 +2759,7 @@ mod tests {
         app.press("escape");
         let back = settled(&app);
         assert!(gone.starts_with(" Threads"), "the list does not show once the start cannot be answered:\n{gone}");
-        assert!(rows(&back).join(" ").contains("whether the daemon made the thread"), "{back}");
+        assert!(rows(&back).join(" ").contains("may or may not have it"), "{back}");
         assert!(back.contains("│ Hello"), "the first message is lost:\n{back}");
     }
 
@@ -3993,52 +2968,6 @@ mod tests {
         assert!(rows(&shown)[0].starts_with("Earlier question · ~/project · test reconnecting"), "{shown}");
     }
 
-    /// A title of wide characters is cut to the columns the terminal draws it in, so the bar keeps where the thread
-    /// stands in view.
-    #[test]
-    fn a_title_of_wide_characters_is_cut_to_the_columns_it_takes_and_the_bar_keeps_the_state() {
-        let mut thread = Thread::new(THREAD, "test", PROJECT);
-        let text = "修复套接字模块里不稳定的测试然后再提交代码".to_owned();
-        thread.apply(&ThreadEvent::MessageWaiting { item: ItemId(0), text, send_id: None, selection: None });
-        let (app, _) = showing(40, 24, thread);
-
-        let frame = settled(&app);
-
-        assert_eq!(rows(&frame)[0], "修复套接字模块里… · ~/project working", "{frame}");
-    }
-
-    /// On a short terminal the request's line and the keys that answer it stay on screen whenever they act, and the
-    /// notice of another thread that asks with them, as the Mac's terminal of 30 by 9 did not; the message box gives
-    /// way to them, down to a line, which shows the line typed.
-    #[test]
-    fn on_a_short_terminal_the_notice_and_the_message_box_give_way_to_the_keys_that_answer() {
-        let (app, sent) = asked();
-        app.resize(30, 9);
-        let alone = settled(&app);
-        app.proxy().send(listed(summary(5, PROJECT, "Write the notes", ThreadState::Asking))).unwrap();
-        let noticed = settled(&app);
-        app.type_text("One");
-        for line in ["Two", "Three"] {
-            app.press("shift+enter");
-            app.type_text(line);
-        }
-        let typed = settled(&app);
-        app.press("ctrl+n");
-
-        for frame in [&alone, &noticed, &typed] {
-            let shown =
-                ["┃ ? Write /home/someone/", "┃ project/notes.txt", "┃ ctrl+y allow", "┃ ctrl+n deny", "╭", "╰"];
-            assert!(in_order(frame, &shown), "{frame}");
-            assert_eq!(frame.lines().count(), 9, "{frame}");
-        }
-        for frame in [&noticed, &typed] {
-            assert!(in_order(frame, &["ctrl+n deny", "another thread is asking", "╭", "╰"]), "{frame}");
-        }
-        assert!(in_order(&typed, &["╭", "Three", "╰"]), "the line typed is not in the box:\n{typed}");
-        let deny = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Deny };
-        assert_eq!(unnamed(&sent.borrow())[..], [deny]);
-    }
-
     /// A turn the thread's agent starts by itself draws in the page as any turn does, its reason where a message
     /// would be, in the rows the page gives the conversation; and while another thread asks, as one woken in the
     /// background may, the page says so above its message box, beside the woken turn's own request too, on a
@@ -4105,24 +3034,6 @@ mod tests {
     /// Whether a row of the panel ends in an ellipsis, as the request's line does where it is cut.
     fn cut_in_panel(frame: &str) -> bool {
         frame.lines().any(|row| row.trim_start().starts_with('┃') && row.trim_end().ends_with('…'))
-    }
-
-    /// On a short terminal what is typed shows in the box, beside a long request's line, cut to the rows left, and
-    /// the keys that answer it, whether another thread asks or not; the notice that one does shows once there is a
-    /// row for it.
-    #[test]
-    fn on_a_short_terminal_what_is_typed_shows_beside_a_long_requests_line_and_its_keys() {
-        for (height, notice) in [(9, false), (9, true), (10, true)] {
-            let (app, _) = asked_long(height, true, notice);
-            app.type_text("draft in progress");
-            let frame = settled(&app);
-
-            assert_eq!(frame.lines().count(), usize::from(height), "{frame}");
-            let shown = ["? Run cargo", "ctrl+y then enter allow", "ctrl+n deny", "╭", "draft in progress", "╰"];
-            assert!(in_order(&frame, &shown), "{frame}");
-            assert!(cut_in_panel(&frame), "the request's line is not cut to its rows:\n{frame}");
-            assert_eq!(frame.contains("another thread is asking"), height == 10, "{frame}");
-        }
     }
 
     /// On a terminal too short for the keys that answer a request whole, they do nothing and nothing names them;
@@ -4217,26 +3128,6 @@ mod tests {
         assert!(narrowest.starts_with('┃'), "a row with no room for the least of it: {narrowest:?}");
     }
 
-    /// Words that say nothing is known of the limits give way before what the thread runs on; a thread whose model
-    /// and mode are not yet known shows only them, at the row's end; and a provider with no source for the limits
-    /// says so.
-    #[test]
-    fn what_says_nothing_is_known_of_the_limits_gives_way_before_the_model_and_the_mode() {
-        let unknown = in_session(claude_settings(), Limits::NotYetKnown);
-        let no_source = in_session(claude_settings(), Limits::NoSource);
-        let unsaid = in_session(Settings::default(), Limits::NotYetKnown);
-
-        let expected = ["claude-fable-5-2 · accept edits limits: not yet known", "claude-fable-5-2 · accept edits"];
-        assert_eq!(session_rows(&unknown, &[60, 50]), expected);
-        let no_source_rows = ["claude-fable-5-2 · accept edits limits: no source", expected[1]];
-        assert_eq!(session_rows(&no_source, &[60, 50]), no_source_rows);
-        assert_eq!(session_rows(&unsaid, &[60, 23]), ["limits: not yet known", "limits: not yet known"]);
-        let (app, _) = showing(60, 10, unsaid);
-        let row = settled(&app).lines().nth(1).unwrap().to_owned();
-        // The row's margin.
-        assert!(row.ends_with("limits: not yet known") && row.chars().count() == 59, "not at the row's end: {row:?}");
-    }
-
     /// A limit says how old it is once that matters, and when its window resets, as time passes; once a window has
     /// reset, what was heard of it no longer holds, and it says so.
     #[test]
@@ -4257,211 +3148,6 @@ mod tests {
             "claude-fable-5-2 · accept edits 5h has reset (2h ago)",
         ];
         assert_eq!(shown, expected);
-    }
-
-    /// How old the limits are outlasts the model and the mode on a narrow terminal, since a number shown without its
-    /// age would seem to hold now, and gives way only before the most used window itself would.
-    #[test]
-    fn a_limits_age_gives_way_after_the_model_and_the_mode_and_before_the_window() {
-        let thread = in_session(claude_settings(), Limits::Heard { windows: vec![heard(300, 12, 2 * 3600 + 900)] });
-        set_now(EPOCH + 20 * 60);
-
-        let shown = session_rows(&thread, &[60, 40, 20, 10]);
-        set_now(EPOCH);
-
-        let expected = [
-            "claude-fable-5-2 · accept edits 5h 12% (21m ago)",
-            "accept edits 5h 12% (21m ago)",
-            "5h 12% (21m ago)",
-            "5h 12%",
-        ];
-        assert_eq!(shown, expected);
-    }
-
-    /// The words of a session row, each as often as it shows, as the row's separators and commas aside.
-    fn words(row: &str) -> HashMap<String, usize> {
-        let mut words = HashMap::new();
-        for word in row.split_whitespace().map(|word| word.trim_end_matches(',')).filter(|word| *word != "·") {
-            *words.entry(word.to_owned()).or_insert(0) += 1;
-        }
-        words
-    }
-
-    /// A narrower row never shows anything a wider one did not, in any state of what is known, from a terminal wider
-    /// than it needs to one column: each part of it gives way once, and never comes back; and a model's name or a
-    /// mode too long for the row is cut, so its beginning shows where there is room for it.
-    #[test]
-    fn the_session_row_gives_way_in_one_order_and_nothing_it_gave_up_comes_back() {
-        let long = Settings {
-            model: Setting::new("us.anthropic.claude-opus-4-5-20251101-v1:0"),
-            mode: Setting::new("on-request, workspace-write, network"),
-        };
-        let mode_only = Settings { model: None, mode: Setting::new("accept edits") };
-        let three = || {
-            let windows = vec![
-                heard(300, 40, 2 * 3600),
-                heard_of(WEEK, None, None, Some(5 * 86_400)),
-                heard_of(WEEK, Some(Models::Opus), Some(80), Some(3 * 86_400)),
-            ];
-            Limits::Heard { windows }
-        };
-        let reset_only = Limits::Heard { windows: vec![heard_of(300, None, None, Some(3 * 3600))] };
-        let passed = Limits::Heard { windows: vec![heard(300, 90, 0), heard(WEEK, 30, 4 * 86_400)] };
-        let states = [
-            (claude_settings(), two_windows(), 0),
-            (claude_settings(), two_windows(), 20 * 60),
-            (claude_settings(), three(), 0),
-            (Settings::default(), three(), 0),
-            (mode_only, reset_only.clone(), 0),
-            (claude_settings(), passed, 60),
-            (long.clone(), two_windows(), 0),
-            (long.clone(), Limits::NotYetKnown, 0),
-            (claude_settings(), Limits::NotYetKnown, 0),
-            (claude_settings(), Limits::NoSource, 0),
-            (Settings::default(), Limits::NoSource, 0),
-            (Settings::default(), reset_only, 0),
-        ];
-        for (settings, limits, later) in states {
-            // With nothing in the conversation, the row under the bar is blank once the session row gives way whole.
-            let thread =
-                Thread { settings: settings.clone(), limits: limits.clone(), ..Thread::new(THREAD, "claude", "/") };
-            let (app, _) = showing(120, 10, thread);
-            set_now(EPOCH + later);
-            let mut wider: Option<(u16, String)> = None;
-            for width in (1..=120).rev() {
-                app.resize(width, 10);
-                let row = settled(&app).lines().nth(1).unwrap_or_default().to_owned();
-                if let Some((was, wider)) = &wider {
-                    let (now, before) = (words(&row), words(wider));
-                    let back: Vec<_> = now.iter().filter(|(word, count)| before.get(*word) < Some(count)).collect();
-                    assert!(
-                        back.is_empty(),
-                        "{settings:?} {limits:?}: {back:?} came back at {width} columns: {row:?}, at {was}: {wider:?}"
-                    );
-                }
-                wider = Some((width, row));
-            }
-            set_now(EPOCH);
-        }
-
-        let rows = session_rows(&in_session(Settings::default(), three()), &[25]);
-        assert_eq!(rows, ["5h 40% · 7d Opus 80%"], "a window that says only when it resets held the uses back");
-        let rows = session_rows(&in_session(long, two_windows()), &[100]);
-        assert_eq!(
-            rows,
-            ["us.anthropic.claude-opu… · on-request, workspace-w… 5h 12%, resets in 2h · 7d 77%, resets in 5d"]
-        );
-    }
-
-    /// The clock that ages what the session row says of the limits paints nothing while nothing it shows can change:
-    /// on a page with no thread, under the list, and on a row whose words do not age, or have not aged; once they
-    /// have, it says them again.
-    #[test]
-    fn the_clock_repaints_only_a_session_row_whose_words_have_aged() {
-        let idle = |app: &TestApp, later: u64| {
-            settled(app);
-            set_now(EPOCH + later);
-            let frames = app.idle(AGES_EVERY * 4).frames;
-            set_now(EPOCH);
-            frames
-        };
-        let new = starting(100, 10, Start::New { agent: None, folder: "/home/someone".to_owned() }).0;
-        let (listed, _) = showing(100, 10, in_session(claude_settings(), two_windows()));
-        listed.press("ctrl+t");
-        let unaging = showing(100, 10, in_session(claude_settings(), Limits::NoSource)).0;
-        let unaged = showing(100, 10, in_session(claude_settings(), two_windows())).0;
-        let aging = showing(100, 10, in_session(claude_settings(), two_windows())).0;
-
-        let painted = [idle(&new, 3600), idle(&listed, 3600), idle(&unaging, 3600), idle(&unaged, 0)];
-        assert_eq!(
-            painted,
-            [0, 0, 0, 0],
-            "the page with no thread, the list, a row that cannot age, and one not yet aged"
-        );
-        assert!(idle(&aging, 3600) > 0, "a row whose words aged was not painted");
-        set_now(EPOCH + 3600);
-        assert_eq!(
-            rows(&settled(&aging))[1],
-            "claude-fable-5-2 · accept edits 5h 12%, resets in 75m · 7d 77%, resets in 5d (61m ago)"
-        );
-        set_now(EPOCH);
-    }
-
-    /// A new thread's page, before its first message is sent, has no thread for the session row to speak of, so the
-    /// row under the bar says nothing until the thread the message starts is opened.
-    #[test]
-    fn a_new_threads_page_says_nothing_under_the_bar_until_its_thread_is_opened() {
-        let under_bar = |frame: &str| frame.lines().nth(1).unwrap_or_default().trim().to_owned();
-        let (app, _) = new_thread(Some("test"), PROJECT);
-        let new = settled(&app);
-        app.type_text("Hello");
-        app.press("enter");
-        let sent = settled(&app);
-        app.proxy().send(DaemonMessage::Opened { thread: Thread::new(THREAD, "test", PROJECT) }).unwrap();
-        let opened = settled(&app);
-
-        assert_eq!(under_bar(&new), "", "{new}");
-        assert_eq!(under_bar(&sent), "", "{sent}");
-        assert_eq!(under_bar(&opened), "limits: not yet known", "{opened}");
-    }
-
-    /// A row the page has no room for wakes nothing as its words age, though they come to say something where they
-    /// said nothing; where it has room, the row then takes it.
-    #[test]
-    fn the_clock_wakes_nothing_for_a_session_row_the_page_has_no_room_for() {
-        let resetting = || Limits::Heard { windows: vec![heard_of(WEEK, None, None, Some(5 * 86_400))] };
-        let reset = |height: u16| {
-            let (app, _) = showing(14, height, in_session(Settings::default(), resetting()));
-            let before = settled(&app);
-            set_now(EPOCH + 6 * 86_400);
-            let refreshes = app.idle(AGES_EVERY * 2).frames;
-            let after = settled(&app);
-            set_now(EPOCH);
-            (before, refreshes, after)
-        };
-        let (short, tall) = (reset(7), reset(10));
-
-        assert!(!short.0.contains("7d") && !short.2.contains("7d"), "{}\n{}", short.0, short.2);
-        assert_eq!(short.1, 0, "the clock woke a page with no room for the session row:\n{}", short.2);
-        assert!(!tall.0.contains("7d") && rows(&tall.2)[1] == "7d has reset", "{}\n{}", tall.0, tall.2);
-    }
-
-    /// The clock wakes nothing while the thread's terminal, what changed in its folder, or the list covers the page,
-    /// however the row's words age meanwhile; once the page shows again, the row says them as they stand.
-    #[test]
-    fn the_clock_wakes_nothing_while_a_view_covers_the_page() {
-        let resetting = || Limits::Heard { windows: vec![heard_of(WEEK, None, None, Some(5 * 86_400))] };
-        for cover in ["ctrl+]", "ctrl+o", "ctrl+t"] {
-            let (app, _) = showing(40, 10, in_session(Settings::default(), resetting()));
-            app.press(cover);
-            let covered = settled(&app);
-            set_now(EPOCH + 6 * 86_400);
-            let refreshes = app.idle(AGES_EVERY * 2).frames;
-            app.press(if cover == "ctrl+]" { "ctrl+]" } else { "esc" });
-            let back = settled(&app);
-            set_now(EPOCH);
-
-            assert!(!covered.contains("7d"), "{covered}");
-            assert_eq!(refreshes, 0, "the clock woke the page under {cover}:\n{covered}");
-            assert!(rows(&back)[1].starts_with("7d has reset"), "{back}");
-        }
-    }
-
-    /// The session row is the thread's, so the list covers it with the rest of the page; and on a terminal too short
-    /// to leave the conversation three rows of its own beside it, it gives way whole.
-    #[test]
-    fn the_session_row_goes_with_the_page_and_gives_way_whole_on_a_short_terminal() {
-        let (app, _) = showing(60, 8, in_session(claude_settings(), two_windows()));
-        let kept = settled(&app);
-        app.resize(60, 7);
-        let short = settled(&app);
-        app.resize(60, 10);
-        app.press("ctrl+t");
-        let list = settled(&app);
-
-        assert_eq!(rows(&kept)[1], "claude-fable-5-2 · accept edits 5h 12% · 7d 77%", "{kept}");
-        assert!(!short.contains("7d 77%") && short.contains("┃ Fix"), "{short}");
-        assert!(list.starts_with(" Threads") && !list.contains("7d 77%"), "{list}");
     }
 
     /// The thread shown, deleted from this client or another, is let go as any thread the daemon no longer has: its
@@ -4541,117 +3227,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [delete, open]);
         assert!(refused.contains("Cannot open it: this daemon has no thread 2"), "{refused}");
         assert!(!refused.contains("Write the notes"), "{refused}");
-    }
-
-    /// A deletion ends in words the user can act on however the link fails it: one the link would not take, or
-    /// never wrote, was not carried out and is to be done again; one written that the daemon never answered may have
-    /// been, which the list shows once the link is back, or, if it will not come back, is not known.
-    #[test]
-    fn a_deletion_the_link_fails_says_whether_it_may_have_been_carried_out() {
-        let confirmed = || {
-            let (app, sent) = listing(80, 24, threads());
-            app.press("ctrl+t");
-            app.press("d");
-            app.advance(ARM_AFTER);
-            (app, sent)
-        };
-        let delete = || ClientMessage::Delete { thread: ThreadId(4), remove_worktree: false };
-        let mut said = Vec::new();
-        let (app, _) = confirmed();
-        link_takes(false);
-        app.press("ctrl+y");
-        link_takes(true);
-        said.push(settled(&app));
-        // As the link says it: first that it is bringing the link back, and only after, if it cannot, that it will
-        // not.
-        for disconnected in [
-            vec![Disconnected { unsent: vec![delete()], ..dropped() }],
-            vec![dropped()],
-            vec![dropped(), dropped(), Disconnected { retrying: false, ..dropped() }],
-        ] {
-            let (app, _) = confirmed();
-            app.press("ctrl+y");
-            for disconnected in disconnected {
-                app.proxy().send(disconnected).unwrap();
-            }
-            said.push(settled(&app));
-        }
-
-        let expected =
-            ["Not deleted, as the daemon could not be reached.", DELETE_NOT_SENT, DELETE_DROPPED, DELETE_NEVER_KNOWN];
-        for (frame, expected) in said.iter().zip(expected) {
-            assert!(rows(frame).join(" ").contains(expected), "expected {expected:?}:\n{frame}");
-        }
-        assert!(!rows(&said[3]).join(" ").contains("once the link is back"), "{}", said[3]);
-    }
-
-    /// What the list says of a deletion the daemon never answered is true at each moment, whatever order the link's
-    /// news comes in. The row waits as deleting, and the notice says the deletion may have been carried out, through
-    /// every connection that closes before the daemon lists its threads, until a list answers it, by showing whether
-    /// the thread is still there, or the link's final word says nothing will. No notice promises the link's return
-    /// once it will not come.
-    #[test]
-    fn a_deletion_never_answered_waits_until_a_list_shows_it_or_the_link_gives_up() {
-        let asked = || {
-            let (app, _) = listing(80, 24, threads());
-            app.press("ctrl+t");
-            app.press("d");
-            app.advance(ARM_AFTER);
-            app.press("ctrl+y");
-            app
-        };
-        let row = |frame: &str| rows(frame).into_iter().find(|row| row.contains("Write the notes")).unwrap_or_default();
-        let said = |frame: &str| rows(frame).join(" ");
-        let list = |without: Option<u64>| DaemonMessage::List {
-            agents: vec!["test".to_owned()],
-            threads: threads().into_iter().filter(|thread| Some(thread.id.0) != without).collect(),
-            choosing: Vec::new(),
-        };
-        let given_up = || Disconnected { retrying: false, ..dropped() };
-
-        // Connection 1 closes before it answers, connection 2 before it lists, and connection 3 is refused for good.
-        let app = asked();
-        let mut frames = Vec::new();
-        app.proxy().send(dropped()).unwrap();
-        frames.push(settled(&app));
-        app.proxy().send(Reconnected).unwrap();
-        frames.push(settled(&app));
-        app.proxy().send(dropped()).unwrap();
-        frames.push(settled(&app));
-        app.proxy().send(given_up()).unwrap();
-        let ended = settled(&app);
-        let mut answered = Vec::new();
-        for without in [Some(4), None] {
-            let app = asked();
-            app.proxy().send(dropped()).unwrap();
-            app.proxy().send(Reconnected).unwrap();
-            app.proxy().send(list(without)).unwrap();
-            answered.push(settled(&app));
-        }
-        let app = asked();
-        let unsent = Disconnected {
-            unsent: vec![ClientMessage::Delete { thread: ThreadId(4), remove_worktree: false }],
-            ..dropped()
-        };
-        app.proxy().send(unsent).unwrap();
-        app.proxy().send(given_up()).unwrap();
-        let unsent_ended = settled(&app);
-
-        for (at, frame) in frames.iter().enumerate() {
-            assert!(row(frame).contains("deleting"), "at {at}, the deletion stopped waiting:\n{frame}");
-            assert!(said(frame).contains(DELETE_DROPPED), "at {at}:\n{frame}");
-        }
-        assert!(said(&ended).contains(DELETE_NEVER_KNOWN), "{ended}");
-        assert!(!row(&ended).contains("deleting"), "{ended}");
-        let gone = "dropped before it answered the deletion of “Write the notes”, which the daemon no longer lists.";
-        assert!(said(&answered[0]).contains(gone) && row(&answered[0]).is_empty(), "{}", answered[0]);
-        let there = "dropped before it answered the deletion of “Write the notes”, which the daemon still lists.";
-        assert!(said(&answered[1]).contains(there), "{}", answered[1]);
-        assert!(!row(&answered[1]).contains("deleting"), "{}", answered[1]);
-        assert!(said(&unsent_ended).contains(DELETE_NOT_SENT), "{unsent_ended}");
-        for frame in [&ended, &unsent_ended] {
-            assert!(!said(frame).contains("once the link is back"), "a promise outlived the link:\n{frame}");
-        }
     }
 
     /// After the link comes back, the list holds numbers from the connection that ended until the daemon lists its

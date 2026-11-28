@@ -89,9 +89,6 @@ pub enum Step {
     TurnEnded(Result<(), String>),
     /// The adapter failed, for the reason given in words for the user, and is ending.
     AdapterFailed(String),
-    /// The turn is of a Claude Code that Null Code does not follow, for the reason given in words for the user, and
-    /// the adapter is to be ended before Claude answers.
-    Unfollowable(String),
     /// Part of a message was passed over.
     Skipped(Passed),
 }
@@ -421,8 +418,6 @@ pub struct Translator {
     /// The identifiers of the messages the turn answers, once known: the user's message's, or, for a turn Claude
     /// started by itself, those its first line naming any names, as a turn it re-runs does.
     answers: Option<Vec<String>>,
-    /// Whether Claude has named a message the turn answers, and so has taken it.
-    taken: bool,
     /// The last failure Claude Code reported in a result that names no message, since the last line that named the
     /// turn.
     nameless_failure: Option<NamelessFailure>,
@@ -575,13 +570,6 @@ impl Translator {
         Self { answers: message.map(|message| vec![message]), ..Self::default() }
     }
 
-    /// Whether Claude has said it took a message the turn answers, by naming it in a line of the turn's or of its
-    /// way through Claude Code's queue. Nothing else is evidence of it: Claude may write lines of a turn of its own
-    /// before it takes the message, and a line of an adapter's own may come whenever it likes.
-    pub fn taken(&self) -> bool {
-        self.taken
-    }
-
     /// The last failure Claude Code reported, while the turn ran, in a result that names no message, such as one that
     /// refused to start or a worker that crashed: no turn's own end, but why the turn failed if the adapter stops
     /// before that, unless a line naming the turn has come since.
@@ -605,7 +593,6 @@ impl Translator {
                 false
             }
             Whose::This => {
-                self.taken = true;
                 // A failure that came before was not of this turn, or this turn has gone on past it.
                 self.nameless_failure = None;
                 false
@@ -618,9 +605,7 @@ impl Translator {
             }
         };
         match message {
-            Message::System { subtype, session_id, claude_code_version, model, permission_mode, .. }
-                if subtype == "init" =>
-            {
+            Message::System { subtype, session_id, model, permission_mode, .. } if subtype == "init" => {
                 if let Some(session) = session_id {
                     steps.push(Step::Session(session));
                 }
@@ -631,9 +616,6 @@ impl Translator {
                 if said != Settings::default() {
                     let mode = said.mode.as_ref().and(permission_mode);
                     steps.push(Step::Settings { said, mode });
-                }
-                if let Err(why) = followed(claude_code_version.as_deref()) {
-                    steps.push(Step::Unfollowable(why));
                 }
             }
             // As when Claude leaves plan mode in the middle of a turn.
@@ -789,6 +771,8 @@ impl Translator {
                     self.unshown.insert(id, input.summary(name));
                     continue;
                 }
+                // Its plan shows as Claude proposes it, and the call, which is always denied, is no failure.
+                ContentBlock::ToolUse { name, .. } if name == PLAN_EXIT_TOOL => continue,
                 ContentBlock::ToolUse { id, name, input } => {
                     let key = self.keys.next();
                     self.tools.insert(id, key);
@@ -867,8 +851,6 @@ enum Message {
     System {
         subtype: String,
         session_id: Option<String>,
-        #[serde(default, deserialize_with = "lenient")]
-        claude_code_version: Option<String>,
         /// The model the turn runs on, which `init` gives.
         #[serde(default, deserialize_with = "lenient")]
         model: Option<String>,
@@ -940,12 +922,6 @@ fn outcome(subtype: &str, is_error: bool, result: Option<String>, errors: Vec<St
     }
 }
 
-/// The first Claude Code that names, in the result of each turn it ends, well or not, the message the turn answered,
-/// which is how Null Code tells when the turn ends. The Agent SDK's declarations, whose version 0.3.N bundles Claude
-/// Code 2.1.N, first carry `user_message_uuid` on a successful result in 0.3.216, and on a failed one, which must
-/// end its turn too, in 0.3.246. Results have been seen named by 2.1.282 and 2.1.332.
-const NAMES_ITS_TURNS: &str = "2.1.246";
-
 /// The first Claude Code seen to name, in the first reply of each turn, the message the turn answers, as the Agent
 /// SDK declares it does: 2.1.282 was recorded doing so, as was 2.1.332. One whose version is older is not known to say
 /// before the turn's result which message a turn answers.
@@ -955,24 +931,6 @@ const NAMES_ITS_FIRST_REPLY: &str = "2.1.282";
 fn names_its_first_reply(version: &str) -> bool {
     let needed = dotted(NAMES_ITS_FIRST_REPLY).expect("the version needed is dotted numbers");
     dotted(version).is_some_and(|numbers| numbers >= needed)
-}
-
-/// What a turn's failure says of a Claude Code that gives no version that reads as one.
-const NO_VERSION: &str = "this Claude Code gives no version that Null Code can read";
-
-/// Whether Null Code follows a turn of the Claude Code of version `found`, or else why not, in words for the user.
-fn followed(found: Option<&str>) -> Result<(), String> {
-    let needed = dotted(NAMES_ITS_TURNS).expect("the version needed is dotted numbers");
-    let found = match found.and_then(|version| Some((version, dotted(version)?))) {
-        Some((_, numbers)) if numbers >= needed => return Ok(()),
-        Some((version, _)) => format!("this is Claude Code {version}"),
-        None => NO_VERSION.to_owned(),
-    };
-    Err(format!(
-        "Null Code follows only Claude Code {NAMES_ITS_TURNS} or later, which names the message each turn answers, \
-         and {found}. Null Code could tell only once Claude Code had begun the turn, after any message it answers had \
-         been sent, so it stopped Claude Code before it answered."
-    ))
 }
 
 /// The numbers of `version`, which are dotted, or `None` if it is not that.
@@ -2063,39 +2021,6 @@ mod tests {
 
         let [Step::Ask { detail, .. }] = &asked[..] else { panic!("not asked: {asked:?}") };
         assert_eq!(*detail, None);
-    }
-
-    /// A turn is followed only if the line that begins it gives the version of a Claude Code that names the message
-    /// each turn answers, as dotted numbers, compared number by number.
-    #[test]
-    fn a_turn_is_followed_only_if_claude_code_gives_a_version_that_names_its_turns() {
-        let begun = |version: Option<serde_json::Value>| {
-            let mut init = json!({"type": "system", "subtype": "init"});
-            if let Some(version) = version {
-                init["claude_code_version"] = version;
-            }
-            init.to_string()
-        };
-        for followed in ["2.1.246", "2.1.332", "2.1.1000", "2.2.0", "3.0", "10.0.0"] {
-            let steps = Translator::default().read(&begun(Some(json!(followed)))).unwrap();
-            assert_eq!(steps, [], "{followed}");
-        }
-        let older = ["2.1.245", "2.1.216", "2.0.999", "1.9.300", "2.1"];
-        let unreadable = [json!("2.1.x"), json!(""), json!("2..300"), json!("v2.1.300"), json!(2.1), json!(null)];
-        let cases = older
-            .map(|version| (Some(json!(version)), format!("this is Claude Code {version}")))
-            .into_iter()
-            .chain(unreadable.map(|version| (Some(version), NO_VERSION.to_owned())))
-            .chain([(None, NO_VERSION.to_owned())]);
-        for (version, found) in cases {
-            let steps = Translator::default().read(&begun(version.clone())).unwrap();
-            let [Step::Unfollowable(why)] = &steps[..] else { panic!("{version:?} is followed: {steps:?}") };
-            assert!(
-                why.contains(&format!(", and {found}."))
-                    && why.contains(&format!("only Claude Code {NAMES_ITS_TURNS} or later")),
-                "{version:?}: {why}"
-            );
-        }
     }
 
     /// Claude withdraws a request when it will not run the tool after all, so the call it was about ends failed,

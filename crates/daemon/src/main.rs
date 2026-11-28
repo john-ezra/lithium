@@ -60,14 +60,14 @@ async fn daemon() -> ExitCode {
     // The bridge is this program, and runs in a thread's folder, so the socket is named from the root.
     let bridge =
         std::env::current_exe().and_then(|program| Bridge::new(agents.tools(), program, std::path::absolute(&path)?));
-    let claude = match bridge {
-        Ok(bridge) => Claude::installed().offering(bridge),
+    let (claude, codex, antigravity) = (Claude::installed(), Codex::installed(), Antigravity::installed());
+    let (claude, codex, antigravity) = match bridge {
+        Ok(bridge) => (claude.offering(bridge.clone()), codex.offering(bridge.clone()), antigravity.offering(bridge)),
         Err(_) => {
             eprintln!("nullcoded: cannot name its own program and socket to agents, so they are offered no tools");
-            Claude::installed()
+            (claude, codex, antigravity)
         }
     };
-    let (codex, antigravity) = (Codex::installed(), Antigravity::installed());
     let (git, terminals) = (Git::installed(), Terminals::login());
     let agents = registered(agents, &claude, &codex, &antigravity);
     tokio::select! {

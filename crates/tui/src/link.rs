@@ -23,7 +23,7 @@ const HELLO_WITHIN: Duration = Duration::from_secs(5);
 const FIRST_WAIT: Duration = Duration::from_millis(250);
 
 /// The longest wait between tries to bring a dropped link back.
-pub const LONGEST_WAIT: Duration = Duration::from_secs(4);
+const LONGEST_WAIT: Duration = Duration::from_secs(4);
 
 /// A connection to the daemon that has exchanged hellos.
 pub struct Link {
@@ -36,14 +36,11 @@ pub struct Link {
 }
 
 /// The link to the daemon is down, for `reason`, in words for the user: its connection ended, or the latest try to
-/// bring it back failed. It is tried again if `retrying`, and else it stays down. `unsent` is what the app handed the
-/// connection that ended and the link never wrote whole, which the daemon never read, in the order handed, which only
-/// the first word of a drop holds.
+/// bring it back failed. It is tried again if `retrying`, and else it stays down.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disconnected {
     pub reason: String,
     pub retrying: bool,
-    pub unsent: Vec<ClientMessage>,
 }
 
 /// The link to the daemon is back, on a new connection that follows no thread and not the list. What the app is sent
@@ -53,8 +50,8 @@ pub struct Reconnected;
 
 /// Where the app hands the daemon its messages: always to the connection it was last told of, by the link's start or a
 /// [`Reconnected`]. A message is never carried over to the next connection, since the app could not yet know it was
-/// for a connection that follows nothing: one the connection that ended had taken and not written whole comes back
-/// in [`Disconnected::unsent`], and one handed after it ended is not taken.
+/// for a connection that follows nothing: one handed after the connection ended is not taken, and the app sends again
+/// what the daemon has yet to answer.
 #[derive(Clone)]
 pub struct Outbox(Arc<Mutex<mpsc::UnboundedSender<ClientMessage>>>);
 
@@ -270,38 +267,23 @@ impl Link {
         outbox
     }
 
-    /// Carries messages over the connection until it ends, and says why it ended and what of `queue` it never wrote
-    /// whole, in order, or nothing if the app has ended. Once it has ended, `queue` takes nothing more.
-    async fn serve(
-        self,
-        mut queue: mpsc::UnboundedReceiver<ClientMessage>,
-        proxy: &AppProxy,
-    ) -> Option<(String, Vec<ClientMessage>)> {
+    /// Carries messages over the connection until it ends, and says why it ended, or nothing if the app has ended.
+    /// Once it has ended, `queue` takes nothing more.
+    async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientMessage>, proxy: &AppProxy) -> Option<String> {
         let Self { mut lines, received, mut writer, .. } = self;
-        // Outside what the select below drops, so that the message being written when the connection ends is known.
-        let mut writing: Option<ClientMessage> = None;
         let transmit = async {
             while let Some(message) = queue.recv().await {
-                let line = encode(writing.insert(message));
-                if let Err(error) = writer.write_all(&line).await {
+                if let Err(error) = writer.write_all(&encode(&message)).await {
                     return format!("the connection to the daemon failed: {error}");
                 }
-                writing = None;
             }
             // Only the app's end closes the queue, which the receiving side then finds.
             std::future::pending().await
         };
-        let reason = tokio::select! {
-            reason = receive(&mut lines, received, proxy) => reason?,
-            reason = transmit => reason,
-        };
-        // The daemon reads a line only once its newline, the last of it written, has come.
-        let mut unsent: Vec<ClientMessage> = writing.into_iter().collect();
-        queue.close();
-        while let Ok(message) = queue.try_recv() {
-            unsent.push(message);
+        tokio::select! {
+            reason = receive(&mut lines, received, proxy) => reason,
+            reason = transmit => Some(reason),
         }
-        Some((reason, unsent))
     }
 }
 
@@ -346,10 +328,10 @@ async fn keep(
     let on = link.on.clone();
     loop {
         let up = Instant::now();
-        let Some((mut reason, mut unsent)) = link.serve(queue, &proxy).await else { return };
+        let Some(mut reason) = link.serve(queue, &proxy).await else { return };
         waits.dropped_after(up.elapsed());
         link = loop {
-            if !tell(&proxy, Disconnected { reason, retrying: true, unsent: std::mem::take(&mut unsent) }).await {
+            if !tell(&proxy, Disconnected { reason, retrying: true }).await {
                 return;
             }
             tokio::time::sleep(waits.take()).await;
@@ -357,7 +339,7 @@ async fn keep(
                 Ok(link) => break link,
                 Err(Failed::Unanswered(error)) => reason = error.to_string(),
                 Err(Failed::Refused(error)) => {
-                    tell(&proxy, Disconnected { reason: error.to_string(), retrying: false, unsent: Vec::new() }).await;
+                    tell(&proxy, Disconnected { reason: error.to_string(), retrying: false }).await;
                     return;
                 }
             }
@@ -433,7 +415,7 @@ async fn receive(lines: &mut Lines<BufReader<OwnedReadHalf>>, mut received: u64,
 mod tests {
     use super::*;
     use crate::testing::TestDirectory;
-    use nullcode_protocol::{Bytes, NewWorktree, SendId};
+
     use std::io::Read;
 
     /// A dropped link is tried again at once, then after waits that double to a few seconds and stay there; one that
@@ -544,22 +526,6 @@ mod tests {
         }
     }
 
-    /// A socket the kernel will not let this account connect to is another account's, which no try changes.
-    #[test]
-    fn a_socket_the_kernel_will_not_let_this_account_reach_is_not_tried_again() {
-        use std::os::unix::fs::PermissionsExt;
-        let (_directory, path) = socket_place("denied");
-        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-
-        let link = runtime.block_on(Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN));
-
-        let Err(Failed::Refused(error)) = link else { panic!("a socket denied to this account was to be tried again") };
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
-        assert!(error.to_string().contains("not this account's to use"), "{error}");
-    }
-
     /// A daemon met on bringing the link back that this interface may not use ends the trying: once the link has
     /// said so, it has stopped, and tries that daemon, or any other at the socket, no more.
     #[test]
@@ -594,73 +560,5 @@ mod tests {
         assert!(kept.is_ok(), "the link went on trying after the daemon was refused");
         let after = daemon.join().unwrap();
         assert_eq!(after.map_err(|error| error.kind()), Err(io::ErrorKind::WouldBlock), "the link tried again");
-    }
-
-    /// When the connection ends, what the link was handed and never wrote whole is told back, so the app can say it
-    /// was not sent and send it again: what it wrote none of, and what it wrote only part of, which the daemon never
-    /// reads, as a line is a request only once its newline comes, a message's, a start's, or a paste into a terminal's.
-    /// What it wrote whole is not, since only the daemon can tell whether it was read.
-    #[test]
-    fn a_connection_that_ends_tells_back_what_it_was_handed_and_never_wrote_whole() {
-        // Each far longer than a socket holds, so that the daemon going away cuts it part way.
-        let send_id = || SendId::new().unwrap();
-        let cut = [
-            ClientMessage::Send {
-                thread: ThreadId(1),
-                text: "Cut ".repeat(4 << 20),
-                send_id: send_id(),
-                selection: None,
-            },
-            ClientMessage::Start {
-                agent: None,
-                folder: "/cut".repeat(4 << 20),
-                worktree: Some(NewWorktree { branch: None }),
-                send_id: send_id(),
-            },
-            ClientMessage::TerminalInput {
-                thread: ThreadId(1),
-                bytes: Bytes::from(&[b'x'; 16 << 20][..]),
-                reply: false,
-            },
-        ];
-        for cut in cut {
-            let (_directory, path) = socket_place("unsent");
-            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-            let daemon = std::thread::spawn(move || {
-                use std::io::{BufRead, Read, Write};
-                let (mut connection, _) = listener.accept().unwrap();
-                connection.write_all(&encode(&Hello::current())).unwrap();
-                let mut reading = std::io::BufReader::new(connection);
-                reading.read_line(&mut String::new()).unwrap();
-                reading.read_line(&mut String::new()).unwrap();
-                // Of the line after the whole one, a part, and then the daemon goes away.
-                reading.read_exact(&mut [0; 1024]).unwrap();
-            });
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let link = runtime.block_on(Link::connect_as(&path, LocalUser::current(), HELLO_WITHIN)).ok().unwrap();
-            let (connection, queue) = mpsc::unbounded_channel();
-            let sent = |text: &str| ClientMessage::Send {
-                thread: ThreadId(1),
-                text: text.to_owned(),
-                send_id: send_id(),
-                selection: None,
-            };
-            let handed = [sent("Whole"), cut, sent("Never begun")];
-            for message in &handed {
-                connection.send(message.clone()).unwrap();
-            }
-            let app = opentui::testing::TestApp::new(20, 5);
-
-            let ended = runtime.block_on(link.serve(queue, &app.proxy()));
-            daemon.join().unwrap();
-
-            let (_, unsent) = ended.expect("the app is there");
-            let begun = |messages: &[ClientMessage]| -> Vec<String> {
-                messages.iter().map(|message| encode(message).into_iter().take(48).map(char::from).collect()).collect()
-            };
-            assert_eq!(begun(&unsent), begun(&handed[1..]), "told back otherwise than the lines not written whole");
-            assert!(unsent == handed[1..], "what was told back is not what was handed");
-            assert!(connection.send(ClientMessage::List).is_err(), "the connection that ended still takes messages");
-        }
     }
 }

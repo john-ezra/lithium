@@ -37,6 +37,14 @@ pub mod stand_in {
     /// followed by the agents the tool named, joined by commas.
     pub const ASK_WHAT_TO_DELEGATE_TO: &str = "Say what you can delegate to.";
     pub const CAN_DELEGATE_TO: &str = "This thread can delegate to: ";
+    /// A message the stand-in answers by calling the daemon's `delegate_task` the same way, to hand [`TASK`] to the
+    /// test agent, and then by replying [`DELEGATED`].
+    pub const DELEGATE: &str = "Delegate a task to the test agent.";
+    pub const TASK: &str = "Say hello.";
+    pub const DELEGATED: &str = "The task is delegated.";
+    /// What the stand-in replies to the message the daemon wakes it with once the task has ended, if that message
+    /// carries the test agent's reply, as the task's result.
+    pub const TOLD: &str = "The test agent's reply reached the stand-in.";
     /// What the stand-in replies to any other message, in a session of its own.
     pub const REPLY: &str = "Hello from the stand-in for claude, through the Agent SDK.";
     /// What it replies to any other message in the session it resumed.
