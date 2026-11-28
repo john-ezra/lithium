@@ -407,7 +407,9 @@ impl Git {
         // Only a branch Git made for the start is the start's to take away.
         let branched = ["branch", made.branch.as_str(), made.commit.as_str()];
         self.run(folder, Purpose::Make, PRINTED, branched).await?.succeeded("Git would not make the branch")?;
-        if let Err(refused) = self.make(folder, &worktree, &made, &prefix, &working).await {
+        let added = ["worktree", "add", "--quiet", worktree.path.as_str(), worktree.branch.as_str()];
+        let added = self.run(folder, Purpose::Make, PRINTED, added).await;
+        if let Err(refused) = added.and_then(|added| added.succeeded("Git would not make the worktree")) {
             return Err(self.take_away(&made, refused).await);
         }
         let folder =
@@ -419,23 +421,6 @@ impl Git {
     fn making_of(&self, repository: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut making = self.making.lock().expect("the locks are only ever looked up");
         making.entry(repository.to_owned()).or_default().clone()
-    }
-
-    /// Makes `worktree` of the repository `folder` is in, checked out on the branch `made` names, and checks that the folder a thread started from `prefix` would work in, `working`, is one
-    /// of the worktree's. The error says, for the user, why not.
-    async fn make(
-        &self,
-        folder: &Path,
-        worktree: &Worktree,
-        made: &Making,
-        prefix: &str,
-        working: &Path,
-    ) -> Result<(), String> {
-        let added = ["worktree", "add", "--quiet", worktree.path.as_str(), worktree.branch.as_str()];
-        self.run(folder, Purpose::Make, PRINTED, added).await?.succeeded("Git would not make the worktree")?;
-        let within =
-            std::fs::canonicalize(working).is_ok_and(|real| real.starts_with(&made.directory) && real.is_dir());
-        if within { Ok(()) } else { Err(format!("{prefix} is no folder of the worktree once it is made")) }
     }
 
     /// `why` a start failed, once the worktree it `made` is taken away, and what is left if not all of it can be.

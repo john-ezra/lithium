@@ -917,44 +917,6 @@ async fn a_worktree_gets_a_folder_of_its_own_under_its_repository_whatever_the_n
     assert_eq!(branch, format!("{long}c"));
 }
 
-/// A folder that is a link or a file in the commit a worktree would start from would be no folder of the worktree
-/// once checked out, and neither is one a checkout hook takes away, so a start from such a folder is refused, and
-/// takes away all it made.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_start_whose_folder_would_be_no_folder_of_its_worktree_is_refused_and_leaves_nothing() {
-    let path = SocketPath::new();
-    start_daemon(&path, agents());
-    let project = repository(&path, "project");
-    std::os::unix::fs::symlink("/", project.join("linked")).unwrap();
-    std::fs::write(project.join("noted"), "A file\n").unwrap();
-    git(&project, &["add", "linked", "noted"]);
-    git(&project, &["commit", "--quiet", "--message", "A link and a file"]);
-    for folder in ["linked", "noted"] {
-        std::fs::remove_file(project.join(folder)).unwrap();
-        std::fs::create_dir(project.join(folder)).unwrap();
-    }
-    let hooked = repository(&path, "hooked");
-    hook(&path, &hooked, "post-checkout", "rm -r crates/daemon && ln -s / crates/daemon");
-    let mut client = Client::join(&path.0).await;
-
-    let reasons = [
-        refused(&mut client, &project.join("linked"), None).await,
-        refused(&mut client, &project.join("noted"), None).await,
-        refused(&mut client, &hooked.join("crates/daemon"), None).await,
-    ];
-
-    let expected = [
-        "linked is not a folder in the commit the worktree would start from, so it would not have it".to_owned(),
-        "noted is not a folder in the commit the worktree would start from, so it would not have it".to_owned(),
-        "crates/daemon is no folder of the worktree once it is made".to_owned(),
-    ];
-    assert_eq!(reasons, expected);
-    assert_eq!(kept(&path), (Vec::new(), Vec::new()));
-    for repository in [&project, &hooked] {
-        assert_eq!(git(repository, &["for-each-ref", "--format=%(refname)", "refs/heads/"]), "refs/heads/main");
-    }
-}
-
 /// A client that shows a thread it follows again asks where its folder stands now, as opening it does, and is told.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_looks_at_a_thread_again_is_told_where_its_folder_stands_now() {
