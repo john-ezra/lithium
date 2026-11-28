@@ -1156,7 +1156,7 @@ impl Screen {
         let parent = thread.delegated_from.as_ref().and_then(|from| {
             let summary = self.list.summary(from.thread)?;
             let (title, runs_on) = (summary.title.clone(), summary.agent.clone());
-            Some(Agent { thread: from.thread, state: "parent", runs: false, title, runs_on })
+            Some(Agent { thread: from.thread, task: None, state: "parent", runs: false, title, runs_on })
         });
         let tasks = thread.tasks.iter().rev().map(|task| {
             let (state, runs) = match (&task.ended, self.list.summary(task.child).map(|child| child.state)) {
@@ -1167,7 +1167,7 @@ impl Screen {
             };
             let model = task.selection.as_ref().and_then(|selection| selection.model.as_ref());
             let runs_on = format!("{} · {}", task.agent, model.map_or("default", |model| model.name.as_str()));
-            Agent { thread: task.child, state, runs, title: task.title.clone(), runs_on }
+            Agent { thread: task.child, task: Some(task.id), state, runs, title: task.title.clone(), runs_on }
         });
         Some((thread.title().into_owned(), parent.into_iter().chain(tasks).collect()))
     }

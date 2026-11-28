@@ -12,6 +12,8 @@ use opentui::prelude::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Agent {
     pub thread: ThreadId,
+    /// The task the row is of, by its id, which tells apart two tasks of one child; none for the parent's row.
+    pub task: Option<u32>,
     /// Where it stands: "parent" for the thread delegated from, and else how its task stands.
     pub state: &'static str,
     /// Whether it runs, so that x stops it.
@@ -90,8 +92,9 @@ impl Agents {
 
     /// Draws the agents of the thread `title`, `agents`, as they stand now, keeping the row chosen where it can.
     pub fn draw(&mut self, app: &App, title: &str, agents: Vec<Agent>) {
-        let chosen = self.shown.get(self.cursor).map(|agent| agent.thread);
-        self.cursor = chosen.and_then(|chosen| agents.iter().position(|agent| agent.thread == chosen)).unwrap_or(0);
+        let row = |agent: &Agent| (agent.thread, agent.task);
+        let chosen = self.shown.get(self.cursor).map(row);
+        self.cursor = chosen.and_then(|chosen| agents.iter().position(|agent| row(agent) == chosen)).unwrap_or(0);
         self.cursor = self.cursor.min(agents.len().saturating_sub(1));
         self.shown = agents;
         let (width, height) = app.size();
