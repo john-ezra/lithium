@@ -889,6 +889,7 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
             text: "Hi".to_owned(),
             send_id: SendId::new().unwrap(),
             selection: None,
+            attachments: Vec::new(),
         })
         .await;
     // Were they to wait for the start, they would wait for ever, as the start is released only after them.

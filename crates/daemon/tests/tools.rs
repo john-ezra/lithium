@@ -184,7 +184,14 @@ async fn send(client: &mut Client, thread: &Thread, text: &str) {
 async fn send_on(client: &mut Client, thread: &Thread, text: &str, selection: Option<Selection>) {
     let send_id = SendId::new().unwrap();
     client
-        .send(ClientMessage::Send { steer: None, thread: thread.id, text: text.to_owned(), send_id, selection })
+        .send(ClientMessage::Send {
+            steer: None,
+            attachments: Vec::new(),
+            thread: thread.id,
+            text: text.to_owned(),
+            send_id,
+            selection,
+        })
         .await;
 }
 
@@ -304,11 +311,8 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     assert!(opened["result"]["capabilities"]["tools"].is_object(), "{opened}");
     let listed = bridge.ask("tools/list", json!({})).await;
     let names: Vec<_> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| &tool["name"]).collect();
-    assert_eq!(
-        names,
-        ["orchestrator_capabilities", "delegate_task", "task_status", "task_cancel", "thread_send"],
-        "{listed}"
-    );
+    let delegation = ["orchestrator_capabilities", "delegate_task", "task_status", "task_cancel", "thread_send"];
+    assert!(delegation.iter().all(|name| names.contains(&&json!(name))), "{listed}");
     let answer = bridge.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await;
 
     let result = &answer["result"];
@@ -537,7 +541,15 @@ async fn a_message_to_a_finished_child_from_the_user_or_its_parent_is_a_new_task
 
     let mut user = Client::join(&path.0).await;
     let (text, send_id) = ("Say it again.".to_owned(), SendId::new().unwrap());
-    user.send(ClientMessage::Send { steer: None, thread: child, text, send_id, selection: None }).await;
+    user.send(ClientMessage::Send {
+        steer: None,
+        attachments: Vec::new(),
+        thread: child,
+        text,
+        send_id,
+        selection: None,
+    })
+    .await;
     client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;
     send(&mut client, &thread, HOLD).await;
     client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;

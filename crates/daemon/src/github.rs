@@ -1,0 +1,214 @@
+//! GitHub, reached through the user's own `gh`, signed in as he signed it in, which the daemon holds no token for. It
+//! is asked what a Git action needs, the open pull request of a branch, the repository's default branch, and to open a
+//! pull request, and what the agents' pull request tools in [`pulls`] ask of a pull request. Its prompts, its update
+//! checks, and its telemetry are turned off, so that it asks nothing of the user and sends GitHub nothing but what it
+//! is asked.
+
+pub(crate) mod pulls;
+
+use crate::git::Git;
+use crate::git::actions::Scratch;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::ffi::OsStr;
+use std::path::Path;
+use std::time::Duration;
+
+/// How long `gh` may take for anything asked of it.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// The most of what `gh` prints that is read, but for a check's log.
+const PRINTED: usize = 1024 * 1024;
+
+const QUIET: [(&str, &str); 4] = [
+    ("GH_PROMPT_DISABLED", "1"),
+    ("GH_NO_UPDATE_NOTIFIER", "1"),
+    ("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1"),
+    ("GH_TELEMETRY", "0"),
+];
+
+/// An open pull request, as GitHub tells of one.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PullRequest {
+    pub(crate) number: u64,
+    pub(crate) url: String,
+    pub(crate) title: String,
+    pub(crate) head_ref_name: String,
+    #[serde(default)]
+    pub(crate) is_draft: bool,
+}
+
+/// What `gh` printed, and whether it printed more than was kept.
+pub(crate) struct Printed {
+    pub(crate) text: String,
+    pub(crate) cut: bool,
+}
+
+/// Runs `gh` with `args` in `folder`, and says what it printed, or, for the user, why it failed.
+async fn gh(git: &Git, folder: &Path, args: &[&str]) -> Result<String, String> {
+    Ok(gh_given(git, folder, args, None, PRINTED).await?.text)
+}
+
+/// Runs `gh` with `args` in `folder`, with `input` on its standard input, or nothing, keeping the first `kept` bytes
+/// of what it prints.
+async fn gh_given(
+    git: &Git,
+    folder: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    kept: usize,
+) -> Result<Printed, String> {
+    let quiet: Vec<(&str, &OsStr)> = QUIET.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
+    // The input goes through a file of the daemon's own, as `gh` reads it whole before it asks GitHub anything.
+    let scratch = match input {
+        Some(_) => {
+            Some(Scratch::new().map_err(|_| "Null Code could not write what it was to send GitHub.".to_owned())?)
+        }
+        None => None,
+    };
+    let file = match (&scratch, input) {
+        (Some(scratch), Some(input)) => {
+            let path = scratch.0.join("input");
+            std::fs::write(&path, input).map_err(|_| "Null Code could not write what it was to send GitHub.")?;
+            Some(std::fs::File::open(&path).map_err(|_| "Null Code could not read what it was to send GitHub.")?)
+        }
+        _ => None,
+    };
+    let ran = git.program_keeping("gh", folder, args, file, &quiet, LIMIT, kept).await?;
+    if ran.status.success() || ran.cut {
+        return Ok(Printed { text: String::from_utf8_lossy(&ran.stdout).into_owned(), cut: ran.cut });
+    }
+    let said = String::from_utf8_lossy(&ran.stderr);
+    Err(match said.trim() {
+        "" => format!("GitHub CLI failed with code {}.", ran.status.code().unwrap_or(-1)),
+        said => format!("GitHub CLI failed: {said}"),
+    })
+}
+
+/// Asks GitHub's GraphQL API on `host` `query` with `variables`, and says what its data came to.
+pub(crate) async fn graphql(
+    git: &Git,
+    folder: &Path,
+    host: &str,
+    query: &str,
+    variables: Value,
+) -> Result<Value, String> {
+    let body = serde_json::to_vec(&json!({"query": query, "variables": variables})).expect("JSON writes");
+    let args = ["api", "graphql", "--hostname", host, "--input", "-"];
+    let printed = gh_given(git, folder, &args, Some(&body), PRINTED).await?;
+    let said: Value =
+        serde_json::from_str(&printed.text).map_err(|_| "GitHub CLI returned invalid GraphQL JSON.".to_owned())?;
+    if let Some(error) = said["errors"].as_array().and_then(|errors| errors.first()) {
+        let message = error["message"].as_str().unwrap_or("GitHub refused the request.");
+        return Err(format!("GitHub refused the request: {message}"));
+    }
+    Ok(said["data"].clone())
+}
+
+/// Asks GitHub's REST API on `host` for `path` by `method`, sending `body` as JSON where there is one, and says what it
+/// answered, of which the first `kept` bytes are read.
+pub(crate) async fn rest(
+    git: &Git,
+    folder: &Path,
+    host: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    kept: usize,
+) -> Result<Printed, String> {
+    let mut args = vec!["api", "--hostname", host, "--method", method, path];
+    let body = body.map(|body| serde_json::to_vec(body).expect("JSON writes"));
+    if body.is_some() {
+        args.extend(["--input", "-"]);
+    }
+    gh_given(git, folder, &args, body.as_deref(), kept).await
+}
+
+/// Runs `gh pr` with `args` in `folder`, with `input` on its standard input where there is one.
+pub(crate) async fn pr(git: &Git, folder: &Path, args: &[&str], input: Option<&str>) -> Result<String, String> {
+    let args: Vec<&str> = ["pr"].into_iter().chain(args.iter().copied()).collect();
+    Ok(gh_given(git, folder, &args, input.map(str::as_bytes), PRINTED).await?.text)
+}
+
+/// The open pull request whose head is the branch `head`, if there is one.
+pub(crate) async fn open_pull_request(git: &Git, folder: &Path, head: &str) -> Result<Option<PullRequest>, String> {
+    let fields = "number,url,title,headRefName,isDraft";
+    let asked = ["pr", "list", "--head", head, "--state", "open", "--limit", "20", "--json", fields];
+    let listed: Vec<PullRequest> = serde_json::from_str(&gh(git, folder, &asked).await?)
+        .map_err(|_| "GitHub CLI returned invalid PR list JSON.".to_owned())?;
+    Ok(listed.into_iter().find(|pull_request| pull_request.head_ref_name == head))
+}
+
+/// The repository's default branch, as GitHub has it, or `None` where it cannot say.
+pub(crate) async fn default_branch(git: &Git, folder: &Path) -> Option<String> {
+    let asked = ["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"];
+    let named = gh(git, folder, &asked).await.ok()?;
+    let named = named.trim();
+    (!named.is_empty()).then(|| named.to_owned())
+}
+
+/// Opens a pull request of `head` into `base`, titled `title`, its description the file `body`, as a draft where
+/// `draft` asks.
+pub(crate) async fn create(
+    git: &Git,
+    folder: &Path,
+    base: &str,
+    head: &str,
+    title: &str,
+    body: &Path,
+    draft: bool,
+) -> Result<(), String> {
+    let body = body.to_string_lossy();
+    let mut asked = vec!["pr", "create", "--base", base, "--head", head, "--title", title, "--body-file", &body];
+    if draft {
+        asked.push("--draft");
+    }
+    gh(git, folder, &asked).await.map(drop)
+}
+
+/// Makes the pull request `url` names a draft again.
+pub(crate) async fn make_draft(git: &Git, folder: &Path, url: &str) -> Result<(), String> {
+    gh(git, folder, &["pr", "ready", url, "--undo"]).await.map(drop)
+}
+
+/// A pull request on GitHub, by its host, its repository's owner and name, and its number, with its address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub(crate) host: String,
+    pub(crate) owner: String,
+    pub(crate) name: String,
+    pub(crate) number: u64,
+    pub(crate) url: String,
+}
+
+impl Target {
+    /// The pull request the address `url` shows, `https://<host>/<owner>/<name>/pull/<number>` with anything after.
+    pub(crate) fn parse(url: &str) -> Option<Self> {
+        let rest = url.trim().strip_prefix("https://")?;
+        let mut parts = rest.split(['/', '?', '#']);
+        let (host, owner, name, pull, number) =
+            (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        let number = number.parse().ok().filter(|number| *number > 0)?;
+        let named =
+            |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+        if pull != "pull" || host.is_empty() || !named(owner) || !named(name) {
+            return None;
+        }
+        let (host, owner, name) = (host.to_lowercase(), owner.to_lowercase(), name.to_lowercase());
+        Some(Self { host, owner, name, number, url: url.trim().to_owned() })
+    }
+
+    /// The pull request `number` of the repository `repository`, as `owner/name`, on `host`, at the address GitHub gives
+    /// such a pull request; or `None` where `repository` is not of that shape.
+    pub(crate) fn of(host: &str, repository: &str, number: u64) -> Option<Self> {
+        let (owner, name) = repository.trim().split_once('/')?;
+        let url = format!("https://{}/{owner}/{name}/pull/{number}", host.trim()).to_lowercase();
+        Self::parse(&url)
+    }
+
+    /// Its repository, as `owner/name`.
+    pub(crate) fn repository(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
+}

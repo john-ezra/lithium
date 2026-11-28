@@ -1047,6 +1047,7 @@ mod tests {
                 request: None,
                 questions: None,
                 send_id: None,
+                input: None,
             })
             .collect();
         thread

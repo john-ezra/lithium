@@ -35,6 +35,7 @@ mod tests {
             text: "From elsewhere".to_owned(),
             send_id: None,
             selection: None,
+            attachments: Vec::new(),
         });
 
         assert!(same(&empty, &sent_meanwhile), "the thread held, sent its first message meanwhile");

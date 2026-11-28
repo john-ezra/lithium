@@ -429,7 +429,13 @@ pub(super) mod tests {
     fn exchange(first: u64, prompt: &str, pieces: &[&str]) -> Vec<ThreadEvent> {
         let (message, reply) = (ItemId(first), ItemId(first + 1));
         let mut events = vec![
-            ThreadEvent::MessageWaiting { item: message, text: prompt.to_owned(), send_id: None, selection: None },
+            ThreadEvent::MessageWaiting {
+                item: message,
+                text: prompt.to_owned(),
+                send_id: None,
+                selection: None,
+                attachments: Vec::new(),
+            },
             ThreadEvent::TurnStarted { message },
             ThreadEvent::ItemStarted { item: reply, kind: ItemKind::AssistantText, text: String::new() },
         ];
@@ -499,6 +505,7 @@ pub(super) mod tests {
                     text: "One".to_owned(),
                     send_id: None,
                     selection: None,
+                    attachments: Vec::new(),
                 };
                 journal.record(&waiting);
 
@@ -509,6 +516,7 @@ pub(super) mod tests {
                         text: "Two".to_owned(),
                         send_id: None,
                         selection: None,
+                        attachments: Vec::new(),
                     });
                 }
                 store.close();
