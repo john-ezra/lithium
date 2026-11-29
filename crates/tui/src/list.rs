@@ -837,6 +837,17 @@ impl List {
         self.rows().iter().map(Row::spot).collect()
     }
 
+    /// The thread in the `row`th row of threads, counted from 1, that the list shows but its archive, as T3 Code
+    /// counts the rows its thread jumps reach.
+    pub fn nth_thread(&self, row: u8) -> Option<ThreadAt> {
+        let rows = rows(&self.projects, &self.threads, false, &self.open_settled);
+        let mut threads = rows.iter().filter_map(|row| match row.spot() {
+            Spot::Thread(thread) => Some(thread),
+            _ => None,
+        });
+        threads.nth(usize::from(row).checked_sub(1)?)
+    }
+
     /// The rows the list shows, as [`rows`] gives them.
     fn rows(&self) -> Vec<Row<'_>> {
         rows(&self.projects, &self.threads, self.archive, &self.open_settled)
@@ -986,6 +997,7 @@ impl List {
             Command::Archive | Command::Unread => shown && thread.is_some_and(|thread| !runs(thread.state)),
             Command::Unarchive => self.archive && thread.is_some(),
             Command::Delete => thread.is_some() || (shown && project),
+            Command::Jump(row) => self.nth_thread(row).is_some(),
             _ => false,
         }
     }
@@ -1034,6 +1046,7 @@ impl List {
             (Command::Notify, _) => Some(Chosen::Notify),
             (Command::Writer, _) => Some(Chosen::Writer),
             (Command::Schedules, _) => Some(Chosen::Schedules),
+            (Command::Jump(row), _) => self.nth_thread(row).map(Chosen::Open),
             // As T3 Code carries into a new thread what the page shown runs on, not what the thread marked does.
             (Command::NewThread, Some(Spot::Thread(id))) => {
                 let thread = self.threads.get(&id)?;
