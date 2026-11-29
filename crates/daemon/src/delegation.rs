@@ -26,15 +26,17 @@ pub(crate) mod remote;
 
 pub(crate) use followup::send;
 
+use crate::agent::ListFuture;
 use crate::child;
 use crate::daemon::Daemon;
 use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Begun, Thread};
 use nullcode_protocol::{
-    Attachment, Item, ItemKind, Model, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
+    Attachment, Item, ItemKind, Model, ModelList, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
     Thread as Snapshot, ThreadEvent, ThreadId, ThreadState,
 };
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -139,7 +141,8 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
 async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: Option<NewWorktree>, prompt: String) {
     match daemon.start_child(&parent, &task, worktree.as_ref(), prompt).await {
         Ok(Some(child)) => {
-            tokio::spawn(follow(daemon.store().clone(), parent, child, task.id));
+            let models = Box::pin(daemon.models(task.agent.clone()));
+            tokio::spawn(follow(daemon.store().clone(), parent, child, task.id, models));
         }
         Ok(None) => {
             let why = "The task was stopped before its child thread started.".to_owned();
@@ -202,8 +205,13 @@ pub(crate) fn within(held: &Selection, mode: RuntimeMode, plan: bool) -> Result<
 
 /// Follows each task of each thread among `threads` that has not ended, as a daemon that comes back does: one whose
 /// child is there, or on another machine, is followed until the child settles, and one whose child was never made
-/// ends failed.
-pub(crate) fn resume(store: &Store, machines: &Arc<Machines>, threads: &[Arc<Thread>]) {
+/// ends failed. `models` lists the models of an agent of this daemon's, by its name.
+pub(crate) fn resume(
+    store: &Store,
+    machines: &Arc<Machines>,
+    threads: &[Arc<Thread>],
+    models: &dyn Fn(String) -> ListFuture,
+) {
     for parent in threads {
         let Some((snapshot, _)) = parent.subscribe() else { continue };
         for task in snapshot.tasks.iter().filter(|task| task.ended.is_none()) {
@@ -213,7 +221,8 @@ pub(crate) fn resume(store: &Store, machines: &Arc<Machines>, threads: &[Arc<Thr
             }
             match threads.iter().find(|thread| thread.id() == task.child) {
                 Some(child) => {
-                    tokio::spawn(follow(store.clone(), parent.clone(), child.clone(), task.id));
+                    let models = models(task.agent.clone());
+                    tokio::spawn(follow(store.clone(), parent.clone(), child.clone(), task.id, models));
                 }
                 None => {
                     let why = "The daemon stopped before this task's child thread was made.";
@@ -225,20 +234,25 @@ pub(crate) fn resume(store: &Store, machines: &Arc<Machines>, threads: &[Arc<Thr
 }
 
 /// Follows `child` until it settles, or is deleted, and then ends the task `task` of `parent` with what it came to.
-async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32) {
+/// `models` lists the models of the child's agent.
+async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32, models: ListFuture) {
     let requested = parent.task(task).and_then(|task| task.selection?.model).map(|model| model.id);
-    let (status, text) = 'followed: loop {
-        let Some((mut snapshot, mut events)) = child.subscribe() else { break deleted() };
+    let settled = 'followed: loop {
+        let Some((mut snapshot, mut events)) = child.subscribe() else { break None };
         loop {
             if snapshot.settled() {
-                break 'followed result(&snapshot, requested.as_deref());
+                break 'followed Some(snapshot);
             }
             match events.recv().await {
                 Ok(event) => snapshot.apply(&event),
                 Err(RecvError::Lagged(_)) => continue 'followed,
-                Err(RecvError::Closed) => break 'followed deleted(),
+                Err(RecvError::Closed) => break 'followed None,
             }
         }
+    };
+    let (status, text) = match settled {
+        Some(snapshot) => result(&snapshot, requested.as_deref(), async { Some(models.await) }).await,
+        None => deleted(),
     };
     let result = kept(&store, parent.id(), text).await;
     parent.end_task(task, status, result);
@@ -251,9 +265,15 @@ fn deleted() -> (TaskStatus, String) {
 
 /// What the settled child `thread` came to, as its task's status and text for the parent's agent: its last reply,
 /// or, for a last turn that failed, why, with the reply that turn gave before it failed; led by a note where the
-/// provider says it runs on another model than `requested`. A program's stderr is told only to the child's user, so a
-/// turn that failed with it is told as its program having stopped.
-fn result(thread: &Snapshot, requested: Option<&str>) -> (TaskStatus, String) {
+/// provider says it runs on another model than `requested`. A provider that lists `requested` under a name of its own
+/// says it runs on what that name stands for, which is the model asked for: `listing`, the models of the child's agent
+/// as its provider lists them, is asked only where the two names differ. A program's stderr is told only to the
+/// child's user, so a turn that failed with it is told as its program having stopped.
+async fn result(
+    thread: &Snapshot,
+    requested: Option<&str>,
+    listing: impl Future<Output = Option<ModelList>>,
+) -> (TaskStatus, String) {
     let replied = |items: &[Item]| {
         let reply = |item: &&Item| item.kind == ItemKind::AssistantText && !item.text.trim().is_empty();
         items.iter().rev().find(reply).map(|item| item.text.clone())
@@ -281,12 +301,13 @@ fn result(thread: &Snapshot, requested: Option<&str>) -> (TaskStatus, String) {
             replied(&thread.items).unwrap_or_else(|| "Child task completed without an assistant result.".to_owned()),
         ),
     };
-    let ran = thread.settings.model.as_deref();
-    match (requested, ran) {
-        (Some(requested), Some(ran)) if requested != ran => {
-            (status, format!("Requested model {requested}; the provider reported running {ran}.\n\n{text}"))
-        }
-        _ => (status, text),
+    let (Some(requested), Some(ran)) = (requested, thread.settings.model.as_deref()) else { return (status, text) };
+    let asked_for = requested == ran
+        || matches!(listing.await, Some(ModelList::Listed { resolved, .. })
+            if resolved.get(requested).is_some_and(|stands_for| stands_for.iter().any(|id| id == ran)));
+    match asked_for {
+        true => (status, text),
+        false => (status, format!("Requested model {requested}; the provider reported running {ran}.\n\n{text}")),
     }
 }
 

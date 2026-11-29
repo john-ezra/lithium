@@ -191,7 +191,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 50;
+pub const PROTOCOL_VERSION: u32 = 51;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1581,13 +1581,17 @@ pub struct Model {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelList {
     /// In the order the provider gives them, with the options the provider offers beside each, by the model's id, for
-    /// each that has any, and the id of the one a thread runs on where none is chosen, if the provider says.
+    /// each that has any, and the id of the one a thread runs on where none is chosen, if the provider says. For a
+    /// model the provider lists under a name of its own for it, as Claude lists `haiku`, `resolved` holds, by the
+    /// model's id, the ids the provider says that name stands for, which its program then says it runs on.
     Listed {
         models: Vec<Model>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         options: BTreeMap<String, Vec<ModelOption>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        resolved: BTreeMap<String, Vec<String>>,
     },
     /// None can be listed now, for this reason, in words for the user.
     Unavailable { reason: String },

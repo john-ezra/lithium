@@ -8,8 +8,15 @@ use std::collections::BTreeMap;
 
 /// The fields of each model the SDK lists that the daemon reads, which are all the adapter passes on: what the SDK
 /// lists beside them may be the account's.
-pub const MODEL_FIELDS: [&str; 6] =
-    ["value", "displayName", "description", "supportsEffort", "supportedEffortLevels", "supportsFastMode"];
+pub const MODEL_FIELDS: [&str; 7] = [
+    "value",
+    "resolvedModel",
+    "displayName",
+    "description",
+    "supportsEffort",
+    "supportedEffortLevels",
+    "supportsFastMode",
+];
 
 /// The ids of the options, by which a selection names them.
 const EFFORT: &str = "effort";
@@ -69,13 +76,15 @@ fn effort_label(effort: &str) -> &str {
 /// the name the SDK sets it by, with the options offered beside each, by its name, or `None` if it holds no list.
 /// One with no such name is passed over. Claude Code's `default`, whichever model it runs on unless told otherwise, is
 /// the one a thread runs on where none is chosen. A model listed again with its larger context window is that model
-/// with the window to choose.
+/// with the window to choose. Each model is listed with the ids the SDK says its name stands for, with either window.
 pub fn models(listed: serde_json::Value) -> Option<ModelList> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Listed {
         #[serde(default, deserialize_with = "super::translate::lenient")]
         value: Option<String>,
+        #[serde(default, deserialize_with = "super::translate::lenient")]
+        resolved_model: Option<String>,
         #[serde(default, deserialize_with = "super::translate::lenient")]
         display_name: Option<String>,
         #[serde(default, deserialize_with = "super::translate::lenient")]
@@ -93,9 +102,14 @@ pub fn models(listed: serde_json::Value) -> Option<ModelList> {
     let ids: Vec<&str> = listed.iter().filter_map(|model| model.value.as_deref()).collect();
     let windowed = |id: &str| !id.ends_with(LARGER_WINDOW) && ids.contains(&format!("{id}{LARGER_WINDOW}").as_str());
     let (mut models, mut options) = (Vec::new(), BTreeMap::new());
+    let mut resolved: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for model in &listed {
         let Some(id) = model.value.clone() else { continue };
-        if id.strip_suffix(LARGER_WINDOW).is_some_and(|base| ids.contains(&base)) {
+        let windowless = id.strip_suffix(LARGER_WINDOW).filter(|base| ids.contains(base));
+        if let Some(stands_for) = model.resolved_model.clone().filter(|stands_for| !stands_for.trim().is_empty()) {
+            resolved.entry(windowless.unwrap_or(&id).to_owned()).or_default().push(stands_for);
+        }
+        if windowless.is_some() {
             continue;
         }
         let mut offered = Vec::new();
@@ -122,5 +136,5 @@ pub fn models(listed: serde_json::Value) -> Option<ModelList> {
         models.push(Model { name: name.unwrap_or_else(|| id.clone()), description, id });
     }
     let default = ids.contains(&DEFAULT_MODEL).then(|| DEFAULT_MODEL.to_owned());
-    Some(ModelList::Listed { models, options, default })
+    Some(ModelList::Listed { models, options, default, resolved })
 }

@@ -236,7 +236,7 @@ impl Codex {
                 break;
             }
         }
-        ModelList::Listed { models, options, default }
+        ModelList::Listed { models, options, default, resolved: BTreeMap::new() }
     }
 
     /// How Codex lists the commands and skills it offers a message in a folder: its commands, and the skills an

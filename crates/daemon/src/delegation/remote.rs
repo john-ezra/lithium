@@ -347,7 +347,8 @@ fn named(projects: &[Project]) -> String {
 
 /// What came of following a task's thread there over one connection.
 enum Followed {
-    Settled(Box<Snapshot>),
+    /// With the connection it was followed over, which may be asked more of the thread's daemon.
+    Settled(Box<(Far, Snapshot)>),
     Gone,
     EndedHere,
     Dropped,
@@ -366,7 +367,7 @@ pub(crate) async fn follow(
     let mut wait = FIRST_RETRY;
     let (status, text) = loop {
         let Some(held) = parent.task(task).filter(|task| task.ended.is_none()) else { return };
-        let Some(machine) = held.machine else { return };
+        let (Some(machine), agent) = (held.machine, held.agent) else { return };
         let requested = held.selection.and_then(|selection| selection.model).map(|model| model.id);
         let following = match live.take() {
             Some(live) => Ok(Some(live)),
@@ -376,7 +377,11 @@ pub(crate) async fn follow(
             Ok(Some((far, snapshot))) => {
                 wait = FIRST_RETRY;
                 match watch(far, snapshot, &parent, task).await {
-                    Followed::Settled(snapshot) => break result(&snapshot, requested.as_deref()),
+                    Followed::Settled(settled) => {
+                        let (mut far, snapshot) = *settled;
+                        let models = async { far.models(&agent).await.ok().flatten() };
+                        break result(&snapshot, requested.as_deref(), models).await;
+                    }
                     Followed::Gone => break gone(&machine, held.child),
                     Followed::EndedHere => return,
                     Followed::Dropped => {}
@@ -406,7 +411,7 @@ async fn watch(mut far: Far, mut thread: Snapshot, parent: &Thread, task: u32) -
     }
     loop {
         if thread.settled() {
-            return Followed::Settled(Box::new(thread));
+            return Followed::Settled(Box::new((far, thread)));
         }
         tokio::select! {
             message = far.next() => match message {

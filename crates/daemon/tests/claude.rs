@@ -2858,13 +2858,14 @@ async fn a_removal_claude_code_flags_in_full_access_is_denied_with_its_warning_w
     assert!(told.contains(warning), "Claude was not given the warning: {told}");
 }
 
-/// The models offered are those Claude's own program lists, its `default` the one a thread runs on unchosen, with
-/// nothing of what Claude says beside them, such as the account; they are asked for once, while the daemon runs.
+/// The models offered are those Claude's own program lists, its `default` the one a thread runs on unchosen, each
+/// with what Claude says its name stands for, and with nothing else Claude says beside them, such as the account; they
+/// are asked for once, while the daemon runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_models_offered_are_claudes_own_and_are_asked_for_once() {
     let listed = json!({"type": "call_result", "id": 1, "result": [
         {"value": "default", "displayName": "Default (recommended)", "description": "Opus 5"},
-        {"value": "sonnet", "displayName": "Sonnet", "description": "Fast"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5", "displayName": "Sonnet", "description": "Fast"},
     ]});
     let path = SocketPath::new();
     start_daemon(&path, scripted(vec![vec![vec![listed.to_string()]]], Arc::default()));
@@ -2889,6 +2890,7 @@ async fn the_models_offered_are_claudes_own_and_are_asked_for_once() {
         models: listed,
         options: Default::default(),
         default: Some("default".to_owned()),
+        resolved: [("sonnet".to_owned(), vec!["claude-sonnet-5".to_owned()])].into(),
     };
     assert_eq!(lists, [models.clone(), models]);
 }

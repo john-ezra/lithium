@@ -271,7 +271,7 @@ impl Antigravity {
                     .filter_map(|model| Some((model.id.clone(), vec![levels.get(&model.id)?.clone()?])))
                     .collect();
                 let default = default.filter(|default| models.iter().any(|model| model.id == *default));
-                ModelList::Listed { models, options, default }
+                ModelList::Listed { models, options, default, resolved: BTreeMap::new() }
             })
         })
     }

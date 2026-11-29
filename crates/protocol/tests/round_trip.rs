@@ -272,7 +272,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let option = ModelOption { id: text.clone(), label: text.clone(), values: vec![value(true), value(false)] };
     let options = BTreeMap::from([(text.clone(), vec![option])]);
     let default = Some(text.clone());
-    round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Listed { models, options, default } });
+    let resolved = BTreeMap::from([(text.clone(), vec![text.clone()])]);
+    let listed = ModelList::Listed { models, options, default, resolved };
+    round_trip(&DaemonMessage::Models { agent: text.clone(), models: listed });
     round_trip(&DaemonMessage::Models { agent: text.clone(), models: ModelList::Unavailable { reason: text.clone() } });
     round_trip(&ClientMessage::Commands { agent: text.clone(), folder: text.clone() });
     let (commands, skills) = (

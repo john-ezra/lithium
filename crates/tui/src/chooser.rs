@@ -514,7 +514,7 @@ mod tests {
         let effort = ModelOption { id: "effort".to_owned(), label: "Reasoning".to_owned(), values };
         let options = BTreeMap::from([("first".to_owned(), vec![effort])]);
         let default = default.map(str::to_owned);
-        ModelList::Listed { models: vec![model("first"), model("second")], options, default }
+        ModelList::Listed { models: vec![model("first"), model("second")], options, default, resolved: BTreeMap::new() }
     }
 
     /// Has the chooser choose what is named `mode`, among the models the test agent lists and the options of the
@@ -753,7 +753,8 @@ mod tests {
             settled(&app);
             if chooses {
                 app.press("ctrl+p");
-                let third = ModelList::Listed { models: vec![model("third")], options: BTreeMap::new(), default: None };
+                let (options, resolved) = (BTreeMap::new(), BTreeMap::new());
+                let third = ModelList::Listed { models: vec![model("third")], options, default: None, resolved };
                 for (agent, models) in [("test", listed(None)), ("other", third)] {
                     app.proxy().send(DaemonMessage::Models { agent: agent.to_owned(), models }).unwrap();
                 }

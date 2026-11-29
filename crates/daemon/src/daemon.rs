@@ -480,7 +480,9 @@ impl Daemon {
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &Served| served.thread.clone()).collect();
         let machines = Arc::new(Machines::new(store.machines().to_owned()));
-        crate::delegation::resume(&store, &machines, &loaded);
+        let models = Arc::default();
+        let listing = |agent: String| -> ListFuture { Box::pin(listing(&agents, &models, agent)) };
+        crate::delegation::resume(&store, &machines, &loaded, &listing);
         let endpoint = agents.linear.clone().unwrap_or_else(|| linear::ENDPOINT.to_owned());
         let linear = Arc::new(Linear::new(store.linear().to_owned(), endpoint));
         Ok(Self {
@@ -499,7 +501,7 @@ impl Daemon {
             projects,
             limits,
             accounts,
-            models: Arc::default(),
+            models,
             schedules,
         })
     }
@@ -951,9 +953,7 @@ impl Daemon {
     /// The models the agent named `agent` offers: those its provider listed before, or else those it lists now, which
     /// are held from then on; or, for an agent whose provider learns its models as it goes, those it lists now.
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static {
-        let lister = self.agents.lister(&agent);
-        let live = self.agents.live(&agent);
-        held_or_listed(agent, lister, live, Arc::clone(&self.models))
+        listing(&self.agents, &self.models, agent)
     }
 
     /// The commands and skills the agent named `agent` offers a message in `folder`, as its provider lists them now;
@@ -1255,6 +1255,16 @@ impl Daemon {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.starting.lock().expect("the starts under way are consistent")
     }
+}
+
+/// The models the agent named `agent`, of `agents`, offers, as [`held_or_listed`] gives them, holding them in `held`.
+fn listing(
+    agents: &Agents,
+    held: &Arc<Mutex<HashMap<String, ModelList>>>,
+    agent: String,
+) -> impl Future<Output = ModelList> + Send + 'static + use<> {
+    let (lister, live) = (agents.lister(&agent), agents.live(&agent));
+    held_or_listed(agent, lister, live, Arc::clone(held))
 }
 
 /// The models the agent named `agent` offers, among `models`, which holds those each provider listed before, or else

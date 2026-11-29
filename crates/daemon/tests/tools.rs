@@ -34,6 +34,10 @@ const EXIT: &str = "Exit after the turn.";
 const STOP: &str = "Stop in the middle of the turn.";
 const STDERR: &str = "Only stderr holds this.";
 
+/// The model the stand-in for Claude's adapter says every turn runs on, and the name Claude's list gives it.
+const RUNS_ON: &str = "stand-in-model";
+const LISTED_AS: &str = "stand-in";
+
 /// Stands in for Claude's adapter: records the options it was started with in the file `$1`, whole once there, and
 /// answers each message with the turn that takes it up, as the adapter passes on what Claude Code says, on the model
 /// and in the mode the turn's first line names. A turn of [`HOLD`] ends only once the daemon writes the adapter
@@ -109,8 +113,8 @@ fn options_file(path: &SocketPath) -> PathBuf {
 }
 
 /// The agents of a daemon at `path` whose `claude` runs the stand-in, offered the daemon's tools through the bridge,
-/// and takes the user's choice of what it runs on, and the test agent, waiting `piece` before each piece of its reply,
-/// with the Claude, to stop.
+/// and takes the user's choice of what it runs on, listing [`LISTED_AS`] as standing for [`RUNS_ON`], and the test
+/// agent, waiting `piece` before each piece of its reply, with the Claude, to stop.
 fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let agents = Agents::new();
     let bridge = Bridge::new(agents.tools(), BRIDGE.into(), path.0.clone()).unwrap();
@@ -121,6 +125,7 @@ fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
             models: Vec::new(),
             options: Default::default(),
             default: None,
+            resolved: [(LISTED_AS.to_owned(), vec![RUNS_ON.to_owned()])].into(),
         }))
     });
     let agents = agents
@@ -529,6 +534,33 @@ async fn a_delegated_tasks_result_reaches_the_parents_record_and_wakes_it() {
         child.items.first().map(|item| (item.kind, item.text.as_str())),
         Some((ItemKind::UserMessage, "Say hello."))
     );
+}
+
+/// A task's result says its child ran on another model than the one asked for only where it did: a model the
+/// provider's program names otherwise than its list does is the model asked for, and one the list does not give for
+/// it is another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_says_its_child_ran_another_model_only_where_the_providers_list_does_not_give_it_for_the_one_asked() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    for model in [LISTED_AS, "another"] {
+        let target = json!({"agent": "claude", "model": model});
+        started(&bridge.delegate(json!({"task": "Say hello.", "target": target})).await);
+    }
+    let ended = |thread: &Thread| thread.tasks.iter().filter(|task| task.ended.is_some()).count();
+    client.follow_until(&mut thread, |thread| ended(thread) == 2).await;
+
+    let result = |task| match thread.task(task).unwrap().ended.clone().unwrap().result {
+        Attachment::Inline { text, .. } => text,
+        other => panic!("the result is not kept whole: {other:?}"),
+    };
+    assert_eq!(result(1), "Done.");
+    let mismatched = result(2);
+    assert!(mismatched.starts_with("Requested model another") && mismatched.contains(RUNS_ON), "{mismatched}");
 }
 
 /// A task delegated to a paired machine runs there as an ordinary thread of that machine's daemon, on its agent and
