@@ -1854,8 +1854,6 @@ impl Screen {
             (queue && turn).then(|| key(Command::Queue)).flatten(),
             (reachable && turn && (editing || waits)).then(|| key(Command::SendNow)).flatten(),
             (queue && waits).then(|| key(Command::EditQueued)).flatten(),
-            (sends && choosing).then(|| key(Command::SendInBackground)).flatten(),
-            (sends && queue && views).then(|| key(Command::SendAndNew)).flatten(),
             away.then(|| own("ctrl+end latest", true)).flatten(),
             self.unattaches().then(|| own("backspace unattach", true)).flatten(),
             views.then(|| key(Command::Changes)).flatten(),
@@ -1876,6 +1874,8 @@ impl Screen {
             self.shown_id().is_some().then(|| key(Command::Find)).flatten(),
             self.up(self.on).then(|| key(Command::Palette)).flatten(),
             key(Command::Accounts),
+            (sends && choosing).then(|| key(Command::SendInBackground)).flatten(),
+            (sends && queue && views).then(|| key(Command::SendAndNew)).flatten(),
         ];
         let threads_key = bindings.key_of(Command::Threads, works);
         drop(bindings);
@@ -4318,6 +4318,19 @@ mod tests {
         assert!(rows(&list)[0].starts_with("Threads"), "the key bound did not run it:\n{list}");
     }
 
+    /// Opens the thread numbered `thread`, titled `title`, from the palette, as the daemon answers its request numbered
+    /// `request` for the title typed.
+    fn palette_open(app: &TestApp, title: &str, thread: u64, request: u64) {
+        use nullcode_protocol::FoundThread;
+        app.press("ctrl+k");
+        app.type_text(title);
+        app.advance(search::PAUSE);
+        let threads = vec![FoundThread { thread: ThreadId(thread), hint: None }];
+        app.proxy().send(DaemonMessage::Found { request, threads, messages: Vec::new() }).unwrap();
+        settled(app);
+        app.press("enter");
+    }
+
     /// `thread` changed by `events`.
     fn changed(mut thread: Thread, events: &[ThreadEvent]) -> Thread {
         for event in events {
@@ -5498,8 +5511,7 @@ mod tests {
         app.paste(&pasted);
         app.type_text("Hello");
         app.press("enter");
-        app.press("ctrl+k");
-        app.press("enter");
+        palette_open(&app, "Earlier question", 1, 1);
         app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(9), "test", PROJECT) }).unwrap();
         settled(&app);
 
@@ -5549,16 +5561,16 @@ mod tests {
             app.proxy().send(message).unwrap();
         }
         settled(&app);
+        let requests = std::cell::Cell::new(0);
         let away_and_back = |app: &TestApp, meanwhile: Option<ThreadEvent>| {
-            app.press("ctrl+k");
-            app.press("enter");
+            requests.set(requests.get() + 2);
+            palette_open(app, "Fix the flaky test", 2, requests.get() - 1);
             app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(2), "test", PROJECT) }).unwrap();
             if let Some(meanwhile) = meanwhile {
                 app.proxy().send(event(meanwhile)).unwrap();
             }
             settled(app);
-            app.press("ctrl+k");
-            app.press("enter");
+            palette_open(app, "Earlier question", 1, requests.get());
             settled(app)
         };
         app.type_text("draft");
@@ -6119,15 +6131,17 @@ mod tests {
             find: "notes".to_owned(),
         };
 
+        let stale = FoundMessage { thread: ThreadId(2), snippet: "the notes, once".to_owned(), ..message.clone() };
+
         app.press("ctrl+k");
-        app.type_text("notes");
+        app.type_text("the");
         app.advance(search::PAUSE);
-        app.type_text(" file");
+        app.type_text(" notes");
         app.advance(search::PAUSE);
         let asked: Vec<ClientMessage> =
             unnamed(&sent.borrow()).into_iter().filter(|sent| matches!(sent, ClientMessage::Search { .. })).collect();
         app.proxy().send(DaemonMessage::Found { request: 2, threads: found(4), messages: vec![message] }).unwrap();
-        app.proxy().send(DaemonMessage::Found { request: 1, threads: found(2), messages: Vec::new() }).unwrap();
+        app.proxy().send(DaemonMessage::Found { request: 1, threads: found(2), messages: vec![stale] }).unwrap();
         let shown = settled(&app);
         app.press("down");
         app.press("enter");
@@ -6139,7 +6153,7 @@ mod tests {
         let opened = settled(&app);
 
         let search = |query: &str, request| ClientMessage::Search { query: query.to_owned(), request };
-        assert_eq!(asked, [search("notes", 1), search("notes file", 2)]);
+        assert_eq!(asked, [search("the", 1), search("the notes", 2)]);
         assert!(
             in_order(&shown, &["Threads", "Write the notes", "In messages", "Deploy the site", snippet]),
             "{shown}"
