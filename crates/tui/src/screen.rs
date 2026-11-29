@@ -278,6 +278,20 @@ pub fn build(
         }
     });
 
+    // A change to the keybindings file binds its keys at once, and the keys lines name them.
+    app.set_interval(KEYS_EVERY, {
+        let screen = Rc::downgrade(&screen);
+        move |cx| {
+            if let Some(screen) = screen.upgrade() {
+                let mut screen = screen.borrow_mut();
+                let changed = screen.keys.borrow_mut().read_again();
+                if changed {
+                    screen.redraw(cx.app());
+                }
+            }
+        }
+    });
+
     app.on_message({
         let screen = screen.clone();
         move |cx, message: &DaemonMessage| screen.borrow_mut().heard(cx.app(), Machine::HERE, message)
@@ -955,6 +969,9 @@ type SessionSaid = (String, Vec<Span<'static>>);
 
 /// How often the session row says again how long ago the limits were heard, and how long until they reset.
 const AGES_EVERY: Duration = Duration::from_secs(30);
+
+/// How often the keybindings file is looked at for a change, which T3 Code's server watches for.
+const KEYS_EVERY: Duration = Duration::from_secs(1);
 
 /// The columns a model's name or a mode is cut to, so that the beginning of a long one, as a cloud provider's model
 /// identifier is, shows where the row has room for it.
@@ -4285,6 +4302,20 @@ mod tests {
         assert_eq!(rows(&frame)[2..4], said, "{frame}");
         assert!(frame.contains("│ Are you there?"), "the message left the box:\n{frame}");
         assert_eq!(rows(&list)[0], "Threads reconnecting", "{list}");
+    }
+
+    /// A key the keybindings file binds a command to runs it, and the table's key for it no longer does.
+    #[test]
+    fn a_key_the_keybindings_file_binds_runs_its_command_in_place_of_the_default() {
+        rebind(r#"[{ "key": "alt+t", "command": "sidebar.toggle" }]"#);
+        let (app, _) = screen();
+        app.press("ctrl+t");
+        let unmoved = settled(&app);
+        app.press("alt+t");
+        let list = settled(&app);
+
+        assert!(!rows(&unmoved)[0].starts_with("Threads"), "the default key still ran it:\n{unmoved}");
+        assert!(rows(&list)[0].starts_with("Threads"), "the key bound did not run it:\n{list}");
     }
 
     /// `thread` changed by `events`.

@@ -4,10 +4,10 @@
 //!
 //! The file is `keybindings.json` in Null Code's state directory on the machine the interface runs on, as T3 Code
 //! keeps its own in its state directory: a JSON array of rules, each a `key`, a `command` by its name, and an optional
-//! `when`. A rule for a command replaces every default key of that command; the last rule whose key matches, and whose
-//! `when` holds, wins, whichever command it is for. A rule that cannot be read, for an unknown command, a key that
-//! names no key, or a `when` that does not parse, is passed over, and a file that is not a JSON array leaves every
-//! default as it is. `mod` is Ctrl, since a terminal hands a program no Command key.
+//! `when`, read as the interface starts and again within a second of each change. A rule for a command replaces every
+//! default key of that command; the last rule whose key matches, and whose `when` holds, wins, whichever command it is
+//! for. A rule that cannot be read, for an unknown command, a key that names no key, or a `when` that does not parse,
+//! is passed over, and a file that is not a JSON array leaves every default as it is. `mod` is Ctrl, since a terminal hands a program no Command key.
 //!
 //! What is left out, as T3 Code leaves it out of its shortcuts: typing, moving a mark or a cursor, scrolling, choosing
 //! in a list, answering what asks, and confirming. Those keys are the widgets' own.
@@ -229,6 +229,12 @@ impl Keys {
         let mut keys = Self { bindings: defaults(), file: Some((state.join("keybindings.json"), None)) };
         keys.read_again();
         keys
+    }
+
+    /// The table's keys with the rules of `text`, a keybindings file, read over them.
+    #[cfg(test)]
+    pub fn with_rules(text: &str) -> Self {
+        Self { bindings: merged(rules(text)), file: None }
     }
 
     /// Reads the keybindings file again if it has changed since it was last read, as T3 Code follows its file, and

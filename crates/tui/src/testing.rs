@@ -202,7 +202,7 @@ fn built(
         machines,
         drafts,
         notifications,
-        Keys::defaults(),
+        RULES.with_borrow(|rules| rules.as_deref().map_or_else(Keys::defaults, Keys::with_rules)),
         || NOW.get(),
         move |machine, message| {
             let taken = LINK_TAKES.get();
@@ -219,6 +219,8 @@ thread_local! {
     /// Whether the screens of this test's thread are handed a connection that takes what they send, as one that has
     /// not ended does.
     static LINK_TAKES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The keybindings file the screens of this test's thread read, if they read one.
+    static RULES: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The time the screens of this test's thread take it to be, in seconds since the Unix epoch.
     static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(EPOCH) };
     /// What the screens of this test's thread have told the user, as [`told`] gives it.
@@ -254,6 +256,11 @@ pub(crate) const EPOCH: u64 = 1_767_225_600;
 /// Has the screens of this test's thread take the time to be `now`, in seconds since the Unix epoch.
 pub(crate) fn set_now(now: u64) {
     NOW.set(now);
+}
+
+/// Has the screens this test's thread builds after it read `rules` as their keybindings file.
+pub(crate) fn rebind(rules: &str) {
+    RULES.set(Some(rules.to_owned()));
 }
 
 /// Has the screens of this test's thread hand what they send to a connection that takes it if `takes`, and else to
