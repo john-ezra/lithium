@@ -13,8 +13,8 @@ use crate::daemon::Daemon;
 use crate::machines::{Machines, carry};
 use crate::store::Store;
 use crate::thread::{Begun, Thread};
-use nullcode_protocol::machines::MachinesAnswer;
-use nullcode_protocol::{
+use lithium_protocol::machines::MachinesAnswer;
+use lithium_protocol::{
     ClientMessage, DaemonMessage, Hello, ModelList, Options, Organize, Project, ProjectId, ProjectRepository,
     Selection, SendId, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, decode,
 };
@@ -222,7 +222,7 @@ pub(crate) async fn delegate(
         Some(role) => format!("Act as the {role} sub-agent for this task.\n\n{}", asked.task),
     };
 
-    let unsent = |why: String| Refusal::new("internal_error", format!("Null Code could not start the task: {why}"));
+    let unsent = |why: String| Refusal::new("internal_error", format!("Lithium could not start the task: {why}"));
     let (start, message) = (SendId::new().map_err(|error| unsent(error.to_string()))?, SendId::new());
     let message = message.map_err(|error| unsent(error.to_string()))?;
     far.send(&ClientMessage::Start { agent: Some(agent.clone()), folder, worktree: None, send_id: start })
@@ -285,7 +285,7 @@ pub(crate) async fn delegate(
         Err(why) => {
             // Nothing here follows a thread no task was recorded for, so it is stopped there.
             let _ = far.send(&ClientMessage::Stop { thread: id }).await;
-            return Err(Refusal::new("internal_error", format!("Null Code could not keep the task: {why}")));
+            return Err(Refusal::new("internal_error", format!("Lithium could not keep the task: {why}")));
         }
     };
     let (machines, store) = (daemon.machines.clone(), daemon.store().clone());

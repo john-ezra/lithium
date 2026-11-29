@@ -29,7 +29,7 @@ use crate::git::Git;
 use crate::git::actions::DEFAULT_BRANCHES;
 use crate::github::{self, OfBranch, Target};
 use crate::thread::Thread;
-use nullcode_protocol::{Head, LinkSource, PullRequestLink, PullRequestState};
+use lithium_protocol::{Head, LinkSource, PullRequestLink, PullRequestState};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -242,7 +242,7 @@ mod tests {
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
     use crate::watch::now;
-    use nullcode_protocol::{PullRequestStanding, SendId};
+    use lithium_protocol::{PullRequestStanding, SendId};
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 

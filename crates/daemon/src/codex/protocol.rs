@@ -1,5 +1,5 @@
-//! The messages of Codex's app-server protocol that Null Code speaks, written by hand against the schema that
-//! `codex app-server generate-json-schema` prints. Each type reads or writes only what Null Code uses.
+//! The messages of Codex's app-server protocol that Lithium speaks, written by hand against the schema that
+//! `codex app-server generate-json-schema` prints. Each type reads or writes only what Lithium uses.
 //! `schema/schema.json` holds the schema's definitions of these messages as the Codex named in [`SCHEMA_OF`] printed
 //! them, and a test holds every type here to it; `bin/codex-schema` makes the file again from the `codex` on `PATH`,
 //! and says whether these types still match what that Codex prints.
@@ -7,12 +7,12 @@
 //! The protocol is JSON-RPC, one message per line, without the `jsonrpc` member. A message is read in two steps: as
 //! it comes, its kind and Codex's ids for the conversation and turn it is of, leniently, so that whose it is can be
 //! judged before anything else in it is read; and then, only once it is known to be the turn's, the rest. What Codex
-//! sends is read leniently: a field Null Code does not read is left unread, and a kind of item or a status it does not
-//! know reads as `Other`, so a newer Codex that adds them is still followed. A request Null Code puts to the user is the
-//! exception: every member of it is read, since what it asks beyond what Null Code knows must not go unseen.
+//! sends is read leniently: a field Lithium does not read is left unread, and a kind of item or a status it does not
+//! know reads as `Other`, so a newer Codex that adds them is still followed. A request Lithium puts to the user is the
+//! exception: every member of it is read, since what it asks beyond what Lithium knows must not go unseen.
 
 use crate::jsonrpc::{self, Message};
-use nullcode_protocol::{DecodeError, decode};
+use lithium_protocol::{DecodeError, decode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,13 +32,13 @@ pub enum RequestId {
 /// A line Codex writes.
 #[derive(Debug)]
 pub enum Incoming {
-    /// The answer to the request Null Code sent as `id`: its result, or Codex's error.
+    /// The answer to the request Lithium sent as `id`: its result, or Codex's error.
     Response { id: RequestId, outcome: Result<Box<RawValue>, RpcError> },
-    /// Codex asks Null Code something of a kind Null Code answers, and waits for the answer to `id`.
+    /// Codex asks Lithium something of a kind Lithium answers, and waits for the answer to `id`.
     Request { id: RequestId, kind: Asking, message: Unread },
-    /// Codex asks Null Code something of a kind Null Code does not answer, and waits for the answer to `id`.
+    /// Codex asks Lithium something of a kind Lithium does not answer, and waits for the answer to `id`.
     Unanswered { id: RequestId },
-    /// Codex tells of something Null Code follows.
+    /// Codex tells of something Lithium follows.
     Notification { kind: Telling, message: Unread },
     /// Codex tells of something that changes nothing in the conversation.
     Other,
@@ -99,7 +99,7 @@ impl About {
     }
 }
 
-/// A request or notification of a kind Null Code follows, of which only whose it is has been read.
+/// A request or notification of a kind Lithium follows, of which only whose it is has been read.
 #[derive(Debug)]
 pub struct Unread {
     pub about: About,
@@ -117,7 +117,7 @@ impl Unread {
     }
 }
 
-/// A JSON-RPC error, as Codex sends one, or as Null Code answers a request it does not take. Definition
+/// A JSON-RPC error, as Codex sends one, or as Lithium answers a request it does not take. Definition
 /// `JSONRPCErrorError`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcError {
@@ -136,7 +136,7 @@ pub const INVALID_PARAMS: i64 = -32602;
 pub const PROTOCOL_ERRORS: [i64; 3] = [-32600, METHOD_NOT_FOUND, INVALID_PARAMS];
 
 /// What an error Codex answers with says, when it is not of the shape JSON-RPC gives an error.
-const UNREADABLE_ERROR: &str = "an error Null Code cannot read";
+const UNREADABLE_ERROR: &str = "an error Lithium cannot read";
 
 impl Incoming {
     /// What `line` is, or, if it is no JSON-RPC message, how it fails, by where and how, never by what it held. Codex
@@ -172,7 +172,7 @@ impl Incoming {
 #[derive(Debug, Deserialize)]
 enum Never {}
 
-/// What Null Code asks of Codex. Definition `ClientRequest`, each by its `method`.
+/// What Lithium asks of Codex. Definition `ClientRequest`, each by its `method`.
 #[derive(Debug, Serialize)]
 #[serde(tag = "method", content = "params")]
 pub enum ClientRequest {
@@ -213,7 +213,7 @@ pub fn request(id: i64, request: ClientRequest) -> serde_json::Value {
     line
 }
 
-/// The one notification Null Code sends, once Codex has answered `initialize`. Definition `ClientNotification`.
+/// The one notification Lithium sends, once Codex has answered `initialize`. Definition `ClientNotification`.
 pub fn initialized() -> serde_json::Value {
     serde_json::json!({"method": "initialized"})
 }
@@ -255,7 +255,7 @@ pub struct ClientInfo {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountReadParams {
-    /// Whether Codex is to refresh the sign-in it has, which Null Code never asks, since that would reach OpenAI.
+    /// Whether Codex is to refresh the sign-in it has, which Lithium never asks, since that would reach OpenAI.
     pub refresh_token: bool,
 }
 
@@ -267,7 +267,7 @@ pub struct ModelListParams {
     pub cursor: Option<String>,
 }
 
-/// Definition `v2/AskForApproval`, as Null Code sets it.
+/// Definition `v2/AskForApproval`, as Lithium sets it.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub enum AskForApproval {
     /// Codex runs without asking only what it knows to be safe to, and asks before anything else.
@@ -325,7 +325,7 @@ pub enum ModeKind {
     Default,
 }
 
-/// Definition `v2/Settings`, of which Null Code sets the model and the reasoning effort chosen, so that Codex gives
+/// Definition `v2/Settings`, of which Lithium sets the model and the reasoning effort chosen, so that Codex gives
 /// the mode its own instructions.
 #[derive(Debug, Serialize)]
 pub struct CollaborationSettings {
@@ -382,7 +382,7 @@ pub struct TurnStartParams {
     pub collaboration_mode: Option<CollaborationMode>,
 }
 
-/// Definition `v2/UserInput`, of which Null Code sends text, and images by the URL of their data.
+/// Definition `v2/UserInput`, of which Lithium sends text, and images by the URL of their data.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum UserInput {
@@ -450,7 +450,7 @@ pub struct SkillsListParams {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResponse {
-    /// The originator Null Code named in its `clientInfo`, Codex's own version after a slash, and then what Codex
+    /// The originator Lithium named in its `clientInfo`, Codex's own version after a slash, and then what Codex
     /// says of the system it runs on.
     pub user_agent: String,
 }
@@ -613,7 +613,7 @@ pub struct AccountResponse {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Account {
     ApiKey,
-    /// A ChatGPT account, which the schema always gives an email, null or not, and a plan; Null Code reads neither, but
+    /// A ChatGPT account, which the schema always gives an email, null or not, and a plan; Lithium reads neither, but
     /// for their being there.
     Chatgpt {
         #[serde(rename = "email", deserialize_with = "nullable")]
@@ -638,8 +638,8 @@ impl AccountResponse {
     }
 }
 
-/// Definitions `v2/ThreadStartResponse` and `v2/ThreadResumeResponse`, which agree in what Null Code reads. What
-/// they say the conversation runs on is read only to be shown, so it is read leniently: one Null Code cannot read is
+/// Definitions `v2/ThreadStartResponse` and `v2/ThreadResumeResponse`, which agree in what Lithium reads. What
+/// they say the conversation runs on is read only to be shown, so it is read leniently: one Lithium cannot read is
 /// none, and the conversation is loaded all the same.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
@@ -729,7 +729,7 @@ pub struct TurnRef {
     pub id: String,
 }
 
-/// The kinds of request Null Code answers, each of a turn. Definition `ServerRequest`, by `method`.
+/// The kinds of request Lithium answers, each of a turn. Definition `ServerRequest`, by `method`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asking {
     Command,
@@ -739,7 +739,7 @@ pub enum Asking {
 }
 
 impl Asking {
-    /// The kind of request whose method is `method`, if Null Code answers it.
+    /// The kind of request whose method is `method`, if Lithium answers it.
     fn of(method: &str) -> Option<Self> {
         Some(match method {
             "item/commandExecution/requestApproval" => Self::Command,
@@ -770,7 +770,7 @@ impl Asking {
     }
 }
 
-/// What Codex asks of Null Code, besides whose it is. Definition `ServerRequest`, each by its `method`.
+/// What Codex asks of Lithium, besides whose it is. Definition `ServerRequest`, each by its `method`.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Serialize))]
 #[cfg_attr(test, serde(tag = "method", content = "params"))]
@@ -949,7 +949,7 @@ pub struct DecisionResponse {
     pub decision: Decision,
 }
 
-/// Definitions `CommandExecutionApprovalDecision` and `FileChangeApprovalDecision`, of which Null Code gives the
+/// Definitions `CommandExecutionApprovalDecision` and `FileChangeApprovalDecision`, of which Lithium gives the
 /// three that keep no rule beyond the session.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -999,7 +999,7 @@ pub enum Scope {
     Session,
 }
 
-/// The kinds of notification Null Code follows. Definition `ServerNotification`, by `method`.
+/// The kinds of notification Lithium follows. Definition `ServerNotification`, by `method`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Telling {
     TurnStarted,
@@ -1019,7 +1019,7 @@ pub enum Telling {
 }
 
 impl Telling {
-    /// The kind of notification whose method is `method`, if Null Code follows it.
+    /// The kind of notification whose method is `method`, if Lithium follows it.
     fn of(method: &str) -> Option<Self> {
         Some(match method {
             "turn/started" => Self::TurnStarted,
@@ -1073,7 +1073,7 @@ impl Telling {
     }
 }
 
-/// What Codex tells Null Code, as far as the conversation goes, besides whose it is. Definition
+/// What Codex tells Lithium, as far as the conversation goes, besides whose it is. Definition
 /// `ServerNotification`, each by its `method`.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Serialize))]
@@ -1104,7 +1104,7 @@ pub enum Notification {
     /// What the conversation runs on changed, as a turn started on another model or mode changes it.
     #[cfg_attr(test, serde(rename = "thread/settings/updated"))]
     ThreadSettingsUpdated(SettingsNotification),
-    /// The conversation's goal was set or changed, by Null Code or by Codex.
+    /// The conversation's goal was set or changed, by Lithium or by Codex.
     #[cfg_attr(test, serde(rename = "thread/goal/updated"))]
     GoalUpdated(GoalUpdatedNotification),
     #[cfg_attr(test, serde(rename = "thread/goal/cleared"))]
@@ -1192,7 +1192,7 @@ pub struct ItemNotification {
     pub item: ThreadItem,
 }
 
-/// Definition `v2/ThreadItem`, of which Null Code shows these kinds.
+/// Definition `v2/ThreadItem`, of which Lithium shows these kinds.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -1290,7 +1290,7 @@ pub struct FileChange {
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct McpResult {
-    /// The tool's content blocks, which the schema leaves open, and of which Null Code keeps text.
+    /// The tool's content blocks, which the schema leaves open, and of which Lithium keeps text.
     pub content: Vec<serde_json::Value>,
 }
 
@@ -1361,7 +1361,7 @@ pub struct RateLimitsNotification {
 
 /// Definition `v2/RateLimitSnapshot`, as far as its windows and whether they are of Codex's own limit. What it says
 /// of the plan, its credits, and its spending is the account's, and is not read; nor is what it calls the limit,
-/// which may name the account's workspace or plan. Each window is read by itself, so one Null Code cannot read costs
+/// which may name the account's workspace or plan. Each window is read by itself, so one Lithium cannot read costs
 /// only itself.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
@@ -1378,7 +1378,7 @@ pub struct RateLimitSnapshot {
 
 /// The id of a snapshot's limit, as far as whether it is Codex's own, which every plan has: an id is otherwise kept
 /// by no one, since it is the provider's word for something of the account. Any id there is read as one or the other,
-/// and one Null Code cannot read as `codex` is another limit's.
+/// and one Lithium cannot read as `codex` is another limit's.
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(Serialize))]
 pub enum LimitId {
@@ -1396,7 +1396,7 @@ impl<'de> Deserialize<'de> for LimitId {
     }
 }
 
-/// Definition `v2/RateLimitWindow`. Each member is read by itself, so one Null Code cannot read costs only itself.
+/// Definition `v2/RateLimitWindow`. Each member is read by itself, so one Lithium cannot read costs only itself.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -1425,18 +1425,18 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
 
-    /// The schema the types are held to: `schema/schema.json`, or the file `NULLCODE_CODEX_SCHEMA` names, as
+    /// The schema the types are held to: `schema/schema.json`, or the file `LITHIUM_CODEX_SCHEMA` names, as
     /// `bin/codex-schema --check` names one it has just made from a newer Codex.
     fn schema() -> Value {
-        let text = match std::env::var_os("NULLCODE_CODEX_SCHEMA") {
+        let text = match std::env::var_os("LITHIUM_CODEX_SCHEMA") {
             Some(path) => std::fs::read_to_string(path).expect("the schema named can be read"),
             None => include_str!("schema/schema.json").to_owned(),
         };
         serde_json::from_str(&text).expect("the schema is JSON")
     }
 
-    /// Whether a value is what Codex writes, so that only what Null Code reads of it need be there, or what Null
-    /// Code writes, which must hold everything the schema requires. A value read may be asked of one member alone,
+    /// Whether a value is what Codex writes, so that only what Lithium reads of it need be there, or what
+    /// Lithium writes, which must hold everything the schema requires. A value read may be asked of one member alone,
     /// by its path, whether the schema requires it.
     #[derive(Clone, Copy, PartialEq)]
     enum Direction<'p> {
@@ -1512,7 +1512,7 @@ mod tests {
                     Err(failure) => failures.push(failure),
                 }
             }
-            // What Null Code reads holds only what it reads, which may fit several branches; whether a branch lets
+            // What Lithium reads holds only what it reads, which may fit several branches; whether a branch lets
             // what it reads be absent or null is what `read_check` asks.
             if union == "oneOf" && direction == Direction::Written && matched > 1 {
                 return Err(format!("{path}: matches {matched} branches of a oneOf, which must match one alone"));
@@ -1615,16 +1615,16 @@ mod tests {
 
     /// Settings for a thread, as the daemon gives them.
     fn config() -> Config {
-        let server = json!({"command": "/bin/nullcoded", "args": ["tools"], "env": {"NULLCODE_TOOLS": "token"}});
-        Config::from_iter([("mcp_servers.nullcode".to_owned(), server)])
+        let server = json!({"command": "/bin/lithiumd", "args": ["tools"], "env": {"LITHIUM_TOOLS": "token"}});
+        Config::from_iter([("mcp_servers.lithium".to_owned(), server)])
     }
 
-    /// Every message Null Code writes, as it writes it.
+    /// Every message Lithium writes, as it writes it.
     fn written() -> Vec<(&'static str, Value)> {
         let thread = || "thread".to_owned();
         let mut requests = vec![
             ClientRequest::Initialize(InitializeParams {
-                client_info: ClientInfo { name: "nullcode".to_owned(), version: "0.1.0".to_owned() },
+                client_info: ClientInfo { name: "lithium".to_owned(), version: "0.1.0".to_owned() },
                 capabilities: InitializeCapabilities { experimental_api: true },
             }),
             ClientRequest::AccountRead(AccountReadParams { refresh_token: false }),
@@ -1728,18 +1728,18 @@ mod tests {
         for id in [RequestId::Number(3), RequestId::Text("three".to_owned())] {
             let answered = answer(&id, &DecisionResponse { decision: Decision::Accept });
             assert_eq!(answered["id"], value(&id));
-            written.push(("JSONRPCError", refusal(&id, METHOD_NOT_FOUND, "Null Code does not answer this.")));
+            written.push(("JSONRPCError", refusal(&id, METHOD_NOT_FOUND, "Lithium does not answer this.")));
         }
         written
     }
 
-    /// How Null Code reads a line of a message: what it read, written again as the test-only `Serialize` writes it,
+    /// How Lithium reads a line of a message: what it read, written again as the test-only `Serialize` writes it,
     /// or why it could not.
     type Reader = fn(&str) -> Result<Value, String>;
 
-    /// A line read as Null Code reads what Codex writes, through [`Incoming::read`] and then whole: what it read,
+    /// A line read as Lithium reads what Codex writes, through [`Incoming::read`] and then whole: what it read,
     /// with the ids that say whose it is put back where Codex gave them; or why it could not, as it cannot when the
-    /// line does not say whose it is, which Null Code passes over as not this turn's.
+    /// line does not say whose it is, which Lithium passes over as not this turn's.
     fn incoming(line: &str) -> Result<Value, String> {
         let (read, about, place) = match Incoming::read(line) {
             Ok(Incoming::Request { id, kind, message }) => {
@@ -1780,14 +1780,14 @@ mod tests {
         line
     }
 
-    /// `line`, a notification Null Code reads written without its ids, with them, as of the turn "turn" of the
+    /// `line`, a notification Lithium reads written without its ids, with them, as of the turn "turn" of the
     /// conversation "thread".
     fn told(line: Value) -> Value {
         let place = Telling::of(line["method"].as_str().unwrap()).unwrap().place();
         with_ids(line, "thread", Some("turn"), place)
     }
 
-    /// A line read as Null Code reads an answer, or a part of a message, of the type `T`.
+    /// A line read as Lithium reads an answer, or a part of a message, of the type `T`.
     fn typed<T: DeserializeOwned + Serialize>(line: &str) -> Result<Value, String> {
         serde_json::from_str::<T>(line).map(value).map_err(|error| error.to_string())
     }
@@ -1812,9 +1812,9 @@ mod tests {
         }
     }
 
-    /// Checks `line`, a message of the definition `name` that Null Code reads with `reader`, against `root`: that the
+    /// Checks `line`, a message of the definition `name` that Lithium reads with `reader`, against `root`: that the
     /// schema has every member of it, that the real reader reads it back as it was written, and that wherever the
-    /// schema lets one of its members be absent or null, Null Code still reads the message.
+    /// schema lets one of its members be absent or null, Lithium still reads the message.
     fn read_check(root: &Value, failures: &mut Vec<String>, name: &str, line: &Value, reader: Reader) {
         holds(root, failures, name, line, Direction::Read(None));
         match reader(&line.to_string()) {
@@ -1833,17 +1833,16 @@ mod tests {
             for (mutant, how) in [(absent, "absent"), (null, "null")] {
                 let allowed = check(root, definition, &mutant, Direction::Read(Some(&path)), name).is_ok();
                 if allowed && let Err(why) = reader(&mutant.to_string()) {
-                    failures
-                        .push(format!("{path}: the schema lets it be {how}, and Null Code cannot read it so: {why}"));
+                    failures.push(format!("{path}: the schema lets it be {how}, and Lithium cannot read it so: {why}"));
                 }
             }
         }
     }
 
-    /// Every message Null Code reads, with every member it reads, of every kind and status it tells apart.
+    /// Every message Lithium reads, with every member it reads, of every kind and status it tells apart.
     fn read() -> Vec<(&'static str, Value, Reader)> {
         let turn = || "turn".to_owned();
-        let user_agent = "nullcode/0.172.0 (Linux)".to_owned();
+        let user_agent = "lithium/0.172.0 (Linux)".to_owned();
         let mut read: Vec<(&str, Value, Reader)> = vec![
             ("InitializeResponse", value(InitializeResponse { user_agent }), typed::<InitializeResponse>),
             (
@@ -2001,9 +2000,9 @@ mod tests {
             "required": ["approve"]});
         requests.extend([
             ServerRequest::Elicitation(ElicitationParams {
-                server_name: "nullcode".to_owned(),
+                server_name: "lithium".to_owned(),
                 mode: "form".to_owned(),
-                message: some("Allow the nullcode MCP server to run tool \"delegate_task\"?"),
+                message: some("Allow the lithium MCP server to run tool \"delegate_task\"?"),
                 requested_schema: Some(form),
                 meta: Some(json!({"persist": ["session", "always"]})),
             }),
@@ -2115,11 +2114,11 @@ mod tests {
         read
     }
 
-    /// The types are Codex's own: every message Null Code writes is one the schema describes, whole, and every member
-    /// Null Code reads is one the schema has, of the type it gives, as is every kind and status Null Code tells
+    /// The types are Codex's own: every message Lithium writes is one the schema describes, whole, and every member
+    /// Lithium reads is one the schema has, of the type it gives, as is every kind and status Lithium tells
     /// apart.
     #[test]
-    fn every_message_null_code_speaks_is_held_to_codexs_schema() {
+    fn every_message_lithium_speaks_is_held_to_codexs_schema() {
         let (root, mut failures) = (schema(), Vec::new());
         for (name, value) in written() {
             holds(&root, &mut failures, name, &value, Direction::Written);
@@ -2187,7 +2186,7 @@ mod tests {
         }
     }
 
-    /// The failures of every message Null Code reads, held to `root`.
+    /// The failures of every message Lithium reads, held to `root`.
     fn read_failures(root: &Value) -> Vec<String> {
         let mut failures = Vec::new();
         for (name, line, reader) in read() {
@@ -2210,10 +2209,10 @@ mod tests {
         root
     }
 
-    /// A schema that lets a member Null Code reads be null, or absent, or that gives a kind of message Null Code reads
-    /// a second shape without it, is one Null Code cannot follow, so the check fails against it.
+    /// A schema that lets a member Lithium reads be null, or absent, or that gives a kind of message Lithium reads
+    /// a second shape without it, is one Lithium cannot follow, so the check fails against it.
     #[test]
-    fn the_check_fails_where_codex_may_leave_out_what_null_code_reads() {
+    fn the_check_fails_where_codex_may_leave_out_what_lithium_reads() {
         let nullable = with_agent_message(|branch, _| branch["properties"]["text"]["type"] = json!(["string", "null"]));
         let optional = with_agent_message(|branch, _| {
             branch["required"].as_array_mut().unwrap().retain(|name| name != "text");

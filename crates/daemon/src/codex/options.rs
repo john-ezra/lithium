@@ -2,7 +2,7 @@
 //! model reasons, and the service tier it answers on, a faster one among them where Codex offers one.
 
 use super::protocol::ModelEntry;
-use nullcode_protocol::{ModelOption, OptionValue};
+use lithium_protocol::{ModelOption, OptionValue};
 
 /// The ids of the options, by which a selection names them.
 pub(super) const EFFORT: &str = "reasoningEffort";

@@ -6,7 +6,7 @@
 
 use crate::fit::columns;
 use crate::frame::Room;
-use nullcode_protocol::folded;
+use lithium_protocol::folded;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::{Span, Style};

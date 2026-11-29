@@ -45,7 +45,7 @@ use crate::search::{self, Search};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
-use nullcode_protocol::{
+use lithium_protocol::{
     Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, NewWorktree, Organize,
     Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId,
     Task, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
@@ -497,7 +497,7 @@ enum Over {
     Accounts,
     /// The daemon's scheduled tasks.
     Schedules,
-    /// Who writes the text Null Code has written for the user.
+    /// Who writes the text Lithium has written for the user.
     Writer,
 }
 
@@ -680,8 +680,8 @@ struct Offered {
     default_mode: RuntimeMode,
     /// The user's accounts with the providers, each the agent of its id.
     accounts: Vec<Account>,
-    /// Who writes the text Null Code has written for the user, and the agents that can, once the daemon has said.
-    writer: Option<(nullcode_protocol::Writer, Vec<String>)>,
+    /// Who writes the text Lithium has written for the user, and the agents that can, once the daemon has said.
+    writer: Option<(lithium_protocol::Writer, Vec<String>)>,
 }
 
 impl Offered {
@@ -1136,7 +1136,7 @@ fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) ->
             "No link to the daemon: {reason}. Reconnecting; until then nothing is sent, and what you type stays in the box."
         ),
         false => format!(
-            "No link to the daemon, and nullcode will not reconnect: {reason}. Nothing is sent, and what you type \
+            "No link to the daemon, and lithium will not reconnect: {reason}. Nothing is sent, and what you type \
              stays in the box."
         ),
     }
@@ -2951,14 +2951,14 @@ impl Screen {
     }
 
     /// Takes what the daemon answered to the issues' request numbered `request`.
-    fn linear_said(&mut self, app: &App, request: u64, answer: &nullcode_protocol::LinearAnswer) {
+    fn linear_said(&mut self, app: &App, request: u64, answer: &lithium_protocol::LinearAnswer) {
         let asked = self.issues.answered(request, answer);
         self.issues_asked(app, asked);
     }
 
     /// The thread shown, if the daemon has it, with the issues linked to it, and the project of the page, by its id
     /// and title, for the issues.
-    fn issues_here(&self) -> (Option<ThreadId>, Vec<nullcode_protocol::IssueLink>, Option<(ProjectId, String)>) {
+    fn issues_here(&self) -> (Option<ThreadId>, Vec<lithium_protocol::IssueLink>, Option<(ProjectId, String)>) {
         let (folder, _, project) = self.here();
         let project = project.map(|project| project.id);
         let project = project.or_else(|| self.list.project_in(self.on, &folder).map(|project| project.id));
@@ -3415,7 +3415,7 @@ impl Screen {
 
     /// Takes what the daemon `said` of what changed in a thread's folder for the request numbered `request`, which
     /// shows if it answers the latest.
-    fn answered(&mut self, app: &App, request: u64, said: Result<&nullcode_protocol::Diff, &String>) {
+    fn answered(&mut self, app: &App, request: u64, said: Result<&lithium_protocol::Diff, &String>) {
         if self.changes.answered(app, request, said.map_err(String::as_str)) && self.over == Some(Over::Changes) {
             self.draw_over(app);
         }
@@ -4529,8 +4529,8 @@ mod tests {
     use super::*;
     use crate::conversation::ARM_AFTER;
     use crate::testing::*;
-    use nullcode_protocol::Bytes;
-    use nullcode_protocol::{
+    use lithium_protocol::Bytes;
+    use lithium_protocol::{
         Answer, FileEntry, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Question, Reply, Setting,
         Settings, Takes, ThreadEvent, ThreadState, Used, Window,
     };
@@ -4667,7 +4667,7 @@ mod tests {
     fn the_bar_names_the_project_and_follows_the_branch_git_says_the_folder_is_on() {
         let list = || {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            let projects = vec![Project { title: "Null Code".to_owned(), ..project(PROJECT) }];
+            let projects = vec![Project { title: "Lithium".to_owned(), ..project(PROJECT) }];
             DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads: threads() }
         };
         let (app, _) = screen();
@@ -4680,10 +4680,10 @@ mod tests {
             heads.push(rows(&settled(&app))[0].clone());
         }
         let made = Thread {
-            head: Some(Head::Branch("nullcode-1".to_owned())),
+            head: Some(Head::Branch("lithium-1".to_owned())),
             worktree: true,
             project: project_of(PROJECT),
-            ..Thread::new(THREAD, "test", "/home/someone/.local/state/nullcode/worktrees/project/nullcode-1")
+            ..Thread::new(THREAD, "test", "/home/someone/.local/state/lithium/worktrees/project/lithium-1")
         };
         let (app, _) = showing(110, 10, made.clone());
         app.proxy().send(list()).unwrap();
@@ -4693,15 +4693,15 @@ mod tests {
         let worktree_gone = rows(&settled(&app))[0].clone();
 
         assert_eq!(rows(&unlisted)[0], "Earlier question · test idle", "{unlisted}");
-        assert_eq!(rows(&unknown)[0], "Earlier question · Null Code · test idle", "{unknown}");
+        assert_eq!(rows(&unknown)[0], "Earlier question · Lithium · test idle", "{unknown}");
         let expected = [
-            "Earlier question · Null Code · main · test idle",
-            "Earlier question · Null Code · 1a2b3c4 · test idle",
-            "Earlier question · Null Code · test idle",
+            "Earlier question · Lithium · main · test idle",
+            "Earlier question · Lithium · 1a2b3c4 · test idle",
+            "Earlier question · Lithium · test idle",
         ];
         assert_eq!(heads, expected);
-        assert_eq!(in_worktree, "new thread · Null Code · worktree nullcode-1 · test idle");
-        assert_eq!(worktree_gone, "new thread · Null Code · worktree · test idle");
+        assert_eq!(in_worktree, "new thread · Lithium · worktree lithium-1 · test idle");
+        assert_eq!(worktree_gone, "new thread · Lithium · worktree · test idle");
     }
 
     /// However narrow the terminal, the bar is one row, and where the thread stands shows at its end, cut there if it
@@ -4793,7 +4793,7 @@ mod tests {
     /// Opens the thread numbered `thread`, titled `title`, from the palette, as the daemon answers its request numbered
     /// `request` for the title typed.
     fn palette_open(app: &TestApp, title: &str, thread: u64, request: u64) {
-        use nullcode_protocol::FoundThread;
+        use lithium_protocol::FoundThread;
         app.press("ctrl+k");
         app.type_text(title);
         app.advance(search::PAUSE);
@@ -5074,7 +5074,7 @@ mod tests {
 
     /// The screen once the link has dropped and come back, and the new connection has listed `threads`, and their
     /// projects, with the project of [`PROJECT`] among them, which stays once its threads are gone.
-    fn back(app: &TestApp, threads: Vec<nullcode_protocol::ThreadSummary>) {
+    fn back(app: &TestApp, threads: Vec<lithium_protocol::ThreadSummary>) {
         app.proxy().send(dropped()).unwrap();
         app.proxy().send(Reconnected).unwrap();
         let mut projects = projects_of(&threads);
@@ -5396,7 +5396,7 @@ mod tests {
         app.type_text("Asked as it dropped");
         app.press("enter");
         app.proxy().send(dropped()).unwrap();
-        let reason = "the daemon speaks protocol 99, and this nullcode speaks 7".to_owned();
+        let reason = "the daemon speaks protocol 99, and this lithium speaks 7".to_owned();
         app.proxy().send(Disconnected { reason, retrying: false }).unwrap();
         let frame = settled(&app);
 
@@ -6287,7 +6287,7 @@ mod tests {
 
     /// A thread on Claude in a long folder on a branch, running on `settings` and with `limits`.
     fn in_session(settings: Settings, limits: Limits) -> Thread {
-        let mut thread = Thread::new(THREAD, "claude", "/home/someone/Projects/Apps/NullCode");
+        let mut thread = Thread::new(THREAD, "claude", "/home/someone/Projects/Apps/Lithium");
         let text = "Fix the flaky test in the socket module".to_owned();
         thread.apply(&ThreadEvent::MessageWaiting {
             item: ItemId(0),
@@ -6546,7 +6546,7 @@ mod tests {
     /// and that child, as the daemon has them, with the list that names both.
     fn delegating() -> (Thread, Thread, DaemonMessage) {
         let mut parent = earlier();
-        parent.tasks.push(nullcode_protocol::Task {
+        parent.tasks.push(lithium_protocol::Task {
             id: 1,
             child: ThreadId(5),
             machine: None,
@@ -6560,7 +6560,7 @@ mod tests {
         });
         let mut child = notes(5);
         child.delegated_from =
-            Some(nullcode_protocol::DelegatedFrom { thread: THREAD, task: 1, title: "Write the notes".to_owned() });
+            Some(lithium_protocol::DelegatedFrom { thread: THREAD, task: 1, title: "Write the notes".to_owned() });
         let mut listed = summary(5, PROJECT, "Write the notes", ThreadState::Asking);
         listed.parent = Some(THREAD);
         let threads = vec![summary(THREAD.0, PROJECT, "Earlier question", ThreadState::Working), listed];
@@ -6608,11 +6608,11 @@ mod tests {
     /// opens it with find looking for the match there.
     #[test]
     fn ctrl_k_shows_what_the_daemon_found_for_the_last_query_and_opens_a_message_match_at_find() {
-        use nullcode_protocol::{FoundMessage, FoundThread};
+        use lithium_protocol::{FoundMessage, FoundThread};
         let (app, sent) = listing(100, 24, threads());
         let found = |thread: u64| vec![FoundThread { thread: ThreadId(thread), hint: None }];
         let snippet = "I wrote the release notes for the site.";
-        let marks = vec![nullcode_protocol::Marked { start: 22, end: 27 }];
+        let marks = vec![lithium_protocol::Marked { start: 22, end: 27 }];
         let message = FoundMessage {
             thread: ThreadId(3),
             item: ItemId(1),
@@ -6723,7 +6723,7 @@ mod tests {
         app.press("ctrl+t");
         app.proxy().send(event(ThreadEvent::TurnCompleted)).unwrap();
         let unseen = summary(1, PROJECT, "Earlier question", ThreadState::Idle);
-        let unseen = nullcode_protocol::ThreadSummary { unseen: true, ..unseen };
+        let unseen = lithium_protocol::ThreadSummary { unseen: true, ..unseen };
         app.proxy().send(listed(unseen)).unwrap();
         let covered = settled(&app);
         let while_covered = sent.borrow().clone();
@@ -6750,7 +6750,7 @@ mod tests {
     fn the_user_is_told_of_each_thread_that_comes_to_want_them_as_they_chose() {
         let (app, _) = listing(80, 24, threads());
         app.press("ctrl+t");
-        let unseen = |summary| nullcode_protocol::ThreadSummary { unseen: true, ..summary };
+        let unseen = |summary| lithium_protocol::ThreadSummary { unseen: true, ..summary };
         app.proxy().send(listed(unseen(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle)))).unwrap();
         settled(&app);
         let while_off = told();
@@ -6826,7 +6826,7 @@ mod tests {
     /// machine's are read, and no key acts on them there: x disconnects nothing, and l links nothing.
     #[test]
     fn the_issues_of_one_machine_neither_show_nor_act_on_another_machines_thread_of_the_same_number() {
-        use nullcode_protocol::{Binding, IssueRow, LinearAnswer, LinearAsk, LinearStatus, TeamIssues};
+        use lithium_protocol::{Binding, IssueRow, LinearAnswer, LinearAsk, LinearStatus, TeamIssues};
         let (app, machines, sent) = among(100, 24, Start::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
         let list = |projects, threads| {
@@ -6844,7 +6844,7 @@ mod tests {
         app.press("ctrl+l");
         settled(&app);
         let project = project_of(PROJECT);
-        let teams = vec![nullcode_protocol::Team { key: "ENG".to_owned(), name: "Engineering".to_owned() }];
+        let teams = vec![lithium_protocol::Team { key: "ENG".to_owned(), name: "Engineering".to_owned() }];
         let bindings = vec![Binding { project, teams: vec!["ENG".to_owned()] }];
         let account = Some("ada".to_owned());
         let status = LinearStatus { connected: true, account, workspace: None, detail: None, teams, bindings };

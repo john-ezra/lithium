@@ -41,7 +41,7 @@ pub(super) struct Tool {
     /// The JSON Schema of its arguments.
     pub input: fn() -> Value,
     pub access: Access,
-    /// Whether it reaches beyond Null Code, as a pull request's tools reach GitHub.
+    /// Whether it reaches beyond Lithium, as a pull request's tools reach GitHub.
     pub open_world: bool,
     pub call: fn(Caller, Map<String, Value>) -> Calling,
 }
@@ -173,7 +173,7 @@ fn request(id: Id, method: &str, params: Option<&RawValue>, child: bool) -> Inco
             json!({
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": false}},
-                "serverInfo": {"name": "nullcode", "title": "Null Code", "version": env!("CARGO_PKG_VERSION")},
+                "serverInfo": {"name": "lithium", "title": "Lithium", "version": env!("CARGO_PKG_VERSION")},
             })
         }
         "ping" => json!({}),

@@ -701,13 +701,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "nullcode"
+name = "lithium"
 version = "0.1.0"
 dependencies = [
  "jiff 1.0.3",
- "nullcode-protocol",
- "nullcode-testing",
- "nullcoded",
+ "lithium-protocol",
+ "lithium-testing",
+ "lithiumd",
  "opentui",
  "serde",
  "serde_json",
@@ -715,7 +715,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nullcode-protocol"
+name = "lithium-protocol"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -724,32 +724,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "nullcode-reach"
+name = "lithium-reach"
 version = "0.1.0"
 dependencies = [
  "libc",
- "nullcode-protocol",
- "nullcoded",
+ "lithium-protocol",
+ "lithiumd",
  "serde_json",
  "vt100",
 ]
 
 [[package]]
-name = "nullcode-testing"
+name = "lithium-testing"
 version = "0.1.0"
 dependencies = [
- "nullcode-protocol",
+ "lithium-protocol",
 ]
 
 [[package]]
-name = "nullcoded"
+name = "lithiumd"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol-schema",
  "jiff 1.0.3",
  "libc",
- "nullcode-protocol",
- "nullcode-testing",
+ "lithium-protocol",
+ "lithium-testing",
  "serde",
  "serde_json",
  "sha2",

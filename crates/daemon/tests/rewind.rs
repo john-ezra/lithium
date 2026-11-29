@@ -5,8 +5,8 @@ mod client;
 mod repository;
 
 use client::{Client, SocketPath, start_daemon};
-use nullcode_protocol::{ClientMessage, DaemonMessage, Diff, ItemId, NewWorktree, SendId, Thread};
-use nullcoded::{Agent, Agents, NotRewound, RewindFuture, Start, Turn, TurnFuture};
+use lithium_protocol::{ClientMessage, DaemonMessage, Diff, ItemId, NewWorktree, SendId, Thread};
+use lithiumd::{Agent, Agents, NotRewound, RewindFuture, Start, Turn, TurnFuture};
 use repository::{git, repository, text};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -178,10 +178,10 @@ async fn a_thread_deleted_takes_its_checkpoints_and_leaves_another_threads() {
         };
         client.exchange(&mut thread, message).await;
         turn_paths(&mut client, &thread, thread.turns[0]).await;
-        started.push((thread.id, format!("refs/nullcode/checkpoints/{send_id}/")));
+        started.push((thread.id, format!("refs/lithium/checkpoints/{send_id}/")));
     }
     let [(deleted, deleted_refs), (_, kept_refs)] = &started[..] else { unreachable!() };
-    let checkpoints = || git(&project, &["for-each-ref", "--format=%(refname)", "refs/nullcode/checkpoints/"]);
+    let checkpoints = || git(&project, &["for-each-ref", "--format=%(refname)", "refs/lithium/checkpoints/"]);
     assert!(checkpoints().contains(deleted_refs.as_str()), "{}", checkpoints());
 
     client.send(ClientMessage::Delete { thread: *deleted, remove_worktree: false }).await;

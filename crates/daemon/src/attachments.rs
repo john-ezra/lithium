@@ -4,7 +4,7 @@
 //! also handed whatever it takes inline, as its maker documents.
 
 use crate::store::Store;
-use nullcode_protocol::{Attachment, Bytes, ThreadId, Upload};
+use lithium_protocol::{Attachment, Bytes, ThreadId, Upload};
 use std::io;
 use std::path::PathBuf;
 

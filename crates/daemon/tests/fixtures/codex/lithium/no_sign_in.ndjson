@@ -1,6 +1,6 @@
 {"protocol":"codex.app-server","provider":"codex","type":"transcript_start","version":"codex-cli 0.172.0"}
-{"frame":{"id":0,"method":"initialize","params":{"clientInfo":{"name":"nullcode","version":"0.1.0"}}},"label":"initialize","type":"expect_outbound"}
-{"frame":{"id":0,"result":{"codexHome":"/tmp/codex-replay/codex-home","platformFamily":"unix","platformOs":"linux","userAgent":"nullcode/0.172.0 (replay-platform) replay-terminal (nullcode; 0.1.0)"}},"label":"initialize","type":"emit_inbound"}
+{"frame":{"id":0,"method":"initialize","params":{"clientInfo":{"name":"lithium","version":"0.1.0"}}},"label":"initialize","type":"expect_outbound"}
+{"frame":{"id":0,"result":{"codexHome":"/tmp/codex-replay/codex-home","platformFamily":"unix","platformOs":"linux","userAgent":"lithium/0.172.0 (replay-platform) replay-terminal (lithium; 0.1.0)"}},"label":"initialize","type":"emit_inbound"}
 {"frame":{"emittedAtMs":1767225600318,"method":"remoteControl/status/changed","params":{"environmentId":null,"installationId":"00000000-0000-0000-0000-000000000000","serverName":"replay-host","status":"disabled"}},"label":"remoteControl/status/changed","type":"emit_inbound"}
 {"frame":{"method":"initialized"},"label":"initialized","type":"expect_outbound"}
 {"frame":{"id":1,"method":"account/read","params":{"refreshToken":false}},"label":"account/read","type":"expect_outbound"}

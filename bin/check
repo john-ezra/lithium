@@ -2,7 +2,7 @@
 # Checks the repository: formatting, lints with warnings denied, the tests, a conversation through the daemon and
 # the interface, in which a thread's terminal runs a stand-in for the user's shell, and in which every program they
 # start is watched and none may make a socket of a family but Unix or Internet, connect or send anywhere but the
-# daemon's socket, or open a file in the home directory outside the places that are Null Code's, and the Claude
+# daemon's socket, or open a file in the home directory outside the places that are Lithium's, and the Claude
 # adapter against a stand-in for the Agent SDK, which needs neither the SDK installed nor a network. Where the SDK
 # is installed, at the version its lockfile pins, the observed conversation also holds one with Claude, through the adapter and the SDK, against a stand-in for `claude`, in which what the adapter reaches
 # must be allowed too; where it is not, the check passes with a last line saying the adapter was not observed. Where
@@ -19,11 +19,11 @@ cargo clippy --workspace --all-targets --locked -- --deny warnings
 cargo test --workspace --locked
 codex_schema=$(bin/codex-schema --check 2> /dev/null | tail -n 1)
 [ -n "$codex_schema" ] || codex_schema="bin/check: the comparison with the installed codex ended without a word"
-cargo build --locked --bin nullcoded --bin nullcode --bin reach-claude --bin reach-shell
+cargo build --locked --bin lithiumd --bin lithium --bin reach-claude --bin reach-shell
 target=${CARGO_TARGET_DIR:-target}
 reach=0
-cargo run --locked --quiet -p nullcode-reach -- \
-    "$target/debug/nullcoded" "$target/debug/nullcode" "$target/debug/reach-claude" "$target/debug/reach-shell" ||
+cargo run --locked --quiet -p lithium-reach -- \
+    "$target/debug/lithiumd" "$target/debug/lithium" "$target/debug/reach-claude" "$target/debug/reach-shell" ||
     reach=$?
 [ "$reach" -eq 0 ] || [ "$reach" -eq 2 ] || [ "$reach" -eq 3 ] || exit "$reach"
 node --test adapters/claude/test/

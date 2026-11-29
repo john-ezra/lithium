@@ -9,12 +9,12 @@
 //! user: the bell and the notification are written to the terminal, which shows a notification only where it says it
 //! takes them.
 //!
-//! The choice is kept on this machine, as T3 Code keeps it for each device, in `notifications` in Null Code's state
+//! The choice is kept on this machine, as T3 Code keeps it for each device, in `notifications` in Lithium's state
 //! directory, as one word, and starts off, as T3 Code's does.
 
 use crate::fit::one_line;
 use crate::machine::ThreadAt;
-use nullcode_protocol::ThreadState;
+use lithium_protocol::ThreadState;
 use opentui::native::CapabilityFlags;
 use opentui::prelude::*;
 use std::collections::HashMap;

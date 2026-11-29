@@ -8,8 +8,8 @@ use super::arguments::{count, invalid, item, needed, number, object, one_of, tex
 use super::mcp::{Access, Calling, Failure, Tool};
 use super::threads::questions_of;
 use crate::thread::Thread;
-use nullcode_protocol::runs::RunStatus;
-use nullcode_protocol::{ItemId, ItemKind, ItemState, Question, Reply, Thread as Snapshot};
+use lithium_protocol::runs::RunStatus;
+use lithium_protocol::{ItemId, ItemKind, ItemState, Question, Reply, Thread as Snapshot};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
@@ -201,7 +201,7 @@ fn pending_request(caller: Caller, arguments: Map<String, Value>) -> Calling {
     Box::pin(async move {
         let action = needed(one_of(&arguments, "action", REQUEST_ACTIONS)?, "action")?;
         let target = target(&caller, &arguments, action == "respond")?;
-        let asking = |item: &&nullcode_protocol::Item| item.kind == ItemKind::Question;
+        let asking = |item: &&lithium_protocol::Item| item.kind == ItemKind::Question;
         if action == "list" {
             let open = |thread: &Snapshot| {
                 let open = thread.items.iter().filter(asking).filter(|item| item.state == ItemState::Open);

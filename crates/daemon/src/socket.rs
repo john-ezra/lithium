@@ -1,4 +1,4 @@
-use nullcode_protocol::LocalUser;
+use lithium_protocol::LocalUser;
 use std::fs::DirBuilder;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
@@ -46,7 +46,7 @@ impl LocalSocket {
             let (stream, _) = self.listener.accept().await?;
             match stream.peer_cred().and_then(|peer| user.check_peer(peer.uid())) {
                 Ok(()) => return Ok(stream),
-                Err(error) => eprintln!("nullcoded: refused a client: {error}"),
+                Err(error) => eprintln!("lithiumd: refused a client: {error}"),
             }
         }
     }
@@ -77,7 +77,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_of_another_account_is_closed_unread_and_the_next_rightful_client_is_accepted() {
         let directory = crate::store::tests::TestDirectory::new();
-        let path = directory.socket("nullcoded.sock");
+        let path = directory.socket("lithiumd.sock");
         let socket = LocalSocket::bind(&path).unwrap();
         // Expecting another account makes this process, which runs the client, the stranger.
         let expected = LocalUser(LocalUser::current().0.wrapping_add(1));

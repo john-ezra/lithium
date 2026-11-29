@@ -11,8 +11,8 @@ publish = false
 agent-client-protocol-schema = { version = "=1.22.0", default-features = false }
 jiff = "1.0.3"
 libc = "0.2.191"
-nullcode-protocol = { path = "crates/protocol" }
-nullcode-testing = { path = "crates/testing" }
+lithium-protocol = { path = "crates/protocol" }
+lithium-testing = { path = "crates/testing" }
 opentui = { version = "=0.9.9", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

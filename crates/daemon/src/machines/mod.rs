@@ -12,11 +12,11 @@ mod tests;
 pub(crate) use link::{Channel, carry};
 
 use files::{Access, Allowed, Reach};
-use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
-use nullcode_protocol::machines::{
+use lithium_protocol::machines::{
     GRANTED, HANDSHAKE_FRAME, LINK, MachinesAnswer, MachinesRequest, PAIRING, PairingCode, REFUSED, Reached, Side,
     name_fault,
 };
+use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -97,7 +97,7 @@ impl Machines {
     fn allow(&self, name: String) -> Result<MachinesAnswer, String> {
         named(&name)?;
         if files::read_allowed(&self.directory).map_err(said)?.iter().any(|allowed| allowed.name == name) {
-            return Err("this machine already allows a machine by that name: forget that one first, with nullcode \
+            return Err("this machine already allows a machine by that name: forget that one first, with lithium \
                         pair --forget --allowed"
                 .to_owned());
         }
@@ -115,7 +115,7 @@ impl Machines {
             return Err("an address needs a port other than 0".to_owned());
         }
         if files::read_reaches(&self.directory).map_err(said)?.iter().any(|reach| reach.name == name) {
-            return Err("this machine already reaches a machine by that name: forget that one first, with nullcode \
+            return Err("this machine already reaches a machine by that name: forget that one first, with lithium \
                         pair --forget --reaches"
                 .to_owned());
         }
@@ -192,7 +192,7 @@ impl Machines {
                 Err(error) => {
                     if !std::mem::replace(&mut said, true) {
                         eprintln!(
-                            "nullcoded: cannot listen for other machines at {address} yet, and will try again: {error}"
+                            "lithiumd: cannot listen for other machines at {address} yet, and will try again: {error}"
                         );
                     }
                     tokio::time::sleep(LISTEN_AGAIN_AFTER).await;
@@ -201,7 +201,7 @@ impl Machines {
         };
         let bound = listener.local_addr().unwrap_or(address);
         lock(&self.listening).push(bound);
-        eprintln!("nullcoded: listening for other machines at {bound}");
+        eprintln!("lithiumd: listening for other machines at {bound}");
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
@@ -216,7 +216,7 @@ impl Machines {
                     });
                 }
                 Err(error) => {
-                    eprintln!("nullcoded: accepting another machine's connection failed: {error}");
+                    eprintln!("lithiumd: accepting another machine's connection failed: {error}");
                     // Such failures, like running out of file descriptors, last a while; do not spin on them.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -291,7 +291,7 @@ impl Machines {
             files::write_allowed(&self.directory, allowed).map(|()| true)
         });
         kept.unwrap_or_else(|error| {
-            eprintln!("nullcoded: cannot keep the pairing another machine made: {error}");
+            eprintln!("lithiumd: cannot keep the pairing another machine made: {error}");
             false
         })
     }

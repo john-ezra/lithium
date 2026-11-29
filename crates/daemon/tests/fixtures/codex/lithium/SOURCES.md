@@ -1,12 +1,12 @@
 # Sources
 
-These are Null Code's own recordings of `codex-cli 0.172.0`, each a throwaway conversation through the real daemon and terminal interface in a scratch folder, recorded by `crates/daemon/examples/codex-record.rs` standing between the daemon and `codex app-server`. They are in T3 Code's transcript format, which `../t3code/SOURCES.md` describes.
+These are Lithium's own recordings of `codex-cli 0.172.0`, each a throwaway conversation through the real daemon and terminal interface in a scratch folder, recorded by `crates/daemon/examples/codex-record.rs` standing between the daemon and `codex app-server`. They are in T3 Code's transcript format, which `../t3code/SOURCES.md` describes.
 
 | File | What it holds |
 | --- | --- |
 | `allowed_refused_resumed.ndjson` | Three turns with someone signed in: a command the user allowed; a request to delete that file, which Codex turned down by itself, without asking the user, saying its read-only permissions did not allow it; and a turn on an app-server started again that resumed the conversation |
 | `no_sign_in.ndjson` | A Codex with nobody signed in, under a `CODEX_HOME` made empty for it: the daemon asks who is signed in, is told nobody, and sends nothing more |
-| `unauthorized.ndjson` | The same, recorded before Null Code asked who is signed in: Codex took the message, OpenAI refused it for want of a sign-in, and the turn failed. The replay has Codex answer the question as for an API key, standing in for a sign-in OpenAI refuses |
+| `unauthorized.ndjson` | The same, recorded before Lithium asked who is signed in: Codex took the message, OpenAI refused it for want of a sign-in, and the turn failed. The replay has Codex answer the question as for an API key, standing in for a sign-in OpenAI refuses |
 
 ## What was replaced
 

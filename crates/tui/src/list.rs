@@ -23,7 +23,7 @@ use crate::keys::{Command, Hint, Keys, Place, Pressed, entry_of};
 use crate::keys_line::{self, KeysLine};
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
-use nullcode_protocol::{
+use lithium_protocol::{
     Head, Organize, Project, ProjectId, PullRequestBadge, PullRequestStanding, Removable, Retitled, SendId, ThreadId,
     ThreadState, ThreadSummary, Uncommitted,
 };
@@ -83,7 +83,7 @@ pub enum Chosen {
     },
     /// The daemon's scheduled tasks.
     Schedules,
-    /// The writer, to choose who writes the text Null Code has written for the user.
+    /// The writer, to choose who writes the text Lithium has written for the user.
     Writer,
     /// The thread to have titled again by the user's provider.
     Retitle(ThreadAt),
@@ -238,7 +238,7 @@ struct Showing {
 }
 
 /// What a confirmation says of a deletion under the line that names the thread.
-const DELETES: &str = "Null Code removes its record from disk, for good. The provider's own transcript of it, if it \
+const DELETES: &str = "Lithium removes its record from disk, for good. The provider's own transcript of it, if it \
                        keeps one, is left alone.";
 
 /// What the list says of a deletion the link dropped before the daemon answered it, which the daemon may have carried
@@ -252,7 +252,7 @@ const REMOVE_DROPPED: &str = "The link to the daemon dropped before it answered 
 
 /// What a confirmation of a project's removal says under the line that names it, as T3 Code's does: of the threads
 /// it deletes, if it has any, and of what it leaves.
-const REMOVES_THREADS: &str = "Those threads are deleted from Null Code. Provider sessions are kept.";
+const REMOVES_THREADS: &str = "Those threads are deleted from Lithium. Provider sessions are kept.";
 const REMOVES: &[&str] =
     &["This removes only the project entry, not the files on disk.", "This action cannot be undone."];
 
@@ -2065,7 +2065,7 @@ mod tests {
     use super::*;
     use crate::testing::rows;
     use crate::testing::*;
-    use nullcode_protocol::{ClientMessage, DaemonMessage, Place, Removable, Uncommitted};
+    use lithium_protocol::{ClientMessage, DaemonMessage, Place, Removable, Uncommitted};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::time::Duration;
@@ -2176,8 +2176,8 @@ mod tests {
 
         let named = [
             "Delete “Write the notes”?",
-            "Null Code removes its record from disk, for good. The provider's own",
-            "transcript of it, if it keeps one, is left alone.",
+            "Lithium removes its record from disk, for good. The provider's own transcript",
+            "of it, if it keeps one, is left alone.",
         ];
         assert_eq!(rows(&asked)[rows(&asked).len() - 3..], named, "{asked}");
         assert!(asked.contains("› asking   Write the notes"), "the thread is not shown chosen:\n{asked}");
@@ -2338,7 +2338,7 @@ mod tests {
 
     /// The worktree "Write the notes" works in, which no other thread does, holding `uncommitted`.
     fn worktree(uncommitted: Option<Uncommitted>) -> Option<Removable> {
-        let folder = "/home/someone/.local/state/nullcode/worktrees/project/nullcode-1".to_owned();
+        let folder = "/home/someone/.local/state/lithium/worktrees/project/lithium-1".to_owned();
         Some(Removable { folder, uncommitted })
     }
 

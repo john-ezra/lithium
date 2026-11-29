@@ -2,8 +2,8 @@ use crate::daemon::{Daemon, Opened, no_such_thread};
 use crate::machines::{Answered, carry};
 use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Sent, Thread};
-use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, Opening};
-use nullcode_protocol::{
+use lithium_protocol::machines::{MachinesAnswer, MachinesHello, Opening};
+use lithium_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, Retitled, SendId, TerminalEvent, ThreadEvent,
     ThreadId, decode, encode,
 };
@@ -545,7 +545,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
 }
 
 /// The answer to a change to a project that came to `done`.
-fn project_answer(done: Result<nullcode_protocol::Project, String>) -> DaemonMessage {
+fn project_answer(done: Result<lithium_protocol::Project, String>) -> DaemonMessage {
     match done {
         Ok(project) => DaemonMessage::Project { project },
         Err(reason) => DaemonMessage::Refused { reason },
@@ -688,7 +688,7 @@ fn follow_thread(
     following: &mut HashMap<ThreadId, mpsc::UnboundedSender<Unanswered>>,
     followed: &mut JoinSet<Option<ThreadId>>,
     outbox: &mpsc::Sender<DaemonMessage>,
-) -> Option<nullcode_protocol::Thread> {
+) -> Option<lithium_protocol::Thread> {
     let (snapshot, events) = thread.subscribe()?;
     let (again, asked_again) = mpsc::unbounded_channel();
     following.insert(thread.id(), again);

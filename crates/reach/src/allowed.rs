@@ -1,4 +1,4 @@
-//! What Null Code's programs may reach, in one place, so that they connect to nothing off the machine but what the
+//! What Lithium's programs may reach, in one place, so that they connect to nothing off the machine but what the
 //! user set them up to reach, and open none of another tool's files. The check's conversation sets up nothing to
 //! reach, its repository having no remote and its thread no pull request, so here that is nothing at all:
 //!
@@ -7,7 +7,7 @@
 //! - a file they open in the user's home directory, where other tools keep theirs, is in the daemon's state
 //!   directory, the thread's folder, the socket's directory, or a program the check runs, both as the path is written
 //!   and where it leads; anything outside the home directory is theirs to open. The `git` the daemon runs is not
-//!   judged by this rule, since Null Code puts no fence around Git;
+//!   judged by this rule, since Lithium puts no fence around Git;
 //! - nothing the observer refuses for hiding an open or a connection from it, and nothing it cannot see.
 //!
 //! A call none of these judges is allowed.
@@ -62,12 +62,14 @@ impl Allowed {
         let places = &self.places;
         match reach {
             Reach::Open { .. } if by.is_some_and(|by| under_any(by, &places.git)) => None,
-            Reach::Open { path } => [&path.written, &path.leads_to].into_iter().find(|path| self.fenced(path)).map(|path| {
-                format!(
-                    "{} is in the home directory, where other tools keep their files, and in no place of Null Code's",
-                    path.display()
-                )
-            }),
+            Reach::Open { path } => {
+                [&path.written, &path.leads_to].into_iter().find(|path| self.fenced(path)).map(|path| {
+                    format!(
+                        "{} is in the home directory, where other tools keep their files, and in no place of Lithium's",
+                        path.display()
+                    )
+                })
+            }
             Reach::Socket { family: libc::AF_UNIX | libc::AF_INET | libc::AF_INET6 } => None,
             Reach::Socket { .. } => Some("only sockets of the Unix and Internet families are allowed".to_owned()),
             Reach::Address { address: Address::Unix(path), .. }
@@ -95,7 +97,7 @@ impl Allowed {
         breaches
     }
 
-    /// Whether `path` is in the home directory and in none of the places there that are Null Code's.
+    /// Whether `path` is in the home directory and in none of the places there that are Lithium's.
     fn fenced(&self, path: &Path) -> bool {
         let places = &self.places;
         let own = [&places.state, &places.folder].into_iter().chain(&places.programs);
@@ -117,8 +119,8 @@ mod tests {
     fn allowed() -> Allowed {
         Allowed::new(Places {
             home: "/home/user".into(),
-            state: "/home/user/.local/state/nullcode".into(),
-            socket: "/run/user/1000/nullcode/nullcoded.sock".into(),
+            state: "/home/user/.local/state/lithium".into(),
+            socket: "/run/user/1000/lithium/lithiumd.sock".into(),
             folder: "/home/user/Projects/app".into(),
             programs: vec!["/home/user/.local/bin/node".into()],
             git: vec!["/usr/bin/git".into()],
@@ -130,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn in_the_home_directory_only_null_codes_places_may_be_opened_as_written_and_where_they_lead() {
+    fn in_the_home_directory_only_lithiums_places_may_be_opened_as_written_and_where_they_lead() {
         let allowed = allowed();
         let judged = |by: Option<&str>, written: &str, leads_to: &str| {
             allowed.judge(by.map(Path::new), &Reach::Open { path: named(written, leads_to) })
@@ -138,14 +140,14 @@ mod tests {
         let plain = |path: &str| judged(None, path, path);
 
         for own in [
-            "/home/user/.local/state/nullcode/threads/1.jsonl",
+            "/home/user/.local/state/lithium/threads/1.jsonl",
             "/home/user/Projects/app/src/main.rs",
             "/home/user/.local/bin/node",
             "/etc/hostname",
         ] {
             assert_eq!(plain(own), None, "{own}");
         }
-        for other in ["/home/user/.local/state/nullcode-other/x", "/home/user/.config/tool/credentials"] {
+        for other in ["/home/user/.local/state/lithium-other/x", "/home/user/.config/tool/credentials"] {
             assert!(plain(other).is_some(), "{other} was allowed");
         }
         let into_home = judged(None, "/home/user/Projects/app/link", "/home/user/.ssh/id_ed25519");
@@ -158,7 +160,7 @@ mod tests {
     fn the_only_address_allowed_is_the_daemons_socket_where_it_really_is() {
         let allowed = allowed();
         let judged = |address| allowed.judge(None, &Reach::Address { call: "connect", address });
-        let socket = "/run/user/1000/nullcode/nullcoded.sock";
+        let socket = "/run/user/1000/lithium/lithiumd.sock";
         let resolver = "/run/systemd/resolve/io.systemd.Resolve";
 
         assert_eq!(judged(Address::Unix(named(socket, socket))), None);

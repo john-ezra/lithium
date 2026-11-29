@@ -4,7 +4,7 @@
 
 use super::noise::{self, PublicKey, read_frame, read_handshake, remote, write_handshake};
 use super::{Machines, files, lock, said};
-use nullcode_protocol::machines::{HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, MachinesAnswer, QUIET_FOR, SILENT_FOR};
+use lithium_protocol::machines::{HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, MachinesAnswer, QUIET_FOR, SILENT_FOR};
 use std::io;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -38,7 +38,7 @@ impl Machines {
         let reaches = files::read_reaches(&self.directory).map_err(|error| refused(said(error)))?;
         let Some(reach) = reaches.into_iter().find(|reach| reach.name == name) else {
             return Err(refused(format!(
-                "this machine reaches no machine named {name}: pair with it first, with nullcode pair"
+                "this machine reaches no machine named {name}: pair with it first, with lithium pair"
             )));
         };
         let own = self.key().map_err(refused)?;
@@ -55,7 +55,7 @@ impl Machines {
                 let second = read_frame(&mut stream, HANDSHAKE_FRAME).await.map_err(|error| match error.kind() {
                     io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => Failed::Refused(format!(
                         "{name} does not allow this machine, or another machine answers at {address}: pair again, \
-                         with nullcode pair"
+                         with lithium pair"
                     )),
                     _ => failed(error),
                 })?;
@@ -102,7 +102,7 @@ impl Machines {
         let carrying = tokio::spawn(async move {
             match carry(channel, reader, writer).await {
                 Err(error) if !matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => {
-                    eprintln!("nullcoded: a link from another machine failed: {error}");
+                    eprintln!("lithiumd: a link from another machine failed: {error}");
                 }
                 _ => {}
             }

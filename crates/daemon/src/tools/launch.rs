@@ -7,7 +7,7 @@ use super::arguments::{interaction_mode, invalid, number, object, one_of, runtim
 use super::mcp::{Access, Calling, Failure, Tool};
 use crate::daemon::{Launch, Unlaunched};
 use crate::delegation::{self, mode_name};
-use nullcode_protocol::{NewWorktree, Options, ProjectId, RuntimeMode, Selection};
+use lithium_protocol::{NewWorktree, Options, ProjectId, RuntimeMode, Selection};
 use serde_json::{Map, Value, json};
 
 /// The longest first message an agent may give, and key it may name a launch by, in characters.
@@ -87,7 +87,7 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let agent = text(&model, "instanceId", usize::MAX)?.unwrap_or_else(|| caller_agent.clone());
         if !caller.daemon.agents().contains(&agent) {
             let told = caller.daemon.told_agents(&caller_agent).join(", ");
-            return Err(invalid(format!("Null Code has no agent named \"{agent}\"; it has {told}.")));
+            return Err(invalid(format!("Lithium has no agent named \"{agent}\"; it has {told}.")));
         }
         let mode = runtime_mode(&arguments)?.unwrap_or(held.mode);
         let plan = interaction_mode(&arguments)?.unwrap_or(held.plan);
@@ -101,7 +101,7 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let selection = caller.daemon.chooses(&agent).then_some(Selection { model, mode, plan, options });
         let unnamed = |error: std::io::Error| Failure {
             code: "internal_error",
-            message: format!("Null Code could not name the launch: {error}"),
+            message: format!("Lithium could not name the launch: {error}"),
         };
         let named = caller.daemon.tools().launch(caller.thread, key).map_err(unnamed)?;
         let launch = Launch {
@@ -118,11 +118,11 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
             }
             Unlaunched::Unkept(thread, why) => Failure {
                 code: "internal_error",
-                message: format!("Null Code started thread {} but could not keep its message: {why}", thread.id().0),
+                message: format!("Lithium started thread {} but could not keep its message: {why}", thread.id().0),
             },
         })?;
         let gone = || Failure { code: "thread_not_found", message: format!("Thread {} is gone.", thread.id().0) };
-        let opened = |snapshot: &nullcode_protocol::Thread| {
+        let opened = |snapshot: &lithium_protocol::Thread| {
             let waiting = snapshot.waiting.iter().find(|waiting| waiting.send_id == Some(named.message));
             let item = || snapshot.items.iter().find(|item| item.send_id == Some(named.message));
             let id = waiting.map(|waiting| waiting.id).or_else(|| item().map(|item| item.id))?;

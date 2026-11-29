@@ -10,10 +10,10 @@
 //!
 //! The directory must be on a disk: the kernel counts no writes for a file in memory, such as on tmpfs.
 
-use nullcode_protocol::{
+use lithium_protocol::{
     Attachment, ClientMessage, DaemonMessage, Hello, ItemKind, SendId, Thread, ThreadEvent, decode, encode,
 };
-use nullcoded::{Agent, Agents, Git, LocalSocket, Start, Store, Terminals, TestAgent, Turn, TurnFuture, serve};
+use lithiumd::{Agent, Agents, Git, LocalSocket, Start, Store, Terminals, TestAgent, Turn, TurnFuture, serve};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -30,7 +30,7 @@ fn main() -> ExitCode {
         eprintln!("measure: name a directory on a disk to keep the measured state in, as in: measure target");
         return ExitCode::FAILURE;
     };
-    let root = parent.join(format!("nullcode-measure-{}", std::process::id()));
+    let root = parent.join(format!("lithium-measure-{}", std::process::id()));
     println!("Bytes written to disk are {}.\n", counter::DESCRIPTION);
     let loads = [
         Load {
@@ -116,7 +116,7 @@ impl Measurement {
 
 /// Measures `turns` turns of a thread on the agent registered in `agents` as `agent`.
 fn measure(directory: &Path, agents: Agents, agent: &str, turns: usize) -> std::io::Result<Measurement> {
-    let socket_path = std::env::temp_dir().join(format!("nullcode-measure-{}.sock", std::process::id()));
+    let socket_path = std::env::temp_dir().join(format!("lithium-measure-{}.sock", std::process::id()));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build()?;
     let before = counter::bytes_written()?;
     let store = Store::open(directory)?;

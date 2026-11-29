@@ -9,7 +9,7 @@
 use crate::git::Git;
 use crate::store::{Worktree, replace};
 use crate::thread::{ListChange, Listing};
-use nullcode_protocol::{Defaults, Project, ProjectId};
+use lithium_protocol::{Defaults, Project, ProjectId};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ impl Projects {
                 let held: Held = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
                 if held.version != VERSION {
                     let why =
-                        format!("it is of version {}, and this nullcoded reads only version {VERSION}", held.version);
+                        format!("it is of version {}, and this lithiumd reads only version {VERSION}", held.version);
                     return Err(unreadable(why));
                 }
                 held

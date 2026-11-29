@@ -10,7 +10,7 @@ use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
-use nullcode_protocol::{ItemId, ItemKind, Thread, ThreadId};
+use lithium_protocol::{ItemId, ItemKind, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -95,10 +95,10 @@ impl Rewind {
     /// daemon's word of ended tasks, nor a child thread's task from its parent.
     pub fn messages(thread: &Thread) -> Vec<(ItemId, String)> {
         let task = thread.delegated_from.as_ref().and_then(|_| thread.items.first()).map(|first| first.id);
-        let users = |item: &&nullcode_protocol::Item| {
+        let users = |item: &&lithium_protocol::Item| {
             item.kind == ItemKind::UserMessage && Some(item.id) != task && thread.woken_by(item.id).next().is_none()
         };
-        let opened = |item: &&nullcode_protocol::Item| thread.turns.contains(&item.id);
+        let opened = |item: &&lithium_protocol::Item| thread.turns.contains(&item.id);
         thread.items.iter().filter(users).filter(opened).map(|item| (item.id, item.text.clone())).collect()
     }
 
@@ -208,7 +208,7 @@ mod tests {
     use super::*;
     use crate::link::Reconnected;
     use crate::testing::*;
-    use nullcode_protocol::{ClientMessage, DaemonMessage, Item, ItemState, ThreadEvent};
+    use lithium_protocol::{ClientMessage, DaemonMessage, Item, ItemState, ThreadEvent};
 
     /// [`earlier`] with a second exchange after the first, its message the item 2.
     fn two_turns() -> Thread {

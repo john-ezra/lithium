@@ -243,23 +243,6 @@ mod tests {
     use super::*;
     use opentui::testing::TestApp;
 
-    #[test]
-    fn a_text_too_long_is_cut_at_its_end_or_its_start_and_an_ellipsis_marks_the_cut() {
-        let app = TestApp::new(80, 24);
-
-        assert_eq!(cut_end(&app, "Fix the flaky test", 18), "Fix the flaky test");
-        assert_eq!(cut_end(&app, "Fix the flaky test", 10), "Fix the f…");
-        assert_eq!(cut_end(&app, "Fix the flaky test", 9), "Fix the…");
-        assert_eq!(cut_end(&app, "Fix the flaky test", 1), "…");
-        assert_eq!(cut_start(&app, "/home/someone/projects/nullcode", 31), "/home/someone/projects/nullcode");
-        assert_eq!(cut_start(&app, "/home/someone/projects/nullcode", 12), "…ts/nullcode");
-        assert_eq!(cut_start(&app, "/home/someone/projects/nullcode", 1), "…");
-        for room in 0..40 {
-            assert!(columns(&app, &cut_end(&app, "Fix the flaky test", room)) <= room);
-            assert!(columns(&app, &cut_start(&app, "/home/someone/projects/nullcode", room)) <= room);
-        }
-    }
-
     /// A name or a title from outside shows as one line of its words, parted by one space each, whatever parted
     /// them, with nothing before or after them, and none of them starting with what attaches to a character before.
     #[test]

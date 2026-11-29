@@ -3,15 +3,15 @@
 //! threads whose messages match, each by the best of its messages, ranked the same way, leaving out those already
 //! found by title. A thread an agent delegated a task to has no row of its own, and is not searched.
 //!
-//! Titles, branches, and projects match as [`nullcode_protocol::matching`] says. Where T3 Code lifts a thread the user
-//! has used lately or opened often, Null Code, which records no times of a thread's messages and no opens, takes the
+//! Titles, branches, and projects match as [`lithium_protocol::matching`] says. Where T3 Code lifts a thread the user
+//! has used lately or opened often, Lithium, which records no times of a thread's messages and no opens, takes the
 //! newer thread.
 
-use nullcode_protocol::matching::{
+use lithium_protocol::matching::{
     Field, MID_WORD, ThreadMatch, alphanumeric, cjk, find, fold_search_query, is_exact, marked, match_class, merged,
     own_boundary, places, score_thread, symbol, unwrap_query, word_start,
 };
-use nullcode_protocol::{
+use lithium_protocol::{
     FoundMessage, FoundThread, Head, ItemId, ItemKind, ItemState, Thread as Snapshot, ThreadId, folded,
 };
 use std::cmp::Ordering;
@@ -514,7 +514,7 @@ fn find_for(snippet: &str, query: &str, matcher: &Matcher) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nullcode_protocol::{DelegatedFrom, HintField, Item, Marked, ProjectId};
+    use lithium_protocol::{DelegatedFrom, HintField, Item, Marked, ProjectId};
 
     fn thread(id: u64, branch: Option<&str>, messages: &[(ItemKind, &str)]) -> Snapshot {
         let mut thread = Snapshot::new(ThreadId(id), "test", "/somewhere");
@@ -556,7 +556,7 @@ mod tests {
         ];
         let mut searching = Searching::new("sidebar");
         for thread in threads.iter().rev() {
-            searching.read(thread, Some("nullcode"));
+            searching.read(thread, Some("lithium"));
         }
         let found = searching.found();
 

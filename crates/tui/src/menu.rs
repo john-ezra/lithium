@@ -5,7 +5,7 @@
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::Hint;
-use nullcode_protocol::{ClientMessage, Command, CommandList, FileEntry, Skill};
+use lithium_protocol::{ClientMessage, Command, CommandList, FileEntry, Skill};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;

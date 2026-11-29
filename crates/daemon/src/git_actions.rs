@@ -12,7 +12,7 @@ use crate::head::Heads;
 use crate::sync::Syncing;
 use crate::thread::Thread;
 use crate::writer::{Asked, Writer};
-use nullcode_protocol::{
+use lithium_protocol::{
     GitAct, GitAction, GitDone, GitStatus, ItemKind, LinkSource, PullRequestLink, PullRequestState, Thread as Snapshot,
 };
 use prompts::{CommitAsked, PrAsked, Style};
@@ -614,7 +614,7 @@ fn harness(agent: &str) -> &'static str {
         "claude" => "Claude",
         "codex" => "Codex",
         "antigravity" => "Antigravity",
-        _ => "Null Code",
+        _ => "Lithium",
     }
 }
 
@@ -626,7 +626,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store};
     use crate::test_agent::TestAgent;
-    use nullcode_protocol::SendId;
+    use lithium_protocol::SendId;
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
@@ -709,10 +709,10 @@ mod tests {
         let thread = Arc::new(Thread::start(stored, store.clone(), agent, list, Account::new(false)));
         let heads = Heads::follow(&thread, git_runs.clone());
         let unlisted = Arc::new(|| -> crate::agent::ListFuture {
-            Box::pin(async { nullcode_protocol::ModelList::Unavailable { reason: String::new() } })
+            Box::pin(async { lithium_protocol::ModelList::Unavailable { reason: String::new() } })
         });
         let writer = Writer::new(
-            nullcode_protocol::Writer::default(),
+            lithium_protocol::Writer::default(),
             "Codex".to_owned(),
             Some(crate::writer::codex(&git_runs, crate::accounts::Launching::default())),
             unlisted,

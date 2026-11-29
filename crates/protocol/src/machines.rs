@@ -1,4 +1,4 @@
-//! The machines protocol: what `nullcode pair` says to its own daemon, apart from the thread protocol and with a
+//! The machines protocol: what `lithium pair` says to its own daemon, apart from the thread protocol and with a
 //! version of its own, [`MACHINES_VERSION`], so that pairing leaves the thread protocol's version as it is.
 //!
 //! A local connection begins as every one does, with the daemon's [`Hello`](crate::Hello). The client's first line
@@ -161,10 +161,10 @@ pub fn name_fault(name: &str) -> Option<&'static str> {
 }
 
 /// What is hashed with a pairing code's bytes to make the handshake's pre-shared key.
-pub const CODE_LABEL: &str = "nullcode pairing code v1";
+pub const CODE_LABEL: &str = "lithium pairing code v1";
 
 /// What the Noise prologue begins with, before the connection's first byte.
-pub const PROLOGUE: &str = "nullcode link";
+pub const PROLOGUE: &str = "lithium link";
 
 /// The first byte of a pairing: format version 1, kind 1.
 pub const PAIRING: u8 = 0x11;

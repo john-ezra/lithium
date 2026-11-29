@@ -8,7 +8,7 @@ use crate::naming::{Said, TitledFrom, Titling};
 use crate::settle;
 use crate::store::{Journal, Settling, Store, StoredThread, Unrecorded};
 use crate::watch::{self, WatchRead};
-use nullcode_protocol::{
+use lithium_protocol::{
     Answer, Attachment, CommandList, Context, DelegatedFrom, Head, Input, IssueLink, Item, ItemId, ItemKind, ItemState,
     Limits, Organize, Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered,
     Reply, Retitled, RuntimeMode, Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot,
@@ -48,7 +48,7 @@ pub(crate) enum ListChange {
     NewThreads(RuntimeMode, Option<String>),
     /// An account added, changed, or removed, or whose limits its provider told of.
     Accounts,
-    /// Who now writes the text Null Code has written for the user.
+    /// Who now writes the text Lithium has written for the user.
     Writer(Writer),
 }
 
@@ -311,7 +311,7 @@ impl Thread {
         let link = PullRequestLink { linked: Some(crate::projects::now()), ..link };
         match Record::publish_locked(&mut state, ThreadEvent::PullRequestLinked { link }) {
             true => Ok(false),
-            false => Err("Null Code is stopping, so the link was not kept."),
+            false => Err("Lithium is stopping, so the link was not kept."),
         }
     }
 
@@ -326,7 +326,7 @@ impl Thread {
             ThreadEvent::PullRequestUnlinked { host: host.to_owned(), repository: repository.to_owned(), number };
         match Record::publish_locked(&mut state, unlinked) {
             true => Ok(true),
-            false => Err("Null Code is stopping, so the link was not taken away."),
+            false => Err("Lithium is stopping, so the link was not taken away."),
         }
     }
 
@@ -423,7 +423,7 @@ impl Thread {
         let kept = (linked || Record::publish_locked(&mut state, ThreadEvent::PullRequestLinked { link }))
             && snapshot.is_none_or(|snapshot| Record::publish_locked(&mut state, synced(snapshot)))
             && Record::publish_locked(&mut state, watched);
-        kept.then_some(()).ok_or("Null Code is stopping, so the watch was not kept.")
+        kept.then_some(()).ok_or("Lithium is stopping, so the watch was not kept.")
     }
 
     /// Makes `change` to the watch of the linked pull request `number` of `repository` on `host`, if one is on, and
@@ -447,7 +447,7 @@ impl Thread {
         let watched = ThreadEvent::PullRequestWatched { host, repository, number, watch: Box::new(changed) };
         match Record::publish_locked(&mut state, watched) {
             true => Ok(true),
-            false => Err("Null Code is stopping, so the change to the watch was not kept."),
+            false => Err("Lithium is stopping, so the change to the watch was not kept."),
         }
     }
 
@@ -1914,7 +1914,7 @@ mod tests {
     use crate::agent::TurnFuture;
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store, Worktree};
-    use nullcode_protocol::{Limit, Setting, ThreadState, Used, Window};
+    use lithium_protocol::{Limit, Setting, ThreadState, Used, Window};
 
     /// A listing no one follows.
     fn unlisted() -> Listing {
@@ -2272,7 +2272,7 @@ mod tests {
                             unattended: false,
                         };
                         let mut file = std::fs::OpenOptions::new().append(true).open(directory.thread_file(1)).unwrap();
-                        std::io::Write::write_all(&mut file, &nullcode_protocol::encode(&waiting)).unwrap();
+                        std::io::Write::write_all(&mut file, &lithium_protocol::encode(&waiting)).unwrap();
                         (Ok(true), false)
                     }
                 }
@@ -2713,7 +2713,7 @@ mod tests {
             Box::pin(async move {
                 let _request = turn.ask("Bash ls", None, None, Takes::default()).await;
                 let choice =
-                    |label: &str| nullcode_protocol::Choice { label: label.to_owned(), description: String::new() };
+                    |label: &str| lithium_protocol::Choice { label: label.to_owned(), description: String::new() };
                 let question = Question {
                     header: "Library".to_owned(),
                     text: "Which library?".to_owned(),
@@ -3086,7 +3086,7 @@ mod tests {
     // Closing the store waits for its writes, which need a thread of their own.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_handed_over_as_the_daemon_stopped_is_never_given_again_and_says_so() {
-        let made = Worktree { path: "/".to_owned(), branch: "nullcode-1".to_owned(), repository: "/.git".to_owned() };
+        let made = Worktree { path: "/".to_owned(), branch: "lithium-1".to_owned(), repository: "/.git".to_owned() };
         let started_at = Some("0123456789abcdef0123456789abcdef01234567".to_owned());
         for origin in [Origin::default(), Origin { worktree: Some(made), started_at, project: None }] {
             let worktree = origin.worktree.as_ref();

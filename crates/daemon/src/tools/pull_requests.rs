@@ -878,7 +878,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
-    use nullcode_protocol::{LinkSource, PullRequestLink, PullRequestSnapshot, PullRequestState, SendId};
+    use lithium_protocol::{LinkSource, PullRequestLink, PullRequestSnapshot, PullRequestState, SendId};
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;

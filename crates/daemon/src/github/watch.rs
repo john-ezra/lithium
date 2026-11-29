@@ -6,7 +6,7 @@
 use super::pulls::{CHECK_FIELDS, Check, checks};
 use super::{Revalidated, Target, graphql, revalidate};
 use crate::git::Git;
-use nullcode_protocol::{PullRequestSnapshot, PullRequestState};
+use lithium_protocol::{PullRequestSnapshot, PullRequestState};
 use serde_json::{Value, json};
 use std::path::Path;
 

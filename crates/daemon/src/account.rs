@@ -7,7 +7,7 @@
 
 use crate::accounts::Launching;
 use crate::thread::{ListChange, Listing, Record};
-use nullcode_protocol::{Heard, Limit, Limits};
+use lithium_protocol::{Heard, Limit, Limits};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 

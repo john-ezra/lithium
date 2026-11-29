@@ -25,7 +25,7 @@ mod shell;
 pub(crate) use shell::Shell;
 
 use crate::child::group::Groups;
-use nullcode_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSize, ThreadId};
+use lithium_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSize, ThreadId};
 use pty::{Ready, Wake};
 use screen::Screen;
 use std::ffi::OsString;
@@ -149,14 +149,14 @@ impl Terminals {
         tokio::spawn(async move {
             if !shell.session_ended_when(asked).await {
                 eprintln!(
-                    "nullcoded: a process in a terminal's session outlived being killed, and may still be running"
+                    "lithiumd: a process in a terminal's session outlived being killed, and may still be running"
                 );
             }
             ending.close();
         });
         let relaying = shared.clone();
         let relayed = std::thread::Builder::new()
-            .name("nullcoded-terminal".to_owned())
+            .name("lithiumd-terminal".to_owned())
             .spawn(move || relay(&relaying, pty.master, &wake, told, wait));
         if let Err(error) = relayed {
             shared.lock().ends = None;
@@ -452,7 +452,7 @@ fn relay(
         let ready = match wait(open.then_some(&master), writing, wake) {
             Ok(ready) => ready,
             Err(error) => {
-                eprintln!("nullcoded: a terminal could not be waited on, so it was ended: {error}");
+                eprintln!("lithiumd: a terminal could not be waited on, so it was ended: {error}");
                 let mut state = shared.lock();
                 state.ends = None;
                 drop(shared.closed.wait_while(state, |state| matches!(state.stage, Stage::Running(_))));
@@ -525,7 +525,7 @@ fn read(shared: &Shared, mut master: &File, buffer: &mut [u8]) -> Taken {
             // A terminal whose every holder has closed it reads so.
             Err(error) if error.raw_os_error() == Some(libc::EIO) => closed = true,
             Err(error) => {
-                eprintln!("nullcoded: a terminal could not be read, so its output stops here: {error}");
+                eprintln!("lithiumd: a terminal could not be read, so its output stops here: {error}");
                 closed = true;
             }
         }
@@ -563,7 +563,7 @@ fn write(typed: &mut Vec<u8>, mut master: &File) {
 /// Gives the terminal `size`, and tells the followers, from whom the output that follows is drawn at it.
 fn resize(live: &mut Live, master: &File, size: TerminalSize) {
     if let Err(error) = pty::set_size(master, size) {
-        eprintln!("nullcoded: a terminal could not be resized: {error}");
+        eprintln!("lithiumd: a terminal could not be resized: {error}");
         return;
     }
     live.screen.resize(size);

@@ -3,7 +3,7 @@
 //! one's. A thread's or a project's number names it only within one daemon's state, so the interface names each by
 //! its machine as well.
 
-use nullcode_protocol::{ProjectId, ThreadId};
+use lithium_protocol::{ProjectId, ThreadId};
 use std::rc::Rc;
 
 /// A machine the interface links to, by its place among [`Machines`]: this machine's own first, then each machine it

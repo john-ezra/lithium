@@ -7,7 +7,7 @@ use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
 use crate::delegation::within;
 use crate::schedules::{self, Asked, Trigger, time};
 use crate::thread::Thread;
-use nullcode_protocol::{ProjectId, RunStatus, RuntimeMode, Schedule, ScheduleId, ScheduledTask, ThreadId, ThreadMode};
+use lithium_protocol::{ProjectId, RunStatus, RuntimeMode, Schedule, ScheduleId, ScheduledTask, ThreadId, ThreadMode};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 

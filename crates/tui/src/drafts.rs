@@ -2,12 +2,12 @@
 //! when the interface starts again, as T3 Code keeps its composer's drafts in the browser's own storage, written once
 //! typing pauses for 300 milliseconds, as T3 Code writes them.
 //!
-//! A draft is kept in `drafts` in Null Code's state directory on the machine the interface runs on, whichever machine
+//! A draft is kept in `drafts` in Lithium's state directory on the machine the interface runs on, whichever machine
 //! the thread's daemon runs on, in a file of its own named by the identifier of the start that made its thread, which
 //! no other thread of any daemon's state carries. The folder and each file are the user's alone. A draft is written
 //! nowhere else and never logged. A thread kept before starts carried identifiers keeps no draft across a restart.
 
-use nullcode_protocol::SendId;
+use lithium_protocol::SendId;
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

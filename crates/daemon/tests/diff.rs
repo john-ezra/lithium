@@ -6,12 +6,12 @@ mod client;
 mod repository;
 
 use client::{Client, Run, SocketPath, start_daemon};
-use nullcode_protocol::encode;
-use nullcode_protocol::{
+use lithium_protocol::encode;
+use lithium_protocol::{
     Change, ClientMessage, Contents, Cut, DaemonMessage, Diff, FileDiff, Lines, NewWorktree, SendId, Since, Thread,
     ThreadId,
 };
-use nullcoded::{Agent, Agents, Start, Turn, TurnFuture};
+use lithiumd::{Agent, Agents, Start, Turn, TurnFuture};
 use repository::{empty_repository, folder_beside, git, repository, text};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;

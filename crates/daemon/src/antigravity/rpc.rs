@@ -1,5 +1,5 @@
-//! JSON-RPC 2.0 as the Agent Client Protocol carries it, one message to a line: the calls Null Code makes and the
-//! answers that match them, and the requests and notifications the agent sends. The messages Null Code writes are
+//! JSON-RPC 2.0 as the Agent Client Protocol carries it, one message to a line: the calls Lithium makes and the
+//! answers that match them, and the requests and notifications the agent sends. The messages Lithium writes are
 //! the protocol's own types; what it reads is read only as far as telling one kind of message from another, so that
 //! a message of any shape still reaches whoever reads its parameters.
 
@@ -10,7 +10,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use std::collections::HashSet;
 
-/// The calls Null Code has made to one agent process, numbered from 0. Null Code never stops waiting for a call's
+/// The calls Lithium has made to one agent process, numbered from 0. Lithium never stops waiting for a call's
 /// answer while the process lives: a turn either has its answer or ends the process, and a new process numbers its
 /// calls afresh, so an answer to a call no longer awaited cannot be told from one to no call at all.
 #[derive(Default)]
@@ -20,7 +20,7 @@ pub(crate) struct Calls {
     waiting: HashSet<i64>,
 }
 
-/// A line the agent wrote, as far as Null Code tells it apart.
+/// A line the agent wrote, as far as Lithium tells it apart.
 #[derive(Debug)]
 pub(crate) enum Incoming {
     /// The answer to the call `id`: its result, or why the agent refused it.
@@ -28,9 +28,9 @@ pub(crate) enum Incoming {
         id: i64,
         outcome: Result<Box<RawValue>, Refusal>,
     },
-    /// An answer that matches no call Null Code awaits: one it never made, or one already answered.
+    /// An answer that matches no call Lithium awaits: one it never made, or one already answered.
     Stray,
-    /// The agent asks something of Null Code, which must answer it, by its `id` as the agent wrote it.
+    /// The agent asks something of Lithium, which must answer it, by its `id` as the agent wrote it.
     Request {
         id: RequestId,
         method: String,
@@ -85,7 +85,7 @@ impl Calls {
 fn refusal(error: &RawValue) -> Refusal {
     match serde_json::from_str::<Error>(error.get()) {
         Ok(error) => Refusal { code: error.code, message: error.message },
-        Err(_) => Refusal { code: ErrorCode::Other(0), message: "an error Null Code cannot read".to_owned() },
+        Err(_) => Refusal { code: ErrorCode::Other(0), message: "an error Lithium cannot read".to_owned() },
     }
 }
 
@@ -99,7 +99,7 @@ pub(crate) fn reply(id: RequestId, result: impl Serialize) -> Value {
     to_line(&JsonRpcMessage::wrap(Response::<_, Error>::Result { id, result }))
 }
 
-/// The line that answers the agent's request `id` as one for a method Null Code does not serve.
+/// The line that answers the agent's request `id` as one for a method Lithium does not serve.
 pub(crate) fn refuse(id: RequestId) -> Value {
     to_line(&JsonRpcMessage::wrap(Response::<(), Error>::Error { id, error: Error::method_not_found() }))
 }
@@ -127,7 +127,7 @@ mod tests {
         assert_eq!((answered, result.get()), (id, r#"{"stopReason":"end_turn"}"#));
         assert!(matches!(again, Incoming::Stray), "{again:?}");
         assert!(matches!(unknown, Incoming::Stray), "{unknown:?}");
-        assert!(matches!(named, Incoming::Stray), "an id Null Code never issues matched: {named:?}");
+        assert!(matches!(named, Incoming::Stray), "an id Lithium never issues matched: {named:?}");
     }
 
     #[test]
@@ -145,10 +145,10 @@ mod tests {
         assert_eq!(refusal.code, ErrorCode::Other(0));
     }
 
-    /// An agent waits for the answer to every request it makes, so one Null Code does not serve is answered with the
+    /// An agent waits for the answer to every request it makes, so one Lithium does not serve is answered with the
     /// protocol's error for that, by the id the agent gave it.
     #[test]
-    fn a_request_null_code_does_not_serve_is_answered_as_a_method_it_does_not_have() {
+    fn a_request_lithium_does_not_serve_is_answered_as_a_method_it_does_not_have() {
         assert_eq!(
             refuse(RequestId::Str("3".into())),
             json!({"jsonrpc": "2.0", "id": "3", "error": {"code": -32601, "message": "Method not found"}})

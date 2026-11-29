@@ -1,24 +1,24 @@
-//! `nullcode pair`: asks the daemon to pair this machine with another, or to show or forget its pairings, prints
+//! `lithium pair`: asks the daemon to pair this machine with another, or to show or forget its pairings, prints
 //! what came of it, and exits. The daemon alone pairs and keeps the pairings.
 
 use crate::fit::printable_line;
 use crate::link::Link;
-use nullcode_protocol::machines::{MachinesAnswer, MachinesRequest, PairingCode, Side};
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, PairingCode, Side};
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::Path;
 
 pub const SYNOPSIS: &str = "       \
-nullcode pair --allow <name>
-       nullcode pair <name> <ip:port> <code>
-       nullcode pair --list
-       nullcode pair --forget (--reaches | --allowed) <name>";
+lithium pair --allow <name>
+       lithium pair <name> <ip:port> <code>
+       lithium pair --list
+       lithium pair --forget (--reaches | --allowed) <name>";
 
 pub const ABOUT: &str = "\
-nullcode pair --allow prints a code with which one other machine pairs with this one, good once and for five minutes;
-this machine knows that one as <name> from then on, and allows it to reach this one. On the other machine, nullcode
+lithium pair --allow prints a code with which one other machine pairs with this one, good once and for five minutes;
+this machine knows that one as <name> from then on, and allows it to reach this one. On the other machine, lithium
 pair pairs with the daemon at <ip:port> with the code, and knows that machine as <name>. A daemon listens for other
-machines at the addresses NULLCODE_LISTEN names when it starts. --list shows the machines this one reaches and those
+machines at the addresses LITHIUM_LISTEN names when it starts. --list shows the machines this one reaches and those
 it allows, and --forget forgets one.";
 
 /// Reads the arguments after `pair`.
@@ -45,7 +45,7 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
             let code = PairingCode::read(code)?;
             Ok(MachinesRequest::Pair { name: reached.to_owned(), address, code })
         }
-        _ => Err("nullcode pair takes --allow and a name, a name, an address, and a code, --list, or --forget with \
+        _ => Err("lithium pair takes --allow and a name, a name, an address, and a code, --list, or --forget with \
                   --reaches or --allowed and a name"
             .to_owned()),
     }
@@ -60,7 +60,7 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
         (MachinesRequest::Allow { name }, MachinesAnswer::Code { code, seconds, listening }) => {
             let minutes = seconds / 60;
             let listening = if listening.is_empty() {
-                "This daemon listens at no address yet: start it with NULLCODE_LISTEN naming where other machines \
+                "This daemon listens at no address yet: start it with LITHIUM_LISTEN naming where other machines \
                  reach it."
                     .to_owned()
             } else {
@@ -68,7 +68,7 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
                 format!("This daemon listens for other machines at {}.", addresses.join(", "))
             };
             Ok(format!(
-                "A code for {name}, good once and for {minutes} minutes:\n\n    {}\n\nOn {name}, run nullcode pair \
+                "A code for {name}, good once and for {minutes} minutes:\n\n    {}\n\nOn {name}, run lithium pair \
                  with the name it is to know this machine by, an address of this machine's, and the code.\n{listening}",
                 code.written(),
                 name = printable_line(&name),

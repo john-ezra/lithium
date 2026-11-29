@@ -8,7 +8,7 @@ use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::limits;
-use nullcode_protocol::{Account, AccountChange, SignIn};
+use lithium_protocol::{Account, AccountChange, SignIn};
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -441,7 +441,7 @@ impl Accounts {
 mod tests {
     use crate::screen::Start;
     use crate::testing::{settled, starting};
-    use nullcode_protocol::{Account, AccountChange, ClientMessage, DaemonMessage, Limits, SignIn};
+    use lithium_protocol::{Account, AccountChange, ClientMessage, DaemonMessage, Limits, SignIn};
 
     fn account(id: &str, provider: &str, name: &str) -> Account {
         Account {

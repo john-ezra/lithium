@@ -5,7 +5,7 @@
 
 use super::{Git, PRINTED, Purpose, Ran, STATUS_PRINTED};
 use crate::child::group::{Kept, Written};
-use nullcode_protocol::{ChangedFile, GitStatus};
+use lithium_protocol::{ChangedFile, GitStatus};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -315,7 +315,7 @@ impl Git {
         primary.map(str::to_owned)
     }
 
-    /// The repository the folder is a clone of, as [`nullcode_protocol::ProjectRepository`] names it, from the address
+    /// The repository the folder is a clone of, as [`lithium_protocol::ProjectRepository`] names it, from the address
     /// of its primary remote, if it has one that is not a path on this machine.
     pub(crate) async fn repository(&self, folder: &Path) -> Option<String> {
         let remote = self.primary_remote(folder).await?;
@@ -585,7 +585,7 @@ impl Scratch {
         static MADE: AtomicU64 = AtomicU64::new(0);
         loop {
             let made = MADE.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("nullcode-{}-{made}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("lithium-{}-{made}", std::process::id()));
             match std::fs::DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}

@@ -1,4 +1,4 @@
-//! The writer, which w in the list shows in its place: who writes the text Null Code has written for the user, a new
+//! The writer, which w in the list shows in its place: who writes the text Lithium has written for the user, a new
 //! thread's title, a new worktree's branch's name, a commit's message, and a pull request's title and description, as
 //! T3 Code's one setting of its text generation model offers it: the providers that can write, the models the one
 //! chosen lists, and the options its provider offers beside the model chosen. Each choice goes to the daemon as it is
@@ -9,7 +9,7 @@ use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
-use nullcode_protocol::{Account, Model, ModelList, OptionValue, Options, Writer};
+use lithium_protocol::{Account, Model, ModelList, OptionValue, Options, Writer};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -198,7 +198,7 @@ impl WriterPage {
 
     /// The models the agent that writes lists, the id of the one it writes on, which is the model chosen, or else the
     /// one it lists as running on unless told, as T3 Code marks it, and the options listed with that model.
-    fn listing(&self) -> (&[Model], Option<&str>, &[nullcode_protocol::ModelOption]) {
+    fn listing(&self) -> (&[Model], Option<&str>, &[lithium_protocol::ModelOption]) {
         let Some(writer) = &self.writer else { return (&[], None, &[]) };
         match self.models.get(&writer.agent) {
             Some(ModelList::Listed { models, options, default, .. }) => {
@@ -280,7 +280,7 @@ impl WriterPage {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use nullcode_protocol::{ClientMessage, DaemonMessage};
+    use lithium_protocol::{ClientMessage, DaemonMessage};
 
     /// Choosing another provider in the writer has it write at once on what T3 Code has it write on by default, and
     /// asks which models it offers.

@@ -1,6 +1,6 @@
 //! A thread's turns as T3 Code's thread tools tell them, as runs: each opened by an item, the user's message or the
 //! agent's reason for starting one by itself, and named by it, in the order they began, followed by the messages that
-//! wait, each a run queued. What the daemon's tools and `nullcode thread` say of a thread is read from here, so that
+//! wait, each a run queued. What the daemon's tools and `lithium thread` say of a thread is read from here, so that
 //! both say the same.
 //!
 //! A message the user sends into a running turn joins that turn as a message of its own, and runs are told from the

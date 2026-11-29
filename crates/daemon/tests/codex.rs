@@ -1,16 +1,16 @@
 //! Codex's agent, driven over the daemon's real socket. Recorded sessions replay through stand-ins for the
-//! app-server, and a small shell script stands in for an app-server process that stops, or writes what Null Code does
+//! app-server, and a small shell script stands in for an app-server process that stops, or writes what Lithium does
 //! not expect.
 
 mod client;
 
 use ItemKind::{AssistantText, Failure, Interruption, Notice, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, supervised, temp_folder};
-use nullcode_protocol::{
+use lithium_protocol::{
     Answer, Attachment, ClientMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Model, OptionValue, Request,
     RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread, Used, Window,
 };
-use nullcoded::{Adapter, Agents, Codex};
+use lithiumd::{Adapter, Agents, Codex};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -67,7 +67,7 @@ fn handshake(conversation: Option<&str>) -> [Value; 4] {
         json!({
             "id": 0, "method": "initialize",
             "params": {
-                "clientInfo": {"name": "nullcode", "version": env!("CARGO_PKG_VERSION")},
+                "clientInfo": {"name": "lithium", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"experimentalApi": true}
             }
         }),
@@ -122,9 +122,9 @@ struct Exchange {
     written: Vec<String>,
 }
 
-/// A session recorded at the level of the app-server's lines, in T3 Code's format, which Null Code's own recordings
-/// share: for each app-server process, each line its client sent that Null Code also sends, and what the app-server
-/// wrote after it. A client that did not ask who is signed in to Codex, as Null Code asks first, is taken to have
+/// A session recorded at the level of the app-server's lines, in T3 Code's format, which Lithium's own recordings
+/// share: for each app-server process, each line its client sent that Lithium also sends, and what the app-server
+/// wrote after it. A client that did not ask who is signed in to Codex, as Lithium asks first, is taken to have
 /// asked, and Codex to have answered as it does for an API key.
 struct Recording {
     processes: Vec<Vec<Exchange>>,
@@ -138,7 +138,7 @@ struct TranscriptLine<'a> {
     frame: Option<&'a RawValue>,
 }
 
-/// The requests T3 Code's client sends that Null Code does not: it reads Codex's settings, names its threads, and
+/// The requests T3 Code's client sends that Lithium does not: it reads Codex's settings, names its threads, and
 /// ends the terminals a turn left running. Each is passed over, with Codex's answer to it.
 const T3_CODE_ONLY: &[&str] = &["config/read", "thread/name/set", "thread/backgroundTerminals/terminate"];
 
@@ -598,7 +598,7 @@ fn greeted(resumes: bool) -> Vec<Exchange> {
     vec![
         exchange(
             json!({"id": 0, "method": "initialize"}),
-            [json!({"id": 0, "result": {"userAgent": "nullcode/0.999.0 (stand-in)"}})],
+            [json!({"id": 0, "result": {"userAgent": "lithium/0.999.0 (stand-in)"}})],
         ),
         exchange(json!({"method": "initialized"}), []),
         exchange(json!({"id": 1, "method": "account/read"}), [json!({"id": 1, "result": signed_in()})]),
@@ -884,14 +884,14 @@ async fn a_request_open_when_the_user_interrupts_is_declined_after_the_interrupt
     );
 }
 
-/// A request Null Code cannot put to the user is refused in JSON-RPC's own terms, and the turn goes on.
+/// A request Lithium cannot put to the user is refused in JSON-RPC's own terms, and the turn goes on.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_null_code_does_not_answer_is_refused_and_the_turn_goes_on() {
+async fn a_request_lithium_does_not_answer_is_refused_and_the_turn_goes_on() {
     let question = json!({
         "id": 0, "method": "item/tool/requestUserInput",
         "params": {"threadId": "conversation", "turnId": "turn", "itemId": "ask", "questions": []}
     });
-    let refused = json!({"id": 0, "error": {"code": -32601, "message": "Null Code does not answer this request."}});
+    let refused = json!({"id": 0, "error": {"code": -32601, "message": "Lithium does not answer this request."}});
     let exchanges = vec![
         exchange(json!({"id": 3, "method": "turn/start"}), [turn_started(3, "turn"), question]),
         exchange(refused.clone(), reply("turn", "I will assume yes.")),
@@ -908,8 +908,8 @@ fn tool_server_asks(id: i64, form: Value) -> Value {
     json!({
         "id": id, "method": "mcpServer/elicitation/request",
         "params": {
-            "threadId": "conversation", "turnId": "turn", "serverName": "nullcode", "mode": "form",
-            "message": "Allow the nullcode MCP server to run tool \"task_status\"?", "requestedSchema": form
+            "threadId": "conversation", "turnId": "turn", "serverName": "lithium", "mode": "form",
+            "message": "Allow the lithium MCP server to run tool \"task_status\"?", "requestedSchema": form
         }
     })
 }
@@ -993,8 +993,8 @@ async fn a_tool_servers_request_the_user_allows_is_answered_with_its_form_filled
 
     let (thread, given) = answering(exchanges, &["Check the task"], Some(Answer::Allow)).await;
 
-    let detail = "server: nullcode\nmessage: Allow the nullcode MCP server to run tool \"task_status\"?";
-    assert_eq!(request_shown(&thread), ("Allow the nullcode MCP server to run tool \"task_status\"?", detail));
+    let detail = "server: lithium\nmessage: Allow the lithium MCP server to run tool \"task_status\"?";
+    assert_eq!(request_shown(&thread), ("Allow the lithium MCP server to run tool \"task_status\"?", detail));
     assert_eq!(given[1..], [accepted]);
 }
 
@@ -1217,12 +1217,12 @@ async fn what_codex_writes_of_another_conversation_is_not_this_turns() {
 }
 
 /// A request that is not of a turn, such as Codex asking for its sign-in to be refreshed, is dealt with as it comes,
-/// even before Codex has named the turn: Null Code does not answer it, so it is refused at once, and Codex does not
-/// wait on Null Code while Null Code waits on Codex.
+/// even before Codex has named the turn: Lithium does not answer it, so it is refused at once, and Codex does not
+/// wait on Lithium while Lithium waits on Codex.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_of_no_turn_made_before_the_turn_is_named_is_refused_at_once() {
     let refresh = json!({"id": 9, "method": "account/chatgptAuthTokens/refresh", "params": {"reason": "unauthorized"}});
-    let refused = json!({"id": 9, "error": {"code": -32601, "message": "Null Code does not answer this request."}});
+    let refused = json!({"id": 9, "error": {"code": -32601, "message": "Lithium does not answer this request."}});
     let exchanges = vec![
         exchange(json!({"id": 3, "method": "turn/start"}), [refresh]),
         exchange(refused.clone(), [turn_started(3, "turn")].into_iter().chain(reply("turn", "Done."))),
@@ -1251,7 +1251,7 @@ async fn a_request_made_before_codex_refuses_the_message_is_declined() {
 }
 
 /// Codex's request `request`, made as its request 0 in a turn after it wrote `before`, and answered with `answered`,
-/// which the user's `answer` sends, or which Null Code sends by itself when it does not put the request to the user.
+/// which the user's `answer` sends, or which Lithium sends by itself when it does not put the request to the user.
 /// Returns the thread and what Codex was sent after the turn's start.
 async fn put(before: Vec<Value>, request: Value, answer: Option<Answer>, answered: Value) -> (Thread, Vec<Value>) {
     let written = [turn_started(3, "turn")].into_iter().chain(before).chain([request]);
@@ -1309,15 +1309,15 @@ async fn every_line_of_what_a_request_would_run_is_shown() {
     assert_eq!(request_shown(&thread), ("Run echo first", detail));
 }
 
-/// A request Null Code cannot read, such as one nested deeper than it reads, is refused in JSON-RPC's own terms, and
+/// A request Lithium cannot read, such as one nested deeper than it reads, is refused in JSON-RPC's own terms, and
 /// the turn goes on.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_null_code_cannot_read_is_refused_and_the_turn_goes_on() {
+async fn a_request_lithium_cannot_read_is_refused_and_the_turn_goes_on() {
     let deep = format!("{}{}", "[".repeat(150), "]".repeat(150));
     let request = format!(
         r#"{{"id":0,"method":"item/permissions/requestApproval","params":{{"threadId":"conversation","turnId":"turn","itemId":"call","startedAtMs":0,"cwd":"/work","permissions":{{"fileSystem":{{"read":{deep}}}}}}}}}"#
     );
-    let refused = json!({"id": 0, "error": {"code": -32602, "message": "Null Code cannot read this request."}});
+    let refused = json!({"id": 0, "error": {"code": -32602, "message": "Lithium cannot read this request."}});
     let mut started = exchange(json!({"id": 3, "method": "turn/start"}), [turn_started(3, "turn")]);
     started.written.push(request);
     let exchanges = vec![started, exchange(refused.clone(), reply("turn", "Done."))];
@@ -1384,7 +1384,7 @@ async fn a_recorded_edit_the_user_allows_shows_the_change_and_is_made() {
 /// account's limits during each turn, which the daemon that stopped took with it.
 #[test]
 fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_the_daemon_restarts() {
-    let recording = Recording::read("nullcode/allowed_refused_resumed.ndjson");
+    let recording = Recording::read("lithium/allowed_refused_resumed.ndjson");
     let prompts = recording.prompts();
     let [first, second] = <[_; 2]>::try_from(recording.processes).ok().unwrap();
     let (path, given) = (SocketPath::new(), Arc::new(Mutex::new(Vec::new())));
@@ -1476,7 +1476,7 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
 /// no message, and the turn fails telling the user to sign in.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_codex_with_nobody_signed_in_is_sent_no_message() {
-    let recording = Recording::read("nullcode/no_sign_in.ndjson");
+    let recording = Recording::read("lithium/no_sign_in.ndjson");
 
     let (thread, given) = recording.replay_sending(&["Reply with exactly: hello"]).await;
 
@@ -1490,10 +1490,10 @@ async fn a_recorded_codex_with_nobody_signed_in_is_sent_no_message() {
 
 /// Should Codex take a message with no sign-in OpenAI accepts, it retries reaching OpenAI and fails the turn, which
 /// fails with what Codex said, and the retries it reported on the way are not shown. This was recorded with nobody
-/// signed in, before Null Code asked who is; the replay has Codex answer that question as for an API key.
+/// signed in, before Lithium asked who is; the replay has Codex answer that question as for an API key.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_turn_openai_refuses_for_want_of_a_sign_in_fails_with_what_codex_said() {
-    let (thread, _) = Recording::read("nullcode/unauthorized.ndjson").replay().await;
+    let (thread, _) = Recording::read("lithium/unauthorized.ndjson").replay().await;
 
     assert_eq!(
         conversation(&thread)[1..],
@@ -1513,7 +1513,7 @@ fn asked_who(account: Value) -> Vec<Exchange> {
     vec![
         exchange(
             json!({"id": 0, "method": "initialize"}),
-            [json!({"id": 0, "result": {"userAgent": "nullcode/0.999.0 (stand-in)"}})],
+            [json!({"id": 0, "result": {"userAgent": "lithium/0.999.0 (stand-in)"}})],
         ),
         exchange(json!({"method": "initialized"}), []),
         exchange(json!({"id": 1, "method": "account/read"}), [account]),
@@ -1551,8 +1551,8 @@ async fn with_nobody_signed_in_to_codex_the_message_is_not_sent_and_the_user_is_
 async fn a_codex_that_cannot_say_who_is_signed_in_to_it_is_not_sent_the_message() {
     let refused = json!({"id": 1, "error": {"code": -32601, "message": "No such method."}});
     let garbled_answer = json!({"id": 1, "result": {"account": null}});
-    let versions = "Null Code follows codex-cli 0.172.0, and this is Codex 0.999.0.";
-    let garbled = format!("Codex said whether anyone is signed in to it in a way Null Code cannot follow. {versions}");
+    let versions = "Lithium follows codex-cli 0.172.0, and this is Codex 0.999.0.";
+    let garbled = format!("Codex said whether anyone is signed in to it in a way Lithium cannot follow. {versions}");
     let mut cases = vec![
         (refused, format!("Codex did not say whether anyone is signed in to it: No such method. {versions}")),
         (garbled_answer, garbled.clone()),
@@ -1655,7 +1655,7 @@ while read -r line; do
     id=${id%%[,\}]*}
     case "$line" in
     *'"method":"initialize"'*)
-        printf '{"id":%s,"result":{"userAgent":"nullcode/0.999.0 (stand-in)","codexHome":"/codex"}}\n' "$id" ;;
+        printf '{"id":%s,"result":{"userAgent":"lithium/0.999.0 (stand-in)","codexHome":"/codex"}}\n' "$id" ;;
     *'"method":"account/read"'*)
         if first mute; then continue; fi
         if first late; then sleep 1; fi
@@ -1772,7 +1772,7 @@ async fn an_app_server_that_exits_between_turns_is_started_again_and_resumes_the
     assert_eq!(sent_to(&launches, 2), launch(Some("conversation-1"), [turn_start(3, "conversation-1", "Second")]));
 }
 
-/// Null Code never sends a message to Codex twice. An app-server that takes a message and stops before saying it
+/// Lithium never sends a message to Codex twice. An app-server that takes a message and stops before saying it
 /// took it fails the turn, and the message is not sent again. Codex cannot resume a conversation that has no turn, so
 /// the next message starts another.
 #[tokio::test(flavor = "multi_thread")]
@@ -1854,11 +1854,11 @@ async fn a_line_from_codex_that_is_no_message_is_passed_over() {
     assert_eq!(conversation(&thread)[1..], [(AssistantText, "Partial reply", false)]);
 }
 
-/// A message of a kind Null Code reads that is not of the shape it reads it in cannot be followed: what it would have
+/// A message of a kind Lithium reads that is not of the shape it reads it in cannot be followed: what it would have
 /// told may be what the turn waits on. The turn fails at once, naming the Codex that wrote it, and the next message
 /// goes to a new app-server, which resumes the conversation.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_null_code_cannot_follow_fails_the_turn_naming_both_codexes_and_the_next_resumes() {
+async fn a_message_lithium_cannot_follow_fails_the_turn_naming_both_codexes_and_the_next_resumes() {
     let (thread, _path, launches) = through_processes("misshapes", &["First", "Second"]).await;
 
     assert_eq!(
@@ -1866,7 +1866,7 @@ async fn a_message_null_code_cannot_follow_fails_the_turn_naming_both_codexes_an
         [
             (
                 Failure,
-                "Codex wrote what Null Code cannot follow, so this turn was stopped. Null Code follows codex-cli \
+                "Codex wrote what Lithium cannot follow, so this turn was stopped. Lithium follows codex-cli \
                  0.172.0, and this is Codex 0.999.0.",
                 false
             ),

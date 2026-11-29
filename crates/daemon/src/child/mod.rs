@@ -1,11 +1,11 @@
-//! A provider's own program, or Null Code's adapter for one, run as a child of the daemon in a process group of its
+//! A provider's own program, or Lithium's adapter for one, run as a child of the daemon in a process group of its
 //! own: lines of JSON go to it through one pipe and come back through another, and the end of its stderr is kept.
 //! Every provider that runs a program runs it through this, naming the program as it should be logged.
 
 pub(crate) mod group;
 
 use group::Groups;
-use nullcode_protocol::ThreadId;
+use lithium_protocol::ThreadId;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -94,7 +94,7 @@ impl Output {
             self.reader.read_until(b'\n', &mut self.partial).await?;
             if self.partial.last() != Some(&b'\n') {
                 if !self.partial.is_empty() {
-                    eprintln!("nullcoded: the output of {named} ended partway through a line");
+                    eprintln!("lithiumd: the output of {named} ended partway through a line");
                     self.partial.clear();
                 }
                 return Ok(None);
@@ -106,7 +106,7 @@ impl Output {
             }
             match String::from_utf8(line) {
                 Ok(line) => return Ok(Some(line)),
-                Err(_) => eprintln!("nullcoded: {named} wrote a line that is not UTF-8"),
+                Err(_) => eprintln!("lithiumd: {named} wrote a line that is not UTF-8"),
             }
         }
     }
@@ -520,7 +520,7 @@ async fn keep_the_end(mut stderr: ChildStderr, named: &str, thread: Option<Threa
     let whose = thread.map(|thread| format!(" for thread {}", thread.0)).unwrap_or_default();
     while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
         if !noted {
-            eprintln!("nullcoded: {named}{whose} wrote to its stderr, which is left out of the log");
+            eprintln!("lithiumd: {named}{whose} wrote to its stderr, which is left out of the log");
             noted = true;
         }
         tail.lock().expect("the tail is only ever appended to").push(&chunk[..read]);

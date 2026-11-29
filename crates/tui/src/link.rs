@@ -4,8 +4,8 @@
 //! the bare message for this machine's and inside [`On`] for another's.
 
 use crate::machine::Machine;
-use nullcode_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
-use nullcode_protocol::{
+use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
+use lithium_protocol::{
     ClientMessage, DaemonMessage, DecodeError, Hello, LocalUser, PROTOCOL_VERSION, Project, Thread, ThreadId,
     ThreadSummary, decode, encode,
 };
@@ -129,7 +129,7 @@ impl Link {
         let hello: MachinesHello = decode(&line).map_err(|error| Failed::Refused(unreadable(link.received, error)))?;
         if !hello.is_compatible() {
             return Err(Failed::Refused(io::Error::other(format!(
-                "the daemon speaks machines protocol {}, and this nullcode speaks {MACHINES_VERSION}",
+                "the daemon speaks machines protocol {}, and this lithium speaks {MACHINES_VERSION}",
                 hello.machines
             ))));
         }
@@ -164,7 +164,7 @@ impl Link {
         let hello: Hello = decode(&line).map_err(|error| Failed::Refused(unreadable(link.received, error)))?;
         if !hello.is_compatible() {
             return Err(Failed::Refused(io::Error::other(format!(
-                "the daemon on {on} speaks protocol {}, and this nullcode speaks {PROTOCOL_VERSION}",
+                "the daemon on {on} speaks protocol {}, and this lithium speaks {PROTOCOL_VERSION}",
                 hello.protocol
             ))));
         }
@@ -189,7 +189,7 @@ impl Link {
         let stream = UnixStream::connect(path).await.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Failed::Unanswered(io::Error::new(
                 error.kind(),
-                format!("no daemon is listening at {}; start one with nullcoded", path.display()),
+                format!("no daemon is listening at {}; start one with lithiumd", path.display()),
             )),
             // The socket and the directories to it are this account's own wherever its daemon serves.
             io::ErrorKind::PermissionDenied => Failed::Refused(io::Error::new(
@@ -209,7 +209,7 @@ impl Link {
             Failed::Refused(io::Error::new(
                 error.kind(),
                 format!(
-                    "the socket at {} is served by another account, so nullcode will not use it: {error}",
+                    "the socket at {} is served by another account, so lithium will not use it: {error}",
                     path.display()
                 ),
             ))
@@ -250,7 +250,7 @@ impl Link {
             decode(&line).map_err(|error| no_daemon(format!("its first line is {error}, where a hello was due")))?;
         if !hello.is_compatible() {
             return Err(Failed::Refused(io::Error::other(format!(
-                "the daemon speaks protocol {}, and this nullcode speaks {PROTOCOL_VERSION}",
+                "the daemon speaks protocol {}, and this lithium speaks {PROTOCOL_VERSION}",
                 hello.protocol
             ))));
         }
@@ -363,7 +363,7 @@ impl Link {
         let told = Told { machine, proxy };
         let (connection, _) = mpsc::unbounded_channel();
         let outbox = Outbox(Arc::new(Mutex::new(connection)));
-        let reason = format!("nullcode has yet to reach {on}");
+        let reason = format!("lithium has yet to reach {on}");
         let _ = told.send(Disconnected { reason, retrying: true });
         tokio::spawn(keep(None, path, Some(on), outbox.clone(), told));
         outbox
@@ -611,7 +611,7 @@ mod tests {
     /// A private directory for one test, with the path of a socket in it.
     fn socket_place(name: &str) -> (TestDirectory, PathBuf) {
         let directory = TestDirectory::new(name);
-        let path = directory.socket("nullcoded.sock");
+        let path = directory.socket("lithiumd.sock");
         (directory, path)
     }
 

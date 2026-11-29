@@ -43,10 +43,10 @@ const DURABLE: [&str; 4] = ["-c", "core.fsync=objects,reference", "-c", "core.fs
 
 /// Who a checkpoint's commit says made it: the daemon, so that no commit of the daemon's names the user.
 const IDENTITY: [(&str, &str); 4] = [
-    ("GIT_AUTHOR_NAME", "Null Code"),
-    ("GIT_AUTHOR_EMAIL", "nullcode@localhost"),
-    ("GIT_COMMITTER_NAME", "Null Code"),
-    ("GIT_COMMITTER_EMAIL", "nullcode@localhost"),
+    ("GIT_AUTHOR_NAME", "Lithium"),
+    ("GIT_AUTHOR_EMAIL", "lithium@localhost"),
+    ("GIT_COMMITTER_NAME", "Lithium"),
+    ("GIT_COMMITTER_EMAIL", "lithium@localhost"),
 ];
 
 /// How many times a restore cleans the folder, as T3 Code does: a file removed may be what ignored others.
@@ -92,7 +92,7 @@ impl Git {
         let tree =
             run(DURABLE.into_iter().chain(["write-tree"]).collect(), "Git cannot write the checkpoint's tree").await?;
         let tree = tree.value().to_owned();
-        let message = format!("nullcode checkpoint ref={reference}");
+        let message = format!("lithium checkpoint ref={reference}");
         let mut committing: Vec<&str> = DURABLE.into_iter().chain(["commit-tree", "--no-gpg-sign", &tree]).collect();
         if let Some(head) = &head {
             committing.extend(["-p", head]);
@@ -288,7 +288,7 @@ mod tests {
     use super::*;
     use crate::git::tests::git;
     use crate::store::tests::TestDirectory;
-    use nullcode_protocol::{Change, ItemId, Since};
+    use lithium_protocol::{Change, ItemId, Since};
 
     /// A repository in `directory` whose thread works in its folder `work`, with a file there and one outside it
     /// committed, and Git ignoring `*.log`; and the thread's folder.
@@ -322,7 +322,7 @@ mod tests {
         std::fs::write(top.join("outside.txt"), "staged\n").unwrap();
         git(&top, &["add", "outside.txt"]);
         let status = git(&top, &["status", "--porcelain"]);
-        let reference = "refs/nullcode/checkpoints/test/1";
+        let reference = "refs/lithium/checkpoints/test/1";
         git_runs.capture(&work, reference, None).await.unwrap();
         assert_eq!(git(&top, &["status", "--porcelain"]), status, "making the checkpoint changed what Git shows");
 
@@ -355,7 +355,7 @@ mod tests {
         let git_runs = Git::with_settings("/dev/null");
         std::fs::write(work.join(".gitignore"), "*.tmp\n").unwrap();
         std::fs::write(work.join(".env"), "KEY=checkpoint\n").unwrap();
-        let reference = "refs/nullcode/checkpoints/test/0";
+        let reference = "refs/lithium/checkpoints/test/0";
         git_runs.capture(&work, reference, None).await.unwrap();
         std::fs::write(work.join(".gitignore"), "*.tmp\n.env\n").unwrap();
         std::fs::write(work.join(".env"), "KEY=kept\n").unwrap();
@@ -373,7 +373,7 @@ mod tests {
         let directory = TestDirectory::new();
         let (_, work) = repository(&directory);
         let git_runs = Git::with_settings("/dev/null");
-        let reference = |n: usize| format!("refs/nullcode/checkpoints/test/{n}");
+        let reference = |n: usize| format!("refs/lithium/checkpoints/test/{n}");
         git_runs.capture(&work, &reference(0), None).await.unwrap();
         std::fs::write(work.join("kept.txt"), "turn one\n").unwrap();
         git_runs.capture(&work, &reference(1), None).await.unwrap();

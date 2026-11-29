@@ -1,4 +1,4 @@
-//! `nullcode-reach <nullcoded> <nullcode> <reach-claude> <reach-shell>` holds a conversation through the two
+//! `lithium-reach <lithiumd> <lithium> <reach-claude> <reach-shell>` holds a conversation through the two
 //! programs, with `reach-shell` standing in for the user's shell in a thread's terminal, and, where the Agent SDK is
 //! installed, another with Claude through its adapter, with `reach-claude` standing in for `claude`, and fails if any
 //! program reaches what `crates/reach/src/allowed.rs` does not allow. It ends with 0 when everything
@@ -26,7 +26,7 @@ mod terminal;
 fn main() -> ExitCode {
     let programs: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let [daemon, interface, claude, shell] = programs.as_slice() else {
-        eprintln!("usage: nullcode-reach <nullcoded> <nullcode> <reach-claude> <reach-shell>");
+        eprintln!("usage: lithium-reach <lithiumd> <lithium> <reach-claude> <reach-shell>");
         return ExitCode::FAILURE;
     };
     #[cfg(target_os = "linux")]
@@ -37,7 +37,7 @@ fn main() -> ExitCode {
     {
         let _ = (daemon, interface, claude, shell);
         eprintln!(
-            "nullcode-reach: NOT OBSERVED: this system has no way to watch what a program reaches without root or an \
+            "lithium-reach: NOT OBSERVED: this system has no way to watch what a program reaches without root or an \
              install, so what the programs reach was not checked here; Linux runs the check"
         );
         ExitCode::from(2)

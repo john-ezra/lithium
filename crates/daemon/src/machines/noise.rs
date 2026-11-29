@@ -1,7 +1,7 @@
 //! The Noise protocol as the link format uses it, through `snow`: a machine's keys, the pre-shared key a code gives,
 //! and frames.
 
-use nullcode_protocol::machines::{CODE_LABEL, LINK, PROLOGUE, PairingCode};
+use lithium_protocol::machines::{CODE_LABEL, LINK, PROLOGUE, PairingCode};
 use snow::params::{DHChoice, HashChoice};
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 use std::fmt;
@@ -119,14 +119,14 @@ pub(super) async fn write_handshake(
     writer: &mut (impl AsyncWrite + Unpin),
     handshake: &mut snow::HandshakeState,
 ) -> io::Result<()> {
-    let mut message = [0; nullcode_protocol::machines::HANDSHAKE_FRAME];
+    let mut message = [0; lithium_protocol::machines::HANDSHAKE_FRAME];
     let length = handshake.write_message(&[], &mut message).map_err(failed)?;
     write_frame(writer, &message[..length]).await
 }
 
 /// Reads `message`, a handshake message, refusing one with a payload, as none of this format's has.
 pub(super) fn read_handshake(handshake: &mut snow::HandshakeState, message: &[u8]) -> io::Result<()> {
-    match handshake.read_message(message, &mut [0; nullcode_protocol::machines::HANDSHAKE_FRAME]).map_err(failed)? {
+    match handshake.read_message(message, &mut [0; lithium_protocol::machines::HANDSHAKE_FRAME]).map_err(failed)? {
         0 => Ok(()),
         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "a pairing's handshake message carries a payload")),
     }

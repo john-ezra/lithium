@@ -10,7 +10,7 @@ use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
-use nullcode_protocol::{
+use lithium_protocol::{
     IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues, ThreadId,
 };
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
@@ -286,7 +286,7 @@ impl Issues {
         if let Some(said) = &mut self.said {
             said.bindings.retain(|binding| binding.project != project);
             if !bound.is_empty() {
-                said.bindings.push(nullcode_protocol::Binding { project, teams: bound.clone() });
+                said.bindings.push(lithium_protocol::Binding { project, teams: bound.clone() });
             }
         }
         Some(self.status_ask(LinearAsk::Bind { project, teams: bound }))
@@ -554,7 +554,7 @@ pub fn badge(links: &[IssueLink]) -> String {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use nullcode_protocol::{Binding, ClientMessage, DaemonMessage, Team};
+    use lithium_protocol::{Binding, ClientMessage, DaemonMessage, Team};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
 

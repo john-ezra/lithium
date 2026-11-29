@@ -2,7 +2,7 @@
 //! Claude: Claude Code runs a skill only where `/` and its name start a block of the message's text.
 
 use crate::agent;
-use nullcode_protocol::{Command, CommandList, Skill};
+use lithium_protocol::{Command, CommandList, Skill};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 

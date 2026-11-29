@@ -11,7 +11,7 @@ pub(crate) mod watch;
 use crate::child::group::Written;
 use crate::git::Git;
 use crate::git::actions::Scratch;
-use nullcode_protocol::{PullRequestSnapshot, PullRequestState};
+use lithium_protocol::{PullRequestSnapshot, PullRequestState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -74,16 +74,14 @@ async fn gh_ran(git: &Git, folder: &Path, args: &[&str], input: Option<&[u8]>, k
     let quiet: Vec<(&str, &OsStr)> = QUIET.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
     // The input goes through a file of the daemon's own, as `gh` reads it whole before it asks GitHub anything.
     let scratch = match input {
-        Some(_) => {
-            Some(Scratch::new().map_err(|_| "Null Code could not write what it was to send GitHub.".to_owned())?)
-        }
+        Some(_) => Some(Scratch::new().map_err(|_| "Lithium could not write what it was to send GitHub.".to_owned())?),
         None => None,
     };
     let file = match (&scratch, input) {
         (Some(scratch), Some(input)) => {
             let path = scratch.0.join("input");
-            std::fs::write(&path, input).map_err(|_| "Null Code could not write what it was to send GitHub.")?;
-            Some(std::fs::File::open(&path).map_err(|_| "Null Code could not read what it was to send GitHub.")?)
+            std::fs::write(&path, input).map_err(|_| "Lithium could not write what it was to send GitHub.")?;
+            Some(std::fs::File::open(&path).map_err(|_| "Lithium could not read what it was to send GitHub.")?)
         }
         _ => None,
     };

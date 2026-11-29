@@ -1,10 +1,10 @@
 [package]
-name = "nullcode-testing"
-description = "Support for the tests of Null Code's crates, only ever a dev-dependency"
+name = "lithium-testing"
+description = "Support for the tests of Lithium's crates, only ever a dev-dependency"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
 # For where a test's folder goes, so that the sockets a test binds in it fit whatever the temporary directory is.
-nullcode-protocol.workspace = true
+lithium-protocol.workspace = true

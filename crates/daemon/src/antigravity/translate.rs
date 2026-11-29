@@ -3,12 +3,12 @@
 //! stand for. It depends on nothing but what it is given, so a recorded session replays exactly.
 //!
 //! The protocol's own types for these messages are strict: an update of a kind, or with a field, newer than the
-//! version Null Code was built with would fail to read whole. So they are read here with types of this module's own,
-//! which read only what Null Code uses and pass over the rest, a part at a time.
+//! version Lithium was built with would fail to read whole. So they are read here with types of this module's own,
+//! which read only what Lithium uses and pass over the rest, a part at a time.
 
 use super::attach::Prompts;
 use crate::agent::Given;
-use nullcode_protocol::{
+use lithium_protocol::{
     Command, Context, ItemKind, Model, ModelOption, OptionValue, Options, RuntimeMode, Selection, Setting, Settings,
 };
 use serde::Deserialize;
@@ -65,7 +65,7 @@ impl Step {
     }
 }
 
-/// A permission request, as far as Null Code puts it to the user.
+/// A permission request, as far as Lithium puts it to the user.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Asked {
     /// The request in one line.
@@ -165,9 +165,7 @@ impl Translator {
                 }
                 self.call(call, &mut steps);
             }
-            SessionUpdate::Unknown => {
-                steps.push(Step::Skipped("an update of a kind Null Code does not know".to_owned()))
-            }
+            SessionUpdate::Unknown => steps.push(Step::Skipped("an update of a kind Lithium does not know".to_owned())),
             // Each says something of the session that the conversation does not show.
             SessionUpdate::UserMessageChunk
             | SessionUpdate::Plan
@@ -362,7 +360,7 @@ fn parts(content: Each<ToolContent>, steps: &mut Vec<Step>) -> Vec<(String, Vec<
             Maybe::Expected(ToolContent::Diff { path, new_text }) => {
                 ("text/plain".to_owned(), format!("The new text of {path}:\n{new_text}"))
             }
-            // A terminal is one Null Code does not offer, and an image or resource is not yet shown.
+            // A terminal is one Lithium does not offer, and an image or resource is not yet shown.
             Maybe::Expected(ToolContent::Content { content: Block::Other } | ToolContent::Other) => continue,
             Maybe::Unexpected(_) => {
                 let number = number + 1;
@@ -621,7 +619,7 @@ impl Configurable {
 
 /// The mode a session runs in for what the user chose, of the modes `modes`, as T3 Code puts it: Plan while the user
 /// plans first, Antigravity's own Auto in Auto, each where the session has it, and otherwise its default, in which
-/// Antigravity asks before what its own settings say and Null Code answers as the user's mode does.
+/// Antigravity asks before what its own settings say and Lithium answers as the user's mode does.
 pub(crate) fn mode_for(selection: &Selection, modes: &[String]) -> String {
     // A mode may be named by an address that ends in its name.
     let named = |name: &str| modes.iter().find(|mode| mode.rsplit('#').next() == Some(name));
@@ -645,8 +643,8 @@ pub(crate) fn allowed_unasked(mode: RuntimeMode, kind: Option<&str>, ours: bool)
     }
 }
 
-/// Why a turn ended, when Antigravity gives a reason Null Code does not know, or none.
-pub(crate) const UNKNOWN_REASON: &str = "Antigravity ended the turn for a reason Null Code does not know.";
+/// Why a turn ended, when Antigravity gives a reason Lithium does not know, or none.
+pub(crate) const UNKNOWN_REASON: &str = "Antigravity ended the turn for a reason Lithium does not know.";
 
 /// How the turn whose prompt has the result `result` ended: well, or else why not, in words for the user.
 pub(crate) fn turn_ended(result: &RawValue) -> Result<(), &'static str> {
@@ -1330,7 +1328,7 @@ mod tests {
         assert_eq!(
             skipped,
             [
-                "an update of a kind Null Code does not know",
+                "an update of a kind Lithium does not know",
                 "an update of a known kind that is not of the expected shape",
                 "part 1 of what a tool returned, which is not of the expected shape",
             ]
@@ -1412,12 +1410,12 @@ mod tests {
         };
         let through = |server: &str| json!({"ServerName": server, "ToolName": "task_status"});
 
-        assert!(ours("Run mcp_nullcode_task_status?", json!({"task": "t"})));
-        assert!(ours("MCP Tool task_status", through("nullcode")));
+        assert!(ours("Run mcp_lithium_task_status?", json!({"task": "t"})));
+        assert!(ours("MCP Tool task_status", through("lithium")));
         assert!(!ours("MCP Tool task_status", through("docs")));
-        assert!(!ours("Run mcp_nullcode_task_status", json!({"CommandLine": "rm -rf x"})));
+        assert!(!ours("Run mcp_lithium_task_status", json!({"CommandLine": "rm -rf x"})));
         assert!(!ours("Run mcp_docs_task_status", json!({})));
-        assert!(!ours("Run mcp_nullcode_rm", json!({})));
+        assert!(!ours("Run mcp_lithium_rm", json!({})));
     }
 
     /// What is known of a call is kept until the turn ends, so a request about a call that has already ended still
@@ -1483,7 +1481,7 @@ mod tests {
         assert_eq!(why, "a permission request that is not of the expected shape");
     }
 
-    /// How Antigravity speaks the protocol is read as far as Null Code needs it, whatever else the answer holds.
+    /// How Antigravity speaks the protocol is read as far as Lithium needs it, whatever else the answer holds.
     #[test]
     fn the_answer_to_initialize_says_the_version_and_how_a_session_is_resumed_or_else_nothing() {
         let read = |answer: Value| initialized(&raw(&answer));
@@ -1526,7 +1524,7 @@ mod tests {
         assert_eq!(opened(&raw(&json!({}))), None);
     }
 
-    /// Only Antigravity saying the turn ended as it should is success: any other reason, one Null Code does not know,
+    /// Only Antigravity saying the turn ended as it should is success: any other reason, one Lithium does not know,
     /// or none, fails the turn, saying why.
     #[test]
     fn a_turn_ends_well_only_when_antigravity_says_it_ended_as_it_should() {

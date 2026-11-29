@@ -1,4 +1,4 @@
-//! The daemon's tools, reached as a provider's program reaches them: through the real bridge, `nullcoded tools`,
+//! The daemon's tools, reached as a provider's program reaches them: through the real bridge, `lithiumd tools`,
 //! started with what the daemon told the provider's program to start it with, and over the daemon's real socket. Small
 //! shell scripts stand in for Claude's adapter, Codex's app-server, and `agy acp`, so that each program the daemon
 //! starts is a process whose group it ends.
@@ -7,13 +7,13 @@ mod client;
 mod repository;
 
 use client::{Client, HUNG, Run, SocketPath, temp_folder};
-use nullcode_protocol::machines::{MachinesAnswer, MachinesRequest};
-use nullcode_protocol::tools::ToolsToken;
-use nullcode_protocol::{
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
+use lithium_protocol::tools::ToolsToken;
+use lithium_protocol::{
     Attachment, ClientMessage, DaemonMessage, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, RuntimeMode,
     Selection, SendId, TaskStatus, Thread, ThreadId, encode,
 };
-use nullcoded::{Agents, Antigravity, Bridge, Claude, Codex, REPLY, TestAgent};
+use lithiumd::{Agents, Antigravity, Bridge, Claude, Codex, REPLY, TestAgent};
 use repository::{folder_beside, git, repository, text};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// The bridge, the daemon's own program in its tools mode.
-const BRIDGE: &str = env!("CARGO_BIN_EXE_nullcoded");
+const BRIDGE: &str = env!("CARGO_BIN_EXE_lithiumd");
 
 /// What the stand-in for Claude's adapter is sent to hold its turn open until the user interrupts it, rather than
 /// end it at once, to exit once it has ended its turn, and to stop in the middle of it, having replied and then
@@ -68,7 +68,7 @@ while read -r line; do
     id=${line#*\"id\":}
     id=${id%%[,\}]*}
     case "$line" in
-    *'"method":"initialize"'*) printf '{"id":%s,"result":{"userAgent":"nullcode/0.999.0 (stand-in)"}}\n' "$id" ;;
+    *'"method":"initialize"'*) printf '{"id":%s,"result":{"userAgent":"lithium/0.999.0 (stand-in)"}}\n' "$id" ;;
     *'"method":"account/read"'*) printf '{"id":%s,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}}\n' "$id" ;;
     *'"method":"thread/start"'*)
         printf '%s\n' "$line" > "$OPTIONS.part"
@@ -120,7 +120,7 @@ fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let bridge = Bridge::new(agents.tools(), BRIDGE.into(), path.0.clone()).unwrap();
     let claude = Claude::spawning(stand_in(STAND_IN, path), [path_variable()], None).offering(bridge);
     let registered = claude.clone();
-    let listed: nullcoded::Lister = Arc::new(|| {
+    let listed: lithiumd::Lister = Arc::new(|| {
         Box::pin(std::future::ready(ModelList::Listed {
             models: Vec::new(),
             options: Default::default(),
@@ -167,12 +167,12 @@ async fn options(path: &SocketPath) -> Value {
 
 /// The tool server the daemon last told the stand-in to start.
 async fn server(path: &SocketPath) -> Value {
-    options(path).await["mcpServers"]["nullcode"].clone()
+    options(path).await["mcpServers"]["lithium"].clone()
 }
 
 /// The token in the tool server `server`.
 fn token_of(server: &Value) -> String {
-    server["env"]["NULLCODE_TOOLS"].as_str().unwrap().to_owned()
+    server["env"]["LITHIUM_TOOLS"].as_str().unwrap().to_owned()
 }
 
 /// A client of a thread on Claude, which has sent it `text`, with the thread.
@@ -235,7 +235,7 @@ impl Bridged {
     /// The bridge, with `token`, for the daemon at `path`.
     fn with_token(path: &SocketPath, token: &str) -> Self {
         let mut command = Command::new(BRIDGE);
-        command.arg("tools").env_clear().env("NULLCODE_SOCKET", &path.0).env("NULLCODE_TOOLS", token);
+        command.arg("tools").env_clear().env("LITHIUM_SOCKET", &path.0).env("LITHIUM_TOOLS", token);
         Self::spawn(command)
     }
 
@@ -305,18 +305,18 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     let _claude = start_daemon(&path);
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     let options = options(&path).await;
-    let server = &options["mcpServers"]["nullcode"];
+    let server = &options["mcpServers"]["lithium"];
 
     assert_eq!(options["mcpServers"].as_object().map(|servers| servers.len()), Some(1), "{options}");
-    assert_eq!(options["allowedTools"], json!(["mcp__nullcode__*"]), "{options}");
+    assert_eq!(options["allowedTools"], json!(["mcp__lithium__*"]), "{options}");
     assert_eq!(options["mcpServersDelivery"], "argv", "{options}");
     assert_eq!(server["type"], "stdio");
     assert_eq!((server["command"].as_str(), &server["args"]), (Some(BRIDGE), &json!(["tools"])));
-    assert_eq!(server["env"]["NULLCODE_SOCKET"].as_str(), path.0.to_str());
+    assert_eq!(server["env"]["LITHIUM_SOCKET"].as_str(), path.0.to_str());
     assert!(token_of(server).parse::<ToolsToken>().is_ok(), "{server}");
     let mut bridge = Bridged::start(server);
     let opened = bridge.initialize().await;
-    assert_eq!(opened["result"]["serverInfo"]["name"], "nullcode", "{opened}");
+    assert_eq!(opened["result"]["serverInfo"]["name"], "lithium", "{opened}");
     assert_eq!(opened["result"]["protocolVersion"], "2025-06-18", "{opened}");
     assert!(opened["result"]["capabilities"]["tools"].is_object(), "{opened}");
     let listed = bridge.ask("tools/list", json!({})).await;
@@ -360,8 +360,8 @@ async fn codex_is_given_the_daemons_tools_and_a_call_from_it_is_answered() {
     let config = started["params"]["config"].as_object().unwrap();
 
     let names: Vec<_> = config.keys().collect();
-    assert_eq!(names, ["mcp_servers.nullcode", "mcp_servers.nullcode-direct"], "{started}");
-    let (all, direct) = (&config["mcp_servers.nullcode"], &config["mcp_servers.nullcode-direct"]);
+    assert_eq!(names, ["mcp_servers.lithium", "mcp_servers.lithium-direct"], "{started}");
+    let (all, direct) = (&config["mcp_servers.lithium"], &config["mcp_servers.lithium-direct"]);
     for server in [all, direct] {
         assert_eq!((server["command"].as_str(), &server["args"]), (Some(BRIDGE), &json!(["tools"])), "{started}");
         assert_eq!(server["env"], all["env"], "{started}");
@@ -373,7 +373,7 @@ async fn codex_is_given_the_daemons_tools_and_a_call_from_it_is_answered() {
     interrupt(&mut client, &mut thread).await;
 }
 
-/// `agy acp` opens a session with the daemon's tools as the tool server `nullcode`, the bridge with a live token; and
+/// `agy acp` opens a session with the daemon's tools as the tool server `lithium`, the bridge with a live token; and
 /// a call through it is answered for the thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn antigravity_is_given_the_daemons_tools_and_a_call_from_it_is_answered() {
@@ -389,7 +389,7 @@ async fn antigravity_is_given_the_daemons_tools_and_a_call_from_it_is_answered()
     assert_eq!(opened["method"], "session/new", "{opened}");
     let servers = opened["params"]["mcpServers"].as_array().unwrap();
     let [server] = &servers[..] else { panic!("{opened}") };
-    assert_eq!(server["name"], "nullcode", "{opened}");
+    assert_eq!(server["name"], "lithium", "{opened}");
     let env = server["env"]
         .as_array()
         .unwrap()
@@ -417,7 +417,7 @@ async fn a_token_the_daemon_never_issued_is_refused() {
 }
 
 /// The environment variable that has a copy of this test's own process hold the conversation whose log it checks.
-const CONVERSING: &str = "NULLCODE_TEST_TOOLS_CONVERSING";
+const CONVERSING: &str = "LITHIUM_TEST_TOOLS_CONVERSING";
 
 /// The token a program is given is a secret: after a conversation whose turn calls the tools, it is in no file
 /// under the daemon's state directory, and nowhere in what the daemon or the bridge wrote to stderr.
@@ -1071,7 +1071,7 @@ async fn linear_ask(client: &mut Client, request: u64, ask: LinearAsk) -> (Linea
     client.send(ClientMessage::Linear { request, ask }).await;
     loop {
         let line = client.line().await.expect("the daemon closed the connection");
-        if let DaemonMessage::Linear { request: answered, answer } = nullcode_protocol::decode(&line).unwrap()
+        if let DaemonMessage::Linear { request: answered, answer } = lithium_protocol::decode(&line).unwrap()
             && answered == request
         {
             return (answer, line);

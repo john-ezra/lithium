@@ -9,7 +9,7 @@ use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
-use nullcode_protocol::{
+use lithium_protocol::{
     DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, Remembered, RuntimeMode, Selection,
 };
 use opentui::input::KeyEvent;
@@ -497,7 +497,7 @@ mod tests {
     use super::*;
     use crate::screen::Start;
     use crate::testing::*;
-    use nullcode_protocol::{
+    use lithium_protocol::{
         Account, ClientMessage, DaemonMessage, ItemId, Limits, Options, Project, Setting, Settings, Thread, ThreadEvent,
     };
     use opentui::testing::TestApp;
@@ -781,7 +781,7 @@ mod tests {
         assert_eq!(runs[1], (vec![Some("test".to_owned())], vec![auto(Some(model("second")))]));
     }
 
-    /// A thread whose agent takes no choice yet says what its program reports it runs on, and no mode of Null Code's,
+    /// A thread whose agent takes no choice yet says what its program reports it runs on, and no mode of Lithium's,
     /// and has no chooser.
     #[test]
     fn a_thread_whose_agent_takes_no_choice_shows_what_its_program_says_and_no_chooser() {

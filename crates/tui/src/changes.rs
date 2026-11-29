@@ -13,7 +13,7 @@ use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::machine::ThreadAt;
-use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Since};
+use lithium_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -869,7 +869,7 @@ fn digits(hunked: &[Hunked]) -> usize {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use nullcode_protocol::{ClientMessage, DaemonMessage, Lines, ThreadId};
+    use lithium_protocol::{ClientMessage, DaemonMessage, Lines, ThreadId};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1215,7 +1215,7 @@ mod tests {
         use std::time::{Duration, Instant};
         let (app, sent) = showing(100, 40, earlier());
         let diff = five_thousand_lines(files);
-        let line = nullcode_protocol::encode(&DaemonMessage::Diff { thread: THREAD, request: 0, diff });
+        let line = lithium_protocol::encode(&DaemonMessage::Diff { thread: THREAD, request: 0, diff });
         let line = String::from_utf8(line).unwrap();
         let timed = |act: &dyn Fn()| {
             let start = Instant::now();
@@ -1233,7 +1233,7 @@ mod tests {
         for _ in 0..20 {
             opening.push(timed(&|| {
                 app.press("ctrl+o");
-                let mut message: DaemonMessage = nullcode_protocol::decode(line.trim_end()).unwrap();
+                let mut message: DaemonMessage = lithium_protocol::decode(line.trim_end()).unwrap();
                 if let DaemonMessage::Diff { request, .. } = &mut message {
                     *request = asked(&sent);
                 }
@@ -1243,7 +1243,7 @@ mod tests {
             settled(&app);
         }
         app.press("ctrl+o");
-        app.proxy().send(nullcode_protocol::decode::<DaemonMessage>(line.trim_end()).unwrap()).unwrap();
+        app.proxy().send(lithium_protocol::decode::<DaemonMessage>(line.trim_end()).unwrap()).unwrap();
         settled(&app);
         let across = if files == 1 { "in one file".to_owned() } else { format!("across {files} files") };
         println!("The interface, for 5,000 lines changed {across}, an answer of {} bytes:", line.len());

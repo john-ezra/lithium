@@ -5,7 +5,7 @@
 //! file is, and are kept, whatever a `git` is run for. What `git` prints is content: it reaches the user in a refusal,
 //! without the password of any address in it, and nowhere else, never the daemon's log.
 //!
-//! What Git may do for Null Code:
+//! What Git may do for Lithium:
 //!
 //! - Making a worktree the user asked for is the user's own Git at work, as the user's own `git worktree add` would
 //!   be, so what it may reach is the user's settings and environment to say, and the daemon's to leave as they are. A
@@ -74,7 +74,7 @@ mod upstream;
 
 use crate::child::group::{Groups, Kept, Written};
 use crate::store::Worktree;
-use nullcode_protocol::{Head, Uncommitted};
+use lithium_protocol::{Head, Uncommitted};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -88,8 +88,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// The prefix of the branches the daemon names itself, each followed by a number. It has no slash, so that no one
-/// branch can stand in the way of every number, as a branch `nullcode` would of every `nullcode/<number>`.
-const BRANCHES: &str = "nullcode-";
+/// branch can stand in the way of every number, as a branch `lithium` would of every `lithium/<number>`.
+const BRANCHES: &str = "lithium-";
 
 /// The longest, in bytes, of a name the daemon gives a folder it makes for a worktree, well within any system's.
 const FOLDER_NAME_LIMIT: usize = 64;
@@ -441,7 +441,7 @@ impl Git {
     }
 
     /// Makes a worktree of the repository `folder` is in, in a folder of its own under `worktrees`, on a new branch
-    /// named `branch`, or `nullcode-` and the lowest number no branch has, from the commit `folder` is at. A thread
+    /// named `branch`, or `lithium-` and the lowest number no branch has, from the commit `folder` is at. A thread
     /// started in a folder below the repository's top works in the same folder of the worktree. The error says, for
     /// the user, why there is none, in Git's own words where Git refused, and nothing is left made, or else it says
     /// what is.
@@ -759,7 +759,7 @@ impl Git {
 
     /// `git`, to run in `folder` for `purpose` with `args`, in the daemon's environment but for the variables that
     /// name a repository or a program to ask with, and as this
-    /// module says Git may run for Null Code.
+    /// module says Git may run for Lithium.
     fn command(&self, folder: &Path, purpose: Purpose, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
         let reads = matches!(purpose, Purpose::Read | Purpose::Find | Purpose::Compare(_) | Purpose::Draft);
         let mut command = Command::new("git");
@@ -861,7 +861,7 @@ fn minutes(limit: Duration) -> String {
 const _: () = assert!(MAKING_LIMIT.as_secs().is_multiple_of(60), "the user is told the limit in minutes");
 const _: () = assert!(REMOVAL_LIMIT.as_secs().is_multiple_of(60), "the user is told the limit in minutes");
 
-/// `nullcode-` and the lowest number that makes a name no branch among `branches` has, nor could be made beside them:
+/// `lithium-` and the lowest number that makes a name no branch among `branches` has, nor could be made beside them:
 /// a name cannot be both a branch's and the folder of another's, as `a` and `a/b` would be.
 fn unused_branch(branches: &[&str]) -> String {
     let collides = |name: &str, branch: &str| {
@@ -946,10 +946,10 @@ pub(crate) mod tests {
     /// of one nor in the folder of one.
     #[test]
     fn the_daemon_names_a_branch_by_the_lowest_number_git_can_make_beside_the_branches_there_are() {
-        assert_eq!(unused_branch(&[]), "nullcode-1");
-        assert_eq!(unused_branch(&["main", "nullcode-1", "nullcode-3"]), "nullcode-2");
-        assert_eq!(unused_branch(&["nullcode-1/old", "nullcode-2"]), "nullcode-3");
-        assert_eq!(unused_branch(&["nullcode", "nullcode/1", "nullcode-10"]), "nullcode-1");
+        assert_eq!(unused_branch(&[]), "lithium-1");
+        assert_eq!(unused_branch(&["main", "lithium-1", "lithium-3"]), "lithium-2");
+        assert_eq!(unused_branch(&["lithium-1/old", "lithium-2"]), "lithium-3");
+        assert_eq!(unused_branch(&["lithium", "lithium/1", "lithium-10"]), "lithium-1");
     }
 
     #[test]

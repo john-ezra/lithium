@@ -4,7 +4,7 @@
 //! project's own defaults go on the project's record; and the permission mode new threads start in, as T3 Code's
 //! setting for new threads, which its server keeps.
 
-use nullcode_protocol::{Remembered, RuntimeMode, Selection, Writer};
+use lithium_protocol::{Remembered, RuntimeMode, Selection, Writer};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -67,7 +67,7 @@ impl Remembering {
         held.last = Some(agent.to_owned());
         let bytes = serde_json::to_vec(&*held).expect("what is remembered is JSON");
         if let Err(error) = crate::store::replace(&self.path, &bytes) {
-            eprintln!("nullcoded: the choices remembered for new threads cannot be kept: {error}");
+            eprintln!("lithiumd: the choices remembered for new threads cannot be kept: {error}");
         }
         held.agents.get(agent).cloned()
     }
@@ -112,7 +112,7 @@ impl DefaultMode {
         *held = mode;
         let bytes = serde_json::to_vec(&ModeFile { mode }).expect("the default mode is JSON");
         if let Err(error) = crate::store::replace(&self.path, &bytes) {
-            eprintln!("nullcoded: the permission mode for new threads cannot be kept: {error}");
+            eprintln!("lithiumd: the permission mode for new threads cannot be kept: {error}");
         }
         true
     }
@@ -123,17 +123,17 @@ impl DefaultMode {
 fn read<T: DeserializeOwned>(path: &Path, what: &str) -> Option<T> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
-            .inspect_err(|_| eprintln!("nullcoded: cannot read {what}, which the daemon takes as unset"))
+            .inspect_err(|_| eprintln!("lithiumd: cannot read {what}, which the daemon takes as unset"))
             .ok(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
-            eprintln!("nullcoded: cannot read {what}, which the daemon takes as unset: {error}");
+            eprintln!("lithiumd: cannot read {what}, which the daemon takes as unset: {error}");
             None
         }
     }
 }
 
-/// Who writes the text Null Code has written for the user, as the user chose, kept in one file of the state directory,
+/// Who writes the text Lithium has written for the user, as the user chose, kept in one file of the state directory,
 /// as T3 Code keeps its text generation model among its server's settings; T3 Code's own choice until the user makes
 /// one.
 pub(crate) struct Writing {
@@ -162,7 +162,7 @@ impl Writing {
         }
         let bytes = serde_json::to_vec(&writer).expect("who writes is JSON");
         if let Err(error) = crate::store::replace(&self.path, &bytes) {
-            eprintln!("nullcoded: who writes text for the user cannot be kept: {error}");
+            eprintln!("lithiumd: who writes text for the user cannot be kept: {error}");
         }
         *held = writer;
         true

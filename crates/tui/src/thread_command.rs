@@ -1,32 +1,32 @@
-//! `nullcode thread send` and `nullcode thread show`: a script sends a message to a thread, and waits for its reply
+//! `lithium thread send` and `lithium thread show`: a script sends a message to a thread, and waits for its reply
 //! if it asks, or reads where a thread stands and its latest messages, as T3 Code's `t3 thread send` and `t3 thread
-//! show` do. Each reads the thread as the daemon's thread tools do, by [`nullcode_protocol::runs`], and prints what it
+//! show` do. Each reads the thread as the daemon's thread tools do, by [`lithium_protocol::runs`], and prints what it
 //! read exactly, since a script reads it; only its failures are cut to a printable line.
 
 use crate::link::Link;
-use nullcode_protocol::runs::{Run, RunStatus, is_message};
-use nullcode_protocol::{ClientMessage, DaemonMessage, ItemId, ItemKind, SendId, Thread, ThreadId};
+use lithium_protocol::runs::{Run, RunStatus, is_message};
+use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, ItemKind, SendId, Thread, ThreadId};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 
 pub const SYNOPSIS: &str = "       \
-nullcode thread send [--on <machine>] <id> <message> [--wait] [--json]
-       nullcode thread show [--on <machine>] <id> [--messages <n>] [--json]";
+lithium thread send [--on <machine>] <id> <message> [--wait] [--json]
+       lithium thread show [--on <machine>] <id> [--messages <n>] [--json]";
 
 pub const ABOUT: &str = "\
-nullcode thread send sends <message>, or with - what stdin holds, to the thread <id>, which takes it as its next turn,
+lithium thread send sends <message>, or with - what stdin holds, to the thread <id>, which takes it as its next turn,
 interrupting nothing, and prints Sent., or Queued. where a turn runs before it. With --wait it prints the agent's reply
 once the turn ends, following what the turn delegated where the thread was idle, and exits 1 if the turn does not
-complete and 2 if the thread waits for an answer. nullcode thread show prints the thread's title, where it stands, and
+complete and 2 if the thread waits for an answer. lithium thread show prints the thread's title, where it stands, and
 its latest <n> messages, 10 unless told. --json prints JSON instead. With --on, <id> is a thread of <machine>, a
 machine this one pairs with, reached through this machine's daemon.";
 
 /// Where a command reaches its thread: the daemon at the path, or through it the daemon of the machine named.
 type Daemon<'a> = (&'a Path, Option<&'a str>);
 
-/// What `nullcode thread` is asked to do.
+/// What `lithium thread` is asked to do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     /// Send `message` to `thread`, or what stdin holds where it is `-`.
@@ -79,7 +79,7 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<(Option<Strin
         (Some("show"), [id]) => Command::Show { thread: thread(id)?, messages: messages.unwrap_or(10), json },
         _ => {
             return Err(
-                "nullcode thread takes send with a thread's id and a message, or show with a thread's id".to_owned()
+                "lithium thread takes send with a thread's id and a message, or show with a thread's id".to_owned()
             );
         }
     };
@@ -226,7 +226,7 @@ async fn finish(
     };
     let failed = match waited {
         Waited::NeedsInput => {
-            Some((2, format!("Thread {} is waiting for an answer. Open it in Null Code to respond.", id.0)))
+            Some((2, format!("Thread {} is waiting for an answer. Open it in Lithium to respond.", id.0)))
         }
         Waited::Ended(..) if status != "completed" => {
             let reason = error.map_or(".".to_owned(), |error| format!(": {error}"));
@@ -324,9 +324,9 @@ async fn show(daemon: Daemon<'_>, id: ThreadId, count: usize, json: bool) -> Res
 mod tests {
     use super::*;
     use crate::testing::TestDirectory;
-    use nullcode_protocol::{Choice, Question};
-    use nullcoded::{Agent, Agents, FromUser, Git, LocalSocket, REPLY, Start, Store, Terminals, TestAgent, Turn};
-    use nullcoded::{TurnFuture, serve};
+    use lithium_protocol::{Choice, Question};
+    use lithiumd::{Agent, Agents, FromUser, Git, LocalSocket, REPLY, Start, Store, Terminals, TestAgent, Turn};
+    use lithiumd::{TurnFuture, serve};
 
     /// The test agent, but for the message "Ask.", which it answers with a question it waits on until interrupted.
     struct Asks(TestAgent);
@@ -356,8 +356,7 @@ mod tests {
     #[test]
     fn a_send_that_waits_prints_the_reply_or_exits_2_on_a_question() {
         let places = TestDirectory::new("thread-command");
-        let (socket, state, folder) =
-            (places.socket("nullcoded.sock"), places.0.join("state"), places.0.join("folder"));
+        let (socket, state, folder) = (places.socket("lithiumd.sock"), places.0.join("state"), places.0.join("folder"));
         std::fs::create_dir_all(&folder).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let store = Store::open(&state).unwrap();

@@ -4,11 +4,11 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{
+use lithium_protocol::{
     ClientMessage, DaemonMessage, Model, ModelList, OptionValue, Options, Remembered, RuntimeMode, Selection, SendId,
     ThreadEvent,
 };
-use nullcoded::{Agents, TestAgent};
+use lithiumd::{Agents, TestAgent};
 use std::time::Duration;
 
 fn agents() -> Agents {

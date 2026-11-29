@@ -6,7 +6,7 @@ use super::{WRITING_LIMIT, Write, Writing, given, said, variables};
 use crate::accounts::Launching;
 use crate::git::Git;
 use crate::git::actions::Scratch;
-use nullcode_protocol::ModelList;
+use lithium_protocol::ModelList;
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::path::Path;

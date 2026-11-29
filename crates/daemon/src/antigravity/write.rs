@@ -252,7 +252,7 @@ impl Helper {
     }
 
     /// Answers `agy`'s request `id`, of `method`, so that it asks no more: a permission request as cancelled, and any
-    /// other as one Null Code does not serve.
+    /// other as one Lithium does not serve.
     fn refuse(&mut self, id: agent_client_protocol_schema::v1::RequestId, method: &str) {
         match method {
             "session/request_permission" => self.adapter.send(&rpc::reply(id, cancelled())),
@@ -309,7 +309,7 @@ fn holds_only_its_own(folder: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::child::tests::{Script, playing};
-    use nullcode_protocol::{ModelList, Options};
+    use lithium_protocol::{ModelList, Options};
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
 

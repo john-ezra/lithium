@@ -17,7 +17,7 @@
 //!                        on, as JSON, replaced whole
 //! defaults.json          the permission mode new threads start in, replaced whole
 //! schedules.json         the scheduled tasks, which the daemon's schedules keep, replaced whole at each change
-//! writer.json            who writes the text Null Code has written for the user, as the user chose, replaced whole
+//! writer.json            who writes the text Lithium has written for the user, as the user chose, replaced whole
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
@@ -32,7 +32,7 @@ pub(crate) use journal::{Journal, Unrecorded};
 
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
-use nullcode_protocol::{
+use lithium_protocol::{
     Attachment, ContentHash, DelegatedFrom, ItemId, ProjectId, SendId, Thread, ThreadEvent, ThreadId, Upload, decode,
     encode,
 };
@@ -44,8 +44,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
-/// What a thread file's header names as its format. A file that names another is not a Null Code thread.
-const FORMAT: &str = "nullcode-thread";
+/// What a thread file's header names as its format. A file that names another is not a Lithium thread.
+const FORMAT: &str = "lithium-thread";
 
 /// The version of the thread file's shape. Any change this daemon's readers would misread raises it, including a
 /// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see. A member
@@ -283,7 +283,7 @@ impl Store {
         lock.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!("another nullcoded is using the state in {}", directory.display()),
+                format!("another lithiumd is using the state in {}", directory.display()),
             ),
             TryLockError::Error(error) => error,
         })?;
@@ -368,7 +368,7 @@ impl Store {
             });
         }
         if let Err(error) = self.sweep() {
-            eprintln!("nullcoded: cannot remove the stored content no thread refers to: {error}");
+            eprintln!("lithiumd: cannot remove the stored content no thread refers to: {error}");
         }
         Ok(())
     }
@@ -408,7 +408,7 @@ impl Store {
         &self.0.defaults
     }
 
-    /// Where the daemon keeps who writes the text Null Code has written for the user.
+    /// Where the daemon keeps who writes the text Lithium has written for the user.
     pub(crate) fn writer(&self) -> &Path {
         &self.0.writer
     }
@@ -579,7 +579,7 @@ impl Store {
         let LoadedThread { thread, next_item, kept, origin, handed, settling, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
-            eprintln!("nullcoded: {} ends in a line cut short, which is dropped", file.path.display());
+            eprintln!("lithiumd: {} ends in a line cut short, which is dropped", file.path.display());
         }
         StoredThread { thread, next_item, kept, origin, handed, settling, journal: self.journal(&open, file) }
     }
@@ -632,7 +632,7 @@ impl Store {
         journal.remove()?;
         self.0.journals.lock().expect("the list of journals is consistent").retain(|shared| !shared.is(journal));
         if let Err(error) = sync_directory(&self.0.threads) {
-            eprintln!("nullcoded: cannot sync a thread's removal to disk: {error}");
+            eprintln!("lithiumd: cannot sync a thread's removal to disk: {error}");
         }
         self.0.content.forget(id);
         Ok(())
@@ -773,11 +773,11 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
     let first = lines.next().ok_or_else(|| "it has no header".to_owned())?;
     let identity: Identity = decode(first).map_err(|error| format!("its header, line 1, is {error}"))?;
     if identity.format != FORMAT {
-        return Err("its header, line 1, names a format other than a Null Code thread's".to_owned());
+        return Err("its header, line 1, names a format other than a Lithium thread's".to_owned());
     }
     if identity.version != VERSION {
         return Err(format!(
-            "it is written in thread format version {}, and this nullcoded reads only version {VERSION}",
+            "it is written in thread format version {}, and this lithiumd reads only version {VERSION}",
             identity.version
         ));
     }
@@ -851,9 +851,9 @@ fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
 pub(crate) mod tests {
     pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
-    use nullcode_protocol::{Item, ItemId, ItemKind, ItemState};
+    use lithium_protocol::{Item, ItemId, ItemKind, ItemState};
 
-    use nullcode_testing::TestFolder;
+    use lithium_testing::TestFolder;
 
     /// The most a path inside a [`TestDirectory`] may add to its own, so that a socket may be bound at it.
     const LONGEST_INSIDE: usize = 32;
@@ -868,7 +868,7 @@ pub(crate) mod tests {
 
     impl TestDirectory {
         pub(crate) fn new() -> Self {
-            let own = TestFolder::new("nullcoded-store-test", LONGEST_INSIDE);
+            let own = TestFolder::new("lithiumd-store-test", LONGEST_INSIDE);
             Self(own.path().join(STATE), own)
         }
 
@@ -911,7 +911,7 @@ pub(crate) mod tests {
     /// writes one now.
     pub(super) fn header(id: u64, version: u32) -> String {
         format!(
-            "{{\"format\":\"nullcode-thread\",\"version\":{version},\"id\":{id},\"agent\":\"test\",\"folder\":\"/\",\"visits\":true}}\n"
+            "{{\"format\":\"lithium-thread\",\"version\":{version},\"id\":{id},\"agent\":\"test\",\"folder\":\"/\",\"visits\":true}}\n"
         )
     }
 
@@ -975,7 +975,7 @@ pub(crate) mod tests {
             worktree: false,
             terminal: false,
             settings: Default::default(),
-            limits: nullcode_protocol::Limits::NotYetKnown,
+            limits: lithium_protocol::Limits::NotYetKnown,
             ended: Some(ItemId(0)),
             seen: None,
         };
@@ -1063,7 +1063,7 @@ pub(crate) mod tests {
         assert_eq!(created.thread, Thread { started_by: Some(send_id), ..Thread::new(ThreadId(1), "test", "/") });
         let made = created.settling.made.unwrap();
         let header = format!(
-            "{{\"format\":\"nullcode-thread\",\"version\":{VERSION},\"id\":1,\"agent\":\"test\",\"folder\":\"/\",\"visits\":true,\"send_id\":\"{send_id}\",\"made\":{made}}}\n"
+            "{{\"format\":\"lithium-thread\",\"version\":{VERSION},\"id\":1,\"agent\":\"test\",\"folder\":\"/\",\"visits\":true,\"send_id\":\"{send_id}\",\"made\":{made}}}\n"
         );
         assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), header);
         let loaded = Store::open(&directory.0).unwrap().load(ThreadId(1)).unwrap();
@@ -1124,7 +1124,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let (changes, thread) = one_exchange();
-        let before = "{\"format\":\"nullcode-thread\",\"version\":4,\"id\":1,\"agent\":\"test\",\"folder\":\"/\"}\n";
+        let before = "{\"format\":\"lithium-thread\",\"version\":4,\"id\":1,\"agent\":\"test\",\"folder\":\"/\"}\n";
         std::fs::write(directory.thread_file(1), before.to_owned() + &changes).unwrap();
 
         let loaded = store.load(ThreadId(1)).unwrap();
@@ -1158,7 +1158,7 @@ pub(crate) mod tests {
         let damaged = [
             (
                 &format!(
-                    r#"{{"format":"nullcode-thread","version":{VERSION},"id":"MARKER-7Q","agent":"test","folder":"/"}}"#
+                    r#"{{"format":"lithium-thread","version":{VERSION},"id":"MARKER-7Q","agent":"test","folder":"/"}}"#
                 ),
                 1,
             ),

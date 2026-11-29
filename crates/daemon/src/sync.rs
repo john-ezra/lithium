@@ -29,7 +29,7 @@ use crate::github::Target;
 use crate::github::pulls::{self, Summary};
 use crate::thread::Thread;
 use crate::watch::{closes_any, now, target_of};
-use nullcode_protocol::{PullRequestLink, PullRequestSnapshot, PullRequestState, ThreadEvent, ThreadId};
+use lithium_protocol::{PullRequestLink, PullRequestSnapshot, PullRequestState, ThreadEvent, ThreadId};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -370,7 +370,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
-    use nullcode_protocol::{LinkSource, Organize, PullRequestLink, SendId};
+    use lithium_protocol::{LinkSource, Organize, PullRequestLink, SendId};
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 

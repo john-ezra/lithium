@@ -11,7 +11,7 @@ use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
 use crate::limits::{self, Fill, Gauge, Gauged, NOT_YET_KNOWN};
 use crate::list::{Stands, standing_word};
-use nullcode_protocol::{Context, Limits, Thread, ThreadState};
+use lithium_protocol::{Context, Limits, Thread, ThreadState};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -217,7 +217,7 @@ impl Pen<'_> {
 
     fn pull_requests(&self, thread: &Thread) -> Option<Section> {
         let theme = self.theme;
-        let entry = |link: &nullcode_protocol::PullRequestLink| {
+        let entry = |link: &lithium_protocol::PullRequestLink| {
             let stands = link.standing().map(|standing| standing_word(standing, theme));
             let stands = stands.map(|(word, color)| format!(" {word}").fg(color));
             let watched = link.watching().map(|_| " · watched".fg(theme.muted));

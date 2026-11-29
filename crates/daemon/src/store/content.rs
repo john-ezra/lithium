@@ -1,4 +1,4 @@
-use nullcode_protocol::{Attachment, ContentHash, ThreadId, Upload};
+use lithium_protocol::{Attachment, ContentHash, ThreadId, Upload};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -148,7 +148,7 @@ impl Content {
             return;
         }
         if let Err(error) = self.remove_where(|hash| contents.contains(hash)) {
-            eprintln!("nullcoded: cannot list the content directory to remove what no thread refers to: {error}");
+            eprintln!("lithiumd: cannot list the content directory to remove what no thread refers to: {error}");
         }
     }
 
@@ -164,7 +164,7 @@ impl Content {
             }
             match std::fs::remove_file(&path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    eprintln!("nullcoded: cannot remove {}, which no thread refers to: {error}", path.display());
+                    eprintln!("lithiumd: cannot remove {}, which no thread refers to: {error}", path.display());
                 }
                 _ => {}
             }
@@ -236,7 +236,7 @@ pub(super) mod tests {
     use super::*;
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store};
-    use nullcode_protocol::SendId;
+    use lithium_protocol::SendId;
     use std::os::unix::fs::MetadataExt;
 
     /// The store in `directory`, opened, and a thread it has made, to keep content for.

@@ -24,7 +24,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 
 /// Set for every command a recorder runs.
-const RECORDING: &str = "NULLCODE_CODEX_RECORDING_BY";
+const RECORDING: &str = "LITHIUM_CODEX_RECORDING_BY";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();

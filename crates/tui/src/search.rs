@@ -17,8 +17,8 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::{self, KeysLine};
 use crate::list::{OnMachine, branch_shown};
-use nullcode_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
-use nullcode_protocol::{
+use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
+use lithium_protocol::{
     ClientMessage, FoundMessage, FoundThread, Head, HintField, ItemId, Marked, ProjectId, ThreadId,
 };
 use opentui::input::KeyEvent;
@@ -125,7 +125,7 @@ enum Choice {
     Command(usize),
     Project(ProjectId),
     /// A thread listed with nothing typed, or found by its title, or else by what `hint` says.
-    Thread(ThreadId, Option<nullcode_protocol::Hint>),
+    Thread(ThreadId, Option<lithium_protocol::Hint>),
     Message(FoundMessage),
     /// A key the keys view lists, by its section and its place in it.
     Key(usize, usize),

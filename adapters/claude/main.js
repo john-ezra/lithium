@@ -1,4 +1,4 @@
-// Hosts Anthropic's Agent SDK for the Null Code daemon, which holds every decision. The first line on stdin is the
+// Hosts Anthropic's Agent SDK for the Lithium daemon, which holds every decision. The first line on stdin is the
 // options for one query(), passed on untouched but for the permission callback, which JSON cannot carry. Each later
 // line is {"type":"interrupt"}, which interrupts the query; {"type":"permission_result","id":...,"result":...}, the
 // daemon's answer to a permission request; a call of the query's, {"type":"supported_models","id":...,"fields":...},

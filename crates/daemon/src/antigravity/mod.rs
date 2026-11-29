@@ -1,5 +1,5 @@
 //! Antigravity, reached by speaking the Agent Client Protocol to `agy acp` over its standard input and output.
-//! Null Code is the protocol's client: it opens a session in the thread's folder, sends each message as a prompt,
+//! Lithium is the protocol's client: it opens a session in the thread's folder, sends each message as a prompt,
 //! shows what Antigravity streams back, puts Antigravity's permission requests to the user, and passes on the
 //! user's interrupt. It offers Antigravity nothing of its own to use but the daemon's tools: no reading or writing of
 //! files and no terminals, so everything else Antigravity does it does itself, and asks permission for as its settings
@@ -23,7 +23,7 @@ use agent_client_protocol_schema::v1::{
     McpServerStdio, NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
     ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
-use nullcode_protocol::{Answer, CommandList, ItemId, Model, ModelList, Selection, Takes, ThreadId};
+use lithium_protocol::{Answer, CommandList, ItemId, Model, ModelList, Selection, Takes, ThreadId};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -84,8 +84,8 @@ struct Failed {
 /// the last to say offered, for a folder no session has said of yet, as T3 Code keeps them; and where to say each
 /// folder whose commands a session has changed.
 struct Offered {
-    by_folder: HashMap<PathBuf, Vec<nullcode_protocol::Command>>,
-    last: Vec<nullcode_protocol::Command>,
+    by_folder: HashMap<PathBuf, Vec<lithium_protocol::Command>>,
+    last: Vec<lithium_protocol::Command>,
     changed: broadcast::Sender<PathBuf>,
 }
 
@@ -240,7 +240,7 @@ impl Antigravity {
     }
 
     /// Offers Antigravity the daemon's tools, through `bridge`, which each session an `agy` opens, resumes, or loads
-    /// starts as the tool server `nullcode`, with a token made as the `agy` starts and live until its process group
+    /// starts as the tool server `lithium`, with a token made as the `agy` starts and live until its process group
     /// has ended. Only an `agy` [`Self::spawning`] starts holds its token, as what [`Self::new`] makes has no process
     /// of its own.
     pub fn offering(self, bridge: Bridge) -> Self {
@@ -397,7 +397,7 @@ struct Connection {
 }
 
 /// How a turn fails when Antigravity is not signed in, which it says by refusing a call as the protocol says.
-/// Signing in is the user's to do, in `agy` itself: Null Code starts none of its ways of signing in.
+/// Signing in is the user's to do, in `agy` itself: Lithium starts none of its ways of signing in.
 const SIGN_IN: &str = "Antigravity is not signed in, so it did not take this message. Run `agy` in a terminal and \
                        sign in there, then send the message again.";
 
@@ -408,9 +408,9 @@ const PARTWAY: &str = "Antigravity stopped partway through this turn.";
 const SIGNED_OUT_PARTWAY: &str = "Antigravity stopped partway through this turn because it is not signed in. Run `agy` \
                                   in a terminal and sign in there, then send your next message.";
 
-/// How a turn fails when `agy` does not answer as the protocol says, before Null Code has sent it anything but the
+/// How a turn fails when `agy` does not answer as the protocol says, before Lithium has sent it anything but the
 /// opening of the protocol.
-const UNFOLLOWABLE: &str = "Antigravity did not answer as the Agent Client Protocol says, so Null Code cannot follow \
+const UNFOLLOWABLE: &str = "Antigravity did not answer as the Agent Client Protocol says, so Lithium cannot follow \
                             it, and this message was not sent.";
 
 /// How a turn fails when the session the thread had is gone, which the next message replaces.
@@ -479,11 +479,11 @@ impl Connection {
     fn unasked(&mut self, incoming: Result<Incoming, Unreadable>) {
         match incoming {
             Ok(Incoming::Request { id, method, .. }) if method == "session/request_permission" => {
-                eprintln!("nullcoded: answered as cancelled a permission request Antigravity made while no turn ran");
+                eprintln!("lithiumd: answered as cancelled a permission request Antigravity made while no turn ran");
                 self.adapter.send(&rpc::reply(id, cancelled()));
             }
             Ok(Incoming::Request { id, .. }) => {
-                eprintln!("nullcoded: refused a request of Antigravity's for a method Null Code does not serve");
+                eprintln!("lithiumd: refused a request of Antigravity's for a method Lithium does not serve");
                 self.adapter.send(&rpc::refuse(id));
             }
             Ok(Incoming::Notification { method, params }) if method == "session/update" => {
@@ -491,9 +491,9 @@ impl Connection {
             }
             Ok(Incoming::Notification { .. }) => {}
             Ok(Incoming::Answer { .. } | Incoming::Stray) => {
-                eprintln!("nullcoded: skipped an answer from Antigravity to no call Null Code awaits");
+                eprintln!("lithiumd: skipped an answer from Antigravity to no call Lithium awaits");
             }
-            Err(Unreadable) => eprintln!("nullcoded: skipped a line from Antigravity that is not a JSON-RPC message"),
+            Err(Unreadable) => eprintln!("lithiumd: skipped a line from Antigravity that is not a JSON-RPC message"),
         }
     }
 
@@ -548,7 +548,7 @@ impl Connection {
             match self.call("session/set_config_option", set, turn).await {
                 Ok(answered) => self.config.hear_answer(&answered),
                 Err(Unanswered::Refused(Refusal { code: ErrorCode::InvalidParams, .. })) => {
-                    eprintln!("nullcoded: Antigravity refused the thinking level chosen, and runs at its own");
+                    eprintln!("lithiumd: Antigravity refused the thinking level chosen, and runs at its own");
                 }
                 Err(unanswered) => return Err(unanswered),
             }
@@ -580,7 +580,7 @@ impl Connection {
     }
 }
 
-/// The daemon's tools as `agy` is to start them for a session: `tools` as the server `nullcode`.
+/// The daemon's tools as `agy` is to start them for a session: `tools` as the server `lithium`.
 fn mcp_server(tools: &Server) -> McpServer {
     let env = tools.env.iter().map(|(name, value)| EnvVariable::new(*name, value)).collect();
     let args = tools.args.iter().map(|arg| (*arg).to_owned()).collect();
@@ -588,7 +588,7 @@ fn mcp_server(tools: &Server) -> McpServer {
 }
 
 /// The name Antigravity knows the daemon's tool server by.
-const TOOL_SERVER: &str = "nullcode";
+const TOOL_SERVER: &str = "lithium";
 
 /// The answer to a permission request that allows nothing, as the protocol answers one whose turn is cancelled.
 fn cancelled() -> RequestPermissionResponse {
@@ -602,7 +602,7 @@ fn chosen(option: Option<String>) -> RequestPermissionResponse {
             RequestPermissionResponse::new(RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option)))
         }
         None => {
-            eprintln!("nullcoded: answered as cancelled a permission request that offered no option for the answer");
+            eprintln!("lithiumd: answered as cancelled a permission request that offered no option for the answer");
             cancelled()
         }
     }
@@ -687,7 +687,7 @@ impl AntigravityAgent {
             Some(agreed) if agreed.version == 1 => agreed,
             Some(agreed) => {
                 return Err(TurnFailed(format!(
-                    "Antigravity speaks version {} of the Agent Client Protocol, and Null Code speaks only version \
+                    "Antigravity speaks version {} of the Agent Client Protocol, and Lithium speaks only version \
                      1, so this message was not sent.",
                     agreed.version
                 )));
@@ -774,7 +774,7 @@ impl AntigravityAgent {
             Unanswered::Stopped => connection.adapter.stopped(Some(NOT_SENT.to_owned())).await,
             Unanswered::Interrupted => INTERRUPTED.to_owned(),
             Unanswered::Late => format!(
-                "Antigravity did not answer for {} seconds as it started, so Null Code stopped it, and this message \
+                "Antigravity did not answer for {} seconds as it started, so Lithium stopped it, and this message \
                  was not sent.",
                 ANSWER_WITHIN.as_secs()
             ),
@@ -859,14 +859,14 @@ impl AntigravityAgent {
                 Ok(Incoming::Answer { id, outcome, .. }) if id == prompt => {
                     for (_, open) in asked {
                         eprintln!(
-                            "nullcoded: answered as cancelled a permission request still open as Antigravity's turn ended"
+                            "lithiumd: answered as cancelled a permission request still open as Antigravity's turn ended"
                         );
                         connection.adapter.send(&rpc::reply(open.request, cancelled()));
                     }
                     let ended = match outcome {
                         Ok(result) => translate::turn_ended(&result).map_err(|why| {
                             if why == translate::UNKNOWN_REASON {
-                                eprintln!("nullcoded: Antigravity ended a turn for a reason Null Code does not know");
+                                eprintln!("lithiumd: Antigravity ended a turn for a reason Lithium does not know");
                             }
                             TurnFailed(why.to_owned())
                         }),
@@ -896,13 +896,13 @@ impl AntigravityAgent {
                     apply(translator.update(params.as_deref()), turn, &mut items, &mut taken).await;
                 }
                 Ok(Incoming::Notification { .. }) => {
-                    eprintln!("nullcoded: skipped a notification from Antigravity of a method Null Code does not know");
+                    eprintln!("lithiumd: skipped a notification from Antigravity of a method Lithium does not know");
                 }
                 Ok(Incoming::Request { id, method, params }) if method == "session/request_permission" => {
                     let request = match translator.permission(params.as_deref()) {
                         Ok(request) => request,
                         Err(what) => {
-                            eprintln!("nullcoded: answered as cancelled {what} from Antigravity");
+                            eprintln!("lithiumd: answered as cancelled {what} from Antigravity");
                             connection.adapter.send(&rpc::reply(id, cancelled()));
                             continue;
                         }
@@ -926,15 +926,15 @@ impl AntigravityAgent {
                     }
                 }
                 Ok(Incoming::Request { id, .. }) => {
-                    eprintln!("nullcoded: refused a request of Antigravity's for a method Null Code does not serve");
+                    eprintln!("lithiumd: refused a request of Antigravity's for a method Lithium does not serve");
                     connection.adapter.send(&rpc::refuse(id));
                 }
                 Ok(Incoming::Answer { id, .. }) if superseded.contains(&id) => {}
                 Ok(Incoming::Answer { .. } | Incoming::Stray) => {
-                    eprintln!("nullcoded: skipped an answer from Antigravity to no call Null Code awaits");
+                    eprintln!("lithiumd: skipped an answer from Antigravity to no call Lithium awaits");
                 }
                 Err(Unreadable) => {
-                    eprintln!("nullcoded: skipped a line from Antigravity that is not a JSON-RPC message");
+                    eprintln!("lithiumd: skipped a line from Antigravity that is not a JSON-RPC message");
                 }
             }
         }
@@ -981,7 +981,7 @@ async fn apply(steps: Vec<Step>, turn: &mut Turn, items: &mut HashMap<Key, OpenI
                     let _ = turn.attach(item, "text/plain", missing.into_bytes()).await;
                 }
             }
-            Step::Skipped(what) => eprintln!("nullcoded: skipped {what} from Antigravity"),
+            Step::Skipped(what) => eprintln!("lithiumd: skipped {what} from Antigravity"),
             Step::Context(context) => turn.context(context),
         }
     }
@@ -1031,7 +1031,7 @@ mod tests {
     use crate::agent::tests::{Started, answered_within, ended, items, started};
     use crate::child::tests::{LONGER_THAN_THE_PIPE, Script, deaf_after, playing};
     use crate::thread::Sent;
-    use nullcode_protocol::ItemKind::{self, Failure, Interruption, UserMessage};
+    use lithium_protocol::ItemKind::{self, Failure, Interruption, UserMessage};
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1073,7 +1073,7 @@ mod tests {
         let conversation = answered_within(Box::new(agent), ANSWER_WITHIN * 2).await;
 
         let (items, took) = conversation.expect("the turn never ended");
-        let why = "Antigravity did not answer for 60 seconds as it started, so Null Code stopped it, and this message \
+        let why = "Antigravity did not answer for 60 seconds as it started, so Lithium stopped it, and this message \
                    was not sent.";
         let expected = [(UserMessage, "First".to_owned()), (Failure, why.to_owned())];
         assert_eq!((items, took), (expected.to_vec(), ANSWER_WITHIN));
@@ -1140,7 +1140,7 @@ mod tests {
 
         thread.send(Sent::typed(LONGER_THAN_THE_PIPE.to_owned())).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
-        thread.interrupt(nullcode_protocol::ItemId(0));
+        thread.interrupt(lithium_protocol::ItemId(0));
         let in_time = tokio::time::timeout(Duration::from_secs(1), ended(&mut events)).await;
 
         assert!(in_time.is_ok(), "the interrupt did not end the turn");
@@ -1149,9 +1149,9 @@ mod tests {
         assert_eq!(items(&thread), expected.map(|(kind, text)| (kind, text.to_owned())));
     }
 
-    /// The Agent Client Protocol's ids include `null`: a request with that id is a request, which Null Code answers by
+    /// The Agent Client Protocol's ids include `null`: a request with that id is a request, which Lithium answers by
     /// it, refusing what it does not serve, and an error with that id answers a request whose id could not be read,
-    /// which is none Null Code made, since it numbers every call, so it is passed over, and the call's answer is
+    /// which is none Lithium made, since it numbers every call, so it is passed over, and the call's answer is
     /// still awaited.
     #[tokio::test(start_paused = true)]
     async fn a_null_id_from_agy_names_a_request_answered_by_it_or_an_error_answering_no_call() {

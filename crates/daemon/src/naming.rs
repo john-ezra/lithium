@@ -11,7 +11,7 @@ use crate::head::Heads;
 use crate::store::Store;
 use crate::thread::{FirstMessage, Thread};
 use crate::writer::{Asked, Kind, Writer, limited};
-use nullcode_protocol::{Attachment, Retitled, SendId};
+use lithium_protocol::{Attachment, Retitled, SendId};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,7 +41,7 @@ const BRANCH_KEYS: &[(&str, Kind)] = &[("branch", Kind::Text)];
 const BRANCH_LIMIT: Duration = Duration::from_secs(20);
 
 /// What the branches the provider names are put under, as T3 Code puts its own under `t3` by default.
-const BRANCH_PREFIX: &str = "nullcode";
+const BRANCH_PREFIX: &str = "lithium";
 
 /// A title the thread has asked to be written, numbered among the thread's, so that one asked for later, or a title
 /// the user gives in the meantime, has what it comes to go nowhere.
@@ -169,7 +169,7 @@ fn avoid_rule(project: &str, others: &str) -> String {
 
 fn first_title_prompt(project: &str) -> String {
     format!(
-        r#"Generate a title that will help the user recognize this Null Code thread weeks later.
+        r#"Generate a title that will help the user recognize this Lithium thread weeks later.
 Return JSON with keys title and needsRefinement.
 Set needsRefinement to true only if the subject is still unknown, such as an unresolved link, "fix this", or an unexplained attachment. Otherwise set it to false.
 
@@ -202,7 +202,7 @@ Editorial rules:
 
 fn title_again_prompt(previous: &str, project: &str) -> String {
     format!(
-        r#"Regenerate the title for an existing Null Code thread so the user can recognize it weeks later.
+        r#"Regenerate the title for an existing Lithium thread so the user can recognize it weeks later.
 The previous title was {}.
 Return JSON with keys title and needsRefinement. Set needsRefinement to false.
 

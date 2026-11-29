@@ -1,5 +1,5 @@
 //! Codex, reached through `codex app-server`, which speaks JSON-RPC over its standard input and output. Everything
-//! Null Code decides about Codex is decided here: how a conversation is started and resumed, when Codex asks before
+//! Lithium decides about Codex is decided here: how a conversation is started and resumed, when Codex asks before
 //! it acts, and how its requests are answered.
 //!
 //! Each thread has an app-server of its own while it is in use, started as the thread's first message is sent, and
@@ -23,8 +23,8 @@ use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use crate::tools::{self, Bridge, Issued};
 use ask::{Allowed, Asked, Question};
 use commands::GoalCommand;
-use nullcode_protocol::DecodeError;
-use nullcode_protocol::{Answer, ItemId, ItemKind, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
+use lithium_protocol::DecodeError;
+use lithium_protocol::{Answer, ItemId, ItemKind, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
 use options::{EFFORT, SERVICE_TIER, model_options};
 use protocol::{
     About, AccountReadParams, AccountResponse, ApprovalsReviewer, AskForApproval, Asking, ClientInfo, ClientRequest,
@@ -70,21 +70,21 @@ fn policy(mode: RuntimeMode) -> (AskForApproval, ApprovalsReviewer, SandboxPolic
     }
 }
 
-/// How Null Code begins a session with an app-server: it takes Codex's experimental fields, as T3 Code does, for the
+/// How Lithium begins a session with an app-server: it takes Codex's experimental fields, as T3 Code does, for the
 /// collaboration mode that puts a turn in Plan.
 fn initialize() -> ClientRequest {
-    let client_info = ClientInfo { name: "nullcode".to_owned(), version: env!("CARGO_PKG_VERSION").to_owned() };
+    let client_info = ClientInfo { name: "lithium".to_owned(), version: env!("CARGO_PKG_VERSION").to_owned() };
     ClientRequest::Initialize(InitializeParams {
         client_info,
         capabilities: InitializeCapabilities { experimental_api: true },
     })
 }
 
-/// What Codex is told of a request that Null Code does not put to the user.
-const UNANSWERABLE: &str = "Null Code does not answer this request.";
+/// What Codex is told of a request that Lithium does not put to the user.
+const UNANSWERABLE: &str = "Lithium does not answer this request.";
 
-/// What Codex is told of a request whose parameters Null Code cannot read.
-const UNREADABLE: &str = "Null Code cannot read this request.";
+/// What Codex is told of a request whose parameters Lithium cannot read.
+const UNREADABLE: &str = "Lithium cannot read this request.";
 
 /// The daemon's tools that Codex is to call only directly, never from code it runs, which would call one that waits
 /// as a nested call and poll it.
@@ -409,38 +409,38 @@ async fn input(text: &str, attached: &[Attached]) -> Result<Vec<UserInput>, Turn
     Ok(input)
 }
 
-/// What Null Code says, after a failure that may be Codex not following the protocol Null Code speaks, of the Codex
+/// What Lithium says, after a failure that may be Codex not following the protocol Lithium speaks, of the Codex
 /// it follows and of the one it met, whose version is `met`, if it said.
 fn versions(met: Option<&str>) -> String {
     match met {
-        Some(met) => format!("Null Code follows {SCHEMA_OF}, and this is Codex {met}."),
-        None => format!("Null Code follows {SCHEMA_OF}, and this Codex has not said its version."),
+        Some(met) => format!("Lithium follows {SCHEMA_OF}, and this is Codex {met}."),
+        None => format!("Lithium follows {SCHEMA_OF}, and this Codex has not said its version."),
     }
 }
 
-/// Answers Codex's request `id`, of the kind `kind`, as denied, or refuses it if Null Code does not answer its kind.
+/// Answers Codex's request `id`, of the kind `kind`, as denied, or refuses it if Lithium does not answer its kind.
 fn turn_away(adapter: &mut Adapter, id: &RequestId, kind: Option<Asking>) {
     match kind {
         Some(kind) => adapter.send(&protocol::answer(id, &ask::denial(kind))),
         None => {
-            eprintln!("nullcoded: refused a request of Codex's that Null Code does not answer");
+            eprintln!("lithiumd: refused a request of Codex's that Lithium does not answer");
             adapter.send(&protocol::refusal(id, METHOD_NOT_FOUND, UNANSWERABLE));
         }
     }
 }
 
-/// Refuses Codex's request `id`, whose parameters Null Code cannot read, as `error` says.
+/// Refuses Codex's request `id`, whose parameters Lithium cannot read, as `error` says.
 fn refuse_unreadable(adapter: &mut Adapter, id: &RequestId, error: &DecodeError) {
-    eprintln!("nullcoded: refused a request of Codex's that Null Code cannot read, which is {error}");
+    eprintln!("lithiumd: refused a request of Codex's that Lithium cannot read, which is {error}");
     adapter.send(&protocol::refusal(id, INVALID_PARAMS, UNREADABLE));
 }
 
 /// Why a request of the handshake has no answer to go on with.
 enum Unanswered {
     Refused(RpcError),
-    /// Codex answered with what Null Code cannot read.
+    /// Codex answered with what Lithium cannot read.
     Unreadable,
-    /// The app-server stopped first, or was stopped, having written in place of the answer what Null Code cannot read
+    /// The app-server stopped first, or was stopped, having written in place of the answer what Lithium cannot read
     /// or given none in time, as these words say, which end with what it wrote to its stderr if it stopped by itself.
     Stopped(String),
 }
@@ -461,7 +461,7 @@ async fn call<T: DeserializeOwned>(
             Awaited::Late => {
                 let secs = ANSWER_WITHIN.as_secs();
                 return Err(Unanswered::Stopped(format!(
-                    "Codex did not answer for {secs} seconds {doing}, so Null Code stopped it."
+                    "Codex did not answer for {secs} seconds {doing}, so Lithium stopped it."
                 )));
             }
             Awaited::Ended => {
@@ -479,7 +479,7 @@ async fn call<T: DeserializeOwned>(
             Ok(Incoming::Request { id, kind, .. }) => turn_away(adapter, &id, Some(kind)),
             Ok(Incoming::Unanswered { id }) => turn_away(adapter, &id, None),
             Ok(_) => {}
-            Err(error) => eprintln!("nullcoded: skipped a line from Codex, which is {error}"),
+            Err(error) => eprintln!("lithiumd: skipped a line from Codex, which is {error}"),
         }
     }
 }
@@ -500,7 +500,7 @@ fn unsent(why: impl std::fmt::Display) -> TurnFailed {
 fn late() -> TurnFailed {
     let secs = ANSWER_WITHIN.as_secs();
     TurnFailed(format!(
-        "Codex had not said whether it took this message {secs} seconds after it was sent, so Null Code stopped it. \
+        "Codex had not said whether it took this message {secs} seconds after it was sent, so Lithium stopped it. \
          This message may or may not have reached Codex; if you still want it answered, send it again."
     ))
 }
@@ -530,10 +530,10 @@ impl Codex {
         let initialized: InitializeResponse =
             call(&mut adapter, 0, initialize(), STARTING).await.map_err(|unanswered| match unanswered {
                 Unanswered::Refused(error) => {
-                    format!("Codex would not begin a session with Null Code: {} {}", error.message, versions(None))
+                    format!("Codex would not begin a session with Lithium: {} {}", error.message, versions(None))
                 }
                 Unanswered::Unreadable => {
-                    format!("Codex began a session in a way Null Code cannot follow. {}", versions(None))
+                    format!("Codex began a session in a way Lithium cannot follow. {}", versions(None))
                 }
                 Unanswered::Stopped(why) => why,
             })?;
@@ -549,7 +549,7 @@ impl Codex {
                     versions(version.as_deref())
                 ),
                 Unanswered::Unreadable => format!(
-                    "Codex said whether anyone is signed in to it in a way Null Code cannot follow. {}",
+                    "Codex said whether anyone is signed in to it in a way Lithium cannot follow. {}",
                     versions(version.as_deref())
                 ),
                 Unanswered::Stopped(why) => why,
@@ -574,7 +574,7 @@ impl Codex {
                 }
                 Unanswered::Refused(error) => format!("Codex could not {doing}: {}", error.message),
                 Unanswered::Unreadable => {
-                    format!("Codex answered in a way Null Code cannot follow. {}", versions(version.as_deref()))
+                    format!("Codex answered in a way Lithium cannot follow. {}", versions(version.as_deref()))
                 }
                 Unanswered::Stopped(why) => why,
             })?;
@@ -585,8 +585,8 @@ impl Codex {
 }
 
 /// The daemon's tools as Codex is to start them for a conversation, which it needs again each time an app-server
-/// resumes it: `tools` as the server `nullcode`, less what Codex is to call only directly, and again as
-/// `nullcode-direct`, with only that, kept out of the code Codex runs and out of the tools it holds back until asked
+/// resumes it: `tools` as the server `lithium`, less what Codex is to call only directly, and again as
+/// `lithium-direct`, with only that, kept out of the code Codex runs and out of the tools it holds back until asked
 /// for. Each is set by its own path, so that the user's own tool servers stay.
 fn config(tools: &tools::Server) -> protocol::Config {
     let env: serde_json::Map<_, _> = tools.env.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
@@ -597,8 +597,8 @@ fn config(tools: &tools::Server) -> protocol::Config {
     direct["enabled_tools"] = json!(DIRECT_ONLY);
     direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
     protocol::Config::from_iter([
-        ("mcp_servers.nullcode".to_owned(), all),
-        ("mcp_servers.nullcode-direct".to_owned(), direct),
+        ("mcp_servers.lithium".to_owned(), all),
+        ("mcp_servers.lithium-direct".to_owned(), direct),
     ])
 }
 
@@ -790,7 +790,7 @@ impl CodexAgent {
             }
             Err(Unanswered::Refused(error)) => format!("Codex could not take the conversation back: {}", error.message),
             Err(Unanswered::Unreadable) => {
-                format!("Codex answered in a way Null Code cannot follow. {}", versions(version.as_deref()))
+                format!("Codex answered in a way Lithium cannot follow. {}", versions(version.as_deref()))
             }
             Err(Unanswered::Stopped(why)) => why,
         };
@@ -824,7 +824,7 @@ async fn goal_calls(server: &mut Server, command: &GoalCommand) -> Result<Change
     };
     let failed = |unanswered: Unanswered| match unanswered {
         Unanswered::Refused(error) => (true, TurnFailed(format!("Codex did not do this: {}", error.message))),
-        Unanswered::Unreadable => (true, TurnFailed("Codex answered in a way Null Code cannot follow.".to_owned())),
+        Unanswered::Unreadable => (true, TurnFailed("Codex answered in a way Lithium cannot follow.".to_owned())),
         Unanswered::Stopped(why) => (false, TurnFailed(why)),
     };
     let current: GoalResponse = server.call(ClientRequest::ThreadGoalGet(thread(server))).await.map_err(failed)?;
@@ -869,7 +869,7 @@ async fn goal_calls(server: &mut Server, command: &GoalCommand) -> Result<Change
 /// another conversation, or, once the turn is named, of another turn, is passed over whatever else it holds, and a
 /// request declined, so that nothing of Codex's waits on it. What is of this conversation before the turn is named
 /// may be of this turn or of another, so it is held, in order, and judged once the turn is named. Only kinds of
-/// message that are of a turn are held: any other is dealt with as it comes, and a request of a kind Null Code does
+/// message that are of a turn are held: any other is dealt with as it comes, and a request of a kind Lithium does
 /// not answer is refused at once.
 ///
 /// Codex owes the answer to `turn/start` at once, and the turn cannot go on without it, so no answer by the time it
@@ -982,16 +982,16 @@ impl Following<'_> {
         match Incoming::read(&line) {
             Ok(incoming) => Ok(Some(incoming)),
             Err(error) => {
-                eprintln!("nullcoded: skipped a line from Codex, which is {error}");
+                eprintln!("lithiumd: skipped a line from Codex, which is {error}");
                 Ok(None)
             }
         }
     }
 
-    /// The turn ends as one Null Code cannot follow, and its app-server is dropped, which ends it.
+    /// The turn ends as one Lithium cannot follow, and its app-server is dropped, which ends it.
     fn unfollowable(&self) -> Ending {
         let why = format!(
-            "Codex wrote what Null Code cannot follow, so this turn was stopped. {}",
+            "Codex wrote what Lithium cannot follow, so this turn was stopped. {}",
             versions(self.server.version.as_deref())
         );
         Ending { well: false, outcome: Err(TurnFailed(why)) }
@@ -1007,7 +1007,7 @@ impl Following<'_> {
                 self.activating = None;
                 match outcome.map(|result| serde_json::from_str::<GoalResponse>(result.get())) {
                     Ok(Ok(GoalResponse { goal })) => self.server.goal = goal.map(|goal| goal.status),
-                    _ => eprintln!("nullcoded: Codex did not make a goal active"),
+                    _ => eprintln!("lithiumd: Codex did not make a goal active"),
                 }
                 None
             }
@@ -1025,7 +1025,7 @@ impl Following<'_> {
                 match kind.read(&message) {
                     Ok(Notification::GoalUpdated(updated)) => self.server.goal = Some(updated.goal.status),
                     Ok(_) => self.server.goal = None,
-                    Err(error) => eprintln!("nullcoded: skipped what Codex said of a goal, which is {error}"),
+                    Err(error) => eprintln!("lithiumd: skipped what Codex said of a goal, which is {error}"),
                 }
                 // Codex goes on with no goal that is not active.
                 let stopped = self.continuing.is_some() && !self.goal_goes_on();
@@ -1048,7 +1048,7 @@ impl Following<'_> {
                 None
             }
             Incoming::Response { id, outcome: Err(_) } if Some(&id) == self.interrupt.as_ref() => {
-                eprintln!("nullcoded: Codex refused to interrupt a turn");
+                eprintln!("lithiumd: Codex refused to interrupt a turn");
                 None
             }
             Incoming::Response { .. } | Incoming::Other => None,
@@ -1066,7 +1066,7 @@ impl Following<'_> {
                     None
                 }
                 Whose::Another => {
-                    eprintln!("nullcoded: denied a request of Codex's about another turn or conversation");
+                    eprintln!("lithiumd: denied a request of Codex's about another turn or conversation");
                     turn_away(&mut self.server.adapter, &id, Some(kind));
                     None
                 }
@@ -1083,7 +1083,7 @@ impl Following<'_> {
                     None
                 }
                 Whose::Another => {
-                    eprintln!("nullcoded: passed over what Codex wrote of another turn or conversation");
+                    eprintln!("lithiumd: passed over what Codex wrote of another turn or conversation");
                     None
                 }
             },
@@ -1109,7 +1109,7 @@ impl Following<'_> {
         let notification = match kind.read(message) {
             Ok(notification) => notification,
             Err(error) => {
-                eprintln!("nullcoded: Codex wrote a message Null Code cannot follow, which is {error}");
+                eprintln!("lithiumd: Codex wrote a message Lithium cannot follow, which is {error}");
                 return Some(self.unfollowable());
             }
         };
@@ -1123,12 +1123,12 @@ impl Following<'_> {
     }
 
     /// Reads the whole of `message`, a notification of the kind `kind` about the account Codex runs under, and passes
-    /// on what it says of the account's limits. One Null Code cannot read tells nothing, and the turn goes on.
+    /// on what it says of the account's limits. One Lithium cannot read tells nothing, and the turn goes on.
     fn hear(&mut self, kind: Telling, message: &Unread) {
         match kind.read(message) {
             Ok(Notification::RateLimitsUpdated(updated)) => self.turn.limits(translate::limits(updated.rate_limits)),
             Ok(_) => {}
-            Err(error) => eprintln!("nullcoded: skipped what Codex said of its account, which is {error}"),
+            Err(error) => eprintln!("lithiumd: skipped what Codex said of its account, which is {error}"),
         }
     }
 
@@ -1246,7 +1246,7 @@ impl Following<'_> {
                         // The message is the turn's now, so it goes, pointing Codex to every file, as Codex would
                         // find no file whose stored copy cannot be read.
                         Err(TurnFailed(_)) => {
-                            eprintln!("nullcoded: steered Codex without an image inline, which could not be read");
+                            eprintln!("lithiumd: steered Codex without an image inline, which could not be read");
                             vec![UserInput::Text { text: attachments::with_paths(&message.text, &attached) }]
                         }
                     };
@@ -1301,7 +1301,7 @@ impl Following<'_> {
                 // Codex has resolved every request of the turn by now; any still open is answered all the same, so
                 // that nothing of Codex's could wait on it.
                 if !self.asked.is_empty() {
-                    eprintln!("nullcoded: denied a request still open when Codex's turn ended");
+                    eprintln!("lithiumd: denied a request still open when Codex's turn ended");
                 }
                 self.close();
                 // Codex starts the goal's next turn itself, which goes on as this one, as T3 Code holds it.
@@ -1318,7 +1318,7 @@ impl Following<'_> {
     }
 
     /// Reads the whole of Codex's request `id`, `message`, a request of this turn of the kind `kind`, and puts it to
-    /// the user, or turns it away: one Null Code cannot read, refused, and any once the user has interrupted the turn,
+    /// the user, or turns it away: one Lithium cannot read, refused, and any once the user has interrupted the turn,
     /// declined.
     async fn ask(&mut self, id: RequestId, kind: Asking, message: &Unread) {
         let request = match kind.read(message) {
@@ -1417,15 +1417,15 @@ impl Agent for CodexAgent {
                 };
                 match Incoming::read(&line) {
                     Ok(Incoming::Request { id, kind, .. }) => {
-                        eprintln!("nullcoded: turned away a request Codex made while no turn ran");
+                        eprintln!("lithiumd: turned away a request Codex made while no turn ran");
                         turn_away(&mut server.adapter, &id, Some(kind));
                     }
                     Ok(Incoming::Unanswered { id }) => {
-                        eprintln!("nullcoded: turned away a request Codex made while no turn ran");
+                        eprintln!("lithiumd: turned away a request Codex made while no turn ran");
                         turn_away(&mut server.adapter, &id, None);
                     }
                     Ok(Incoming::Notification { kind: Telling::TurnStarted, .. }) => {
-                        eprintln!("nullcoded: passed over a turn Codex started by itself");
+                        eprintln!("lithiumd: passed over a turn Codex started by itself");
                     }
                     Ok(Incoming::Notification {
                         kind: kind @ (Telling::GoalUpdated | Telling::GoalCleared),
@@ -1433,10 +1433,10 @@ impl Agent for CodexAgent {
                     }) => match kind.read(&message) {
                         Ok(Notification::GoalUpdated(updated)) => server.goal = Some(updated.goal.status),
                         Ok(_) => server.goal = None,
-                        Err(_) => eprintln!("nullcoded: skipped what Codex said of a goal between turns"),
+                        Err(_) => eprintln!("lithiumd: skipped what Codex said of a goal between turns"),
                     },
                     Ok(_) => {}
-                    Err(error) => eprintln!("nullcoded: skipped a line from Codex between turns, which is {error}"),
+                    Err(error) => eprintln!("lithiumd: skipped a line from Codex between turns, which is {error}"),
                 }
             }
         })
@@ -1457,7 +1457,7 @@ mod tests {
     use super::*;
     use crate::agent::tests::{answered_within, conversed};
     use crate::child::tests::{Script, playing};
-    use nullcode_protocol::ItemKind::{AssistantText, Failure, UserMessage};
+    use lithium_protocol::ItemKind::{AssistantText, Failure, UserMessage};
     use serde_json::{Value, json};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1470,7 +1470,7 @@ mod tests {
 
         let input = input("Look", std::slice::from_ref(&image)).await.unwrap();
 
-        let data = nullcode_protocol::Bytes(crate::attachments::tests::PIXELS.to_vec()).base64();
+        let data = lithium_protocol::Bytes(crate::attachments::tests::PIXELS.to_vec()).base64();
         let text = crate::attachments::tests::pointed(&image);
         let wanted = [UserInput::Text { text }, UserInput::Image { url: format!("data:image/png;base64,{data}") }];
         assert_eq!(json!(input), json!(wanted));
@@ -1480,7 +1480,7 @@ mod tests {
     /// starts as "conversation", the fourth naming the turn "turn", each as a write of its own.
     fn answers(n: usize) -> Vec<Vec<u8>> {
         let written = [
-            r#"{"id":0,"result":{"userAgent":"nullcode/0.999.0 (stand-in)"}}"#,
+            r#"{"id":0,"result":{"userAgent":"lithium/0.999.0 (stand-in)"}}"#,
             r#"{"id":1,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}}"#,
             r#"{"id":2,"result":{"thread":{"id":"conversation"}}}"#,
             r#"{"id":3,"result":{"turn":{"id":"turn","items":[],"status":"inProgress","error":null}}}"#,
@@ -1525,10 +1525,10 @@ mod tests {
     /// reached Codex; after, that it may have.
     #[tokio::test(start_paused = true)]
     async fn an_answer_codex_owes_that_has_not_come_when_due_ends_the_turn_and_codex_is_stopped() {
-        let unstarted = "This message did not reach Codex. Codex did not answer for 60 seconds as it started, so Null \
-                         Code stopped it.";
-        let unacknowledged = "Codex had not said whether it took this message 60 seconds after it was sent, so Null \
-                              Code stopped it. This message may or may not have reached Codex; if you still want it \
+        let unstarted = "This message did not reach Codex. Codex did not answer for 60 seconds as it started, so \
+                         Lithium stopped it.";
+        let unacknowledged = "Codex had not said whether it took this message 60 seconds after it was sent, so \
+                              Lithium stopped it. This message may or may not have reached Codex; if you still want it \
                               answered, send it again.";
         for (answered, why) in [(1, unstarted), (3, unacknowledged)] {
             let (sent, let_go) = (Arc::default(), Arc::default());
@@ -1568,7 +1568,7 @@ mod tests {
 
         let conversation = conversed(Box::new(agent), &[&["First"], &["Second", "Third"]], ANSWER_WITHIN * 2).await;
 
-        let late = "Codex had not said whether it took this message 60 seconds after it was sent, so Null Code \
+        let late = "Codex had not said whether it took this message 60 seconds after it was sent, so Lithium \
                     stopped it. This message may or may not have reached Codex; if you still want it answered, send it \
                     again.";
         let (items, _) = conversation.expect("a turn never ended");
@@ -1682,7 +1682,7 @@ mod tests {
         let environment = [
             ("PATH".into(), std::env::var_os("PATH").unwrap()),
             ("HOME".into(), "/home/someone".into()),
-            ("NULLCODE_TEST_MADE_UP".into(), "made up".into()),
+            ("LITHIUM_TEST_MADE_UP".into(), "made up".into()),
             ("CODEX_HOME".into(), "/codex".into()),
         ];
         let printing = || {
@@ -1733,7 +1733,7 @@ mod tests {
     /// A thread whose folder is gone says so, not that there is no `codex`.
     #[tokio::test]
     async fn a_thread_whose_folder_is_gone_says_so() {
-        let gone = std::env::temp_dir().join("nullcode-no-such-folder-for-codex");
+        let gone = std::env::temp_dir().join("lithium-no-such-folder-for-codex");
         let codex = Codex::spawning(|| Command::new("pwd"), [("PATH".into(), std::env::var_os("PATH").unwrap())]);
 
         let Err(why) = codex.connect(ThreadId(1), &gone, None).await else { panic!("Codex started") };

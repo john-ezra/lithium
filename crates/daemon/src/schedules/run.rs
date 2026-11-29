@@ -7,7 +7,7 @@ use crate::child;
 use crate::daemon::{Daemon, Launch, Unlaunched, no_such_thread};
 use crate::projects::no_such_project;
 use crate::thread::{Sent, Thread};
-use nullcode_protocol::{
+use lithium_protocol::{
     Item, ItemKind, NewWorktree, RunStatus, Schedule, ScheduleId, ScheduledTask, SendId, Thread as Snapshot, ThreadId,
     ThreadMode,
 };
@@ -198,7 +198,7 @@ fn reschedule(schedules: &Schedules, task: &ScheduledTask, now: u64, error: Opti
         true
     });
     if let Err(error) = rescheduled {
-        eprintln!("nullcoded: a missed scheduled run cannot be put off: {error}");
+        eprintln!("lithiumd: a missed scheduled run cannot be put off: {error}");
     }
 }
 
@@ -233,7 +233,7 @@ async fn follow(daemon: Arc<Daemon>, id: ScheduleId, started: u64, thread: Threa
         Outcome::FailedWith(error) => failed(schedules, id, this_run, error),
     };
     if let Err(error) = recorded {
-        eprintln!("nullcoded: how a scheduled run went cannot be kept: {error}");
+        eprintln!("lithiumd: how a scheduled run went cannot be kept: {error}");
     }
 }
 

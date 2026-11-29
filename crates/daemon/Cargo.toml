@@ -1,6 +1,6 @@
 [package]
-name = "nullcoded"
-description = "The Null Code daemon, which runs one machine's agents and serves their threads to clients"
+name = "lithiumd"
+description = "The Lithium daemon, which runs one machine's agents and serves their threads to clients"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -9,7 +9,7 @@ publish.workspace = true
 jiff.workspace = true
 agent-client-protocol-schema.workspace = true
 libc.workspace = true
-nullcode-protocol.workspace = true
+lithium-protocol.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
@@ -19,5 +19,5 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 vt100.workspace = true
 
 [dev-dependencies]
-nullcode-testing.workspace = true
+lithium-testing.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

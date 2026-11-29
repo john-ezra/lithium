@@ -1,5 +1,5 @@
-use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
-use nullcoded::{
+use lithium_protocol::{local_socket_path, log_panics_by_place_only};
+use lithiumd::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LocalSocket, Provided, Provider, Store, TOOLS_MODE, Terminals,
     TestAgent, bridge, claude_writer, codex_writer, serve, state_directory,
 };
@@ -15,7 +15,7 @@ use tokio::signal::unix::{SignalKind, signal};
 /// own, well within this; this bounds whatever no one foresaw.
 const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
-/// Runs the daemon, or, as `nullcoded tools`, the bridge a provider's program reaches the daemon's tools through, which
+/// Runs the daemon, or, as `lithiumd tools`, the bridge a provider's program reaches the daemon's tools through, which
 /// starts no runtime.
 fn main() -> ExitCode {
     if std::env::args_os().nth(1).is_some_and(|mode| mode == TOOLS_MODE) {
@@ -26,21 +26,21 @@ fn main() -> ExitCode {
 
 #[tokio::main]
 async fn daemon() -> ExitCode {
-    log_panics_by_place_only("nullcoded");
+    log_panics_by_place_only("lithiumd");
     let store = match state_directory().and_then(|directory| Ok((Store::open(&directory)?, directory))) {
         Ok((store, directory)) => {
-            eprintln!("nullcoded: keeping state in {}", directory.display());
+            eprintln!("lithiumd: keeping state in {}", directory.display());
             store
         }
         Err(error) => {
-            eprintln!("nullcoded: cannot open the state directory: {error}");
+            eprintln!("lithiumd: cannot open the state directory: {error}");
             return ExitCode::FAILURE;
         }
     };
     let listen = match listen_addresses() {
         Ok(listen) => listen,
         Err(error) => {
-            eprintln!("nullcoded: {error}");
+            eprintln!("lithiumd: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -48,14 +48,14 @@ async fn daemon() -> ExitCode {
     let socket = match LocalSocket::bind(&path) {
         Ok(socket) => socket,
         Err(error) => {
-            eprintln!("nullcoded: cannot listen at {}: {error}", path.display());
+            eprintln!("lithiumd: cannot listen at {}: {error}", path.display());
             return ExitCode::FAILURE;
         }
     };
-    eprintln!("nullcoded: listening at {}", path.display());
+    eprintln!("lithiumd: listening at {}", path.display());
     let (Ok(mut interrupt), Ok(mut terminate)) = (signal(SignalKind::interrupt()), signal(SignalKind::terminate()))
     else {
-        eprintln!("nullcoded: cannot watch for signals");
+        eprintln!("lithiumd: cannot watch for signals");
         return ExitCode::FAILURE;
     };
     let agents = Agents::new();
@@ -66,7 +66,7 @@ async fn daemon() -> ExitCode {
     let (claude, codex, antigravity) = match bridge {
         Ok(bridge) => (claude.offering(bridge.clone()), codex.offering(bridge.clone()), antigravity.offering(bridge)),
         Err(_) => {
-            eprintln!("nullcoded: cannot name its own program and socket to agents, so they are offered no tools");
+            eprintln!("lithiumd: cannot name its own program and socket to agents, so they are offered no tools");
             (claude, codex, antigravity)
         }
     };
@@ -75,7 +75,7 @@ async fn daemon() -> ExitCode {
     tokio::select! {
         result = serve(socket, store.clone(), agents, git.clone(), terminals.clone(), listen) => {
             let Err(error) = result;
-            eprintln!("nullcoded: cannot read the stored threads: {error}");
+            eprintln!("lithiumd: cannot read the stored threads: {error}");
             return ExitCode::FAILURE;
         }
         _ = interrupt.recv() => {}
@@ -104,18 +104,18 @@ async fn daemon() -> ExitCode {
     }
 }
 
-/// The addresses at which other machines pair with this one: those `NULLCODE_LISTEN` names, each an IP address and a
+/// The addresses at which other machines pair with this one: those `LITHIUM_LISTEN` names, each an IP address and a
 /// port, separated by spaces or commas, or none where it is unset.
 fn listen_addresses() -> Result<Vec<SocketAddr>, String> {
-    let Some(listen) = std::env::var_os("NULLCODE_LISTEN") else { return Ok(Vec::new()) };
-    let listen = listen.into_string().map_err(|_| "NULLCODE_LISTEN is not UTF-8")?;
+    let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else { return Ok(Vec::new()) };
+    let listen = listen.into_string().map_err(|_| "LITHIUM_LISTEN is not UTF-8")?;
     listen
         .split([' ', ','])
         .filter(|address| !address.is_empty())
         .map(|address| {
             address.parse().map_err(|_| {
                 format!(
-                    "NULLCODE_LISTEN holds {address:?}, which is not an IP address and a port, as 192.0.2.7:7300 or \
+                    "LITHIUM_LISTEN holds {address:?}, which is not an IP address and a port, as 192.0.2.7:7300 or \
                      [2001:db8::7]:7300"
                 )
             })
@@ -148,14 +148,14 @@ async fn end_agents(
     // There is no one to tell of a log that cannot be written.
     if killed {
         kill_now();
-        let _ = writeln!(log, "nullcoded: stopped without waiting any longer for its agents to end what they started");
+        let _ = writeln!(log, "lithiumd: stopped without waiting any longer for its agents to end what they started");
     }
     // Whether every change is on disk is said last, however the agents ended. Which changes the disk lacks has been
     // said already, a line for each thread's file.
     if !saved {
-        let _ = writeln!(log, "nullcoded: stopped before every change it made was on disk");
+        let _ = writeln!(log, "lithiumd: stopped before every change it made was on disk");
     } else if !killed {
-        let _ = writeln!(log, "nullcoded: stopped");
+        let _ = writeln!(log, "lithiumd: stopped");
     }
     match (killed, saved) {
         (true, _) => Ending::Now,
@@ -225,10 +225,10 @@ mod tests {
     /// killed for not stopping, and a stop that kills them ends at once, failing.
     #[tokio::test(start_paused = true)]
     async fn the_last_line_of_a_stop_says_whether_every_change_is_on_disk_though_the_agents_would_not_stop() {
-        let waited = "nullcoded: stopped without waiting any longer for its agents to end what they started";
-        let unsaved = "nullcoded: stopped before every change it made was on disk";
+        let waited = "lithiumd: stopped without waiting any longer for its agents to end what they started";
+        let unsaved = "lithiumd: stopped before every change it made was on disk";
         let cases = [
-            (true, false, Ending::Stopped, vec!["nullcoded: stopped"]),
+            (true, false, Ending::Stopped, vec!["lithiumd: stopped"]),
             (false, false, Ending::Failed, vec![unsaved]),
             (true, true, Ending::Now, vec![waited]),
             (false, true, Ending::Now, vec![waited, unsaved]),

@@ -4,8 +4,8 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{ItemKind, Thread, ThreadId};
-use nullcoded::{Agents, REPLY, TestAgent};
+use lithium_protocol::{ItemKind, Thread, ThreadId};
+use lithiumd::{Agents, REPLY, TestAgent};
 use std::io;
 use std::time::Duration;
 

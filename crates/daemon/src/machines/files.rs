@@ -1,9 +1,9 @@
 //! The three files of `machines` in the state directory, each one line of JSON:
 //!
 //! ```text
-//! key            {"format":"nullcode-key","version":1,"private":"<64 hex digits>"}
-//! reaches.json   {"format":"nullcode-reaches","version":1,"machines":[{"name":"Mac mini","addresses":["192.0.2.7:7300"],"key":"<64 hex digits>"}]}
-//! allowed.json   {"format":"nullcode-allowed","version":1,"machines":[{"name":"Framework","key":"<64 hex digits>","access":"full_control"}]}
+//! key            {"format":"lithium-key","version":1,"private":"<64 hex digits>"}
+//! reaches.json   {"format":"lithium-reaches","version":1,"machines":[{"name":"Mac mini","addresses":["192.0.2.7:7300"],"key":"<64 hex digits>"}]}
+//! allowed.json   {"format":"lithium-allowed","version":1,"machines":[{"name":"Framework","key":"<64 hex digits>","access":"full_control"}]}
 //! ```
 //!
 //! A key is X25519's, in lowercase hexadecimal: `key` holds this machine's private key, made once, and each list the
@@ -11,7 +11,7 @@
 //! change once others are. A file of another format or version is not read, and is left as it is.
 
 use super::noise::{PrivateKey, PublicKey};
-use nullcode_protocol::{decode, encode};
+use lithium_protocol::{decode, encode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io;
@@ -77,38 +77,38 @@ fn read<T: DeserializeOwned>(directory: &Path, name: &str, format: &str) -> io::
     let identity: Identity = decode(text).map_err(|error| unreadable(format!("is {error}")))?;
     if identity.format != format || identity.version != VERSION {
         return Err(unreadable(format!(
-            "is not in version {VERSION} of the {format} format, which this nullcoded reads"
+            "is not in version {VERSION} of the {format} format, which this lithiumd reads"
         )));
     }
     decode(text).map(Some).map_err(|error| unreadable(format!("is {error}")))
 }
 
 pub(super) fn read_key(directory: &Path) -> io::Result<Option<PrivateKey>> {
-    let Some(file) = read::<KeyFile>(directory, KEY, "nullcode-key")? else { return Ok(None) };
+    let Some(file) = read::<KeyFile>(directory, KEY, "lithium-key")? else { return Ok(None) };
     let unreadable = || io::Error::new(io::ErrorKind::InvalidData, "machines/key holds no key of the right form");
     parse_hex(&file.private).map(|bytes| Some(PrivateKey(bytes))).ok_or_else(unreadable)
 }
 
 pub(super) fn write_key(directory: &Path, key: &PrivateKey) -> io::Result<()> {
-    let file = KeyFile { format: "nullcode-key".to_owned(), version: VERSION, private: hex(&key.0) };
+    let file = KeyFile { format: "lithium-key".to_owned(), version: VERSION, private: hex(&key.0) };
     crate::store::replace(&directory.join(KEY), &encode(&file))
 }
 
 pub(super) fn read_reaches(directory: &Path) -> io::Result<Vec<Reach>> {
-    Ok(read::<ListFile<Reach>>(directory, REACHES, "nullcode-reaches")?.map_or_else(Vec::new, |file| file.machines))
+    Ok(read::<ListFile<Reach>>(directory, REACHES, "lithium-reaches")?.map_or_else(Vec::new, |file| file.machines))
 }
 
 pub(super) fn write_reaches(directory: &Path, machines: Vec<Reach>) -> io::Result<()> {
-    let file = ListFile { format: "nullcode-reaches".to_owned(), version: VERSION, machines };
+    let file = ListFile { format: "lithium-reaches".to_owned(), version: VERSION, machines };
     crate::store::replace(&directory.join(REACHES), &encode(&file))
 }
 
 pub(super) fn read_allowed(directory: &Path) -> io::Result<Vec<Allowed>> {
-    Ok(read::<ListFile<Allowed>>(directory, ALLOWED, "nullcode-allowed")?.map_or_else(Vec::new, |file| file.machines))
+    Ok(read::<ListFile<Allowed>>(directory, ALLOWED, "lithium-allowed")?.map_or_else(Vec::new, |file| file.machines))
 }
 
 pub(super) fn write_allowed(directory: &Path, machines: Vec<Allowed>) -> io::Result<()> {
-    let file = ListFile { format: "nullcode-allowed".to_owned(), version: VERSION, machines };
+    let file = ListFile { format: "lithium-allowed".to_owned(), version: VERSION, machines };
     crate::store::replace(&directory.join(ALLOWED), &encode(&file))
 }
 

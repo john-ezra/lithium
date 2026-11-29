@@ -11,7 +11,7 @@ use super::Caller;
 use super::mcp::{Access, Calling, Failure, Tool};
 use crate::linear::issues::{self, HOST, TRACKER};
 use crate::linear::{Connected, Linear, Reason, Refusal};
-use nullcode_protocol::{IssueLink, IssueLinkSource, ProjectId, ThreadId};
+use lithium_protocol::{IssueLink, IssueLinkSource, ProjectId, ThreadId};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -129,7 +129,7 @@ pub(super) const SET_STATE: Tool = Tool {
 pub(super) const LINK: Tool = Tool {
     name: "link_issue",
     title: "Link issue to thread",
-    description: "Link an issue to a thread so Null Code shows it beside the thread. Link every issue you work on or \
+    description: "Link an issue to a thread so Lithium shows it beside the thread. Link every issue you work on or \
                   file.",
     input: || {
         let mut properties = target_properties();

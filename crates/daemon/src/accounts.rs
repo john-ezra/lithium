@@ -14,7 +14,7 @@ use crate::agent::{Commander, Constructor, Lister};
 use crate::daemon::Agents;
 use crate::store::replace;
 use crate::writer::Write;
-use nullcode_protocol::{Account, AccountChange, Limits, SignIn};
+use lithium_protocol::{Account, AccountChange, Limits, SignIn};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::io;
@@ -62,7 +62,7 @@ pub struct Provided {
     pub changed: Option<broadcast::Receiver<PathBuf>>,
     /// Whether its provider learns the models it offers as it goes, so that they are listed anew each time.
     pub live: bool,
-    /// How it writes the text Null Code has written for the user, if its provider writes.
+    /// How it writes the text Lithium has written for the user, if its provider writes.
     pub writer: Option<Write>,
 }
 
@@ -257,7 +257,7 @@ impl Accounts {
                 let file: File = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
                 if file.version != VERSION {
                     let why =
-                        format!("it is of version {}, and this nullcoded reads only version {VERSION}", file.version);
+                        format!("it is of version {}, and this lithiumd reads only version {VERSION}", file.version);
                     return Err(unreadable(why));
                 }
                 file.accounts
@@ -387,7 +387,7 @@ impl Accounts {
             AccountChange::SetArguments { arguments, .. } => stored.arguments = arguments.trim().to_owned(),
             AccountChange::SignInWithLogin { .. } => stored.key = None,
             AccountChange::SignInWithApiKey { .. } if !provider.takes_key => {
-                return Err(format!("{} signs in with no API key of Null Code's", provider.name));
+                return Err(format!("{} signs in with no API key of Lithium's", provider.name));
             }
             AccountChange::SignInWithApiKey { key, .. } => {
                 let key = key.trim();

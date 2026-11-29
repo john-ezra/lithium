@@ -2,7 +2,7 @@
 //! changes to a turn they stand for. It depends on nothing but the lines, so a recorded session replays exactly.
 
 use crate::agent::{Compacted, Given};
-use nullcode_protocol::{
+use lithium_protocol::{
     Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
 };
 use serde::Deserialize;
@@ -194,7 +194,7 @@ const NOTHING: &[&str] = &[
 ];
 
 /// The subtypes of the SDK's system messages that change nothing in the conversation. A task's start, progress,
-/// and changes are among them: Null Code shows what Claude says of a task, not the task. The last three are not
+/// and changes are among them: Lithium shows what Claude says of a task, not the task. The last three are not
 /// declared, but the SDK passes them on.
 const NOTHING_OF_THE_SYSTEM: &[&str] = &[
     "status",
@@ -1174,13 +1174,13 @@ impl Names {
     }
 }
 
-/// What Claude is told of questions it asks in an input none of which Null Code can read, which it can still ask in
+/// What Claude is told of questions it asks in an input none of which Lithium can read, which it can still ask in
 /// its reply.
 const UNREADABLE_QUESTIONS: &str =
-    "Null Code could not read these questions, so they were not put to the user. Ask them in your reply instead.";
+    "Lithium could not read these questions, so they were not put to the user. Ask them in your reply instead.";
 
-/// What Claude is told of a request for permission Null Code cannot read.
-const UNREADABLE_REQUEST: &str = "Null Code could not read this request, so it was not put to the user.";
+/// What Claude is told of a request for permission Lithium cannot read.
+const UNREADABLE_REQUEST: &str = "Lithium could not read this request, so it was not put to the user.";
 
 /// The questions the question tool's input asks, as far as they can be read: a question without text, or a choice
 /// without a label, is left out, and so is whatever is not of the shape the SDK declares.
@@ -1234,7 +1234,7 @@ pub fn replied(mut input: serde_json::Value, replies: &[Reply]) -> serde_json::V
     input
 }
 
-/// The question tool's input, as far as Null Code reads it.
+/// The question tool's input, as far as Lithium reads it.
 #[derive(Deserialize)]
 struct QuestionsInput {
     #[serde(default, deserialize_with = "lenient")]
@@ -1260,7 +1260,7 @@ struct AskedOption {
     description: Option<String>,
 }
 
-/// What the SDK tells the permission callback about a request, as far as Null Code uses it. Each is read as absent
+/// What the SDK tells the permission callback about a request, as far as Lithium uses it. Each is read as absent
 /// if it is not of the shape expected.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1346,7 +1346,7 @@ fn strip_controls(text: &str) -> String {
     stripped
 }
 
-/// What Claude Code says of one window of the limits on a claude.ai plan, as far as Null Code reads it: the window,
+/// What Claude Code says of one window of the limits on a claude.ai plan, as far as Lithium reads it: the window,
 /// how much of it is used, and when it resets. What it says of the plan beside, such as whether extra usage may be
 /// bought, is the account's, and is not read.
 #[derive(Deserialize)]
@@ -1737,7 +1737,7 @@ impl<'de> Deserialize<'de> for Input {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nullcode_protocol::RuntimeMode;
+    use lithium_protocol::RuntimeMode;
     use serde_json::json;
 
     fn read_all(lines: &[serde_json::Value]) -> Vec<Step> {
@@ -2205,7 +2205,7 @@ mod tests {
         assert_eq!(asked(&unknown), ("Write".to_owned(), None));
     }
 
-    /// The options are Claude Code's to add to and change, so one of a shape Null Code does not expect is read as
+    /// The options are Claude Code's to add to and change, so one of a shape Lithium does not expect is read as
     /// absent, and the request is still asked.
     #[test]
     fn a_request_whose_options_are_of_unexpected_shapes_is_still_asked() {
@@ -2239,7 +2239,7 @@ mod tests {
     }
 
     /// A question Claude asks is no request for permission, which allowing would answer with nothing: it is asked as
-    /// questions, each with its choices, in Null Code's own terms.
+    /// questions, each with its choices, in Lithium's own terms.
     #[test]
     fn a_question_claude_asks_is_asked_as_questions_with_their_choices_not_as_a_permission_request() {
         let steps = read_all(&[asks_questions(7, &questions_input())]);
@@ -2281,7 +2281,7 @@ mod tests {
     /// replies answer the questions they were asked; questions none of which can be read cannot be put to the user,
     /// and allowing them would tell Claude nothing, so they are to be refused.
     #[test]
-    fn what_null_code_cannot_read_of_questions_is_left_out_and_none_readable_are_to_be_refused() {
+    fn what_lithium_cannot_read_of_questions_is_left_out_and_none_readable_are_to_be_refused() {
         let input = json!({"questions": [
             {"question": " ", "options": [{"label": "A"}]},
             {"question": "Which?", "options": [{"label": ""}, {"label": "B"}, "C"]},

@@ -4,7 +4,7 @@
 //! and renamed into place:
 //!
 //! ```text
-//! {"format":"nullcode-linear","version":1,"key":"lin_api_…","projects":[{"project":3,"teams":["ENG","OPS"]}]}
+//! {"format":"lithium-linear","version":1,"key":"lin_api_…","projects":[{"project":3,"teams":["ENG","OPS"]}]}
 //! ```
 //!
 //! The key leaves the daemon only for Linear's API, in each call's `authorization` header, and never reaches a client,
@@ -20,7 +20,7 @@ pub(crate) use asked::answer;
 
 pub(crate) use api::{Api, Reason, Refusal};
 
-use nullcode_protocol::{Binding, LinearStatus, ProjectId, Team};
+use lithium_protocol::{Binding, LinearStatus, ProjectId, Team};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 /// Where Linear's API is, unless the daemon is told otherwise.
 pub const ENDPOINT: &str = "https://api.linear.app/graphql";
 
-const FORMAT: &str = "nullcode-linear";
+const FORMAT: &str = "lithium-linear";
 const VERSION: u32 = 1;
 
 /// The longest key the daemon takes, as T3 Code bounds a credential.
@@ -88,7 +88,7 @@ impl Linear {
 
     fn write(&self, kept: Option<&Kept>) -> Result<(), String> {
         let written = match kept {
-            Some(kept) => crate::store::replace(&self.file, &nullcode_protocol::encode(kept)),
+            Some(kept) => crate::store::replace(&self.file, &lithium_protocol::encode(kept)),
             None => match std::fs::remove_file(&self.file) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                 removed => removed,

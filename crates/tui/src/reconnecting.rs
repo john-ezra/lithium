@@ -7,11 +7,11 @@ use crate::link::Link;
 use crate::machine::{Machine, Machines};
 use crate::screen::Start;
 use crate::testing::{TestDirectory, rows, settled};
-use nullcode_protocol::{
+use lithium_protocol::{
     ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, SendId, Thread, ThreadEvent, ThreadId, decode,
     encode,
 };
-use nullcoded::{
+use lithiumd::{
     Agent, Agents, FromUser, Git, LocalSocket, Store, Terminals, TestAgent, Turn, TurnFailed, TurnFuture, serve,
 };
 use opentui::testing::TestApp;
@@ -53,7 +53,7 @@ impl Places {
     }
 
     fn socket(&self) -> PathBuf {
-        self.directory.socket("nullcoded.sock")
+        self.directory.socket("lithiumd.sock")
     }
 
     fn state(&self) -> PathBuf {
@@ -81,7 +81,7 @@ impl Places {
 struct Stalls;
 
 impl Agent for Stalls {
-    fn run_turn<'a>(&'a mut self, _start: nullcoded::Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, _start: lithiumd::Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             let reply = turn.start_item(ItemKind::AssistantText, "");
             turn.append(&reply, &format!("{REPLY_STARTS} agent that stalls, "));
@@ -105,9 +105,9 @@ struct Noting {
 impl Noting {
     /// Hands the message `start` names to the program the agent stands for, as a provider does, noting it once the
     /// daemon has recorded the handing over.
-    fn hand_over(&self, start: nullcoded::Start<'_>, turn: &mut Turn) -> Result<(), TurnFailed> {
+    fn hand_over(&self, start: lithiumd::Start<'_>, turn: &mut Turn) -> Result<(), TurnFailed> {
         turn.handing_over()?;
-        if let nullcoded::Start::Message(text) = start {
+        if let lithiumd::Start::Message(text) = start {
             self.given.lock().unwrap().push(text.to_owned());
         }
         Ok(())
@@ -115,7 +115,7 @@ impl Noting {
 }
 
 impl Agent for Noting {
-    fn run_turn<'a>(&'a mut self, start: nullcoded::Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+    fn run_turn<'a>(&'a mut self, start: lithiumd::Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             self.hand_over(start, turn)?;
             self.agent.run_turn(start, turn).await
@@ -726,8 +726,8 @@ struct Holding {
 }
 
 impl Agent for Holding {
-    fn run_turn<'a>(&'a mut self, start: nullcoded::Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
-        if start != nullcoded::Start::Message(STOPPED_ON) {
+    fn run_turn<'a>(&'a mut self, start: lithiumd::Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        if start != lithiumd::Start::Message(STOPPED_ON) {
             return self.noting.run_turn(start, turn);
         }
         Box::pin(async move {
@@ -822,8 +822,8 @@ fn a_daemon_of_another_protocol_met_on_reconnecting_is_reported_and_what_is_type
 
     let said = rows(&lost)[1..3].join(" ");
     let speaks =
-        format!("the daemon speaks protocol {}, and this nullcode speaks {PROTOCOL_VERSION}", PROTOCOL_VERSION + 1);
-    assert!(said.starts_with("No link to the daemon, and nullcode will not reconnect: "), "{lost}");
+        format!("the daemon speaks protocol {}, and this lithium speaks {PROTOCOL_VERSION}", PROTOCOL_VERSION + 1);
+    assert!(said.starts_with("No link to the daemon, and lithium will not reconnect: "), "{lost}");
     assert!(said.contains(&speaks), "{lost}");
     assert_eq!(at_once, 1, "the interface tried more than once");
     assert!(later.contains("│ Anyone there?"), "{later}");

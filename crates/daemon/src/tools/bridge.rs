@@ -1,11 +1,11 @@
-//! The bridge, `nullcoded tools`: what a provider's program starts as a tool server, to reach the daemon's tools. It
+//! The bridge, `lithiumd tools`: what a provider's program starts as a tool server, to reach the daemon's tools. It
 //! holds no logic of its own: it opens a tools connection to the socket its environment names, with the token there,
 //! and then passes every byte between its standard input and output and the connection, unchanged, until either
 //! side closes. It reads nothing but those two variables, and says nothing of either.
 
 use super::{SOCKET, TOKEN};
-use nullcode_protocol::tools::{ToolsAnswer, ToolsHello};
-use nullcode_protocol::{LocalUser, decode, encode};
+use lithium_protocol::tools::{ToolsAnswer, ToolsHello};
+use lithium_protocol::{LocalUser, decode, encode};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
@@ -13,8 +13,8 @@ use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
 /// What the bridge says, its one line on stderr, as it fails.
-const UNREACHED: &str = "nullcoded tools: cannot reach the daemon";
-const REFUSED: &str = "nullcoded tools: the daemon refused this tool server";
+const UNREACHED: &str = "lithiumd tools: cannot reach the daemon";
+const REFUSED: &str = "lithiumd tools: the daemon refused this tool server";
 
 /// Runs the bridge, returning once the connection has ended.
 pub fn bridge() -> ExitCode {

@@ -4,7 +4,7 @@
 
 use super::{Printed, Target, graphql, graphql_tolerating, pr, rest};
 use crate::git::Git;
-use nullcode_protocol::{PullRequestSnapshot, PullRequestState};
+use lithium_protocol::{PullRequestSnapshot, PullRequestState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;

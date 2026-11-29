@@ -1,4 +1,4 @@
-//! The tools protocol: how the daemon's bridge, `nullcoded tools`, which a provider's program starts as one of its
+//! The tools protocol: how the daemon's bridge, `lithiumd tools`, which a provider's program starts as one of its
 //! tool servers, opens a connection to the daemon's socket for that program, so that the daemon serves the program
 //! its tools there, by the Model Context Protocol.
 //!

@@ -1,4 +1,4 @@
-//! The Null Code daemon. It serves threads to clients over a local socket, speaking `nullcode-protocol`, and
+//! The Lithium daemon. It serves threads to clients over a local socket, speaking `lithium-protocol`, and
 //! answers each thread's messages through an [`Agent`].
 //!
 //! A client starts a thread by naming one of the [`Agents`] the daemon was given and a folder for it to work in, or a
@@ -58,7 +58,7 @@ pub use codex::{Codex, CodexAgent};
 pub use daemon::Agents;
 pub use git::Git;
 pub use git::SETTINGS as GIT_SETTINGS;
-pub use nullcode_protocol::state_directory;
+pub use lithium_protocol::state_directory;
 pub use socket::LocalSocket;
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread};
 pub use terminal::Terminals;
@@ -106,7 +106,7 @@ pub async fn serve(
             accepted = socket.accept() => match accepted {
                 Ok(stream) => client(stream, &daemon, false),
                 Err(error) => {
-                    eprintln!("nullcoded: accepting a client failed: {error}");
+                    eprintln!("lithiumd: accepting a client failed: {error}");
                     // Such failures, like running out of file descriptors, last a while; do not spin on them.
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
@@ -126,7 +126,7 @@ fn client(stream: impl AsyncRead + AsyncWrite + Send + 'static, daemon: &Arc<Dae
             connection::serve(stream, &daemon).await
         };
         if let Err(error) = served {
-            eprintln!("nullcoded: a client connection failed: {error}");
+            eprintln!("lithiumd: a client connection failed: {error}");
         }
     });
 }

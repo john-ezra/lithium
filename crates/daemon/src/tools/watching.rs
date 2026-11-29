@@ -10,7 +10,7 @@ use crate::github::pulls::checks_state;
 use crate::github::watch::{Read, read};
 use crate::thread::Thread;
 use crate::watch::{self, WatchRead};
-use nullcode_protocol::PullRequestState;
+use lithium_protocol::PullRequestState;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 pub(super) const WATCH: Tool = Tool {
     name: "watch_pull_request",
     title: "Watch pull request",
-    description: "Watches an open pull request for this thread, linking it if it is not. Null Code wakes you when \
+    description: "Watches an open pull request for this thread, linking it if it is not. Lithium wakes you when \
                   checks fail, when required checks pass, on new comments or reviews, on conflicts, and once on merge \
                   or close unless you did that with `gh`. Handle old comments first: only new ones wake you. After \
                   this call, end your turn. The watch stays on, so do not call this again on a wake. A wake is no \
@@ -178,7 +178,7 @@ mod tests {
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
     use crate::thread::Sent;
-    use nullcode_protocol::{ItemKind, SendId, ThreadEvent};
+    use lithium_protocol::{ItemKind, SendId, ThreadEvent};
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;

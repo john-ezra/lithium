@@ -17,7 +17,7 @@
 //! back it hands on nothing. One scanner reads the bytes for that and for the character sets, as the emulator's parser
 //! does.
 
-use nullcode_protocol::TerminalSize;
+use lithium_protocol::TerminalSize;
 use std::num::NonZeroU16;
 
 /// The most columns and rows a terminal is given, whatever a client asks, which bounds what its screens keep.

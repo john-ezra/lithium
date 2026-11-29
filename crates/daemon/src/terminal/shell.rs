@@ -31,7 +31,7 @@ const TERMINAL: [(&str, &str); 2] = [("TERM", "xterm-256color"), ("COLORTERM", "
 /// files do. What belongs here is only what a program sets so, as each says in its documentation or its source, and
 /// as GNOME Terminal leaves out for its own shells: nothing the user sets too, such as `TERMINFO`, `TERMINAL`, or
 /// `EMACS`, though Emacs's term sets the first and the last, nor what says which daemon to reach, which the shell is
-/// given, so that `nullcode` run in it reaches the daemon that runs it. These are the programs known to set such
+/// given, so that `lithium` run in it reaches the daemon that runs it. These are the programs known to set such
 /// variables, not proof that none gets through: one not named here passes its own on, as nothing marks which of the
 /// daemon's variables a terminal added.
 const NOT_THIS_TERMINAL: [(&str, &[&str]); 26] = [
@@ -195,8 +195,8 @@ mod tests {
             ("EMACS", "emacs"),
             ("TERMINAL", "foot"),
             ("TERMINFO", "/home/someone/.local/share/terminfo"),
-            ("NULLCODE_STATE_DIR", "/home/someone/.local/state/nullcode"),
-            ("NULLCODE_SOCKET", "/run/user/1000/nullcode/nullcoded.sock"),
+            ("LITHIUM_STATE_DIR", "/home/someone/.local/state/lithium"),
+            ("LITHIUM_SOCKET", "/run/user/1000/lithium/lithiumd.sock"),
             ("KITTYCAT", "a name of the user's own"),
             ("COLORTERM", "24bit"),
         ];
@@ -215,8 +215,8 @@ mod tests {
                 ("EMACS", "emacs"),
                 ("TERMINAL", "foot"),
                 ("TERMINFO", "/home/someone/.local/share/terminfo"),
-                ("NULLCODE_STATE_DIR", "/home/someone/.local/state/nullcode"),
-                ("NULLCODE_SOCKET", "/run/user/1000/nullcode/nullcoded.sock"),
+                ("LITHIUM_STATE_DIR", "/home/someone/.local/state/lithium"),
+                ("LITHIUM_SOCKET", "/run/user/1000/lithium/lithiumd.sock"),
                 ("KITTYCAT", "a name of the user's own"),
                 ("TERM", "xterm-256color"),
                 ("COLORTERM", "truecolor"),

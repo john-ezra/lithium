@@ -10,7 +10,7 @@ use crate::fit::{
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::{attach, input, page};
-use nullcode_protocol::{
+use lithium_protocol::{
     Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
     TaskStatus, Thread, ThreadEvent, ThreadId,
 };
@@ -499,7 +499,7 @@ impl Conversation {
                 column.add(&quote(app, theme.muted, &words));
                 Body::Note(words)
             }
-            // Words of Null Code's own, warning of the turn.
+            // Words of Lithium's own, warning of the turn.
             ItemKind::Notice => {
                 let words = Text::new(app, "").fg(theme.warning);
                 column.add(&quote(app, theme.warning, &words));
@@ -2084,7 +2084,7 @@ fn quote(app: &App, color: Color, child: &impl Widget) -> View {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use nullcode_protocol::{ContentHash, DaemonMessage, Takes};
+    use lithium_protocol::{ContentHash, DaemonMessage, Takes};
 
     #[test]
     fn a_reply_grows_on_screen_piece_by_piece_below_the_earlier_conversation() {
@@ -2300,9 +2300,9 @@ mod tests {
     #[test]
     fn a_delegated_task_shows_as_a_card_where_it_started_that_says_how_it_ended_and_its_wake_names_it() {
         let (app, _) = screen();
-        let task = nullcode_protocol::Task {
+        let task = lithium_protocol::Task {
             id: 1,
-            child: nullcode_protocol::ThreadId(7),
+            child: lithium_protocol::ThreadId(7),
             machine: None,
             title: "Review the diff".to_owned(),
             agent: "test".to_owned(),

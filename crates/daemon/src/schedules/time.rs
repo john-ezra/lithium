@@ -3,7 +3,7 @@
 
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
-use nullcode_protocol::{SHORTEST_INTERVAL, Schedule, ScheduledTask};
+use lithium_protocol::{SHORTEST_INTERVAL, Schedule, ScheduledTask};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How long after a fixed time's run was due it is passed over as missed rather than run late.

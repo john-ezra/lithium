@@ -1,8 +1,8 @@
-//! Support for the tests of Null Code's crates, which each takes only as a dev-dependency, so that none of it is part
+//! Support for the tests of Lithium's crates, which each takes only as a dev-dependency, so that none of it is part
 //! of what the crates build for anyone else: a folder of a test's own, which goes once the test is done, however it
 //! ends.
 
-use nullcode_protocol::temporary_path_for_sockets;
+use lithium_protocol::temporary_path_for_sockets;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -111,12 +111,12 @@ fn writable(folder: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nullcode_protocol::LONGEST_SOCKET_PATH;
+    use lithium_protocol::LONGEST_SOCKET_PATH;
 
     /// A folder is made private to this user, with every link in its path resolved, and goes once dropped.
     #[test]
     fn a_folder_is_made_private_and_goes_once_dropped() {
-        let folder = TestFolder::new("nullcode-testing-test", 0);
+        let folder = TestFolder::new("lithium-testing-test", 0);
         let path = folder.path().to_owned();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
 
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn a_socket_path_handed_out_fits_the_system() {
         let room = 10;
-        let folder = TestFolder::new("nullcode-testing-placed", room);
+        let folder = TestFolder::new("lithium-testing-placed", room);
         let path = folder.socket(&"s".repeat(room - "/".len()));
 
         let bound = std::os::unix::net::UnixListener::bind(&path);
