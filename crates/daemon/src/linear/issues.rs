@@ -3,7 +3,7 @@
 //! `duplicate`, and a person is named by their handle, Linear's `displayName`.
 
 use super::{Api, Refusal};
-use nullcode_protocol::IssueRow;
+use lithium_protocol::IssueRow;
 use serde_json::{Value, json};
 
 pub(crate) const TRACKER: &str = "linear";

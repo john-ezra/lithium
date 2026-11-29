@@ -1,17 +1,17 @@
-//! Prints the part of Codex's app-server schema that Null Code speaks, for `bin/codex-schema`, which gives it the
+//! Prints the part of Codex's app-server schema that Lithium speaks, for `bin/codex-schema`, which gives it the
 //! folder `codex app-server generate-json-schema` wrote and what `codex --version` said. Each union of messages
-//! keeps only the methods Null Code speaks, the definitions Null Code reads or writes whole are added, and so is every
+//! keeps only the methods Lithium speaks, the definitions Lithium reads or writes whole are added, and so is every
 //! definition those refer to, however deeply.
 //!
 //! cargo run --example codex-schema -- <folder> <version>
 //!
-//! It exits 1 only when the schema lacks a method or definition Null Code speaks, which `bin/codex-schema` reports as
+//! It exits 1 only when the schema lacks a method or definition Lithium speaks, which `bin/codex-schema` reports as
 //! the types no longer matching; when it cannot read the schema at all it exits 2, which compares nothing.
 
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
-/// The unions of messages, each with the methods of it that Null Code speaks.
+/// The unions of messages, each with the methods of it that Lithium speaks.
 const UNIONS: &[(&str, &[&str])] = &[
     (
         "ClientRequest",
@@ -63,7 +63,7 @@ const UNIONS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The answers Null Code reads or writes, which the unions do not name.
+/// The answers Lithium reads or writes, which the unions do not name.
 const ANSWERS: &[&str] = &[
     "InitializeResponse",
     "v2/GetAccountResponse",

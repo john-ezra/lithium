@@ -3,7 +3,7 @@
 
 use crate::fit::columns;
 use crate::frame::Room;
-use nullcode_protocol::NewWorktree;
+use lithium_protocol::NewWorktree;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 

@@ -3,7 +3,7 @@
 //! among as its room allows, and for its details a window at a time, in the same words and colours.
 
 use crate::fit::columns;
-use nullcode_protocol::{Context, Heard, Limits, Models};
+use lithium_protocol::{Context, Heard, Limits, Models};
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cmp::Reverse;
@@ -286,7 +286,7 @@ pub(crate) fn duration(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nullcode_protocol::{Limit, Used, Window as Named};
+    use lithium_protocol::{Limit, Used, Window as Named};
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
 

@@ -1,5 +1,5 @@
 use super::{Change, HandedOver, Kept, Settling};
-use nullcode_protocol::{ItemId, ThreadEvent, encode};
+use lithium_protocol::{ItemId, ThreadEvent, encode};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -276,11 +276,11 @@ impl Shared {
         if open.unsynced {
             match open.target.sync(&open.path) {
                 Ok(()) => open.unsynced = false,
-                Err(error) => eprintln!("nullcoded: cannot sync {} to disk: {error}", open.path.display()),
+                Err(error) => eprintln!("lithiumd: cannot sync {} to disk: {error}", open.path.display()),
             }
         }
         if !written {
-            eprintln!("nullcoded: stopping before the last changes to {} could be written", open.path.display());
+            eprintln!("lithiumd: stopping before the last changes to {} could be written", open.path.display());
         }
         written && !open.unsynced
     }
@@ -322,7 +322,7 @@ impl Open {
     /// next write tries again. The error says why, in words for the user.
     fn catch_up(&mut self) -> Result<(), String> {
         self.write_pending().map_err(|error| {
-            eprintln!("nullcoded: cannot write to {}: {error}", self.path.display());
+            eprintln!("lithiumd: cannot write to {}: {error}", self.path.display());
             error.to_string()
         })
     }
@@ -348,7 +348,7 @@ pub(super) mod tests {
     use super::{COMBINE_FOR, Journal, OnDisk, Target, ThreadFile, Unwritten};
     use crate::store::tests::{TestDirectory, header};
     use crate::store::{LoadedThread, Origin, Settling, Store, StoredThread, VERSION};
-    use nullcode_protocol::{ItemId, ItemKind, SendId, Thread, ThreadEvent, ThreadId};
+    use lithium_protocol::{ItemId, ItemKind, SendId, Thread, ThreadEvent, ThreadId};
     use std::collections::VecDeque;
     use std::io;
     use std::path::Path;

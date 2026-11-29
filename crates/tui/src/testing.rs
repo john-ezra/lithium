@@ -9,11 +9,11 @@ use crate::link::Disconnected;
 use crate::machine::{Machine, Machines};
 use crate::notify::{Notifications, Tell};
 use crate::screen::{Start, build};
-use nullcode_protocol::{
+use lithium_protocol::{
     Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Project, ProjectId, Question,
     SendId, Takes, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
 };
-use nullcode_testing::TestFolder;
+use lithium_testing::TestFolder;
 use opentui::testing::TestApp;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -128,7 +128,7 @@ pub(crate) fn earlier() -> Thread {
         worktree: false,
         terminal: false,
         settings: Default::default(),
-        limits: nullcode_protocol::Limits::NotYetKnown,
+        limits: lithium_protocol::Limits::NotYetKnown,
         selection: None,
         ended: Some(ItemId(0)),
         seen: Some(ItemId(0)),
@@ -515,7 +515,7 @@ pub(crate) struct TestDirectory(pub(crate) std::path::PathBuf, TestFolder);
 impl TestDirectory {
     /// Makes one named for `name`, in which a socket fits anywhere up to [`LONGEST_SOCKET_NAME`] bytes inside it.
     pub(crate) fn new(name: &str) -> Self {
-        let folder = TestFolder::new(&format!("nullcode-{name}"), "/".len() + LONGEST_SOCKET_NAME);
+        let folder = TestFolder::new(&format!("lithium-{name}"), "/".len() + LONGEST_SOCKET_NAME);
         Self(folder.path().to_owned(), folder)
     }
 

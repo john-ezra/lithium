@@ -1,6 +1,6 @@
 # Sources
 
-These sessions were recorded by Null Code with `agy acp` 1.5.18, through `crates/daemon/examples/record_antigravity.rs`, in a scratch folder, about nothing real.
+These sessions were recorded by Lithium with `agy acp` 1.5.18, through `crates/daemon/examples/record_antigravity.rs`, in a scratch folder, about nothing real.
 
 | File | What it holds |
 | --- | --- |
@@ -13,7 +13,7 @@ Each file's first line names the program and its version. Then `{"process": "sta
 
 Before they were checked in, each line was read, and these were replaced:
 
-- The scratch folder's path, which named the user's home, is `/tmp/nullcode-recording`; the tests replay it as the thread's folder.
+- The scratch folder's path, which named the user's home, is `/tmp/lithium-recording`; the tests replay it as the thread's folder.
 - `availableCommands` keeps only `compact` and `schedule`, Antigravity's own; the rest were the user's own skills.
 - The models and model options keep only the model in use; the full lists reflect the account's entitlements.
 - `_meta.antigravity.tier`, which named the account's subscription, is `{"name": "Recorded tier", "id": "recorded-tier"}`.

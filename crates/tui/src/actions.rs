@@ -14,7 +14,7 @@ use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::machine::ThreadAt;
-use nullcode_protocol::{GitAct, GitAction, GitDone, GitStatus, PullRequestState};
+use lithium_protocol::{GitAct, GitAction, GitDone, GitStatus, PullRequestState};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -668,7 +668,7 @@ fn quick(status: Option<&GitStatus>, busy: bool) -> Quick {
     }
     if status.upstream.is_none() {
         return match () {
-            // T3 Code publishes from here through a dialog, which Null Code does not have.
+            // T3 Code publishes from here through a dialog, which Lithium does not have.
             () if !status.primary_remote => {
                 hint("Publish repository", "Add an \"origin\" remote with Git before pushing.")
             }
@@ -823,7 +823,7 @@ impl Line {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use nullcode_protocol::{ChangedFile, ClientMessage, DaemonMessage};
+    use lithium_protocol::{ChangedFile, ClientMessage, DaemonMessage};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -835,7 +835,7 @@ mod tests {
     /// The one action enter runs is the one T3 Code would, for each way a folder can stand.
     #[test]
     fn enter_runs_the_action_t3_code_picks() {
-        let file = nullcode_protocol::ChangedFile { path: "a".to_owned(), insertions: 1, deletions: 0 };
+        let file = lithium_protocol::ChangedFile { path: "a".to_owned(), insertions: 1, deletions: 0 };
         let changed = GitStatus { files: vec![file], ..status() };
         let act = |status: GitStatus| quick(Some(&status), false).act;
         let run = |action| Some(QuickAct::Run(action));

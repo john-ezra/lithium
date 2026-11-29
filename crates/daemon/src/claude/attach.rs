@@ -55,7 +55,7 @@ mod tests {
     use super::*;
     use crate::attachments::tests::{PIXELS, image, pointed};
     use crate::store::tests::TestDirectory;
-    use nullcode_protocol::Bytes;
+    use lithium_protocol::Bytes;
 
     #[tokio::test]
     async fn an_image_attached_goes_to_claude_inline_before_the_text_that_points_to_it() {

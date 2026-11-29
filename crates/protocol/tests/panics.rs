@@ -4,12 +4,12 @@
 use std::process::Command;
 
 /// Set for the copy of this test that panics.
-const PANICKING: &str = "NULLCODE_TEST_PANICKING";
+const PANICKING: &str = "LITHIUM_TEST_PANICKING";
 
 #[test]
 fn a_panic_is_logged_by_where_it_happened_never_by_its_message() {
     if std::env::var_os(PANICKING).is_some() {
-        nullcode_protocol::log_panics_by_place_only("tester");
+        lithium_protocol::log_panics_by_place_only("tester");
         let read = String::from("MARKER-7Q");
         panic!("could not handle {read}");
     }

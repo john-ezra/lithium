@@ -3,11 +3,11 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{
+use lithium_protocol::{
     Attachment, Bytes, ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId, ThreadSummary,
     Upload,
 };
-use nullcoded::{Agent, Agents, Start, TestAgent, Turn, TurnFuture};
+use lithiumd::{Agent, Agents, Start, TestAgent, Turn, TurnFuture};
 use std::path::PathBuf;
 use std::time::Duration;
 

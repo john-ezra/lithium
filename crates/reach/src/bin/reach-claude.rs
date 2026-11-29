@@ -1,7 +1,7 @@
 //! `reach-claude` stands in for `claude`, Claude Code's own program, in the check's conversation with Claude, so that
 //! the adapter and the Agent SDK it hosts run as they do for the user, with no login and no network. It speaks as
 //! much of Claude Code's protocol, lines of JSON on its standard input and output, as the SDK needs for each kind of
-//! turn the daemon follows, by what the message says, as [`nullcode_reach::stand_in`] lists: a turn that calls a tool
+//! turn the daemon follows, by what the message says, as [`lithium_reach::stand_in`] lists: a turn that calls a tool
 //! once the user allows it, or reports that the user refused it; one that runs until the user interrupts it; and one
 //! that replies, in a new session or, started with `--resume`, in the one it resumes; and one that calls the daemon's
 //! own tools through the tool server the SDK names in `--mcp-config`, which it starts as it starts, and speaks the
@@ -33,7 +33,7 @@ fn main() -> ExitCode {
         }
         let Some(session) = value("--resume") else { continue };
         let session = Some(session);
-        if session.as_deref() != Some(nullcode_reach::stand_in::SESSION) {
+        if session.as_deref() != Some(lithium_reach::stand_in::SESSION) {
             eprintln!("reach-claude: asked to resume a session that is not the stand-in's");
             return ExitCode::FAILURE;
         }
@@ -64,7 +64,7 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "linux")]
 use {
-    nullcode_reach::stand_in::{
+    lithium_reach::stand_in::{
         ASK_WHAT_TO_DELEGATE_TO, CALL_A_TOOL, CAN_DELEGATE_TO, DELEGATE, DELEGATED, RAN, REFUSED, REPLY, RESUMED,
         SESSION, STOPPED, TASK, TOLD, WAIT, WAITING,
     },
@@ -74,7 +74,7 @@ use {
 
 /// The daemon's tool server, as the SDK named it, and the tool of it the stand-in calls.
 #[cfg(target_os = "linux")]
-const SERVER: &str = "nullcode";
+const SERVER: &str = "lithium";
 #[cfg(target_os = "linux")]
 const TOOL: &str = "orchestrator_capabilities";
 
@@ -236,7 +236,7 @@ impl StandIn {
             ASK_WHAT_TO_DELEGATE_TO => self.ask_what_to_delegate_to(answered),
             WAIT => self.wait(answered),
             DELEGATE => self.delegate(answered),
-            woken if woken.contains(nullcoded::REPLY) => self.reply(TOLD, answered),
+            woken if woken.contains(lithiumd::REPLY) => self.reply(TOLD, answered),
             _ => {
                 let reply = if self.resumed { RESUMED } else { REPLY };
                 self.reply(reply, answered)

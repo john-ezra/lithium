@@ -2,7 +2,7 @@
 //! hidden when the interface starts again, as T3 Code keeps whether its sidebar is open, and its thread details card
 //! closed, in the browser's own storage.
 //!
-//! It is kept in `interface.json` in Null Code's state directory on the machine the interface runs on, whichever
+//! It is kept in `interface.json` in Lithium's state directory on the machine the interface runs on, whichever
 //! machine a thread's daemon runs on: a JSON object whose `threads_column` and `details_column` each say whether that
 //! column shows. A key that is missing means its column shows, and a file that is missing, cannot be read, or is not
 //! that shape means both do. It is read as the interface starts and not again. Hiding or showing a column writes the

@@ -1,5 +1,5 @@
 //! Claude, reached through a thin adapter that hosts Anthropic's Agent SDK and passes its messages on as lines of
-//! JSON. Everything Null Code decides about Claude is decided here: the options the adapter hands the SDK, and
+//! JSON. Everything Lithium decides about Claude is decided here: the options the adapter hands the SDK, and
 //! what each SDK message means for the conversation.
 
 mod attach;
@@ -19,7 +19,7 @@ use crate::attachments;
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
 use crate::tools::{Bridge, Issued, Server};
-use nullcode_protocol::{
+use lithium_protocol::{
     Answer, CommandList, Context, ItemId, ItemKind, ModelList, RuntimeMode, Selection, Takes, ThreadId,
 };
 use serde_json::{Map, Value, json};
@@ -55,7 +55,7 @@ fn denial(id: u64, why: &str) -> Value {
 }
 
 /// What Claude is told as it asks to leave plan mode, its plan having been shown to the user.
-const PLAN_SHOWN: &str = "Null Code showed the user your proposed plan. Stop here and wait for the user's feedback or \
+const PLAN_SHOWN: &str = "Lithium showed the user your proposed plan. Stop here and wait for the user's feedback or \
                           implementation request in a later turn.";
 
 /// What Claude is told of a command that Claude Code's check of removals flagged while it bypasses permissions,
@@ -83,9 +83,9 @@ const BACKGROUND_BLOCKS: &str = "Claude is still running background agents or co
 
 /// What a thread says, once, where Claude Code was asked to bypass permissions and answered with another mode.
 const NOT_BYPASSING: &str =
-    "Null Code could not confirm Claude bypass permissions here, so Full access is running with approval checks.";
+    "Lithium could not confirm Claude bypass permissions here, so Full access is running with approval checks.";
 
-/// The permission modes of Claude Code's that Null Code asks for by name.
+/// The permission modes of Claude Code's that Lithium asks for by name.
 const BYPASS: &str = "bypassPermissions";
 const PLAN: &str = "plan";
 const AUTO: &str = "auto";
@@ -172,8 +172,8 @@ impl Asked {
 /// The adapter in this repository.
 pub const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../adapters/claude/main.js");
 
-/// The only variables of the daemon's environment an adapter process is started with. The adapter is Null Code's
-/// own part, so Null Code chooses its environment, and no switch of Node's or the SDK's that would have it write
+/// The only variables of the daemon's environment an adapter process is started with. The adapter is Lithium's
+/// own part, so Lithium chooses its environment, and no switch of Node's or the SDK's that would have it write
 /// what it handles somewhere is ever in it. `claude`, the provider's own program, is given the daemon's whole
 /// environment instead, through the SDK's `env` option.
 const ADAPTER_ENVIRONMENT: &[&str] = &[
@@ -266,7 +266,7 @@ impl Claude {
     }
 
     /// Offers Claude the daemon's tools, through `bridge`, which each adapter tells `claude` to start as a tool server
-    /// named `nullcode`, with a token made as the adapter starts and live until its process group has ended, and
+    /// named `lithium`, with a token made as the adapter starts and live until its process group has ended, and
     /// whose tools it lets Claude call without asking. Only an adapter [`Self::spawning`] starts holds its token, as
     /// one [`Self::new`] makes has no process of its own.
     pub fn offering(self, bridge: Bridge) -> Self {
@@ -472,7 +472,7 @@ impl Kept {
             Some(Answered::With(_)) => self.on.model.clone_from(model),
             Some(Answered::Refused) => return Some(false),
             None => {
-                eprintln!("nullcoded: let go of Claude's adapter, which did not answer a change of model");
+                eprintln!("lithiumd: let go of Claude's adapter, which did not answer a change of model");
                 return None;
             }
         }
@@ -489,7 +489,7 @@ impl Kept {
             Some(Answered::With(_)) => (self.on.effort, self.on.fast) = (on.effort.clone(), on.fast),
             Some(Answered::Refused) => return Some(false),
             None => {
-                eprintln!("nullcoded: let go of Claude's adapter, which did not answer a change of its settings");
+                eprintln!("lithiumd: let go of Claude's adapter, which did not answer a change of its settings");
                 return None;
             }
         }
@@ -553,14 +553,14 @@ impl Kept {
             Between::Notified(why) => self.notified.push(why),
             Between::Background(works) => self.background = works,
             Between::Asked(id) => {
-                eprintln!("nullcoded: denied a permission request Claude's adapter made while no turn ran");
+                eprintln!("lithiumd: denied a permission request Claude's adapter made while no turn ran");
                 self.adapter.send(&denial(id, UNASKABLE));
             }
             Between::Questioned(id) => {
-                eprintln!("nullcoded: denied questions Claude's adapter asked while no turn ran");
+                eprintln!("lithiumd: denied questions Claude's adapter asked while no turn ran");
                 self.adapter.send(&denial(id, UNASKABLE_QUESTIONS));
             }
-            Between::Skipped(what) => eprintln!("nullcoded: skipped {what} from Claude's adapter between turns"),
+            Between::Skipped(what) => eprintln!("lithiumd: skipped {what} from Claude's adapter between turns"),
             Between::Turn | Between::Failed | Between::Nothing => {}
         }
     }
@@ -741,15 +741,14 @@ impl ClaudeAgent {
         launch::add(&mut options, &setup.arguments);
         if let Some(Server { command, args, env }) = tools {
             let env: Map<String, Value> = env.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
-            options["mcpServers"] =
-                json!({"nullcode": {"type": "stdio", "command": command, "args": args, "env": env}});
+            options["mcpServers"] = json!({"lithium": {"type": "stdio", "command": command, "args": args, "env": env}});
             // On `claude`'s command line, which every Claude Code reads, rather than over its input, which one older
             // than the SDK's own cannot read and ends the session on; and said, since the SDK warns on the adapter's
             // stderr while it is not. Other accounts can read the token there but cannot use it, as the socket is the
             // user's alone.
             options["mcpServersDelivery"] = json!("argv");
             // The daemon's own tools, which it checks itself, are never put to the user.
-            options["allowedTools"] = json!(["mcp__nullcode__*"]);
+            options["allowedTools"] = json!(["mcp__lithium__*"]);
         }
         options
     }
@@ -919,7 +918,7 @@ impl ClaudeAgent {
             Ok(content) => content,
             // The message is the turn's now, so it goes, pointing Claude to every file.
             Err(_) => {
-                eprintln!("nullcoded: steered Claude without an image inline, which Claude does not take");
+                eprintln!("lithiumd: steered Claude without an image inline, which Claude does not take");
                 json!(text)
             }
         };
@@ -949,7 +948,7 @@ impl ClaudeAgent {
         deny_open(&mut kept.adapter, reading.asked);
         if unread {
             eprintln!(
-                "nullcoded: let go of Claude's adapter, which holds unread a message sent into a turn the user interrupted"
+                "lithiumd: let go of Claude's adapter, which holds unread a message sent into a turn the user interrupted"
             );
         } else {
             self.kept = Some(kept);
@@ -960,7 +959,7 @@ impl ClaudeAgent {
     /// Reports what `line`, which `kept` wrote, says of the turn `reading` has read so far.
     async fn read(&mut self, reading: &mut Reading, kept: &mut Kept, turn: &mut Turn, line: &str) -> Read {
         let steps = reading.translator.read(line).unwrap_or_else(|error| {
-            eprintln!("nullcoded: skipped a line from Claude's adapter, which is {error}");
+            eprintln!("lithiumd: skipped a line from Claude's adapter, which is {error}");
             Vec::new()
         });
         let Reading { items, asked, .. } = reading;
@@ -997,7 +996,7 @@ impl ClaudeAgent {
                     }
                 }
                 Step::Ask { request, removal: Some(warning), .. } if kept.mode() == BYPASS => {
-                    eprintln!("nullcoded: denied a command Claude Code's check of removals flagged");
+                    eprintln!("lithiumd: denied a command Claude Code's check of removals flagged");
                     kept.adapter.send(&denial(request, &removal_denied(&warning)));
                 }
                 // In Auto the user chose not to be asked, so what Claude Code would ask is allowed, as T3 Code allows it.
@@ -1025,7 +1024,7 @@ impl ClaudeAgent {
                     kept.adapter.send(&denial(request, PLAN_SHOWN));
                 }
                 Step::Refuse { request, why } => {
-                    eprintln!("nullcoded: refused a request from Claude's adapter that it could not put to the user");
+                    eprintln!("lithiumd: refused a request from Claude's adapter that it could not put to the user");
                     kept.adapter.send(&denial(request, why));
                 }
                 Step::Session(session) => {
@@ -1073,7 +1072,7 @@ impl ClaudeAgent {
                 Step::Background(works) => kept.background = works,
                 Step::TurnEnded(outcome) => return Read::Ended(outcome),
                 Step::AdapterFailed(reason) => return Read::AdapterFailed(reason),
-                Step::Skipped(what) => eprintln!("nullcoded: skipped {what} from Claude's adapter"),
+                Step::Skipped(what) => eprintln!("lithiumd: skipped {what} from Claude's adapter"),
             }
         }
         Read::On
@@ -1086,9 +1085,9 @@ impl ClaudeAgent {
 fn deny_open(adapter: &mut Adapter, asked: HashMap<ItemId, Asked>) {
     for asked in asked.into_values() {
         if asked.questions {
-            eprintln!("nullcoded: denied questions still open when Claude's turn ended");
+            eprintln!("lithiumd: denied questions still open when Claude's turn ended");
         } else {
-            eprintln!("nullcoded: denied a permission request still open when Claude's turn ended");
+            eprintln!("lithiumd: denied a permission request still open when Claude's turn ended");
         }
         adapter.send(&asked.unaskable());
     }
@@ -1271,7 +1270,7 @@ mod tests {
     fn printing_its_environment() -> Claude {
         let environment = [
             ("PATH".into(), std::env::var_os("PATH").unwrap()),
-            ("NULLCODE_TEST_MADE_UP".into(), "made up".into()),
+            ("LITHIUM_TEST_MADE_UP".into(), "made up".into()),
             ("DEBUG_CLAUDE_AGENT_SDK".into(), "1".into()),
         ];
         Claude::spawning(|| Command::new("env"), environment, None)
@@ -1291,7 +1290,7 @@ mod tests {
         let options = claude.agent(Path::new("/"), None).options(&On::default(), None);
         let given = &options["env"];
         assert_eq!(
-            (&given["NULLCODE_TEST_MADE_UP"], &given["DEBUG_CLAUDE_AGENT_SDK"]),
+            (&given["LITHIUM_TEST_MADE_UP"], &given["DEBUG_CLAUDE_AGENT_SDK"]),
             (&json!("made up"), &json!("1"))
         );
         assert_eq!(given["PATH"], json!(std::env::var("PATH").unwrap()));

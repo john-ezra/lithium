@@ -19,7 +19,7 @@
 
 use super::{Git, PRINTED, Purpose, refused};
 use crate::child::group::Written;
-use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Lines, Since};
+use lithium_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Lines, Since};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;

@@ -5,7 +5,7 @@ use super::Caller;
 use super::mcp::{Access, Calling, Failure, Tool};
 use crate::delegation::remote;
 use crate::machines::Answered;
-use nullcode_protocol::machines::{MachinesAnswer, MachinesRequest};
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use serde_json::{Map, Value, json};
 use tokio::task::JoinSet;
 
@@ -22,7 +22,7 @@ pub(super) const TOOL: Tool = Tool {
 };
 
 /// What to do when the machine the user means is not listed.
-const NOT_LISTED: &str = "Not listed: not paired yet. The user pairs a machine with `nullcode pair`.";
+const NOT_LISTED: &str = "Not listed: not paired yet. The user pairs a machine with `lithium pair`.";
 
 fn call(caller: Caller, _arguments: Map<String, Value>) -> Calling {
     Box::pin(async move {

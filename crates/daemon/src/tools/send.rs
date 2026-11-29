@@ -6,7 +6,7 @@ use super::delegate::NEXT;
 use super::mcp::{Access, Calling, Failure, Tool};
 use crate::delegation;
 use crate::thread::Sent;
-use nullcode_protocol::{SendId, ThreadId};
+use lithium_protocol::{SendId, ThreadId};
 use serde_json::{Map, Value, json};
 
 /// The longest message an agent may send, in characters.
@@ -50,7 +50,7 @@ fn send(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let thread = caller.acting_on(id)?;
         let not_kept = |why: String| Failure {
             code: "internal_error",
-            message: format!("Null Code could not keep the message: {why}"),
+            message: format!("Lithium could not keep the message: {why}"),
         };
         let send_id = SendId::new().map_err(|error| not_kept(error.to_string()))?;
         let sent =

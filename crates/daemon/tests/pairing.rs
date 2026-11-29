@@ -1,12 +1,12 @@
-//! Two daemons, each a process of its own, pairing over loopback through their own sockets, as `nullcode pair` asks,
-//! and a client of one reaching the other's threads over a link, as `nullcode --on` does.
+//! Two daemons, each a process of its own, pairing over loopback through their own sockets, as `lithium pair` asks,
+//! and a client of one reaching the other's threads over a link, as `lithium --on` does.
 
 mod client;
 
 use client::{Client, SocketPath, temp_folder};
-use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, PairingCode, Reached, Side};
-use nullcode_protocol::{ItemKind, Writer, decode, encode};
-use nullcoded::REPLY;
+use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, PairingCode, Reached, Side};
+use lithium_protocol::{ItemKind, Writer, decode, encode};
+use lithiumd::REPLY;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
@@ -25,11 +25,11 @@ impl<'a> Daemon<'a> {
         std::fs::create_dir_all(path.state()).unwrap();
         let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
         std::fs::write(path.state().join("writer.json"), serde_json::to_vec(&writer).unwrap()).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_nullcoded"))
-            .env("NULLCODE_STATE_DIR", path.state())
-            .env("NULLCODE_HOME", path.home())
-            .env("NULLCODE_SOCKET", &path.0)
-            .env("NULLCODE_LISTEN", listen)
+        let child = Command::new(env!("CARGO_BIN_EXE_lithiumd"))
+            .env("LITHIUM_STATE_DIR", path.state())
+            .env("LITHIUM_HOME", path.home())
+            .env("LITHIUM_SOCKET", &path.0)
+            .env("LITHIUM_LISTEN", listen)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -38,7 +38,7 @@ impl<'a> Daemon<'a> {
         Self { path, child }
     }
 
-    /// Asks the daemon `request` on a connection of its own, as `nullcode pair` does.
+    /// Asks the daemon `request` on a connection of its own, as `lithium pair` does.
     fn ask(&self, request: &MachinesRequest) -> MachinesAnswer {
         let began = Instant::now();
         let stream = loop {

@@ -4,7 +4,7 @@
 
 use crate::git::Git;
 use crate::thread::Thread;
-use nullcode_protocol::{Head, ThreadEvent};
+use lithium_protocol::{Head, ThreadEvent};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
@@ -84,7 +84,7 @@ mod tests {
     use crate::store::{Origin, Store};
     use crate::test_agent::TestAgent;
     use crate::thread::Sent;
-    use nullcode_protocol::SendId;
+    use lithium_protocol::SendId;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::Semaphore;

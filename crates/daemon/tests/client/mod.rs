@@ -2,13 +2,13 @@
 
 #![allow(dead_code, reason = "each test file uses its own part")]
 
-use nullcode_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
-use nullcode_protocol::{
+use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
+use lithium_protocol::{
     ClientMessage, DaemonMessage, Hello, ItemId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId,
     ThreadSummary, decode, encode,
 };
-use nullcode_testing::TestFolder;
-use nullcoded::{Agents, Git, LocalSocket, Store, Terminals, serve};
+use lithium_testing::TestFolder;
+use lithiumd::{Agents, Git, LocalSocket, Store, Terminals, serve};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ pub fn supervised() -> Option<Selection> {
 }
 
 /// The name of the socket in a [`SocketPath`]'s folder.
-const SOCKET: &str = "nullcoded.sock";
+const SOCKET: &str = "lithiumd.sock";
 
 /// A socket path in a [`TestFolder`] of its own, and every daemon [`start_daemon`] serves at it, which are stopped
 /// when it is dropped, and waited for, before the folder goes.
@@ -36,7 +36,7 @@ pub struct SocketPath(pub PathBuf, std::sync::Mutex<Vec<Run>>, TestFolder);
 
 impl SocketPath {
     pub fn new() -> Self {
-        let folder = TestFolder::new("nullcoded-test", "/".len() + SOCKET.len());
+        let folder = TestFolder::new("lithiumd-test", "/".len() + SOCKET.len());
         Self(folder.socket(SOCKET), Default::default(), folder)
     }
 
@@ -45,9 +45,9 @@ impl SocketPath {
         self.0.parent().unwrap().join("state")
     }
 
-    /// Null Code's home for the daemon, beside the socket, so that no test makes or reads the user's own.
+    /// Lithium's home for the daemon, beside the socket, so that no test makes or reads the user's own.
     pub fn home(&self) -> PathBuf {
-        self.0.parent().unwrap().join("nullcode")
+        self.0.parent().unwrap().join("lithium")
     }
 }
 
@@ -211,7 +211,7 @@ impl Client {
         (client, answer)
     }
 
-    /// Asks the daemon at `path` `request` of its machines, on a connection of its own, as `nullcode pair` does.
+    /// Asks the daemon at `path` `request` of its machines, on a connection of its own, as `lithium pair` does.
     pub async fn ask_machines(path: &Path, request: &MachinesRequest) -> MachinesAnswer {
         let mut client = Self::connect(path).await;
         client.write(&[encode(&MachinesHello::current()), encode(request)].concat()).await;

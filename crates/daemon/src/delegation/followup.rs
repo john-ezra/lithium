@@ -6,7 +6,7 @@
 use super::follow;
 use crate::daemon::Daemon;
 use crate::thread::{Begun, Sent, Thread};
-use nullcode_protocol::{Selection, Task, ThreadId};
+use lithium_protocol::{Selection, Task, ThreadId};
 use std::sync::Arc;
 
 /// Sends `sent` to `thread`, as [`Thread::send`] says, from the thread `sender`, or else from the user, and returns
@@ -59,7 +59,7 @@ fn task_of(
     let task = match begun {
         Ok(Begun::New(task) | Begun::Again(task)) => task,
         Err(_) => {
-            eprintln!("nullcoded: a follow-up task of thread {} could not be kept", parent.id().0);
+            eprintln!("lithiumd: a follow-up task of thread {} could not be kept", parent.id().0);
             return None;
         }
     };

@@ -9,7 +9,7 @@ use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
 use super::pull_requests::{CHILD_REPORT, arguments, identity, invalid};
 use crate::github::Target;
 use crate::thread::Thread;
-use nullcode_protocol::{LinkSource, PullRequestLink, PullRequestState, ThreadId};
+use lithium_protocol::{LinkSource, PullRequestLink, PullRequestState, ThreadId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -152,7 +152,7 @@ fn thread_of(caller: &Caller, id: Option<u64>) -> Result<Arc<Thread>, Failure> {
     let id = id.map_or(caller.thread, ThreadId);
     caller.daemon.thread(id).ok_or_else(|| match id == caller.thread {
         true => Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() },
-        false => Failure { code: "thread_not_found", message: format!("Null Code has no thread {}.", id.0) },
+        false => Failure { code: "thread_not_found", message: format!("Lithium has no thread {}.", id.0) },
     })
 }
 
@@ -175,7 +175,7 @@ pub(super) async fn target(caller: &Caller, thread: &Thread, named: &Named) -> R
     Target::of(&host, repository, number).ok_or_else(|| invalid("Pass repository as owner/repo, without the host."))
 }
 
-/// The host of the primary remote of the repository `folder` is in, if it has one Null Code can read.
+/// The host of the primary remote of the repository `folder` is in, if it has one Lithium can read.
 async fn remote_host(caller: &Caller, folder: &Path) -> Option<String> {
     let git = caller.daemon.git();
     let remote = git.primary_remote(folder).await?;

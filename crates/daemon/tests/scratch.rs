@@ -3,8 +3,8 @@
 mod client;
 
 use client::{Client, SocketPath, start_daemon};
-use nullcode_protocol::{ClientMessage, DaemonMessage, Project, SendId, Thread};
-use nullcoded::{Agents, TestAgent};
+use lithium_protocol::{ClientMessage, DaemonMessage, Project, SendId, Thread};
+use lithiumd::{Agents, TestAgent};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

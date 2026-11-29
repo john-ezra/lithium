@@ -5,7 +5,7 @@
 //! it, which is random, so it is the thread held if, and only if, it carries the one the copy carries, whatever either
 //! holds. A thread kept before starts were named carries none, and is taken as the one held.
 
-use nullcode_protocol::Thread;
+use lithium_protocol::Thread;
 
 /// Whether `sent`, the daemon's thread as a new connection opens it, is the thread `held` is the interface's copy of:
 /// by the identifier of the start that made it, where both carry one.
@@ -19,7 +19,7 @@ pub fn same(held: &Thread, sent: &Thread) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nullcode_protocol::{ItemId, SendId, ThreadEvent, ThreadId};
+    use lithium_protocol::{ItemId, SendId, ThreadEvent, ThreadId};
 
     /// A thread named by its start is the thread held if, and only if, it carries the identifier the copy carries,
     /// whatever either holds: one of another state, of the same number, agent, and folder, and empty as the copy is,

@@ -1,7 +1,7 @@
-//! The text Null Code has written for the user, a new thread's title, a new worktree's branch's name, a commit's
+//! The text Lithium has written for the user, a new thread's title, a new worktree's branch's name, a commit's
 //! message, and a pull request's title and description, written by the user's own provider under his own sign-in, as
 //! T3 Code has its text generation write them: by the one provider and model the user chose for all of them, which
-//! [`Writer`](nullcode_protocol::Writer) holds, each provider run as T3 Code runs it, once for each text, keeping no
+//! [`Writer`](lithium_protocol::Writer) holds, each provider run as T3 Code runs it, once for each text, keeping no
 //! session, with none of the user's tools, tool servers, or hooks, which could act on what it is given, and answering
 //! in the shape a schema gives. What it is given goes to the provider through its own program, and nowhere else.
 
@@ -14,7 +14,7 @@ pub use codex::codex;
 use crate::accounts::Launching;
 use crate::agent::ListFuture;
 use crate::attachments::Attached;
-use nullcode_protocol::{Options, Writer as Chosen};
+use lithium_protocol::{Options, Writer as Chosen};
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
@@ -214,7 +214,7 @@ mod tests {
     use super::*;
     use crate::git::Git;
     use crate::store::tests::TestDirectory;
-    use nullcode_protocol::ModelList;
+    use lithium_protocol::ModelList;
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 

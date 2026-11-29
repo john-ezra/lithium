@@ -2,7 +2,7 @@
 //! as data: one table, which the keys that are pressed, the keys lines, the palette, and the keys view all read, and
 //! which a keybindings file rebinds as T3 Code's does.
 //!
-//! The file is `keybindings.json` in Null Code's state directory on the machine the interface runs on, as T3 Code
+//! The file is `keybindings.json` in Lithium's state directory on the machine the interface runs on, as T3 Code
 //! keeps its own in its state directory: a JSON array of rules, each a `key`, a `command` by its name, and an optional
 //! `when`, read as the interface starts and again within a second of each change. A rule for a command replaces every
 //! default key of that command; the last rule whose key matches, and whose `when` holds, wins, whichever command it is

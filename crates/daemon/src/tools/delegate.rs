@@ -5,7 +5,7 @@ use super::Caller;
 use super::arguments::{interaction_mode, invalid, number, object, one_of, runtime_mode, text, timeout};
 use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
 use crate::delegation::{self, Asked, mode_name, remote, status_name};
-use nullcode_protocol::{ItemKind, ItemState, ProjectId, RuntimeMode, Task, ThreadState};
+use lithium_protocol::{ItemKind, ItemState, ProjectId, RuntimeMode, Task, ThreadState};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
@@ -227,7 +227,7 @@ async fn read(caller: &Caller, id: u32, timed_out: bool) -> Result<Value, Failur
     let local = task.machine.is_none().then(|| caller.daemon.thread(task.child)).flatten();
     let child = local.and_then(|child| child.subscribe()).map(|(child, _)| child);
     let open = |kind| {
-        let open = |item: &&nullcode_protocol::Item| item.kind == kind && item.state == ItemState::Open;
+        let open = |item: &&lithium_protocol::Item| item.kind == kind && item.state == ItemState::Open;
         child.as_ref().and_then(|child| child.items.iter().find(open).map(|item| item.id.0))
     };
     let (question, approval) = (open(ItemKind::Question), open(ItemKind::PermissionRequest));

@@ -5,16 +5,16 @@
 //! everything they reached judged.
 
 use crate::terminal::Terminal;
-use nullcode_protocol::{
+use lithium_protocol::{
     Answer, Delivery, Hello, ItemKind, ItemState, TaskStatus, Thread, ThreadId, Writer, decode,
     temporary_path_for_sockets,
 };
-use nullcode_reach::shell_stand_in::{EXIT, HEARD, PROMPT};
-use nullcode_reach::stand_in::{
+use lithium_reach::shell_stand_in::{EXIT, HEARD, PROMPT};
+use lithium_reach::stand_in::{
     ASK_WHAT_TO_DELEGATE_TO, CALL_A_TOOL, DELEGATE, DELEGATED, RAN, REFUSED, RESUMED, STOPPED, TOLD,
     WAIT as WAIT_TO_BE_INTERRUPTED, WAITING,
 };
-use nullcode_reach::{Address, Allowed, Observation, Observed, Places, Reach, Reached};
+use lithium_reach::{Address, Allowed, Observation, Observed, Places, Reach, Reached};
 use std::cell::{OnceCell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -109,7 +109,7 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
             converse_with_claude(&places, &daemon_runs, claude, others, &log, &runs).map(|()| others.clone());
     }
 
-    println!("nullcode-reach: what each program reached in the conversations, in the order first reached:");
+    println!("lithium-reach: what each program reached in the conversations, in the order first reached:");
     let mut breaches = Vec::new();
     let mut unseen = Vec::new();
     let runs = runs.into_inner();
@@ -132,13 +132,13 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
     }
     if let Err(error) = &conversation {
         let log = std::fs::read_to_string(&log).unwrap_or_default();
-        eprintln!("nullcode-reach: FAILED: the conversation failed: {error}\nthe daemon's log:\n{log}");
+        eprintln!("lithium-reach: FAILED: the conversation failed: {error}\nthe daemon's log:\n{log}");
     }
     if conversation.is_ok() && breaches.is_empty() && unseen.is_empty() {
-        println!("nullcode-reach: every file opened, every socket made, and every address reached is allowed");
+        println!("lithium-reach: every file opened, every socket made, and every address reached is allowed");
         if claude.is_none() {
             println!(
-                "nullcode-reach: NOT OBSERVED: what Claude's adapter reaches, since the Agent SDK is not installed \
+                "lithium-reach: NOT OBSERVED: what Claude's adapter reaches, since the Agent SDK is not installed \
                  in {}; `(cd adapters/claude && npm ci)` installs it",
                 adapter_directory().display()
             );
@@ -147,13 +147,13 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
         return ExitCode::SUCCESS;
     }
     if !unseen.is_empty() {
-        eprintln!("nullcode-reach: FAILED: the observer did not see what the programs must have done:");
+        eprintln!("lithium-reach: FAILED: the observer did not see what the programs must have done:");
         for (name, expected) in unseen {
             eprintln!("  {name}: {expected}");
         }
     }
     if !breaches.is_empty() {
-        eprintln!("nullcode-reach: FAILED: the programs reached what they are not allowed to:");
+        eprintln!("lithium-reach: FAILED: the programs reached what they are not allowed to:");
         for (name, breach) in breaches {
             eprintln!("  {name}: {}: {breach}", program(breach.by.as_deref()));
         }
@@ -200,7 +200,7 @@ fn program(by: Option<&Path>) -> String {
 }
 
 fn failed(error: String) -> ExitCode {
-    eprintln!("nullcode-reach: FAILED: {error}");
+    eprintln!("lithium-reach: FAILED: {error}");
     ExitCode::FAILURE
 }
 
@@ -240,14 +240,14 @@ fn converse_with_the_test_agent(
     runs: &RefCell<Vec<Run>>,
 ) -> Result<String, String> {
     let [daemon, interface] = places.programs.as_slice() else { unreachable!("the places name both programs") };
-    let reply_ends = nullcoded::REPLY.split_whitespace().last().expect("the reply has words");
+    let reply_ends = lithiumd::REPLY.split_whitespace().last().expect("the reply has words");
     let connects = || vec![Expected::Connect(places.socket.clone())];
 
-    let first = Running::new("nullcoded, first run", start_daemon(places, daemon, daemon_runs, log)?, runs);
+    let first = Running::new("lithiumd, first run", start_daemon(places, daemon, daemon_runs, log)?, runs);
     first.until_it_answers(&places.socket)?;
     let (starting, mut terminal) =
         start_interface(places, interface, &["--agent".as_ref(), "test".as_ref(), places.folder.as_os_str()])?;
-    let starting = Running::new("nullcode, starting a thread and sending a message", starting, runs);
+    let starting = Running::new("lithium, starting a thread and sending a message", starting, runs);
     // The bar names the project of the new thread, and says it is idle after it, once the interface has connected.
     terminal.wait_for(NEW_THREAD, WAIT)?;
     terminal.wait_for("idle", WAIT)?;
@@ -276,7 +276,7 @@ fn converse_with_the_test_agent(
     // The interface again, which finds the terminal running, and shows what it showed before the interface quit.
     let (coming_back, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
     let coming_back =
-        Running::new("nullcode, coming back to the thread's terminal and ending its shell", coming_back, runs);
+        Running::new("lithium, coming back to the thread's terminal and ending its shell", coming_back, runs);
     terminal.wait_until_shown("terminal open", WAIT)?;
     terminal.type_keys(CONTROL_BRACKET).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_until_shown(&heard, WAIT)?;
@@ -290,7 +290,7 @@ fn converse_with_the_test_agent(
     let keeps = || vec![Expected::Open(kept.clone()), Expected::Start(daemon_runs.git.clone())];
     let terminal_runs = [Expected::Open("/dev/ptmx".into()), Expected::Start(daemon_runs.shell.clone())];
     first.finish(keeps().into_iter().chain(terminal_runs).collect())?;
-    let exchange = [Turn { message: MESSAGE, items: vec![said(nullcoded::REPLY)] }];
+    let exchange = [Turn { message: MESSAGE, items: vec![said(lithiumd::REPLY)] }];
     file.holds(&exchange)?;
     let worktree = places.state.join("worktrees/folder").join(BRANCH);
     if !worktree.join(README).is_file() {
@@ -301,13 +301,13 @@ fn converse_with_the_test_agent(
     std::fs::write(worktree.join(NOTES), "Notes\n").map_err(changing)?;
     std::os::unix::fs::symlink(NOTES, worktree.join(LINK)).map_err(changing)?;
 
-    let second = Running::new("nullcoded, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
+    let second = Running::new("lithiumd, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
     second.until_it_answers(&places.socket)?;
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
     let opening =
-        Running::new("nullcode, opening the thread again, showing what changed, and deleting it", opening, runs);
+        Running::new("lithium, opening the thread again, showing what changed, and deleting it", opening, runs);
     // Each word of the reply, in order, as the interface draws it from the thread the daemon read back.
-    for word in drawn_words(nullcoded::REPLY) {
+    for word in drawn_words(lithiumd::REPLY) {
         terminal.wait_for(&word, WAIT)?;
     }
     // The list of files, then the change of the first, the one Git tracks. Each is drawn where the view, as it says
@@ -355,12 +355,12 @@ fn converse_with_claude(
     let [daemon, interface] = places.programs.as_slice() else { unreachable!("the places name both programs") };
     let connects = || vec![Expected::Connect(places.socket.clone())];
 
-    let started = Running::new("nullcoded, with Claude", start_daemon(places, daemon, daemon_runs, log)?, runs);
+    let started = Running::new("lithiumd, with Claude", start_daemon(places, daemon, daemon_runs, log)?, runs);
     started.until_it_answers(&places.socket)?;
     let (starting, mut terminal) =
         start_interface(places, interface, &["--agent".as_ref(), "claude".as_ref(), places.folder.as_os_str()])?;
     let starting =
-        Running::new("nullcode, holding turns with Claude: answered, denied, and interrupted", starting, runs);
+        Running::new("lithium, holding turns with Claude: answered, denied, and interrupted", starting, runs);
     terminal.wait_for(NEW_THREAD, WAIT)?;
     terminal.wait_for("idle", WAIT)?;
     let file = ThreadFile::new(&places.state, &[others]);
@@ -393,10 +393,10 @@ fn converse_with_claude(
     started.finish(adapter())?;
 
     let resumed =
-        Running::new("nullcoded, with Claude, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
+        Running::new("lithiumd, with Claude, second run", start_daemon(places, daemon, daemon_runs, log)?, runs);
     resumed.until_it_answers(&places.socket)?;
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
-    let opening = Running::new("nullcode, opening the thread on Claude again and sending a message", opening, runs);
+    let opening = Running::new("lithium, opening the thread on Claude again and sending a message", opening, runs);
     terminal.wait_for("idle", WAIT)?;
     send(&mut terminal, MESSAGE)?;
     file.wait_until("the end of its turn", |thread| turns_ended(thread) == 7)?;
@@ -473,7 +473,7 @@ fn answered(thread: &Thread) -> usize {
 const TYPED: &str = "hello";
 
 /// The branch the daemon names the worktree of the conversation's thread.
-const BRANCH: &str = "nullcode-1";
+const BRANCH: &str = "lithium-1";
 
 /// The one file of the repository the conversation's thread works in.
 const README: &str = "README.md";
@@ -524,7 +524,7 @@ impl DaemonRuns {
             }
             let named = |file: &str| settings.join(file).display().to_string();
             let config = format!(
-                "[user]\n\tname = Null Code\n\temail = check@nullcode.invalid\n\
+                "[user]\n\tname = Lithium\n\temail = check@lithium.invalid\n\
                  [core]\n\texcludesFile = {}\n\tattributesFile = {}\n",
                 named("ignore"),
                 named("attributes"),
@@ -600,7 +600,7 @@ const SDK: &str = "node_modules/@anthropic-ai/claude-agent-sdk";
 
 /// The directory of the daemon's adapter, without the `..` the daemon names it by where it can be followed.
 fn adapter_directory() -> PathBuf {
-    let directory = Path::new(nullcoded::CLAUDE_ADAPTER).parent().expect("the adapter is a file in a directory");
+    let directory = Path::new(lithiumd::CLAUDE_ADAPTER).parent().expect("the adapter is a file in a directory");
     std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_owned())
 }
 
@@ -688,7 +688,7 @@ struct Expect {
 }
 
 impl Expect {
-    fn is(&self, item: &nullcode_protocol::Item) -> bool {
+    fn is(&self, item: &lithium_protocol::Item) -> bool {
         let answer = item.request.as_ref().and_then(|request| request.answer.as_ref());
         (self.kind, self.state, self.answer.as_ref()) == (item.kind, item.state, answer)
             && self.text.is_none_or(|text| text == item.text)
@@ -751,7 +751,7 @@ impl ThreadFile {
         let (id, file) = self.found()?;
         let id = id.parse().map(ThreadId).map_err(|_| format!("{} is named for no thread id", file.display()))?;
         let contents = std::fs::read(&file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
-        nullcoded::read_thread(id, &contents).map_err(|error| format!("{}: {error}", file.display()))
+        lithiumd::read_thread(id, &contents).map_err(|error| format!("{}: {error}", file.display()))
     }
 
     /// Whether the thread holds just `turns`, each ended.
@@ -821,7 +821,7 @@ impl ThreadFile {
 
 /// Each item of `thread`, as the check reads it.
 fn held(thread: &Thread) -> Vec<(ItemKind, &str, ItemState, Option<Answer>)> {
-    let answer = |item: &nullcode_protocol::Item| item.request.as_ref().and_then(|request| request.answer.clone());
+    let answer = |item: &lithium_protocol::Item| item.request.as_ref().and_then(|request| request.answer.clone());
     thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state, answer(item))).collect()
 }
 
@@ -831,7 +831,7 @@ fn holds(thread: &Thread, turns: &[Turn]) -> Result<(), String> {
     if thread.running_turn.is_some() || !thread.waiting.is_empty() {
         return Err(not());
     }
-    let mut opened: Vec<Vec<&nullcode_protocol::Item>> = Vec::new();
+    let mut opened: Vec<Vec<&lithium_protocol::Item>> = Vec::new();
     for item in &thread.items {
         match opened.last_mut() {
             Some(turn) if item.kind != ItemKind::UserMessage => turn.push(item),
@@ -839,7 +839,7 @@ fn holds(thread: &Thread, turns: &[Turn]) -> Result<(), String> {
             _ => opened.push(vec![item]),
         }
     }
-    let matches = |turn: &Turn, items: &[&nullcode_protocol::Item]| {
+    let matches = |turn: &Turn, items: &[&lithium_protocol::Item]| {
         let [message, answer @ ..] = items else { return false };
         let mut left: Vec<&Expect> = turn.items.iter().collect();
         let all = answer.iter().all(|item| match left.iter().position(|expect| expect.is(item)) {
@@ -921,10 +921,10 @@ fn command(places: &Places, program: &Path, path: Option<&OsStr>) -> Command {
         .env_clear()
         .env("HOME", &places.home)
         .env("TERM", "xterm-256color")
-        .env("NULLCODE_STATE_DIR", &places.state)
+        .env("LITHIUM_STATE_DIR", &places.state)
         // Beside the state, so that the daemon neither makes nor asks Git about the user's own.
-        .env("NULLCODE_HOME", places.state.with_file_name("nullcode"))
-        .env("NULLCODE_SOCKET", &places.socket);
+        .env("LITHIUM_HOME", places.state.with_file_name("lithium"))
+        .env("LITHIUM_SOCKET", &places.socket);
     if let Some(path) = path.map(OsStr::to_owned).or_else(|| std::env::var_os("PATH")) {
         command.env("PATH", path);
     }
@@ -983,14 +983,14 @@ fn stored_thread(state: &Path, others: &[String]) -> Result<(String, PathBuf), S
 }
 
 /// The daemon's socket, in the scratch directory.
-const SOCKET: &str = "run/nullcoded.sock";
+const SOCKET: &str = "run/lithiumd.sock";
 
 /// A directory private to this run, removed with everything in it when dropped, where the daemon's [`SOCKET`] fits.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> std::io::Result<Self> {
-        let name = format!("nullcode-reach-{}", std::process::id());
+        let name = format!("lithium-reach-{}", std::process::id());
         let path = temporary_path_for_sockets(&name, "/".len() + SOCKET.len())?;
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
@@ -1006,14 +1006,14 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nullcode_reach::Named;
+    use lithium_reach::Named;
     use std::os::unix::process::ExitStatusExt;
 
     fn run(reaches: Vec<Reach>) -> Run {
         let reaches = reaches.into_iter().map(|reach| Reached { by: None, reach }).collect();
         let observation = Observation { reaches, status: std::process::ExitStatus::from_raw(0), ended_at: None };
         let expected = vec![Expected::Connect("/run/d.sock".into()), Expected::Open("/state/threads/1.jsonl".into())];
-        Run { name: "nullcoded", observation, expected }
+        Run { name: "lithiumd", observation, expected }
     }
 
     fn named(path: &str) -> Named {
@@ -1036,7 +1036,7 @@ mod tests {
 
     impl AdapterDirectory {
         fn new(test: &str) -> Self {
-            let directory = std::env::temp_dir().join(format!("nullcode-reach-sdk-{test}-{}", std::process::id()));
+            let directory = std::env::temp_dir().join(format!("lithium-reach-sdk-{test}-{}", std::process::id()));
             std::fs::create_dir_all(&directory).unwrap();
             Self(directory)
         }

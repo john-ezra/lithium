@@ -7,11 +7,11 @@ mod client;
 use ItemKind::{AssistantText, Failure, Interruption, PermissionRequest, Thinking, ToolCall, UserMessage};
 use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, supervised, temp_folder};
-use nullcode_protocol::{
+use lithium_protocol::{
     Answer, Attachment, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits, Model,
     OptionValue, Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread,
 };
-use nullcoded::{Adapter, Agents, Antigravity};
+use lithiumd::{Adapter, Agents, Antigravity};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io;
@@ -23,7 +23,7 @@ use tokio::process::Command;
 use tokio::sync::Notify;
 
 /// The folder the recordings were made in, which stands in them for the folder of the thread replaying them.
-const RECORDED_FOLDER: &str = "/tmp/nullcode-recording";
+const RECORDED_FOLDER: &str = "/tmp/lithium-recording";
 
 /// One step a stand-in for `agy acp` takes.
 #[derive(Clone, Debug)]
@@ -109,8 +109,8 @@ fn expected(steps: &[Step]) -> Vec<Value> {
     steps.iter().filter_map(|step| if let Step::Expect(line) = step { Some(normal(line)) } else { None }).collect()
 }
 
-/// `line` with what is said of the client's capabilities as the protocol reads it, whether every capability Null
-/// Code does not offer is said to be off or left out.
+/// `line` with what is said of the client's capabilities as the protocol reads it, whether every capability
+/// Lithium does not offer is said to be off or left out.
 fn normal(line: &Value) -> Value {
     let mut line = line.clone();
     if line["method"] == "initialize" {
@@ -127,7 +127,7 @@ fn sent(given: &Given, launch: usize) -> Vec<Value> {
 
 /// The processes of the recording `name`, under the fixtures, with the thread's folder for the recording's.
 fn recorded(name: &str) -> Vec<Vec<Step>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/antigravity/nullcode").join(name);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/antigravity/lithium").join(name);
     let recording = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     let mut processes: Vec<Vec<Step>> = Vec::new();
     for line in recording.lines().skip(1) {
@@ -236,10 +236,10 @@ async fn a_client_following_the_list_is_told_the_commands_a_session_reports_as_i
     assert_eq!(names, ["compact", "schedule"]);
 }
 
-/// The client capabilities Null Code declares: none, so that Antigravity reads and writes the user's files and runs
-/// commands itself, as its own settings allow, and never through Null Code.
+/// The client capabilities Lithium declares: none, so that Antigravity reads and writes the user's files and runs
+/// commands itself, as its own settings allow, and never through Lithium.
 #[tokio::test(flavor = "multi_thread")]
-async fn null_code_offers_antigravity_neither_the_users_files_nor_a_terminal() {
+async fn lithium_offers_antigravity_neither_the_users_files_nor_a_terminal() {
     let first = recorded("resume_after_restart.jsonl").remove(0);
     let prompts = prompts(&first);
     let (antigravity, given) = scripted(vec![first]);
@@ -550,7 +550,7 @@ async fn an_agy_that_exits_between_turns_is_started_again_and_resumes_the_sessio
     assert_eq!(methods(&given, 1), ["initialize", "session/resume", "session/prompt"]);
 }
 
-/// Null Code never sends a message twice. An `agy` that was written a message and stopped before anything came back
+/// Lithium never sends a message twice. An `agy` that was written a message and stopped before anything came back
 /// for it fails the turn, and the message is not sent again, whether that `agy` was new or kept from the turn before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_agy_stopped_without_answering_fails_its_turn_as_unanswered_and_is_never_sent_again() {
@@ -590,17 +590,17 @@ async fn an_agy_that_will_not_start_fails_the_turn_and_says_why() {
     assert_eq!(conversation(&thread)[1..], [(Failure, "Antigravity would not start: no such program", false)]);
 }
 
-/// Null Code can tell how `agy` speaks the protocol from its answer to the first call, before it has been sent a
+/// Lithium can tell how `agy` speaks the protocol from its answer to the first call, before it has been sent a
 /// message: one that speaks another version, or answers in a way the protocol does not say, fails the turn at once,
 /// the message unsent, and the next message starts another.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_that_cannot_be_followed_fails_the_turn_at_once_without_being_sent_the_message() {
-    let unfollowable = "Antigravity did not answer as the Agent Client Protocol says, so Null Code cannot follow it, \
+    let unfollowable = "Antigravity did not answer as the Agent Client Protocol says, so Lithium cannot follow it, \
                         and this message was not sent.";
     let cases = [
         (
             initialized(2),
-            "Antigravity speaks version 2 of the Agent Client Protocol, and Null Code speaks only version 1, so this message was not sent.",
+            "Antigravity speaks version 2 of the Agent Client Protocol, and Lithium speaks only version 1, so this message was not sent.",
         ),
         (answer(0, json!({"agentCapabilities": {}})), unfollowable),
     ];
@@ -624,10 +624,10 @@ async fn an_agy_that_cannot_be_followed_fails_the_turn_at_once_without_being_sen
     }
 }
 
-/// Signing in is the user's, in `agy` itself: Null Code starts none of Antigravity's ways of signing in, and the turn
+/// Signing in is the user's, in `agy` itself: Lithium starts none of Antigravity's ways of signing in, and the turn
 /// says what to do.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agy_that_is_not_signed_in_fails_the_turn_saying_how_to_sign_in_and_null_code_signs_in_to_nothing() {
+async fn an_agy_that_is_not_signed_in_fails_the_turn_saying_how_to_sign_in_and_lithium_signs_in_to_nothing() {
     let refused = [
         Step::Take,
         Step::Write(initialized(1)),
@@ -712,13 +712,13 @@ async fn a_session_loaded_rather_than_resumed_replays_nothing_into_the_conversat
     assert_eq!(methods(&given, 1), ["initialize", "session/load", "session/prompt"]);
 }
 
-/// What `agy` writes that Null Code does not know is passed over by itself, and the rest of the turn still shows: a
-/// line that is not JSON-RPC, an update of an unknown kind, and a request for a method Null Code does not serve, which
-/// is answered as one, since `agy` waits for every answer. A reason for ending the turn that Null Code does not know
+/// What `agy` writes that Lithium does not know is passed over by itself, and the rest of the turn still shows: a
+/// line that is not JSON-RPC, an update of an unknown kind, and a request for a method Lithium does not serve, which
+/// is answered as one, since `agy` waits for every answer. A reason for ending the turn that Lithium does not know
 /// fails the turn, saying so, rather than passing for success, and a request still open then is answered as
 /// cancelled. The session goes on in the same `agy`.
 #[tokio::test(flavor = "multi_thread")]
-async fn what_agy_writes_that_null_code_does_not_know_is_passed_over_and_an_unknown_end_fails_the_turn() {
+async fn what_agy_writes_that_lithium_does_not_know_is_passed_over_and_an_unknown_end_fails_the_turn() {
     let permission = json!({"jsonrpc": "2.0", "id": "p", "method": "session/request_permission", "params": {
         "sessionId": SESSION, "toolCall": {"toolCallId": "c", "title": "ls"},
         "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]}});
@@ -753,7 +753,7 @@ async fn what_agy_writes_that_null_code_does_not_know_is_passed_over_and_an_unkn
             (UserMessage, "First", false),
             (AssistantText, "Hi", true),
             (PermissionRequest, "ls", true),
-            (Failure, "Antigravity ended the turn for a reason Null Code does not know.", false),
+            (Failure, "Antigravity ended the turn for a reason Lithium does not know.", false),
             (UserMessage, "Second", false),
             (AssistantText, "Two", false),
         ]
@@ -1089,7 +1089,7 @@ async fn a_request_open_as_the_turn_ends_is_answered_as_cancelled_without_waitin
 }
 
 /// Between turns, a permission request `agy` makes is answered as cancelled at once, since no turn can put it to the
-/// user, and a request for a method Null Code does not serve is refused, as during a turn.
+/// user, and a request for a method Lithium does not serve is refused, as during a turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_agy_makes_between_turns_is_answered_at_once() {
     let between = Arc::new(Notify::new());
@@ -1274,7 +1274,7 @@ async fn a_resource_not_found_after_the_turn_began_fails_it_partway_and_keeps_th
 /// With no `agy` on the daemon's `PATH`, the turn says so, in the user's words.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_missing_from_the_path_fails_the_turn_saying_so() {
-    let antigravity = Antigravity::spawning(|| Command::new("nullcode-no-such-program"));
+    let antigravity = Antigravity::spawning(|| Command::new("lithium-no-such-program"));
 
     let thread = conversed(&antigravity, &["First"]).await;
 
@@ -1282,7 +1282,7 @@ async fn an_agy_missing_from_the_path_fails_the_turn_saying_so() {
         conversation(&thread)[1..],
         [(
             Failure,
-            "Antigravity would not start: `nullcode-no-such-program` was not found on the daemon's PATH.",
+            "Antigravity would not start: `lithium-no-such-program` was not found on the daemon's PATH.",
             false
         )]
     );

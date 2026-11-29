@@ -17,8 +17,8 @@
 //! out, and `{"written": <line>}` for each line the adapter wrote, exactly as written. Before checking a recording
 //! in, read every line of it and replace whatever identifies the user, the machine, or the account.
 
-use nullcode_protocol::{Answer, ClientMessage, DaemonMessage, Hello, Reply, SendId, ThreadEvent, decode, encode};
-use nullcoded::{Agents, Claude, Git, LocalSocket, Store, Terminals, serve};
+use lithium_protocol::{Answer, ClientMessage, DaemonMessage, Hello, Reply, SendId, ThreadEvent, decode, encode};
+use lithiumd::{Agents, Claude, Git, LocalSocket, Store, Terminals, serve};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
@@ -63,7 +63,7 @@ fn usage() -> ExitCode {
 
 async fn record(recording: &Path, folder: &str, prompt: &str, interrupt: Option<Duration>) -> Result<(), String> {
     std::fs::File::create(recording).map_err(|error| format!("cannot write the recording: {error}"))?;
-    let directory = std::env::temp_dir().join(format!("nullcode-record-claude-{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("lithium-record-claude-{}", std::process::id()));
     let outcome = converse(&directory, recording, folder, prompt, interrupt).await;
     let _ = std::fs::remove_dir_all(&directory);
     outcome
@@ -89,7 +89,7 @@ async fn converse(
         let claude = claude.clone();
         Agents::new().register("claude", move |folder, session| Box::new(claude.agent(folder, session)))
     };
-    let socket = directory.join("nullcoded.sock");
+    let socket = directory.join("lithiumd.sock");
     let store = Store::open(&directory.join("state")).map_err(|error| error.to_string())?;
     let listening = LocalSocket::bind(&socket).map_err(|error| error.to_string())?;
     let served =
@@ -132,7 +132,7 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
             () = wait => {
                 at = None;
                 let Some(thread) = &thread else { continue };
-                let thread: &nullcode_protocol::Thread = thread;
+                let thread: &lithium_protocol::Thread = thread;
                 let Some(turn) = thread.running_turn else { continue };
                 eprintln!("record_claude: interrupting");
                 writer.write_all(&encode(&ClientMessage::Interrupt { thread: thread.id, turn })).await.map_err(failed)?;

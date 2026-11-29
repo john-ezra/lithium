@@ -1,6 +1,6 @@
 //! `thread_list`, `thread_read`, `thread_wait`, and `thread_interrupt`: an agent finds the daemon's threads, reads
 //! one, waits for one of its runs to end, and interrupts or stops one, as T3 Code's tools of those names do. A run is
-//! a turn, named by the item that opened it, as [`nullcode_protocol::runs`] tells them.
+//! a turn, named by the item that opened it, as [`lithium_protocol::runs`] tells them.
 
 use super::Caller;
 use super::arguments::{count, flag, invalid, item, needed, number, one_of, text, thread, timeout};
@@ -8,13 +8,13 @@ use super::delegate::NEXT;
 use super::mcp::{Access, Calling, Failure, Tool};
 use crate::delegation;
 use crate::thread::Thread;
-use nullcode_protocol::runs::{Run, RunStatus, is_message, item_status, item_type};
-use nullcode_protocol::{Attachment, Item, ItemId, ItemKind, ProjectId, Question, Task, Thread as Snapshot, ThreadId};
+use lithium_protocol::runs::{Run, RunStatus, is_message, item_status, item_type};
+use lithium_protocol::{Attachment, Item, ItemId, ItemKind, ProjectId, Question, Task, Thread as Snapshot, ThreadId};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 
-/// Every status a thread or a run may be listed by, T3 Code's, of which Null Code's threads take only some.
+/// Every status a thread or a run may be listed by, T3 Code's, of which Lithium's threads take only some.
 const STATUSES: &[&str] = &[
     "idle",
     "queued",
@@ -477,7 +477,7 @@ fn interrupt(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let id = needed(thread(&arguments, "threadId")?, "threadId")?;
         let asked = item(&arguments, "runId")?;
         let stop = flag(&arguments, "stop")?;
-        // Read only to refuse one too long: an interruption says in Null Code's own words that it was interrupted.
+        // Read only to refuse one too long: an interruption says in Lithium's own words that it was interrupted.
         text(&arguments, "reason", REASON_LIMIT)?;
         text(&arguments, "clientRequestId", REQUEST_LIMIT)?;
         let target = caller.acting_on(id)?;

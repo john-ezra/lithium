@@ -1,13 +1,13 @@
 //! The threads without a project, as T3 Code has them: each works in a folder of its own, made as the thread starts,
-//! in the scratch folder, which is `scratch` in Null Code's home, `.nullcode` in the user's home directory unless
-//! `NULLCODE_HOME` names another. The project that holds them is an ordinary project, known by having the scratch
+//! in the scratch folder, which is `scratch` in Lithium's home, `.lithium` in the user's home directory unless
+//! `LITHIUM_HOME` names another. The project that holds them is an ordinary project, known by having the scratch
 //! folder as its own, with no mark besides, and made the first time it is asked for.
 //!
-//! Where Null Code's home is inside a Git work tree there are none, as T3 Code has it: a thread's folder there would
+//! Where Lithium's home is inside a Git work tree there are none, as T3 Code has it: a thread's folder there would
 //! be part of that repository, and show its branch and its changes as its own.
 
 use crate::git::{Git, WorkTree};
-use nullcode_protocol::SendId;
+use lithium_protocol::SendId;
 use std::io;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
@@ -15,19 +15,19 @@ use unicode_normalization::UnicodeNormalization;
 /// What the project that holds the threads without a project is titled as it is made, as T3 Code titles its own.
 pub(crate) const TITLE: &str = "No project";
 
-/// Null Code's home on this machine, which holds the scratch folder: `$NULLCODE_HOME` when it is set, else `.nullcode`
+/// Lithium's home on this machine, which holds the scratch folder: `$LITHIUM_HOME` when it is set, else `.lithium`
 /// in the home directory, or none where neither says.
 pub fn home_directory() -> Option<PathBuf> {
     let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    let home = variable("NULLCODE_HOME")
+    let home = variable("LITHIUM_HOME")
         .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(variable("HOME")?).join(".nullcode")))?;
+        .or_else(|| Some(PathBuf::from(variable("HOME")?).join(".lithium")))?;
     std::path::absolute(home).ok()
 }
 
 /// Where the threads without a project are kept, and whether this daemon offers them.
 pub(crate) struct Scratch {
-    /// Null Code's home, or none for a daemon given none, which offers no such threads.
+    /// Lithium's home, or none for a daemon given none, which offers no such threads.
     home: Option<PathBuf>,
     /// The top of the Git work tree the home is inside, or that it is inside none, once Git has said: asked the
     /// first time it is needed, and kept from then on, as T3 Code keeps it until it is restarted.
@@ -50,7 +50,7 @@ impl Scratch {
             let there = home.ancestors().find(|folder| folder.is_dir()).ok_or_else(unavailable)?;
             *inside = match git.work_tree(there).await {
                 WorkTree::Inside(top) => {
-                    eprintln!("nullcoded: threads without a project are off, as its home is inside a Git repository");
+                    eprintln!("lithiumd: threads without a project are off, as its home is inside a Git repository");
                     Some(Some(top))
                 }
                 WorkTree::Outside => Some(None),
@@ -61,9 +61,9 @@ impl Scratch {
         if let Some(Some(top)) = &*inside {
             let home = home.display();
             return Err(format!(
-                "threads without a project are off because Null Code's home {home} is inside the Git repository \
+                "threads without a project are off because Lithium's home {home} is inside the Git repository \
                  {top}. If that repository was made by mistake, move {top}/.git out of the way; otherwise point \
-                 NULLCODE_HOME at a folder outside it. Then restart nullcoded."
+                 LITHIUM_HOME at a folder outside it. Then restart lithiumd."
             ));
         }
         resolved(&home.join("scratch")).into_os_string().into_string().map_err(|_| unavailable())

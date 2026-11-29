@@ -4,7 +4,7 @@
 //! it, attaches those files; ctrl+v attaches the image on the clipboard, which OpenTUI reads from the system's
 //! clipboard; and, as in T3 Code, a paste of 32 KiB or more of text is attached as a text file.
 
-use nullcode_protocol::{Attachment, Bytes, Upload};
+use lithium_protocol::{Attachment, Bytes, Upload};
 use opentui::native::ClipboardOutcome;
 use std::path::{Path, PathBuf};
 

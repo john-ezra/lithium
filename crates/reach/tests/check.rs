@@ -4,7 +4,7 @@
 
 #![cfg(target_os = "linux")]
 
-use nullcode_reach::{Address, Allowed, Breach, Observed, Places, Reach};
+use lithium_reach::{Address, Allowed, Breach, Observed, Places, Reach};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -20,7 +20,7 @@ struct Probed {
 
 impl Probed {
     fn new(test: &str) -> Self {
-        let directory = std::env::temp_dir().join(format!("nullcode-reach-test-{test}-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("lithium-reach-test-{test}-{}", std::process::id()));
         std::fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
         let directory = std::fs::canonicalize(&directory).unwrap();
         for made in ["home", "home/state", "home/run", "home/folder"] {
@@ -29,7 +29,7 @@ impl Probed {
         let places = Places {
             home: directory.join("home"),
             state: directory.join("home/state"),
-            socket: directory.join("home/run/nullcoded.sock"),
+            socket: directory.join("home/run/lithiumd.sock"),
             folder: directory.join("home/folder"),
             programs: vec![PROBE.into()],
             git: Vec::new(),
@@ -64,7 +64,7 @@ fn a_connection_to_an_internet_address_fails_the_check() {
 }
 
 #[test]
-fn opening_a_file_in_the_home_directory_outside_null_codes_places_fails_the_check() {
+fn opening_a_file_in_the_home_directory_outside_lithiums_places_fails_the_check() {
     let probed = Probed::new("home");
     let secret = probed.places.home.join("secret");
     std::fs::write(&secret, "Another tool's credential.\n").unwrap();

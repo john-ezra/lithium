@@ -8,7 +8,7 @@ use crate::accounts::Launching;
 use crate::claude::launch;
 use crate::git::Git;
 use crate::git::actions::Scratch;
-use nullcode_protocol::Bytes;
+use lithium_protocol::Bytes;
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::path::Path;

@@ -7,7 +7,7 @@
 //! What Git does of each is [`crate::git`]'s to say.
 
 use crate::git::Git;
-use nullcode_protocol::{Diff, ItemId, SendId, ThreadId};
+use lithium_protocol::{Diff, ItemId, SendId, ThreadId};
 use std::path::Path;
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use std::time::Duration;
 const BASELINE_WITHIN: Duration = Duration::from_secs(5);
 
 /// Where every thread's checkpoints are kept in its repository, each thread's under a name of its own.
-const REFERENCES: &str = "refs/nullcode/checkpoints";
+const REFERENCES: &str = "refs/lithium/checkpoints";
 
 /// The checkpoints of one thread, in the repository its folder is in.
 #[derive(Clone)]

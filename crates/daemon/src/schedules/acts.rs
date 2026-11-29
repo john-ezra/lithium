@@ -4,7 +4,7 @@
 use super::{Draft, Trigger, no_such_task, run, time};
 use crate::daemon::Daemon;
 use crate::projects::no_such_project;
-use nullcode_protocol::{
+use lithium_protocol::{
     DefaultModel, NewSchedule, ProjectId, Remembered, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId,
     ScheduledTask, Selection, ThreadId, ThreadMode,
 };

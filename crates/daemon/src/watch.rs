@@ -17,7 +17,7 @@ use crate::github::Target;
 use crate::github::pulls::Check;
 use crate::github::watch::{Read, Remark, Validators, read};
 use crate::thread::Thread;
-use nullcode_protocol::{ItemId, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch};
+use lithium_protocol::{ItemId, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,7 +73,7 @@ struct Report {
 pub(crate) fn begin(
     ended: Option<&PullRequestWatch>,
     now: u64,
-    since: Option<nullcode_protocol::ItemId>,
+    since: Option<lithium_protocol::ItemId>,
     until_merged: bool,
     checks_pending: Option<bool>,
 ) -> PullRequestWatch {
@@ -313,12 +313,12 @@ pub(crate) struct WatchRead {
 }
 
 const WATCHING_CLOSING: &str = "Look into each item and act on it as your task requires. This PR stays linked and \
-    watched, so do not link, watch, or list it again. End your turn when you are done, and Null Code wakes you on the \
+    watched, so do not link, watch, or list it again. End your turn when you are done, and Lithium wakes you on the \
     next change. When you hand the work back to the user, call unwatch_pull_request first so the thread no longer \
     shows as working.";
-const WATCHING_CLOSING_PLURAL: &str = "Look into each item and act on it as your task requires. Each PR Null Code \
+const WATCHING_CLOSING_PLURAL: &str = "Look into each item and act on it as your task requires. Each PR Lithium \
     still watches stays linked and watched, so do not link, watch, or list them again. End your turn when you are \
-    done, and Null Code wakes you on the next change. When you hand the work back to the user, call \
+    done, and Lithium wakes you on the next change. When you hand the work back to the user, call \
     unwatch_pull_request for each first so the thread no longer shows as working.";
 
 /// The daemon's message to an agent telling it `news` of the pull requests it watches, and that message in a line for
@@ -339,14 +339,14 @@ pub(crate) fn wake(news: Vec<News>) -> Option<(String, String)> {
 /// The news of `report`, a read of the pull request `number` at `url`, into the base branch `base`.
 fn told(number: u64, url: &str, base: &str, report: &Report) -> News {
     let commit = report.next.head.as_ref().map_or(String::new(), |head| format!(" on {}", &head[..head.len().min(7)]));
-    let mut lines = vec![format!("Update on pull request #{number} ({url}), which Null Code is watching for you:")];
+    let mut lines = vec![format!("Update on pull request #{number} ({url}), which Lithium is watching for you:")];
     for change in &report.changes {
         lines.extend(change_lines(change, base, &commit));
     }
     if report.exhausted {
         lines.push(String::new());
         lines.push(format!(
-            "Null Code stopped watching after {WAKE_LIMIT} comment-only updates in a row. Call watch_pull_request to \
+            "Lithium stopped watching after {WAKE_LIMIT} comment-only updates in a row. Call watch_pull_request to \
              watch it again."
         ));
     }
@@ -546,7 +546,7 @@ fn ended(number: u64, url: &str, read: &Read) -> News {
     };
     let again = if merged { "" } else { " If it is reopened, call watch_pull_request to watch it again." };
     News {
-        text: format!("Pull request #{number} ({url}) {how}, so Null Code stopped watching it.{again}"),
+        text: format!("Pull request #{number} ({url}) {how}, so Lithium stopped watching it.{again}"),
         summary: format!("#{number}: {}, stopped watching", if merged { "merged" } else { "closed" }),
         watching: false,
     }
@@ -557,7 +557,7 @@ fn ended(number: u64, url: &str, read: &Read) -> News {
 fn gave_up(number: u64, url: &str) -> News {
     News {
         text: format!(
-            "Null Code stopped watching pull request #{number} ({url}) because it failed to read it from GitHub \
+            "Lithium stopped watching pull request #{number} ({url}) because it failed to read it from GitHub \
              {READ_FAILURE_LIMIT} times in a row. Check it yourself, and call watch_pull_request only if it is still \
              open."
         ),

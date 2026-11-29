@@ -4,14 +4,14 @@ use super::Caller;
 use super::arguments::text;
 use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
 use crate::delegation::{mode_name, remote};
-use nullcode_protocol::{Model, ModelList, RuntimeMode};
+use lithium_protocol::{Model, ModelList, RuntimeMode};
 use serde_json::{Map, Value, json};
 
 pub(super) const TOOL: Tool = Tool {
     name: "orchestrator_capabilities",
     title: "What this thread can delegate to",
     description: "Says which agent this thread runs on, with its model and modes, which a delegated task inherits, and \
-                  lists every agent a delegated task could run on, with the models and modes Null Code can start a \
+                  lists every agent a delegated task could run on, with the models and modes Lithium can start a \
                   task there on; with `environmentId`, every agent of that machine, which a task delegated there runs \
                   on.",
     input: || {
@@ -29,11 +29,11 @@ pub(super) const TOOL: Tool = Tool {
 };
 
 /// What a task delegated to an agent starts on, where the agent takes no choice of what it runs on.
-const ON_ITS_DEFAULT: &str = "Null Code cannot choose this agent's model or modes yet, so a child there starts on the \
+const ON_ITS_DEFAULT: &str = "Lithium cannot choose this agent's model or modes yet, so a child there starts on the \
                               agent's own default model and mode.";
 
-/// What a task delegated to an agent may run on, where the agent's models have not been listed while Null Code runs.
-const UNLISTED: &str = "Null Code has not listed this agent's models yet: name one by its id, or leave it out for \
+/// What a task delegated to an agent may run on, where the agent's models have not been listed while Lithium runs.
+const UNLISTED: &str = "Lithium has not listed this agent's models yet: name one by its id, or leave it out for \
                         the agent's own default.";
 
 fn call(caller: Caller, arguments: Map<String, Value>) -> Calling {

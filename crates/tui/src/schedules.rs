@@ -10,7 +10,7 @@ use crate::keys_line::KeysLine;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
-use nullcode_protocol::{NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask};
+use lithium_protocol::{NewSchedule, Project, ProjectId, RunStatus, Schedule, ScheduleAct, ScheduleId, ScheduledTask};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -792,7 +792,7 @@ fn next_label(task: &ScheduledTask, now: u64) -> String {
 #[cfg(test)]
 mod tests {
     use crate::testing::{EPOCH, PROJECT, listing, project, project_of, settled, threads};
-    use nullcode_protocol::{ClientMessage, DaemonMessage, Project, Schedule, ScheduleAct};
+    use lithium_protocol::{ClientMessage, DaemonMessage, Project, Schedule, ScheduleAct};
 
     /// The time typed for a task that runs once is read on the daemon's clock, in the time zone it keeps, whatever
     /// the interface's, so that the task runs when the user meant.

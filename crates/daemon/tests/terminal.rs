@@ -5,11 +5,11 @@ mod client;
 mod repository;
 
 use client::{Client, HUNG, Run, SocketPath};
-use nullcode_protocol::{
+use lithium_protocol::{
     Bytes, Change, ClientMessage, DaemonMessage, Hello, SendId, TerminalEvent, TerminalId, TerminalSize, ThreadEvent,
     ThreadId, decode, encode,
 };
-use nullcoded::{Agents, TestAgent};
+use lithiumd::{Agents, TestAgent};
 use std::io::{self, BufRead, Write};
 use std::num::NonZeroU16;
 use std::os::unix::net::UnixStream;
@@ -381,12 +381,12 @@ impl Spawned {
     fn start_as(path: &SocketPath, setting: impl FnOnce(&mut std::process::Command)) -> (Self, Connection) {
         let home = path.0.parent().unwrap().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_nullcoded"));
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lithiumd"));
         setting(&mut command);
         let process = command
-            .env("NULLCODE_STATE_DIR", path.state())
-            .env("NULLCODE_HOME", path.home())
-            .env("NULLCODE_SOCKET", &path.0)
+            .env("LITHIUM_STATE_DIR", path.state())
+            .env("LITHIUM_HOME", path.home())
+            .env("LITHIUM_SOCKET", &path.0)
             .env("SHELL", "/bin/sh")
             .env("HOME", &home)
             .env("ENV", "")

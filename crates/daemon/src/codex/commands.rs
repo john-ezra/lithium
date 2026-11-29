@@ -1,10 +1,10 @@
-//! Codex's commands and skills, as T3 Code offers them: `/compact` and `/goal`, which Null Code routes to Codex's own
+//! Codex's commands and skills, as T3 Code offers them: `/compact` and `/goal`, which Lithium routes to Codex's own
 //! requests for them, and the skills Codex lists for a folder, which a message names as `$` and a name, as Codex reads
 //! one. Codex's `/feedback` is never offered, since it sends the thread and Codex's logs to OpenAI.
 
 use super::protocol::{Goal, GoalStatus, SkillsListResponse};
 use crate::agent;
-use nullcode_protocol::{Command, CommandList, Skill};
+use lithium_protocol::{Command, CommandList, Skill};
 use std::collections::HashSet;
 
 /// T3 Code's words for Codex's `/goal`.
@@ -89,7 +89,7 @@ pub fn describe(goal: Option<&Goal>) -> String {
         GoalStatus::UsageLimited => "usage limited",
         GoalStatus::BudgetLimited => "budget limited",
         GoalStatus::Complete => "complete",
-        GoalStatus::Other => "in a state Null Code does not know",
+        GoalStatus::Other => "in a state Lithium does not know",
     };
     format!("Goal {status}: {}", goal.objective.trim())
 }

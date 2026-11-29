@@ -9,7 +9,7 @@ use super::protocol::{
     PermissionsResponse, Scope, ServerRequest, SpecialPath,
 };
 use super::translate::{Translator, first_line};
-use nullcode_protocol::{Answer, RuntimeMode, Takes};
+use lithium_protocol::{Answer, RuntimeMode, Takes};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -25,7 +25,7 @@ pub struct Question {
     pub asked: Asked,
 }
 
-/// What a request that Null Code answers asks, by which an answer to it is said.
+/// What a request that Lithium answers asks, by which an answer to it is said.
 pub enum Asked {
     /// To run a command or make an edit, as the request of the kind given asks, which Codex then does or does without.
     Decision(Asking),
@@ -128,7 +128,7 @@ pub fn denial(kind: Asking) -> Value {
 
 /// The answer to `request` given without asking the user in `mode`, if it is not put to the user. In Full access a
 /// command runs, unless it would reach the network, which Codex asks by the user's own rules for it, and a tool
-/// server's request is allowed; one Null Code cannot allow is cancelled in any mode.
+/// server's request is allowed; one Lithium cannot allow is cancelled in any mode.
 pub fn unasked(request: &ServerRequest, mode: RuntimeMode) -> Option<Value> {
     let full = mode == RuntimeMode::FullAccess;
     match request {
@@ -186,7 +186,7 @@ fn file_change(translator: &Translator, asked: &FileChangeApprovalParams) -> Que
 }
 
 /// A request for more access, for this turn, shown as each path it would read or write and whether it would use the
-/// network, or as Codex wrote it where Null Code cannot read it.
+/// network, or as Codex wrote it where Lithium cannot read it.
 fn permissions(asked: &PermissionsApprovalParams) -> Question {
     let mut detail = match serde_json::from_value::<PermissionProfile>(asked.permissions.clone()) {
         Ok(profile) => grants(&profile),
@@ -199,7 +199,7 @@ fn permissions(asked: &PermissionsApprovalParams) -> Question {
     Question { call: Some(asked.item_id.clone()), text, detail, asked: asked_for }
 }
 
-/// A tool server's request, in its own words, which [`unasked`] has found Null Code can allow, and which may be allowed
+/// A tool server's request, in its own words, which [`unasked`] has found Lithium can allow, and which may be allowed
 /// for the session where the server offers that.
 fn elicitation(asked: &ElicitationParams) -> Question {
     let once = acceptance(asked, false).unwrap_or_else(|| elicited(ElicitationAction::Cancel, None, None));
@@ -278,7 +278,7 @@ struct Choice {
 /// The answer that allows a tool server's request once, or for the session if `session`, as T3 Code fills it in:
 /// each field of its form with the choice that allows once, or that speaks of the session, or no to a field that
 /// would keep the allowing for good, or else its default, saying for the session that it is kept for the session; or
-/// `None` where Null Code cannot allow it, as a page to visit, a form whose required fields that leaves empty, or a
+/// `None` where Lithium cannot allow it, as a page to visit, a form whose required fields that leaves empty, or a
 /// kind T3 Code does not answer.
 fn acceptance(asked: &ElicitationParams, session: bool) -> Option<Value> {
     if !matches!(asked.mode.as_str(), "form" | "openai/form" | "openaiForm") {

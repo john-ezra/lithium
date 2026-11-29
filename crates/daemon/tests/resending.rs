@@ -4,8 +4,8 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId};
-use nullcoded::{Agent, Agents, Start, Turn, TurnFuture};
+use lithium_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, ThreadEvent, ThreadId};
+use lithiumd::{Agent, Agents, Start, Turn, TurnFuture};
 use std::sync::{Arc, Mutex};
 
 /// What each agent of a daemon was given to answer, in order, by every thread.
@@ -142,8 +142,8 @@ fn a_message_taken_before_the_daemon_restarts_is_taken_once_after_it() {
     // A thread that is not served takes no message, so its file is written by hand, as a daemon stopped as the
     // message came would leave it.
     let file = path.state().join("threads").join(format!("{}.jsonl", id.0));
-    let waiting = nullcode_protocol::ThreadEvent::MessageWaiting {
-        item: nullcode_protocol::ItemId(2),
+    let waiting = lithium_protocol::ThreadEvent::MessageWaiting {
+        item: lithium_protocol::ItemId(2),
         text: "Waited".to_owned(),
         send_id: Some(waited),
         selection: None,
@@ -152,7 +152,7 @@ fn a_message_taken_before_the_daemon_restarts_is_taken_once_after_it() {
         unattended: false,
     };
     let mut lines = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
-    std::io::Write::write_all(&mut lines, &nullcode_protocol::encode(&waiting)).unwrap();
+    std::io::Write::write_all(&mut lines, &lithium_protocol::encode(&waiting)).unwrap();
     drop(lines);
 
     let daemon = Run::start(&path, noting(&given));
@@ -207,8 +207,8 @@ fn a_thread_kept_before_identifiers_opens_and_takes_messages_as_any_thread_does(
     let folder = temp_folder();
     let lines = [
         format!(
-            "{{\"format\":\"nullcode-thread\",\"version\":{},\"id\":1,\"agent\":\"noting\",\"folder\":{folder:?}}}",
-            nullcoded::THREAD_VERSION
+            "{{\"format\":\"lithium-thread\",\"version\":{},\"id\":1,\"agent\":\"noting\",\"folder\":{folder:?}}}",
+            lithiumd::THREAD_VERSION
         ),
         r#"{"type":"message_waiting","item":0,"text":"Before"}"#.to_owned(),
         r#"{"type":"turn_started","message":0}"#.to_owned(),

@@ -42,12 +42,12 @@ mod writer;
 use drafts::Drafts;
 use interface::Interface;
 use link::{Link, Outbox};
-use machine::{Machine, Machines};
-use notify::Notifications;
-use nullcode_protocol::machines::{MachinesAnswer, MachinesRequest};
-use nullcode_protocol::{
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
+use lithium_protocol::{
     ClientMessage, ProjectId, ThreadId, ThreadSummary, local_socket_path, log_panics_by_place_only, state_directory,
 };
+use machine::{Machine, Machines};
+use notify::Notifications;
 use opentui::prelude::*;
 use screen::Start;
 use std::collections::HashMap;
@@ -58,8 +58,8 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SYNOPSIS: &str = "\
-usage: nullcode [--on <machine>] [--agent <name>] [<folder>]
-       nullcode [--on <machine>] --thread <id>";
+usage: lithium [--on <machine>] [--agent <name>] [<folder>]
+       lithium [--on <machine>] --thread <id>";
 
 const ABOUT: &str = "\
 Shows a new thread in the project the daemon has had most recently at work, which starts with the first message sent
@@ -72,7 +72,7 @@ rename, or remove a project. With --on, the thread shown first, and the project 
 machine this one pairs with, reached through this machine's daemon, and <folder> is a folder there, named by its
 absolute path.";
 
-/// Every way `nullcode` is run, then what each does.
+/// Every way `lithium` is run, then what each does.
 fn usage() -> String {
     let (machines, threads) = (machines::SYNOPSIS, thread_command::SYNOPSIS);
     format!("{SYNOPSIS}\n{machines}\n{threads}\n\n{ABOUT}\n\n{}\n\n{}", machines::ABOUT, thread_command::ABOUT)
@@ -80,7 +80,7 @@ fn usage() -> String {
 
 fn main() -> ExitCode {
     // Set before the interface takes the terminal, whose own hook restores it and then calls this one.
-    log_panics_by_place_only("nullcode");
+    log_panics_by_place_only("lithium");
     let mut args = std::env::args_os().skip(1).peekable();
     if args.next_if(|first| first == "pair").is_some() {
         return pair(args);
@@ -108,7 +108,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Carries out `nullcode pair` as the arguments after it say.
+/// Carries out `lithium pair` as the arguments after it say.
 fn pair(args: impl Iterator<Item = OsString>) -> ExitCode {
     let request = match machines::request(args) {
         Ok(request) => request,
@@ -134,7 +134,7 @@ fn pair(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-/// Carries out `nullcode thread` as the arguments after it say.
+/// Carries out `lithium thread` as the arguments after it say.
 fn thread(args: impl Iterator<Item = OsString>) -> ExitCode {
     let (on, command) = match thread_command::command(args) {
         Ok(asked) => asked,
@@ -166,7 +166,7 @@ fn thread(args: impl Iterator<Item = OsString>) -> ExitCode {
 /// What the program says of `error` when it stops for it, in a line of its own: an error may hold a path or an
 /// argument from outside, which is written to the terminal as text on the screen is.
 fn failure(error: &dyn std::fmt::Display) -> String {
-    format!("nullcode: {}", fit::printable_line(&error.to_string()))
+    format!("lithium: {}", fit::printable_line(&error.to_string()))
 }
 
 /// The thread the command line asks for.
@@ -280,7 +280,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         links.push((Machine::HERE, runtime.block_on(Link::connect(&path))?));
     }
 
-    let app = App::new(AppOptions::default().with_theme(theme::of_terminal()).with_title("Null Code"))?;
+    let app = App::new(AppOptions::default().with_theme(theme::of_terminal()).with_title("Lithium"))?;
     show(&app, links, machines, started_on, path, start, std::env::var("HOME").ok());
     app.run()?;
     Ok(())
@@ -295,9 +295,9 @@ async fn paired(path: &Path) -> io::Result<Vec<String>> {
     }
 }
 
-/// The thread of the project `project` that `nullcode <folder>` opens, as `t3 <path>` opens the first of the project's
+/// The thread of the project `project` that `lithium <folder>` opens, as `t3 <path>` opens the first of the project's
 /// threads in T3 Code's index, which holds them least recently changed first: of the threads in `threads` that no
-/// thread delegated a task to and that are not archived, the oldest, as Null Code does not keep when a thread last
+/// thread delegated a task to and that are not archived, the oldest, as Lithium does not keep when a thread last
 /// changed.
 fn first_thread(threads: &[ThreadSummary], project: ProjectId) -> Option<ThreadId> {
     let own = |thread: &&ThreadSummary| thread.project == project && thread.parent.is_none();
@@ -391,8 +391,8 @@ mod tests {
 
         // The carriage return goes back to the start of the error, as on the terminal, where what follows writes
         // over it; the escape sequence shows nothing, and the line break parts two words.
-        let shown = format!("bad/so\u{301}ck is listening at {}/x 界; start one with nullcoded", directory.0.display());
-        assert_eq!(said, format!("nullcode: {shown}"));
+        let shown = format!("bad/so\u{301}ck is listening at {}/x 界; start one with lithiumd", directory.0.display());
+        assert_eq!(said, format!("lithium: {shown}"));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::account::Account;
 use crate::attachments::Attached;
 use crate::store::Store;
 use crate::thread::Record;
-use nullcode_protocol::{
+use lithium_protocol::{
     Answer, Attachment, Command, CommandList, Context, Input, ItemId, ItemKind, Limit, ModelList, Question, Reply,
     Selection, Settings, Takes, ThreadEvent, ThreadId, WaitingMessage,
 };
@@ -584,7 +584,7 @@ pub(crate) mod tests {
     use crate::store::Origin;
     use crate::store::tests::TestDirectory;
     use crate::thread::{Sent, Thread};
-    use nullcode_protocol::SendId;
+    use lithium_protocol::SendId;
     use tokio::sync::broadcast;
     use tokio::time::{Duration, Instant};
 

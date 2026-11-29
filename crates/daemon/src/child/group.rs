@@ -26,7 +26,7 @@
 //! process that left the group, or one that outlived being killed, may hold them open for ever. Of what it writes no
 //! more is kept than its caller says, so that a program that writes without end holds only that much of the daemon.
 
-use nullcode_protocol::ThreadId;
+use lithium_protocol::ThreadId;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -591,8 +591,8 @@ impl Ending {
         if groups.ending_over(entry, emptied) && !emptied {
             let (named, of) = (self.named, if ends == Ends::Session { "session" } else { "group" });
             match others {
-                None => eprintln!("nullcoded: could not tell whether the {of} of {named} had ended"),
-                Some(_) => eprintln!("nullcoded: a process in the {of} of {named} outlived being killed"),
+                None => eprintln!("lithiumd: could not tell whether the {of} of {named} had ended"),
+                Some(_) => eprintln!("lithiumd: a process in the {of} of {named} outlived being killed"),
             }
         }
     }

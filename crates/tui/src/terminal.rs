@@ -15,7 +15,7 @@
 
 use crate::fit::{columns, cut_end, cut_start, one_line};
 use crate::frame::Room;
-use nullcode_protocol::{Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalSize, ThreadId, ThreadState};
+use lithium_protocol::{Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalSize, ThreadId, ThreadState};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::widget::{EmbeddedTerminalOptions, TerminalData};
@@ -376,7 +376,7 @@ impl From<&Typed> for ClientMessage {
 #[cfg(test)]
 mod tests {
     use crate::testing::*;
-    use nullcode_protocol::{Bytes, ClientMessage, DaemonMessage, TerminalEvent, TerminalId, TerminalSize};
+    use lithium_protocol::{Bytes, ClientMessage, DaemonMessage, TerminalEvent, TerminalId, TerminalSize};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -651,9 +651,9 @@ mod tests {
     /// explanation show at once in its place, and nothing asks for the terminal of a thread that is not the one shown.
     #[test]
     fn the_terminal_goes_when_its_thread_goes() {
-        let started_by = Some(nullcode_protocol::SendId::new().unwrap());
+        let started_by = Some(lithium_protocol::SendId::new().unwrap());
         let other =
-            nullcode_protocol::Thread { started_by, ..nullcode_protocol::Thread::new(THREAD, "test", "/srv/other") };
+            lithium_protocol::Thread { started_by, ..lithium_protocol::Thread::new(THREAD, "test", "/srv/other") };
         for (answer, why) in [
             (
                 DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() },

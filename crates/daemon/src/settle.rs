@@ -14,7 +14,7 @@
 
 use crate::daemon::Daemon;
 use crate::store::Settling;
-use nullcode_protocol::{PullRequestLink, PullRequestState, Thread};
+use lithium_protocol::{PullRequestLink, PullRequestState, Thread};
 use std::collections::HashSet;
 
 /// Whether the pull requests of `thread`, whose file keeps `settling`, have ended so as to settle it by itself, as

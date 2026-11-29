@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The longest path a Unix socket may be bound or reached at on every system Null Code runs on: macOS allows 104
+/// The longest path a Unix socket may be bound or reached at on every system Lithium runs on: macOS allows 104
 /// bytes with the zero that ends it, and Linux 108.
 pub const LONGEST_SOCKET_PATH: usize = 104 - 1;
 
@@ -32,29 +32,29 @@ fn first_with_room(places: [PathBuf; 2], name: &str, room: usize) -> io::Result<
     ))
 }
 
-/// Where this user's daemon listens for clients on the same machine: `$NULLCODE_SOCKET` when it is set, else
-/// `nullcode/nullcoded.sock` in `$XDG_RUNTIME_DIR`, else `nullcode-<uid>/nullcoded.sock` in the temporary
+/// Where this user's daemon listens for clients on the same machine: `$LITHIUM_SOCKET` when it is set, else
+/// `lithium/lithiumd.sock` in `$XDG_RUNTIME_DIR`, else `lithium-<uid>/lithiumd.sock` in the temporary
 /// directory, which other accounts may share.
 ///
 /// The daemon and every local client must agree on this path and on [`LocalUser::check_peer`], which is why they
 /// live with the protocol.
 pub fn local_socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("NULLCODE_SOCKET").filter(|path| !path.is_empty()) {
+    if let Some(path) = std::env::var_os("LITHIUM_SOCKET").filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
     }
     match std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
-        Some(runtime) => PathBuf::from(runtime).join("nullcode").join("nullcoded.sock"),
-        None => std::env::temp_dir().join(format!("nullcode-{}", LocalUser::current().0)).join("nullcoded.sock"),
+        Some(runtime) => PathBuf::from(runtime).join("lithium").join("lithiumd.sock"),
+        None => std::env::temp_dir().join(format!("lithium-{}", LocalUser::current().0)).join("lithiumd.sock"),
     }
 }
 
-/// Where this user's Null Code keeps its state on this machine: `$NULLCODE_STATE_DIR` when it is set, else `nullcode`
-/// in `$XDG_STATE_HOME`, else `.local/state/nullcode` in the home directory, on macOS as on Linux. The daemon keeps its
+/// Where this user's Lithium keeps its state on this machine: `$LITHIUM_STATE_DIR` when it is set, else `lithium`
+/// in `$XDG_STATE_HOME`, else `.local/state/lithium` in the home directory, on macOS as on Linux. The daemon keeps its
 /// threads there, and the interface its drafts, so they must agree on it as on the socket.
 pub fn state_directory() -> io::Result<PathBuf> {
     let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    resolve_state_directory(variable("NULLCODE_STATE_DIR"), variable("XDG_STATE_HOME"), variable("HOME")).ok_or_else(
-        || io::Error::new(io::ErrorKind::NotFound, "neither NULLCODE_STATE_DIR, XDG_STATE_HOME, nor HOME is set"),
+    resolve_state_directory(variable("LITHIUM_STATE_DIR"), variable("XDG_STATE_HOME"), variable("HOME")).ok_or_else(
+        || io::Error::new(io::ErrorKind::NotFound, "neither LITHIUM_STATE_DIR, XDG_STATE_HOME, nor HOME is set"),
     )
 }
 
@@ -68,8 +68,8 @@ fn resolve_state_directory(
     }
     // The XDG base directory specification has a relative XDG_STATE_HOME ignored.
     match state_home.map(PathBuf::from).filter(|path| path.is_absolute()) {
-        Some(state_home) => Some(state_home.join("nullcode")),
-        None => home.map(|home| PathBuf::from(home).join(".local/state/nullcode")),
+        Some(state_home) => Some(state_home.join("lithium")),
+        None => home.map(|home| PathBuf::from(home).join(".local/state/lithium")),
     }
 }
 
@@ -108,12 +108,9 @@ mod tests {
         let resolve = resolve_state_directory;
 
         assert_eq!(resolve(os("/chosen"), os("/state"), os("/home/me")), Some(PathBuf::from("/chosen")));
-        assert_eq!(resolve(None, os("/state"), os("/home/me")), Some(PathBuf::from("/state/nullcode")));
-        assert_eq!(
-            resolve(None, os("relative"), os("/home/me")),
-            Some(PathBuf::from("/home/me/.local/state/nullcode"))
-        );
-        assert_eq!(resolve(None, None, os("/home/me")), Some(PathBuf::from("/home/me/.local/state/nullcode")));
+        assert_eq!(resolve(None, os("/state"), os("/home/me")), Some(PathBuf::from("/state/lithium")));
+        assert_eq!(resolve(None, os("relative"), os("/home/me")), Some(PathBuf::from("/home/me/.local/state/lithium")));
+        assert_eq!(resolve(None, None, os("/home/me")), Some(PathBuf::from("/home/me/.local/state/lithium")));
         assert_eq!(resolve(None, None, None), None);
     }
 
@@ -130,7 +127,7 @@ mod tests {
     /// to it lead, and in no place if none leaves it.
     #[test]
     fn a_path_for_sockets_is_in_the_first_place_that_leaves_room_for_them() {
-        let own = Own(Path::new("/tmp").join(format!("nullcode-protocol-test-{}", std::process::id())));
+        let own = Own(Path::new("/tmp").join(format!("lithium-protocol-test-{}", std::process::id())));
         let long = own.0.join("a-directory-only-a-short-socket-fits-in");
         std::fs::create_dir_all(&long).unwrap();
         std::os::unix::fs::symlink(&long, own.0.join("link")).unwrap();

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Makes crates/daemon/src/codex/schema/schema.json again from the codex on PATH: the part of the schema that
-# `codex app-server generate-json-schema --experimental` prints which Null Code speaks, against which a test holds the
-# daemon's types for Codex's protocol. Null Code opts into Codex's experimental API, as T3 Code does, for the
+# `codex app-server generate-json-schema --experimental` prints which Lithium speaks, against which a test holds the
+# daemon's types for Codex's protocol. Lithium opts into Codex's experimental API, as T3 Code does, for the
 # collaboration mode that puts a turn in Plan, so the schema is printed with the experimental fields. Then run the daemon's tests, and set SCHEMA_OF in crates/daemon/src/codex/protocol.rs
 # to the version this names.
 #
@@ -43,11 +43,11 @@ command -v codex > /dev/null || cannot "there is no codex on PATH"
 version=$(codex_alone --version 2> /dev/null) || cannot "codex --version failed"
 if ! codex_alone app-server generate-json-schema --experimental --out "$work/printed" > /dev/null 2> "$work/printing"; then
     codex_alone app-server generate-json-schema --help > /dev/null 2>&1 ||
-        cannot "$version has no app-server schema generator, so it is older than any codex Null Code follows"
+        cannot "$version has no app-server schema generator, so it is older than any codex Lithium follows"
     cannot "$version failed to print its app-server schema"
 fi
 [ -f "$work/printed/codex_app_server_protocol.schemas.json" ] || cannot "$version printed no app-server schema"
-cargo build --offline --locked --quiet -p nullcoded --example codex-schema 2> "$work/building" ||
+cargo build --offline --locked --quiet -p lithiumd --example codex-schema 2> "$work/building" ||
     cannot "cargo could not build the tool that picks out the schema"
 "$target/debug/examples/codex-schema" "$work/printed" "$version" > "$work/schema.json" 2> "$work/picking"
 picked=$?
@@ -68,11 +68,11 @@ if cmp -s "$work/schema.json" "$schema"; then
     say "$version prints the schema the daemon's types for Codex were checked against"
     exit 0
 fi
-cargo test --offline --locked --quiet -p nullcoded --lib --no-run 2> "$work/building" ||
+cargo test --offline --locked --quiet -p lithiumd --lib --no-run 2> "$work/building" ||
     cannot "cargo could not build the daemon's tests"
-if NULLCODE_CODEX_SCHEMA="$work/schema.json" cargo test --offline --locked --quiet -p nullcoded --lib \
-    codex::protocol::tests::every_message_null_code_speaks_is_held_to_codexs_schema > "$work/test" 2>&1; then
-    say "$version prints a different schema for the messages Null Code speaks, which the daemon's types still match;" \
+if LITHIUM_CODEX_SCHEMA="$work/schema.json" cargo test --offline --locked --quiet -p lithiumd --lib \
+    codex::protocol::tests::every_message_lithium_speaks_is_held_to_codexs_schema > "$work/test" 2>&1; then
+    say "$version prints a different schema for the messages Lithium speaks, which the daemon's types still match;" \
         "run bin/codex-schema to record it"
     exit 0
 fi

@@ -1,7 +1,7 @@
 //! The tools the daemon serves its agents' programs, so that an agent can act on the daemon, as by delegating a task
-//! to another agent. A provider's program starts the daemon's bridge, `nullcoded tools`, as one of its tool servers,
+//! to another agent. A provider's program starts the daemon's bridge, `lithiumd tools`, as one of its tool servers,
 //! with the socket and a [`ToolsToken`] in its environment; the bridge opens a tools connection to the daemon's
-//! socket, as [`nullcode_protocol::tools`] says, and passes the Model Context Protocol through it unchanged, which
+//! socket, as [`lithium_protocol::tools`] says, and passes the Model Context Protocol through it unchanged, which
 //! this module speaks.
 //!
 //! A token is made each time an agent starts a program of a thread's, and is held only in the daemon's memory, and
@@ -38,9 +38,9 @@ use crate::connection::{Lines, Writer};
 use crate::daemon::Daemon;
 use crate::delegation::{self, mode_name};
 use crate::thread::Thread;
+use lithium_protocol::tools::{TOOLS_VERSION, ToolsAnswer, ToolsHello, ToolsToken};
+use lithium_protocol::{Selection, SendId, ThreadId};
 use mcp::{Failure, NOT_ACTIVE};
-use nullcode_protocol::tools::{TOOLS_VERSION, ToolsAnswer, ToolsHello, ToolsToken};
-use nullcode_protocol::{Selection, SendId, ThreadId};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -152,8 +152,8 @@ impl Bridge {
 pub const MODE: &str = "tools";
 
 /// The bridge's environment: the daemon's socket, and the token.
-const SOCKET: &str = "NULLCODE_SOCKET";
-const TOKEN: &str = "NULLCODE_TOOLS";
+const SOCKET: &str = "LITHIUM_SOCKET";
+const TOKEN: &str = "LITHIUM_TOOLS";
 
 /// A tool server as a provider's program is to start it: `command` with `args`, its environment holding `env` too.
 pub(crate) struct Server {
@@ -223,7 +223,7 @@ impl Caller {
 
     /// The thread `id`, or a failure saying the daemon has none.
     fn thread(&self, id: ThreadId) -> Result<Arc<Thread>, Failure> {
-        let not_found = || Failure { code: "thread_not_found", message: format!("Null Code has no thread {}.", id.0) };
+        let not_found = || Failure { code: "thread_not_found", message: format!("Lithium has no thread {}.", id.0) };
         self.daemon.thread(id).ok_or_else(not_found)
     }
 

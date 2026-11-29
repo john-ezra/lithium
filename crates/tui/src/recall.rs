@@ -1,7 +1,7 @@
 //! The prompts the user sent in a thread, which Up and Down put back in the message box one by one, as T3 Code's
 //! composer recalls them: Up goes back from the newest, Down forward again, and past the newest the box is empty.
 
-use nullcode_protocol::{ItemId, ItemKind, Thread};
+use lithium_protocol::{ItemId, ItemKind, Thread};
 
 /// A prompt the user sent, as the box holds it again, and the message it was.
 #[derive(Clone, Debug, PartialEq, Eq)]

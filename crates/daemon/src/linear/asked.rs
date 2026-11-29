@@ -3,7 +3,7 @@
 
 use super::issues;
 use crate::daemon::{Daemon, no_such_thread};
-use nullcode_protocol::{IssueLink, IssueLinkSource, IssueListState, LinearAnswer, LinearAsk, TeamIssues};
+use lithium_protocol::{IssueLink, IssueLinkSource, IssueListState, LinearAnswer, LinearAsk, TeamIssues};
 use std::sync::Arc;
 
 /// How many issues of each team a listing holds, as T3 Code's issues page reads them.
@@ -12,7 +12,7 @@ const PAGE: u32 = 50;
 /// What comes of `ask`.
 pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> LinearAnswer {
     let linear = daemon.linear().clone();
-    let status = |done: Result<nullcode_protocol::LinearStatus, String>| match done {
+    let status = |done: Result<lithium_protocol::LinearStatus, String>| match done {
         Ok(status) => LinearAnswer::Status { status },
         Err(reason) => LinearAnswer::Failed { reason },
     };
@@ -31,7 +31,7 @@ pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> LinearAnswer 
                 Ok(connected) => connected,
                 Err(refusal) => return LinearAnswer::Failed { reason: refusal.detail },
             };
-            let mut teams: Vec<(String, nullcode_protocol::ProjectId)> = Vec::new();
+            let mut teams: Vec<(String, lithium_protocol::ProjectId)> = Vec::new();
             for binding in bound.bindings.iter().filter(|binding| daemon.project(binding.project).is_some()) {
                 for team in &binding.teams {
                     // A team bound to several projects is read once.

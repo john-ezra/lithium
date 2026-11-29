@@ -20,7 +20,7 @@ use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Sent, Thread};
 use crate::tools::Tools;
 use crate::writer::{Write, Writer};
-use nullcode_protocol::{
+use lithium_protocol::{
     CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model,
     ModelList, NewWorktree, Project, ProjectId, ProjectRepository, Remembered, Removable, RuntimeMode, Selection,
     SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
@@ -61,7 +61,7 @@ struct Registry {
     live: BTreeSet<String>,
     /// How the program of each agent that is one of the user's accounts is started.
     launchings: BTreeMap<String, Launching>,
-    /// How each agent whose provider writes the text Null Code has written for the user writes it, with the
+    /// How each agent whose provider writes the text Lithium has written for the user writes it, with the
     /// provider's name.
     writers: BTreeMap<String, (String, Write)>,
     /// The first registered, which starts a thread whose start names no agent.
@@ -231,7 +231,7 @@ impl Agents {
         self
     }
 
-    /// Has the agent registered as `name` write, where the user chooses its provider to, the text Null Code has
+    /// Has the agent registered as `name` write, where the user chooses its provider to, the text Lithium has
     /// written for the user, as `write` writes it.
     pub fn writing(mut self, name: impl Into<String>, write: Write) -> Self {
         let name = name.into();
@@ -309,7 +309,7 @@ pub(crate) enum Unlaunched {
 }
 
 /// Why no models are listed for an agent that takes no choice of what it runs on.
-const NOT_CHOSEN: &str = "Null Code cannot change the model or the permission mode of this agent yet.";
+const NOT_CHOSEN: &str = "Lithium cannot change the model or the permission mode of this agent yet.";
 
 /// The limits of the account each agent's threads run under, by the agent's name, and where each change to them is
 /// told.
@@ -327,7 +327,7 @@ impl AccountLimits {
     }
 
     /// The limits of the account of the agent named `name`, once a thread of it has started.
-    fn limits(&self, name: &str) -> Option<nullcode_protocol::Limits> {
+    fn limits(&self, name: &str) -> Option<lithium_protocol::Limits> {
         self.0.lock().expect("the accounts are consistent").get(name).map(Account::limits)
     }
 }
@@ -470,14 +470,14 @@ impl Daemon {
             let loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
-                    eprintln!("nullcoded: {error}");
+                    eprintln!("lithiumd: {error}");
                     return;
                 }
             };
             let id = loaded.thread.id;
             if agents.constructor(&loaded.thread.agent).is_none() {
                 eprintln!(
-                    "nullcoded: not loading thread {}, which is left as it is: this daemon has no agent named \"{}\"",
+                    "lithiumd: not loading thread {}, which is left as it is: this daemon has no agent named \"{}\"",
                     id.0, loaded.thread.agent
                 );
                 return;
@@ -772,7 +772,7 @@ impl Daemon {
     /// Adds the folder at `folder`, as the user typed it, as a project, as [`ClientMessage::AddProject`] says, or
     /// finds the project that has it. The error says, for the user, why there is neither.
     ///
-    /// [`ClientMessage::AddProject`]: nullcode_protocol::ClientMessage::AddProject
+    /// [`ClientMessage::AddProject`]: lithium_protocol::ClientMessage::AddProject
     pub(crate) async fn add_project(&self, folder: String) -> Result<Project, String> {
         let projects = self.projects.clone();
         let added = tokio::task::spawn_blocking(move || {
@@ -789,7 +789,7 @@ impl Daemon {
     /// folder is the scratch folder, which is made, with that folder, if there is none. The error says, for the user,
     /// why there is none.
     ///
-    /// [`ClientMessage::NoProject`]: nullcode_protocol::ClientMessage::NoProject
+    /// [`ClientMessage::NoProject`]: lithium_protocol::ClientMessage::NoProject
     pub(crate) async fn no_project(&self) -> Result<Project, String> {
         let folder = self.scratch.folder(&self.git).await?;
         let projects = self.projects.clone();
@@ -960,8 +960,8 @@ impl Daemon {
         Serving { store: &self.store, list: &self.list, git: &self.git, syncing: &self.syncing }
     }
 
-    /// Who writes the text Null Code has written for the user, as the user chose.
-    pub(crate) fn writing(&self) -> nullcode_protocol::Writer {
+    /// Who writes the text Lithium has written for the user, as the user chose.
+    pub(crate) fn writing(&self) -> lithium_protocol::Writer {
         self.writing.get()
     }
 
@@ -972,7 +972,7 @@ impl Daemon {
 
     /// Has `writer` write from now on, if its agent is among those that can, and tells the list if that changes who
     /// does.
-    pub(crate) fn set_writer(&self, writer: nullcode_protocol::Writer) {
+    pub(crate) fn set_writer(&self, writer: lithium_protocol::Writer) {
         if self.agents.write(&writer.agent).is_some() && self.writing.set(writer.clone()) {
             // Fails only where no one follows the list.
             let _ = self.list.send(ListChange::Writer(writer));
@@ -991,7 +991,7 @@ impl Daemon {
         })
     }
 
-    /// Who writes the text Null Code has written for the user, as the user chose.
+    /// Who writes the text Lithium has written for the user, as the user chose.
     pub(crate) fn writer(&self) -> Writer {
         let chosen = self.writing.get();
         let (provider, write) = self.agents.write(&chosen.agent).unzip();
@@ -1239,14 +1239,14 @@ impl Daemon {
     }
 
     /// The user's accounts with the providers, each with its limits.
-    pub(crate) fn accounts(&self) -> Vec<nullcode_protocol::Account> {
+    pub(crate) fn accounts(&self) -> Vec<lithium_protocol::Account> {
         self.accounts.listed(&self.agents, |id| self.limits.limits(id))
     }
 
     /// Carries out `change` to the accounts, as [`Accounts::change`] says, and tells the list, returning the id of
     /// the account changed. The models an account offers are asked of its program again after a change, which may
     /// have changed them.
-    pub(crate) fn change_account(&self, change: nullcode_protocol::AccountChange) -> Result<String, String> {
+    pub(crate) fn change_account(&self, change: lithium_protocol::AccountChange) -> Result<String, String> {
         let id = self.accounts.change(&self.agents, change)?;
         self.models.lock().expect("the models are consistent").remove(&id);
         for (agent, commander, changed) in self.agents.take_changing() {
@@ -1455,8 +1455,8 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::test_agent::TestAgent;
     use crate::thread::Sent;
-    use nullcode_protocol::AccountChange;
-    use nullcode_protocol::{Attachment, ItemId, ItemKind, ThreadEvent, ThreadState};
+    use lithium_protocol::AccountChange;
+    use lithium_protocol::{Attachment, ItemId, ItemKind, ThreadEvent, ThreadState};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1668,7 +1668,7 @@ mod tests {
             unattended: false,
         };
         let lines = [
-            String::from_utf8(nullcode_protocol::encode(&waiting)).unwrap(),
+            String::from_utf8(lithium_protocol::encode(&waiting)).unwrap(),
             "{\"type\":\"handed_over\",\"message\":0}\n".to_owned(),
             format!("{{\"type\":\"agent_kept\",\"kept\":\"{}\"}}\n", image.file_name().unwrap().display()),
         ];

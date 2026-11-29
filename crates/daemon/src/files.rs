@@ -3,7 +3,7 @@
 //! by how well its name, and then its path, match, and at most [`MOST_FOUND`] of them.
 
 use crate::git::Git;
-use nullcode_protocol::FileEntry;
+use lithium_protocol::FileEntry;
 use std::collections::BTreeSet;
 use std::path::Path;
 

@@ -32,7 +32,7 @@ use crate::daemon::Daemon;
 use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Begun, Thread};
-use nullcode_protocol::{
+use lithium_protocol::{
     Attachment, Item, ItemKind, Model, ModelList, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
     Thread as Snapshot, ThreadEvent, ThreadId, ThreadState,
 };
@@ -91,7 +91,7 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
     let agent = asked.agent.unwrap_or_else(|| parent_agent.clone());
     if !daemon.agents().contains(&agent) {
         let told = daemon.told_agents(&parent_agent).join(", ");
-        let message = format!("Null Code has no agent named \"{agent}\"; it has {told}.");
+        let message = format!("Lithium has no agent named \"{agent}\"; it has {told}.");
         return Err(Refusal::new("invalid_request", message));
     }
     let mode = asked.mode.unwrap_or(held.mode);
@@ -104,7 +104,7 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
         None => (None, Options::new()),
     };
     let selection = daemon.chooses(&agent).then_some(Selection { model, mode, plan, options });
-    let not_kept = |why: String| Refusal::new("internal_error", format!("Null Code could not keep the task: {why}"));
+    let not_kept = |why: String| Refusal::new("internal_error", format!("Lithium could not keep the task: {why}"));
     let child = daemon.store().reserve().map_err(|error| not_kept(error.to_string()))?;
     let title = title(asked.title.as_deref(), &asked.task);
     let begun = parent
@@ -149,7 +149,7 @@ async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: 
             parent.end_task(task.id, TaskStatus::Cancelled, inline(why));
         }
         Err(why) => {
-            eprintln!("nullcoded: the child thread of a delegated task of thread {} was not started", parent.id().0);
+            eprintln!("lithiumd: the child thread of a delegated task of thread {} was not started", parent.id().0);
             let why = format!("The child thread could not be started: {why}");
             parent.end_task(task.id, TaskStatus::Failed, inline(why));
         }

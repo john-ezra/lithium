@@ -1,4 +1,4 @@
-//! Sees what Null Code's programs reach for, every file they open, every socket they make, and every address they
+//! Sees what Lithium's programs reach for, every file they open, every socket they make, and every address they
 //! connect or send to, and judges it against what they are allowed. It is a tool for checking the programs, and
 //! neither of them links it.
 //!

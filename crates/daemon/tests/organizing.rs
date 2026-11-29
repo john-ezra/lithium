@@ -4,8 +4,8 @@
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{ClientMessage, DaemonMessage, Organize, Retitled, SendId, ThreadId, ThreadState, Writer};
-use nullcoded::{Agents, TestAgent, Write, Writing};
+use lithium_protocol::{ClientMessage, DaemonMessage, Organize, Retitled, SendId, ThreadId, ThreadState, Writer};
+use lithiumd::{Agents, TestAgent, Write, Writing};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

@@ -6,7 +6,7 @@
 //! macOS lacks, which names no path, so it cannot open another terminal than the master's, as a path to one in
 //! another mount of the terminals' filesystem would; macOS opens it by the name the master gives it.
 
-use nullcode_protocol::TerminalSize;
+use lithium_protocol::TerminalSize;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};

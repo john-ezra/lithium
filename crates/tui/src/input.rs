@@ -2,7 +2,7 @@
 //! call: a command as its command line, an edit as the files it changes, each named from the thread's folder, and
 //! any other tool as its input, field by field.
 
-use nullcode_protocol::{Attachment, Input};
+use lithium_protocol::{Attachment, Input};
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use std::fmt;

@@ -1,4 +1,4 @@
-//! The messages the Null Code daemon and its clients exchange, and how they are framed.
+//! The messages the Lithium daemon and its clients exchange, and how they are framed.
 //!
 //! A connection carries one JSON message per line in each direction ([`encode`], [`decode`]). The daemon reads a
 //! client's line only once its newline has come, so one the client never ended, as by going away part way through
@@ -457,7 +457,7 @@ pub enum ClientMessage {
     /// daemon answers with [`DaemonMessage::AccountChanged`] once its file of accounts holds the change, or with
     /// [`DaemonMessage::Refused`], saying why not, when nothing changes.
     ChangeAccount { change: AccountChange },
-    /// Has `writer` write, from now on, the text Null Code has written for the user, as T3 Code's setting of its text
+    /// Has `writer` write, from now on, the text Lithium has written for the user, as T3 Code's setting of its text
     /// generation model chooses who writes it. The daemon keeps it on its machine and tells each connection that
     /// follows the list with a [`DaemonMessage::Writer`]. One whose agent is not among those that write changes
     /// nothing.
@@ -602,7 +602,7 @@ pub enum DaemonMessage {
         remembered: BTreeMap<String, Remembered>,
         threads: Vec<ThreadSummary>,
     },
-    /// Who writes the text Null Code has written for the user, and the agents that can, by name, for a connection
+    /// Who writes the text Lithium has written for the user, and the agents that can, by name, for a connection
     /// that follows the list: after the [`DaemonMessage::List`] that answers it, and again whenever it changes.
     Writer {
         writer: Writer,
@@ -1740,7 +1740,7 @@ pub struct FileEntry {
     pub folder: bool,
 }
 
-/// What a thread's agent runs on, as its provider's own program last said, which is never what Null Code asked it to
+/// What a thread's agent runs on, as its provider's own program last said, which is never what Lithium asked it to
 /// run on: each part is there only once the program has said it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "SettingsSaid")]
@@ -1875,7 +1875,7 @@ impl TryFrom<LimitSaid> for Limit {
     }
 }
 
-/// Which window of a limit a [`Limit`] is, in values of Null Code's own, so that nothing a provider's program wrote
+/// Which window of a limit a [`Limit`] is, in values of Lithium's own, so that nothing a provider's program wrote
 /// can name it: what a provider calls a limit may name the account, its workspace, or its plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Window {

@@ -4,11 +4,11 @@ mod client;
 
 use ItemState::{Complete, Failed};
 use client::{Client, Run, SocketPath, start_daemon, temp_folder};
-use nullcode_protocol::{
+use lithium_protocol::{
     Answer, Attachment, Choice, ClientMessage, DaemonMessage, Hello, Item, ItemId, ItemKind, ItemState, Limits,
     Question, Reply, Request, SendId, Takes, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode, encode,
 };
-use nullcoded::{
+use lithiumd::{
     Agent, Agents, FromUser, LocalSocket, REPLY, Start, TestAgent, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 use std::io;

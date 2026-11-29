@@ -1,12 +1,12 @@
 use crate::agent::{Agent, FromUser, Lister, RewindFuture, Start, Turn, TurnFuture};
-use nullcode_protocol::{ItemId, ItemKind, Model, ModelList, ModelOption, OptionValue};
+use lithium_protocol::{ItemId, ItemKind, Model, ModelList, ModelOption, OptionValue};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// What the test agent answers to every message.
 pub const REPLY: &str = "Hello from the **built-in test agent**. I answer every message with this same reply, \
-streamed in pieces, so Null Code runs and can be tested without a provider.\n\n\
+streamed in pieces, so Lithium runs and can be tested without a provider.\n\n\
 - The daemon sends each piece as a change to this item.\n\
 - The interface appends each piece as it arrives.\n";
 

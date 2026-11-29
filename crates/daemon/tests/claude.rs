@@ -7,12 +7,12 @@ use ItemKind::{
     AssistantText, Failure, Interruption, PermissionRequest, Question, Thinking, ToolCall, UserMessage, Wake,
 };
 use client::{Client, Run, SocketPath, temp_folder};
-use nullcode_protocol::{
+use lithium_protocol::{
     Answer, Attachment, Bytes, ClientMessage, DaemonMessage, Heard, Item, ItemId, ItemKind, ItemState, Limit, Limits,
     Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread, ThreadEvent, Upload, Used,
     Window,
 };
-use nullcoded::{Adapter, Agents, Claude};
+use lithiumd::{Adapter, Agents, Claude};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -156,7 +156,7 @@ fn without_ids(lines: &[Value]) -> Vec<Value> {
 struct Recording {
     /// The lines the recording's client sent after the options, in order, as the daemon writes them, without the
     /// identifiers of its messages: its user messages, its interrupts, and its answers to permission requests, as
-    /// Null Code answers.
+    /// Lithium answers.
     sent: Vec<Value>,
     /// For each adapter process in turn, for each line it was sent after the options, the lines it wrote in answer,
     /// exactly as recorded but for the identifier of the message last sent, which is [`MESSAGE_UUID`].
@@ -174,7 +174,7 @@ struct PermissionRequestFrame<'a> {
     options: &'a RawValue,
 }
 
-/// The message Null Code's answer carries when the user denies a request.
+/// The message Lithium's answer carries when the user denies a request.
 const DENIED: &str = "The user denied permission to use this tool.";
 
 #[derive(Deserialize)]
@@ -209,7 +209,7 @@ impl Recording {
                 ("expect_outbound", "query.open") => recording.processes.push(Vec::new()),
                 ("expect_outbound", "prompt.offer") => {
                     let mut offer: Value = serde_json::from_str(frame.unwrap()).unwrap();
-                    // An identifier T3 Code's client chose for its message, where Null Code chooses its own.
+                    // An identifier T3 Code's client chose for its message, where Lithium chooses its own.
                     let uuid = offer["message"].as_object_mut().unwrap().remove("uuid");
                     message_uuid = uuid.and_then(|uuid| Some(uuid.as_str()?.to_owned()));
                     recording.sent.push(offer["message"].take());
@@ -248,7 +248,7 @@ impl Recording {
                     };
                     // Each of these turns answers the message just sent, which a result names only if the message
                     // was sent with an identifier, as T3 Code did not always send one. A Claude Code too old to name
-                    // its turns replays as the version Null Code's own recording was made with, naming the message in
+                    // its turns replays as the version Lithium's own recording was made with, naming the message in
                     // the line that begins the turn, as that version does.
                     let mut line: Value = serde_json::from_str(&frame).unwrap();
                     if line["type"] == "result" && line.get("user_message_uuid").is_none() {
@@ -270,7 +270,7 @@ impl Recording {
         recording
     }
 
-    /// Reads the session at `path`, under the fixtures, as Null Code records one: each line is either `sent`, a line
+    /// Reads the session at `path`, under the fixtures, as Lithium records one: each line is either `sent`, a line
     /// the daemon sent its one adapter after the options, or `written`, a line the adapter wrote, in the order they
     /// passed.
     fn read_recorded(path: &str) -> Self {
@@ -1067,7 +1067,7 @@ fn a_daemon_that_is_stopping_keeps_its_state_until_its_adapters_are_gone() {
 
     let (state, group) = (path.state(), started.group);
     let while_ending = running.stop_after(async move {
-        let opened = nullcoded::Store::open(&state).map(drop);
+        let opened = lithiumd::Store::open(&state).map(drop);
         claude.stop().await;
         (opened, emptied(group).await)
     });
@@ -1075,7 +1075,7 @@ fn a_daemon_that_is_stopping_keeps_its_state_until_its_adapters_are_gone() {
     let (opened, emptied) = while_ending;
     assert_eq!(opened.err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock), "the state was given up");
     assert!(emptied, "the adapter's group was left with a process in it");
-    assert!(nullcoded::Store::open(&path.state()).is_ok(), "the daemon kept its state once it had stopped");
+    assert!(lithiumd::Store::open(&path.state()).is_ok(), "the daemon kept its state once it had stopped");
 }
 
 /// A file read twice in one turn is one file on disk, however many calls returned it.
@@ -1303,7 +1303,7 @@ async fn an_adapter_that_exits_between_turns_is_replaced_though_its_pipes_are_he
     assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
-/// Null Code never sends a message to Claude twice. An adapter that takes a message and stops before anything came
+/// Lithium never sends a message to Claude twice. An adapter that takes a message and stops before anything came
 /// back for it fails the turn, saying it stopped, and the message is not sent again; the next goes to a new adapter
 /// that resumes the session.
 #[tokio::test(flavor = "multi_thread")]
@@ -1735,10 +1735,10 @@ async fn a_start_claude_code_refuses_fails_the_turn_with_its_reason_and_says_the
     assert_eq!(conversation(&thread), [(UserMessage, "First", false), (Failure, failed.as_str(), false)]);
 }
 
-/// How Null Code denies a permission request it cannot put to the user.
+/// How Lithium denies a permission request it cannot put to the user.
 const UNASKABLE: &str = "The user cannot be asked while no turn is running.";
 
-/// Null Code's denial of the adapter's request `id`, since no turn is running to ask it in.
+/// Lithium's denial of the adapter's request `id`, since no turn is running to ask it in.
 fn unaskable(id: u64) -> Value {
     json!({"type": "permission_result", "id": id, "result": {"behavior": "deny", "message": UNASKABLE}})
 }
@@ -1865,10 +1865,10 @@ async fn questions_still_asking_as_their_turn_ends_fail_and_claude_is_told_to_as
 /// questions are asked as the turn's questions, with no call shown for them, the replies reach Claude as the tool's
 /// input with its answers added, and Claude says what was chosen. The recording keeps nothing of the account, the
 /// machine, or the user's configuration: paths, the session's and every message's and call's identifiers, and all but
-/// what Null Code reads of `init`, the rate limit, and the result, were replaced or left out.
+/// what Lithium reads of `init`, the rate limit, and the result, were replaced or left out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_session_in_which_claude_asks_questions_replays_with_the_replies_as_the_tools_answers() {
-    let recording = Recording::read_recorded("nullcode/asked_questions.jsonl");
+    let recording = Recording::read_recorded("lithium/asked_questions.jsonl");
     let (prompt, expected) = (recording.prompts().remove(0), recording.sent.clone());
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
@@ -1915,10 +1915,10 @@ async fn a_recorded_session_in_which_claude_asks_questions_replays_with_the_repl
 /// plan's limits it warned of, as a fraction used and a moment in seconds. The recording keeps nothing of the account,
 /// the machine, or the user's configuration, and nothing Claude wrote: paths and the session's and every message's
 /// identifiers were replaced; the moment the window resets was moved to 2026-01-07 00:00:00 UTC; and the reply's
-/// stream and message, and all but what Null Code reads of `init`, the rate limit, and the result, were left out.
+/// stream and message, and all but what Lithium reads of `init`, the rate limit, and the result, were left out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_turn_says_what_claude_runs_on_and_how_much_of_the_plan_is_used() {
-    let recording = Recording::read_recorded("nullcode/settings_and_limits.jsonl");
+    let recording = Recording::read_recorded("lithium/settings_and_limits.jsonl");
     let prompt = recording.prompts().remove(0);
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
@@ -2263,11 +2263,11 @@ fn woken(thread: &Thread) -> bool {
 /// finishes; again, with a message sent while the turn it woke for runs; and again, with that turn interrupted. Each
 /// turn's items replay in their own turn, the waiting message is answered once, by its own turn, and the interrupt
 /// reaches Claude. The recording keeps nothing of the account, the machine, or the user's configuration: paths, the
-/// session's and every message's and call's identifiers, and all but what Null Code reads of `init`, the rate limit,
+/// session's and every message's and call's identifiers, and all but what Lithium reads of `init`, the rate limit,
 /// and each result, were replaced or left out, and each tool's streamed input was joined into one piece.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_session_in_which_claude_wakes_by_itself_replays_each_turn_in_its_own_turn() {
-    let recording = Recording::read_recorded("nullcode/self_started_turns.jsonl");
+    let recording = Recording::read_recorded("lithium/self_started_turns.jsonl");
     let (prompts, expected) = (recording.prompts(), recording.sent.clone());
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
@@ -2340,7 +2340,7 @@ async fn a_recorded_session_in_which_claude_wakes_by_itself_replays_each_turn_in
 }
 
 /// Set for the copy of a test whose daemon's stderr the test reads.
-const LOGGING: &str = "NULLCODE_TEST_LOGGING";
+const LOGGING: &str = "LITHIUM_TEST_LOGGING";
 
 /// What an adapter writes to its stderr may quote the conversation, so it never reaches the daemon's log; the end
 /// of it says why the adapter failed, so a turn it fails shows that.
@@ -2369,7 +2369,7 @@ fn an_adapters_stderr_is_shown_in_a_turn_it_fails_and_never_in_the_daemons_log()
     let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "the copy failed:\n{stdout}\n{stderr}");
     assert!(!stderr.contains("MARKER"), "the adapter's stderr reached the daemon's log:\n{stderr}");
-    let noted = "nullcoded: Claude's adapter for thread 1 wrote to its stderr, which is left out of the log\n";
+    let noted = "lithiumd: Claude's adapter for thread 1 wrote to its stderr, which is left out of the log\n";
     assert_eq!(stderr.matches(noted).count(), 1, "the log does not say so once:\n{stderr}");
 }
 
@@ -2423,9 +2423,9 @@ fn a_line_from_claudes_adapter_that_is_passed_over_is_logged_by_where_and_how_ne
     assert!(!stderr.contains("MARKER"), "a line's own words reached the daemon's log:\n{stderr}");
     let between = stderr.lines().filter(|line| line.ends_with("from Claude's adapter between turns")).count();
     let within =
-        stderr.lines().filter(|line| line.starts_with("nullcoded: skipped") && line.ends_with("adapter")).count();
+        stderr.lines().filter(|line| line.starts_with("lithiumd: skipped") && line.ends_with("adapter")).count();
     assert_eq!((between, within), (4, 1), "not each line passed over is logged once:\n{stderr}");
-    let undecoded = stderr.matches("nullcoded: skipped a line from Claude's adapter, which is").count();
+    let undecoded = stderr.matches("lithiumd: skipped a line from Claude's adapter, which is").count();
     assert_eq!(undecoded, 2, "not each line that could not be read is logged once:\n{stderr}");
 }
 
@@ -2580,7 +2580,7 @@ async fn an_adapter_that_cannot_start_fails_each_turn_and_the_thread_still_takes
 /// `changed` applied first to the lines the adapter wrote after the interrupt, and returns the thread once its turn
 /// has ended.
 async fn replay_interrupted_call(changed: impl FnOnce(&mut Vec<String>)) -> Thread {
-    let mut recording = Recording::read_recorded("nullcode/interrupted_call.jsonl");
+    let mut recording = Recording::read_recorded("lithium/interrupted_call.jsonl");
     changed(&mut recording.processes[0][2]);
     let (prompts, expected) = (recording.prompts(), recording.sent.clone());
     let given = Arc::new(Mutex::new(Vec::new()));
@@ -2629,7 +2629,7 @@ fn interrupted_call(thread: &Thread) -> (&Item, Vec<String>) {
 /// a call that did not run as asked, rejected by the user; nothing of them shows under the call, which shows cut
 /// off, and the turn says the user interrupted it. The recording keeps nothing of the account, the machine, or the
 /// user's configuration: paths, the session's and every message's, call's, and request's identifiers, timestamps,
-/// and usage figures were replaced or left out, as was all but what Null Code reads of `init`, the rate limit, and
+/// and usage figures were replaced or left out, as was all but what Lithium reads of `init`, the rate limit, and
 /// the result.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_interrupted_call_shows_nothing_of_what_claude_code_tells_claude_of_it() {
@@ -2664,7 +2664,7 @@ async fn a_call_that_fails_by_itself_as_the_user_interrupts_still_shows_why() {
 /// What the user chooses for a thread to run on: `model`, by the name the SDK sets it by, in `mode`.
 fn chosen(model: Option<&str>, mode: RuntimeMode, plan: bool) -> Selection {
     let model =
-        model.map(|id| nullcode_protocol::Model { id: id.to_owned(), name: id.to_owned(), description: String::new() });
+        model.map(|id| lithium_protocol::Model { id: id.to_owned(), name: id.to_owned(), description: String::new() });
     Selection { model, mode, plan, ..Selection::default() }
 }
 
@@ -2687,7 +2687,7 @@ async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_or_its
     let first = vec![reply("One"), vec![set(1)], vec![set(2)], reply("Two"), reply("Unsent")];
     start_daemon(&path, scripted(vec![first, vec![reply("Three")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
-    let value = |id: &str| nullcode_protocol::OptionValue {
+    let value = |id: &str| lithium_protocol::OptionValue {
         id: id.to_owned(),
         label: id.to_owned(),
         description: String::new(),
@@ -2880,13 +2880,13 @@ async fn the_models_offered_are_claudes_own_and_are_asked_for_once() {
         }
     }
 
-    let model = |id: &str, name: &str, description: &str| nullcode_protocol::Model {
+    let model = |id: &str, name: &str, description: &str| lithium_protocol::Model {
         id: id.into(),
         name: name.into(),
         description: description.into(),
     };
     let listed = vec![model("default", "Default (recommended)", "Opus 5"), model("sonnet", "Sonnet", "Fast")];
-    let models = nullcode_protocol::ModelList::Listed {
+    let models = lithium_protocol::ModelList::Listed {
         models: listed,
         options: Default::default(),
         default: Some("default".to_owned()),

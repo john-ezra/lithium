@@ -1,4 +1,4 @@
-use nullcode_protocol::{
+use lithium_protocol::{
     Account, AccountChange, Answer, Attachment, Bytes, Change, ChangedFile, Choice, ClientMessage, Command,
     CommandList, ContentHash, Contents, Context, Cut, DaemonMessage, DefaultModel, Defaults, DelegatedFrom, Delivery,
     Diff, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct, GitAction, GitDone, GitStatus, Head, Heard, Hello,
@@ -474,7 +474,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });
     round_trip(&ClientMessage::AddProject { folder: "~/work".to_owned() });
     round_trip(&ClientMessage::NoProject);
-    round_trip(&DaemonMessage::Scratch { folder: Some("/home/someone/.nullcode/scratch".to_owned()) });
+    round_trip(&DaemonMessage::Scratch { folder: Some("/home/someone/.lithium/scratch".to_owned()) });
     round_trip(&DaemonMessage::Scratch { folder: None });
     round_trip(&ClientMessage::RenameProject { project: project.id, title: text.clone() });
     round_trip(&ClientMessage::RemoveProject { project: project.id });
@@ -619,7 +619,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
 /// A window of a limit tells something or it is not read: one that says neither how much is used nor when it resets,
 /// or a use past the whole of the window, refuses the line, as does a window named in any words at all.
 #[test]
-fn a_limit_is_read_only_when_it_says_a_use_or_a_reset_and_only_by_a_window_of_null_codes_own() {
+fn a_limit_is_read_only_when_it_says_a_use_or_a_reset_and_only_by_a_window_of_lithiums_own() {
     let read = |limit: serde_json::Value| serde_json::from_value::<Limit>(limit).map(|limit| limit.used());
     let window = serde_json::json!({"minutes": 300});
 

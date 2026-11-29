@@ -3,10 +3,10 @@
 mod client;
 
 use client::{Client, Run, SocketPath};
-use nullcode_protocol::{
+use lithium_protocol::{
     ClientMessage, DaemonMessage, ItemKind, NewSchedule, ProjectId, Schedule, ScheduleAct, ScheduledTask,
 };
-use nullcoded::{Agent, Agents, Start, Turn, TurnFuture};
+use lithiumd::{Agent, Agents, Start, Turn, TurnFuture};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

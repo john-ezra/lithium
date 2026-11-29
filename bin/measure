@@ -5,9 +5,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-cargo run --quiet --release --locked -p nullcoded --example measure -- target
-cargo test --quiet --release --locked -p nullcoded --test diff -- --ignored --exact --nocapture \
+cargo run --quiet --release --locked -p lithiumd --example measure -- target
+cargo test --quiet --release --locked -p lithiumd --test diff -- --ignored --exact --nocapture \
     measure_the_time_to_read_what_changed | grep -v '^$' | grep -v '^running \|^test result\|^\.$'
-cargo test --quiet --release --locked -p nullcode -- --ignored --exact --nocapture \
+cargo test --quiet --release --locked -p lithium -- --ignored --exact --nocapture \
     changes::tests::measure_the_time_to_show_and_scroll_the_changes | grep -v '^$' |
     grep -v '^running \|^test result\|^\.$'

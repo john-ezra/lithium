@@ -3,7 +3,7 @@
 
 use super::mcp::Failure;
 use crate::delegation::mode_name;
-use nullcode_protocol::{ItemId, RuntimeMode, ThreadId};
+use lithium_protocol::{ItemId, RuntimeMode, ThreadId};
 use serde_json::{Map, Value};
 use std::time::Duration;
 

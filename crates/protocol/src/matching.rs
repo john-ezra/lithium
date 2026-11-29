@@ -18,7 +18,7 @@ const FILLER_WORDS: &[&str] = &["a", "an", "and", "for", "in", "of", "on", "the"
 
 /// The prefix of the branches the daemon names itself, which nearly every thread in a worktree has, and so tells
 /// threads apart by nothing.
-const DAEMON_BRANCHES: &str = "nullcode-";
+const DAEMON_BRANCHES: &str = "lithium-";
 
 /// The quality below which a match only in keywords holds its group, so that hidden terms never lift a group above
 /// one whose names match; and the fewest meaningful characters of a query that matches a keyword by its start.

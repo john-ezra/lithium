@@ -1,5 +1,5 @@
 {
-  "name": "nullcode-claude-adapter",
+  "name": "lithium-claude-adapter",
   "private": true,
   "type": "module",
   "dependencies": {

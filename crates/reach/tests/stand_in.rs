@@ -4,7 +4,7 @@
 
 #![cfg(target_os = "linux")]
 
-use nullcode_reach::stand_in::{CALL_A_TOOL, WAIT};
+use lithium_reach::stand_in::{CALL_A_TOOL, WAIT};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
@@ -36,7 +36,7 @@ fn each_turn_of_the_stand_in_begins_by_taking_the_message_up_as_the_daemon_reads
     for text in [CALL_A_TOOL, WAIT, "Anything else."] {
         let first = first_line_after(text, "message-1");
 
-        assert!(nullcoded::claude_takes_up(first.trim_end(), "message-1"), "{text:?} begins with {first}");
-        assert!(!nullcoded::claude_takes_up(first.trim_end(), "message-2"), "{text:?} takes up another message");
+        assert!(lithiumd::claude_takes_up(first.trim_end(), "message-1"), "{text:?} begins with {first}");
+        assert!(!lithiumd::claude_takes_up(first.trim_end(), "message-2"), "{text:?} takes up another message");
     }
 }

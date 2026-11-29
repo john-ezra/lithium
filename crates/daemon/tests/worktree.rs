@@ -8,11 +8,11 @@ mod client;
 mod repository;
 
 use client::{Client, HUNG, Run, SocketPath, limited_git, start_daemon, start_daemon_with};
-use nullcode_protocol::{
+use lithium_protocol::{
     ClientMessage, DaemonMessage, Head, ItemKind, NewWorktree, Removable, SendId, Thread, ThreadId, ThreadSummary,
     Uncommitted, Writer,
 };
-use nullcoded::{Agent, Agents, Start, Turn, TurnFuture, Write, Writing};
+use lithiumd::{Agent, Agents, Start, Turn, TurnFuture, Write, Writing};
 use repository::{empty_repository, folder_beside, git, git_in, known, repository, text};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -132,23 +132,23 @@ async fn a_thread_started_in_a_worktree_works_there_on_a_new_branch_from_the_rep
 
     let mut first = start_in_worktree(&mut client, &project, None).await;
     client.exchange(&mut first, "Hi").await;
-    until_on(&mut client, &mut first, branch("nullcode-1")).await;
+    until_on(&mut client, &mut first, branch("lithium-1")).await;
     let second = start_in_worktree(&mut client, &project, None).await;
 
     let made = worktrees(&path, "project");
-    assert_eq!((first.folder.as_str(), first.worktree), (text(&made.join("nullcode-1")), true));
-    assert_eq!(second.folder, text(&made.join("nullcode-2")), "a second worktree took the first's place");
+    assert_eq!((first.folder.as_str(), first.worktree), (text(&made.join("lithium-1")), true));
+    assert_eq!(second.folder, text(&made.join("lithium-2")), "a second worktree took the first's place");
     assert_eq!(first.items.last().unwrap().text, format!("Working in {}", first.folder), "the agent works elsewhere");
     let worktree = Path::new(&first.folder);
     assert_eq!(git(worktree, &["rev-parse", "HEAD"]), commit);
-    assert_eq!(git(worktree, &["symbolic-ref", "--short", "HEAD"]), "nullcode-1");
+    assert_eq!(git(worktree, &["symbolic-ref", "--short", "HEAD"]), "lithium-1");
     assert_eq!(git(&project, &["symbolic-ref", "--short", "HEAD"]), "main", "the repository's own folder moved");
     let listed = git(&project, &["worktree", "list", "--porcelain"]);
     assert!(listed.contains(&format!("worktree {}\n", first.folder)), "Git does not know the worktree:\n{listed}");
 }
 
 /// The branch the daemon names for a new worktree is named again by the user's provider from the thread's first
-/// message before the agent is given it, under `nullcode/`, as T3 Code names it under `t3/`; where the provider names
+/// message before the agent is given it, under `lithium/`, as T3 Code names it under `t3/`; where the provider names
 /// none, the branch keeps the daemon's name, which the turn says first, and the agent is given the message all the
 /// same.
 #[tokio::test(flavor = "multi_thread")]
@@ -180,16 +180,16 @@ async fn a_new_worktrees_branch_is_named_from_the_first_message_and_keeps_its_na
     client.follow_until(&mut kept, |thread| thread.titled.is_some() && !thread.titling).await;
     let mut named = start_in_worktree(&mut client, &project, None).await;
     client.exchange(&mut named, "Fix the flaky test").await;
-    until_on(&mut client, &mut named, branch("nullcode/fix-the-flaky-test")).await;
+    until_on(&mut client, &mut named, branch("lithium/fix-the-flaky-test")).await;
 
     let said: Vec<_> = kept.items.iter().map(|item| (item.kind, item.text.as_str())).collect();
-    let stays = "Could not rename the worktree branch, so it stays nullcode-1. The model did not answer.";
+    let stays = "Could not rename the worktree branch, so it stays lithium-1. The model did not answer.";
     let reply = format!("Working in {}", kept.folder);
     assert_eq!(said, [(ItemKind::UserMessage, "Hi"), (ItemKind::Notice, stays), (ItemKind::AssistantText, &reply)]);
-    assert_eq!(git(Path::new(&kept.folder), &["symbolic-ref", "--short", "HEAD"]), "nullcode-1");
+    assert_eq!(git(Path::new(&kept.folder), &["symbolic-ref", "--short", "HEAD"]), "lithium-1");
     assert_eq!(named.items.last().unwrap().text, format!("Working in {}", named.folder));
     let branches = git(&project, &["branch", "--format=%(refname:short)"]);
-    assert_eq!(branches, "main\nnullcode-1\nnullcode/fix-the-flaky-test");
+    assert_eq!(branches, "lithium-1\nlithium/fix-the-flaky-test\nmain");
 }
 
 /// A worktree is the user's work, not the thread's record, so deleting the thread leaves it exactly as it was: its
@@ -225,9 +225,9 @@ async fn deleting_a_thread_started_in_a_worktree_leaves_the_worktree_its_branch_
 
     assert_eq!(kept(&path).0, Vec::<String>::new(), "the thread's file is still there");
     assert_eq!(as_it_was(), before, "deleting the thread changed its worktree");
-    assert_eq!(before.0, ["project/nullcode-1"]);
+    assert_eq!(before.0, ["project/lithium-1"]);
     assert_eq!(before.1, "?? notes.md");
-    assert!(before.2.contains("refs/heads/nullcode-1 "), "the branch was never made: {}", before.2);
+    assert!(before.2.contains("refs/heads/lithium-1 "), "the branch was never made: {}", before.2);
     assert!(before.3.contains(&format!("worktree {}\n", thread.folder)), "Git never knew the worktree: {}", before.3);
     assert_eq!(std::fs::read_to_string(worktree.join("notes.md")).unwrap(), "Work in progress\n");
 }
@@ -323,7 +323,7 @@ async fn deleting_a_thread_with_its_worktree_removes_the_folder_and_gits_record_
     assert!(!worktree.exists(), "the worktree's folder is still there");
     let listed = git(&project, &["worktree", "list", "--porcelain"]);
     assert!(!listed.contains(&thread.folder), "Git still knows the worktree:\n{listed}");
-    assert_eq!(git(&project, &["rev-parse", "refs/heads/nullcode-1"]), commit, "the branch went");
+    assert_eq!(git(&project, &["rev-parse", "refs/heads/lithium-1"]), commit, "the branch went");
 }
 
 /// A worktree already gone, its folder removed by hand, is removed all the same: Git forgets it, and the deletion
@@ -343,7 +343,7 @@ async fn a_worktree_already_gone_counts_as_removed_and_git_forgets_it() {
     assert_eq!(not_removed, None);
     let listed = git(&project, &["worktree", "list", "--porcelain"]);
     assert!(!listed.contains(&thread.folder), "Git still knows the worktree:\n{listed}");
-    assert!(git(&project, &["branch", "--list", "nullcode-1"]).contains("nullcode-1"), "the branch went");
+    assert!(git(&project, &["branch", "--list", "lithium-1"]).contains("lithium-1"), "the branch went");
 }
 
 /// A worktree Git will not remove, as one locked, is left as it was, the thread deleted all the same, and the answer
@@ -361,7 +361,7 @@ async fn a_worktree_git_will_not_remove_is_left_and_the_thread_is_deleted_all_th
     let not_removed = delete(&mut client, thread.id, true).await;
 
     assert!(not_removed.is_some(), "the answer did not say the worktree was not removed");
-    assert_eq!(kept(&path), (Vec::<String>::new(), vec!["project/nullcode-1".to_owned()]));
+    assert_eq!(kept(&path), (Vec::<String>::new(), vec!["project/lithium-1".to_owned()]));
     assert!(worktree.join("README.md").is_file(), "the worktree's files went");
     assert!(client.list().await.is_empty(), "the thread is still listed");
 }
@@ -475,7 +475,7 @@ async fn a_thread_started_from_a_folder_below_the_top_works_in_the_same_folder_o
     let mut thread = start_in_worktree(&mut client, &project.join("crates/daemon"), None).await;
     client.exchange(&mut thread, "Hi").await;
 
-    let folder = worktrees(&path, "project").join("nullcode-1/crates/daemon");
+    let folder = worktrees(&path, "project").join("lithium-1/crates/daemon");
     assert_eq!(thread.folder, text(&folder));
     assert_eq!(thread.items.last().unwrap().text, format!("Working in {}", text(&folder)));
     assert!(folder.join("lib.rs").is_file(), "the worktree does not hold the folder's files");
@@ -490,7 +490,7 @@ async fn a_worktree_started_from_a_worktree_is_another_of_the_same_repository() 
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
     let mut first = start_in_worktree(&mut client, &project, None).await;
-    until_on(&mut client, &mut first, branch("nullcode-1")).await;
+    until_on(&mut client, &mut first, branch("lithium-1")).await;
     let worktree = Path::new(&first.folder);
     std::fs::write(worktree.join("notes.md"), "Notes\n").unwrap();
     git(worktree, &["add", "notes.md"]);
@@ -498,7 +498,7 @@ async fn a_worktree_started_from_a_worktree_is_another_of_the_same_repository() 
 
     let second = start_in_worktree(&mut client, worktree, None).await;
 
-    assert_eq!(second.folder, text(&worktrees(&path, "project").join("nullcode-2")));
+    assert_eq!(second.folder, text(&worktrees(&path, "project").join("lithium-2")));
     assert_eq!(git(Path::new(&second.folder), &["rev-parse", "HEAD"]), git(worktree, &["rev-parse", "HEAD"]));
     let listed = git(&project, &["worktree", "list", "--porcelain"]);
     assert!(listed.contains(&format!("worktree {}\n", second.folder)), "{listed}");
@@ -518,7 +518,7 @@ async fn starts_at_once_that_leave_the_branch_to_the_daemon_each_get_one_of_thei
     let mut folders = [one.folder, other.folder];
     folders.sort();
     let made = worktrees(&path, "project");
-    assert_eq!(folders, [made.join("nullcode-1"), made.join("nullcode-2")].map(|folder| text(&folder).to_owned()));
+    assert_eq!(folders, [made.join("lithium-1"), made.join("lithium-2")].map(|folder| text(&folder).to_owned()));
 }
 
 /// The branch a thread shows is what Git says now, not what it said when the thread started: the agent, or the user,
@@ -601,7 +601,7 @@ async fn a_thread_whose_worktree_was_deleted_by_hand_says_so_and_sends_the_agent
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
     let mut thread = start_in_worktree(&mut client, &project, None).await;
-    until_on(&mut client, &mut thread, branch("nullcode-1")).await;
+    until_on(&mut client, &mut thread, branch("lithium-1")).await;
 
     std::fs::remove_dir_all(&thread.folder).unwrap();
     client.exchange(&mut thread, "Hi").await;
@@ -617,19 +617,19 @@ async fn a_thread_whose_worktree_was_deleted_by_hand_says_so_and_sends_the_agent
     assert!(thread.worktree, "the thread forgot the daemon made its worktree");
 }
 
-/// The daemon itself, `nullcoded`, to serve at `path` with its state beside the socket, as [`known`] runs it.
-fn nullcoded(path: &SocketPath) -> Command {
-    let mut command = known(env!("CARGO_BIN_EXE_nullcoded"));
-    command.env("NULLCODE_STATE_DIR", path.state()).env("NULLCODE_HOME", path.home()).env("NULLCODE_SOCKET", &path.0);
+/// The daemon itself, `lithiumd`, to serve at `path` with its state beside the socket, as [`known`] runs it.
+fn lithiumd(path: &SocketPath) -> Command {
+    let mut command = known(env!("CARGO_BIN_EXE_lithiumd"));
+    command.env("LITHIUM_STATE_DIR", path.state()).env("LITHIUM_HOME", path.home()).env("LITHIUM_SOCKET", &path.0);
     command
 }
 
-/// The daemon itself, serving at `path`, as [`nullcoded`] runs it with `environment` besides; ended when dropped.
+/// The daemon itself, serving at `path`, as [`lithiumd`] runs it with `environment` besides; ended when dropped.
 struct Daemon(std::process::Child);
 
 impl Daemon {
     fn start(path: &SocketPath, environment: &[(&str, &Path)]) -> Self {
-        let mut command = nullcoded(path);
+        let mut command = lithiumd(path);
         command.envs(environment.iter().copied());
         let daemon = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let listening = std::time::Instant::now();
@@ -760,12 +760,12 @@ async fn a_worktree_of_a_partial_clone_is_made_with_what_it_lacks_fetched_from_i
     client.exchange(&mut top, "Hi").await;
     until_on(&mut client, &mut top, branch("feat/login")).await;
     other.send(ClientMessage::Look { thread: below.id }).await;
-    until_on(&mut other, &mut below, branch("nullcode-1")).await;
+    until_on(&mut other, &mut below, branch("lithium-1")).await;
 
     let worktree = worktrees(&path, "partial").join("feat-login");
     assert_eq!(top.folder, text(&worktree));
     assert_eq!(std::fs::read_to_string(worktree.join("README.md")).unwrap(), "A project\n");
-    assert_eq!(below.folder, text(&worktrees(&path, "treeless").join("nullcode-1/crates/daemon")));
+    assert_eq!(below.folder, text(&worktrees(&path, "treeless").join("lithium-1/crates/daemon")));
     assert_eq!(std::fs::read_to_string(Path::new(&below.folder).join("lib.rs")).unwrap(), "fn main() {}\n");
     assert!(asked >= 2 && ran(&path).iter().all(|asked| asked == "remote"), "{:?}", ran(&path));
     assert_eq!(ran(&path).len(), asked, "reading where a worktree stands asked its remote");
@@ -982,10 +982,10 @@ async fn a_worktree_gets_a_folder_of_its_own_under_its_repository_whatever_the_n
 
     let all = std::fs::canonicalize(path.state()).unwrap().join("worktrees");
     let short = "a".repeat(64);
-    assert_eq!(in_dotted.folder, text(&all.join("repository/nullcode-1")));
+    assert_eq!(in_dotted.folder, text(&all.join("repository/lithium-1")));
     assert_eq!(first_long.folder, text(&all.join("project").join(&short)));
     assert_eq!(second_long.folder, text(&all.join("project").join(format!("{short}-2"))));
-    assert_eq!(in_broken.folder, text(&all.join("line-break/nullcode-1/sub\nfolder")));
+    assert_eq!(in_broken.folder, text(&all.join("line-break/lithium-1/sub\nfolder")));
     assert!(Path::new(&in_broken.folder).join("notes.md").is_file());
     let branch = git(Path::new(&second_long.folder), &["symbolic-ref", "--short", "HEAD"]);
     assert_eq!(branch, format!("{long}c"));
@@ -1093,7 +1093,7 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
     assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
     // SAFETY: openpty made both, and nothing else owns them.
     let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
-    let mut daemon = nullcoded(&path);
+    let mut daemon = lithiumd(&path);
     daemon
         .stdin(Stdio::from(theirs.try_clone().unwrap()))
         .stdout(Stdio::from(theirs.try_clone().unwrap()))

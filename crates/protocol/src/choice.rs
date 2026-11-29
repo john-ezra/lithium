@@ -75,7 +75,7 @@ impl Remembered {
     }
 }
 
-/// Which provider writes the text Null Code has written for the user, a new thread's title, a new worktree's branch's
+/// Which provider writes the text Lithium has written for the user, a new thread's title, a new worktree's branch's
 /// name, a commit's message, and a pull request's title and description, and on what, as T3 Code's one setting of its
 /// text generation model chooses for all of them. The daemon keeps it on its machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

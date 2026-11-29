@@ -11,7 +11,7 @@ pub(crate) use acts::{Asked, act, add, check, future_once};
 pub(crate) use run::{Trigger, keep, run};
 
 use crate::store::replace;
-use nullcode_protocol::{RunStatus, ScheduleId, ScheduledTask, SendId, ThreadId};
+use lithium_protocol::{RunStatus, ScheduleId, ScheduledTask, SendId, ThreadId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io;
@@ -90,7 +90,7 @@ impl Schedules {
                 let held: Held = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
                 if held.version != VERSION {
                     let why =
-                        format!("it is of version {}, and this nullcoded reads only version {VERSION}", held.version);
+                        format!("it is of version {}, and this lithiumd reads only version {VERSION}", held.version);
                     return Err(unreadable(why));
                 }
                 held
@@ -112,7 +112,7 @@ impl Schedules {
                 Ok(())
             });
             if let Err(error) = recovered {
-                eprintln!("nullcoded: the scheduled tasks interrupted by a restart cannot be kept as failed: {error}");
+                eprintln!("lithiumd: the scheduled tasks interrupted by a restart cannot be kept as failed: {error}");
             }
         }
         Ok(schedules)
@@ -214,7 +214,7 @@ impl Schedules {
             Ok(())
         });
         if let Err(error) = forgotten {
-            eprintln!("nullcoded: the scheduled tasks of a deleted thread cannot be removed: {error}");
+            eprintln!("lithiumd: the scheduled tasks of a deleted thread cannot be removed: {error}");
         }
     }
 

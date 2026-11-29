@@ -7,7 +7,7 @@ use super::protocol::{
     ThreadResponse, TokenUsageNotification, ToolStatus, Turn, TurnStatus,
 };
 use crate::agent::{Compacted, Given};
-use nullcode_protocol::{Context, ItemKind, Limit, Setting, Settings, Used, Window};
+use lithium_protocol::{Context, ItemKind, Limit, Setting, Settings, Used, Window};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
@@ -55,7 +55,7 @@ pub fn settings(loaded: &ThreadResponse) -> Settings {
 }
 
 /// What a conversation runs on, in the thread's words: the model, and as its mode the approval policy and the
-/// sandbox, each as far as Codex said it in a way Null Code knows.
+/// sandbox, each as far as Codex said it in a way Lithium knows.
 fn running(model: Option<&str>, policy: Option<&Approval>, sandbox: Option<&Sandbox>) -> Settings {
     let policy = policy.and_then(|policy| match policy {
         Approval::Named(ApprovalName::Untrusted) => Some("untrusted"),
@@ -77,7 +77,7 @@ fn running(model: Option<&str>, policy: Option<&Approval>, sandbox: Option<&Sand
 }
 
 /// The windows `snapshot` tells of, each by its length, if they are of Codex's own limit. Those of the other limits a
-/// plan may have are not shown, since nothing but the name Codex gives such a limit, which Null Code does not take,
+/// plan may have are not shown, since nothing but the name Codex gives such a limit, which Lithium does not take,
 /// would tell their windows from its own. A window whose length Codex does not say could not be told from the
 /// others either, and is left out, as is one that says nothing that can be shown.
 pub fn limits(snapshot: RateLimitSnapshot) -> Vec<Limit> {
@@ -145,7 +145,7 @@ impl Text {
                 self.shown.clear();
                 self.show(key, whole, steps);
             }
-            None => eprintln!("nullcoded: kept what Codex streamed of an item whose whole text differs from it"),
+            None => eprintln!("lithiumd: kept what Codex streamed of an item whose whole text differs from it"),
         }
         if self.started {
             steps.push(Step::Complete { key: key.to_owned() });
@@ -412,7 +412,7 @@ mod tests {
     use serde_json::{Value, json};
 
     /// The mode joins the approval policy and the sandbox in words for the user, leaving out either Codex said in a
-    /// way Null Code does not know; a conversation loaded saying neither has no mode.
+    /// way Lithium does not know; a conversation loaded saying neither has no mode.
     #[test]
     fn the_mode_codex_loads_a_conversation_in_is_its_approval_policy_and_its_sandbox() {
         let mode = |answer: Value| {

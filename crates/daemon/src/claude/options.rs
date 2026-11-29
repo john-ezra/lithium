@@ -2,7 +2,7 @@
 //! them: how hard the model reasons, whether it answers in fast mode, and, for a model Claude Code lists both with and
 //! without its larger context window, which window it runs with.
 
-use nullcode_protocol::{Model, ModelList, ModelOption, OptionValue, Options};
+use lithium_protocol::{Model, ModelList, ModelOption, OptionValue, Options};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 

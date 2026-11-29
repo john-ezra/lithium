@@ -1,6 +1,6 @@
 [package]
-name = "nullcode-protocol"
-description = "The messages the Null Code daemon and its clients exchange, and how they are framed"
+name = "lithium-protocol"
+description = "The messages the Lithium daemon and its clients exchange, and how they are framed"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

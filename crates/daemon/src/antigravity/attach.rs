@@ -8,7 +8,7 @@ use agent_client_protocol_schema::v1::{
     AudioContent, ContentBlock, EmbeddedResource, EmbeddedResourceResource, ImageContent, ResourceLink, TextContent,
     TextResourceContents,
 };
-use nullcode_protocol::Bytes;
+use lithium_protocol::Bytes;
 use std::path::Path;
 
 /// What Antigravity says, in answer to `initialize`, it takes in a prompt besides text.
