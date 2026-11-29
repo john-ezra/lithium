@@ -11,11 +11,11 @@
 //!   be, so what it may reach is the user's settings and environment to say, and the daemon's to leave as they are. A
 //!   partial clone's worktree is made with what the clone lacks fetched from its remote, through whatever programs
 //!   Git starts for the remote's transport, `ssh` among them, and a hook the making runs may reach a remote too.
-//!   Every other `git` is the daemon's own doing, and reaches no remote: it is told it may use no transport at all,
-//!   which Git since 2.6.1 holds to above every setting, the user's, the repository's, and one on a command line,
-//!   and not to fetch what a partial clone lacks, which Git since 2.45 holds to by starting no fetch at all; each
-//!   replaces whatever the daemon's environment said of it. [`Purpose::asked`] is where that line is drawn. A new
-//!   branch starts from the commit the folder is at.
+//!   Every other `git` is the daemon's own doing, and, but for the fetch of a branch's upstream below, reaches no
+//!   remote: it is told it may use no transport at all, which Git since 2.6.1 holds to above every setting, the
+//!   user's, the repository's, and one on a command line, and not to fetch what a partial clone lacks, which Git
+//!   since 2.45 holds to by starting no fetch at all; each replaces whatever the daemon's environment said of it.
+//!   [`Purpose::reaches`] is where that line is drawn. A new branch starts from the commit the folder is at.
 //! - Each `git` of a start, which may wait on a remote, is ended after [`MAKING_LIMIT`], so that a remote that never
 //!   answers holds the user only that long. A start waits for another start's making of a worktree of the same
 //!   repository for as long as that takes.
@@ -56,6 +56,11 @@
 //!   and a pull, which are the user's own Git reaching the remote his settings name, as his own `git push` and
 //!   `git pull` would. Those two are the only `git` of an action that reaches anything, and [`Purpose::Reach`] is
 //!   theirs alone.
+//! - Keeping a branch's upstream current, which the daemon does by itself where a client asks how a thread's folder
+//!   stands for its Git actions, is [`upstream`]'s: a fetch from the remote the branch's upstream is on, as the
+//!   user's settings name it, which no one asked for by name, so that it runs no hook, is ended at
+//!   [`upstream::FETCH_LIMIT`], and neither holds up nor fails the read that started it. A repository with no such
+//!   remote is fetched from nowhere.
 //! - A thread's checkpoints, which the daemon makes by itself as each turn begins and ends, and restores when the user
 //!   rewinds a thread with its files, and lets go of as it is deleted, are [`checkpoint`]'s: commits of the folder's
 //!   files, under refs of the daemon's own, made through an index of their own so that the user's is left as it was,
@@ -65,6 +70,7 @@
 pub(crate) mod actions;
 mod checkpoint;
 mod diff;
+mod upstream;
 
 use crate::child::group::{Groups, Kept, Written};
 use crate::store::Worktree;
@@ -178,8 +184,8 @@ const ENVIRONMENT: [(&str, &str); 4] = [
     ("LANGUAGE", "C"),
 ];
 
-/// What every `git` the daemon runs of its own doing is given besides, in place of what the daemon's environment says
-/// of the same, so that it reaches no remote.
+/// What every `git` the daemon runs of its own doing, but the fetch of a branch's upstream, is given besides, in place
+/// of what the daemon's environment says of the same, so that it reaches no remote.
 const REACHES_NOTHING: [(&str, &str); 2] = [
     // No transport at all, and so no remote, no `ssh`, and no credential helper: an empty list of those allowed, which
     // outranks every setting.
@@ -224,14 +230,18 @@ enum Purpose {
     /// hooks they set up, and is given as long as it takes, as T3 Code gives it, since ending a pull part way through
     /// its checkout would leave the folder half updated.
     Reach,
+    /// To fetch a branch's upstream, of the daemon's own doing: it reaches the remote the user's settings name, runs
+    /// nothing the user or the repository set up, and is ended after [`upstream::FETCH_LIMIT`].
+    Refresh,
 }
 
 impl Purpose {
-    /// Whether the `git` is on the way to making the worktree the user asked for, and so the user's own Git, which may
-    /// reach whatever the user's settings and environment let it, as the user's own `git worktree add` would; and not
-    /// the daemon's own doing, which reaches no remote.
-    fn asked(self) -> bool {
-        matches!(self, Self::Find | Self::Make | Self::Reach)
+    /// Whether the `git` may reach whatever the user's settings and environment let it: one on the way to making
+    /// the worktree the user asked for, as the user's own `git worktree add` would, a push or a pull the user asked
+    /// for, and the fetch of a branch's upstream; and not any other of the daemon's own doing, which reaches no
+    /// remote.
+    fn reaches(self) -> bool {
+        matches!(self, Self::Find | Self::Make | Self::Reach | Self::Refresh)
     }
 }
 
@@ -255,6 +265,8 @@ pub struct Git {
     /// for a test given [`Self::with_limit`].
     read_limit: Duration,
     diff_limit: Duration,
+    /// The fetches of branches' upstreams, under way and lately ended.
+    refreshes: Arc<upstream::Refreshes>,
 }
 
 impl Default for Git {
@@ -268,6 +280,7 @@ impl Default for Git {
             reading: Arc::new(tokio::sync::Semaphore::new(READS_AT_ONCE)),
             read_limit: READ_LIMIT,
             diff_limit: diff::DIFF_LIMIT,
+            refreshes: Arc::default(),
         }
     }
 }
@@ -697,6 +710,9 @@ impl Git {
             Purpose::Draft | Purpose::Act | Purpose::Reach => {
                 format!("Git had not finished after {}, so the daemon ended it", minutes(ACTION_LIMIT))
             }
+            Purpose::Refresh => {
+                format!("Git had not fetched after {}, so the daemon ended it", minutes(upstream::FETCH_LIMIT))
+            }
         };
         let deadline = match purpose {
             Purpose::Read => Some(Instant::now() + self.read_limit),
@@ -704,6 +720,7 @@ impl Git {
             Purpose::Remove => Some(Instant::now() + REMOVAL_LIMIT),
             Purpose::Compare(deadline) | Purpose::Checkpoint(deadline) => Some(deadline.at),
             Purpose::Draft | Purpose::Act => Some(Instant::now() + ACTION_LIMIT),
+            Purpose::Refresh => Some(Instant::now() + upstream::FETCH_LIMIT),
             Purpose::Reach => None,
         };
         if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
@@ -770,7 +787,7 @@ impl Git {
             command.env_remove(variable);
         }
         command.envs(ENVIRONMENT);
-        if !purpose.asked() {
+        if !purpose.reaches() {
             command.envs(REACHES_NOTHING);
         }
         command

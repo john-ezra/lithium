@@ -36,6 +36,7 @@ mod schedules;
 mod search;
 mod socket;
 mod store;
+mod sync;
 mod terminal;
 mod test_agent;
 mod thread;
@@ -98,6 +99,7 @@ pub async fn serve(
     }
     let mut watching = tokio::task::JoinSet::new();
     watching.spawn(watch::run(daemon.clone()));
+    watching.spawn(sync::run(daemon.clone()));
     loop {
         tokio::select! {
             accepted = socket.accept() => match accepted {

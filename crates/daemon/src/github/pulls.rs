@@ -500,15 +500,35 @@ pub(crate) async fn head_and_snapshot(
 ) -> Result<(Option<String>, PullRequestSnapshot), String> {
     let asked = ["view", &target.url, "--json", "headRefOid,state,title,headRefName,baseRefName,isDraft"];
     let said = json_of(&pr(git, folder, &asked, None).await?)?;
+    Ok((said["headRefOid"].as_str().map(str::to_owned), snapshot_of(&said)))
+}
+
+/// A pull request as its link keeps it, of what `gh pr view` said of one.
+fn snapshot_of(said: &Value) -> PullRequestSnapshot {
     let text = |key: &str| said[key].as_str().unwrap_or_default().to_owned();
-    let snapshot = PullRequestSnapshot {
+    PullRequestSnapshot {
         state: state_of(&said["state"]),
         title: text("title"),
         head_branch: text("headRefName"),
         base_branch: text("baseRefName"),
         is_draft: said["isDraft"] == true,
-    };
-    Ok((said["headRefOid"].as_str().map(str::to_owned), snapshot))
+    }
+}
+
+/// A pull request as the sync of links reads it: as its link keeps it, with when GitHub says it last changed and
+/// when it closed, in milliseconds since the Unix epoch, which say how soon it is worth reading again.
+pub(crate) struct Summary {
+    pub(crate) snapshot: PullRequestSnapshot,
+    pub(crate) updated_at: Option<u64>,
+    pub(crate) closed_at: Option<u64>,
+}
+
+/// The pull request `target` names, as GitHub has it now, read as the sync of links reads one.
+pub(crate) async fn summary(git: &Git, folder: &Path, target: &Target) -> Result<Summary, String> {
+    let asked = ["view", &target.url, "--json", "state,title,headRefName,baseRefName,isDraft,updatedAt,closedAt"];
+    let said = json_of(&pr(git, folder, &asked, None).await?)?;
+    let at = |key: &str| said[key].as_str().and_then(super::watch::millis);
+    Ok(Summary { snapshot: snapshot_of(&said), updated_at: at("updatedAt"), closed_at: at("closedAt") })
 }
 
 /// Whether `expected` names the commit `head`, as T3 Code takes it: the whole of its hash, or seven or more of its

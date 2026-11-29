@@ -1,9 +1,9 @@
 //! GitHub, reached through the user's own `gh`, signed in as he signed it in, which the daemon holds no token for. It
 //! is asked what a Git action needs, the pull request of a branch, the repository's default branch, and to open a
-//! pull request, what the agents' pull request tools in [`pulls`] ask of a pull request, and what a pull request's
-//! watch asks of one, in [`watch`]. Its prompts, its update
-//! checks, and its telemetry are turned off, so that it asks nothing of the user and sends GitHub nothing but what it
-//! is asked.
+//! pull request, what the agents' pull request tools in [`pulls`] ask of a pull request, how each pull request linked
+//! to a thread stands, which [`crate::sync`] asks by itself, and what a pull request's watch asks of one, in
+//! [`watch`]. Its prompts, its update checks, and its telemetry are turned off, so that it asks nothing of the user
+//! and sends GitHub nothing but what it is asked.
 
 pub(crate) mod pulls;
 pub(crate) mod watch;
@@ -233,6 +233,7 @@ pub(crate) async fn open_pull_request(git: &Git, folder: &Path, head: &str) -> R
 pub(crate) struct OfBranch {
     pub(crate) url: String,
     pub(crate) state: PullRequestState,
+    pub(crate) is_draft: bool,
     pub(crate) head: Option<String>,
     pub(crate) base: String,
 }
@@ -240,7 +241,7 @@ pub(crate) struct OfBranch {
 /// The pull request whose head is the branch `head`, as T3 Code takes a branch's: its open one, and else the one
 /// updated last, if it has any.
 pub(crate) async fn branch_pull_request(git: &Git, folder: &Path, head: &str) -> Result<Option<OfBranch>, String> {
-    let mut listed = of_branch(git, folder, head, "all", "url,state,headRefOid,baseRefName,updatedAt").await?;
+    let mut listed = of_branch(git, folder, head, "all", "url,state,isDraft,headRefOid,baseRefName,updatedAt").await?;
     // GitHub writes its times alike, to the second in UTC, so they sort as text.
     listed.sort_by(|left, right| right["updatedAt"].as_str().cmp(&left["updatedAt"].as_str()));
     let chosen = listed.iter().find(|pull| pull["state"] == "OPEN").or(listed.first());
@@ -248,6 +249,7 @@ pub(crate) async fn branch_pull_request(git: &Git, folder: &Path, head: &str) ->
     Ok(chosen.map(|pull| OfBranch {
         url: text(&pull["url"]),
         state: pulls::state_of(&pull["state"]),
+        is_draft: pull["isDraft"] == true,
         head: pull["headRefOid"].as_str().map(str::to_owned),
         base: text(&pull["baseRefName"]),
     }))

@@ -1,5 +1,6 @@
-//! What Null Code's programs may reach, in one place, so that, unasked, they connect to nothing off the machine and
-//! open none of another tool's files:
+//! What Null Code's programs may reach, in one place, so that they connect to nothing off the machine but what the
+//! user set them up to reach, and open none of another tool's files. The check's conversation sets up nothing to
+//! reach, its repository having no remote and its thread no pull request, so here that is nothing at all:
 //!
 //! - a socket they make is of the Unix or the Internet family;
 //! - an address they connect or send to is the daemon's own socket, where it really is;

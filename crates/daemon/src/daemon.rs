@@ -14,6 +14,7 @@ use crate::remembered::{DefaultMode, Remembering, Writing};
 use crate::schedules::Schedules;
 use crate::search::{Found, Searching};
 use crate::store::{Origin, Store, StoredThread, Worktree};
+use crate::sync::Syncing;
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Sent, Thread};
 use crate::tools::Tools;
@@ -280,6 +281,8 @@ pub(crate) struct Daemon {
     linear: Arc<Linear>,
     default_mode: DefaultMode,
     schedules: Schedules,
+    /// What asks for linked pull requests to be read at once, which each thread's moments tell.
+    syncing: Arc<Syncing>,
 }
 
 /// A thread to start, as an agent's launch and a scheduled task's run start one: on `agent`, in `folder` or with
@@ -405,18 +408,26 @@ struct Served {
     checkpoints: Checkpoints,
 }
 
+/// What is the daemon's own of all that a thread is served with: where its threads are kept, what is told of their
+/// changes, the `git` it runs for their folders, and what is asked to read their pull requests.
+struct Serving<'a> {
+    store: &'a Store,
+    list: &'a Listing,
+    git: &'a Git,
+    syncing: &'a Arc<Syncing>,
+}
+
 impl Served {
-    /// The thread `stored` in `store`, answered by `agent`, as the daemon serves it, whether it has just made it or
-    /// found it on starting, telling `list` of its changes, run under `account`, its agent's.
+    /// The thread `stored`, answered by `agent`, as the daemon serves it with `serving`, whether it has just made it
+    /// or found it on starting, run under `account`, its agent's.
     fn taken_up(
         mut stored: StoredThread,
         agent: Box<dyn Agent>,
         chooses: bool,
-        store: &Store,
-        list: &Listing,
         account: Account,
-        git: &Git,
+        serving: Serving<'_>,
     ) -> Self {
+        let Serving { store, list, git, syncing } = serving;
         // A thread whose file holds no choice runs on the defaults, if its agent takes one.
         let held = stored.thread.selection.take();
         stored.thread.selection = chooses.then(|| held.unwrap_or_default());
@@ -430,6 +441,7 @@ impl Served {
             account,
             Some(checkpoints.clone()),
         ));
+        crate::sync::follow(&thread, syncing);
         Self { head: Heads::follow(&thread, git.clone()), thread, origin, terminal: None, checkpoints }
     }
 }
@@ -449,6 +461,7 @@ impl Daemon {
             tokio::spawn(tell_commands(agent, commander, changed, list.downgrade()));
         }
         let schedules = Schedules::open(store.schedules().to_owned())?;
+        let syncing = Arc::default();
         let mut stored = Vec::new();
         store.load_threads(|loaded| {
             let loaded = match loaded {
@@ -476,7 +489,8 @@ impl Daemon {
             let chooses = agents.chooses(&stored.thread.agent);
             let account = limits.of(&stored.thread.agent, agent.as_ref(), agents.launching(&stored.thread.agent));
             let id = stored.thread.id;
-            threads.insert(id, Served::taken_up(stored, agent, chooses, &store, &list, account, &git));
+            let serving = Serving { store: &store, list: &list, git: &git, syncing: &syncing };
+            threads.insert(id, Served::taken_up(stored, agent, chooses, account, serving));
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &Served| served.thread.clone()).collect();
         let machines = Arc::new(Machines::new(store.machines().to_owned()));
@@ -503,6 +517,7 @@ impl Daemon {
             accounts,
             models,
             schedules,
+            syncing,
         })
     }
 
@@ -605,7 +620,7 @@ impl Daemon {
         let mut starting = self.starting();
         let mut threads = self.lock();
         let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = Served::taken_up(stored, agent, chooses, &self.store, &self.list, account, &self.git);
+        let served = Served::taken_up(stored, agent, chooses, account, self.serving());
         served.head.read();
         let thread = served.thread.clone();
         if let Some((worktree, branch, project)) = renaming {
@@ -684,7 +699,7 @@ impl Daemon {
         };
         let mut threads = self.lock();
         let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = Served::taken_up(stored, agent, chooses, &self.store, &self.list, account, &self.git);
+        let served = Served::taken_up(stored, agent, chooses, account, self.serving());
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
@@ -877,20 +892,31 @@ impl Daemon {
         async move { thread?.rewind(message, files).await }
     }
 
-    /// What reads where the folder of the thread `id` stands for its Git actions, as [`crate::git_actions::status`]
-    /// reads it, if there is such a thread. The error says, for the user, why Git cannot say.
-    pub(crate) fn git_status(
+    /// What tells `tell` where the folder of the thread `id` stands for its Git actions, as
+    /// [`crate::git_actions::tell_status`] tells it, if there is such a thread. Each error told says, for the user,
+    /// why Git cannot say.
+    pub(crate) fn git_status<F: Future<Output = ()> + Send + 'static>(
         &self,
         id: ThreadId,
-    ) -> Option<impl Future<Output = Result<GitStatus, String>> + Send + 'static> {
+        tell: impl Fn(Result<GitStatus, String>) -> F + Send + Sync + 'static,
+    ) -> Option<impl Future<Output = ()> + Send + 'static> {
         let folder = self.lock().get(&id)?.thread.folder();
-        let git = self.git.clone();
-        Some(async move { crate::git_actions::status(&git, Path::new(&folder)).await })
+        let (git, syncing) = (self.git.clone(), self.syncing.clone());
+        Some(async move { crate::git_actions::tell_status(&git, Path::new(&folder), &syncing, tell).await })
     }
 
     /// The `git` the daemon runs, which runs the user's own programs for a thread too, as `gh`.
     pub(crate) fn git(&self) -> &Git {
         &self.git
+    }
+
+    /// What asks for linked pull requests to be read at once.
+    pub(crate) fn syncing(&self) -> &Syncing {
+        &self.syncing
+    }
+
+    fn serving(&self) -> Serving<'_> {
+        Serving { store: &self.store, list: &self.list, git: &self.git, syncing: &self.syncing }
     }
 
     /// Who writes the text Null Code has written for the user, as the user chose.

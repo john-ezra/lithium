@@ -404,19 +404,23 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     ClientMessage::GitStatus { thread: id, request } => {
-                        let Some(status) = daemon.git_status(id) else {
+                        let outbox = outbox.clone();
+                        let tell = move |status| {
+                            let outbox = outbox.clone();
+                            async move {
+                                let answer = match status {
+                                    Ok(status) => DaemonMessage::GitStatus { thread: id, request, status },
+                                    Err(reason) => DaemonMessage::NoGitStatus { thread: id, request, reason },
+                                };
+                                let _ = outbox.send(answer).await;
+                            }
+                        };
+                        let Some(telling) = daemon.git_status(id, tell) else {
                             let reason = no_such_thread(id);
                             writer.send(&DaemonMessage::NoGitStatus { thread: id, request, reason }).await?;
                             continue;
                         };
-                        let outbox = outbox.clone();
-                        reading.spawn(async move {
-                            let answer = match status.await {
-                                Ok(status) => DaemonMessage::GitStatus { thread: id, request, status },
-                                Err(reason) => DaemonMessage::NoGitStatus { thread: id, request, reason },
-                            };
-                            let _ = outbox.send(answer).await;
-                        });
+                        reading.spawn(telling);
                         continue;
                     }
                     ClientMessage::GitAct { thread: id, request, act } => {

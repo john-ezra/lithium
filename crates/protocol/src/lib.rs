@@ -36,11 +36,13 @@
 //! [`DaemonMessage::Found`].
 //!
 //! A [`ClientMessage::GitStatus`] asks where a thread's folder stands for its Git actions, as a [`GitStatus`] read from
-//! what the repository holds, which no remote is asked for, answered with a [`DaemonMessage::GitStatus`] or a
-//! [`DaemonMessage::NoGitStatus`]. A [`ClientMessage::GitAct`] runs one of those actions, a commit, a push, a pull
-//! request, the three in turn, or a pull, which runs to its end whether or not the client stays: the daemon tells the
-//! client each step as it begins with a [`DaemonMessage::GitProgress`], and its end with a [`DaemonMessage::GitActed`]
-//! or a [`DaemonMessage::GitFailed`]. Each names the request it answers.
+//! what the repository holds, answered at once with a [`DaemonMessage::GitStatus`] or a [`DaemonMessage::NoGitStatus`].
+//! The asking has the daemon fetch the branch's upstream from its remote, unless it lately did, which no answer waits
+//! for: where the fetch ends soon and leaves the folder standing otherwise, the daemon answers the same request once
+//! more. A [`ClientMessage::GitAct`] runs one of those actions, a commit, a push, a pull request, the three in turn, or
+//! a pull, which runs to its end whether or not the client stays: the daemon tells the client each step as it begins
+//! with a [`DaemonMessage::GitProgress`], and its end with a [`DaemonMessage::GitActed`] or a
+//! [`DaemonMessage::GitFailed`]. Each names the request it answers.
 //!
 //! A thread also says what its agent runs on, its [`Settings`], as the agent's provider says, which the thread keeps,
 //! and the user's [`Limits`] on the provider's account, as the provider last said during a turn, which the daemon
@@ -192,7 +194,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 51;
+pub const PROTOCOL_VERSION: u32 = 52;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,9 +361,11 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<ItemId>,
     },
-    /// Asks where the folder of `thread` stands in Git for its Git actions, which the daemon reads now, without asking
-    /// any remote, and answers with a [`DaemonMessage::GitStatus`] or a [`DaemonMessage::NoGitStatus`] naming
-    /// `request`, which may come after the answers to what was sent after it.
+    /// Asks where the folder of `thread` stands in Git for its Git actions, which the daemon reads now, from what the
+    /// repository holds, and answers with a [`DaemonMessage::GitStatus`] or a [`DaemonMessage::NoGitStatus`] naming
+    /// `request`, which may come after the answers to what was sent after it. It answers once more, naming the same
+    /// `request`, where a fetch of the branch's upstream that the asking started, or found under way, ends within
+    /// seconds and leaves the folder standing otherwise.
     GitStatus { thread: ThreadId, request: u64 },
     /// Carries out `act` in the folder of `thread`, as the user asked: the daemon says each step as it begins with a
     /// [`DaemonMessage::GitProgress`], and what it came to with a [`DaemonMessage::GitActed`] or a
@@ -697,7 +701,8 @@ pub enum DaemonMessage {
         request: u64,
         reason: String,
     },
-    /// Where the folder of `thread` stands in Git, as the [`ClientMessage::GitStatus`] numbered `request` asked.
+    /// Where the folder of `thread` stands in Git, as the [`ClientMessage::GitStatus`] numbered `request` asked, which
+    /// a second such answer to the same request replaces.
     GitStatus {
         thread: ThreadId,
         request: u64,
@@ -1426,7 +1431,8 @@ pub struct PullRequestLink {
     pub number: u64,
     pub url: String,
     pub source: LinkSource,
-    /// How it stood when the daemon last read it, which it does as it watches it; none before.
+    /// How it stood when the daemon last read it, which it does by itself while a thread that is not archived links
+    /// it; none before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<PullRequestSnapshot>,
     /// Its watch, which wakes the thread's agent as it changes on GitHub, as it stands or as it last stood, which a

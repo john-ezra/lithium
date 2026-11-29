@@ -9,6 +9,7 @@ use crate::git::Git;
 use crate::git::actions::{DEFAULT_BRANCHES, Pushed, Scratch};
 use crate::github::{self, pulls};
 use crate::head::Heads;
+use crate::sync::Syncing;
 use crate::thread::Thread;
 use crate::writer::{Asked, Writer};
 use nullcode_protocol::{
@@ -56,12 +57,35 @@ pub(crate) async fn act(acting: Acting, act: GitAct, progress: impl Fn(&str)) ->
     done
 }
 
+/// Tells `tell` where `folder` stands for its Git actions, as [`status`] reads it, at once, from what the repository
+/// holds; and, as T3 Code's status keeps a branch's upstream current, has the upstream fetched meanwhile, as
+/// [`Git::refresh_upstream`] does, and tells once more where a fetch that ends soon leaves the folder standing
+/// otherwise. So no read waits on a remote, and none fails for one.
+pub(crate) async fn tell_status<F: Future<Output = ()>>(
+    git: &Git,
+    folder: &Path,
+    syncing: &Syncing,
+    tell: impl Fn(Result<GitStatus, String>) -> F,
+) {
+    let refreshing = git.refresh_upstream(folder).await;
+    let first = status(git, folder, syncing).await;
+    tell(first.clone()).await;
+    let Some(refreshing) = refreshing else { return };
+    if refreshing.landed().await {
+        let after = status(git, folder, syncing).await;
+        if after != first {
+            tell(after).await;
+        }
+    }
+}
+
 /// Where `folder` stands for its Git actions, as [`Git::action_status`] reads it, with how its branch's pull request
 /// stands, as T3 Code reads that of GitHub: none for a branch the primary remote does not have, and only an open one
 /// for the default branch. A branch whose commit is the head of a pull request merged into the default branch counts
-/// nothing ahead of it, as a squash or a rebase merge never makes the commit part of the default branch. The error
-/// says, for the user, why Git cannot say where the folder stands; GitHub not saying leaves the pull request unknown.
-pub(crate) async fn status(git: &Git, folder: &Path) -> Result<GitStatus, String> {
+/// nothing ahead of it, as a squash or a rebase merge never makes the commit part of the default branch. `syncing`
+/// is told how the lookup found the pull request, which the threads that link it then learn. The error says, for the
+/// user, why Git cannot say where the folder stands; GitHub not saying leaves the pull request unknown.
+async fn status(git: &Git, folder: &Path, syncing: &Syncing) -> Result<GitStatus, String> {
     let mut status = git.action_status(folder).await?;
     let (Some(branch), Some(remote)) = (status.branch.clone(), git.primary_remote(folder).await) else {
         return Ok(status);
@@ -70,6 +94,7 @@ pub(crate) async fn status(git: &Git, folder: &Path) -> Result<GitStatus, String
         return Ok(status);
     }
     let Ok(Some(found)) = github::branch_pull_request(git, folder, &branch).await else { return Ok(status) };
+    syncing.looked_up(&found.url, found.state, found.is_draft);
     if status.default_branch && found.state != PullRequestState::Open {
         return Ok(status);
     }
@@ -289,18 +314,19 @@ impl Action<'_> {
         given: Option<Given<'_>>,
     ) -> Result<Opened, String> {
         let opened = self.find_or_open(progress, given).await?;
-        if let Some(link) = opened.url.as_deref().and_then(|url| link_to(url, LinkSource::Created)) {
-            let (host, repository, number) = (link.host.clone(), link.repository.clone(), link.number);
-            let target = github::Target::parse(&link.url);
+        if let Some(mut link) = opened.url.as_deref().and_then(|url| link_to(url, LinkSource::Created)) {
+            // The link reads as GitHub has the pull request from the start; one a failed read leaves unread is read
+            // as any link made unread is.
+            if let Some(target) = github::Target::parse(&link.url) {
+                let read = pulls::head_and_snapshot(self.git, self.folder, &target).await;
+                link.snapshot = read.ok().map(|(_, snapshot)| snapshot);
+            }
+            let (host, repository, number, read) =
+                (link.host.clone(), link.repository.clone(), link.number, link.snapshot.clone());
             // The pull request is open whatever the thread's file can take, so a link the daemon could not keep loses
             // only the link.
-            let _ = self.thread.link_pull_request(link);
-            // The link reads as GitHub has the pull request, as T3 Code reads a link once it is made; a failed read
-            // leaves it unread.
-            if let Some(target) = target
-                && let Ok((_, snapshot)) = pulls::head_and_snapshot(self.git, self.folder, &target).await
-            {
-                self.thread.pull_request_read(&host, &repository, number, &snapshot);
+            if let (Ok(true), Some(read)) = (self.thread.link_pull_request(link), read) {
+                self.thread.pull_request_read(&host, &repository, number, &read);
             }
         }
         Ok(opened)

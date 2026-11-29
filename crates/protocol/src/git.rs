@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 
 /// Where the folder of a thread stands in Git, as its Git actions need it: what a commit would hold, and how its
 /// branch stands against its upstream and against the repository's default branch, read from what the repository
-/// holds now, without asking any remote; and how the branch's pull request stands, as GitHub has it.
+/// holds now, which a fetch of the upstream the daemon makes by itself keeps current; and how the branch's pull
+/// request stands, as GitHub has it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitStatus {
     /// The branch the folder is on, or `None` off every branch.

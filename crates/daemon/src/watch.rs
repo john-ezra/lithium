@@ -582,7 +582,18 @@ fn unanswered(closing: &[ItemId], answered: &[ItemId]) -> bool {
 /// Whether `call`, a command line the agent ran, ran the user's `gh` to merge or close the pull request `number`,
 /// naming it or naming none, as on the thread's own branch, as T3 Code reads such a command.
 fn closes(call: &str, number: u64) -> bool {
-    call.split(['\n', ';', '&', '|']).any(|command| {
+    closings(call).any(|named| named.is_none_or(|named| named == number))
+}
+
+/// Whether `call`, a command line the agent ran, ran the user's `gh` to merge or close a pull request, whichever.
+pub(crate) fn closes_any(call: &str) -> bool {
+    closings(call).next().is_some()
+}
+
+/// For each command of `call` that runs the user's `gh` to merge or close a pull request, the one it names, if it
+/// names one.
+fn closings(call: &str) -> impl Iterator<Item = Option<u64>> {
+    call.split(['\n', ';', '&', '|']).filter_map(|command| {
         // Found among the words between spaces, so that a command a shell is handed whole, as in
         // `zsh -lc "gh pr merge 7"`, is found too.
         let gh = |word: &str| word == "gh" || word.ends_with("/gh");
@@ -601,7 +612,7 @@ fn closes(call: &str, number: u64) -> bool {
             .into_iter()
             .take_while(|word| !comment(word))
             .find_map(|(_, word)| named_number(word));
-        found && named.is_none_or(|named| named == number)
+        found.then_some(named)
     })
 }
 
@@ -650,7 +661,7 @@ pub(crate) fn now() -> u64 {
 }
 
 /// The pull request a link names.
-fn target_of(link: &PullRequestLink) -> Option<Target> {
+pub(crate) fn target_of(link: &PullRequestLink) -> Option<Target> {
     Target::of(&link.host, &link.repository, link.number)
 }
 

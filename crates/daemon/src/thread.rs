@@ -353,15 +353,15 @@ impl Thread {
         let items = &state.thread.items;
         let from = since.and_then(|since| items.iter().position(|item| item.id == since)).map_or(0, |at| at + 1);
         let completed = |item: &&Item| item.kind == ItemKind::ToolCall && item.state == ItemState::Complete;
-        let command = |item: &Item| match &item.input {
-            Some(Input::Command { command: Attachment::Inline { text, .. } }) => Some(text.clone()),
-            Some(Input::Command { command: Attachment::Stored { preview: Some(opening), .. } }) => {
-                Some(opening.clone())
-            }
-            Some(Input::Command { .. }) | None => Some(item.text.clone()),
-            Some(Input::Edit { .. } | Input::Tool { .. }) => None,
-        };
-        items[from..].iter().filter(completed).filter_map(|item| Some((item.id, command(item)?))).collect()
+        items[from..].iter().filter(completed).filter_map(|item| Some((item.id, command_of(item)?))).collect()
+    }
+
+    /// The command line the agent ran in a shell by the tool call `item`, as [`Self::commands_since`] gives one, if
+    /// `item` is such a call.
+    pub(crate) fn command(&self, item: ItemId) -> Option<String> {
+        let state = self.record.lock();
+        let call = state.thread.items.iter().rev().find(|held| held.id == item)?;
+        (call.kind == ItemKind::ToolCall).then(|| command_of(call))?
     }
 
     /// Begins `watch`, of the pull request `link` names, read as `snapshot` if it was read, linking it first unless it
@@ -947,6 +947,17 @@ fn is_command(text: &str) -> bool {
     let rest = text.trim().strip_prefix('/').unwrap_or_default();
     let name = rest.split(char::is_whitespace).next().unwrap_or_default();
     !name.is_empty() && name.chars().all(|character| character.is_ascii_alphanumeric() || "_:-".contains(character))
+}
+
+/// The command line the tool call `item` ran in a shell, if it ran one: whole where it is kept in the conversation,
+/// and else its opening, or the call's line for a call kept before calls' inputs were.
+fn command_of(item: &Item) -> Option<String> {
+    match &item.input {
+        Some(Input::Command { command: Attachment::Inline { text, .. } }) => Some(text.clone()),
+        Some(Input::Command { command: Attachment::Stored { preview: Some(opening), .. } }) => Some(opening.clone()),
+        Some(Input::Command { .. }) | None => Some(item.text.clone()),
+        Some(Input::Edit { .. } | Input::Tool { .. }) => None,
+    }
 }
 
 /// What recording a delegated task came to.

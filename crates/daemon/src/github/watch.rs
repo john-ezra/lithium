@@ -219,7 +219,7 @@ impl Validators {
 
 /// The milliseconds since the Unix epoch of the time `iso`, as GitHub writes one, `2026-11-28T09:30:00Z`, to the
 /// second or finer, in UTC.
-fn millis(iso: &str) -> Option<u64> {
+pub(super) fn millis(iso: &str) -> Option<u64> {
     let (date, time) = iso.trim().strip_suffix('Z')?.split_once('T')?;
     let mut date = date.splitn(3, '-').map(|part| part.parse::<i64>().ok());
     let (year, month, day) = (date.next()??, date.next()??, date.next()??);
