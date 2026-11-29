@@ -4130,43 +4130,51 @@ impl Screen {
         KeysFrom { heading, hints, ran }
     }
 
-    /// What the keys view lists, each command by the key that runs it as the keys are bound now: first the keys that
-    /// work where it was opened, in the order its keys line names them, then the commands that run there besides, and
-    /// then the rest of the table under where each works, as T3 Code lists its keybindings in groups.
+    /// What the keys view lists, each command by every key that runs it as the keys are bound now, a row for each as
+    /// T3 Code has a row for each binding, the key its keys line names first: first the keys that work where it was
+    /// opened, in the order its keys line names them, then the commands that run there besides, and then the rest of
+    /// the table under where each works, as T3 Code lists its keybindings in groups.
     fn keys_listed(&self) -> Vec<search::Section> {
         let Some(from) = &self.keys_from else { return Vec::new() };
         let bindings = self.keys.borrow();
         let ran = |command: Command| from.ran.iter().any(|(ran, _)| *ran == command);
         let listed = |command: Command, here: bool| {
             let entry = keys::entry_of(command);
-            // Where it does not run now, the key is the one bound to it, whatever else that key runs meanwhile.
-            let bound = if here { bindings.bound(command, ran) } else { bindings.bound(command, |_| false) };
+            // Where it does not run now, its keys are those bound to it, whatever else they run meanwhile.
+            let bounds = if here { bindings.bounds(command, ran) } else { bindings.bounds(command, |_| false) };
             let title = from.ran.iter().find(|(ran, _)| *ran == command).map_or(entry.title, |(_, title)| title);
-            let when = bound.as_ref().and_then(|bound| bound.when.as_ref()).map(|when| format!("when {when}"));
-            let place = here.then(|| place_word(entry.place).to_owned()).into_iter().chain(when);
-            search::Listed {
-                does: title.to_owned(),
-                key: bound.map(|bound| bound.key),
-                place: place.collect::<Vec<_>>().join(", "),
-                words: [entry.hint, entry.name].into_iter().chain(entry.keywords.iter().copied()).collect(),
+            let row = move |bound: Option<keys::Bound>| {
+                let (key, when) = bound.map(|bound| (bound.key, bound.when)).unzip();
+                let when = when.flatten().map(|when| format!("when {when}"));
+                let place = here.then(|| place_word(entry.place).to_owned()).into_iter().chain(when);
+                search::Listed {
+                    does: title.to_owned(),
+                    key,
+                    place: place.collect::<Vec<_>>().join(", "),
+                    words: [entry.hint, entry.name].into_iter().chain(entry.keywords.iter().copied()).collect(),
+                }
+            };
+            match bounds.is_empty() {
+                true => vec![row(None)],
+                false => bounds.into_iter().map(|bound| row(Some(bound))).collect(),
             }
         };
-        let named = from.hints.iter().map(|hint| match hint.command {
+        let named = from.hints.iter().flat_map(|hint| match hint.command {
             Some(command) => listed(command, true),
-            None => search::Listed {
+            None => vec![search::Listed {
                 does: capitalized(hint.does),
                 key: Some(hint.key.to_string()),
                 place: String::new(),
                 words: Vec::new(),
-            },
+            }],
         });
         let hinted = |command: Command| from.hints.iter().any(|hint| hint.command == Some(command));
         let others =
-            from.ran.iter().filter(|(command, _)| !hinted(*command)).map(|(command, _)| listed(*command, true));
+            from.ran.iter().filter(|(command, _)| !hinted(*command)).flat_map(|(command, _)| listed(*command, true));
         let mut sections = vec![(from.heading, named.chain(others).collect())];
         for (place, heading) in PLACES {
             let rest = keys::COMMANDS.iter().filter(|entry| entry.place == place && !ran(entry.command));
-            sections.push((heading, rest.map(|entry| listed(entry.command, false)).collect()));
+            sections.push((heading, rest.flat_map(|entry| listed(entry.command, false)).collect()));
         }
         sections
     }

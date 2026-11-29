@@ -298,13 +298,14 @@ impl Keys {
         if bound { Pressed::Idle } else { Pressed::Unbound }
     }
 
-    /// The key that runs `command`, as the keys lines, the palette, and the keys view name it, if one does, where
-    /// `works` says which commands work now: the last bound to it that no later binding of a command that works
-    /// takes, as T3 Code names a command's shortcut. A binding whose `when` is `false` binds nothing, as T3 Code
-    /// shows one unassigned.
-    pub fn bound(&self, command: Command, works: impl Fn(Command) -> bool) -> Option<Bound> {
+    /// Every key that runs `command`, where `works` says which commands work now, the one the keys lines and the
+    /// palette name first: each bound to it that no later binding of a command that works takes, the last bound
+    /// first, as T3 Code names a command's shortcut by its last. A binding whose `when` is `false` binds nothing, as
+    /// T3 Code shows one unassigned.
+    pub fn bounds(&self, command: Command, works: impl Fn(Command) -> bool) -> Vec<Bound> {
         let place = entry_of(command).place;
         let mut taken: Vec<Shortcut> = Vec::new();
+        let mut bounds = Vec::new();
         for binding in self.bindings.iter().rev() {
             let other = entry_of(binding.command).place;
             let shares = other.holds(place) || place.holds(other);
@@ -316,10 +317,16 @@ impl Keys {
             taken.push(binding.shortcut);
             if binding.command == command {
                 let when = binding.when.as_ref().map(|(_, written)| written.clone());
-                return Some(Bound { key: shown(binding.shortcut), when });
+                bounds.push(Bound { key: shown(binding.shortcut), when });
             }
         }
-        None
+        bounds
+    }
+
+    /// The key that runs `command`, as the keys lines and the palette name it, if one does: the first of
+    /// [`Keys::bounds`].
+    pub fn bound(&self, command: Command, works: impl Fn(Command) -> bool) -> Option<Bound> {
+        self.bounds(command, works).into_iter().next()
     }
 
     /// The key of [`Keys::bound`] alone.
