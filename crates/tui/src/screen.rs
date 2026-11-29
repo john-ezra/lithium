@@ -1474,7 +1474,7 @@ impl Screen {
         }
         match command {
             Command::Palette => !matches!(self.over, Some(Over::Terminal | Over::Search)),
-            Command::Threads => !self.starting(),
+            Command::Threads | Command::AddProject => !self.starting(),
             Command::Accounts => true,
             Command::Kept => !self.kept.is_empty(),
             Command::Changes | Command::Terminal => views,
@@ -1514,6 +1514,11 @@ impl Screen {
         match command {
             Command::Palette => self.show_search(app),
             Command::Threads => self.show_list(app),
+            // The list's own, which the palette runs from a page: the list shows, and runs it.
+            Command::AddProject => {
+                self.show_list(app);
+                self.run(app, command);
+            }
             Command::Accounts => self.cover(app, Over::Accounts),
             Command::Kept => self.take_kept(app),
             Command::Changes => {
@@ -3928,12 +3933,11 @@ impl Screen {
         let place = self.place();
         let works = |command| self.works(app, command);
         let bindings = self.keys.borrow();
-        let offered =
-            keys::COMMANDS.iter().filter(|entry| entry.listed && entry.place.holds(place) && works(entry.command));
+        let offered = keys::COMMANDS.iter().filter(|entry| entry.offered(place) && works(entry.command));
         let offered = offered.map(|entry| search::Offered {
             command: entry.command,
             title: self.command_title(app, entry.command),
-            key: bindings.key_of(entry.command, works),
+            key: bindings.key_of(entry.command, works).filter(|_| entry.place.holds(place)),
         });
         offered.collect()
     }

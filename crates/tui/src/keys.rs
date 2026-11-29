@@ -103,6 +103,16 @@ pub struct Entry {
     /// Whether the palette lists it, as T3 Code's lists neither itself, nor its thread jumps, nor the composer's ways
     /// to send.
     pub listed: bool,
+    /// Whether the palette offers it over a page too, where its key is text and runs nothing, as T3 Code's offers it
+    /// wherever it is opened: the screen shows the list to run it there.
+    pub from_page: bool,
+}
+
+impl Entry {
+    /// Whether the palette offers the command where the screen's keys act in `place`.
+    pub fn offered(&self, place: Place) -> bool {
+        self.listed && (self.place.holds(place) || (self.from_page && place == Place::Page))
+    }
 }
 
 const fn entry(
@@ -114,7 +124,7 @@ const fn entry(
     title: &'static str,
     keywords: &'static [&'static str],
 ) -> Entry {
-    Entry { command, name, title, keywords, hint, keys, place, yields: false, listed: true }
+    Entry { command, name, title, keywords, hint, keys, place, yields: false, listed: true, from_page: false }
 }
 
 const fn yielding(entry: Entry) -> Entry {
@@ -123,6 +133,10 @@ const fn yielding(entry: Entry) -> Entry {
 
 const fn unlisted(entry: Entry) -> Entry {
     Entry { listed: false, ..entry }
+}
+
+const fn from_page(entry: Entry) -> Entry {
+    Entry { from_page: true, ..entry }
 }
 
 /// Every command, in the order the palette lists them: its variant, its name, which T3 Code's own is wherever it has
@@ -172,7 +186,7 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::Archive, "thread.archive", &["e"], Place::List, "archive", "Archive thread", &["archive"]),
     entry(Command::Unread, "thread.markUnread", &["u"], Place::List, "mark unread", "Mark unread", &["unread"]),
     entry(Command::Unarchive, "thread.unarchive", &["u"], Place::List, "unarchive", "Unarchive thread", &["unarchive", "restore"]),
-    entry(Command::AddProject, "project.add", &["a"], Place::List, "add project", "Add project", &["add project", "folder", "directory", "browse"]),
+    from_page(entry(Command::AddProject, "project.add", &["a"], Place::List, "add project", "Add project", &["add project", "folder", "directory", "browse"])),
     entry(Command::Notify, "notifications.cycle", &["b"], Place::List, "notify", "Change thread notifications", &["notifications", "notify", "sound"]),
     entry(Command::Archived, "sidebar.archived", &["v"], Place::List, "archived", "Show archived threads", &["archived", "archive"]),
     entry(Command::Schedules, "schedules.open", &["t"], Place::List, "scheduled tasks", "Open scheduled tasks", &["schedule", "scheduled", "tasks", "workflows"]),
