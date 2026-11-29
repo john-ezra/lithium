@@ -74,10 +74,16 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
                 name = printable_line(&name),
             ))
         }
-        (MachinesRequest::Pair { name, address, .. }, MachinesAnswer::Done) => {
-            Ok(format!("Paired: this machine reaches {} at {address}.", printable_line(&name)))
-        }
-        (MachinesRequest::Forget { name, .. }, MachinesAnswer::Done) => {
+        // An interface asks which machines its daemon reaches once, as it starts.
+        (MachinesRequest::Pair { name, address, .. }, MachinesAnswer::Done) => Ok(format!(
+            "Paired: this machine reaches {} at {address}. An interface already open shows it once it is started again.",
+            printable_line(&name)
+        )),
+        (MachinesRequest::Forget { name, side: Side::Reaches }, MachinesAnswer::Done) => Ok(format!(
+            "Forgot {}. An interface already open shows it until it is started again.",
+            printable_line(&name)
+        )),
+        (MachinesRequest::Forget { name, side: Side::Allowed }, MachinesAnswer::Done) => {
             Ok(format!("Forgot {}.", printable_line(&name)))
         }
         (MachinesRequest::List, MachinesAnswer::Machines { reaches, allowed }) => {
