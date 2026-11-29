@@ -159,7 +159,7 @@ pub fn build(
         Box::new(move || now())
     });
     let rewind = Rewind::new(app);
-    let search = Search::new(app);
+    let search = Search::new(app, home.clone());
     let issues = Issues::new(app);
     let schedules = Schedules::new(app);
     let writer = WriterPage::new(app);
@@ -2140,10 +2140,7 @@ impl Screen {
                     self.rewind.show(app, conversation.borrow().thread());
                 }
             }
-            Over::Search => {
-                self.search.show(self.shown_id().map(|shown| shown.id));
-                self.draw_over(app);
-            }
+            Over::Search => self.draw_over(app),
             Over::Accounts => {
                 self.accounts_on = self.on;
                 let accounts = self.offered(self.on).map(|offered| offered.accounts.clone()).unwrap_or_default();
@@ -3696,6 +3693,8 @@ impl Screen {
     /// Shows the search in place of the page or of the view that shows there, which escape goes back to. A view stays
     /// as it is under the search, as T3 Code's palette leaves what it covers in place.
     fn show_search(&mut self, app: &App) {
+        let offered = self.palette_commands(app);
+        self.search.show(self.shown_id().map(|shown| shown.id), offered);
         let focused = app.focused();
         if let Some(over) = self.over.take() {
             self.view_of(over).visible(false);
@@ -3722,30 +3721,78 @@ impl Screen {
         }
     }
 
-    /// Acts on `key` while the search shows, and says whether it did: a key it does not take is typed.
+    /// The commands the palette offers where it is opened: each it lists that works there, named for what it would do
+    /// there now, with the key that runs it there.
+    fn palette_commands(&self, app: &App) -> Vec<search::Offered> {
+        let place = self.place();
+        let works = |command| self.works(app, command);
+        let bindings = self.keys.borrow();
+        let offered =
+            keys::COMMANDS.iter().filter(|entry| entry.listed && entry.place.holds(place) && works(entry.command));
+        let offered = offered.map(|entry| search::Offered {
+            command: entry.command,
+            title: self.command_title(app, entry.command),
+            key: bindings.key_of(entry.command, works),
+        });
+        offered.collect()
+    }
+
+    /// What the palette calls `command` where the screen's keys act now, which names what it would do.
+    fn command_title(&self, app: &App, command: Command) -> &'static str {
+        match command {
+            _ if self.place() == Place::List => self.list.title(app, command),
+            Command::Worktree if self.choice.is_on() => "Start without a worktree",
+            command => keys::entry_of(command).title,
+        }
+    }
+
+    /// Hides the palette, giving back what it showed in place of as it was, or else the page.
+    fn leave_search(&mut self, app: &App) {
+        let Some((over, focused)) = self.searched_from.take() else { return self.reveal(app) };
+        self.hide(Over::Search);
+        self.over = Some(over);
+        self.view_of(over).visible(true);
+        match over {
+            Over::Rewind => self.rewind.shown_again(),
+            Over::List => self.list.shown_again(),
+            Over::Schedules => self.schedules.shown_again(app),
+            _ => {}
+        }
+        if let Some(focused) = focused {
+            app.focus(&focused);
+        }
+        self.draw_over(app);
+    }
+
+    /// Acts on `key` while the palette shows, and says whether it did: a key it does not take is typed.
     fn search_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         let Some(chosen) = self.search.key(key, &self.list.on(self.on), back) else { return false };
         match chosen {
-            Some(search::Chosen::Back) => match self.searched_from.take() {
-                Some((over, focused)) => {
-                    self.hide(Over::Search);
-                    self.over = Some(over);
-                    self.view_of(over).visible(true);
-                    match over {
-                        Over::Rewind => self.rewind.shown_again(),
-                        Over::List => self.list.shown_again(),
-                        Over::Schedules => self.schedules.shown_again(app),
-                        _ => {}
-                    }
-                    if let Some(focused) = focused {
-                        app.focus(&focused);
-                    }
-                    self.draw_over(app);
+            Some(search::Chosen::Back) => self.leave_search(app),
+            // A command runs where the palette was opened: in the list, or else on the page.
+            Some(search::Chosen::Run(command)) => {
+                self.leave_search(app);
+                if self.over.is_some_and(|over| over != Over::List) {
+                    self.reveal(app);
                 }
-                None => self.reveal(app),
-            },
+                if self.works(app, command) {
+                    self.run(app, command);
+                }
+            }
             // As ctrl+t does, the new thread being started, which holds its first message, keeps the page.
-            Some(search::Chosen::Open(_) | search::Chosen::Find { .. }) if self.starting() => self.draw_over(app),
+            Some(search::Chosen::Open(_) | search::Chosen::Find { .. } | search::Chosen::NewIn(_))
+                if self.starting() =>
+            {
+                self.draw_over(app)
+            }
+            Some(search::Chosen::NewIn(project)) => {
+                let Some(folder) = self.list.on(self.on).project(project).map(|project| project.folder.clone()) else {
+                    return true;
+                };
+                let (_, agent, _) = self.here();
+                let new = self.new_from_here(self.on, agent, folder);
+                self.show_page(app, self.on, Shown::New(new));
+            }
             Some(search::Chosen::Open(id)) => {
                 self.find_after = None;
                 self.open(app, At::new(self.on, id));

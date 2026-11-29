@@ -156,6 +156,7 @@ mod linear;
 mod local;
 mod log;
 pub mod machines;
+pub mod matching;
 pub mod runs;
 mod schedule;
 mod search;

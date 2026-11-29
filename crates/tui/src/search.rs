@@ -1,13 +1,20 @@
-//! The search of the daemon's threads, which ctrl+k shows in place of whatever shows, as T3 Code's command palette
-//! searches its threads: what is typed is sent to the daemon once typing pauses, and the threads it finds show as it
-//! ranks them, those whose title, branch, or project matched under "Threads", the thread shown last among them, and
-//! then those whose messages matched under "In messages", each with the message where it matched. With nothing typed
-//! the threads started last show, as "Recent Threads", but the thread shown. Enter opens the thread chosen, at its
-//! match where a message matched, which find then looks for.
+//! The command palette, which ctrl+k shows in place of whatever shows, as T3 Code's does. With nothing typed it lists
+//! under "Actions" every command that works where it was opened, with its key, and then, as "Recent Threads", the
+//! threads started last but the thread shown. What is typed matches the commands and the projects here, and is sent
+//! to the daemon once typing pauses, which finds the threads whose title, branch, or project match and those whose
+//! messages do. The groups rank as T3 Code ranks them: each by the best match in it, "Actions", "Threads", and
+//! "Projects" in that order where they match alike, the others cut to their best few beside threads that match, the
+//! thread shown last among the threads, and "In messages" last of all, each with the message where it matched. Typed
+//! after `>`, only the commands are matched. Enter runs the command chosen, starts a thread in the project chosen, or
+//! opens the thread chosen, at its match where a message matched, which find then looks for.
 
-use crate::fit::{columns, cut_end, fitted, one_line};
+use crate::fit::{columns, cut_end, fitted, folder_as_shown, one_line};
+use crate::keys::{Command, entry_of};
 use crate::list::{OnMachine, branch_shown};
-use nullcode_protocol::{ClientMessage, FoundMessage, FoundThread, HintField, ItemId, Marked, ThreadId};
+use nullcode_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
+use nullcode_protocol::{
+    ClientMessage, FoundMessage, FoundThread, Head, HintField, ItemId, Marked, ProjectId, ThreadId,
+};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -26,11 +33,30 @@ const STATE_COLUMNS: usize = 9;
 /// The fewest columns a title is cut to before what is said beside it gives way to it.
 const TITLE_LEAST: usize = 12;
 
+/// The most threads found by title that show, and the most rows of another group that show beside them, as T3 Code's
+/// palette shows.
+const THREAD_LIMIT: usize = 20;
+const SECONDARY_LIMIT: usize = 3;
+
+/// What, typed first, has only the commands matched, as T3 Code's palette has it.
+const ACTIONS_ONLY: char = '>';
+
 const KEYS: &[&str] = &["enter open", "esc back", "↑↓ choose", "ctrl+c quit"];
 
-/// What the user chose in the search.
+/// A command the palette offers, named as it is where the palette was opened, with the key that runs it there.
+pub struct Offered {
+    pub command: Command,
+    pub title: &'static str,
+    pub key: Option<String>,
+}
+
+/// What the user chose in the palette.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Chosen {
+    /// The command, to run where the palette was opened.
+    Run(Command),
+    /// A new thread in the project.
+    NewIn(ProjectId),
     Open(ThreadId),
     /// The thread `thread`, with find looking for `find` from the message `item`.
     Find {
@@ -47,29 +73,49 @@ struct Answer {
     messages: Vec<FoundMessage>,
 }
 
-/// A row that can be chosen: a thread, by what matched of it.
+/// A row that can be chosen: a command, by its place among those offered, a project, or a thread, by what matched of
+/// it.
 #[derive(Clone)]
 enum Choice {
+    Command(usize),
+    Project(ProjectId),
     /// A thread listed with nothing typed, or found by its title, or else by what `hint` says.
     Thread(ThreadId, Option<nullcode_protocol::Hint>),
     Message(FoundMessage),
 }
 
-impl Choice {
-    fn thread(&self) -> ThreadId {
-        match self {
-            Self::Thread(thread, _) => *thread,
-            Self::Message(found) => found.thread,
-        }
-    }
+/// What tells a row from every other while the rows change under it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChoiceKey {
+    Command(Command),
+    Project(ProjectId),
+    Thread(ThreadId),
+    Message(ThreadId, ItemId),
+}
 
-    /// What tells it from every other row while the rows change under it.
-    fn key(&self) -> (ThreadId, Option<ItemId>) {
-        match self {
-            Self::Thread(thread, _) => (*thread, None),
-            Self::Message(found) => (found.thread, Some(found.item)),
-        }
+/// How well a row matched what is typed, as T3 Code ranks its palette's rows: its quality, the quality its group ranks
+/// by, which a match only in keywords, or the thread shown, holds down, whether a word matched at a word's start, and
+/// whether every word matched whole.
+#[derive(Clone, Copy)]
+struct Rank {
+    quality: f64,
+    group: f64,
+    strong: bool,
+    whole: bool,
+}
+
+impl Rank {
+    /// What rows sort by first: a word's start or better, then the class of the match, then a whole word's.
+    fn order(&self) -> (u8, u8, bool) {
+        let class = match_class(self.quality);
+        (class.min(2), class, self.whole)
     }
+}
+
+/// `rows` best first, as T3 Code sorts a group's rows; rows that rank alike keep their order.
+fn ranked(mut rows: Vec<(Choice, Rank)>) -> Vec<(Choice, Rank)> {
+    rows.sort_by(|(_, one), (_, other)| other.order().cmp(&one.order()).then(other.quality.total_cmp(&one.quality)));
+    rows
 }
 
 pub struct Search {
@@ -91,16 +137,20 @@ pub struct Search {
     said: Option<String>,
     /// The thread the screen shows, which shows last among those found and not with nothing typed.
     shown: Option<ThreadId>,
+    /// The commands that work where the palette was opened.
+    offered: Vec<Offered>,
     /// The row chosen.
-    chosen: Option<(ThreadId, Option<ItemId>)>,
+    chosen: Option<ChoiceKey>,
     /// The first row of what fits.
     top: usize,
+    /// The home directory, which a project's folder shows from as `~`.
+    home: Option<String>,
     theme: Theme,
 }
 
 impl Search {
-    /// A search not shown, hidden.
-    pub fn new(app: &App) -> Self {
+    /// A palette not shown, hidden, which shows folders in `home`, the home directory, from a `~`.
+    pub fn new(app: &App, home: Option<String>) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -111,7 +161,7 @@ impl Search {
             .bg(theme.highlight_bg)
             .child(&title)
             .child(&status);
-        let input = Input::new(app).placeholder("Search threads").grow(1.0);
+        let input = Input::new(app).placeholder("Search commands, projects, and threads...").grow(1.0);
         let typing = View::new(app).row().padding_x(1).child(&input);
         let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
         let notice = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
@@ -133,16 +183,19 @@ impl Search {
             typed: 0,
             said: None,
             shown: None,
+            offered: Vec::new(),
             chosen: None,
             top: 0,
+            home,
             theme,
         }
     }
 
-    /// Shows the search with nothing typed, for a screen that shows the thread `shown`, if it shows one, and gives it
-    /// the keyboard.
-    pub fn show(&mut self, shown: Option<ThreadId>) {
+    /// Shows the palette with nothing typed, offering the commands `offered`, for a screen that shows the thread
+    /// `shown`, if it shows one, and gives it the keyboard.
+    pub fn show(&mut self, shown: Option<ThreadId>, offered: Vec<Offered>) {
         self.shown = shown;
+        self.offered = offered;
         self.input.set_value("");
         self.asked = None;
         self.answer = None;
@@ -171,13 +224,14 @@ impl Search {
     }
 
     /// What to send the daemon for the change numbered `typed`, if it is still the last and something is typed: with
-    /// nothing typed nothing is asked, and the recent threads show.
+    /// nothing typed nothing is asked, and the recent threads show, and nothing is asked for what is typed after `>`,
+    /// which only the commands match.
     pub fn due(&mut self, typed: u64) -> Option<ClientMessage> {
         if typed != self.typed {
             return None;
         }
         let query = self.input.value();
-        if query.trim().is_empty() {
+        if query.trim().is_empty() || query.starts_with(ACTIONS_ONLY) {
             self.asked = None;
             self.answer = None;
             return None;
@@ -209,23 +263,27 @@ impl Search {
         self.said = Some(said);
     }
 
-    /// Acts on `key`, and says what the user chose by it, if anything: up and down move among the rows, enter opens
-    /// the one chosen, and escape, or ctrl+k again, goes back. Every other key is what is typed.
+    /// Acts on `key`, and says what the user chose by it, if anything: up and down move among the rows, enter chooses
+    /// the one chosen, and escape, or the key that shows the palette, which `back` says it is, goes back. Every other
+    /// key is what is typed.
     pub fn key(&mut self, key: &KeyEvent, list: &OnMachine, back: bool) -> Option<Option<Chosen>> {
         let choices = self.choices(list);
         let at = self.at(&choices);
         let chosen = match () {
             () if key.matches("up") => {
-                self.chosen = at.and_then(|at| choices.get(at.checked_sub(1)?)).or(choices.first()).map(Choice::key);
+                let before = at.and_then(|at| choices.get(at.checked_sub(1)?)).or(choices.first());
+                self.chosen = before.map(|choice| self.choice_key(choice));
                 None
             }
             () if key.matches("down") => {
                 let next = at.map_or(0, |at| (at + 1).min(choices.len().saturating_sub(1)));
-                self.chosen = choices.get(next).map(Choice::key);
+                self.chosen = choices.get(next).map(|choice| self.choice_key(choice));
                 None
             }
             () if key.matches("escape") || back => Some(Chosen::Back),
             () if key.matches("enter") => match at.and_then(|at| choices.get(at)) {
+                Some(Choice::Command(at)) => Some(Chosen::Run(self.offered[*at].command)),
+                Some(Choice::Project(project)) => Some(Chosen::NewIn(*project)),
                 Some(Choice::Thread(thread, _)) => Some(Chosen::Open(*thread)),
                 Some(Choice::Message(found)) => {
                     let find = found.find.clone();
@@ -238,28 +296,127 @@ impl Search {
         Some(chosen)
     }
 
-    /// The rows that can be chosen, as the last answer and the list have them, with their headings.
+    /// What tells `choice` from every other row.
+    fn choice_key(&self, choice: &Choice) -> ChoiceKey {
+        match choice {
+            Choice::Command(at) => ChoiceKey::Command(self.offered[*at].command),
+            Choice::Project(project) => ChoiceKey::Project(*project),
+            Choice::Thread(thread, _) => ChoiceKey::Thread(*thread),
+            Choice::Message(found) => ChoiceKey::Message(found.thread, found.item),
+        }
+    }
+
+    /// The rows that can be chosen, as what is typed matches the commands offered, the projects and threads of `list`,
+    /// and the messages of the last answer, under their headings in the order they show.
     fn sections(&self, list: &OnMachine) -> Vec<(&'static str, Vec<Choice>)> {
-        let listed = |thread: ThreadId| list.summary(thread).is_some();
-        let typed = !self.input.value().trim().is_empty();
-        let Some(answer) = self.answer.as_ref().filter(|_| typed) else {
-            if typed {
-                return Vec::new();
+        let typed = self.input.value();
+        let (actions_only, query) = match typed.strip_prefix(ACTIONS_ONLY) {
+            Some(query) => (true, query),
+            None => (false, typed.as_str()),
+        };
+        let query = fold_search_query(query);
+        if query.is_empty() {
+            let actions = (0..self.offered.len()).map(Choice::Command).collect();
+            if actions_only {
+                return vec![("Actions", actions)];
             }
             let mut recent: Vec<ThreadId> =
                 list.listed().map(|summary| summary.id).filter(|id| Some(*id) != self.shown).collect();
             recent.sort_unstable_by_key(|id| std::cmp::Reverse(id.0));
             recent.truncate(RECENT);
             let recent = recent.into_iter().map(|id| Choice::Thread(id, None)).collect();
-            return vec![("Recent Threads", recent)];
+            return vec![("Actions", actions), ("Recent Threads", recent)];
+        }
+        let terms = |choice: Choice, terms: &[&str], typos: bool| {
+            let matched = score_search_terms(&query, terms, typos)?;
+            let (quality, group, strong) = (matched.quality, matched.group_quality, matched.strong);
+            Some((choice, Rank { quality, group, strong, whole: quality >= WHOLE_WORD }))
         };
-        let found = answer.threads.iter().filter(|found| listed(found.thread));
-        let (shown, mut threads): (Vec<&FoundThread>, Vec<&FoundThread>) =
-            found.partition(|found| Some(found.thread) == self.shown);
-        threads.extend(shown);
-        let threads = threads.into_iter().map(|found| Choice::Thread(found.thread, found.hint.clone())).collect();
-        let messages = answer.messages.iter().filter(|found| listed(found.thread)).cloned().map(Choice::Message);
-        vec![("Threads", threads), ("In messages", messages.collect())]
+        let actions = |typos: bool| -> Vec<(Choice, Rank)> {
+            let offered = self.offered.iter().enumerate();
+            let matched = offered.filter_map(|(at, offered)| {
+                let entry = entry_of(offered.command);
+                let named = [offered.title, entry.hint].into_iter().chain(entry.keywords.iter().copied());
+                terms(Choice::Command(at), &named.collect::<Vec<_>>(), typos)
+            });
+            matched.collect()
+        };
+        let projects = |typos: bool| -> Vec<(Choice, Rank)> {
+            let projects = list.projects();
+            let matched = projects.iter().filter_map(|project| {
+                terms(Choice::Project(project.id), &[project.title.as_str(), project.folder.as_str()], typos)
+            });
+            matched.collect()
+        };
+        // The daemon finds the threads; each is matched here again, as T3 Code matches it, so that the groups rank by
+        // one measure, and one found for what was typed before drops out once it no longer matches.
+        let found: &[FoundThread] = self.answer.as_ref().map_or(&[], |answer| &answer.threads);
+        let threads = |typos: bool| -> Vec<(Choice, Rank)> {
+            let matched = found.iter().filter_map(|found| {
+                let summary = list.summary(found.thread)?;
+                let branch = match &summary.head {
+                    Some(Head::Branch(branch)) => Some(branch.as_str()),
+                    _ => None,
+                };
+                let project = list.project(summary.project).map(|project| project.title.as_str());
+                let matched = score_thread(&query, &summary.title, branch, project, typos)?;
+                // As T3 Code has the thread shown decide nothing of where its group ranks.
+                let group = if Some(found.thread) == self.shown { 0.0 } else { matched.quality };
+                let rank = Rank { quality: matched.quality, group, strong: matched.strong, whole: matched.whole_words };
+                Some((Choice::Thread(found.thread, found.hint.clone()), rank))
+            });
+            matched.collect()
+        };
+        let groups = |typos: bool| -> Vec<(&'static str, Vec<(Choice, Rank)>)> {
+            match actions_only {
+                true => vec![("Actions", actions(typos))],
+                false => vec![("Actions", actions(typos)), ("Threads", threads(typos)), ("Projects", projects(typos))],
+            }
+        };
+        let mut matched = groups(false);
+        // As T3 Code allows typos only where nothing matched at a word's start, beside which they are noise.
+        if !matched.iter().flat_map(|(_, rows)| rows).any(|(_, rank)| rank.strong) {
+            matched = groups(true);
+        }
+        matched.retain(|(_, rows)| !rows.is_empty());
+        let mut matched: Vec<_> = matched.into_iter().map(|(heading, rows)| (heading, ranked(rows))).collect();
+        let best = |rows: &[(Choice, Rank)]| rows.iter().map(|(_, rank)| match_class(rank.group)).max();
+        matched.sort_by_key(|(_, rows)| std::cmp::Reverse(best(rows)));
+        let threads_match = matched.iter().any(|(heading, _)| *heading == "Threads");
+        let is_shown = |choice: &Choice| matches!(choice, Choice::Thread(thread, _) if Some(*thread) == self.shown);
+        let mut sections: Vec<(&'static str, Vec<Choice>)> = matched
+            .into_iter()
+            .map(|(heading, rows)| {
+                let mut rows: Vec<Choice> = rows.into_iter().map(|(choice, _)| choice).collect();
+                match heading {
+                    "Threads" => {
+                        rows.sort_by_key(is_shown);
+                        rows.truncate(THREAD_LIMIT);
+                    }
+                    _ if threads_match => rows.truncate(SECONDARY_LIMIT),
+                    _ => {}
+                }
+                (heading, rows)
+            })
+            .collect();
+        if actions_only {
+            return sections;
+        }
+        let shown: Vec<ThreadId> = sections
+            .iter()
+            .flat_map(|(_, rows)| rows)
+            .filter_map(|choice| match choice {
+                Choice::Thread(thread, _) => Some(*thread),
+                _ => None,
+            })
+            .collect();
+        let messages = self.answer.iter().flat_map(|answer| &answer.messages);
+        let messages = messages.filter(|found| list.summary(found.thread).is_some() && !shown.contains(&found.thread));
+        let messages: Vec<Choice> = messages.cloned().map(Choice::Message).collect();
+        if !messages.is_empty() {
+            sections.push(("In messages", messages));
+        }
+        sections
     }
 
     fn choices(&self, list: &OnMachine) -> Vec<Choice> {
@@ -268,11 +425,11 @@ impl Search {
 
     /// Where the row chosen is among `choices`, which is the first where none is chosen or the one chosen is gone.
     fn at(&self, choices: &[Choice]) -> Option<usize> {
-        let chosen = self.chosen.and_then(|chosen| choices.iter().position(|choice| choice.key() == chosen));
+        let chosen = self.chosen.and_then(|chosen| choices.iter().position(|choice| self.choice_key(choice) == chosen));
         chosen.or((!choices.is_empty()).then_some(0))
     }
 
-    /// Draws the search as it stands, with `list` for what each thread found is, saying the link is `down` while it
+    /// Draws the palette as it stands, with `list` for what each thread found is, saying the link is `down` while it
     /// is.
     pub fn draw(&mut self, app: &App, list: &OnMachine, down: Option<&str>) {
         let (width, height) = app.size();
@@ -288,7 +445,7 @@ impl Search {
         let sections = self.sections(list);
         let choices: Vec<Choice> = sections.iter().flat_map(|(_, choices)| choices.iter().cloned()).collect();
         let at = self.at(&choices);
-        self.chosen = at.map(|at| choices[at].key());
+        self.chosen = at.map(|at| self.choice_key(&choices[at]));
         // The bar, the row typed in, the keys, and the notice while it shows.
         let room = usize::from(height).saturating_sub(3 + usize::from(!said.is_empty()));
         self.rows.clear();
@@ -297,18 +454,26 @@ impl Search {
             let heading = Text::new(app, cut_end(app, heading, inside)).fg(theme.muted).padding_x(1);
             lines.push((View::new(app).row().child(&heading.wrap(WrapMode::None)), false));
             for choice in choices {
-                let chosen = Some(choice.key()) == self.chosen;
-                for (line, first) in self.choice_lines(app, list, choice, chosen).into_iter().zip([true, false]) {
-                    lines.push((line, chosen && !first));
+                let chosen = Some(self.choice_key(choice)) == self.chosen;
+                let choice_lines = self.choice_lines(app, list, choice, chosen);
+                let last = choice_lines.len().saturating_sub(1);
+                for (at, line) in choice_lines.into_iter().enumerate() {
+                    lines.push((line, chosen && at == last));
                 }
             }
         }
-        if lines.is_empty() && self.answer.is_some() {
-            let none = Text::new(app, cut_end(app, "No matching threads.", inside)).fg(theme.muted).padding_x(1);
+        // Said once the search is done, as T3 Code says it: here once the daemon has answered, or where it is not asked.
+        let actions_only = self.input.value().starts_with(ACTIONS_ONLY);
+        if lines.is_empty() && (self.answer.is_some() || actions_only) {
+            let said = match actions_only {
+                true => "No matching actions.",
+                false => "No matching commands, projects, or threads.",
+            };
+            let none = Text::new(app, cut_end(app, said, inside)).fg(theme.muted).padding_x(1);
             self.rows.add(&none.wrap(WrapMode::None));
             return;
         }
-        // The second line of the row chosen is the last that must show.
+        // The last line of the row chosen is the last that must show.
         if let Some(last) = lines.iter().position(|(_, last)| *last) {
             self.top = self.top.min(last.saturating_sub(1)).max((last + 1).saturating_sub(room));
         }
@@ -318,12 +483,26 @@ impl Search {
         }
     }
 
-    /// The two lines of the row of `choice`: where its thread stands and its title, and under them the message that
-    /// matched, or why it matched, or else its project and its branch.
+    /// The lines of the row of `choice`: of a command, its title and its key; of a project, its title and its folder;
+    /// and of a thread, where it stands and its title, and under them the message that matched, or why it matched, or
+    /// else its project and its branch.
     fn choice_lines(&self, app: &App, list: &OnMachine, choice: &Choice, chosen: bool) -> Vec<View> {
         let theme = &self.theme;
         let inside = usize::from(app.size().0).saturating_sub(2);
-        let Some(summary) = list.summary(choice.thread()) else { return Vec::new() };
+        let thread = match choice {
+            Choice::Command(at) => {
+                let offered = &self.offered[*at];
+                return vec![self.named_line(app, offered.title, offered.key.as_deref().unwrap_or_default(), chosen)];
+            }
+            Choice::Project(project) => {
+                let Some(project) = list.project(*project) else { return Vec::new() };
+                let folder = folder_as_shown(&project.folder, self.home.as_deref());
+                return vec![self.named_line(app, &project.title, &folder, chosen)];
+            }
+            Choice::Thread(thread, _) => *thread,
+            Choice::Message(found) => found.thread,
+        };
+        let Some(summary) = list.summary(thread) else { return Vec::new() };
         let project = list.project(summary.project).map(|project| one_line(app, &project.title)).unwrap_or_default();
         let branch = branch_shown(app, summary.head.as_ref(), summary.worktree);
         let line = || {
@@ -340,9 +519,9 @@ impl Search {
         // As T3 Code names beside the title the project of a row whose second line says what matched, but where that
         // is the project.
         let context = match choice {
-            Choice::Thread(_, None) => String::new(),
-            Choice::Thread(_, Some(hint)) if hint.field == HintField::Project => String::new(),
-            _ => project.clone(),
+            Choice::Thread(_, Some(hint)) if hint.field != HintField::Project => project.clone(),
+            Choice::Message(_) => project.clone(),
+            _ => String::new(),
         };
         let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
         let shows_context = !context.is_empty() && room >= TITLE_LEAST + 2 + columns(app, &context);
@@ -372,7 +551,7 @@ impl Search {
                 let marked = self.marked(&hint.text, &hint.marks);
                 [Span::raw(indent), Span::raw(field).fg(theme.muted)].into_iter().chain(marked).collect()
             }
-            Choice::Thread(_, None) => {
+            _ => {
                 let parts = [project.as_str(), branch.as_str(), &one_line(app, &summary.agent)].map(str::to_owned);
                 let description = parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
                 vec![Span::raw(indent), Span::raw(description).fg(theme.muted)]
@@ -380,6 +559,24 @@ impl Search {
         };
         second.add(&Text::new(app, said).grow(1.0).wrap(WrapMode::None).truncate(true));
         vec![first, second]
+    }
+
+    /// The one line of a row named `name`, with `beside` muted at its right, which gives way to the name.
+    fn named_line(&self, app: &App, name: &str, beside: &str, chosen: bool) -> View {
+        let inside = usize::from(app.size().0).saturating_sub(2);
+        let room = inside.saturating_sub(2);
+        let beside = cut_end(app, &one_line(app, beside), room.saturating_sub(TITLE_LEAST + 2));
+        let name_room = if beside.is_empty() { room } else { room.saturating_sub(2 + columns(app, &beside)) };
+        let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
+        if chosen {
+            line.bg(self.theme.surface);
+        }
+        line.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
+        line.add(&Text::new(app, cut_end(app, &one_line(app, name), name_room)).grow(1.0).wrap(WrapMode::None));
+        if !beside.is_empty() {
+            line.add(&Text::new(app, format!("  {beside}")).fg(self.theme.muted).shrink(0.0).wrap(WrapMode::None));
+        }
+        line
     }
 
     /// `text`, from outside and on one line, muted, with what `marks` mark in it as T3 Code marks a match: in the

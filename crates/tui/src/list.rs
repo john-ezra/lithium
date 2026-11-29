@@ -990,6 +990,21 @@ impl List {
         }
     }
 
+    /// What the palette calls `command`, of the list's, on the row chosen, which names what it would do to it.
+    pub fn title(&self, app: &App, command: Command) -> &'static str {
+        let thread = self.chosen_thread(app).map(|(_, thread)| thread);
+        let project = matches!(self.chosen(app), Some(Spot::Project(_)));
+        match command {
+            Command::Pin if thread.is_some_and(|thread| thread.place.pinned.is_some()) => "Unpin thread",
+            Command::Settle if thread.is_some_and(|thread| thread.place.settled.is_some()) => "Un-settle thread",
+            Command::Delete if project => "Remove project",
+            Command::Rename if project => "Rename project",
+            Command::Rename => "Rename thread",
+            Command::Archived if self.archive => "Hide archived threads",
+            command => entry_of(command).title,
+        }
+    }
+
     /// Runs `command`, which works now, on the row chosen, and says what the user chose by it, if anything, `here`
     /// being where the page behind the list is.
     pub fn run(&mut self, app: &App, command: Command, here: &Here) -> Option<Chosen> {

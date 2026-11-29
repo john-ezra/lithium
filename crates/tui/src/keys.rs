@@ -70,7 +70,7 @@ pub enum Place {
 }
 
 impl Place {
-    fn holds(self, place: Place) -> bool {
+    pub fn holds(self, place: Place) -> bool {
         self == place
             || self == Place::Anywhere
             || (self == Place::PageOrList && matches!(place, Place::Page | Place::List))
@@ -82,64 +82,78 @@ pub struct Entry {
     pub command: Command,
     /// Its name, as a keybindings file names it.
     pub name: &'static str,
+    /// What the palette calls it, and the other words it is found by there, as T3 Code's palette has them.
+    pub title: &'static str,
+    pub keywords: &'static [&'static str],
     /// What the keys line calls it, after its key.
     pub hint: &'static str,
     keys: &'static [&'static str],
     pub place: Place,
     /// Whether the keys line drops it first, where it has no room for every key.
     pub yields: bool,
+    /// Whether the palette lists it, as T3 Code's lists neither itself nor its thread jumps.
+    pub listed: bool,
 }
 
 const fn entry(
     command: Command,
     name: &'static str,
-    hint: &'static str,
     keys: &'static [&'static str],
     place: Place,
+    hint: &'static str,
+    title: &'static str,
+    keywords: &'static [&'static str],
 ) -> Entry {
-    Entry { command, name, hint, keys, place, yields: false }
+    Entry { command, name, title, keywords, hint, keys, place, yields: false, listed: true }
 }
 
 const fn yielding(entry: Entry) -> Entry {
     Entry { yields: true, ..entry }
 }
 
-/// Every command, in the order the palette lists them. T3 Code's own name is kept wherever it has the command.
+const fn unlisted(entry: Entry) -> Entry {
+    Entry { listed: false, ..entry }
+}
+
+/// Every command, in the order the palette lists them: its variant, its name, which T3 Code's own is wherever it has
+/// the command, its default keys, where it works, its word in the keys line, and its title and other words in the
+/// palette.
+#[rustfmt::skip]
 pub const COMMANDS: &[Entry] = &[
-    yielding(entry(Command::Palette, "commandPalette.toggle", "search", &["ctrl+k"], Place::Anywhere)),
-    entry(Command::Threads, "sidebar.toggle", "threads", &["ctrl+t"], Place::PageOrList),
-    entry(Command::NewThread, "chat.new", "new thread", &["n"], Place::List),
-    entry(Command::Stop, "thread.stop", "stop", &["escape"], Place::Page),
-    entry(Command::Kept, "composer.restoreKept", "kept", &["ctrl+r"], Place::Page),
-    yielding(entry(Command::Queue, "composer.sendAlternate", "queue", &["ctrl+enter"], Place::Page)),
-    yielding(entry(Command::SendNow, "thread.steerQueuedMessage", "send now", &["ctrl+shift+enter"], Place::Page)),
-    entry(Command::EditQueued, "thread.editQueuedMessage", "edit", &["ctrl+q"], Place::Page),
-    yielding(entry(Command::Changes, "diff.toggle", "changes", &["ctrl+o"], Place::Page)),
-    yielding(entry(Command::Rewind, "thread.rewind", "edit from here", &["ctrl+e"], Place::Page)),
-    yielding(entry(Command::Agents, "thread.agents", "agents", &["ctrl+a"], Place::Page)),
-    yielding(entry(Command::Settings, "modelPicker.toggle", "settings", &["ctrl+p"], Place::Page)),
-    entry(Command::Worktree, "composer.worktree", "worktree", &["ctrl+g"], Place::Page),
-    yielding(entry(Command::Terminal, "terminal.toggle", "terminal", &["ctrl+]"], Place::Page)),
-    entry(Command::Calls, "thread.calls", "calls", &["ctrl+x"], Place::Page),
-    entry(Command::Git, "git.actions", "git", &["ctrl+g"], Place::Page),
-    yielding(entry(Command::Issues, "issues.open", "issues", &["ctrl+l"], Place::Page)),
-    yielding(entry(Command::Image, "composer.pasteImage", "image", &["ctrl+v"], Place::Page)),
-    yielding(entry(Command::Find, "chat.find", "find", &["ctrl+f"], Place::Page)),
-    yielding(entry(Command::Accounts, "accounts.open", "accounts", &["ctrl+d"], Place::Page)),
-    entry(Command::Delete, "thread.delete", "delete", &["d"], Place::List),
-    entry(Command::Rename, "thread.rename", "rename", &["r"], Place::List),
-    entry(Command::Retitle, "thread.regenerateTitle", "regenerate title", &["g"], Place::List),
-    entry(Command::Pin, "thread.pin", "pin", &["p"], Place::List),
-    entry(Command::Settle, "thread.settle", "settle", &["s"], Place::List),
-    entry(Command::Defaults, "project.defaults", "defaults", &["s"], Place::List),
-    entry(Command::Archive, "thread.archive", "archive", &["e"], Place::List),
-    entry(Command::Unread, "thread.markUnread", "mark unread", &["u"], Place::List),
-    entry(Command::Unarchive, "thread.unarchive", "unarchive", &["u"], Place::List),
-    entry(Command::AddProject, "project.add", "add project", &["a"], Place::List),
-    entry(Command::Notify, "notifications.cycle", "notify", &["b"], Place::List),
-    entry(Command::Archived, "sidebar.archived", "archived", &["v"], Place::List),
-    entry(Command::Schedules, "schedules.open", "scheduled tasks", &["t"], Place::List),
-    entry(Command::Writer, "textGeneration.model", "writer", &["w"], Place::List),
+    unlisted(yielding(entry(Command::Palette, "commandPalette.toggle", &["ctrl+k"], Place::Anywhere, "search", "Search commands, projects, and threads", &[]))),
+    entry(Command::Threads, "sidebar.toggle", &["ctrl+t"], Place::PageOrList, "threads", "Show threads", &["sidebar", "list"]),
+    entry(Command::NewThread, "chat.new", &["n"], Place::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
+    entry(Command::Stop, "thread.stop", &["escape"], Place::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"]),
+    entry(Command::Kept, "composer.restoreKept", &["ctrl+r"], Place::Page, "kept", "Put back what was kept", &["kept", "draft", "restore"]),
+    yielding(entry(Command::Queue, "composer.sendAlternate", &["ctrl+enter"], Place::Page, "queue", "Queue message", &["queue", "send later"])),
+    yielding(entry(Command::SendNow, "thread.steerQueuedMessage", &["ctrl+shift+enter"], Place::Page, "send now", "Send waiting message now", &["steer", "send now"])),
+    entry(Command::EditQueued, "thread.editQueuedMessage", &["ctrl+q"], Place::Page, "edit", "Edit waiting message", &["edit", "queued"]),
+    yielding(entry(Command::Changes, "diff.toggle", &["ctrl+o"], Place::Page, "changes", "Show changes", &["diff", "changes", "files"])),
+    yielding(entry(Command::Rewind, "thread.rewind", &["ctrl+e"], Place::Page, "edit from here", "Edit from here", &["rewind", "revert", "undo"])),
+    yielding(entry(Command::Agents, "thread.agents", &["ctrl+a"], Place::Page, "agents", "Show agents", &["agents", "tasks", "delegated"])),
+    yielding(entry(Command::Settings, "modelPicker.toggle", &["ctrl+p"], Place::Page, "settings", "Choose model and mode", &["model", "mode", "settings"])),
+    entry(Command::Worktree, "composer.workspace", &["ctrl+g"], Place::Page, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]),
+    yielding(entry(Command::Terminal, "terminal.toggle", &["ctrl+]"], Place::Page, "terminal", "Toggle terminal", &["terminal", "shell"])),
+    entry(Command::Calls, "thread.calls", &["ctrl+x"], Place::Page, "calls", "Choose tool calls", &["calls", "tools"]),
+    entry(Command::Git, "git.actions", &["ctrl+g"], Place::Page, "git", "Git actions", &["git", "commit", "push", "pull request"]),
+    yielding(entry(Command::Issues, "issues.open", &["ctrl+l"], Place::Page, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"])),
+    yielding(entry(Command::Image, "composer.pasteImage", &["ctrl+v"], Place::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"])),
+    yielding(entry(Command::Find, "chat.find", &["ctrl+f"], Place::Page, "find", "Find in current thread", &["find", "search", "messages", "plans"])),
+    yielding(entry(Command::Accounts, "accounts.open", &["ctrl+d"], Place::Page, "accounts", "Open accounts", &["accounts", "sign in", "providers"])),
+    entry(Command::Delete, "thread.delete", &["d"], Place::List, "delete", "Delete thread", &["delete", "remove"]),
+    entry(Command::Rename, "thread.rename", &["r"], Place::List, "rename", "Rename", &["rename", "title"]),
+    entry(Command::Retitle, "thread.regenerateTitle", &["g"], Place::List, "regenerate title", "Regenerate title", &["regenerate", "title"]),
+    entry(Command::Pin, "thread.pin", &["p"], Place::List, "pin", "Pin thread", &["pin", "unpin", "favorite"]),
+    entry(Command::Settle, "thread.settle", &["s"], Place::List, "settle", "Settle thread", &["settle", "done"]),
+    entry(Command::Defaults, "project.defaults", &["s"], Place::List, "defaults", "Set new thread defaults", &["defaults", "project settings"]),
+    entry(Command::Archive, "thread.archive", &["e"], Place::List, "archive", "Archive thread", &["archive"]),
+    entry(Command::Unread, "thread.markUnread", &["u"], Place::List, "mark unread", "Mark unread", &["unread"]),
+    entry(Command::Unarchive, "thread.unarchive", &["u"], Place::List, "unarchive", "Unarchive thread", &["unarchive", "restore"]),
+    entry(Command::AddProject, "project.add", &["a"], Place::List, "add project", "Add project", &["add project", "folder", "directory", "browse"]),
+    entry(Command::Notify, "notifications.cycle", &["b"], Place::List, "notify", "Change thread notifications", &["notifications", "notify", "sound"]),
+    entry(Command::Archived, "sidebar.archived", &["v"], Place::List, "archived", "Show archived threads", &["archived", "archive"]),
+    entry(Command::Schedules, "schedules.open", &["t"], Place::List, "scheduled tasks", "Open scheduled tasks", &["schedule", "scheduled", "tasks", "workflows"]),
+    entry(Command::Writer, "textGeneration.model", &["w"], Place::List, "writer", "Choose who writes titles and messages", &["writer", "titles", "commit messages", "model"]),
 ];
 
 /// The table's entry for `command`.
