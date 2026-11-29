@@ -29,8 +29,8 @@ pub(crate) struct Asked {
 }
 
 /// Makes the task `asked` describes, or finds the one the call it names made already. A task that starts its threads
-/// in a worktree, of a project in no repository, starts them in the project's folder instead. The error says, for
-/// the user, why it was not made.
+/// in a worktree, of a project that [`holds_worktrees`] says holds none, starts them without one instead. The error
+/// says, for the user, why it was not made.
 pub(crate) async fn add(daemon: &Daemon, asked: Asked) -> Result<ScheduledTask, String> {
     if let Some(made) = asked.request.as_deref().and_then(|request| daemon.schedules().made_by(request)) {
         return Ok(made);
@@ -40,8 +40,10 @@ pub(crate) async fn add(daemon: &Daemon, asked: Asked) -> Result<ScheduledTask, 
     if prompt.is_empty() {
         return Err("A scheduled task needs a prompt.".to_owned());
     }
-    let project = daemon.project(asked.project).ok_or_else(|| no_such_project(asked.project))?;
-    let worktree = asked.worktree && asked.thread.is_none() && daemon.in_repository(&project.folder).await;
+    if daemon.project(asked.project).is_none() {
+        return Err(no_such_project(asked.project));
+    }
+    let worktree = asked.worktree && asked.thread.is_none() && holds_worktrees(daemon, asked.project).await;
     let now = time::now();
     let mut task = ScheduledTask {
         id: ScheduleId::default(),
@@ -66,6 +68,17 @@ pub(crate) async fn add(daemon: &Daemon, asked: Asked) -> Result<ScheduledTask, 
     task.next_run_at = time::next_run(&task, now);
     future_once(&task, now)?;
     daemon.schedules().add(Draft { task, request: asked.request })
+}
+
+/// Whether a task of the project `id` that asks for each run's thread to start in a new worktree is given one: not
+/// where the project's folder is in no repository, the scratch folder among them, which cannot hold a worktree, as
+/// T3 Code has it. Such a task starts its threads as a start in the folder does, which for a thread without a
+/// project is in a folder of its own.
+pub(crate) async fn holds_worktrees(daemon: &Daemon, id: ProjectId) -> bool {
+    match daemon.project(id) {
+        Some(project) => daemon.in_repository(&project.folder).await,
+        None => false,
+    }
 }
 
 /// Refuses a schedule that could never run as it says, in words for the user.

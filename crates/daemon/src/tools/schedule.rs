@@ -140,7 +140,7 @@ fn schedule(caller: Caller, arguments: Map<String, Value>) -> Calling {
         };
         if let Some(id) = task_id(&arguments, "scheduledTaskId")? {
             let changes = Changes { prompt, schedule, title, enabled, bind };
-            return update(&caller, &parent, id, changes).map(|task| summary(&task));
+            return update(&caller, &parent, id, changes).await.map(|task| summary(&task));
         }
         let (Some(prompt), Some(schedule)) = (prompt, schedule) else {
             return Err(invalid("A new scheduled task needs `prompt` and `schedule`.".to_owned()));
@@ -181,14 +181,16 @@ struct Changes {
 }
 
 /// Changes the task `id` as `changes` say, for an agent in `parent`, as T3 Code's `updateScheduledTask` does: a task
-/// moved onto or off a thread starts its threads afresh in its project's folder or in a worktree of it, and its next
-/// run is reckoned again only if its schedule or whether it is enabled changed.
-fn update(caller: &Caller, parent: &Thread, id: ScheduleId, changes: Changes) -> Result<ScheduledTask, Failure> {
+/// moved onto a thread starts none of its own, one moved off a thread starts each run's in a new worktree of its
+/// project, where the project holds worktrees, and its next run is reckoned again only if its schedule or whether it
+/// is enabled changed.
+async fn update(caller: &Caller, parent: &Thread, id: ScheduleId, changes: Changes) -> Result<ScheduledTask, Failure> {
     let existing = permitted(caller, parent, id)?;
     if changes.bind == Some(true) && existing.project != parent.project() {
         let message = "bindToCurrentThread binds to this thread, which belongs to a different project.";
         return Err(invalid(message.to_owned()));
     }
+    let apart = changes.bind == Some(false) && schedules::holds_worktrees(&caller.daemon, existing.project).await;
     let now = time::now();
     let updated = caller.daemon.schedules().update(id, |task| {
         if let Some(schedule) = &changes.schedule {
@@ -205,7 +207,7 @@ fn update(caller: &Caller, parent: &Thread, id: ScheduleId, changes: Changes) ->
             task.thread = bind.then(|| parent.id());
             task.thread_mode = if bind { ThreadMode::Continue } else { ThreadMode::NewThread };
             if was_bound != bind {
-                task.worktree = !bind;
+                task.worktree = apart;
             }
         }
         if rescheduled {
