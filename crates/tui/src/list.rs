@@ -648,8 +648,19 @@ impl List {
     /// The newest thread of the project `id` that shows in a row of its own and is not archived, as T3 Code finds a
     /// project's latest.
     pub fn newest_in(&self, id: ProjectAt) -> Option<ThreadAt> {
+        self.newest_where(id, |_| true)
+    }
+
+    /// The newest thread of the project `id` that shows in a row of its own and is neither settled nor archived, as
+    /// T3 Code's palette opens a project at its latest. T3 Code takes the latest by the user's last message, then by
+    /// the thread's id; the daemon keeps no times of messages, so the newer thread is taken.
+    pub fn newest_open_in(&self, id: ProjectAt) -> Option<ThreadAt> {
+        self.newest_where(id, |thread| thread.place.settled.is_none())
+    }
+
+    fn newest_where(&self, id: ProjectAt, keep: impl Fn(&ThreadSummary) -> bool) -> Option<ThreadAt> {
         let listed = |(at, thread): &(&ThreadAt, &ThreadSummary)| {
-            at.machine == id.machine && thread.project == id.id && thread.place.archived.is_none()
+            at.machine == id.machine && thread.project == id.id && thread.place.archived.is_none() && keep(thread)
         };
         let own = self.threads.iter().filter(|(at, thread)| !self.under_parent(at.machine, thread));
         own.filter(listed).map(|(at, _)| *at).max_by_key(|at| at.id.0)

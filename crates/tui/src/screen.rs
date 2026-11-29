@@ -3977,18 +3977,28 @@ impl Screen {
                 }
             }
             // As ctrl+t does, the new thread being started, which holds its first message, keeps the page.
-            Some(search::Chosen::Open(_) | search::Chosen::Find { .. } | search::Chosen::NewIn(_))
+            Some(search::Chosen::Open(_) | search::Chosen::Find { .. } | search::Chosen::Project(_))
                 if self.starting() =>
             {
                 self.draw_over(app)
             }
-            Some(search::Chosen::NewIn(project)) => {
-                let Some(folder) = self.list.on(self.on).project(project).map(|project| project.folder.clone()) else {
-                    return true;
-                };
-                let (_, agent, _) = self.here();
-                let new = self.new_from_here(self.on, agent, folder);
-                self.show_page(app, self.on, Shown::New(new));
+            // As T3 Code opens a project chosen in its palette: at its latest thread that is neither settled nor
+            // archived, among its own machine's, and only where it has none at a new thread.
+            Some(search::Chosen::Project(project)) => {
+                let project = At::new(self.on, project);
+                let folder = self.list.on(self.on).project(project.id).map(|project| project.folder.clone());
+                match (self.list.newest_open_in(project), folder) {
+                    (Some(thread), _) => {
+                        self.find_after = None;
+                        self.open(app, thread);
+                    }
+                    (None, Some(folder)) => {
+                        let (_, agent, _) = self.here();
+                        let new = self.new_from_here(self.on, agent, folder);
+                        self.show_page(app, self.on, Shown::New(new));
+                    }
+                    (None, None) => self.draw_over(app),
+                }
             }
             Some(search::Chosen::Open(id)) => {
                 self.find_after = None;

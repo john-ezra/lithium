@@ -5,8 +5,8 @@
 //! messages do. The groups rank as T3 Code ranks them: each by the best match in it, "Actions", "Threads", and
 //! "Projects" in that order where they match alike, the others cut to their best few beside threads that match, the
 //! thread shown last among the threads, and "In messages" last of all, each with the message where it matched. Typed
-//! after `>`, only the commands are matched. Enter runs the command chosen, starts a thread in the project chosen, or
-//! opens the thread chosen, at its match where a message matched, which find then looks for.
+//! after `>`, only the commands are matched. Enter runs the command chosen, opens the project chosen at its latest
+//! thread, or opens the thread chosen, at its match where a message matched, which find then looks for.
 
 use crate::fit::{columns, cut_end, fitted, folder_as_shown, one_line};
 use crate::keys::{Command, entry_of};
@@ -55,8 +55,8 @@ pub struct Offered {
 pub enum Chosen {
     /// The command, to run where the palette was opened.
     Run(Command),
-    /// A new thread in the project.
-    NewIn(ProjectId),
+    /// The project, at its latest thread that is neither settled nor archived, or else at a new thread.
+    Project(ProjectId),
     Open(ThreadId),
     /// The thread `thread`, with find looking for `find` from the message `item`.
     Find {
@@ -283,7 +283,7 @@ impl Search {
             () if key.matches("escape") || back => Some(Chosen::Back),
             () if key.matches("enter") => match at.and_then(|at| choices.get(at)) {
                 Some(Choice::Command(at)) => Some(Chosen::Run(self.offered[*at].command)),
-                Some(Choice::Project(project)) => Some(Chosen::NewIn(*project)),
+                Some(Choice::Project(project)) => Some(Chosen::Project(*project)),
                 Some(Choice::Thread(thread, _)) => Some(Chosen::Open(*thread)),
                 Some(Choice::Message(found)) => {
                     let find = found.find.clone();
