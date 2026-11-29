@@ -141,8 +141,8 @@ impl Inner {
 }
 
 /// Writes `text` to `incoming` in `folder`, made private to the user if it is not there, and renames it to `path`,
-/// so that a draft is read whole or not at all, even beside another interface writing the same thread's.
-fn write_whole(folder: &Path, incoming: &Path, path: &Path, text: &str) -> io::Result<()> {
+/// so that the file is read whole or not at all, even beside another interface writing the same one.
+pub fn write_whole(folder: &Path, incoming: &Path, path: &Path, text: &str) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
     let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(incoming)?;
     file.write_all(text.as_bytes())?;

@@ -12,6 +12,7 @@ mod find;
 mod fit;
 mod frame;
 mod input;
+mod interface;
 mod issues;
 mod keys;
 mod keys_line;
@@ -39,6 +40,7 @@ mod worktree;
 mod writer;
 
 use drafts::Drafts;
+use interface::Interface;
 use link::{Link, Outbox};
 use machine::{Machine, Machines};
 use notify::Notifications;
@@ -340,8 +342,9 @@ fn show(
         None => Notifications::kept_nowhere(terminal),
     };
     let keys = state.as_deref().map_or_else(keys::Keys::defaults, keys::Keys::in_state);
+    let interface = state.as_deref().map_or_else(Interface::kept_nowhere, Interface::in_state);
     let send = move |machine, message| outboxes.get(&machine).is_some_and(|outbox| outbox.send(message));
-    screen::build(app, on, start, home, machines, drafts, notifications, keys, unix_now, send);
+    screen::build(app, on, start, home, machines, drafts, notifications, keys, interface, unix_now, send);
 }
 
 /// The time, in seconds since the Unix epoch, by the machine's clock.

@@ -26,7 +26,8 @@ use crate::details::{self, Details};
 use crate::drafts::Drafts;
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
-use crate::frame::{self, Columns, Room};
+use crate::frame::{self, Column, Columns, Room};
+use crate::interface::Interface;
 use crate::issues::{self, Issues};
 use crate::keys::{self, Command, Hint, Keys, Place, Pressed};
 use crate::keys_line::KeysLine;
@@ -74,14 +75,14 @@ pub enum Start {
 
 /// Fills `app` with the screen, showing `start`, of the daemon of the machine `on`, among `machines`, and folders in
 /// `home`, the home directory, from a `~`, telling how old what it shows is by `now`, which says the time in seconds
-/// since the Unix epoch, and telling the user by `notifications` of each thread that comes to want them. The screen
-/// then follows the [`DaemonMessage`]s, the [`Disconnected`], and the [`Reconnected`] the app receives, bare from this
-/// machine's daemon and inside [`On`] from another's, and hands to `send` each message the user submits, each
-/// interrupt, each answer to a request, and each thread the user opens, starts, or deletes, with the machine whose
-/// daemon it is for: the machine of its thread, or of its row. It follows the threads that come to it by
-/// [`DaemonMessage::Opened`], and the lists that come by [`DaemonMessage::List`], and asks for neither but on a new
-/// connection, which it asks for both again. While the link to a machine is down it sends that machine nothing and
-/// keeps nothing to send it later: what is typed stays in the box.
+/// since the Unix epoch, telling the user by `notifications` of each thread that comes to want them, and showing the
+/// columns that `interface` has showing. The screen then follows the [`DaemonMessage`]s, the [`Disconnected`], and the
+/// [`Reconnected`] the app receives, bare from this machine's daemon and inside [`On`] from another's, and hands to
+/// `send` each message the user submits, each interrupt, each answer to a request, and each thread the user opens,
+/// starts, or deletes, with the machine whose daemon it is for: the machine of its thread, or of its row. It follows
+/// the threads that come to it by [`DaemonMessage::Opened`], and the lists that come by [`DaemonMessage::List`], and
+/// asks for neither but on a new connection, which it asks for both again. While the link to a machine is down it
+/// sends that machine nothing and keeps nothing to send it later: what is typed stays in the box.
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     app: &App,
@@ -92,6 +93,7 @@ pub fn build(
     kept: Drafts,
     notifications: Notifications,
     keys: Keys,
+    interface: Interface,
     now: impl Fn() -> u64 + 'static,
     send: impl FnMut(Machine, ClientMessage) -> bool + 'static,
 ) {
@@ -265,6 +267,7 @@ pub fn build(
         threads,
         beside,
         columns: Columns::default(),
+        interface,
         refusal,
         visited: None,
         history: Vec::new(),
@@ -882,6 +885,8 @@ struct Screen {
     beside: Room,
     /// How the terminal's columns were last shared out.
     columns: Columns,
+    /// Which columns the user has showing, which hiding or showing one keeps.
+    interface: Interface,
     /// Under the bar, what the page says of the daemon: why the link to it is down, or that it does not yet follow
     /// the thread shown; and the page's notes of what is in its box.
     refusal: Text,
@@ -902,6 +907,19 @@ struct Screen {
     send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
 }
 
+/// What the interface says it did to `column` where nothing on screen shows it: that the user now has it showing, if
+/// `shows`, or hidden.
+fn column_said(column: Column, shows: bool) -> String {
+    let name = match column {
+        Column::Threads => "threads",
+        Column::Details => "details",
+    };
+    match shows {
+        true => format!("The {name} column is shown, where it has room."),
+        false => format!("The {name} column is hidden."),
+    }
+}
+
 /// Whether `command` is of the page's commands whose keys act before find's and the menu's, and are the message box's
 /// at no time, which take their keys even where they do nothing then.
 fn page_first(command: Command) -> bool {
@@ -909,6 +927,8 @@ fn page_first(command: Command) -> bool {
     matches!(
         command,
         Threads
+            | ThreadsColumn
+            | DetailsColumn
             | Accounts
             | Kept
             | Changes
@@ -1454,11 +1474,16 @@ impl Screen {
 
     /// Acts on `key` in the view `over`, which shows in the page's place, and says whether it did, as each view does
     /// every key but the app's own, ctrl+c, and the terminal those its shell takes. The key of the command that shows a
-    /// view is handed to it as such, for it to give the page back by, as it does by escape; and in what has changed, the
-    /// keys of the list and the terminal show those in its place.
+    /// view is handed to it as such, for it to give the page back by, as it does by escape; in what has changed, the
+    /// keys of the list and the terminal show those in its place; and in the list, the keys that hide and show a
+    /// column do, whatever the list asks.
     fn over_key(&mut self, app: &App, over: Over, key: &KeyEvent) -> bool {
         let shown_by = shown_by(over);
-        let others: &[Command] = if over == Over::Changes { &[Command::Threads, Command::Terminal] } else { &[] };
+        let others: &[Command] = match over {
+            Over::Changes => &[Command::Threads, Command::Terminal],
+            Over::List => &[Command::ThreadsColumn, Command::DetailsColumn],
+            _ => &[],
+        };
         let commands: Vec<Command> = shown_by.into_iter().chain(others.iter().copied()).collect();
         let pressed = self.pressed(key, |command| commands.contains(&command).then_some(true));
         let back = matches!(pressed, Pressed::Runs(command) if Some(command) == shown_by);
@@ -1542,7 +1567,7 @@ impl Screen {
         let views = reachable && thread.is_some();
         let editing = thread.as_ref().is_some_and(|conversation| conversation.editing().is_some());
         let choosing = matches!(&self.shown, Shown::New(New { stage, .. }) if !matches!(stage, Stage::Starting(_)));
-        if self.place() == Place::List && keys::entry_of(command).place != Place::Anywhere {
+        if self.lists(command) {
             let (folder, agent, project) = self.here();
             return self.list.works(
                 app,
@@ -1554,7 +1579,7 @@ impl Screen {
             Command::Palette => !matches!(self.over, Some(Over::Terminal | Over::Search)),
             Command::Keys => !matches!(self.over, Some(Over::Terminal | Over::Keys)),
             Command::Threads | Command::AddProject => !self.starting(),
-            Command::Accounts => true,
+            Command::ThreadsColumn | Command::DetailsColumn | Command::Accounts => true,
             Command::Kept => !self.kept.is_empty(),
             Command::Changes | Command::Terminal => views,
             Command::Rewind => self.rewinds(),
@@ -1582,9 +1607,16 @@ impl Screen {
         }
     }
 
+    /// Whether the list is the one to say of `command` and to run it: while it has the keyboard, every command but
+    /// those that work anywhere and those that hide and show a column, which are the screen's wherever its keys act.
+    fn lists(&self, command: Command) -> bool {
+        let own = matches!(command, Command::ThreadsColumn | Command::DetailsColumn);
+        self.place() == Place::List && keys::entry_of(command).place != Place::Anywhere && !own
+    }
+
     /// Runs `command`, which works now, as its key does where the page's keys act.
     fn run(&mut self, app: &App, command: Command) {
-        if self.place() == Place::List && keys::entry_of(command).place != Place::Anywhere {
+        if self.lists(command) {
             let (folder, agent, project) = self.here();
             let here =
                 Here { machine: self.on, thread: self.shown_id(), folder: &folder, agent: agent.as_deref(), project };
@@ -1595,6 +1627,8 @@ impl Screen {
             Command::Palette => self.show_search(app, Over::Search),
             Command::Keys => self.show_search(app, Over::Keys),
             Command::Threads => self.show_list(app),
+            Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
+            Command::DetailsColumn => self.toggle_column(app, Column::Details),
             // The list's own, which the palette runs from a page: the list shows, and runs it.
             Command::AddProject => {
                 self.show_list(app);
@@ -2364,13 +2398,18 @@ impl Screen {
 
     /// Shares the terminal's columns out as [`frame::share`] decides, among the threads, which show beside the page
     /// wherever a page is behind them, what shows beside them, and the details, which show beside the page while no
-    /// view is over it, and gives each its room. The list is the threads column where that has columns, and else the
-    /// whole screen while it has the keyboard.
+    /// view is over it, each only if the user has its column showing, and gives each its room. The list is the
+    /// threads column where that has columns, and else the whole screen while it has the keyboard.
     fn frame(&mut self, app: &App) {
         let (width, height) = app.size();
-        let paged = !self.nowhere && matches!(self.over, None | Some(Over::List));
-        self.columns = frame::share(width, frame::Wants { threads: !self.nowhere, details: paged });
-        let (beside, listing) = (self.columns.threads > 0, self.over == Some(Over::List));
+        let listing = self.over == Some(Over::List);
+        let wants = frame::Wants {
+            threads: !self.nowhere && self.interface.shows(Column::Threads),
+            details: !self.nowhere && (self.over.is_none() || listing) && self.interface.shows(Column::Details),
+            listing,
+        };
+        self.columns = frame::share(width, wants);
+        let beside = self.columns.threads > 0;
         self.room.set(self.columns.page, height);
         self.beside.set(self.columns.details, height);
         self.details.view.width(self.columns.details).visible(self.columns.details > 0);
@@ -2379,6 +2418,28 @@ impl Screen {
         self.list.view.width(self.threads.width()).visible(beside || listing);
         self.main.visible(beside || !listing);
         self.page.visible(matches!(self.over, None | Some(Over::List)));
+    }
+
+    /// Hides `column` if the user has it showing, and shows it if not, which is kept, and shares the terminal's
+    /// columns out again. Where that changes nothing on screen, as on a terminal too narrow for the column, what has
+    /// the keyboard says what was done.
+    fn toggle_column(&mut self, app: &App, column: Column) {
+        let columns = |shared: Columns| match column {
+            Column::Threads => shared.threads,
+            Column::Details => shared.details,
+        };
+        let (were, shows) = (columns(self.columns), self.interface.toggle(column));
+        self.frame(app);
+        let said = (columns(self.columns) == were).then(|| column_said(column, shows));
+        // What was said of the column before holds no longer.
+        self.notes.retain(|note| *note != column_said(column, !shows));
+        match (self.over, said) {
+            (Some(Over::List), Some(said)) => self.list.say(said),
+            (Some(Over::List), None) => self.list.unsay(),
+            (_, Some(said)) => self.note(said),
+            (_, None) => {}
+        }
+        self.draw(app);
     }
 
     /// Whether the page is on screen: with nothing over it, or beside the list while that has the keyboard.
@@ -4226,6 +4287,8 @@ impl Screen {
     /// What the palette calls `command` where the screen's keys act now, which names what it would do.
     fn command_title(&self, app: &App, command: Command) -> &'static str {
         match command {
+            Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show threads column",
+            Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
             _ if self.place() == Place::List => self.list.title(app, command),
             Command::Worktree if self.choice.is_on() => "Start without a worktree",
             command => keys::entry_of(command).title,
@@ -4423,10 +4486,14 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Shares the terminal's columns out again, and redraws the threads, the page, and whatever shows in its place,
-    /// as for a terminal of a new size.
+    /// Shares the terminal's columns out again, and redraws all that shows, as for a terminal of a new size.
     fn redraw(&mut self, app: &App) {
         self.frame(app);
+        self.draw(app);
+    }
+
+    /// Draws the threads, the page, and whatever shows in its place, each in the room it has.
+    fn draw(&mut self, app: &App) {
         if self.over != Some(Over::List) {
             self.draw_threads(app);
         }
@@ -4511,7 +4578,7 @@ mod tests {
     #[test]
     fn a_threads_draft_is_in_its_box_after_the_interface_quits_and_starts_again_until_it_is_sent() {
         let directory = TestDirectory::new("drafts");
-        let open = || starting_with(80, 20, Start::Thread(Box::new(earlier())), Drafts::in_state(&directory.0));
+        let open = || starting_in(80, 20, Start::Thread(Box::new(earlier())), Some(&directory.0));
         let typed = |app: &TestApp| settled(app).lines().any(|line| line.contains("│ Half a thought"));
         let (first, _) = open();
         first.type_text("Half a thought");
@@ -4525,6 +4592,22 @@ mod tests {
         assert!(kept, "the draft is not in the box:\n{}", settled(&again));
         assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "Half a thought")]);
         assert!(!typed(&open().0), "the draft sent is back in the box");
+    }
+
+    /// A column the user hid is still hidden when the interface starts again on the same state directory.
+    #[test]
+    fn a_column_hidden_is_still_hidden_after_the_interface_starts_again() {
+        let directory = TestDirectory::new("columns");
+        let open = || starting_in(160, 20, Start::Thread(Box::new(earlier())), Some(&directory.0)).0;
+        let first = open();
+        let showing = settled(&first);
+        first.press("alt+t");
+        let hidden = settled(&first);
+
+        let again = settled(&open());
+
+        assert_ne!(hidden, showing, "the key hid nothing");
+        assert_eq!(again, hidden, "the column is not as it was left");
     }
 
     /// Up puts the prompts the user sent back in the box, newest first, and Down goes forward again, past the newest

@@ -16,13 +16,22 @@ pub const DETAILS: u16 = 36;
 /// The columns the page keeps before a column shows beside it, as T3 Code keeps its main column 640 pixels.
 pub const PAGE_LEAST: u16 = 80;
 
-/// What there is to show beside the page.
+/// A column that shows beside the page, which the user can hide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Threads,
+    Details,
+}
+
+/// What there is to show beside the page. A column the user has hidden is one there is nothing to show in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Wants {
     /// The threads, which a page shows behind.
     pub threads: bool,
     /// The details of the thread on the page, which shows with no view over it.
     pub details: bool,
+    /// Whether the threads have the keyboard, which makes them the view over the page wherever they get no column.
+    pub listing: bool,
 }
 
 /// The columns each gets. One given none does not show beside the page.
@@ -35,7 +44,8 @@ pub struct Columns {
 }
 
 /// The columns of a terminal `width` columns wide that each of `wants` gets: the threads column while the page keeps
-/// [`PAGE_LEAST`] beside it, then the details column while the page still does, and the page all that is left.
+/// [`PAGE_LEAST`] beside it, then the details column while the page still does and the threads do not cover it, and
+/// the page all that is left.
 pub fn share(width: u16, wants: Wants) -> Columns {
     let mut page = width;
     let mut take = |wanted: bool, columns: u16| match page.checked_sub(columns) {
@@ -46,7 +56,8 @@ pub fn share(width: u16, wants: Wants) -> Columns {
         _ => 0,
     };
     let threads = take(wants.threads, THREADS);
-    let details = take(wants.details, DETAILS);
+    let covered = wants.listing && threads == 0;
+    let details = take(wants.details && !covered, DETAILS);
     Columns { threads, page, details }
 }
 

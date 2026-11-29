@@ -3,6 +3,7 @@
 
 use crate::conversation::ARM_AFTER;
 use crate::drafts::Drafts;
+use crate::interface::Interface;
 use crate::keys::Keys;
 use crate::link::Disconnected;
 use crate::machine::{Machine, Machines};
@@ -15,6 +16,7 @@ use nullcode_protocol::{
 use nullcode_testing::TestFolder;
 use opentui::testing::TestApp;
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 
 pub(crate) const THREAD: ThreadId = ThreadId(1);
@@ -143,18 +145,19 @@ pub(crate) fn showing(width: u16, height: u16, thread: Thread) -> (TestApp, Rc<R
 /// A screen `width` by `height` that shows `start` first, for a user whose home directory is `/home/someone`, and
 /// the messages it hands to the daemon.
 pub(crate) fn starting(width: u16, height: u16, start: Start) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-    starting_with(width, height, start, Drafts::none())
+    starting_in(width, height, start, None)
 }
 
-/// The screen of [`starting`], keeping its drafts in `drafts`.
-pub(crate) fn starting_with(
+/// The screen of [`starting`], keeping what the interface keeps in the state directory `state`, as the program does,
+/// or nowhere.
+pub(crate) fn starting_in(
     width: u16,
     height: u16,
     start: Start,
-    drafts: Drafts,
+    state: Option<&Path>,
 ) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let sent = Rc::new(RefCell::new(Vec::new()));
-    let app = built(width, height, start, drafts, Machines::here_only(), Machine::HERE, {
+    let app = built(width, height, start, state, Machines::here_only(), Machine::HERE, {
         let sent = sent.clone();
         move |_, message| sent.borrow_mut().push(message)
     });
@@ -175,19 +178,20 @@ pub(crate) fn among(
 ) -> (TestApp, Machines, SentTo) {
     let machines = Machines::new(paired.iter().map(|name| (*name).to_owned()));
     let sent = Rc::new(RefCell::new(Vec::new()));
-    let app = built(width, height, start, Drafts::none(), machines.clone(), on(&machines), {
+    let app = built(width, height, start, None, machines.clone(), on(&machines), {
         let sent = sent.clone();
         move |machine, message| sent.borrow_mut().push((machine, message))
     });
     (app, machines, sent)
 }
 
-/// The screen the program builds of `machines`, as these tests take it to be, handing to `sent` what it sends.
+/// The screen the program builds of `machines`, as these tests take it to be, keeping what it keeps in the state
+/// directory `state`, or nowhere, and handing to `sent` what it sends.
 fn built(
     width: u16,
     height: u16,
     start: Start,
-    drafts: Drafts,
+    state: Option<&Path>,
     machines: Machines,
     on: Machine,
     mut sent: impl FnMut(Machine, ClientMessage) + 'static,
@@ -201,9 +205,10 @@ fn built(
         start,
         home,
         machines,
-        drafts,
+        state.map_or_else(Drafts::none, Drafts::in_state),
         notifications,
         RULES.with_borrow(|rules| rules.as_deref().map_or_else(Keys::defaults, Keys::with_rules)),
+        state.map_or_else(Interface::kept_nowhere, Interface::in_state),
         || NOW.get(),
         move |machine, message| {
             let taken = LINK_TAKES.get();

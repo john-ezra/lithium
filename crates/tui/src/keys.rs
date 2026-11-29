@@ -25,6 +25,10 @@ pub enum Command {
     /// Shows every key, as T3 Code's settings list its keybindings.
     Keys,
     Threads,
+    /// Hides the threads column, or shows it again, as T3 Code's `sidebar.toggle` does its sidebar.
+    ThreadsColumn,
+    /// Hides the details column, or shows it again, as T3 Code's `threadPanel.toggle` does its thread details card.
+    DetailsColumn,
     Find,
     Git,
     Worktree,
@@ -194,6 +198,8 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::Archived, "sidebar.archived", &["v"], Place::List, "archived", "Show archived threads", &["archived", "archive"]),
     entry(Command::Schedules, "schedules.open", &["t"], Place::List, "scheduled tasks", "Open scheduled tasks", &["schedule", "scheduled", "tasks", "workflows"]),
     entry(Command::Writer, "textGeneration.model", &["w"], Place::List, "writer", "Choose who writes titles and messages", &["writer", "titles", "commit messages", "model"]),
+    entry(Command::ThreadsColumn, "sidebar.collapse", &["alt+t"], Place::PageOrList, "threads column", "Hide threads column", &["sidebar", "threads", "column", "collapse", "hide", "show"]),
+    entry(Command::DetailsColumn, "threadPanel.toggle", &["alt+i"], Place::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]),
     entry(Command::Keys, "keybindings.toggle", &["f1", "alt+k"], Place::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
 ];
 

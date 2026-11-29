@@ -1036,6 +1036,11 @@ impl List {
         self.said = Some(Said { text: said, refusing: false });
     }
 
+    /// Says no more what was done or not done, as after the next key.
+    pub fn unsay(&mut self) {
+        self.said = None;
+    }
+
     /// Names the command that chooses how the user is told that a thread wants them, after its key, as `word`.
     pub fn set_notifying(&mut self, word: &'static str) {
         self.notifying = word;
