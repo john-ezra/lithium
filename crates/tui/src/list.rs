@@ -867,6 +867,8 @@ impl List {
     /// shown for [`ARM_AFTER`] again, as on any showing.
     pub fn shown_again(&mut self) {
         self.covered = false;
+        // What is typed shows again before it is drawn, so that it can take the keyboard back.
+        self.typing.visible(self.asking.is_some());
         if let Some(confirming) = &mut self.confirming {
             confirming.showing = None;
         }
