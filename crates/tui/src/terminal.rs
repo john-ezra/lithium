@@ -14,6 +14,7 @@
 //! give it focus.
 
 use crate::fit::{columns, cut_end, cut_start, one_line};
+use crate::frame::Room;
 use nullcode_protocol::{Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalSize, ThreadId, ThreadState};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -55,6 +56,8 @@ pub struct TerminalPage {
     area: View,
     said: Text,
     theme: Theme,
+    /// Where it draws.
+    room: Room,
     proxy: AppProxy,
     shown: Option<Shown>,
     /// The number the next following of a terminal is given, which nothing this interface has asked for yet has.
@@ -115,14 +118,8 @@ impl Held {
     }
 }
 
-/// The room this interface has for a terminal: every row of the app but the bar's.
-fn room(app: &App) -> TerminalSize {
-    let (cols, rows) = app.size();
-    TerminalSize { cols: cols.max(1), rows: rows.saturating_sub(1).max(1) }
-}
-
 impl TerminalPage {
-    pub fn new(app: &App) -> Self {
+    pub fn new(app: &App, room: &Room) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
@@ -131,7 +128,25 @@ impl TerminalPage {
         let said = Text::new(app, "").padding_x(1).wrap(WrapMode::Word);
         let area = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).child(&said);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&area).visible(false);
-        Self { view, bar, title, status, area, said, theme, proxy: app.proxy(), shown: None, next: 1 }
+        Self {
+            view,
+            bar,
+            title,
+            status,
+            area,
+            said,
+            theme,
+            proxy: app.proxy(),
+            shown: None,
+            next: 1,
+            room: room.clone(),
+        }
+    }
+
+    /// The room the page has for a terminal: every row of its own but the bar's.
+    fn terminal_room(&self) -> TerminalSize {
+        let (cols, rows) = self.room.size();
+        TerminalSize { cols: cols.max(1), rows: rows.saturating_sub(1).max(1) }
     }
 
     /// The thread whose terminal the page shows, if it shows one.
@@ -141,8 +156,8 @@ impl TerminalPage {
 
     /// Takes up the terminal of `thread`, as the user asked, and returns what asks the daemon for it, which starts one
     /// if none runs.
-    pub fn open(&mut self, app: &App, thread: ThreadId) -> ClientMessage {
-        let (room, following) = (room(app), self.following());
+    pub fn open(&mut self, thread: ThreadId) -> ClientMessage {
+        let (room, following) = (self.terminal_room(), self.following());
         let stage = Stage::Opening(Held::default());
         self.shown = Some(Shown { thread, following, terminal: None, emulator: None, stage, room });
         self.area.clear();
@@ -166,11 +181,11 @@ impl TerminalPage {
     /// What follows the terminal shown again on a new connection, which follows nothing, once the daemon has said
     /// that `thread` is the thread it shows: if the terminal ran as the link dropped. It follows that terminal and no
     /// other, starting none, and the terminal shows as last drawn until the daemon sends it.
-    pub fn follow_again(&mut self, app: &App, thread: ThreadId) -> Option<ClientMessage> {
-        let following = self.following();
+    pub fn follow_again(&mut self, thread: ThreadId) -> Option<ClientMessage> {
+        let (room, following) = (self.terminal_room(), self.following());
         let shown = self.shown.as_mut().filter(|shown| shown.thread == thread)?;
         let terminal = shown.terminal.filter(|_| matches!(shown.stage, Stage::Running | Stage::Following))?;
-        (shown.stage, shown.following, shown.room) = (Stage::Following, following, room(app));
+        (shown.stage, shown.following, shown.room) = (Stage::Following, following, room);
         Some(ClientMessage::FollowTerminal { thread, terminal, size: shown.room, following })
     }
 
@@ -203,9 +218,9 @@ impl TerminalPage {
     }
 
     /// What asks the daemon to give the terminal shown this interface's room, if it has changed since it was asked.
-    pub fn resized(&mut self, app: &App) -> Option<ClientMessage> {
+    pub fn resized(&mut self) -> Option<ClientMessage> {
+        let room = self.terminal_room();
         let shown = self.shown.as_mut().filter(|shown| matches!(shown.stage, Stage::Running))?;
-        let room = room(app);
         if shown.room == room {
             return None;
         }
@@ -295,7 +310,7 @@ impl TerminalPage {
             true => (self.theme.warning, crate::theme::painted(&self.theme).background),
             false => (self.theme.highlight_bg, self.theme.highlight_fg),
         };
-        let width = usize::from(app.size().0);
+        let width = usize::from(self.room.width());
         // The bar's margins, and a gap before the status.
         let status = cut_end(app, &status, width.saturating_sub(2));
         let room = width.saturating_sub(4 + columns(app, &status));

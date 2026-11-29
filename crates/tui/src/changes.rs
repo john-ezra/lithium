@@ -9,6 +9,7 @@
 //! rows that fit are given widgets, so a change of thousands of lines costs what a screenful does.
 
 use crate::fit::{broken, columns, cut_end, cut_start, fitted, one_line, printable, shown_reason, wrapped};
+use crate::frame::Room;
 use crate::machine::ThreadAt;
 use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Since};
 use opentui::input::KeyEvent;
@@ -70,11 +71,13 @@ pub struct Changes {
     /// The rows of the file chosen, as last laid out, for the width and the way they were laid out for.
     laid: Option<Laid>,
     theme: Theme,
+    /// Where it draws.
+    room: Room,
     colors: DiffColors,
 }
 
 /// How many rows of the page each part of the view gets, but the bar, the notes, and the keys.
-struct Room {
+struct Parts {
     listed: usize,
     rule: bool,
     change: usize,
@@ -132,7 +135,7 @@ enum Hunked<'a> {
 
 impl Changes {
     /// A view of no changes, hidden.
-    pub fn new(app: &App) -> Self {
+    pub fn new(app: &App, room: &Room) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -181,6 +184,7 @@ impl Changes {
             side_by_side: false,
             laid: None,
             theme,
+            room: room.clone(),
             colors,
         }
     }
@@ -256,7 +260,7 @@ impl Changes {
         }
         // Too narrow for two sides, s would change nothing, so it keeps what was chosen for a wider terminal.
         if key.matches("s") {
-            if app.size().0 >= SIDE_BY_SIDE_LEAST {
+            if self.room.width() >= SIDE_BY_SIDE_LEAST {
                 self.side_by_side = !self.side_by_side;
                 self.top = 0;
             }
@@ -272,7 +276,7 @@ impl Changes {
             (self.chosen, self.top) = (step(self.chosen, -1), 0);
             return None;
         }
-        let page = isize::try_from(self.room(app).change).unwrap_or(1).max(1);
+        let page = isize::try_from(self.parts(app).change).unwrap_or(1).max(1);
         let by = match () {
             () if key.matches("up") => -1,
             () if key.matches("down") => 1,
@@ -289,18 +293,18 @@ impl Changes {
     /// How the page's rows go, but the bar's, the notes', and the keys': to the list of files, a third of them at
     /// most but always the file chosen, then the rule, then the change of the file chosen; or, with no row left for
     /// the change, all to the list, with no rule above nothing.
-    fn room(&self, app: &App) -> Room {
-        let (width, height) = app.size();
+    fn parts(&self, app: &App) -> Parts {
+        let (width, height) = self.room.size();
         let notes = self.notes(app, width).len();
         let files = self.files_read();
         let rest = usize::from(height).saturating_sub(2 + notes);
         if files == 0 {
-            return Room { listed: 0, rule: false, change: rest };
+            return Parts { listed: 0, rule: false, change: rest };
         }
         let listed = files.min((rest.saturating_sub(1) / 3).max(1)).min(rest);
         match rest - listed {
-            left if left >= 2 => Room { listed, rule: true, change: left - 1 },
-            _ => Room { listed: files.min(rest), rule: false, change: 0 },
+            left if left >= 2 => Parts { listed, rule: true, change: left - 1 },
+            _ => Parts { listed: files.min(rest), rule: false, change: 0 },
         }
     }
 
@@ -350,11 +354,11 @@ impl Changes {
         let room = usize::from(width).saturating_sub(2);
         let lines: Vec<String> = partial.iter().chain(&narrow).flat_map(|note| wrapped(app, note, room)).collect();
         // No more than leaves the change some rows.
-        let most = usize::from(app.size().1).saturating_sub(6) / 2;
+        let most = usize::from(self.room.height()).saturating_sub(6) / 2;
         if lines.len() <= most {
             return lines;
         }
-        let fits = usize::from(app.size().1).saturating_sub(2);
+        let fits = usize::from(self.room.height()).saturating_sub(2);
         partial.iter().take(fits).map(|note| cut_end(app, note, room)).collect()
     }
 
@@ -369,7 +373,7 @@ impl Changes {
         reachable: bool,
         (threads, terminal): (Option<String>, Option<String>),
     ) {
-        let (width, _) = app.size();
+        let (width, _) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let (title, status) = match &self.state {
             State::Reading => ("Changes".to_owned(), "reading".to_owned()),
@@ -398,8 +402,8 @@ impl Changes {
             .height(u16::try_from(notes.len()).unwrap_or(0))
             .visible(!notes.is_empty());
         let files = self.files_read();
-        let room = self.room(app);
-        let scrolls = room.change > 0 && self.chosen_rows(app) > room.change;
+        let parts = self.parts(app);
+        let scrolls = parts.change > 0 && self.chosen_rows(app) > parts.change;
         let other_way = if self.side_by_side { "s one column" } else { "s side by side" };
         let keys = [
             Some("esc back"),
@@ -432,14 +436,14 @@ impl Changes {
         if let Some((said, color)) = said {
             self.rule.visible(false);
             self.files.height(0);
-            for line in wrapped(app, &said, inside).into_iter().take(room.change) {
+            for line in wrapped(app, &said, inside).into_iter().take(parts.change) {
                 self.rows.add(&Text::new(app, line).fg(color).padding_x(1).wrap(WrapMode::None));
             }
             return;
         }
-        self.draw_files(app, room.listed);
-        self.rule.visible(room.rule).set_text("─".repeat(usize::from(width)));
-        self.draw_change(app, room.change);
+        self.draw_files(app, parts.listed);
+        self.rule.visible(parts.rule).set_text("─".repeat(usize::from(width)));
+        self.draw_change(app, parts.change);
     }
 
     /// The turn the item `turn` opened as the title names it: the latest, as T3 Code names it, or by its number.
@@ -454,7 +458,7 @@ impl Changes {
     /// Draws the list of files in `room` rows, from the one that keeps the file chosen in view.
     fn draw_files(&mut self, app: &App, room: usize) {
         let State::Read(diff) = &self.state else { return };
-        let inside = usize::from(app.size().0).saturating_sub(2);
+        let inside = usize::from(self.room.width()).saturating_sub(2);
         self.files_top = self.files_top.min(self.chosen).max((self.chosen + 1).saturating_sub(room));
         self.files.height(u16::try_from(room).unwrap_or(u16::MAX));
         for (number, file) in diff.files.iter().enumerate().skip(self.files_top).take(room) {
@@ -484,7 +488,7 @@ impl Changes {
     fn chosen_rows(&mut self, app: &App) -> usize {
         let State::Read(diff) = &self.state else { return 0 };
         let Some(file) = diff.files.get(self.chosen) else { return 0 };
-        let width = app.size().0;
+        let width = self.room.width();
         let side_by_side = self.shows_side_by_side(width);
         let fresh = self
             .laid
@@ -535,7 +539,7 @@ impl Changes {
                 line.add(&Text::new(app, spans).wrap(WrapMode::None));
             }
             Row::Pair(left, right) => {
-                let (left_width, right_width) = halves(app.size().0);
+                let (left_width, right_width) = halves(self.room.width());
                 line.add(&self.pane(app, laid, left.as_ref(), left_width));
                 line.add(&Text::new(app, " │ ").fg(theme.border).shrink(0.0).wrap(WrapMode::None));
                 line.add(&self.pane(app, laid, right.as_ref(), right_width));

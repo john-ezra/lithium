@@ -6,6 +6,7 @@
 
 use crate::chooser::{Drawn, draw_choices};
 use crate::fit::{cut_end, fitted, one_line, shown_reason, wrapped};
+use crate::frame::Room;
 use nullcode_protocol::{Account, Model, ModelList, OptionValue, Options, Writer};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -50,6 +51,8 @@ pub struct WriterPage {
     /// The first of the writer's lines shown.
     top: usize,
     theme: Theme,
+    /// Where it draws.
+    room: Room,
 }
 
 /// Who writes once the agent `agent`, an account with the provider named `provider`, is chosen, as T3 Code has each
@@ -67,7 +70,7 @@ fn provider_default(provider: &str, agent: &str) -> Writer {
 
 impl WriterPage {
     /// A writer, hidden.
-    pub fn new(app: &App) -> Self {
+    pub fn new(app: &App, room: &Room) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -77,7 +80,21 @@ impl WriterPage {
         view.visible(false);
         let (writer, writers, models, cursor, top) = (None, Vec::new(), HashMap::new(), None, 0);
         let (accounts, machine) = (Vec::new(), None);
-        Self { view, title, rows, keys, writer, writers, models, accounts, machine, cursor, top, theme }
+        Self {
+            view,
+            title,
+            rows,
+            keys,
+            writer,
+            writers,
+            models,
+            accounts,
+            machine,
+            cursor,
+            top,
+            theme,
+            room: room.clone(),
+        }
     }
 
     /// The agent that writes, once the daemon has said.
@@ -200,7 +217,7 @@ impl WriterPage {
 
     /// Draws the writer as it stands, from the line that keeps the cursor in view.
     pub fn draw(&mut self, app: &App) {
-        let (width, height) = app.size();
+        let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let title = self
             .machine

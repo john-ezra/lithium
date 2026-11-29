@@ -1,0 +1,81 @@
+//! How the terminal's columns are shared out among what shows side by side: the threads column, the page or the view
+//! over it, and the details column.
+//!
+//! The share is decided here, from numbers alone, as [`crate::page`] decides the page's rows. A view draws in the
+//! [`Room`] it is given and never by the terminal's size, so it need not know what shows beside it.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+/// The columns of the threads column, as T3 Code's sidebar is 256 pixels by default.
+pub const THREADS: u16 = 32;
+
+/// The columns of the details column.
+pub const DETAILS: u16 = 36;
+
+/// The columns the page keeps before a column shows beside it, as T3 Code keeps its main column 640 pixels.
+pub const PAGE_LEAST: u16 = 80;
+
+/// What there is to show beside the page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wants {
+    /// The threads, which a page shows behind.
+    pub threads: bool,
+    /// The details of the thread on the page, which shows with no view over it.
+    pub details: bool,
+}
+
+/// The columns each gets. One given none does not show beside the page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Columns {
+    pub threads: u16,
+    /// The page's, or those of the view over it.
+    pub page: u16,
+    pub details: u16,
+}
+
+/// The columns of a terminal `width` columns wide that each of `wants` gets: the threads column while the page keeps
+/// [`PAGE_LEAST`] beside it, then the details column while the page still does, and the page all that is left.
+pub fn share(width: u16, wants: Wants) -> Columns {
+    let mut page = width;
+    let mut take = |wanted: bool, columns: u16| match page.checked_sub(columns) {
+        Some(left) if wanted && left >= PAGE_LEAST => {
+            page = left;
+            columns
+        }
+        _ => 0,
+    };
+    let threads = take(wants.threads, THREADS);
+    let details = take(wants.details, DETAILS);
+    Columns { threads, page, details }
+}
+
+/// The columns and rows a view is given to draw in, as the screen last shared the terminal out. Each view that draws
+/// in the same place holds the same room.
+#[derive(Clone, Debug, Default)]
+pub struct Room(Rc<Cell<(u16, u16)>>);
+
+impl Room {
+    /// A room `width` columns by `height` rows.
+    pub fn new(width: u16, height: u16) -> Self {
+        Self(Rc::new(Cell::new((width, height))))
+    }
+
+    /// Its columns and its rows.
+    pub fn size(&self) -> (u16, u16) {
+        self.0.get()
+    }
+
+    pub fn width(&self) -> u16 {
+        self.size().0
+    }
+
+    pub fn height(&self) -> u16 {
+        self.size().1
+    }
+
+    /// Gives it `width` columns by `height` rows.
+    pub fn set(&self, width: u16, height: u16) {
+        self.0.set((width, height));
+    }
+}

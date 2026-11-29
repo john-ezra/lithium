@@ -9,6 +9,7 @@ mod conversation;
 mod drafts;
 mod find;
 mod fit;
+mod frame;
 mod input;
 mod issues;
 mod keys;

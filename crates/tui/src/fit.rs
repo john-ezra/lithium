@@ -248,6 +248,27 @@ pub fn fitted(app: &App, hints: &[&str], room: usize) -> String {
         .unwrap_or_default()
 }
 
+/// `hints`, the most important first, in lines of at most `room` of `app`'s columns, each hint whole on its line and
+/// set off as [`fitted`] sets them off, in at most `rows` lines: those the lines have no room for are dropped from the
+/// least important end, and a hint too long for a line alone is cut to it.
+pub fn fitted_lines(app: &App, hints: &[&str], room: usize, rows: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for hint in hints {
+        if let Some(last) = lines.last_mut() {
+            let longer = format!("{last} · {hint}");
+            if columns(app, &longer) < room {
+                *last = longer;
+                continue;
+            }
+        }
+        if lines.len() == rows {
+            break;
+        }
+        lines.push(format!(" {}", cut_end(app, hint, room.saturating_sub(2))));
+    }
+    lines
+}
+
 /// `hints`, as [`fitted`] joins them, but where they do not all fit, those that yield give way first, the last of them
 /// first, so that the keys that matter most keep their place however many come before them.
 pub fn fitted_yielding(app: &App, mut hints: Vec<(String, bool)>, room: usize) -> String {

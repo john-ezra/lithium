@@ -6,6 +6,7 @@
 //! start in where a project names none, as T3 Code's settings for new threads do, each choice sent as it is made.
 
 use crate::fit::{columns, cut_end, fitted, one_line, shown_reason, wrapped};
+use crate::frame::Room;
 use nullcode_protocol::{
     DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, Remembered, RuntimeMode, Selection,
 };
@@ -127,11 +128,13 @@ pub struct Chooser {
     /// The first of the chooser's lines shown.
     top: usize,
     theme: Theme,
+    /// Where it draws.
+    room: Room,
 }
 
 impl Chooser {
     /// A chooser, hidden.
-    pub fn new(app: &App) -> Self {
+    pub fn new(app: &App, room: &Room) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -156,6 +159,7 @@ impl Chooser {
             placed: false,
             top: 0,
             theme,
+            room: room.clone(),
         }
     }
 
@@ -396,7 +400,7 @@ impl Chooser {
 
     /// Draws the chooser as it stands, from the line that keeps the cursor in view.
     pub fn draw(&mut self, app: &App) {
-        let (width, height) = app.size();
+        let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let title = match &self.project {
             Some((title, ..)) => format!("New threads in {}", one_line(app, title)),

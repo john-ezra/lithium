@@ -26,6 +26,7 @@ use crate::find::{self, FindLine};
 use crate::fit::{
     columns, cut_end, cut_start, fitted_yielding, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
+use crate::frame::{self, Columns, Room};
 use crate::issues::{self, Issues};
 use crate::keys::{self, Command, Keys, Place, Pressed};
 use crate::limits::{self, Form, Said};
@@ -94,6 +95,9 @@ pub fn build(
     send: impl FnMut(Machine, ClientMessage) -> bool + 'static,
 ) {
     let theme = app.theme();
+    let (width, height) = app.size();
+    // The page's, which each view that shows over the page shares, and the list's.
+    let (room, threads) = (Room::new(width, height), Room::new(width, height));
     // Each is cut to fit, so that the bar is a row.
     let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
     let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -126,9 +130,9 @@ pub fn build(
         .child(&tray)
         .child(&message);
     let others = Text::new(app, "").fg(theme.warning).padding_x(2).wrap(WrapMode::None).visible(false);
-    let choice = Choice::new(app, &message);
-    let find = FindLine::new(app);
-    let menu = Menu::new(app);
+    let choice = Choice::new(app, &room, &message);
+    let find = FindLine::new(app, &room);
+    let menu = Menu::new(app, &room);
     let body = View::new(app).column();
     let page = View::new(app)
         .column()
@@ -144,34 +148,36 @@ pub fn build(
         .child(&message_box);
     let now = Rc::new(now);
     let keys = Rc::new(RefCell::new(keys));
-    let mut list = List::new(app, home.clone(), machines.clone(), keys.clone(), {
+    let mut list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), {
         let now = now.clone();
         move || now()
     });
     list.set_notifying(notifications.mode().hint());
-    let changes = Changes::new(app);
-    let terminal = TerminalPage::new(app);
-    let chooser = Chooser::new(app);
-    let agents = Agents::new(app);
-    let actions = Actions::new(app);
-    let accounts = Accounts::new(app, {
+    let changes = Changes::new(app, &room);
+    let terminal = TerminalPage::new(app, &room);
+    let chooser = Chooser::new(app, &room);
+    let agents = Agents::new(app, &room);
+    let actions = Actions::new(app, &room);
+    let accounts = Accounts::new(app, &room, {
         let now = now.clone();
         Box::new(move || now())
     });
-    let rewind = Rewind::new(app);
-    let search = Search::new(app, home.clone());
-    let issues = Issues::new(app);
-    let schedules = Schedules::new(app);
-    let writer = WriterPage::new(app);
-    app.root().add(&page).add(&list.view).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view);
-    app.root().add(&actions.view).add(&rewind.view).add(&search.view).add(&issues.view).add(&accounts.view);
-    app.root().add(&schedules.view).add(&writer.view);
+    let rewind = Rewind::new(app, &room);
+    let search = Search::new(app, &room, home.clone());
+    let issues = Issues::new(app, &room);
+    let schedules = Schedules::new(app, &room);
+    let writer = WriterPage::new(app, &room);
+    let main = View::new(app).column().grow(1.0);
+    main.add(&page).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view).add(&actions.view);
+    main.add(&rewind.view).add(&search.view).add(&issues.view).add(&accounts.view).add(&schedules.view);
+    main.add(&writer.view);
+    app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main));
     let mut following = HashSet::new();
     let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
         Start::Thread(thread) => {
             following.insert(At::new(on, thread.id));
-            Shown::Thread(Conversation::new(app, *thread, true))
+            Shown::Thread(Conversation::new(app, &room, *thread, true))
         }
         Start::New { agent, folder } => Shown::New(New::named(agent, folder)),
         Start::Projects { agent } => Shown::New(New::named(agent, String::new())),
@@ -247,6 +253,10 @@ pub fn build(
         menu_rows: Cell::new(0),
         body,
         page,
+        main,
+        room,
+        threads,
+        columns: Columns::default(),
         refusal,
         visited: None,
         history: Vec::new(),
@@ -841,8 +851,16 @@ struct Screen {
     menu_rows: Cell<u16>,
     /// Where the conversation of a thread the daemon has shows.
     body: View,
-    /// Everything that shows the thread, which the list takes the place of.
+    /// Everything that shows the thread, which the list takes the place of, or shows beside.
     page: View,
+    /// What shows beside the threads column: the page, or the view over it.
+    main: View,
+    /// The room of the page, and of each view over it.
+    room: Room,
+    /// The list's room: the threads column, or else the whole terminal.
+    threads: Room,
+    /// How the terminal's columns were last shared out.
+    columns: Columns,
     /// Under the bar, what the page says of the daemon: why the link to it is down, or that it does not yet follow
     /// the thread shown; and the page's notes of what is in its box.
     refusal: Text,
@@ -1469,7 +1487,7 @@ impl Screen {
             return self.list.works(
                 app,
                 command,
-                &Here { machine: self.on, folder: &folder, agent: agent.as_deref(), project },
+                &Here { machine: self.on, thread: self.shown_id(), folder: &folder, agent: agent.as_deref(), project },
             );
         }
         match command {
@@ -1507,7 +1525,8 @@ impl Screen {
     fn run(&mut self, app: &App, command: Command) {
         if self.place() == Place::List && keys::entry_of(command).place != Place::Anywhere {
             let (folder, agent, project) = self.here();
-            let here = Here { machine: self.on, folder: &folder, agent: agent.as_deref(), project };
+            let here =
+                Here { machine: self.on, thread: self.shown_id(), folder: &folder, agent: agent.as_deref(), project };
             let chosen = self.list.run(app, command, &here);
             return self.list_chose(app, chosen);
         }
@@ -1779,7 +1798,7 @@ impl Screen {
             drop(conversation_now);
             conversation.borrow_mut().set_typed(app, typed);
         }
-        let width = usize::from(app.size().0);
+        let width = usize::from(self.room.width());
         let (title, folder, branch, agent, state, (running, stops), (scrolls, away), queue) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
@@ -1926,6 +1945,8 @@ impl Screen {
         if let Shown::Thread(conversation) = &self.shown {
             self.find.show_count(conversation.borrow().found());
         }
+        // The page's keys are named only while it has the keyboard, as they act only then.
+        let hints = if self.over.is_none() { hints } else { Vec::new() };
         // The border's two corners, and a stretch of it on each side of the title.
         self.message_box.bottom_title(fitted_yielding(app, hints, width.saturating_sub(4)));
         let others = self.list.asking_besides(self.shown_id());
@@ -2012,10 +2033,10 @@ impl Screen {
     /// say something where it said nothing, or the other way round, which changes the rows the page shares out. While
     /// a view covers the page, the row is said again as the page shows again.
     fn age(&self, app: &App) {
-        if self.over.is_some() || !self.session_room.get() {
+        if !self.page_shows() || !self.session_room.get() {
             return;
         }
-        let width = usize::from(app.size().0);
+        let width = usize::from(self.room.width());
         let Some(said) = self.session_says(app, width) else { return };
         let before = self.session_said.borrow().clone();
         if said == before {
@@ -2078,7 +2099,7 @@ impl Screen {
     /// `session` row if it has anything to say, the thread's conversation and its request, the new thread's worktree choice, what is said `about` the daemon, the
     /// notice if there is to be one, and the message box. A part given none is not drawn.
     fn lay_out(&self, app: &App, about: Option<&str>, notice: bool, session: bool) {
-        let (width, height) = app.size();
+        let (width, height) = self.room.size();
         // The refusal's margins.
         let room = usize::from(width).saturating_sub(2);
         let refusal = about.map(|about| (about, wrapped(app, about, room)));
@@ -2129,11 +2150,10 @@ impl Screen {
         self.tray.set_text(cut_end(app, &labels.join(" "), usize::from(inside))).visible(tray > 0);
         self.message.height(given.message - tray);
         self.message_box.height(given.message + 2).visible(given.message > 0);
-        // A widget hidden loses the keyboard, which the message box has whenever the page shows but while the branch
+        // A widget hidden loses the keyboard, which the message box has whenever the page has it but while the branch
         // of a worktree is typed, or find is open.
         let naming = self.choice.has_keyboard();
-        if given.message > 0 && self.page.is_visible() && !self.message.is_focused() && !naming && !self.find.is_open()
-        {
+        if given.message > 0 && self.over.is_none() && !self.message.is_focused() && !naming && !self.find.is_open() {
             self.message.focus();
         }
     }
@@ -2164,7 +2184,7 @@ impl Screen {
         // A conversation of its own, so that a request of the thread before cannot pass for one of this thread's, nor
         // its answer keys act here before this thread's own moment.
         let reachable = self.following.contains(&At::new(machine, thread.id));
-        let conversation = Conversation::new(app, thread, reachable);
+        let conversation = Conversation::new(app, &self.room, thread, reachable);
         self.show_page(app, machine, Shown::Thread(conversation));
     }
 
@@ -2241,7 +2261,39 @@ impl Screen {
         self.cover(app, Over::List);
     }
 
-    /// Shows `over` in the page's place, or in the place of the view that shows there.
+    /// Shares the terminal's columns out as [`frame::share`] decides, among the threads, which show beside the page
+    /// wherever a page is behind them, and what shows beside them, and gives each its room. The list is the threads
+    /// column where that has columns, and else the whole screen while it has the keyboard.
+    fn frame(&mut self, app: &App) {
+        let (width, height) = app.size();
+        self.columns = frame::share(width, frame::Wants { threads: !self.nowhere, details: false });
+        let (beside, listing) = (self.columns.threads > 0, self.over == Some(Over::List));
+        self.room.set(self.columns.page, height);
+        self.threads.set(if beside { self.columns.threads } else { width }, height);
+        self.list.set_column(beside);
+        self.list.view.width(self.threads.width()).visible(beside || listing);
+        self.main.visible(beside || !listing);
+        self.page.visible(matches!(self.over, None | Some(Over::List)));
+    }
+
+    /// Whether the page is on screen: with nothing over it, or beside the list while that has the keyboard.
+    fn page_shows(&self) -> bool {
+        self.over.is_none() || (self.over == Some(Over::List) && self.columns.threads > 0)
+    }
+
+    /// Draws the threads as they stand, if they show: beside the page, or in its place.
+    fn draw_threads(&mut self, app: &App) {
+        if self.columns.threads == 0 && self.over != Some(Over::List) {
+            return;
+        }
+        let (folder, agent, project) = self.here();
+        let here =
+            Here { machine: self.on, thread: self.shown_id(), folder: &folder, agent: agent.as_deref(), project };
+        self.list.draw(app, &here);
+    }
+
+    /// Shows `over` in the page's place, or in the place of the view that shows there. The list takes the keyboard,
+    /// and the page's place only where the threads have no column beside it.
     fn cover(&mut self, app: &App, over: Over) {
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, false);
@@ -2249,14 +2301,15 @@ impl Screen {
         if let Some(shown) = self.over.replace(over) {
             self.hide(shown);
         }
-        self.page.visible(false);
         app.blur();
+        if over == Over::List {
+            self.list.show(!self.nowhere, self.shown_id());
+        }
+        self.frame(app);
+        self.draw_threads(app);
         match over {
-            Over::List => {
-                let (folder, agent, project) = self.here();
-                let here = Here { machine: self.on, folder: &folder, agent: agent.as_deref(), project };
-                self.list.show(app, !self.nowhere, self.shown_id(), &here);
-            }
+            // The page beside the threads no longer names its keys.
+            Over::List => self.refresh(app),
             Over::Changes => {
                 self.changes.view.visible(true);
                 self.draw_over(app);
@@ -2869,7 +2922,7 @@ impl Screen {
     /// asking the daemon for it, if the thread is one the daemon has and the daemon can be asked.
     fn show_terminal(&mut self, app: &App) {
         if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
-            let open = self.terminal.open(app, thread.id);
+            let open = self.terminal.open(thread.id);
             (self.send)(thread.machine, open);
             self.cover(app, Over::Terminal);
         }
@@ -2895,8 +2948,10 @@ impl Screen {
         self.find.close();
         self.visited = None;
         self.moved_to_page();
-        if about.is_some() {
-            self.reveal(app);
+        match about {
+            Some(_) => self.reveal(app),
+            // The threads mark the thread now shown as the one open.
+            None => self.draw_threads(app),
         }
         was
     }
@@ -2937,11 +2992,7 @@ impl Screen {
     fn draw_over(&mut self, app: &App) {
         let down = self.disconnected.get(&self.on).map(down_word);
         match self.over {
-            Some(Over::List) => {
-                let (folder, agent, project) = self.here();
-                let here = Here { machine: self.on, folder: &folder, agent: agent.as_deref(), project };
-                self.list.draw(app, &here);
-            }
+            Some(Over::List) => self.draw_threads(app),
             Some(Over::Changes) => {
                 let bindings = self.keys.borrow();
                 let works = |command| self.works(app, command);
@@ -2953,7 +3004,7 @@ impl Screen {
             Some(Over::Terminal) => {
                 // Only while the daemon can be told, so that a new room it was not told is asked for once it can be.
                 if self.reachable()
-                    && let Some(resize) = self.terminal.resized(app)
+                    && let Some(resize) = self.terminal.resized()
                 {
                     (self.send)(self.on, resize);
                 }
@@ -3001,13 +3052,15 @@ impl Screen {
         }
     }
 
-    /// Shows the page, in the place of the view that shows there if one does, with the conversation on it on screen.
+    /// Shows the page, in the place of the view that shows there if one does, with the conversation on it on screen,
+    /// and gives it the keyboard.
     fn reveal(&mut self, app: &App) {
         self.wanted = None;
         if let Some(over) = self.over.take() {
             self.hide(over);
         }
-        self.page.visible(true);
+        self.frame(app);
+        self.draw_threads(app);
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, true);
         }
@@ -3026,7 +3079,8 @@ impl Screen {
     /// it shows stays so until it is shown again or another turn ends.
     fn visit(&mut self) {
         let Shown::Thread(conversation) = &self.shown else { return };
-        if !self.focused || self.over == Some(Over::List) || !self.reachable() {
+        let covered = self.over == Some(Over::List) && self.columns.threads == 0;
+        if !self.focused || covered || !self.reachable() {
             return;
         }
         let (id, ended, unseen) = {
@@ -3066,7 +3120,8 @@ impl Screen {
             return false;
         }
         let (folder, agent, project) = self.here();
-        let here = Here { machine: self.on, folder: &folder, agent: agent.as_deref(), project };
+        let here =
+            Here { machine: self.on, thread: self.shown_id(), folder: &folder, agent: agent.as_deref(), project };
         let chosen = self.list.key(app, key, &here);
         self.list_chose(app, chosen);
         true
@@ -3233,7 +3288,7 @@ impl Screen {
                 // The choice was the new thread's, which is now started.
                 self.choice.reset();
                 let agent = thread.agent.clone();
-                let conversation = Conversation::new(app, thread, true);
+                let conversation = Conversation::new(app, &self.room, thread, true);
                 self.body.add(&conversation.borrow().view);
                 let (Starting { first, files, first_id, selection, then_new, .. }, folder) =
                     match self.replace_shown(app, machine, Shown::Thread(conversation)) {
@@ -3274,7 +3329,7 @@ impl Screen {
                 self.install(app, machine, thread);
                 if let Some(conversation) = self.conversation_of(id) {
                     conversation.borrow_mut().set_reachable(app, true);
-                    if let Some(follow) = self.terminal.follow_again(app, id.id) {
+                    if let Some(follow) = self.terminal.follow_again(id.id) {
                         (self.send)(machine, follow);
                     }
                 }
@@ -3957,6 +4012,7 @@ impl Screen {
         self.hide(Over::Search);
         self.over = Some(over);
         self.view_of(over).visible(true);
+        self.frame(app);
         match over {
             Over::Rewind => self.rewind.shown_again(),
             Over::List => self.list.shown_again(),
@@ -4120,21 +4176,27 @@ impl Screen {
         true
     }
 
-    /// Redraws what shows the list: the list, if it is shown, and the thread's word of the others that ask; and tells
-    /// the user of each thread that has come to want them.
+    /// Redraws what shows the list: the threads, if they show, the palette, and the thread's word of the others that
+    /// ask; and tells the user of each thread that has come to want them.
     fn list_changed(&mut self, app: &App) {
         let rows = self.list.row_threads().map(|(id, thread, asks)| {
             (id, thread.title.as_str(), Watched { state: thread.state, asks, unseen: thread.unseen })
         });
         self.notifications.watch(app, self.focused, rows);
-        if matches!(self.over, Some(Over::List | Over::Search)) {
+        self.draw_threads(app);
+        if self.over == Some(Over::Search) {
             self.draw_over(app);
         }
         self.refresh(app);
     }
 
-    /// Redraws the page and whatever shows in its place, as for a terminal of a new size.
+    /// Shares the terminal's columns out again, and redraws the threads, the page, and whatever shows in its place,
+    /// as for a terminal of a new size.
     fn redraw(&mut self, app: &App) {
+        self.frame(app);
+        if self.over != Some(Over::List) {
+            self.draw_threads(app);
+        }
         self.draw_over(app);
         self.refresh(app);
     }
@@ -4307,9 +4369,9 @@ mod tests {
             worktree: true,
             ..Thread::new(THREAD, "test", "/home/someone/.local/state/nullcode/worktrees/project/nullcode-1")
         };
-        let (app, _) = showing(120, 10, made.clone());
+        let (app, _) = showing(110, 10, made.clone());
         let in_worktree = rows(&settled(&app))[0].clone();
-        let (app, _) = showing(120, 10, Thread { head: None, ..made });
+        let (app, _) = showing(110, 10, Thread { head: None, ..made });
         let worktree_gone = rows(&settled(&app))[0].clone();
 
         assert_eq!(rows(&unknown)[0], "Earlier question · ~/project · test idle", "{unknown}");
@@ -4445,6 +4507,28 @@ mod tests {
                 ThreadEvent::TurnCompleted,
             ],
         )
+    }
+
+    /// Beside the page the threads mark the row of the thread the page shows, and the mark follows to a thread opened
+    /// from them.
+    #[test]
+    fn the_threads_beside_the_page_mark_the_thread_it_shows_and_follow_one_opened_from_them() {
+        let (app, _) = listing(120, 24, threads());
+        let first = settled(&app);
+        app.press("ctrl+t");
+        app.press("enter");
+        app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
+        let opened = settled(&app);
+
+        let column = |row: &str| row.chars().take(usize::from(frame::THREADS)).collect::<String>();
+        let marked = |frame: &str| {
+            rows(&frame.lines().filter(|row| row.starts_with('▎')).map(column).collect::<Vec<_>>().join("\n"))
+        };
+        let shown = |frame: &str| frame.lines().next().unwrap_or_default().trim().to_owned();
+        assert!(shown(&first).starts_with("Earlier question"), "{first}");
+        assert_eq!(marked(&first), ["▎ Earlier question"], "{first}");
+        assert!(shown(&opened).starts_with("Write the notes"), "{opened}");
+        assert_eq!(marked(&opened), ["▎ ◆ Write the notes"], "{opened}");
     }
 
     /// Once the link is back the screen asks the new connection for the list and for each thread it follows, the one

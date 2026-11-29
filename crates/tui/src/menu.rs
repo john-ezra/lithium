@@ -3,6 +3,7 @@
 //! narrows as more is typed, and puts what is chosen in place of that word.
 
 use crate::fit::{columns, cut_end, one_line};
+use crate::frame::Room;
 use nullcode_protocol::{ClientMessage, Command, CommandList, FileEntry, Skill};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -135,6 +136,8 @@ struct Files {
 pub struct Menu {
     pub view: View,
     theme: Theme,
+    /// Where it draws.
+    room: Room,
     /// The word whose menu shows, if one does.
     open: Option<Trigger>,
     /// The word whose menu escape closed, which does not open again while the cursor stays on it.
@@ -152,12 +155,13 @@ pub struct Menu {
 }
 
 impl Menu {
-    pub fn new(app: &App) -> Self {
+    pub fn new(app: &App, room: &Room) -> Self {
         let view = View::new(app).column().overflow(Overflow::Hidden);
         view.visible(false);
         Self {
             view,
             theme: app.theme(),
+            room: room.clone(),
             open: None,
             dismissed: None,
             marked: None,
@@ -458,7 +462,7 @@ impl Menu {
         if rows == 0 {
             return;
         }
-        let inside = usize::from(app.size().0).saturating_sub(4);
+        let inside = usize::from(self.room.width()).saturating_sub(4);
         if self.entries.is_empty() {
             let said = Text::new(app, cut_end(app, &self.empty(app), inside)).fg(self.theme.muted).wrap(WrapMode::None);
             self.view.add(&View::new(app).row().padding_x(2).child(&said));

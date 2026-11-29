@@ -18,8 +18,9 @@
 
 use crate::conversation::ARM_AFTER;
 use crate::fit::{
-    columns, cut_end, cut_start, fitted, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
+    columns, cut_end, cut_start, fitted, fitted_lines, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
 };
+use crate::frame::Room;
 use crate::keys::{Command, Keys, Place, Pressed, entry_of};
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
@@ -118,11 +119,21 @@ enum Asking {
 
 pub struct List {
     pub view: View,
+    /// Where it draws: the threads column, or else the whole terminal.
+    room: Room,
+    /// Whether it is the threads column, with the page beside it, rather than the whole screen.
+    column: bool,
+    /// Whether it has the keyboard, as it has whenever it shows as the whole screen. Without it the list shows its
+    /// rows alone, with none chosen.
+    keyboard: bool,
+    bar: View,
     title: Text,
     status: Text,
     rows: View,
+    /// Under the rows: the notice, what is typed, and the keys.
+    foot: View,
     /// What the list says under its threads until the next key, such as why the daemon would not open or delete a
-    /// thread. It stays while the list is hidden, to show when it next shows.
+    /// thread. It stays while the list has no keyboard, to show when it next has it.
     said: Option<Said>,
     /// The deletion the user is asked to confirm, if one is.
     confirming: Option<Confirmation>,
@@ -153,8 +164,10 @@ pub struct List {
     open_settled: HashSet<ProjectAt>,
     /// The time by the machine's clock, in seconds since the Unix epoch, for how long ago a thread was archived.
     now: Box<dyn Fn() -> u64>,
-    /// The first of the list's rows shown.
+    /// The first of the list's lines shown, its rows and, in the column, the blank lines between its projects.
     top: usize,
+    /// How many of its rows the list last drew, which a page up or down moves by.
+    drawn: usize,
     home: Option<String>,
     machines: Machines,
     /// The word for the link to each machine's daemon that is down, while it is.
@@ -271,8 +284,53 @@ impl Row<'_> {
     }
 }
 
+/// Where a thread stands, as its row says it: its deletion awaiting the daemon, finished unseen, or in a state.
+#[derive(Clone, Copy)]
+enum Stands {
+    Deleting,
+    Done,
+    In(ThreadState),
+}
+
+impl Stands {
+    /// The word for it, and its color.
+    fn word(self, theme: &Theme) -> (&'static str, Color) {
+        match self {
+            Stands::Deleting => ("deleting", theme.muted),
+            Stands::Done => ("done", theme.success),
+            Stands::In(state) => state_word(state, theme),
+        }
+    }
+
+    /// The mark that says it in a narrow list, in the word's color: none for a thread at rest.
+    fn mark(self) -> &'static str {
+        match self {
+            Stands::Deleting => "·",
+            Stands::Done => "✓",
+            Stands::In(ThreadState::Working) => "●",
+            Stands::In(ThreadState::Asking) => "◆",
+            Stands::In(ThreadState::Failed) => "✕",
+            Stands::In(ThreadState::Idle) => "",
+        }
+    }
+}
+
 /// The columns a thread's state takes, its longest word and a gap.
 const STATE_COLUMNS: usize = 9;
+
+/// The columns a thread's state takes in a narrow list, its mark and a gap.
+const MARK_COLUMNS: usize = 2;
+
+/// The fewest columns inside a list in which a thread's row says where it stands in a word. In a narrower list a mark
+/// says it, so that the title keeps the room, and what the list asks for is typed in a row of its own under the
+/// question.
+const WORD_LEAST: usize = 48;
+
+/// The rows a list in the column keeps for its rows before its keys take more than a row.
+const ROWS_LEAST: usize = 5;
+
+/// The columns before what a row says, which its marks keep: the open thread's, and the mark of the row chosen.
+const GUTTER: u16 = 3;
 
 /// The fewest columns a title is cut to before the branch or the agent's name gives way to it.
 const TITLE_LEAST: usize = 12;
@@ -390,10 +448,12 @@ impl<'a> OnMachine<'a> {
     }
 }
 
-/// Where the page the list shows over is: its folder, its agent, if it has one yet, and its project, once known, for a
-/// new thread and a relative path to start from.
+/// Where the page the list shows over, or beside, is: its folder, its agent, if it has one yet, and its project, once
+/// known, for a new thread and a relative path to start from.
 pub struct Here<'a> {
     pub machine: Machine,
+    /// The thread it shows, if it is one its daemon has, which the list marks as the one open.
+    pub thread: Option<ThreadAt>,
     pub folder: &'a str,
     pub agent: Option<&'a str>,
     pub project: Option<ProjectAt>,
@@ -454,6 +514,7 @@ impl List {
     /// `now` is the time by the machine's clock, in seconds since the Unix epoch.
     pub fn new(
         app: &App,
+        room: &Room,
         home: Option<String>,
         machines: Machines,
         bindings: Rc<RefCell<Keys>>,
@@ -462,29 +523,29 @@ impl List {
         let theme = app.theme();
         // Each line of the list is one row, cut to fit rather than wrapped, so that it takes the one row counted for
         // it, and the row chosen is always one drawn.
-        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
-        let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
-        let bar = View::new(app)
-            .row()
-            .justify(Justify::SpaceBetween)
-            .padding_x(1)
-            .bg(theme.highlight_bg)
-            .child(&title)
-            .child(&status);
+        let title = Text::new(app, "").bold().wrap(WrapMode::None);
+        let status = Text::new(app, "").wrap(WrapMode::None);
+        let bar = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&status);
         let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
         let notice = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
         let prompt = Text::new(app, "").fg(theme.muted).shrink(0.0).wrap(WrapMode::None);
-        let input = Input::new(app).grow(1.0);
-        let typing = View::new(app).row().padding_x(1).child(&prompt).child(&input).visible(false);
+        let input = Input::new(app);
+        let typing = View::new(app).padding_x(1).child(&prompt).child(&input).visible(false);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-        let view =
-            View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&typing).child(&keys);
+        let foot = View::new(app).column().shrink(0.0).child(&notice).child(&typing).child(&keys);
+        // As wide as its room, which the screen gives it.
+        let view = View::new(app).column().shrink(0.0).child(&bar).child(&rows).child(&foot);
         view.visible(false);
-        Self {
+        let mut list = Self {
             view,
+            room: room.clone(),
+            column: false,
+            keyboard: false,
+            bar,
             title,
             status,
             rows,
+            foot,
             said: None,
             confirming: None,
             deleting: HashMap::new(),
@@ -504,13 +565,37 @@ impl List {
             open_settled: HashSet::new(),
             now: Box::new(now),
             top: 0,
+            drawn: 0,
             home,
             machines,
             down: HashMap::new(),
             notifying: entry_of(Command::Notify).hint,
             bindings,
             theme,
-        }
+        };
+        list.set_column(false);
+        list
+    }
+
+    /// Takes it that the list shows as the threads column, with the page beside it, if `column`, and else as the
+    /// whole screen. The column is a fill a step off the background from top to bottom, with a row's margin above
+    /// and below, and a heading with a row under it in place of the bar.
+    pub fn set_column(&mut self, column: bool) {
+        self.column = column;
+        let (theme, margin, left) = (&self.theme, u16::from(column), self.margin());
+        self.view.bg(if column { theme.surface } else { theme.background }).padding_y(margin);
+        self.bar.bg(if column { theme.surface } else { theme.highlight_bg }).padding_edge(Edge::Bottom, margin);
+        self.bar.padding_edge(Edge::Left, left);
+        self.notice.padding_edge(Edge::Left, left);
+        self.typing.padding_edge(Edge::Left, left);
+        // Each line of the keys begins with a column of its own.
+        self.keys.padding_edge(Edge::Left, left - 1);
+    }
+
+    /// The columns before what the list's head and its foot say: in the column those before what its rows say, so
+    /// that all of it begins in one column.
+    fn margin(&self) -> u16 {
+        if self.column { GUTTER } else { 1 }
     }
 
     /// Replaces every project of `machine` with `projects` and every summary of its with `threads`, as its daemon
@@ -530,7 +615,7 @@ impl List {
         self.listed.insert(machine);
         if !self.order().iter().any(|row| Some(*row) == self.cursor) {
             self.cursor = None;
-            if self.view.is_visible() {
+            if self.keyboard {
                 self.choose_for(shown);
             }
         }
@@ -711,13 +796,18 @@ impl List {
     /// its deletion awaits the daemon; asking while it or a thread under it asks; done once it has finished unseen; and
     /// failed only until its failure is seen, as T3 Code's rows show them.
     fn row_word(&self, machine: Machine, thread: &ThreadSummary) -> (&'static str, Color) {
-        let (theme, at) = (&self.theme, At::new(machine, thread.id));
+        self.row_stands(machine, thread).word(&self.theme)
+    }
+
+    /// Where `thread` stands, as [`Self::row_word`] says it.
+    fn row_stands(&self, machine: Machine, thread: &ThreadSummary) -> Stands {
+        let at = At::new(machine, thread.id);
         match thread.state {
-            _ if self.deleting.contains_key(&at) => ("deleting", theme.muted),
-            _ if self.asks(at, None) => state_word(ThreadState::Asking, theme),
-            ThreadState::Idle if thread.unseen => ("done", theme.success),
-            ThreadState::Failed if !thread.unseen => state_word(ThreadState::Idle, theme),
-            state => state_word(state, theme),
+            _ if self.deleting.contains_key(&at) => Stands::Deleting,
+            _ if self.asks(at, None) => Stands::In(ThreadState::Asking),
+            ThreadState::Idle if thread.unseen => Stands::Done,
+            ThreadState::Failed if !thread.unseen => Stands::In(ThreadState::Idle),
+            state => Stands::In(state),
         }
     }
 
@@ -740,20 +830,18 @@ impl List {
         }
     }
 
-    /// Shows the list in place of whatever shows, a page `behind` it or none, choosing the first thread that asks,
-    /// but `shown`, the thread the screen shows; else `shown`; else the row chosen before; and draws it as
-    /// [`Self::draw`] does.
-    pub fn show(&mut self, app: &App, behind: bool, shown: Option<ThreadAt>, here: &Here) {
+    /// Gives the list the keyboard, a page `behind` it or none, choosing the first thread that asks, but `shown`, the
+    /// thread the screen shows; else `shown`; else the row chosen before.
+    pub fn show(&mut self, behind: bool, shown: Option<ThreadAt>) {
         self.behind = behind;
+        self.keyboard = true;
         self.choose_for(shown);
-        self.view.visible(true);
-        self.draw(app, here);
     }
 
-    /// Hides the list, which ends a confirmation it asks, and what it asks to be typed, and leaves the archived
-    /// threads, if it shows them, for the others.
+    /// Takes the keyboard from the list, which ends a confirmation it asks, and what it asks to be typed, and leaves
+    /// the archived threads, if it shows them, for the others.
     pub fn hide(&mut self) {
-        self.view.visible(false);
+        self.keyboard = false;
         self.archive = false;
         self.confirming = None;
         self.asking = None;
@@ -947,7 +1035,6 @@ impl List {
     /// for the agent a new thread carries, its folder when the list has no row to take it from, and a relative path to
     /// start from.
     pub fn key(&mut self, app: &App, key: &KeyEvent, here: &Here) -> Option<Chosen> {
-        let room = self.room(app);
         if self.confirming.is_some() {
             return self.confirm(key);
         }
@@ -955,7 +1042,7 @@ impl List {
             return self.typed(app, key, asking, here);
         }
         self.said = None;
-        let page = isize::try_from(room).unwrap_or(1).max(1);
+        let page = isize::try_from(self.drawn).unwrap_or(1).max(1);
         let moved = match () {
             () if key.matches("up") => Some(-1),
             () if key.matches("down") => Some(1),
@@ -997,7 +1084,7 @@ impl List {
 
     /// The row chosen, which is none where no row fits, since none is drawn.
     fn chosen(&self, app: &App) -> Option<Spot> {
-        self.cursor.filter(|_| self.room(app) > 0)
+        self.cursor.filter(|_| self.fits(app, self.keys_least(app)) > 0)
     }
 
     /// The thread of the row chosen, if it is a thread's.
@@ -1258,10 +1345,11 @@ impl List {
     /// then say so.
     fn arm(&self, app: &App, showing: &Showing, named: &'static [&'static str]) {
         let (armed, keys): (Weak<Cell<bool>>, Text) = (Rc::downgrade(&showing.armed), self.keys.clone());
+        let (room, column) = (self.room.clone(), self.column);
         app.set_timeout(ARM_AFTER, move |cx| {
             if let Some(armed) = armed.upgrade() {
                 armed.set(true);
-                keys.set_text(fitted(cx.app(), named, usize::from(cx.app().size().0)));
+                keys.set_text(keys_lines(cx.app(), named, room.width(), column, usize::MAX).join("\n"));
             }
         });
     }
@@ -1274,27 +1362,72 @@ impl List {
         self.cursor = Some(order[at.saturating_add_signed(by).min(last)]);
     }
 
-    /// How many of the list's rows fit: all the page's but the bar's, the keys', the notice's, and the row to type
-    /// in while it shows, and none on a page too narrow to mark the row chosen.
-    fn room(&self, app: &App) -> usize {
-        let (width, height) = app.size();
-        if width < 3 {
-            return 0;
-        }
-        let typing = usize::from(self.asking.is_some());
-        usize::from(height).saturating_sub(2 + typing + self.notice_rows(app))
+    /// The columns inside the list's margins, for what its head and its foot say.
+    fn inside(&self) -> usize {
+        usize::from(self.room.width().saturating_sub(self.margin() + 1))
     }
 
-    /// The rows the notice takes, a refusal or a confirmation: as many as it needs, of all but the bar's and the
-    /// keys'.
+    /// The columns for what a row says, between its marks and the margin on its right.
+    fn across(&self) -> usize {
+        usize::from(self.room.width().saturating_sub(GUTTER + 1))
+    }
+
+    /// Whether the list is too narrow for a row to say where its thread stands in a word, or to ask for what is typed
+    /// in the row that takes it.
+    fn narrow(&self) -> bool {
+        usize::from(self.room.width()).saturating_sub(2) < WORD_LEAST
+    }
+
+    /// The rows the list has for its rows, its notice and its keys: all its room's but its head's, which is the bar,
+    /// or in the column the margins, the heading and the row under it, with one above the foot while it has the
+    /// keyboard, and but those of what is typed, a row, or two in a narrow list.
+    fn rows_left(&self) -> usize {
+        let head = match (self.column, self.keyboard) {
+            (false, _) => 1,
+            (true, false) => 4,
+            (true, true) => 5,
+        };
+        let typing = match self.asking {
+            Some(_) if self.narrow() => 2,
+            Some(_) => 1,
+            None => 0,
+        };
+        usize::from(self.room.height()).saturating_sub(head + typing)
+    }
+
+    /// `keys`, the most important first, as the list names them at its foot: on one row, and in the column over as
+    /// many as they need, of `rows` at most.
+    fn keys_lines(&self, app: &App, keys: &[&str], rows: usize) -> Vec<String> {
+        keys_lines(app, keys, self.room.width(), self.column, rows)
+    }
+
+    /// The fewest rows the keys take: every one a confirmation's keys need, a row for any others, and none while the
+    /// list has no keyboard to name keys for.
+    fn keys_least(&self, app: &App) -> usize {
+        match &self.confirming {
+            Some(confirming) => self.keys_lines(app, confirming.keys(), usize::MAX).len(),
+            None => usize::from(self.keyboard),
+        }
+    }
+
+    /// How many of the list's rows fit with `keys` rows of keys: all that are left but the notice's, and none in a
+    /// list too narrow to mark the row chosen.
+    fn fits(&self, app: &App, keys: usize) -> usize {
+        if self.room.width() < 3 {
+            return 0;
+        }
+        self.rows_left().saturating_sub(self.notice_rows(app) + keys)
+    }
+
+    /// The rows the notice takes, a refusal or a confirmation: as many as it needs, of all that are left but the
+    /// keys'. What the list says shows only while it has the keyboard, as the key that follows ends it.
     fn notice_rows(&self, app: &App) -> usize {
-        let (width, height) = app.size();
         let lines = match (&self.confirming, &self.said) {
             (Some(confirming), _) => self.confirmation(app, confirming).map_or(0, |lines| lines.len()),
-            (None, Some(said)) => wrapped(app, &said.text, inside(width)).len(),
-            (None, None) => 0,
+            (None, Some(said)) if self.keyboard => wrapped(app, &said.text, self.inside()).len(),
+            (None, _) => 0,
         };
-        lines.min(usize::from(height).saturating_sub(2))
+        lines.min(self.rows_left().saturating_sub(self.keys_least(app)))
     }
 
     /// What `confirming` says, whole, at the page's width. None where too little of what it names fits to tell it
@@ -1309,13 +1442,10 @@ impl List {
     /// What the confirmation of deleting `thread` says: the thread, by its title, what is and is not removed, and the
     /// worktree it `offer`s to remove besides, with what removing that would lose.
     fn deletion(&self, app: &App, thread: ThreadAt, offer: &Offer) -> Option<Vec<String>> {
-        let inside = inside(app.size().0);
+        let inside = self.inside();
         let naming = question(app, "Delete “", &self.threads.get(&thread)?.title, "”?", inside)
-            .unwrap_or_else(|| Some("Delete this new thread?".to_owned()))?;
-        if columns(app, &naming) > inside {
-            return None;
-        }
-        let mut lines = [vec![naming], wrapped(app, DELETES, inside)].concat();
+            .unwrap_or_else(|| wrapped(app, "Delete this new thread?", inside));
+        let mut lines = [naming, wrapped(app, DELETES, inside)].concat();
         let running = match self.running_children(thread) {
             0 => None,
             1 => Some(
@@ -1343,7 +1473,7 @@ impl List {
     /// What the confirmation of removing the project `id` says, as T3 Code's does: the project, by its title, how
     /// many of its threads it deletes, its folder, and what is and is not removed.
     fn removal(&self, app: &App, id: ProjectAt) -> Option<Vec<String>> {
-        let inside = inside(app.size().0);
+        let inside = self.inside();
         let project = self.projects.get(&id)?;
         // Every thread of it, settled and archived among them, as each goes with it.
         let own = self.threads.iter().filter(|(at, thread)| !self.under_parent(at.machine, thread));
@@ -1353,55 +1483,68 @@ impl List {
             1 => "” and delete its 1 thread?".to_owned(),
             count => format!("” and delete its {count} threads?"),
         };
-        let naming = question(app, "Remove project “", &project.title, &after, inside)??;
-        if columns(app, &naming) > inside {
-            return None;
-        }
+        let mut lines = question(app, "Remove project “", &project.title, &after, inside)?;
         let folder = one_line(app, &folder_as_shown(&project.folder, self.home.as_deref()));
         let path = format!("Path: {}", cut_start(app, &folder, inside.saturating_sub(columns(app, "Path: "))));
-        let mut lines = vec![naming, path];
+        lines.push(path);
         let said = (count > 0).then_some(REMOVES_THREADS).into_iter().chain(REMOVES.iter().copied());
         lines.extend(said.flat_map(|said| wrapped(app, said, inside)));
         Some(lines)
     }
 
-    /// `confirming` as it shows whole at the page's size, every line of it between the bar and the keys, with each
+    /// `confirming` as it shows whole in the list's room, every line of it between the head and the keys, with each
     /// confirming key named under it; or None where it cannot.
     fn whole(&self, app: &App, confirming: &Confirmation) -> Option<Vec<String>> {
-        let (width, height) = app.size();
         let keys = confirming.keys();
-        let shown = fitted(app, keys, usize::from(width));
-        let named = keys[..keys.len() - 1].iter().all(|key| shown.contains(key));
-        self.confirmation(app, confirming).filter(|lines| named && lines.len() + 2 <= usize::from(height))
+        let shown = self.keys_lines(app, keys, usize::MAX);
+        let named = keys[..keys.len() - 1].iter().all(|key| shown.iter().any(|line| line.contains(key)));
+        let rows = self.rows_left();
+        self.confirmation(app, confirming).filter(|lines| named && lines.len() + shown.len() <= rows)
     }
 
-    /// Draws the list as it stands, from the row that keeps the cursor in view, with the word for the link to each
-    /// machine's daemon that is down, and the keys that work there, `here` being where the page behind it is.
+    /// Draws the list as it stands, with the thread `here` marked as the one open, the word for the link to each
+    /// machine's daemon that is down, and, while it has the keyboard, the row chosen and the keys that work there.
+    /// Its rows show from the one that keeps the row chosen in view, or without the keyboard the open thread's.
     pub fn draw(&mut self, app: &App, here: &Here) {
         let order = self.order();
         if self.cursor.is_none_or(|cursor| !order.contains(&cursor)) {
             self.cursor = first(&self.rows());
         }
         let chosen_down = self.cursor.is_some_and(|cursor| self.down.contains_key(&cursor.machine()));
-        self.draw_notice(app, chosen_down, here);
-        let (width, theme) = (app.size().0, &self.theme);
-        let inside = inside(width);
+        let keys = self.draw_foot(app, chosen_down, here);
+        let theme = &self.theme;
+        let (inside, across, narrow) = (self.inside(), self.across(), self.narrow());
+        // The bar's colors, or in the column the heading's, which says by its color that the keyboard is here.
+        let (heading, link, asks, between) = match (self.column, self.keyboard) {
+            (false, _) => (theme.highlight_fg, theme.highlight_fg, theme.highlight_fg, theme.highlight_fg),
+            (true, true) => (theme.accent, theme.error, theme.warning, theme.muted),
+            (true, false) => (theme.foreground, theme.error, theme.warning, theme.muted),
+        };
         let asking = self.asking_besides(None);
         // Another machine's word for its link after the machine's name, so that each says whose link is down.
         let mut down: Vec<(Machine, &str)> = self.down.iter().map(|(machine, down)| (*machine, *down)).collect();
         down.sort_unstable();
         let down = down.into_iter().map(|(machine, down)| match self.machines.paired_name(machine) {
-            Some(name) => format!("{} {down}", one_line(app, name)),
-            None => down.to_owned(),
+            Some(name) => format!("{} {down}", one_line(app, name)).fg(link),
+            None => down.to_owned().fg(link),
         });
-        let asking = (asking > 0).then(|| format!("{asking} asking"));
-        let status = down.chain(asking).collect::<Vec<_>>().join(" · ");
+        let asking = (asking > 0).then(|| format!("{asking} asking").fg(asks));
+        let mut status: Vec<Span<'static>> = Vec::new();
+        for said in down.chain(asking) {
+            if !status.is_empty() {
+                status.push(" · ".fg(between));
+            }
+            status.push(said);
+        }
         let title = if self.archive { "Archived threads" } else { "Threads" };
         let title = cut_end(app, title, inside);
         // The status shows whole, a column clear of the title, or not at all.
-        let fits = columns(app, &title) + 1 + columns(app, &status) <= inside;
-        self.status.set_text(if fits { status } else { String::new() });
-        self.title.set_text(title);
+        let wide: usize = status.iter().map(|said| columns(app, &said.content)).sum();
+        if columns(app, &title) + 1 + wide > inside {
+            status.clear();
+        }
+        self.status.set_text(status);
+        self.title.fg(heading).set_text(title);
         let prompt = match self.asking {
             Some(Asking::Folder(machine)) => Some(match self.machines.paired_name(machine) {
                 Some(name) => format!("Add project on {} ", one_line(app, name)),
@@ -1410,10 +1553,19 @@ impl List {
             Some(Asking::Name(_)) => Some("Rename to ".to_owned()),
             None => None,
         };
-        self.prompt.set_text(prompt.clone().unwrap_or_default());
+        // In a narrow list what is typed has the row under the question to itself.
+        if narrow {
+            self.typing.column();
+            self.input.grow(0.0);
+        } else {
+            self.typing.row();
+            self.input.grow(1.0);
+        }
+        self.prompt.set_text(prompt.as_deref().map(|prompt| cut_end(app, prompt, inside)).unwrap_or_default());
         self.typing.visible(prompt.is_some());
-        let room = self.room(app);
+        let room = self.fits(app, keys);
         self.rows.clear();
+        self.drawn = 0;
         let rows = rows(&self.projects, &self.threads, self.archive, &self.open_settled);
         let empty = match () {
             () if self.archive && rows.is_empty() => Some(NO_ARCHIVED),
@@ -1421,29 +1573,54 @@ impl List {
             () => None,
         };
         if let Some(empty) = empty {
-            for (line, color) in empty.iter().zip([theme.foreground, theme.muted]).take(room) {
-                let line = Text::new(app, cut_end(app, line, inside)).fg(color).padding_x(1).wrap(WrapMode::None);
-                self.rows.add(&line);
+            let lines = empty.iter().zip([theme.foreground, theme.muted]);
+            let lines =
+                lines.flat_map(|(said, color)| wrapped(app, said, inside).into_iter().map(move |line| (line, color)));
+            for (line, color) in lines.take(room) {
+                let line = Text::new(app, line).fg(color).padding_edge(Edge::Left, self.margin());
+                self.rows.add(&line.wrap(WrapMode::None));
             }
             return;
         }
-        let at = rows.iter().position(|row| Some(row.spot()) == self.cursor);
+        let open = here.thread.filter(|open| self.threads.contains_key(open));
+        let open = open.map(|open| Spot::Thread(self.row_of(open)));
+        // In the column a blank line sets each project off from what is above it.
+        let mut lines: Vec<Option<&Row>> = Vec::new();
+        for row in &rows {
+            if self.column && matches!(row, Row::Project(..)) && !lines.is_empty() {
+                lines.push(None);
+            }
+            lines.push(Some(row));
+        }
+        let kept = if self.keyboard { self.cursor } else { open };
+        let at = lines.iter().position(|line| line.is_some_and(|row| Some(row.spot()) == kept) && kept.is_some());
         if let Some(at) = at {
-            // A project directly above the thread chosen comes into view with it.
-            let from = match (at.checked_sub(1).map(|above| &rows[above]), &rows[at]) {
-                (Some(Row::Project(..)), Row::Thread(..)) => at - 1,
+            // A project directly above the thread kept in view comes into view with it.
+            let from = match (at.checked_sub(1).and_then(|above| lines[above]), lines[at]) {
+                (Some(Row::Project(..)), Some(Row::Thread(..))) => at - 1,
                 _ => at,
             };
             self.top = self.top.min(from).max((at + 1).saturating_sub(room));
         }
-        self.top = self.top.min(rows.len().saturating_sub(room));
-        for row in rows.iter().skip(self.top).take(room) {
-            let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
-            let chosen = Some(row.spot()) == self.cursor;
+        self.top = self.top.min(lines.len().saturating_sub(room));
+        // The rows begin with a row, not with the blank line above it.
+        let from = self.top + usize::from(lines.get(self.top).is_some_and(Option::is_none));
+        for line in lines.iter().skip(from).take(room) {
+            let Some(row) = line else {
+                self.rows.add(&View::new(app).height(1).shrink(0.0));
+                continue;
+            };
+            self.drawn += 1;
+            let view = View::new(app).row().padding_edge(Edge::Right, 1).overflow(Overflow::Hidden);
+            let chosen = self.keyboard && Some(row.spot()) == self.cursor;
+            let is_open = Some(row.spot()) == open;
             if chosen {
-                view.bg(theme.surface);
+                view.bg(if self.column { theme.selection_bg } else { theme.surface });
             }
-            // The mark keeps its columns, however narrow the row, so that a row chosen is seen to be.
+            // The marks keep their columns, however narrow the row, so that the open thread's row and the row chosen
+            // are seen to be.
+            let mark = Text::new(app, if is_open { "▎" } else { " " }).fg(theme.accent).shrink(0.0);
+            view.add(&mark.wrap(WrapMode::None));
             let mark = Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None);
             view.add(&mark);
             match row {
@@ -1453,9 +1630,9 @@ impl List {
                     // As T3 Code's badge says of a project on another machine, whole beside the least of the title or
                     // not at all.
                     let on = self.machines.paired_name(*machine).map(|name| format!("  on {}", one_line(app, name)));
-                    let on = on.filter(|on| inside >= 2 + TITLE_LEAST + columns(app, removing) + columns(app, on));
+                    let on = on.filter(|on| across >= TITLE_LEAST + columns(app, removing) + columns(app, on));
                     let on = on.unwrap_or_default();
-                    let room = inside.saturating_sub(2 + columns(app, removing) + columns(app, &on));
+                    let room = across.saturating_sub(columns(app, removing) + columns(app, &on));
                     let title = cut_end(app, &one_line(app, &project.title), room);
                     view.add(&Text::new(app, title).bold().grow(1.0).wrap(WrapMode::None));
                     view.add(&Text::new(app, on).fg(theme.muted).wrap(WrapMode::None));
@@ -1463,19 +1640,25 @@ impl List {
                 }
                 Row::Settled { count, open, .. } => {
                     let shelf = format!("{} Settled {count}", if *open { "▾" } else { "▸" });
-                    let shelf = cut_end(app, &shelf, inside.saturating_sub(2));
+                    let shelf = cut_end(app, &shelf, across);
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
                 Row::Thread(machine, thread) => {
                     let at = At::new(*machine, thread.id);
-                    let (word, color) = self.row_word(*machine, thread);
-                    let mut room = inside.saturating_sub(2 + STATE_COLUMNS);
+                    let stands = self.row_stands(*machine, thread);
+                    let (word, color) = stands.word(theme);
+                    let (state, state_columns) = match narrow {
+                        true => (stands.mark(), MARK_COLUMNS),
+                        false => (word, STATE_COLUMNS),
+                    };
+                    let mut room = across.saturating_sub(state_columns);
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
-                    // Each shows whole beside the least of the title, or not at all, and the agent only where the
-                    // branch does, which it gives way to.
+                    // Each shows whole beside the least of the title, which in a narrow list is all of it, or not at
+                    // all, and the agent only where the branch does, which it gives way to.
+                    let least = if narrow { columns(app, &title).max(TITLE_LEAST) } else { TITLE_LEAST };
                     let mut shows = |name: &str| {
                         let wants = 2 + columns(app, name);
-                        let shows = room >= TITLE_LEAST + wants;
+                        let shows = room >= least + wants;
                         if shows {
                             room -= wants;
                         }
@@ -1499,8 +1682,9 @@ impl List {
                     let pulls = thread.pull_request.map(|badge| pull_requests_word(badge, theme));
                     let pulls = pulls.filter(|(word, _)| shows(word));
                     let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
-                    let shows_branch = branch.is_empty() || shows(&branch);
-                    let shows_agent = shows_branch && shows(&agent_name);
+                    // A narrow list's row says how its thread stands, and leaves where it runs to the page's bar.
+                    let shows_branch = branch.is_empty() || (!narrow && shows(&branch));
+                    let shows_agent = !narrow && shows_branch && shows(&agent_name);
                     // As T3 Code's row names the machine it is on, last, so that it gives way first.
                     let machine_name = self.machines.paired_name(*machine).map(|name| one_line(app, name));
                     let machine_name = machine_name.filter(|name| shows_agent && shows(name));
@@ -1508,8 +1692,12 @@ impl List {
                         "" => cut_end(app, "new thread", room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),
                     };
-                    view.add(&Text::new(app, word).fg(color).width(STATE_COLUMNS as u16).wrap(WrapMode::None));
-                    view.add(&Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None));
+                    let title = Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None);
+                    if is_open {
+                        title.bold();
+                    }
+                    view.add(&Text::new(app, state).fg(color).width(state_columns as u16).wrap(WrapMode::None));
+                    view.add(&title);
                     if shows_running {
                         view.add(&Text::new(app, format!("  {running}")).fg(theme.muted).wrap(WrapMode::None));
                     }
@@ -1575,12 +1763,12 @@ impl List {
         named.collect()
     }
 
-    /// Draws the notice, what the list says or the confirmation of a deletion, and the keys under it. A confirmation
-    /// whose showing has changed, or begun, shows anew, its key acting after [`ARM_AFTER`] again. One what it deletes
-    /// is gone from, that cannot reach the daemon, whose rows the daemon has yet to list on the connection the link is
-    /// on, or that no longer shows whole, ends saying why.
-    fn draw_notice(&mut self, app: &App, down: bool, here: &Here) {
-        let width = app.size().0;
+    /// Draws the list's foot, and says how many rows its keys take: the notice, what the list says or the
+    /// confirmation of a deletion, and under it the keys, which in the column take as many rows as they need while
+    /// the rows keep [`ROWS_LEAST`]. A confirmation whose showing has changed, or begun, shows anew, its key acting
+    /// after [`ARM_AFTER`] again. One what it deletes is gone from, that cannot reach the daemon, whose rows the
+    /// daemon has yet to list on the connection the link is on, or that no longer shows whole, ends saying why.
+    fn draw_foot(&mut self, app: &App, down: bool, here: &Here) -> usize {
         let listed =
             self.confirming.as_ref().is_some_and(|confirming| self.listed.contains(&confirming.target.machine()));
         let ended = match &self.confirming {
@@ -1601,21 +1789,28 @@ impl List {
             self.confirming = None;
             self.tell(ended);
         }
+        self.foot.padding_edge(Edge::Top, u16::from(self.column && self.keyboard));
         let whole = self.confirming.as_ref().and_then(|confirming| self.whole(app, confirming));
         let Some(lines) = whole else {
-            let (said, refusing) = self.said.as_ref().map_or(("", true), |said| (said.text.as_str(), said.refusing));
-            let said = wrapped_within(app, said, inside(width), self.notice_rows(app));
+            let said = self.said.as_ref().filter(|_| self.keyboard);
+            let (said, refusing) = said.map_or(("", true), |said| (said.text.as_str(), said.refusing));
+            let notice = self.notice_rows(app);
+            let said = wrapped_within(app, said, self.inside(), notice);
             self.notice.fg(if refusing { self.theme.error } else { self.theme.muted }).visible(!said.is_empty());
             self.notice.set_text(said.join("\n"));
-            let keys = self.keys_now(app, here);
-            self.keys.set_text(fitted(app, &keys.iter().map(String::as_str).collect::<Vec<_>>(), usize::from(width)));
-            return;
+            let keys = if self.keyboard { self.keys_now(app, here) } else { Vec::new() };
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            let (wanted, left) =
+                (self.keys_lines(app, &keys, usize::MAX).len(), self.rows_left().saturating_sub(notice));
+            let rows = wanted.min(left.saturating_sub(ROWS_LEAST).max(self.keys_least(app))).min(left);
+            let keys = self.keys_lines(app, &keys, rows);
+            self.keys.visible(!keys.is_empty()).set_text(keys.join("\n"));
+            return keys.len();
         };
         self.notice.fg(self.theme.warning).visible(true);
         self.notice.set_text(lines.join("\n"));
         let confirming = self.confirming.as_mut().expect("a confirmation is asked");
         let named = confirming.keys();
-        let keys = fitted(app, named, usize::from(width));
         if matches!(confirming.offer, Offer::Asking) {
             confirming.showing = None;
         } else if confirming.showing.as_ref().map(|showing| &showing.lines) != Some(&lines) {
@@ -1625,8 +1820,10 @@ impl List {
         }
         let armed = self.confirming.as_ref().and_then(|confirming| confirming.showing.as_ref());
         let armed = armed.is_some_and(|showing| showing.armed.get());
-        // Until the key acts its row is kept, so that nothing moves as it comes.
-        self.keys.set_text(if armed { keys } else { " ".to_owned() });
+        let keys = self.keys_lines(app, named, usize::MAX);
+        // Until the key acts its rows are kept, so that nothing moves as it comes.
+        self.keys.visible(true).set_text(if armed { keys.join("\n") } else { vec![" "; keys.len()].join("\n") });
+        keys.len()
     }
 }
 
@@ -1667,18 +1864,16 @@ fn too_small(confirming: &Confirmation) -> String {
     format!("{}, as the terminal was too small to ask.", confirming.not_done())
 }
 
-/// The question `before` `title`, on one line and cut to fit, `after`, in `inside` columns: None where the title is
-/// empty, and `Some(None)` where too little of it fits to tell it by.
-fn question(app: &App, before: &str, title: &str, after: &str, inside: usize) -> Option<Option<String>> {
+/// The question `before` `title`, on one line and cut to fit, `after`, in lines of `inside` columns: on one line
+/// where the title keeps [`TITLE_LEAST`] of its columns there, and else over as many as it needs. None where the
+/// title is empty.
+fn question(app: &App, before: &str, title: &str, after: &str, inside: usize) -> Option<Vec<String>> {
     let title = one_line(app, title);
     if title.is_empty() {
         return None;
     }
-    let room = inside.saturating_sub(columns(app, before) + columns(app, after));
-    if room < columns(app, &title).min(TITLE_LEAST) {
-        return Some(None);
-    }
-    Some(Some(format!("{before}{}{after}", cut_end(app, &title, room))))
+    let room = inside.saturating_sub(columns(app, before) + columns(app, after)).max(TITLE_LEAST.min(inside));
+    Some(wrapped(app, &format!("{before}{}{after}", cut_end(app, &title, room)), inside))
 }
 
 /// What removing a worktree that holds `uncommitted` would lose, in words, or `None` where it would lose nothing.
@@ -1709,9 +1904,13 @@ fn named(app: &App, title: &str) -> String {
     }
 }
 
-/// The columns inside the page's margins, of `width`.
-fn inside(width: u16) -> usize {
-    usize::from(width).saturating_sub(2)
+/// `keys`, the most important first, as a list `width` columns wide names them at its foot: on one row, and in the
+/// `column` over as many as they need, of `rows` at most.
+fn keys_lines(app: &App, keys: &[&str], width: u16, column: bool, rows: usize) -> Vec<String> {
+    match column {
+        true => fitted_lines(app, keys, usize::from(width.saturating_sub(GUTTER - 1)), rows),
+        false => vec![fitted(app, keys, usize::from(width))].into_iter().take(rows).collect(),
+    }
 }
 
 /// `projects` in the order the list shows them, as T3 Code orders its projects: the one last at work first, one that
@@ -1843,7 +2042,7 @@ mod tests {
             "project",
             "› asking Write the notes test",
             "working Fix the flaky test test",
-            "idle Earlier question test",
+            "▎ idle Earlier question test",
             "site",
             "failed Deploy the site test",
         ];
@@ -1856,7 +2055,7 @@ mod tests {
             "project",
             "› asking Write the notes test",
             "idle Fix the flaky test test",
-            "idle Earlier question test",
+            "▎ idle Earlier question test",
         ];
         assert_eq!(rows(&changed)[..8], expected, "{changed}");
     }
@@ -2013,7 +2212,7 @@ mod tests {
         app.press("d");
         let pressed_disconnected = settled(&app);
 
-        let shown = ["project", "› working Fix the flaky test test", "idle Earlier question test", "site"];
+        let shown = ["project", "› working Fix the flaky test test", "▎ idle Earlier question test", "site"];
         assert_eq!(rows(&unlisted)[1..5], shown);
         assert!(!unlisted.contains("Delete “"), "{unlisted}");
         assert!(before.contains("That thread has been deleted."), "{before}");

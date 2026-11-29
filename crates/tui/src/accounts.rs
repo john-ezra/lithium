@@ -4,6 +4,7 @@
 //! variable and an API key are typed in as dots and never drawn: the view says only that one is set.
 
 use crate::fit::{columns, cut_end, fitted, one_line, shown_reason};
+use crate::frame::Room;
 use crate::limits;
 use nullcode_protocol::{Account, AccountChange, SignIn};
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
@@ -105,10 +106,12 @@ pub struct Accounts {
     /// The time by the machine's clock, in seconds since the Unix epoch, for how long ago limits were heard.
     now: Box<dyn Fn() -> u64>,
     theme: Theme,
+    /// Where it draws.
+    room: Room,
 }
 
 impl Accounts {
-    pub fn new(app: &App, now: Box<dyn Fn() -> u64>) -> Self {
+    pub fn new(app: &App, room: &Room, now: Box<dyn Fn() -> u64>) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -120,7 +123,21 @@ impl Accounts {
             View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&prompt).child(&keys);
         view.visible(false);
         let (accounts, cursor, asking) = (Vec::new(), Row::Account(0), None);
-        Self { view, title, rows, prompt, notice, keys, accounts, machine: None, cursor, asking, now, theme }
+        Self {
+            view,
+            title,
+            rows,
+            prompt,
+            notice,
+            keys,
+            accounts,
+            machine: None,
+            cursor,
+            asking,
+            now,
+            theme,
+            room: room.clone(),
+        }
     }
 
     /// Shows `accounts`, those of the machine named `machine` where the interface links to more than one.
@@ -319,7 +336,7 @@ impl Accounts {
     }
 
     pub fn draw(&mut self, app: &App) {
-        let (width, height) = app.size();
+        let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         self.title
             .set_text(self.machine.as_ref().map_or_else(|| "Accounts".to_owned(), |on| format!("Accounts on {on}")));
@@ -384,7 +401,7 @@ impl Accounts {
     fn detail(&self, app: &App, row: Row, label: &str, said: &str) -> View {
         let view = self.line(app, row);
         let label = format!("    {label}  ");
-        let room = usize::from(app.size().0).saturating_sub(6 + columns(app, &label));
+        let room = usize::from(self.room.width()).saturating_sub(6 + columns(app, &label));
         view.add(&Text::new(app, label).fg(self.theme.muted).wrap(WrapMode::None));
         view.add(&Text::new(app, cut_end(app, said, room)).wrap(WrapMode::None));
         view

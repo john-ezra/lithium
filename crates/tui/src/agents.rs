@@ -3,6 +3,7 @@
 //! the one chosen, and x stops one that runs, as escape on its own page would.
 
 use crate::fit::{columns, cut_end, fitted, one_line};
+use crate::frame::Room;
 use crate::machine::ThreadAt;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -41,6 +42,8 @@ pub struct Agents {
     /// The row chosen.
     cursor: usize,
     theme: Theme,
+    /// Where it draws.
+    room: Room,
 }
 
 /// The columns a row's state takes, its longest word and a gap.
@@ -52,7 +55,7 @@ const TITLE_LEAST: usize = 12;
 const KEYS: &[&str] = &["enter open", "esc back", "x stop", "↑↓ choose", "ctrl+c quit"];
 
 impl Agents {
-    pub fn new(app: &App) -> Self {
+    pub fn new(app: &App, room: &Room) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -60,7 +63,7 @@ impl Agents {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&keys);
         view.visible(false);
-        Self { view, title, rows, keys, shown: Vec::new(), cursor: 0, theme }
+        Self { view, title, rows, keys, shown: Vec::new(), cursor: 0, theme, room: room.clone() }
     }
 
     /// Shows the agents of the thread `title`, `agents`, from the first.
@@ -100,7 +103,7 @@ impl Agents {
         self.cursor = chosen.and_then(|chosen| agents.iter().position(|agent| row(agent) == chosen)).unwrap_or(0);
         self.cursor = self.cursor.min(agents.len().saturating_sub(1));
         self.shown = agents;
-        let (width, height) = app.size();
+        let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         self.title.set_text(cut_end(app, &format!("Agents · {}", one_line(app, title)), inside));
         self.keys.set_text(fitted(app, KEYS, usize::from(width)));

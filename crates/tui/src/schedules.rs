@@ -4,6 +4,7 @@
 
 use crate::conversation::ARM_AFTER;
 use crate::fit::{columns, cut_end, fitted, one_line, wrapped};
+use crate::frame::Room;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
@@ -106,6 +107,8 @@ pub struct Schedules {
     asked: HashMap<u64, &'static str>,
     next_request: u64,
     theme: Theme,
+    /// Where it draws.
+    room: Room,
 }
 
 const KEYS: &[&str] = &["n new task", "r run now", "p pause", "d delete", "esc back", "↑↓ choose", "ctrl+c quit"];
@@ -129,7 +132,7 @@ const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const WHEN_FORMAT: &str = "%Y-%m-%d %H:%M";
 
 impl Schedules {
-    pub fn new(app: &App) -> Self {
+    pub fn new(app: &App, room: &Room) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let zone_text = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -200,6 +203,7 @@ impl Schedules {
             asked: HashMap::new(),
             next_request: 0,
             theme,
+            room: room.clone(),
         }
     }
 
@@ -516,7 +520,7 @@ impl Schedules {
     /// Draws the view as it stands, at `now`, in milliseconds since the Unix epoch, with the daemon's `projects`,
     /// and, if the link is down, `down`, what the bar says of it.
     pub fn draw(&mut self, app: &App, projects: &[Project], now: u64, down: Option<&str>) {
-        let (width, height) = app.size();
+        let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let heading = if self.adding.is_some() { "New scheduled task" } else { "Scheduled tasks" };
         let zone = match down {

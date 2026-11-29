@@ -7,6 +7,7 @@
 
 use crate::conversation::ARM_AFTER;
 use crate::fit::{cut_end, fitted, one_line, wrapped};
+use crate::frame::Room;
 use nullcode_protocol::{ItemId, ItemKind, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -53,10 +54,12 @@ pub struct Rewind {
     armed: Rc<Cell<bool>>,
     showing: Option<(ItemId, (u16, u16))>,
     theme: Theme,
+    /// Where it draws.
+    room: Room,
 }
 
 impl Rewind {
-    pub fn new(app: &App) -> Self {
+    pub fn new(app: &App, room: &Room) -> Self {
         let theme = app.theme();
         let title = Text::new(app, TITLE).fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -67,7 +70,20 @@ impl Rewind {
         view.visible(false);
         let armed = Rc::default();
         let messages = Vec::new();
-        Self { view, said, rows, keys, thread: None, messages, cursor: 0, worktree: false, armed, showing: None, theme }
+        Self {
+            view,
+            said,
+            rows,
+            keys,
+            thread: None,
+            messages,
+            cursor: 0,
+            worktree: false,
+            armed,
+            showing: None,
+            theme,
+            room: room.clone(),
+        }
     }
 
     /// The messages of `thread` the conversation may be rewound to before: the user's own that opened a turn, not the
@@ -124,7 +140,7 @@ impl Rewind {
 
     /// Draws the question as it stands, its keys acting once it has shown so for [`ARM_AFTER`].
     pub fn draw(&mut self, app: &App) {
-        let (width, height) = app.size();
+        let (width, height) = self.room.size();
         let showing = self.messages.get(self.cursor).map(|(message, _)| (*message, (width, height)));
         if showing != self.showing {
             self.showing = showing;
@@ -164,17 +180,18 @@ impl Rewind {
 
     /// The keys line as it is drawn now, each key that rewinds on it only once it acts and while it fits.
     fn keys_line(&self, app: &App) -> String {
-        fitted(app, &self.keys_named(self.armed.get()), usize::from(app.size().0))
+        fitted(app, &self.keys_named(self.armed.get()), usize::from(self.room.width()))
     }
 
     /// Has the keys that rewind act, and be named, once what shows now has shown for [`ARM_AFTER`].
     fn arm(&mut self, app: &App) {
         self.armed = Rc::default();
         let (armed, keys, named) = (Rc::downgrade(&self.armed), self.keys.clone(), self.keys_named(true));
+        let room = self.room.clone();
         app.set_timeout(ARM_AFTER, move |cx| {
             if let Some(armed) = Weak::upgrade(&armed) {
                 armed.set(true);
-                keys.set_text(fitted(cx.app(), &named, usize::from(cx.app().size().0)));
+                keys.set_text(fitted(cx.app(), &named, usize::from(room.width())));
             }
         });
     }

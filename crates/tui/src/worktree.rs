@@ -2,6 +2,7 @@
 //! daemon makes, and the name of the new branch the worktree is to be on.
 
 use crate::fit::columns;
+use crate::frame::Room;
 use nullcode_protocol::NewWorktree;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -18,11 +19,13 @@ pub struct Choice {
     says: Text,
     branch: Input,
     on: bool,
+    /// Where it draws.
+    room: Room,
 }
 
 impl Choice {
     /// A choice not made, hidden, whose branch hands the keyboard to `message` on enter.
-    pub fn new(app: &App, message: &Textarea) -> Self {
+    pub fn new(app: &App, room: &Room, message: &Textarea) -> Self {
         let theme = app.theme();
         let says = Text::new(app, SAYS[0]).fg(theme.muted).shrink(0.0).wrap(WrapMode::None);
         let branch = Input::new(app).placeholder("named by the daemon").grow(1.0);
@@ -32,7 +35,7 @@ impl Choice {
         });
         let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden).child(&says).child(&branch);
         view.visible(false);
-        Self { view, says, branch, on: false }
+        Self { view, says, branch, on: false, room: room.clone() }
     }
 
     pub fn is_on(&self) -> bool {
@@ -73,7 +76,7 @@ impl Choice {
     /// Shows the row in `rows` rows, none hiding it, saying as much before the branch as leaves the branch its room.
     pub fn lay_out(&self, app: &App, rows: u16) {
         // The row's margins.
-        let room = usize::from(app.size().0).saturating_sub(2);
+        let room = usize::from(self.room.width()).saturating_sub(2);
         let says = SAYS.into_iter().find(|says| columns(app, says) + BRANCH_LEAST <= room).unwrap_or_default();
         // Empty, it would still take a column.
         self.says.set_text(says).visible(!says.is_empty());

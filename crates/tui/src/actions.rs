@@ -10,6 +10,7 @@
 //! reason is made one line before it shows.
 
 use crate::fit::{columns, cut_end, cut_start, fitted, one_line, shown_reason};
+use crate::frame::Room;
 use crate::machine::ThreadAt;
 use nullcode_protocol::{GitAct, GitAction, GitDone, GitStatus, PullRequestState};
 use opentui::input::KeyEvent;
@@ -91,6 +92,8 @@ pub struct Actions {
     message: Textarea,
     keys: Text,
     theme: Theme,
+    /// Where it draws.
+    room: Room,
     thread: Option<ThreadAt>,
     read: Read,
     stage: Stage,
@@ -106,7 +109,7 @@ pub struct Actions {
 }
 
 impl Actions {
-    pub fn new(app: &App) -> Self {
+    pub fn new(app: &App, room: &Room) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -141,6 +144,7 @@ impl Actions {
             message,
             keys,
             theme,
+            room: room.clone(),
             thread: None,
             read: Read::Reading,
             stage: Stage::Menu,
@@ -385,7 +389,7 @@ impl Actions {
     /// Draws the view as it stands, for the thread `title`, whose folder shows as `folder`, saying `down` of the link
     /// while it is down.
     pub fn draw(&mut self, app: &App, title: &str, folder: &str, down: Option<&str>, reachable: bool) {
-        let (width, height) = app.size();
+        let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let heading = match &self.stage {
             Stage::Commit(_) => "Commit changes",

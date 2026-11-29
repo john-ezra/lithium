@@ -7,6 +7,7 @@ use crate::find::{self, Look};
 use crate::fit::{
     broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
 };
+use crate::frame::Room;
 use crate::{attach, input, page};
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
@@ -45,11 +46,12 @@ pub struct Conversation {
     thread: Thread,
     /// Whether the daemon can be reached, without which no key asks it for anything.
     reachable: bool,
-    /// Whether the conversation is on screen, which the answer keys' moment counts only while it is.
+    /// Whether the conversation is on screen with the keyboard, which the answer keys' moment counts only while it is.
     showing: bool,
     /// The rows the page gives the conversation and the panel's parts.
     given: page::Rows,
-    /// The terminal's width as the conversation was last drawn for it.
+    /// Where it draws, and the room's width as the conversation was last drawn for it.
+    room: Room,
     width: u16,
     /// The request or the questions that ask, as the panel shows them.
     asking: Option<Asking>,
@@ -96,7 +98,7 @@ impl Conversation {
     /// `reachable`. It is not yet on screen, as [`Conversation::set_showing`] says it is, nor given rows, as
     /// [`Conversation::fit`] gives them, and its answer keys act only once the request that asks has been on screen
     /// with them for a moment, whatever showed before.
-    pub fn new(app: &App, thread: Thread, reachable: bool) -> Rc<RefCell<Self>> {
+    pub fn new(app: &App, room: &Room, thread: Thread, reachable: bool) -> Rc<RefCell<Self>> {
         let column = View::new(app).column().gap(1);
         let waiting = View::new(app).column().gap(1).visible(false);
         // Never focused, so that a click in the conversation leaves the keyboard with the message box.
@@ -113,7 +115,8 @@ impl Conversation {
                 reachable,
                 showing: false,
                 given: page::Rows::default(),
-                width: app.size().0,
+                width: room.width(),
+                room: room.clone(),
                 asking: None,
                 delegated: Vec::new(),
                 typed: String::new(),
@@ -177,7 +180,19 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// Takes it that the conversation is on screen, or that something covers it.
+    /// The columns inside the panel: the room's width but for the panel's margins and what [`quote`] takes.
+    fn panel_room(&self) -> usize {
+        usize::from(self.room.width()).saturating_sub(2 + QUOTED)
+    }
+
+    /// The columns for what the conversation shows: the room's width but for the margin on its left, and on its right
+    /// the scrollbar and the gap before it, kept whether or not the scrollbar shows.
+    fn conversation_room(&self) -> usize {
+        usize::from(self.room.width()).saturating_sub(3)
+    }
+
+    /// Takes it that the conversation is on screen with the keyboard, or that something covers it or has the keyboard
+    /// beside it.
     pub fn set_showing(&mut self, app: &App, showing: bool) {
         let was = self.in_view();
         self.showing = showing;
@@ -185,12 +200,12 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// What the panel would show of the request or the question that asks, in rows at the terminal's width, if one
+    /// What the panel would show of the request or the question that asks, in rows at the room's width, if one
     /// asks. Its keys want the rows that naming them takes, and a question's choices a row each with them; and none
     /// while they cannot act or the panel is too narrow for one of them whole.
     pub fn wants(&self, app: &App) -> Option<page::Request> {
         let (asking, item) = self.asking_item()?;
-        let room = panel_room(app);
+        let room = self.panel_room();
         let (line, glanced, named, choices) = match &asking.answering {
             Answering::Request => {
                 let glanced = item.attachments.iter().flat_map(glance).count().min(GLANCE_LINES + 1);
@@ -214,7 +229,7 @@ impl Conversation {
     /// Takes the rows the page gives the conversation, the gap above the panel, and the panel's parts, as `rows`
     /// says, and draws them.
     pub fn fit(&mut self, app: &App, rows: page::Rows) {
-        if self.width != app.size().0 {
+        if self.width != self.room.width() {
             self.refit(app);
         }
         let was = self.in_view();
@@ -249,13 +264,13 @@ impl Conversation {
         }
     }
 
-    /// Draws again, for the terminal's width, what is cut to it: the rows of calls, of requests, and of questions, in
+    /// Draws again, for the room's width, what is cut to it: the rows of calls, of requests, and of questions, in
     /// one pass over the thread, since a thread may hold thousands of them.
     fn refit(&mut self, app: &App) {
-        self.width = app.size().0;
+        self.width = self.room.width();
         let thread = &self.thread;
         let drawing = Drawing {
-            room: conversation_room(app),
+            room: self.conversation_room(),
             asking: asking(thread).map(|request| request.id),
             marked: self.marked,
             opened: &self.opened,
@@ -282,9 +297,9 @@ impl Conversation {
         }
     }
 
-    /// Draws the thread afresh, in new widgets, for the terminal's width.
+    /// Draws the thread afresh, in new widgets, for the room's width.
     fn draw_afresh(&mut self, app: &App) {
-        self.width = app.size().0;
+        self.width = self.room.width();
         self.column.clear();
         self.items.clear();
         self.cards.clear();
@@ -492,7 +507,7 @@ impl Conversation {
 
     /// Draws the item `id` as the thread now has it, or, for a request that shows through its call, the call.
     fn draw(&mut self, app: &App, id: ItemId) {
-        let (thread, theme) = (&self.thread, &self.theme);
+        let (thread, theme, room) = (&self.thread, &self.theme, self.conversation_room());
         let Some(item) = item(thread, id) else { return };
         let (column, body, attached) = match self.items.get_mut(&id) {
             Some(Shown::Own { column, body, attached }) => {
@@ -506,7 +521,6 @@ impl Conversation {
             }
             None => return,
         };
-        let room = conversation_room(app);
         match body {
             Body::Plain(text) => {
                 text.set_text(item.text.as_str());
@@ -655,7 +669,7 @@ impl Conversation {
             panel.view.visible(false);
             return;
         };
-        let room = panel_room(app);
+        let room = self.panel_room();
         // Until the keys act their rows are kept, so that nothing moves as they come.
         let named = |hints, acts| {
             let named = hint_rows(hints, room);
@@ -1572,17 +1586,6 @@ impl Panel {
         view.visible(false);
         Self { view, lines, keys }
     }
-}
-
-/// The columns inside the panel of `app`'s terminal: its width but for the panel's margins and what [`quote`] takes.
-fn panel_room(app: &App) -> usize {
-    usize::from(app.size().0).saturating_sub(2 + QUOTED)
-}
-
-/// The columns of `app`'s terminal for what the conversation shows: its width but for the margin on its left, and on
-/// its right the scrollbar and the gap before it, kept whether or not the scrollbar shows.
-fn conversation_room(app: &App) -> usize {
-    usize::from(app.size().0).saturating_sub(3)
 }
 
 /// The line of `request` in the panel, which says what it asks.

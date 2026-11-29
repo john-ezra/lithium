@@ -7,6 +7,7 @@
 
 use crate::actions::Line;
 use crate::fit::{columns, cut_end, fitted, one_line, shown_reason, wrapped};
+use crate::frame::Room;
 use nullcode_protocol::{
     IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues, ThreadId,
 };
@@ -59,6 +60,8 @@ pub struct Issues {
     rows: View,
     keys: Text,
     theme: Theme,
+    /// Where it draws.
+    room: Room,
     stage: Stage,
     /// How the connection stands, once the daemon has said.
     said: Option<LinearStatus>,
@@ -80,7 +83,7 @@ pub struct Issues {
 }
 
 impl Issues {
-    pub fn new(app: &App) -> Self {
+    pub fn new(app: &App, room: &Room) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -102,6 +105,7 @@ impl Issues {
             rows,
             keys,
             theme,
+            room: room.clone(),
             stage: Stage::Issues,
             said: None,
             listed: None,
@@ -332,7 +336,7 @@ impl Issues {
 
     /// Draws the view as it stands, from `here`, saying `down` of the link while it is down.
     pub fn draw(&mut self, app: &App, here: &Here, down: Option<&str>, reachable: bool) {
-        let (width, height) = app.size();
+        let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let heading = match self.stage {
             Stage::Issues => "Issues".to_owned(),

@@ -9,6 +9,7 @@
 //! thread, or opens the thread chosen, at its match where a message matched, which find then looks for.
 
 use crate::fit::{columns, cut_end, fitted, folder_as_shown, one_line};
+use crate::frame::Room;
 use crate::keys::{Command, entry_of};
 use crate::list::{OnMachine, branch_shown};
 use nullcode_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
@@ -146,11 +147,13 @@ pub struct Search {
     /// The home directory, which a project's folder shows from as `~`.
     home: Option<String>,
     theme: Theme,
+    /// Where it draws.
+    room: Room,
 }
 
 impl Search {
     /// A palette not shown, hidden, which shows folders in `home`, the home directory, from a `~`.
-    pub fn new(app: &App, home: Option<String>) -> Self {
+    pub fn new(app: &App, room: &Room, home: Option<String>) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -188,6 +191,7 @@ impl Search {
             top: 0,
             home,
             theme,
+            room: room.clone(),
         }
     }
 
@@ -432,7 +436,7 @@ impl Search {
     /// Draws the palette as it stands, with `list` for what each thread found is, saying the link is `down` while it
     /// is.
     pub fn draw(&mut self, app: &App, list: &OnMachine, down: Option<&str>) {
-        let (width, height) = app.size();
+        let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let theme = self.theme;
         self.title.set_text(cut_end(app, "Search", inside));
@@ -488,7 +492,7 @@ impl Search {
     /// else its project and its branch.
     fn choice_lines(&self, app: &App, list: &OnMachine, choice: &Choice, chosen: bool) -> Vec<View> {
         let theme = &self.theme;
-        let inside = usize::from(app.size().0).saturating_sub(2);
+        let inside = usize::from(self.room.width()).saturating_sub(2);
         let thread = match choice {
             Choice::Command(at) => {
                 let offered = &self.offered[*at];
@@ -563,7 +567,7 @@ impl Search {
 
     /// The one line of a row named `name`, with `beside` muted at its right, which gives way to the name.
     fn named_line(&self, app: &App, name: &str, beside: &str, chosen: bool) -> View {
-        let inside = usize::from(app.size().0).saturating_sub(2);
+        let inside = usize::from(self.room.width()).saturating_sub(2);
         let room = inside.saturating_sub(2);
         let beside = cut_end(app, &one_line(app, beside), room.saturating_sub(TITLE_LEAST + 2));
         let name_room = if beside.is_empty() { room } else { room.saturating_sub(2 + columns(app, &beside)) };
