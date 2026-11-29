@@ -604,9 +604,14 @@ impl Daemon {
             return Err(format!("this daemon has no agent named \"{agent}\"; it has {known}"));
         };
         let (chooses, launching) = (self.agents.chooses(agent), self.agents.launching(agent));
-        let folder = resolve_folder(folder)?;
-        // Known by its folder, as T3 Code knows its own, where this daemon offers such threads.
-        let alone = self.scratch.folder(&self.git).await.is_ok_and(|scratch| scratch == folder);
+        // Known by its folder, as T3 Code knows its own, where this daemon offers such threads. The scratch folder
+        // may be gone, as after the user cleared it, and is made again with the thread's own, as T3 Code makes it.
+        let scratch = self.scratch.folder(&self.git).await.ok();
+        let folder = match scratch.as_deref() == Some(folder) {
+            true => folder.to_owned(),
+            false => resolve_folder(folder)?,
+        };
+        let alone = scratch.is_some_and(|scratch| scratch == folder);
         let (project, folder, worktree) = match alone {
             true => (self.no_project().await?.id, own_folder(folder, first.unwrap_or_default(), send_id).await?, None),
             false => (self.project_of(folder.clone()).await?, folder, worktree),
