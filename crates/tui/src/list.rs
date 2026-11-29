@@ -162,6 +162,11 @@ pub struct List {
     archive: bool,
     /// The projects whose settled threads show, as their row was opened to show them.
     open_settled: HashSet<ProjectAt>,
+    /// The thread the screen shows, as the list was last told: its row shows though it is settled and its project's
+    /// settled threads do not.
+    here: Option<ThreadAt>,
+    /// What the list asked when the palette covered it, a confirmation and what is typed, kept for its showing again.
+    aside: Option<(Option<Confirmation>, Option<Asking>)>,
     /// The time by the machine's clock, in seconds since the Unix epoch, for how long ago a thread was archived.
     now: Box<dyn Fn() -> u64>,
     /// The first of the list's lines shown, its rows and, in the column, the blank lines between its projects.
@@ -563,6 +568,8 @@ impl List {
             behind: false,
             archive: false,
             open_settled: HashSet::new(),
+            here: None,
+            aside: None,
             now: Box::new(now),
             top: 0,
             drawn: 0,
@@ -835,6 +842,7 @@ impl List {
     pub fn show(&mut self, behind: bool, shown: Option<ThreadAt>) {
         self.behind = behind;
         self.keyboard = true;
+        self.here = shown;
         self.choose_for(shown);
     }
 
@@ -845,12 +853,24 @@ impl List {
         self.archive = false;
         self.confirming = None;
         self.asking = None;
+        self.aside = None;
         self.typing.visible(false);
     }
 
-    /// Takes it that the list shows again, having been covered, so that a confirmation it asks acts only once it has
-    /// shown for [`ARM_AFTER`] again, as on any showing.
+    /// Lends the keyboard to what covers the list, the palette, until [`List::shown_again`]: beside it the list shows
+    /// as it does without the keyboard, with what it asks set aside.
+    pub fn covered(&mut self) {
+        self.keyboard = false;
+        self.aside = Some((self.confirming.take(), self.asking.take()));
+    }
+
+    /// Takes it that the list shows again, having been covered, with the keyboard and what it asked, so that a
+    /// confirmation it asks acts only once it has shown for [`ARM_AFTER`] again, as on any showing.
     pub fn shown_again(&mut self) {
+        self.keyboard = true;
+        if let Some((confirming, asking)) = self.aside.take() {
+            (self.confirming, self.asking) = (confirming, asking);
+        }
         if let Some(confirming) = &mut self.confirming {
             confirming.showing = None;
         }
@@ -961,7 +981,7 @@ impl List {
     /// The thread in the `row`th row of threads, counted from 1, that the list shows but its archive, as T3 Code
     /// counts the rows its thread jumps reach.
     pub fn nth_thread(&self, row: u8) -> Option<ThreadAt> {
-        let rows = rows(&self.projects, &self.threads, false, &self.open_settled);
+        let rows = rows(&self.projects, &self.threads, false, &self.open_settled, self.here_row());
         let mut threads = rows.iter().filter_map(|row| match row.spot() {
             Spot::Thread(thread) => Some(thread),
             _ => None,
@@ -971,20 +991,18 @@ impl List {
 
     /// The rows the list shows, as [`rows`] gives them.
     fn rows(&self) -> Vec<Row<'_>> {
-        rows(&self.projects, &self.threads, self.archive, &self.open_settled)
+        rows(&self.projects, &self.threads, self.archive, &self.open_settled, self.here_row())
+    }
+
+    /// The row the thread the screen shows is in, if the list has it.
+    fn here_row(&self) -> Option<ThreadAt> {
+        self.here.filter(|here| self.threads.contains_key(here)).map(|here| self.row_of(here))
     }
 
     /// Chooses the first thread that asks, but `shown`, the thread the screen shows; else `shown`; else the row
     /// chosen before; else the first.
     fn choose_for(&mut self, shown: Option<ThreadAt>) {
         let shown = shown.filter(|shown| self.threads.contains_key(shown)).map(|shown| self.row_of(shown));
-        // A settled thread shown is chosen among its project's settled threads, which show for it.
-        let settled = shown
-            .and_then(|shown| self.threads.get(&shown))
-            .filter(|thread| thread.place.settled.is_some() && thread.place.archived.is_none());
-        if let (Some(shown), Some(project)) = (shown, settled.map(|thread| thread.project)) {
-            self.open_settled.insert(At::new(shown.machine, project));
-        }
         let shown = shown.map(Spot::Thread);
         let rows = self.rows();
         let asking = rows.iter().find_map(|row| match row.spot() {
@@ -1506,6 +1524,7 @@ impl List {
     /// machine's daemon that is down, and, while it has the keyboard, the row chosen and the keys that work there.
     /// Its rows show from the one that keeps the row chosen in view, or without the keyboard the open thread's.
     pub fn draw(&mut self, app: &App, here: &Here) {
+        self.here = here.thread;
         let order = self.order();
         if self.cursor.is_none_or(|cursor| !order.contains(&cursor)) {
             self.cursor = first(&self.rows());
@@ -1566,7 +1585,8 @@ impl List {
         let room = self.fits(app, keys);
         self.rows.clear();
         self.drawn = 0;
-        let rows = rows(&self.projects, &self.threads, self.archive, &self.open_settled);
+        let open = self.here_row();
+        let rows = rows(&self.projects, &self.threads, self.archive, &self.open_settled, open);
         let empty = match () {
             () if self.archive && rows.is_empty() => Some(NO_ARCHIVED),
             () if self.projects.is_empty() && !self.archive => Some(NO_PROJECT),
@@ -1582,8 +1602,7 @@ impl List {
             }
             return;
         }
-        let open = here.thread.filter(|open| self.threads.contains_key(open));
-        let open = open.map(|open| Spot::Thread(self.row_of(open)));
+        let open = open.map(Spot::Thread);
         // In the column a blank line sets each project off from what is above it.
         let mut lines: Vec<Option<&Row>> = Vec::new();
         for row in &rows {
@@ -1960,7 +1979,8 @@ fn runs(state: ThreadState) -> bool {
 /// The rows of a list of `projects` and their `threads`: each project, in [`projects_in_order`], above its threads,
 /// in T3 Code's sections: those pinned and then the active, each newest first, and then the row of its settled
 /// threads, if it has any, under which they show, the most recently settled first, while the project is among those
-/// `open`. With `archive`, the archived threads alone, under the projects that have any, the most recently archived
+/// `open`, and under which `here`, the thread the screen shows, shows alone while it is not, as T3 Code's shut shelf
+/// keeps the thread that is open. With `archive`, the archived threads alone, under the projects that have any, the most recently archived
 /// first, as T3 Code's archive lists them.
 /// The projects of every machine show together, in that order, as T3 Code's sidebar shows every environment's, those
 /// of this machine first where two are even.
@@ -1969,6 +1989,7 @@ fn rows<'a>(
     threads: &'a HashMap<ThreadAt, ThreadSummary>,
     archive: bool,
     open: &HashSet<ProjectAt>,
+    here: Option<ThreadAt>,
 ) -> Vec<Row<'a>> {
     // A child thread shows under its parent, not in a row of its own, while its parent is there.
     let shown = |(at, thread): &(&ThreadAt, &ThreadSummary)| {
@@ -2004,10 +2025,9 @@ fn rows<'a>(
         if !settled.is_empty() {
             let open = open.contains(at);
             rows.push(Row::Settled { project: *at, count: settled.len(), open });
-            if open {
-                settled.sort_by_key(|thread| std::cmp::Reverse((thread.place.settled, thread.id.0)));
-                rows.extend(settled.into_iter().map(thread_row));
-            }
+            settled.sort_by_key(|thread| std::cmp::Reverse((thread.place.settled, thread.id.0)));
+            settled.retain(|thread| open || Some(At::new(machine, thread.id)) == here);
+            rows.extend(settled.into_iter().map(thread_row));
         }
     }
     rows
