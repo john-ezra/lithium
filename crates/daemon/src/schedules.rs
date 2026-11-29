@@ -7,7 +7,7 @@ mod acts;
 mod run;
 pub(crate) mod time;
 
-pub(crate) use acts::{Asked, act, add, check, future_once};
+pub(crate) use acts::{Asked, act, add, check, future_once, holds_worktrees};
 pub(crate) use run::{Trigger, keep, run};
 
 use crate::store::replace;

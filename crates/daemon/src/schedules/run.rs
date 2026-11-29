@@ -138,7 +138,8 @@ pub(crate) async fn run(daemon: &Arc<Daemon>, task: ScheduledTask, trigger: Trig
 }
 
 /// Sends the prompt of `task` as `sent`: to the thread it is bound to, which runs on what it holds, or else to a new
-/// thread, started on the task's agent and selection, in its project's folder, or in a new worktree of it. Returns
+/// thread, started on the task's agent and selection, as a start in its project's folder is, or in a new worktree
+/// of it, so that a task of the threads without a project starts one more of them, in a folder of its own. Returns
 /// the thread; the error says, for the user, why the prompt was not sent.
 async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result<ThreadId, String> {
     if let Some(id) = task.thread {

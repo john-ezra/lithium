@@ -1,9 +1,9 @@
 //! `thread_launch`: an agent starts a thread of its own, top level, not a task it delegates, in a project's folder or
-//! a new worktree of it, as T3 Code's tool of that name does. It runs on the caller's agent, model, and modes unless
-//! told otherwise, and never in a mode broader than the caller's.
+//! a new worktree of it, or without a project, as T3 Code's tool of that name does. It runs on the caller's agent,
+//! model, and modes unless told otherwise, and never in a mode broader than the caller's.
 
 use super::Caller;
-use super::arguments::{interaction_mode, invalid, number, object, one_of, runtime_mode, text};
+use super::arguments::{flag, interaction_mode, invalid, number, object, one_of, runtime_mode, text};
 use super::mcp::{Access, Calling, Failure, Tool};
 use crate::daemon::{Launch, Unlaunched};
 use crate::delegation::{self, mode_name};
@@ -33,6 +33,8 @@ fn input() -> Value {
         "type": "object",
         "properties": {
             "projectId": {"type": "integer", "minimum": 0},
+            "scratch": {"type": "boolean", "description": "No project: a new Scratch folder. Not with `projectId` or \
+                `workspaceStrategy`."},
             "modelSelection": {
                 "type": "object",
                 "properties": {
@@ -73,12 +75,23 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let key = text(&arguments, "clientRequestId", REQUEST_LIMIT)?;
         let parent = caller.thread(caller.thread)?;
         let held = caller.held()?;
-        let project = match number(&arguments, "projectId", 0)? {
-            Some(id) => ProjectId(id as u64),
-            None => parent.project(),
+        let project = number(&arguments, "projectId", 0)?.map(|id| ProjectId(id as u64));
+        let folder = match flag(&arguments, "scratch")? {
+            true if project.is_some() || !strategy.is_empty() => {
+                let message = "scratch:true picks its own project and folder; omit projectId and workspaceStrategy.";
+                return Err(invalid(message.to_owned()));
+            }
+            // The project's folder is the scratch folder, a start in which the daemon gives a folder of its own.
+            true => {
+                let made = caller.daemon.no_project().await;
+                made.map_err(|message| Failure { code: "orchestration_error", message })?.folder
+            }
+            false => {
+                let project = project.unwrap_or_else(|| parent.project());
+                let folder = caller.daemon.project(project).map(|project| project.folder);
+                folder.ok_or_else(|| invalid(format!("Project {} was not found.", project.0)))?
+            }
         };
-        let folder = caller.daemon.project(project).map(|project| project.folder);
-        let folder = folder.ok_or_else(|| invalid(format!("Project {} was not found.", project.0)))?;
         let worktree = match one_of(&strategy, "type", &["root", "worktree"])? {
             Some("worktree") => Some(NewWorktree { branch: text(&strategy, "branch", usize::MAX)? }),
             _ => None,

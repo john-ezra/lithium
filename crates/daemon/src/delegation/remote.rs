@@ -225,7 +225,8 @@ pub(crate) async fn delegate(
     let unsent = |why: String| Refusal::new("internal_error", format!("Lithium could not start the task: {why}"));
     let (start, message) = (SendId::new().map_err(|error| unsent(error.to_string()))?, SendId::new());
     let message = message.map_err(|error| unsent(error.to_string()))?;
-    far.send(&ClientMessage::Start { agent: Some(agent.clone()), folder, worktree: None, first: None, send_id: start })
+    let first = Some(prompt.clone());
+    far.send(&ClientMessage::Start { agent: Some(agent.clone()), folder, worktree: None, first, send_id: start })
         .await
         .map_err(dropped)?;
     let started = far.answer(None, |answer| match answer {

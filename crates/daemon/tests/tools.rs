@@ -711,6 +711,35 @@ async fn a_thread_an_agent_launches_answers_its_message_and_is_waited_on_and_rea
     assert_eq!(items[1]["runId"], launched["runId"], "{read}");
 }
 
+/// A thread an agent in a project launches with `scratch` belongs to no project of the user's, and works in a new
+/// folder of its own inside the scratch folder: never in the caller's folder, where `scratch` passed over would have
+/// it work, nor in the scratch folder itself, beside every other thread's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_an_agent_launches_without_a_project_works_in_a_new_folder_of_its_own() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let arguments = json!({"scratch": true, "message": "Sketch a parser."});
+    let answer = bridge.ask("tools/call", json!({"name": "thread_launch", "arguments": arguments})).await;
+    let launched = answer["result"]["structuredContent"]["threadId"].as_u64().expect("a thread was launched");
+    let alone = Client::join(&path.0).await.open(ThreadId(launched)).await;
+    let mut asking = Client::join(&path.0).await;
+    asking.send(ClientMessage::NoProject).await;
+    let Some(DaemonMessage::Project { project }) = asking.message().await else {
+        panic!("no project for such threads")
+    };
+    interrupt(&mut client, &mut thread).await;
+
+    let folder = Path::new(&alone.folder);
+    assert_eq!(folder.parent(), Some(Path::new(&project.folder)), "it works in {folder:?}");
+    assert!(folder.is_dir(), "{folder:?} was not made");
+    assert_eq!(alone.project, project.id);
+    assert_ne!(alone.project, thread.project);
+}
+
 /// Messages an agent reorders in a thread's queue are given to its agent in their new order.
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_messages_an_agent_reorders_are_sent_in_their_new_order() {
