@@ -1054,6 +1054,7 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         unseen: false,
         place: Default::default(),
         titling: false,
+        pull_request: None,
     }
 }
 

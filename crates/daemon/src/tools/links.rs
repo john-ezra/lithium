@@ -1,10 +1,12 @@
 //! `link_pull_request`, `link_pull_requests`, `unlink_pull_request`, `unlink_pull_requests`, and
 //! `list_thread_pull_requests`: an agent keeps a pull request with a thread, or several, takes one away, or those last
-//! read in some state, and lists those a thread holds, as T3 Code's agents do. Linking asks nothing of GitHub.
+//! read in some state, and lists those a thread holds, as T3 Code's agents do. A link's making waits for nothing of
+//! GitHub: the pull request newly linked is read once it is, as T3 Code reads a link once it is made, so that the link
+//! says how the pull request stands.
 
 use super::Caller;
 use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
-use super::pull_requests::{CHILD_REPORT, arguments, identity, invalid};
+use super::pull_requests::{CHILD_REPORT, arguments, identity, invalid, reread};
 use crate::github::Target;
 use crate::thread::Thread;
 use nullcode_protocol::{LinkSource, PullRequestLink, PullRequestState, ThreadId};
@@ -200,8 +202,21 @@ fn link(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> Call
         let mut said = identity(&target);
         said["alreadyLinked"] = json!(already);
         next_for(&thread, &mut said);
+        if !already {
+            read_linked(caller, &thread, vec![target]);
+        }
         Ok(said)
     })
+}
+
+/// Reads each of `targets`, pull requests just linked to `thread`, without the call that linked them waiting on it.
+fn read_linked(caller: Caller, thread: &Thread, targets: Vec<Target>) {
+    let folder = thread.folder();
+    tokio::spawn(async move {
+        for target in &targets {
+            reread(&caller, Path::new(&folder), target).await;
+        }
+    });
 }
 
 /// The link an agent makes to `target`.
@@ -252,6 +267,7 @@ fn link_many(caller: Caller, arguments_given: serde_json::Map<String, Value>) ->
             said["invalidUrls"] = json!(invalid_urls);
         }
         next_for(&thread, &mut said);
+        read_linked(caller, &thread, linked.into_iter().cloned().collect());
         Ok(said)
     })
 }

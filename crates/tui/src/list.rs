@@ -24,7 +24,8 @@ use crate::keys::{Command, Keys, Place, Pressed, entry_of};
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
 use nullcode_protocol::{
-    Head, Organize, Project, ProjectId, Removable, Retitled, SendId, ThreadId, ThreadState, ThreadSummary, Uncommitted,
+    Head, Organize, Project, ProjectId, PullRequestBadge, PullRequestStanding, Removable, Retitled, SendId, ThreadId,
+    ThreadState, ThreadSummary, Uncommitted,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -405,6 +406,30 @@ pub fn state_word(state: ThreadState, theme: &Theme) -> (&'static str, Color) {
         ThreadState::Working => ("working", theme.foreground),
         ThreadState::Asking => ("asking", theme.warning),
         ThreadState::Failed => ("failed", theme.error),
+    }
+}
+
+/// The word for how a pull request stands, T3 Code's, as the list and a thread's bar both say it, and the color T3
+/// Code's badge gives it.
+pub fn standing_word(standing: PullRequestStanding, theme: &Theme) -> (&'static str, Color) {
+    match standing {
+        PullRequestStanding::Open => ("open", theme.success),
+        PullRequestStanding::Draft => ("draft", theme.muted),
+        PullRequestStanding::Merged => ("merged", theme.accent),
+        PullRequestStanding::Closed => ("closed", theme.error),
+    }
+}
+
+/// What a thread's row says of its pull requests, and its color, as T3 Code's badge there does with an icon: the one
+/// linked, by its number, or how many are, and how it stands, or they do together, once that is known.
+fn pull_requests_word(badge: PullRequestBadge, theme: &Theme) -> (String, Color) {
+    let (named, standing) = match badge {
+        PullRequestBadge::One { number, standing } => (format!("#{number}"), standing),
+        PullRequestBadge::Several { count, standing } => (format!("{count} PRs"), Some(standing)),
+    };
+    match standing.map(|standing| standing_word(standing, theme)) {
+        Some((word, color)) => (format!("{named} {word}"), color),
+        None => (named, theme.muted),
     }
 }
 
@@ -1471,6 +1496,8 @@ impl List {
                         None => String::new(),
                     };
                     let shows_kept = !kept.is_empty() && shows(&kept);
+                    let pulls = thread.pull_request.map(|badge| pull_requests_word(badge, theme));
+                    let pulls = pulls.filter(|(word, _)| shows(word));
                     let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
                     let shows_branch = branch.is_empty() || shows(&branch);
                     let shows_agent = shows_branch && shows(&agent_name);
@@ -1488,6 +1515,9 @@ impl List {
                     }
                     if shows_kept {
                         view.add(&Text::new(app, format!("  {kept}")).fg(theme.muted).wrap(WrapMode::None));
+                    }
+                    if let Some((word, color)) = pulls {
+                        view.add(&Text::new(app, format!("  {word}")).fg(color).wrap(WrapMode::None));
                     }
                     if shows_branch && !branch.is_empty() {
                         view.add(&Text::new(app, format!("  {branch}")).fg(theme.muted).wrap(WrapMode::None));

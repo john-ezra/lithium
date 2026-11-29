@@ -73,7 +73,8 @@
 //!
 //! A pull request linked to a thread, a [`PullRequestLink`], holds how it last stood on GitHub and, while its agent
 //! watches it, its [`PullRequestWatch`]. Each change the daemon finds on a watched pull request wakes the agent with a
-//! [`ThreadEvent::WakeWaiting`] that carries its news, which [`Thread::watch_wake`] tells from the user's message.
+//! [`ThreadEvent::WakeWaiting`] that carries its news, which [`Thread::watch_wake`] tells from the user's message. A
+//! thread's summary says of its pull requests what T3 Code's badge on a thread's row does, a [`PullRequestBadge`].
 //!
 //! A client names each message and each start it sends by a [`SendId`] of its own making, so that what it sends is
 //! safe to send again when it cannot tell whether the daemon took it, as when its connection drops just after it was
@@ -938,6 +939,9 @@ pub struct ThreadSummary {
     /// As [`Thread::titling`] gives it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub titling: bool,
+    /// As [`Thread::pull_request_badge`] gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequestBadge>,
 }
 
 /// Where a thread is kept among its project's, as the user organized it: pinned above the others, settled below them,
@@ -1449,6 +1453,51 @@ pub enum PullRequestState {
     Merged,
 }
 
+/// How a pull request stands, in the four ways T3 Code tells one from another: an open one that is a draft is a draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestStanding {
+    Open,
+    Draft,
+    Merged,
+    Closed,
+}
+
+impl PullRequestStanding {
+    /// Whether the pull request is yet to merge or close.
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Open | Self::Draft)
+    }
+}
+
+impl PullRequestSnapshot {
+    pub fn standing(&self) -> PullRequestStanding {
+        match self.state {
+            PullRequestState::Open if self.is_draft => PullRequestStanding::Draft,
+            PullRequestState::Open => PullRequestStanding::Open,
+            PullRequestState::Merged => PullRequestStanding::Merged,
+            PullRequestState::Closed => PullRequestStanding::Closed,
+        }
+    }
+}
+
+/// What a list says of the pull requests linked to a thread, as T3 Code's badge on a thread's row does: the one linked,
+/// by its number, with how it stands once it has been read; or how many are linked, with how they stand together,
+/// drafts if every one is, open if any is or has yet to be read, merged if every one is, and else closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "linked", rename_all = "snake_case")]
+pub enum PullRequestBadge {
+    One {
+        number: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        standing: Option<PullRequestStanding>,
+    },
+    Several {
+        count: u32,
+        standing: PullRequestStanding,
+    },
+}
+
 /// A pull request's watch, as T3 Code keeps one: what of it the agent has been told, so that each change wakes the
 /// agent once. Times are in milliseconds since the Unix epoch.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1513,6 +1562,11 @@ impl PullRequestLink {
     /// Its watch, if one is on.
     pub fn watching(&self) -> Option<&PullRequestWatch> {
         self.watch.as_deref().filter(|watch| !watch.ended)
+    }
+
+    /// How the pull request stands, once it has been read.
+    pub fn standing(&self) -> Option<PullRequestStanding> {
+        self.snapshot.as_ref().map(PullRequestSnapshot::standing)
     }
 }
 
@@ -2351,6 +2405,26 @@ impl Thread {
         self.pull_requests.iter().filter(|link| link.watching().is_some())
     }
 
+    /// What a list says of the thread's pull requests, if any is linked.
+    pub fn pull_request_badge(&self) -> Option<PullRequestBadge> {
+        use PullRequestStanding::{Closed, Draft, Merged, Open};
+        let every = |standing| self.pull_requests.iter().all(|link| link.standing() == Some(standing));
+        let open = |link: &PullRequestLink| link.standing().is_none_or(PullRequestStanding::is_open);
+        Some(match self.pull_requests.as_slice() {
+            [] => return None,
+            [only] => PullRequestBadge::One { number: only.number, standing: only.standing() },
+            several => PullRequestBadge::Several {
+                count: u32::try_from(several.len()).unwrap_or(u32::MAX),
+                standing: match () {
+                    () if every(Draft) => Draft,
+                    () if several.iter().any(open) => Open,
+                    () if every(Merged) => Merged,
+                    () => Closed,
+                },
+            },
+        })
+    }
+
     fn pull_request_mut(&mut self, host: &str, repository: &str, number: u64) -> Option<&mut PullRequestLink> {
         self.pull_requests.iter_mut().find(|link| link.names(host, repository, number))
     }
@@ -2442,6 +2516,7 @@ impl Thread {
             unseen: self.unseen(),
             place: self.place,
             titling: self.titling,
+            pull_request: self.pull_request_badge(),
         }
     }
 }

@@ -461,6 +461,7 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
         place,
         unseen,
         titling,
+        pull_request: None,
     }
 }
 

@@ -30,7 +30,7 @@ use crate::issues::{self, Issues};
 use crate::keys::{self, Command, Keys, Place, Pressed};
 use crate::limits::{self, Form, Said};
 use crate::link::{Disconnected, On, Reconnected};
-use crate::list::{Chosen, Here, List, branch_shown, organizing, state_word};
+use crate::list::{Chosen, Here, List, branch_shown, organizing, standing_word, state_word};
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
 use crate::menu::{self, Keyed, Menu};
 use crate::notify::{Notifications, Watched};
@@ -44,8 +44,8 @@ use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use nullcode_protocol::{
     Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, NewWorktree, Organize,
-    Project, ProjectId, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId, Task, Thread,
-    ThreadEvent, ThreadId, ThreadState, Upload,
+    Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId,
+    Task, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -958,6 +958,14 @@ fn bar(app: &App, title: &str, folder: &str, branch: &str, agent: &str, room: us
     if whole || room >= TITLE_LEAST { cut_end(app, title, room) } else { String::new() }
 }
 
+/// What the bar says of a pull request linked to its thread: its number, how it stands, once it has been read, and
+/// that the thread watches it.
+fn pull_request_named(link: &PullRequestLink, theme: &Theme) -> String {
+    let stands = link.standing().map_or(String::new(), |standing| format!(" {}", standing_word(standing, theme).0));
+    let watched = if link.watching().is_some() { ", watched" } else { "" };
+    format!("PR #{}{stands}{watched}", link.number)
+}
+
 /// `title` and `folder` in `room` columns: whole if they fit, and else the folder takes up to half, whole if it fits
 /// there and else cut at its start, and the title the rest, cut at its end; or nothing if that leaves too little of
 /// the folder to tell it by, or no room beside it for the separator and the least of the title.
@@ -1772,18 +1780,14 @@ impl Screen {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
                 let state = if self.rewinding_shown() { REWINDING } else { state_word(thread.state(), &self.theme).0 };
-                let watched: Vec<String> = thread.watched().map(|link| format!("#{}", link.number)).collect();
-                let state = match watched.is_empty() {
-                    true => state.to_owned(),
-                    false => format!("{state} · watching {}", watched.join(", ")),
-                };
+                let state = state.to_owned();
                 let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
-                // Beside the branch, as T3 Code shows a thread's issues among its details.
+                // Beside the branch, as T3 Code shows a thread's issues and its pull requests among its details.
                 let badge = issues::badge(&thread.issues);
-                let branch =
-                    [branch, one_line(app, &badge)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
-                let branch = branch.join(" · ");
+                let pulls = thread.pull_requests.iter().map(|link| pull_request_named(link, &self.theme));
+                let branch = [branch, one_line(app, &badge)].into_iter().chain(pulls);
+                let branch = branch.filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
                 let stops = (conversation.interrupts(), conversation.stops());
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
                 let queue = Queue {

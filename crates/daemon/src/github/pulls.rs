@@ -80,6 +80,19 @@ pub(crate) struct Detail {
     pub(crate) comments_truncated: bool,
 }
 
+impl Detail {
+    /// The pull request as its link keeps it.
+    pub(crate) fn snapshot(&self) -> PullRequestSnapshot {
+        PullRequestSnapshot {
+            state: self.state,
+            title: self.title.clone(),
+            head_branch: self.head_branch.clone(),
+            base_branch: self.base_branch.clone(),
+            is_draft: self.is_draft,
+        }
+    }
+}
+
 /// A check of a pull request's head, as T3 Code tells of one.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

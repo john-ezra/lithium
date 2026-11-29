@@ -9,10 +9,11 @@ use crate::git_actions::{self, Given};
 use crate::github::Target;
 use crate::github::pulls::{self, Check, Detail, Listing, Unlocated};
 use crate::thread::Thread;
+use nullcode_protocol::PullRequestSnapshot;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// What a child thread is told once it has opened or linked a pull request, as its parent learns of it from its report.
@@ -378,6 +379,7 @@ fn read(caller: Caller, given: Map<String, Value>) -> Calling {
         let (folder, target) = locate(&caller, named).await?;
         let git = caller.daemon.git();
         let detail = pulls::detail(git, &folder, &target).await.map_err(failed)?;
+        record(&caller, &target, &detail.snapshot());
         let wants = |section: Section| sections.contains(&section);
         let mut said = identity(&target);
         let unresolved = detail.threads.iter().filter(|thread| !thread.is_resolved).count();
@@ -658,6 +660,8 @@ fn update(caller: Caller, given: Map<String, Value>) -> Calling {
         if let Some(state) = state {
             edit(vec![state.to_owned()], None).await?;
         }
+        // T3 Code's links learn of the change within a minute, from a sweep Null Code does not make.
+        reread(&caller, &folder, &target).await;
         Ok(identity(&target))
     })
 }
@@ -813,11 +817,25 @@ fn merge(caller: Caller, given: Map<String, Value>) -> Calling {
         let (_, snapshot) = pulls::head_and_snapshot(git, &folder, &target).await.map_err(failed)?;
         let mut said = identity(&target);
         said["state"] = json!(snapshot.state);
-        for thread in caller.daemon.threads() {
-            thread.pull_request_read(&target.host, &target.repository(), target.number, &snapshot);
-        }
+        record(&caller, &target, &snapshot);
         Ok(said)
     })
+}
+
+/// Has every thread that links the pull request `target` names keep it as `snapshot`, a read of it now, so that a
+/// link reads as GitHub last said wherever a tool heard it, as T3 Code's links take each reading of a tool's.
+fn record(caller: &Caller, target: &Target, snapshot: &PullRequestSnapshot) {
+    for thread in caller.daemon.threads() {
+        thread.pull_request_read(&target.host, &target.repository(), target.number, snapshot);
+    }
+}
+
+/// Reads the pull request `target` names, from `folder`, and has every thread that links it keep the reading; a read
+/// that fails leaves each link as it was.
+pub(super) async fn reread(caller: &Caller, folder: &Path, target: &Target) {
+    if let Ok((_, snapshot)) = pulls::head_and_snapshot(caller.daemon.git(), folder, target).await {
+        record(caller, target, &snapshot);
+    }
 }
 
 #[derive(Deserialize)]
