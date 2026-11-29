@@ -16,6 +16,12 @@
 //!
 //! When a pull request last changed and when it closed are kept in memory alone, so a daemon newly started reads each
 //! open or closed one once to learn them.
+//!
+//! Each look also finds the pull request of a thread's branch that nothing linked, as [`branch`] says, and then
+//! settles each thread whose pull requests have ended, as [`crate::settle`] says, so that a thread is settled within
+//! a look of the read that told of the end, or of the end of the turn that was running when it came.
+
+mod branch;
 
 use crate::daemon::Daemon;
 use crate::git::Git;
@@ -23,7 +29,7 @@ use crate::github::Target;
 use crate::github::pulls::{self, Summary};
 use crate::thread::Thread;
 use crate::watch::{closes_any, now, target_of};
-use nullcode_protocol::{PullRequestSnapshot, PullRequestState, ThreadEvent};
+use nullcode_protocol::{PullRequestLink, PullRequestSnapshot, PullRequestState, ThreadEvent, ThreadId};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -74,6 +80,8 @@ struct Asked {
     wanted: HashSet<Key>,
     /// How the Git view's lookup of a branch last found each pull request: its state, and whether it is a draft.
     looked_up: HashMap<Key, (PullRequestState, bool)>,
+    /// The threads whose branch is to be looked up at the next look.
+    branches: HashSet<ThreadId>,
 }
 
 impl Syncing {
@@ -83,12 +91,22 @@ impl Syncing {
         self.waking.notify_one();
     }
 
-    /// Has each pull request `thread` links that was last read open or closed read at once.
+    /// Has the branch of `thread` looked up at once for its pull request, and each thread settled that then is to be.
+    fn request_branch(&self, thread: ThreadId) {
+        self.asked().branches.insert(thread);
+        self.waking.notify_one();
+    }
+
+    /// Has each pull request `thread` links that was last read open or closed read at once, and its branch looked up
+    /// where the pull request found on it was.
     fn request_unmerged(&self, thread: &Thread) {
-        for link in thread.pull_requests() {
-            if link.snapshot.as_ref().is_some_and(|read| read.state != PullRequestState::Merged) {
-                self.request(&link.host, &link.repository, link.number);
-            }
+        let unmerged =
+            |link: &PullRequestLink| link.snapshot.as_ref().is_some_and(|read| read.state != PullRequestState::Merged);
+        for link in thread.pull_requests().into_iter().filter(unmerged) {
+            self.request(&link.host, &link.repository, link.number);
+        }
+        if thread.read(|held| held.branch_pull_request.as_ref().is_some_and(unmerged)) == Some(true) {
+            self.request_branch(thread.id());
         }
     }
 
@@ -123,8 +141,9 @@ pub(crate) fn record(daemon: &Daemon, target: &Target, snapshot: &PullRequestSna
     }
 }
 
-/// Has the pull requests `thread` links read at once at each moment of the thread's that says one changed, as this
-/// module says, until the thread is gone. Must be called inside a Tokio runtime.
+/// Has the pull requests `thread` links read at once, and its branch looked up, at each moment of the thread's that
+/// says one changed, as this module and [`branch`] say, until the thread is gone. Must be called inside a Tokio
+/// runtime.
 pub(crate) fn follow(thread: &Arc<Thread>, syncing: &Arc<Syncing>) {
     if let Some(events) = thread.events() {
         tokio::spawn(followed(Arc::downgrade(thread), events, syncing.clone()));
@@ -151,16 +170,25 @@ async fn followed(thread: Weak<Thread>, mut events: broadcast::Receiver<ThreadEv
                 closing = true;
                 syncing.request_unmerged(&thread);
             }
-            ThreadEvent::TurnCompleted if std::mem::take(&mut closing) => syncing.request_unmerged(&thread),
+            ThreadEvent::TurnCompleted => {
+                if std::mem::take(&mut closing) {
+                    syncing.request_unmerged(&thread);
+                }
+                syncing.request_branch(thread.id());
+            }
             ThreadEvent::Settled { .. } => syncing.request_unmerged(&thread),
+            ThreadEvent::Unsettled | ThreadEvent::Unarchived => syncing.request_branch(thread.id()),
             _ => {}
         }
     }
 }
 
-/// What the daemon keeps in memory of each linked pull request between its looks.
+/// What the daemon keeps in memory between its looks, of each linked pull request and of each thread's branch.
 #[derive(Default)]
-pub(crate) struct Memory(HashMap<Key, Kept>);
+pub(crate) struct Memory {
+    links: HashMap<Key, Kept>,
+    branches: branch::Memory,
+}
 
 #[derive(Default)]
 struct Kept {
@@ -193,7 +221,8 @@ pub(crate) enum Scope {
     Requested,
 }
 
-/// Looks at every linked pull request every [`SWEEP`], and at those asked for as they are, from now on.
+/// Looks at every linked pull request and every thread's branch every [`SWEEP`], and at those asked for as they are,
+/// from now on.
 pub(crate) async fn run(daemon: Arc<Daemon>) {
     let mut memory = Memory::default();
     let mut sweeps = tokio::time::interval(SWEEP);
@@ -207,9 +236,20 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
     }
 }
 
-/// Looks, at `now`, at the pull requests the daemon's threads link, reads each within `scope` that is due, as this
-/// module says, and has every thread that links one keep what its read found.
+/// Looks, at `now`, at the pull requests the daemon's threads link and at the branches they stand on, reads each
+/// within `scope` that is due, as this module and [`branch`] say, has every thread keep what was found, and then
+/// settles each thread whose pull requests have ended, as [`crate::settle`] says.
 pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now: u64) {
+    tokio::join!(
+        read_links(daemon, &mut memory.links, scope, now),
+        branch::look(daemon, &mut memory.branches, scope, now),
+    );
+    crate::settle::sweep(daemon, now);
+}
+
+/// Reads each linked pull request within `scope` that is due at `now`, and has every thread that links one keep
+/// what its read found.
+async fn read_links(daemon: &Daemon, memory: &mut HashMap<Key, Kept>, scope: Scope, now: u64) {
     let mut groups: HashMap<Key, Group> = HashMap::new();
     for thread in daemon.threads() {
         let Some((place, links)) = thread.read(|held| (held.place, held.pull_requests.clone())) else { continue };
@@ -227,10 +267,10 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
             group.links.push((place.settled.is_some(), read));
         }
     }
-    memory.0.retain(|key, _| groups.contains_key(key));
+    memory.retain(|key, _| groups.contains_key(key));
     let wanted = std::mem::take(&mut daemon.syncing().asked().wanted);
     for key in wanted.into_iter().filter(|key| groups.contains_key(key)) {
-        let kept = memory.0.entry(key).or_default();
+        let kept = memory.entry(key).or_default();
         kept.requested = true;
         // An ask reads at once; a failure after it waits longer than the last, not from the start.
         kept.failed = kept.failed.map(|(_, wait)| (now, wait));
@@ -239,7 +279,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
     let mut reads = JoinSet::new();
     let mut read: Vec<(Key, Result<Summary, String>)> = Vec::new();
     for (key, group) in &groups {
-        let kept = memory.0.entry(key.clone()).or_default();
+        let kept = memory.entry(key.clone()).or_default();
         if !(scope == Scope::All || kept.requested) || !due(kept, group, now) {
             continue;
         }
@@ -252,7 +292,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
         read.extend(ended.ok());
     }
     for (key, found) in read {
-        let (Some(kept), Some(group)) = (memory.0.get_mut(&key), groups.get(&key)) else { continue };
+        let (Some(kept), Some(group)) = (memory.get_mut(&key), groups.get(&key)) else { continue };
         match found {
             Ok(found) => {
                 *kept = Kept {
@@ -330,21 +370,23 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
-    use nullcode_protocol::{LinkSource, PullRequestLink, SendId};
+    use nullcode_protocol::{LinkSource, Organize, PullRequestLink, SendId};
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 
-    /// Stands in for `gh`: the pull request it tells of is open until a file `gh.merged` is beside it, and merged
-    /// from then on.
+    /// Stands in for `gh`: the pull request it tells of is open until a file `gh.merged` is beside it, and from then
+    /// on merged, at a time after any thread a test makes.
     const GH: &str = r#"#!/bin/sh
-if [ -e "$0.merged" ]; then state=MERGED; else state=OPEN; fi
-echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"work\",\"baseRefName\":\"main\",\"isDraft\":false,\"updatedAt\":\"2026-11-28T09:30:00Z\",\"closedAt\":null}"
+if [ -e "$0.merged" ]; then state=MERGED merged='"2999-01-01T00:00:00Z"'; else state=OPEN merged=null; fi
+echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"work\",\"baseRefName\":\"main\",\"isDraft\":false,\"updatedAt\":\"2026-11-28T09:30:00Z\",\"mergedAt\":$merged,\"closedAt\":$merged}"
 "#;
 
     /// A pull request that merges on GitHub by no doing of the daemon's reads as merged on the thread that links it
-    /// after the daemon's next look, with nobody asking.
+    /// after the daemon's next look, with nobody asking, and that look settles the thread, as T3 Code settles one
+    /// whose pull request merged after it was last worked on. A thread its user then makes active again is settled
+    /// by no later look, and its file says so to a daemon started afterwards.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_look_records_a_linked_pull_request_that_merged_elsewhere() {
+    async fn a_look_records_a_merge_made_elsewhere_and_settles_the_thread_unless_its_user_took_it_back() {
         let directory = TestDirectory::new();
         let root = directory.beside("sync");
         std::fs::create_dir_all(root.join("bin")).unwrap();
@@ -356,14 +398,15 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
         let runs = Git::with_settings("/dev/null").given(&[("PATH", OsStr::new(&path))]);
         let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
         let store = Store::open(&directory.0).unwrap();
-        let daemon = Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap();
+        let daemon = Daemon::open(store.clone(), agents, runs, Terminals::with_shell(["/bin/false"])).unwrap();
         let thread = daemon.start(SendId::new().unwrap(), None, root.to_str().unwrap(), None).await.unwrap();
-        let read = |state| PullRequestSnapshot {
+        let read = |state, ended| PullRequestSnapshot {
             state,
             title: "Add the greeting".to_owned(),
             head_branch: "work".to_owned(),
             base_branch: "main".to_owned(),
             is_draft: false,
+            ended,
         };
         let link = PullRequestLink {
             host: "github.com".to_owned(),
@@ -371,14 +414,24 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
             number: 7,
             url: "https://github.com/owner/repo/pull/7".to_owned(),
             source: LinkSource::Agent,
-            snapshot: Some(read(PullRequestState::Open)),
+            snapshot: Some(read(PullRequestState::Open, None)),
             watch: None,
+            linked: None,
         };
         thread.link_pull_request(link).unwrap();
         std::fs::write(root.join("bin/gh.merged"), "").unwrap();
+        let mut memory = Memory::default();
+        let settled = || thread.read(|held| held.place.settled.is_some()).unwrap();
 
-        look(&daemon, &mut Memory::default(), Scope::All, now()).await;
+        look(&daemon, &mut memory, Scope::All, now()).await;
 
-        assert_eq!(thread.pull_requests()[0].snapshot, Some(read(PullRequestState::Merged)));
+        let merged = read(PullRequestState::Merged, Some(32_472_144_000_000));
+        assert_eq!((thread.pull_requests()[0].snapshot.clone(), settled()), (Some(merged), true));
+
+        thread.organize(Organize::Unsettle).unwrap();
+        look(&daemon, &mut memory, Scope::All, now()).await;
+
+        let kept = store.load(thread.id()).unwrap();
+        assert_eq!((settled(), kept.thread.place.settled, kept.settling.taken_back), (false, None, true));
     }
 }

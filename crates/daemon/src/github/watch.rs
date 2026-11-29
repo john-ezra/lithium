@@ -17,6 +17,8 @@ pub(crate) struct Read {
     pub(crate) head_branch: String,
     pub(crate) base_branch: String,
     pub(crate) is_draft: bool,
+    /// When it merged, or closed unmerged, as [`super::pulls::ended_of`] gives it.
+    pub(crate) ended: Option<u64>,
     pub(crate) head: Option<String>,
     pub(crate) checks: Vec<Check>,
     /// `mergeable`, `conflicting`, or `unknown`, while GitHub has yet to work it out.
@@ -41,6 +43,7 @@ impl Read {
             head_branch: self.head_branch.clone(),
             base_branch: self.base_branch.clone(),
             is_draft: self.is_draft,
+            ended: self.ended,
         }
     }
 }
@@ -72,7 +75,7 @@ pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Re
         "query($owner: String!, $name: String!, $number: Int!, $queue: Boolean!) {{
           viewer {{ login }}
           repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{
-            state title isDraft headRefName baseRefName headRefOid mergeable
+            state title isDraft headRefName baseRefName headRefOid mergeable mergedAt closedAt
             author {{ login }} mergedBy {{ login }} mergeCommit {{ oid }}
             removals: timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) @include(if: $queue) {{
               nodes {{ ... on RemovedFromMergeQueueEvent {{ id createdAt reason }} }}
@@ -151,6 +154,7 @@ pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Re
         head_branch: text(&pull["headRefName"]).unwrap_or_default(),
         base_branch: text(&pull["baseRefName"]).unwrap_or_default(),
         is_draft: pull["isDraft"] == true,
+        ended: super::pulls::ended_of(pull),
         head: text(&pull["headRefOid"]),
         checks: checks(contexts.as_array().map(Vec::as_slice).unwrap_or_default()),
         mergeability: match pull["mergeable"].as_str() {

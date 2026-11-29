@@ -216,6 +216,7 @@ pub(super) fn agent_link(target: &Target) -> PullRequestLink {
         source: LinkSource::Agent,
         snapshot: None,
         watch: None,
+        linked: None,
     }
 }
 
@@ -363,6 +364,7 @@ fn entry(link: &PullRequestLink) -> Value {
     let source = match link.source {
         LinkSource::Created => "created",
         LinkSource::Agent => "agent",
+        LinkSource::Branch => "branch",
     };
     let read = link.snapshot.as_ref();
     json!({

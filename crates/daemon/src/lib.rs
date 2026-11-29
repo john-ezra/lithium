@@ -34,6 +34,7 @@ mod projects;
 mod remembered;
 mod schedules;
 mod search;
+mod settle;
 mod socket;
 mod store;
 mod sync;

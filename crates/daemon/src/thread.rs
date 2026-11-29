@@ -5,7 +5,8 @@ use crate::agent::{
 use crate::checkpoint::Checkpoints;
 use crate::delegation;
 use crate::naming::{Said, TitledFrom, Titling};
-use crate::store::{Journal, Store, StoredThread, Unrecorded};
+use crate::settle;
+use crate::store::{Journal, Settling, Store, StoredThread, Unrecorded};
 use crate::watch::{self, WatchRead};
 use nullcode_protocol::{
     Answer, Attachment, CommandList, Context, DelegatedFrom, Head, Input, IssueLink, Item, ItemId, ItemKind, ItemState,
@@ -307,6 +308,7 @@ impl Thread {
         if state.thread.pull_requests.iter().any(|held| held.names(&link.host, &link.repository, link.number)) {
             return Ok(true);
         }
+        let link = PullRequestLink { linked: Some(crate::projects::now()), ..link };
         match Record::publish_locked(&mut state, ThreadEvent::PullRequestLinked { link }) {
             true => Ok(false),
             false => Err("Null Code is stopping, so the link was not kept."),
@@ -338,6 +340,33 @@ impl Thread {
         }
         let (host, repository, snapshot) = (host.to_owned(), repository.to_owned(), snapshot.clone());
         Record::publish_locked(&mut state, ThreadEvent::PullRequestSynced { host, repository, number, snapshot });
+    }
+
+    /// Keeps `found` as the pull request of the thread's branch that nothing linked, or that it has none, unless the
+    /// thread holds it so already. A thread's file that cannot take it loses only the finding.
+    pub(crate) fn find_pull_request(&self, found: Option<PullRequestLink>) {
+        let mut state = self.record.lock();
+        if state.thread.branch_pull_request != found {
+            Record::publish_locked(&mut state, ThreadEvent::PullRequestFound { found: found.map(Box::new) });
+        }
+    }
+
+    /// What the thread's file keeps for settling it by itself.
+    pub(crate) fn settling(&self) -> Settling {
+        self.record.lock().settling
+    }
+
+    /// Settles the thread at `now`, as the user's own settling does, if its pull requests have ended so as to settle
+    /// it by itself, as [`settle::ended`] says, with `claimed` saying whether another thread links the pull request
+    /// found on its branch; and says whether it did. T3 Code also leaves a thread whose terminal runs a program, and
+    /// one the user's own settling would be refused of: one that works, asks, or holds a message that waits.
+    pub(crate) fn settle_when_ended(&self, now: u64, claimed: impl Fn(&PullRequestLink) -> bool) -> bool {
+        let mut state = self.record.lock();
+        let settled = state.thread.place.settled.is_some();
+        if settled || state.terminals > 0 || !settle::ended(&state.thread, state.settling, claimed) {
+            return false;
+        }
+        Record::organize_locked(&mut state, Organize::Settle, now).is_ok()
     }
 
     /// The thread's latest item, if it has any.
@@ -378,6 +407,7 @@ impl Thread {
         }
         let (host, repository, number) = (link.host.clone(), link.repository.clone(), link.number);
         let linked = state.thread.pull_requests.iter().any(|held| held.names(&host, &repository, number));
+        let link = PullRequestLink { linked: Some(crate::projects::now()), ..link };
         let synced = |snapshot| ThreadEvent::PullRequestSynced {
             host: host.clone(),
             repository: repository.clone(),
@@ -462,6 +492,7 @@ impl Thread {
         if queued && !held {
             Record::ahead_of_held(&mut state, item);
         }
+        Record::unsettle_locked(&mut state);
         drop(state);
         if queued {
             // Fails only once the runtime is shutting down, which ends the thread's task.
@@ -1013,6 +1044,8 @@ struct State {
     naming: bool,
     /// What the daemon tells the user at the start of the next turn that answers a message.
     notice: Option<String>,
+    /// What the thread's file keeps for settling it by itself.
+    settling: Settling,
 }
 
 /// A thread's first message, its text and the files attached to it, as the user sent it.
@@ -1038,7 +1071,7 @@ impl State {
 
 impl Record {
     fn open(stored: StoredThread, list: Listing) -> Self {
-        let StoredThread { thread, next_item, journal, .. } = stored;
+        let StoredThread { thread, next_item, journal, settling, .. } = stored;
         let events = Some(broadcast::channel(EVENT_BACKLOG).0);
         let summary = thread.summary();
         // No one following the list is not a failure.
@@ -1060,6 +1093,7 @@ impl Record {
                 naming_branch: None,
                 naming: false,
                 notice: None,
+                settling,
             }),
         }
     }
@@ -1521,6 +1555,8 @@ impl Record {
         if !held {
             Self::ahead_of_held(&mut state, item);
         }
+        let resumed = Settling { resumed: Some(crate::projects::now()), taken_back: false, ..state.settling };
+        Self::keep_settling(&mut state, resumed);
         Self::unsettle_locked(&mut state);
         if let (Some(naming), Some(first)) = (state.naming_branch.take(), first) {
             state.naming = naming.send(first).is_ok();
@@ -1589,17 +1625,31 @@ impl Record {
         }
     }
 
-    /// Makes the thread, held as `state`, active again if it was settled, as a message it takes does in T3 Code.
+    /// Makes the thread, held as `state`, active again if it was settled, as a message it takes does in T3 Code,
+    /// the daemon's own included, where one also lets a thread its user had made active again be settled by itself
+    /// once more.
     fn unsettle_locked(state: &mut State) {
         if state.thread.place.settled.is_some() {
             Self::publish_locked(state, ThreadEvent::Unsettled);
+        }
+        Self::keep_settling(state, Settling { taken_back: false, ..state.settling });
+    }
+
+    /// Keeps `settling` of the thread, held as `state`, and in its file, unless it is what the thread keeps already.
+    fn keep_settling(state: &mut State, settling: Settling) {
+        if state.settling != settling {
+            state.settling = settling;
+            state.journal.settling(settling);
         }
     }
 
     /// Changes how the thread is kept, at `now`, as [`Thread::organize`] says, refusing what T3 Code refuses, in its
     /// words.
     fn organize(&self, change: Organize, now: u64) -> Result<(), String> {
-        let mut state = self.lock();
+        Self::organize_locked(&mut self.lock(), change, now)
+    }
+
+    fn organize_locked(state: &mut State, change: Organize, now: u64) -> Result<(), String> {
         let thread = &state.thread;
         let place = thread.place;
         // A message's turn runs from when the message is to be handed to the agent, before the thread says it does.
@@ -1645,13 +1695,22 @@ impl Record {
         }
         let ends_watches = matches!(event, ThreadEvent::Settled { .. } | ThreadEvent::Archived { .. });
         let renamed = matches!(event, ThreadEvent::Renamed { .. });
-        Self::tell_locked(&mut state, event);
+        let takes_back = match event {
+            ThreadEvent::Unsettled => true,
+            ThreadEvent::Pinned { .. } => place.settled.is_some(),
+            _ => false,
+        };
+        Self::tell_locked(state, event);
         if ends_watches {
-            Self::end_watches_locked(&mut state);
+            Self::end_watches_locked(state);
         }
         // A title the user gives stands over one being written.
         if renamed {
-            Self::stop_titling(&mut state);
+            Self::stop_titling(state);
+        }
+        // T3 Code settles a thread its user made active again by nothing but the user, until its next message.
+        if takes_back {
+            Self::keep_settling(state, Settling { taken_back: true, ..state.settling });
         }
         Ok(())
     }

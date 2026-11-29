@@ -63,6 +63,8 @@ pub(crate) struct Detail {
     pub(crate) title: String,
     pub(crate) state: PullRequestState,
     pub(crate) is_draft: bool,
+    /// When it merged, or closed unmerged, as [`ended_of`] gives it.
+    pub(crate) ended: Option<u64>,
     pub(crate) author: Option<String>,
     pub(crate) head_branch: String,
     pub(crate) base_branch: String,
@@ -89,6 +91,7 @@ impl Detail {
             head_branch: self.head_branch.clone(),
             base_branch: self.base_branch.clone(),
             is_draft: self.is_draft,
+            ended: self.ended,
         }
     }
 }
@@ -158,7 +161,7 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
     let query = format!(
         "query($owner: String!, $name: String!, $number: Int!, $headRef: String!) {{
           repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{
-            title body state isDraft mergeable headRefName baseRefName headRefOid
+            title body state isDraft mergeable headRefName baseRefName headRefOid mergedAt closedAt
             author {{ login }}
             autoMergeRequest {{ enabledAt }}
             baseRef {{ compare(headRef: $headRef) {{ behindBy }} }}
@@ -253,6 +256,7 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
         title: text(&pull["title"]).unwrap_or_default(),
         state: state_of(&pull["state"]),
         is_draft: pull["isDraft"] == true,
+        ended: ended_of(pull),
         author: text(&pull["author"]["login"]),
         head_branch: text(&pull["headRefName"]).unwrap_or_default(),
         base_branch: text(&pull["baseRefName"]).unwrap_or_default(),
@@ -281,6 +285,17 @@ pub(super) fn state_of(state: &Value) -> PullRequestState {
         Some("CLOSED") => PullRequestState::Closed,
         _ => PullRequestState::Open,
     }
+}
+
+/// When the pull request `pull` tells of merged, or closed unmerged, in milliseconds since the Unix epoch, as its
+/// `state`, `mergedAt`, and `closedAt` say, which T3 Code settles a thread by: none of one that is open.
+pub(super) fn ended_of(pull: &Value) -> Option<u64> {
+    let at = match state_of(&pull["state"]) {
+        PullRequestState::Open => return None,
+        PullRequestState::Merged => &pull["mergedAt"],
+        PullRequestState::Closed => &pull["closedAt"],
+    };
+    at.as_str().and_then(super::watch::millis)
 }
 
 /// A check as GitHub's GraphQL API, or `gh pr list`, tells of one: a check run or a commit status.
@@ -498,7 +513,8 @@ pub(crate) async fn head_and_snapshot(
     folder: &Path,
     target: &Target,
 ) -> Result<(Option<String>, PullRequestSnapshot), String> {
-    let asked = ["view", &target.url, "--json", "headRefOid,state,title,headRefName,baseRefName,isDraft"];
+    let asked =
+        ["view", &target.url, "--json", "headRefOid,state,title,headRefName,baseRefName,isDraft,mergedAt,closedAt"];
     let said = json_of(&pr(git, folder, &asked, None).await?)?;
     Ok((said["headRefOid"].as_str().map(str::to_owned), snapshot_of(&said)))
 }
@@ -512,6 +528,7 @@ fn snapshot_of(said: &Value) -> PullRequestSnapshot {
         head_branch: text("headRefName"),
         base_branch: text("baseRefName"),
         is_draft: said["isDraft"] == true,
+        ended: ended_of(said),
     }
 }
 
@@ -525,7 +542,8 @@ pub(crate) struct Summary {
 
 /// The pull request `target` names, as GitHub has it now, read as the sync of links reads one.
 pub(crate) async fn summary(git: &Git, folder: &Path, target: &Target) -> Result<Summary, String> {
-    let asked = ["view", &target.url, "--json", "state,title,headRefName,baseRefName,isDraft,updatedAt,closedAt"];
+    let asked =
+        ["view", &target.url, "--json", "state,title,headRefName,baseRefName,isDraft,updatedAt,mergedAt,closedAt"];
     let said = json_of(&pr(git, folder, &asked, None).await?)?;
     let at = |key: &str| said[key].as_str().and_then(super::watch::millis);
     Ok(Summary { snapshot: snapshot_of(&said), updated_at: at("updatedAt"), closed_at: at("closedAt") })

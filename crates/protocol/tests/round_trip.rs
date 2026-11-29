@@ -104,6 +104,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         source: LinkSource::Created,
         snapshot: None,
         watch: None,
+        linked: None,
     };
     let read = PullRequestSnapshot {
         state: PullRequestState::Merged,
@@ -111,6 +112,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         head_branch: "feat/x".to_owned(),
         base_branch: "main".to_owned(),
         is_draft: true,
+        ended: Some(1_795_858_260_000),
     };
     let watch = PullRequestWatch {
         started: 1_795_858_200_000,
@@ -126,10 +128,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         source: LinkSource::Agent,
         snapshot: Some(read.clone()),
         watch: Some(Box::new(watch.clone())),
+        linked: Some(1_795_858_200_000),
         ..link.clone()
     };
+    let found = PullRequestLink { source: LinkSource::Branch, snapshot: Some(read.clone()), ..link.clone() };
     let snapshot = Thread {
         pull_requests: vec![link.clone(), watched],
+        branch_pull_request: Some(found.clone()),
         watch_wakes: vec![WatchWake { item: ItemId(7), summary: text.clone() }],
         id: thread,
         started_by: Some(SendId::new().unwrap()),
@@ -598,6 +603,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         },
         ThreadEvent::PullRequestLinked { link: link.clone() },
         ThreadEvent::PullRequestUnlinked { host: link.host.clone(), repository: link.repository.clone(), number: 7 },
+        ThreadEvent::PullRequestFound { found: Some(Box::new(found)) },
+        ThreadEvent::PullRequestFound { found: None },
     ] {
         round_trip(&DaemonMessage::Event { thread, event });
     }

@@ -194,7 +194,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 52;
+pub const PROTOCOL_VERSION: u32 = 53;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1242,6 +1242,10 @@ pub enum ThreadEvent {
         number: u64,
         watch: Box<PullRequestWatch>,
     },
+    /// The daemon found the thread's branch to have the pull request `found`, standing as it says, or none any more.
+    PullRequestFound {
+        found: Option<Box<PullRequestLink>>,
+    },
 }
 
 /// A task a thread's agent delegated to another thread, its child, as the delegating thread holds it.
@@ -1409,6 +1413,10 @@ pub struct Thread {
     /// The pull requests linked to the thread, in the order they were linked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pull_requests: Vec<PullRequestLink>,
+    /// The pull request the daemon found on the thread's branch, which nothing linked, as T3 Code keeps one beside a
+    /// thread's links. A thread that links any shows its links and not this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_pull_request: Option<PullRequestLink>,
     /// The daemon's messages that told the agent of changes on the pull requests it watches, in the order they came.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch_wakes: Vec<WatchWake>,
@@ -1439,6 +1447,10 @@ pub struct PullRequestLink {
     /// watch begun again starts from, so that it tells nothing the last one told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<Box<PullRequestWatch>>,
+    /// When it was linked, in milliseconds since the Unix epoch, by the daemon's clock, which a link kept before
+    /// this was lacks. One linked after its pull request had ended records work done, and settles no thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<u64>,
 }
 
 /// A pull request as a read of it last found it.
@@ -1449,6 +1461,10 @@ pub struct PullRequestSnapshot {
     pub head_branch: String,
     pub base_branch: String,
     pub is_draft: bool,
+    /// When it merged, or closed unmerged, as GitHub says, in milliseconds since the Unix epoch: none while it is
+    /// open, and none in a read kept before this was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1584,6 +1600,8 @@ pub enum LinkSource {
     Created,
     /// The thread's agent linked it.
     Agent,
+    /// Nothing linked it: the daemon found it on the thread's branch.
+    Branch,
 }
 
 /// What the user chose for a thread's agent to run on. A thread that holds none runs on the provider's own model in
@@ -2109,6 +2127,7 @@ impl Thread {
             titling: false,
             place: Place::default(),
             pull_requests: Vec::new(),
+            branch_pull_request: None,
             watch_wakes: Vec::new(),
         }
     }
@@ -2178,6 +2197,7 @@ impl Thread {
                     link.watch = Some(watch.clone());
                 }
             }
+            ThreadEvent::PullRequestFound { found } => self.branch_pull_request = found.as_deref().cloned(),
             ThreadEvent::Woke { item, text } => {
                 self.running_turn = Some(*item);
                 self.turns.push(*item);
@@ -2411,12 +2431,22 @@ impl Thread {
         self.pull_requests.iter().filter(|link| link.watching().is_some())
     }
 
-    /// What a list says of the thread's pull requests, if any is linked.
+    /// The pull requests shown as the thread's: those linked to it, or else the one found on its branch, as T3 Code
+    /// shows a thread's.
+    pub fn shown_pull_requests(&self) -> &[PullRequestLink] {
+        match self.pull_requests.as_slice() {
+            [] => self.branch_pull_request.as_slice(),
+            linked => linked,
+        }
+    }
+
+    /// What a list says of the thread's pull requests, if it shows any.
     pub fn pull_request_badge(&self) -> Option<PullRequestBadge> {
         use PullRequestStanding::{Closed, Draft, Merged, Open};
-        let every = |standing| self.pull_requests.iter().all(|link| link.standing() == Some(standing));
+        let shown = self.shown_pull_requests();
+        let every = |standing| shown.iter().all(|link| link.standing() == Some(standing));
         let open = |link: &PullRequestLink| link.standing().is_none_or(PullRequestStanding::is_open);
-        Some(match self.pull_requests.as_slice() {
+        Some(match shown {
             [] => return None,
             [only] => PullRequestBadge::One { number: only.number, standing: only.standing() },
             several => PullRequestBadge::Several {

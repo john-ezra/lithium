@@ -958,8 +958,8 @@ fn bar(app: &App, title: &str, folder: &str, branch: &str, agent: &str, room: us
     if whole || room >= TITLE_LEAST { cut_end(app, title, room) } else { String::new() }
 }
 
-/// What the bar says of a pull request linked to its thread: its number, how it stands, once it has been read, and
-/// that the thread watches it.
+/// What the bar says of a pull request its thread shows: its number, how it stands, once it has been read, and that
+/// the thread watches it.
 fn pull_request_named(link: &PullRequestLink, theme: &Theme) -> String {
     let stands = link.standing().map_or(String::new(), |standing| format!(" {}", standing_word(standing, theme).0));
     let watched = if link.watching().is_some() { ", watched" } else { "" };
@@ -1785,7 +1785,7 @@ impl Screen {
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 // Beside the branch, as T3 Code shows a thread's issues and its pull requests among its details.
                 let badge = issues::badge(&thread.issues);
-                let pulls = thread.pull_requests.iter().map(|link| pull_request_named(link, &self.theme));
+                let pulls = thread.shown_pull_requests().iter().map(|link| pull_request_named(link, &self.theme));
                 let branch = [branch, one_line(app, &badge)].into_iter().chain(pulls);
                 let branch = branch.filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
                 let stops = (conversation.interrupts(), conversation.stops());

@@ -2032,6 +2032,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::PullRequestUnlinked { .. }
         | ThreadEvent::PullRequestSynced { .. }
         | ThreadEvent::PullRequestWatched { .. }
+        | ThreadEvent::PullRequestFound { .. }
         | ThreadEvent::IssueLinked { .. }
         | ThreadEvent::IssueUnlinked { .. } => None,
     }

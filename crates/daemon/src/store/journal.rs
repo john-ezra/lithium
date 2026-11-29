@@ -1,4 +1,4 @@
-use super::{Change, HandedOver, Kept};
+use super::{Change, HandedOver, Kept, Settling};
 use nullcode_protocol::{ItemId, ThreadEvent, encode};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -187,6 +187,18 @@ impl Journal {
         true
     }
 
+    /// Records `settling`, what the file keeps for settling the thread by itself, in its place among the changes.
+    /// Once the store has closed it records nothing. Must be called inside a Tokio runtime.
+    pub(crate) fn settling(&self, settling: Settling) {
+        let mut open = lock(&self.0);
+        if open.closed {
+            return;
+        }
+        open.end_run();
+        open.pending.extend(encode(&Change::Settling(settling)));
+        let _ = open.catch_up();
+    }
+
     /// Records that the daemon is handing the waiting message `message` to the thread's agent, in its place among the
     /// changes, once the file has it, or else says why not, as [`Self::record_whole`] does. Must be called inside a
     /// Tokio runtime.
@@ -335,7 +347,7 @@ fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
 pub(super) mod tests {
     use super::{COMBINE_FOR, Journal, OnDisk, Target, ThreadFile, Unwritten};
     use crate::store::tests::{TestDirectory, header};
-    use crate::store::{LoadedThread, Origin, Store, StoredThread, VERSION};
+    use crate::store::{LoadedThread, Origin, Settling, Store, StoredThread, VERSION};
     use nullcode_protocol::{ItemId, ItemKind, SendId, Thread, ThreadEvent, ThreadId};
     use std::collections::VecDeque;
     use std::io;
@@ -420,7 +432,15 @@ pub(super) mod tests {
         let (thread, kept) = (Thread::new(ThreadId(id), "test", "/"), None);
         let file = ThreadFile { path, target, length: whole, whole };
         (
-            store.resume(LoadedThread { thread, next_item: 0, kept, origin: Origin::default(), handed: None, file }),
+            store.resume(LoadedThread {
+                thread,
+                next_item: 0,
+                kept,
+                origin: Origin::default(),
+                handed: None,
+                settling: Settling::default(),
+                file,
+            }),
             synced,
         )
     }

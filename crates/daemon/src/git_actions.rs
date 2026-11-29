@@ -484,6 +484,7 @@ pub(crate) fn link_to(url: &str, source: LinkSource) -> Option<PullRequestLink> 
         source,
         snapshot: None,
         watch: None,
+        linked: None,
     })
 }
 

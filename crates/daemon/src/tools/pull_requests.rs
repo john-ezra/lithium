@@ -964,6 +964,7 @@ esac
             asked(&bin).lines().filter(|line| line.starts_with("pr create")).map(str::to_owned).collect();
         assert_eq!(created.len(), 1, "{}", asked(&bin));
         assert!(created[0].starts_with("pr create --base main --head work --title Add the greeting --body-file "));
+        let (held, _) = thread.subscribe().unwrap();
         let link = PullRequestLink {
             host: "github.com".to_owned(),
             repository: "owner/repo".to_owned(),
@@ -972,9 +973,9 @@ esac
             source: LinkSource::Created,
             snapshot: Some(snapshot(PullRequestState::Open)),
             watch: None,
+            linked: held.pull_requests.first().and_then(|link| link.linked),
         };
-        let (snapshot, _) = thread.subscribe().unwrap();
-        assert_eq!(snapshot.pull_requests, [link]);
+        assert_eq!(held.pull_requests, [link]);
     }
 
     /// The pull request [`GH`] tells of, as a link keeps it, in `state`.
@@ -985,6 +986,7 @@ esac
             head_branch: "work".to_owned(),
             base_branch: "main".to_owned(),
             is_draft: false,
+            ended: None,
         }
     }
 

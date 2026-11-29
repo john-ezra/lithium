@@ -11,7 +11,7 @@ pub(crate) mod watch;
 use crate::child::group::Written;
 use crate::git::Git;
 use crate::git::actions::Scratch;
-use nullcode_protocol::PullRequestState;
+use nullcode_protocol::{PullRequestSnapshot, PullRequestState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -236,12 +236,30 @@ pub(crate) struct OfBranch {
     pub(crate) is_draft: bool,
     pub(crate) head: Option<String>,
     pub(crate) base: String,
+    pub(crate) title: String,
+    /// When it merged, or closed unmerged, as [`pulls::ended_of`] gives it.
+    pub(crate) ended: Option<u64>,
+}
+
+impl OfBranch {
+    /// The pull request, of the branch `branch`, as a thread keeps one.
+    pub(crate) fn snapshot(&self, branch: &str) -> PullRequestSnapshot {
+        PullRequestSnapshot {
+            state: self.state,
+            title: self.title.clone(),
+            head_branch: branch.to_owned(),
+            base_branch: self.base.clone(),
+            is_draft: self.is_draft,
+            ended: self.ended,
+        }
+    }
 }
 
 /// The pull request whose head is the branch `head`, as T3 Code takes a branch's: its open one, and else the one
 /// updated last, if it has any.
 pub(crate) async fn branch_pull_request(git: &Git, folder: &Path, head: &str) -> Result<Option<OfBranch>, String> {
-    let mut listed = of_branch(git, folder, head, "all", "url,state,isDraft,headRefOid,baseRefName,updatedAt").await?;
+    let fields = "url,state,isDraft,headRefOid,baseRefName,updatedAt,title,mergedAt,closedAt";
+    let mut listed = of_branch(git, folder, head, "all", fields).await?;
     // GitHub writes its times alike, to the second in UTC, so they sort as text.
     listed.sort_by(|left, right| right["updatedAt"].as_str().cmp(&left["updatedAt"].as_str()));
     let chosen = listed.iter().find(|pull| pull["state"] == "OPEN").or(listed.first());
@@ -252,6 +270,8 @@ pub(crate) async fn branch_pull_request(git: &Git, folder: &Path, head: &str) ->
         is_draft: pull["isDraft"] == true,
         head: pull["headRefOid"].as_str().map(str::to_owned),
         base: text(&pull["baseRefName"]),
+        title: text(&pull["title"]),
+        ended: pulls::ended_of(pull),
     }))
 }
 
@@ -279,7 +299,7 @@ async fn of_branch(git: &Git, folder: &Path, head: &str, state: &str, fields: &s
 
 /// The repository, as `owner/name` in lower case, that the folder's branch `branch` is pushed to, as the address of its
 /// remote names it: the remote it tracks a branch of, and else the primary remote.
-async fn pushed_to(git: &Git, folder: &Path, branch: &str) -> Option<String> {
+pub(crate) async fn pushed_to(git: &Git, folder: &Path, branch: &str) -> Option<String> {
     let remote = git.setting(folder, &format!("branch.{branch}.remote")).await.filter(|remote| remote != ".");
     let remote = match remote {
         Some(remote) => remote,
