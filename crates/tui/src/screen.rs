@@ -27,6 +27,7 @@ use crate::drafts::Drafts;
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::{self, Column, Columns, Room};
+use crate::group::NO_PROJECT;
 use crate::interface::Interface;
 use crate::issues::{self, Issues};
 use crate::keys::{self, Command, Hint, Keys, Place, Pressed};
@@ -741,9 +742,6 @@ enum Opening {
     ChangeAccount,
 }
 
-/// What the bar calls the project of a thread without one, as T3 Code's header does.
-const NO_PROJECT: &str = "No project";
-
 /// Why the daemon will not answer what it was asked on a connection that ended.
 const DROPPED: &str = "the link to the daemon dropped before it answered";
 
@@ -1235,7 +1233,7 @@ impl Screen {
                 self.project_gone(app, At::new(machine, *project));
                 match self.opening(machine).pop_front() {
                     Some(Opening::RemoveProject(asked)) if asked == *project => {
-                        self.list.removed(app, At::new(machine, asked));
+                        self.list.removed(At::new(machine, asked));
                     }
                     Some(Opening::RemoveProject(asked)) => self.list.not_removed(At::new(machine, asked)),
                     _ => {}
@@ -2635,7 +2633,8 @@ impl Screen {
     /// be told.
     fn show_defaults(&mut self, app: &App, id: ProjectAt) {
         let Some(project) = self.list.on(id.machine).project(id.id).filter(|_| self.up(id.machine)) else { return };
-        let (title, defaults) = (project.title.clone(), project.defaults.clone());
+        let defaults = project.defaults.clone();
+        let title = self.list.project_named(app, id).map(|(title, on)| format!("{title}{on}")).unwrap_or_default();
         let offered = self.offered(id.machine);
         let own = defaults.model.as_ref().map(|model| model.agent.as_str());
         let agents = offered.map(|offered| offered.offered_to_choose(own)).unwrap_or_default();
@@ -3400,7 +3399,7 @@ impl Screen {
             Some(Chosen::Remove(project)) => {
                 if (self.send)(project.machine, ClientMessage::RemoveProject { project: project.id }) {
                     self.opening(project.machine).push_back(Opening::RemoveProject(project.id));
-                    self.list.removing(project);
+                    self.list.removing(app, project);
                 } else {
                     self.list.tell("Not removed, as the daemon could not be reached.".to_owned());
                 }
@@ -6924,6 +6923,60 @@ mod tests {
         assert!(rows(&far_page)[0].ends_with("on mini · idle"), "{far_page}");
         assert_eq!(rows(&one_down)[0], "Threads mini reconnecting · 1 asking", "{one_down}");
         assert_eq!(sent.borrow().last(), Some(&(Machine::HERE, ClientMessage::Open { thread: ThreadId(2) })));
+    }
+
+    /// Every machine's "No project" shows as one group, and what is done in it goes to one machine: a key on a thread
+    /// to that thread's machine, though another machine's thread there has its number, and a key on the group's row
+    /// to the "No project" of the machine of the page shown, though the other machine's has its number too.
+    #[test]
+    fn what_is_done_in_the_one_no_project_group_goes_to_the_machine_of_the_thread_or_of_the_page_shown() {
+        const SCRATCH: &str = "/home/someone/.lithium/scratch";
+        let alone = Thread { folder: format!("{SCRATCH}/sort"), project: project_of(SCRATCH), ..earlier() };
+        let (app, machines, sent) =
+            among(100, 24, Start::Thread(Box::new(alone.clone())), &["mini"], |_| Machine::HERE);
+        let mini = machines.named("mini").unwrap();
+        let list = |title: &str| {
+            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+            let threads = vec![summary(1, SCRATCH, title, ThreadState::Idle)];
+            let projects = vec![Project { title: "No project".to_owned(), ..project(SCRATCH) }];
+            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+        };
+        let scratch = || DaemonMessage::Scratch { folder: Some(SCRATCH.to_owned()) };
+        app.proxy().send(list("Sort the photos")).unwrap();
+        app.proxy().send(scratch()).unwrap();
+        app.proxy().send(On { machine: mini, said: list("Read the paper") }).unwrap();
+        app.proxy().send(On { machine: mini, said: scratch() }).unwrap();
+        app.press("ctrl+t");
+        let grouped = settled(&app);
+        choose(&app, "Read the paper");
+        app.press("g");
+        let retitled = sent.borrow().last().cloned();
+        choose(&app, "No project");
+        app.press("d");
+        let asked = rows(&settled(&app)).join(" ");
+        app.advance(ARM_AFTER);
+        app.press("ctrl+y");
+        let removed = sent.borrow().last().cloned();
+        choose(&app, "Read the paper");
+        app.press("enter");
+        app.proxy().send(On { machine: mini, said: DaemonMessage::Opened { thread: alone } }).unwrap();
+        settled(&app);
+        app.press("ctrl+t");
+        choose(&app, "No project");
+        app.press("r");
+        app.type_text(" of mine");
+        app.press("enter");
+
+        let named = rows(&grouped).into_iter().filter(|row| row.contains("No project")).count();
+        assert_eq!(named, 1, "{grouped}");
+        assert!(in_order(&grouped, &["No project", "Sort the photos", "Read the paper"]), "{grouped}");
+        assert!(rows(&grouped).iter().any(|row| row.contains("Read the paper") && row.ends_with("test mini")));
+        assert_eq!(retitled, Some((mini, ClientMessage::RegenerateTitle { thread: THREAD })));
+        assert!(asked.contains("Remove project “No project” on this machine and delete its 1 thread?"), "{asked}");
+        let project = project_of(SCRATCH);
+        assert_eq!(removed, Some((Machine::HERE, ClientMessage::RemoveProject { project })));
+        let renamed = ClientMessage::RenameProject { project, title: "No project of mine".to_owned() };
+        assert_eq!(sent.borrow().last(), Some(&(mini, renamed)));
     }
 
     /// Ctrl+L on a thread of another machine shows nothing of this machine's Linear connection and issues while that

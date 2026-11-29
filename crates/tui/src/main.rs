@@ -11,6 +11,7 @@ mod drafts;
 mod find;
 mod fit;
 mod frame;
+mod group;
 mod input;
 mod interface;
 mod issues;
