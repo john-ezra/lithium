@@ -32,6 +32,10 @@ const WAIT: Duration = Duration::from_secs(10);
 /// The message the conversation sends.
 const MESSAGE: &str = "Hello";
 
+/// What the bar says of a thread yet to start in the project of the thread's folder, which the daemon titles by the
+/// folder's name.
+const NEW_THREAD: &str = "new thread · folder";
+
 /// One program's part in the conversation.
 struct Run {
     name: &'static str,
@@ -244,8 +248,8 @@ fn converse_with_the_test_agent(
     let (starting, mut terminal) =
         start_interface(places, interface, &["--agent".as_ref(), "test".as_ref(), places.folder.as_os_str()])?;
     let starting = Running::new("nullcode, starting a thread and sending a message", starting, runs);
-    // The bar names the folder of the new thread, and says it is idle after it, once the interface has connected.
-    terminal.wait_for(&places.folder.to_string_lossy(), WAIT)?;
+    // The bar names the project of the new thread, and says it is idle after it, once the interface has connected.
+    terminal.wait_for(NEW_THREAD, WAIT)?;
     terminal.wait_for("idle", WAIT)?;
     let file = ThreadFile::new(&places.state, &[]);
     // The thread starts in a new worktree, on a branch the daemon names, as Enter leaves the branch empty.
@@ -357,7 +361,7 @@ fn converse_with_claude(
         start_interface(places, interface, &["--agent".as_ref(), "claude".as_ref(), places.folder.as_os_str()])?;
     let starting =
         Running::new("nullcode, holding turns with Claude: answered, denied, and interrupted", starting, runs);
-    terminal.wait_for(&places.folder.to_string_lossy(), WAIT)?;
+    terminal.wait_for(NEW_THREAD, WAIT)?;
     terminal.wait_for("idle", WAIT)?;
     let file = ThreadFile::new(&places.state, &[others]);
     for (turn, answer) in [(1, CONTROL_Y), (2, CONTROL_N)] {

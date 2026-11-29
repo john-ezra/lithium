@@ -25,7 +25,7 @@ use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled}
 use crate::details::{self, Details};
 use crate::drafts::Drafts;
 use crate::find::{self, FindLine};
-use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
+use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::{self, Column, Columns, Room};
 use crate::interface::Interface;
 use crate::issues::{self, Issues};
@@ -1027,28 +1027,28 @@ const PLACEHOLDER: &str = "Message the agent";
 /// What the message box says to type while it is empty and a request asks that enter denies with the words typed.
 const WORDS_PLACEHOLDER: &str = "Send feedback to deny this request";
 
-/// The least of a folder the bar shows, cut from its start, rather than none of it.
-const FOLDER_LEAST: usize = 12;
+/// The least of a project's title the bar shows, cut, rather than none of it.
+const PROJECT_LEAST: usize = 12;
 
-/// The least of the title the bar shows, cut, rather than none of it, and beside a folder, rather than no folder.
+/// The least of the title the bar shows, cut, rather than none of it, and beside a project, rather than no project.
 const TITLE_LEAST: usize = 2;
 
-/// The thread's `title`, `folder`, `branch`, and `agent`, for a bar with `room` columns for them, as many as fit in
-/// that order of importance: the agent gives way first; then the folder is cut at its start, so that its end stays,
-/// down to the least of it, before the branch gives way, whole; then the folder is cut again; and on a bar too narrow
-/// for the least of it, with the separator and some of the title beside it, the title is all there is, if there is
-/// room for the least of it.
-fn bar(app: &App, title: &str, folder: &str, branch: &str, agent: &str, room: usize) -> String {
-    let whole = [title, folder, branch, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
+/// The thread's `title`, the title of its `project`, its `branch`, and its `agent`, for a bar with `room` columns for
+/// them, as many as fit in that order of importance: the agent gives way first; then the project is cut, down to the
+/// least of it, before the branch gives way, whole; then the project is cut again; and on a bar too narrow for the
+/// least of it, with the separator and some of the title beside it, the title is all there is, if there is room for
+/// the least of it.
+fn bar(app: &App, title: &str, project: &str, branch: &str, agent: &str, room: usize) -> String {
+    let whole = [title, project, branch, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
     let whole = whole.join(" · ");
     if columns(app, &whole) <= room {
         return whole;
     }
     let beside_branch = room.checked_sub(3 + columns(app, branch)).filter(|_| !branch.is_empty());
-    if let Some(shown) = beside_branch.and_then(|room| with_folder(app, title, folder, room)) {
+    if let Some(shown) = beside_branch.and_then(|room| with_project(app, title, project, room)) {
         return format!("{shown} · {branch}");
     }
-    if let Some(shown) = with_folder(app, title, folder, room) {
+    if let Some(shown) = with_project(app, title, project, room) {
         return shown;
     }
     let whole = columns(app, title) <= room;
@@ -1063,21 +1063,21 @@ fn pull_request_named(link: &PullRequestLink, theme: &Theme) -> String {
     format!("PR #{}{stands}{watched}", link.number)
 }
 
-/// `title` and `folder` in `room` columns: whole if they fit, and else the folder takes up to half, whole if it fits
-/// there and else cut at its start, and the title the rest, cut at its end; or nothing if that leaves too little of
-/// the folder to tell it by, or no room beside it for the separator and the least of the title.
-fn with_folder(app: &App, title: &str, folder: &str, room: usize) -> Option<String> {
-    let whole = format!("{title} · {folder}");
+/// `title` and `project` in `room` columns: whole if they fit, and else the project takes up to half, whole if it
+/// fits there and else cut, and the title the rest, cut too; or nothing if that leaves too little of the project to
+/// tell it by, or no room beside it for the separator and the least of the title.
+fn with_project(app: &App, title: &str, project: &str, room: usize) -> Option<String> {
+    let whole = format!("{title} · {project}");
     if columns(app, &whole) <= room {
         return Some(whole);
     }
-    let length = columns(app, folder);
+    let length = columns(app, project);
     let kept = length.min(room / 2);
-    if kept < length.min(FOLDER_LEAST) || room < kept + 3 + TITLE_LEAST {
+    if kept < length.min(PROJECT_LEAST) || room < kept + 3 + TITLE_LEAST {
         return None;
     }
-    let folder = cut_start(app, folder, kept);
-    Some(format!("{} · {folder}", cut_end(app, title, room.saturating_sub(3 + columns(app, &folder)))))
+    let project = cut_end(app, project, kept);
+    Some(format!("{} · {project}", cut_end(app, title, room.saturating_sub(3 + columns(app, &project)))))
 }
 
 /// The columns between what the session row says on its left and its right.
@@ -1899,13 +1899,14 @@ impl Screen {
             conversation.borrow_mut().set_typed(app, typed);
         }
         let width = usize::from(self.room.width());
-        let (title, folder, branch, agent, state, (running, stops), (scrolls, away), queue) = match &self.shown {
+        let (title, project, branch, agent, state, (running, stops), (scrolls, away), queue) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
                 let state = if self.rewinding_shown() { REWINDING } else { state_word(thread.state(), &self.theme).0 };
                 let state = state.to_owned();
-                let (folder, agent) = (thread.folder.clone(), thread.agent.clone());
+                let project = self.list.on(self.on).project(thread.project);
+                let (project, agent) = (project.map(|project| project.title.clone()), thread.agent.clone());
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 // Beside the branch, as T3 Code shows a thread's issues and its pull requests among its details.
                 let badge = issues::badge(&thread.issues);
@@ -1920,13 +1921,14 @@ impl Screen {
                     editing: conversation.editing().is_some(),
                     held: thread.holds_queue(),
                 };
-                (title, folder, branch, agent, state, stops, scrolled, queue)
+                (title, project, branch, agent, state, stops, scrolled, queue)
             }
             Shown::New(new) => {
                 let state = if matches!(new.stage, Stage::Starting(_)) { "starting" } else { "idle" }.to_owned();
-                let (folder, agent) = (new.folder.clone(), self.new_agent(self.on, new).unwrap_or_default());
+                let project = self.list.project_in(self.on, &new.folder).map(|project| project.title.clone());
+                let agent = self.new_agent(self.on, new).unwrap_or_default();
                 let nothing = (false, false);
-                (String::new(), folder, String::new(), agent, state, nothing, nothing, Queue::default())
+                (String::new(), project, String::new(), agent, state, nothing, nothing, Queue::default())
             }
         };
         let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
@@ -1952,10 +1954,11 @@ impl Screen {
         let agent = self.offered(self.on).map_or(agent.as_str(), |offered| offered.name_of(&agent));
         let (title, agent) = (one_line(app, &title), one_line(app, agent));
         let title = if title.is_empty() { "new thread" } else { &title };
-        let folder = one_line(app, &folder_as_shown(&folder, self.home.as_deref()));
+        // As T3 Code's header names a thread's project by its title, and its folder nowhere.
+        let project = one_line(app, &project.unwrap_or_default());
         // The bar's margins, and a gap before the status.
         let room = width.saturating_sub(4 + columns(app, &status));
-        let title = bar(app, title, &folder, &branch, &agent, room);
+        let title = bar(app, title, &project, &branch, &agent, room);
         // An empty title would still take a column of the bar, which the status may need.
         self.title.visible(!title.is_empty());
         self.title.set_text(title);
@@ -4657,11 +4660,19 @@ mod tests {
         assert_eq!(sends(&sent.borrow()), [message(THREAD, "Read [main.rs](src/main.rs) please")]);
     }
 
-    /// The bar follows where Git says the thread's folder stands, as the daemon tells it: a branch, a commit off every
-    /// branch, a worktree the daemon made, and nothing at all for a folder in no repository.
+    /// The bar names the thread's project by its title, as T3 Code's header does, never its folder, and follows where
+    /// Git says the folder stands, as the daemon tells it: a branch, a commit off every branch, a worktree the daemon
+    /// made, and nothing at all for a folder in no repository.
     #[test]
-    fn the_bar_follows_the_branch_git_says_the_folder_is_on() {
+    fn the_bar_names_the_project_and_follows_the_branch_git_says_the_folder_is_on() {
+        let list = || {
+            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+            let projects = vec![Project { title: "Null Code".to_owned(), ..project(PROJECT) }];
+            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads: threads() }
+        };
         let (app, _) = screen();
+        let unlisted = settled(&app);
+        app.proxy().send(list()).unwrap();
         let unknown = settled(&app);
         let mut heads = Vec::new();
         for head in [Some(Head::Branch("main".to_owned())), Some(Head::Detached("1a2b3c4".to_owned())), None] {
@@ -4671,28 +4682,26 @@ mod tests {
         let made = Thread {
             head: Some(Head::Branch("nullcode-1".to_owned())),
             worktree: true,
+            project: project_of(PROJECT),
             ..Thread::new(THREAD, "test", "/home/someone/.local/state/nullcode/worktrees/project/nullcode-1")
         };
         let (app, _) = showing(110, 10, made.clone());
+        app.proxy().send(list()).unwrap();
         let in_worktree = rows(&settled(&app))[0].clone();
         let (app, _) = showing(110, 10, Thread { head: None, ..made });
+        app.proxy().send(list()).unwrap();
         let worktree_gone = rows(&settled(&app))[0].clone();
 
-        assert_eq!(rows(&unknown)[0], "Earlier question · ~/project · test idle", "{unknown}");
+        assert_eq!(rows(&unlisted)[0], "Earlier question · test idle", "{unlisted}");
+        assert_eq!(rows(&unknown)[0], "Earlier question · Null Code · test idle", "{unknown}");
         let expected = [
-            "Earlier question · ~/project · main · test idle",
-            "Earlier question · ~/project · 1a2b3c4 · test idle",
-            "Earlier question · ~/project · test idle",
+            "Earlier question · Null Code · main · test idle",
+            "Earlier question · Null Code · 1a2b3c4 · test idle",
+            "Earlier question · Null Code · test idle",
         ];
         assert_eq!(heads, expected);
-        assert_eq!(
-            in_worktree,
-            "new thread · ~/.local/state/nullcode/worktrees/project/nullcode-1 · worktree nullcode-1 · test idle"
-        );
-        assert_eq!(
-            worktree_gone,
-            "new thread · ~/.local/state/nullcode/worktrees/project/nullcode-1 · worktree · test idle"
-        );
+        assert_eq!(in_worktree, "new thread · Null Code · worktree nullcode-1 · test idle");
+        assert_eq!(worktree_gone, "new thread · Null Code · worktree · test idle");
     }
 
     /// However narrow the terminal, the bar is one row, and where the thread stands shows at its end, cut there if it
@@ -4902,7 +4911,7 @@ mod tests {
         assert_eq!(shown.matches("Earlier answer").count(), 1, "{shown}");
         assert_eq!(shown.matches("Asked meanwhile").count(), 1, "{shown}");
         assert!(!shown.contains("No link"), "{shown}");
-        assert_eq!(rows(&other)[0], "Write the notes · ~/project · test idle", "{other}");
+        assert_eq!(rows(&other)[0], "Write the notes · test idle", "{other}");
         assert!(!other.contains("ctrl+y"), "the request that ended meanwhile still asks:\n{other}");
     }
 
@@ -5103,7 +5112,7 @@ mod tests {
         app.press("enter");
         let sent_then = unnamed(&sent.borrow());
 
-        assert_eq!(rows(&let_go)[0], "new thread · ~/project · test idle", "{let_go}");
+        assert_eq!(rows(&let_go)[0], "new thread · project · test idle", "{let_go}");
         let gone = "what it holds as thread 1 is another conversation, in /srv/other";
         let said = format!(
             "The daemon no longer has this thread: {gone}. Enter starts a new thread here. Kept: what you had typed \
@@ -5126,7 +5135,7 @@ mod tests {
         let other = settled(&app);
         app.press("enter");
 
-        assert_eq!(rows(&other)[0], "Another store's question · /srv/other · test idle", "{other}");
+        assert_eq!(rows(&other)[0], "Another store's question · test idle", "{other}");
         assert!(other.contains("Its answer") && !other.contains("Earlier answer"), "{other}");
         assert!(!other.contains("│ Typed for"), "what was typed for the thread let go went to another:\n{other}");
         let (open, look) = (ClientMessage::Open { thread: THREAD }, ClientMessage::Look { thread: THREAD });
@@ -5163,7 +5172,7 @@ mod tests {
         assert!(under_bar(&forgotten).contains("Kept: what you had typed for the thread “Earlier question”"));
         assert!(!forgotten.contains("Earlier answer"), "{forgotten}");
         assert!(!chosen.contains("Earlier answer"), "the thread forgotten showed for the daemon's:\n{chosen}");
-        assert_eq!(rows(&opened)[0], "Made anew · ~/project · test idle", "{opened}");
+        assert_eq!(rows(&opened)[0], "Made anew · test idle", "{opened}");
         let open = ClientMessage::Open { thread: THREAD };
         assert_eq!(besides_visits(&sent.borrow()[..before]), [ClientMessage::List, open.clone(), open.clone()]);
         assert_eq!(besides_visits(&sent.borrow()[before..]), [ClientMessage::List, open]);
@@ -5212,7 +5221,7 @@ mod tests {
         app.press("ctrl+r");
         let taken = settled(&app);
 
-        assert_eq!(rows(&frame)[0], "Earlier question · ~/project · test idle", "{frame}");
+        assert_eq!(rows(&frame)[0], "Earlier question · project · test idle", "{frame}");
         let said = "Kept: what you had typed for the thread “Write the notes”, in ~/project, which the daemon no longer \
                     has (this daemon has no thread 4). ctrl+r puts it in the box.";
         assert_eq!(under_bar(&frame), said, "{frame}");
@@ -5559,8 +5568,8 @@ mod tests {
             assert!(rows(frame)[0].ends_with("starting") || rows(frame)[0].ends_with("reconnecting"), "{frame}");
             assert!(!frame.contains("│ Hello") && !frame.contains("Cannot start"), "{frame}");
         }
-        assert_eq!(rows(&back)[0], "new thread · ~/project · test starting", "{back}");
-        assert_eq!(rows(&started)[0], "Hello · ~/project · test working", "{started}");
+        assert_eq!(rows(&back)[0], "new thread · test starting", "{back}");
+        assert_eq!(rows(&started)[0], "Hello · test working", "{started}");
         let sent = sent.borrow();
         assert_eq!(
             unnamed(&sent),
@@ -5643,7 +5652,7 @@ mod tests {
 
         assert_eq!(sent_asking, [ClientMessage::Open { thread: ThreadId(5) }]);
         assert!(asked.starts_with(" Threads"), "the list went before the thread was opened:\n{asked}");
-        assert_eq!(rows(&opened)[0], "Write the notes · ~/project · test asking", "{opened}");
+        assert_eq!(rows(&opened)[0], "Write the notes · test asking", "{opened}");
         assert!(opened.contains("? Write notes.txt · asking"), "{opened}");
         assert_eq!(sent_at_once, 1, "an answer key acted the moment the thread showed");
         let allow = ClientMessage::Answer { thread: ThreadId(5), item: ItemId(2), answer: Answer::Allow };
@@ -5738,10 +5747,10 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Open { thread: ThreadId(4) }, look(1), look(4)]);
         assert!(!opened.contains("Half a thought"), "what was typed for one thread shows in another:\n{opened}");
         assert!(!away.contains("Answered while away"), "{away}");
-        assert_eq!(rows(&back)[0], "Earlier question · ~/project · test working", "{back}");
+        assert_eq!(rows(&back)[0], "Earlier question · project · test working", "{back}");
         assert!(in_order(&back, &["Earlier answer", "While away", "Answered while away"]), "{back}");
         assert!(back.contains("│ Half a thought") && !back.contains("For the notes"), "{back}");
-        assert_eq!(rows(&again)[0], "Write the notes · ~/project · test asking", "{again}");
+        assert_eq!(rows(&again)[0], "Write the notes · test asking", "{again}");
         assert!(again.contains("│ For the notes") && !again.contains("Half a thought"), "{again}");
     }
 
@@ -5830,16 +5839,12 @@ mod tests {
         let started_thread = settled(&app);
         app.press("enter");
 
-        assert_eq!(rows(&new)[0], "new thread · ~/project · test idle", "{new}");
+        assert_eq!(rows(&new)[0], "new thread · test idle", "{new}");
         assert_eq!(sent_starting, [start(Some("test"), PROJECT)]);
-        assert_eq!(rows(&started_asked)[0], "new thread · ~/project · test starting", "{started_asked}");
+        assert_eq!(rows(&started_asked)[0], "new thread · test starting", "{started_asked}");
         assert!(!started_asked.contains("│ Hello"), "the first message stayed in the box:\n{started_asked}");
-        assert_eq!(
-            rows(&held)[0],
-            "new thread · ~/project · test starting",
-            "the page was left as it started:\n{held}"
-        );
-        assert_eq!(rows(&started_thread)[0], "Hello · ~/project · test working", "{started_thread}");
+        assert_eq!(rows(&held)[0], "new thread · test starting", "the page was left as it started:\n{held}");
+        assert_eq!(rows(&started_thread)[0], "Hello · test working", "{started_thread}");
         let send = |text: &str| message(ThreadId(7), text);
         assert_eq!(unnamed(&sent.borrow())[1..], [send("Hello"), send("And then")]);
     }
@@ -5865,8 +5870,8 @@ mod tests {
         app.type_text("Hello");
         app.press("enter");
 
-        assert_eq!(rows(&no_agent)[0], "new thread · ~/project idle", "{no_agent}");
-        assert_eq!(rows(&named)[0], "new thread · ~/project · claude idle", "{named}");
+        assert_eq!(rows(&no_agent)[0], "new thread idle", "{no_agent}");
+        assert_eq!(rows(&named)[0], "new thread · project · claude idle", "{named}");
         assert_eq!(unnamed(&sent.borrow())[..], [start(Some("claude"), PROJECT)]);
     }
 
@@ -5884,7 +5889,7 @@ mod tests {
 
         assert!(refused.contains("Cannot start the thread: this daemon has no agent nope"), "{refused}");
         assert!(in_order(&refused, &["│ Hello", "│ And then"]), "the first message is lost:\n{refused}");
-        assert_eq!(rows(&refused)[0], "new thread · ~/project · nope idle", "{refused}");
+        assert_eq!(rows(&refused)[0], "new thread · nope idle", "{refused}");
         assert_eq!(unnamed(&sent.borrow()), [start(Some("nope"), PROJECT), start(Some("nope"), PROJECT)]);
 
         let (app, _) = new_thread(Some("test"), PROJECT);
@@ -5918,7 +5923,7 @@ mod tests {
         app.press("enter");
         let starting = settled(&app);
 
-        assert_eq!(rows(&starting)[0], "new thread · ~/project · test starting", "{starting}");
+        assert_eq!(rows(&starting)[0], "new thread · test starting", "{starting}");
         assert_eq!(choice(&starting), "in a new worktree on branch feat/login", "{starting}");
         assert!(!folder_itself.contains("worktree on"), "{folder_itself}");
         assert!(keys(&folder_itself).contains("ctrl+g worktree"), "{folder_itself}");
@@ -6123,7 +6128,7 @@ mod tests {
         let open = |id| ClientMessage::Open { thread: ThreadId(id) };
         assert_eq!(unnamed(&sent.borrow()), [open(4), open(2), open(3)]);
         assert!(first.starts_with(" Threads"), "the thread chosen first showed:\n{first}");
-        assert_eq!(rows(&second)[0], "Fix the flaky test · ~/project · test working", "{second}");
+        assert_eq!(rows(&second)[0], "Fix the flaky test · test working", "{second}");
         assert!(after_going_back.starts_with(" Threads"), "{after_going_back}");
     }
 
@@ -6150,9 +6155,9 @@ mod tests {
         app.press("ctrl+t");
         app.press("ctrl+c");
 
-        assert_eq!(rows(&back)[0], "Earlier question · ~/project · test idle", "{back}");
+        assert_eq!(rows(&back)[0], "Earlier question · project · test idle", "{back}");
         assert!(!back.contains("│ x"), "a key typed in the list reached the message box:\n{back}");
-        assert_eq!(rows(&new)[0], "new thread · /srv/site · test idle", "{new}");
+        assert_eq!(rows(&new)[0], "new thread · site · test idle", "{new}");
         assert!(new.contains("│ Message the agent"), "the key that chose the new thread typed in its box:\n{new}");
         assert_eq!(unnamed(&sent.borrow()), [start(Some("test"), "/srv/site")]);
         assert!(app.is_quitting(), "ctrl+c in the list did not quit");
@@ -6182,7 +6187,7 @@ mod tests {
         assert_eq!(rows(&gone)[0], "Threads reconnecting", "{gone}");
         assert!(rows(&gone).contains(&"Cannot open it: the daemon cannot be reached".to_owned()), "{gone}");
         assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Open { thread: ThreadId(4) }]);
-        assert!(rows(&shown)[0].starts_with("Earlier question · ~/project · test reconnecting"), "{shown}");
+        assert!(rows(&shown)[0].starts_with("Earlier question · project · test reconnecting"), "{shown}");
     }
 
     /// A turn the thread's agent starts by itself draws in the page as any turn does, its reason where a message
@@ -6342,7 +6347,7 @@ mod tests {
         let shown = session_rows(&thread, &[100, 80, 60, 40, 20, 8]);
 
         let (app, _) = showing(100, 10, thread.clone());
-        let bar = "Fix the flaky test in the socket m… · ~/Projects/Apps/NullCode · feat/session-information working";
+        let bar = "Fix the flaky test in the socket module · feat/session-information · claude working";
         assert_eq!(rows(&settled(&app))[0], bar);
         let expected = [
             "claude-fable-5-2 · accept edits 5h 12%, resets in 2h · 7d 77%, resets in 5d",
@@ -6432,7 +6437,7 @@ mod tests {
         let taken = settled(&app);
         app.press("enter");
 
-        assert_eq!(rows(&gone)[0], "new thread · ~/project · test idle", "{gone}");
+        assert_eq!(rows(&gone)[0], "new thread · project · test idle", "{gone}");
         let said = "The daemon no longer has this thread: this conversation was deleted. Enter starts a new thread \
                     here. Kept: what you had typed for the thread “Earlier question”, in ~/project, which the daemon no \
                     longer has (this conversation was deleted). ctrl+r puts it in the box.";

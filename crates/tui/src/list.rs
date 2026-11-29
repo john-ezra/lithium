@@ -2436,7 +2436,7 @@ mod tests {
 
         assert!(in_order(&asking, &["Threads", "What should we work on?", "a add project"]), "{asking}");
         assert_eq!(sent_then, [ClientMessage::AddProject { folder: "~/work/app".to_owned() }]);
-        assert_eq!(rows(&added)[0], "new thread · ~/work/app · test idle", "{added}");
+        assert_eq!(rows(&added)[0], "new thread · app · test idle", "{added}");
     }
 
     /// A project with no threads is listed still, and a path from `.` typed to add a project starts from the folder
