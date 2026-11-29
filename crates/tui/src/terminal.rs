@@ -292,7 +292,7 @@ impl TerminalPage {
         };
         let status = format!("{word} · ctrl+] {}", if asking { "answer" } else { "thread" });
         let (background, foreground) = match asking {
-            true => (self.theme.warning, self.theme.background),
+            true => (self.theme.warning, crate::theme::painted(&self.theme).background),
             false => (self.theme.highlight_bg, self.theme.highlight_fg),
         };
         let width = usize::from(app.size().0);

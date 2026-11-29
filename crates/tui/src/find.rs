@@ -30,7 +30,7 @@ impl Look {
     pub fn new(theme: &Theme) -> Self {
         Self {
             found: Style::new().fg(theme.foreground).bg(theme.warning.darken(0.55)),
-            active: Style::new().fg(theme.background).bg(theme.warning),
+            active: Style::new().fg(crate::theme::painted(theme).background).bg(theme.warning),
         }
     }
 }

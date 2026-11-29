@@ -30,6 +30,7 @@ mod search;
 mod terminal;
 #[cfg(test)]
 mod testing;
+mod theme;
 mod thread_command;
 mod worktree;
 mod writer;
@@ -274,7 +275,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
         links.push((Machine::HERE, runtime.block_on(Link::connect(&path))?));
     }
 
-    let app = App::new(AppOptions::default().with_title("Null Code"))?;
+    let app = App::new(AppOptions::default().with_theme(theme::of_terminal()).with_title("Null Code"))?;
     show(&app, links, machines, started_on, path, start, std::env::var("HOME").ok());
     app.run()?;
     Ok(())

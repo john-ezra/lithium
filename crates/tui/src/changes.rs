@@ -158,7 +158,7 @@ impl Changes {
             .child(&rows)
             .child(&keys);
         view.visible(false);
-        let colors = DiffColors::from_theme(&theme);
+        let colors = DiffColors::from_theme(&crate::theme::painted(&theme));
         Self {
             view,
             title,
