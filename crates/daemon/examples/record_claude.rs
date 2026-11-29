@@ -113,6 +113,7 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
         agent: Some("claude".to_owned()),
         folder: folder.to_owned(),
         worktree: None,
+        first: None,
         send_id: SendId::new().unwrap(),
     };
     writer.write_all(&encode(&start)).await.map_err(failed)?;

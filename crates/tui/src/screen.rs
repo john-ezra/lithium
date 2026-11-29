@@ -563,6 +563,8 @@ struct Starting {
     first_id: SendId,
     /// Whether another new thread shows once it has started, as T3 Code's start in background has it.
     then_new: bool,
+    /// Whether it starts without a project, and so in a folder the daemon names by its first message.
+    alone: bool,
 }
 
 impl Starting {
@@ -576,13 +578,15 @@ impl Starting {
     ) -> io::Result<Self> {
         let (start, first_id) = (SendId::new()?, SendId::new()?);
         let selection = selection.map(Box::new);
-        Ok(Self { start, agent, selection, worktree, first: first.to_owned(), files, first_id, then_new: false })
+        let first = first.to_owned();
+        Ok(Self { start, agent, selection, worktree, first, files, first_id, then_new: false, alone: false })
     }
 
     /// The start, for the new thread in `folder`, as it is sent each time.
     fn message(&self, folder: &str) -> ClientMessage {
         let (agent, folder, worktree) = (self.agent.clone(), folder.to_owned(), self.worktree.clone());
-        ClientMessage::Start { agent, folder, worktree, send_id: self.start }
+        let first = self.alone.then(|| self.first.clone());
+        ClientMessage::Start { agent, folder, worktree, first, send_id: self.start }
     }
 }
 
@@ -682,6 +686,8 @@ struct Offered {
     accounts: Vec<Account>,
     /// Who writes the text Null Code has written for the user, and the agents that can, once the daemon has said.
     writer: Option<(nullcode_protocol::Writer, Vec<String>)>,
+    /// The daemon's scratch folder, where it offers threads without a project, which are known by starting in it.
+    scratch: Option<String>,
 }
 
 impl Offered {
@@ -717,6 +723,9 @@ enum Opening {
     Delete(ThreadId),
     /// The folder the user added as a project, as sent, which the daemon answers by [`DaemonMessage::Project`].
     AddProject(String),
+    /// The project of the threads without a project, asked for to show a new thread in it, which the daemon answers
+    /// by [`DaemonMessage::Project`].
+    NoProject,
     /// A project the user renamed, which the daemon answers by [`DaemonMessage::Project`].
     RenameProject,
     /// A project whose defaults for new threads the user set, which the daemon answers by [`DaemonMessage::Project`].
@@ -728,6 +737,9 @@ enum Opening {
     /// A change to the accounts, which the daemon answers by [`DaemonMessage::AccountChanged`].
     ChangeAccount,
 }
+
+/// What the bar calls the project of a thread without one, as T3 Code's header does.
+const NO_PROJECT: &str = "No project";
 
 /// Why the daemon will not answer what it was asked on a connection that ended.
 const DROPPED: &str = "the link to the daemon dropped before it answered";
@@ -1201,6 +1213,10 @@ impl Screen {
                 self.list.replace(machine, projects.clone(), threads.clone(), shown);
                 self.list_changed(app);
             }
+            DaemonMessage::Scratch { folder } => {
+                self.offered.entry(machine).or_default().scratch.clone_from(folder);
+                self.list_changed(app);
+            }
             DaemonMessage::ProjectListed { project } => {
                 self.list.update_project(machine, project.clone());
                 self.list_changed(app);
@@ -1573,26 +1589,25 @@ impl Screen {
         let choosing = matches!(&self.shown, Shown::New(New { stage, .. }) if !matches!(stage, Stage::Starting(_)));
         if self.lists(command) {
             let (folder, agent, project) = self.here();
-            return self.list.works(
-                app,
-                command,
-                &Here { machine: self.on, thread: self.shown_id(), folder: &folder, agent: agent.as_deref(), project },
-            );
+            return self.list.works(app, command, &self.list_here(&folder, agent.as_deref(), project));
         }
         match command {
             Command::Palette => !matches!(self.over, Some(Over::Terminal | Over::Search)),
             Command::Keys => !matches!(self.over, Some(Over::Terminal | Over::Keys)),
             Command::Threads | Command::AddProject => !self.starting(),
+            Command::NewWithoutProject => self.starts_alone().is_some(),
             Command::ThreadsColumn | Command::DetailsColumn | Command::Accounts => true,
             Command::Kept => !self.kept.is_empty(),
-            Command::Changes | Command::Terminal => views,
+            Command::Changes => views && !self.alone(),
+            Command::Terminal => views,
             Command::Rewind => self.rewinds(),
             Command::Agents => thread.is_some(),
             Command::Settings => {
                 reachable && !self.starting() && self.selection().is_some() && self.shown_agent().is_some()
             }
-            Command::Find | Command::Git => thread.is_some(),
-            Command::Worktree => choosing,
+            Command::Find => thread.is_some(),
+            Command::Git => thread.is_some() && !self.alone(),
+            Command::Worktree => choosing && !self.alone(),
             Command::Issues => reachable,
             Command::Image => self.attaching(),
             Command::Stop => !editing && thread.is_some_and(|conversation| conversation.stopping().is_some()),
@@ -1618,12 +1633,38 @@ impl Screen {
         self.place() == Place::List && keys::entry_of(command).place != Place::Anywhere && !own
     }
 
+    /// The machine a thread without a project would start on now, if one can be started: as T3 Code chooses among
+    /// those that offer them, this machine first, then the machine of the page shown, and then the only one that does.
+    fn starts_alone(&self) -> Option<Machine> {
+        if self.starting() || self.over == Some(Over::Terminal) {
+            return None;
+        }
+        let offers = |machine: &Machine| {
+            self.up(*machine) && self.offered(*machine).is_some_and(|offered| offered.scratch.is_some())
+        };
+        let offering: Vec<Machine> = self.machines.all().filter(offers).collect();
+        let first = [Machine::HERE, self.on].into_iter().find(|machine| offering.contains(machine));
+        first.or(if let [only] = offering[..] { Some(only) } else { None })
+    }
+
+    /// Whether the page shown is of a thread without a project, started or not, which is one whose project has its
+    /// daemon's scratch folder, as T3 Code knows its own.
+    fn alone(&self) -> bool {
+        let Some(scratch) = self.offered(self.on).and_then(|offered| offered.scratch.as_deref()) else { return false };
+        match &self.shown {
+            Shown::Thread(conversation) => {
+                let project = self.list.on(self.on).project(conversation.borrow().thread().project);
+                project.is_some_and(|project| project.folder == scratch)
+            }
+            Shown::New(new) => new.folder == scratch,
+        }
+    }
+
     /// Runs `command`, which works now, as its key does where the page's keys act.
     fn run(&mut self, app: &App, command: Command) {
         if self.lists(command) {
             let (folder, agent, project) = self.here();
-            let here =
-                Here { machine: self.on, thread: self.shown_id(), folder: &folder, agent: agent.as_deref(), project };
+            let here = self.list_here(&folder, agent.as_deref(), project);
             let chosen = self.list.run(app, command, &here);
             return self.list_chose(app, chosen);
         }
@@ -1637,6 +1678,13 @@ impl Screen {
             Command::AddProject => {
                 self.show_list(app);
                 self.run(app, command);
+            }
+            Command::NewWithoutProject => {
+                if let Some(machine) = self.starts_alone()
+                    && (self.send)(machine, ClientMessage::NoProject)
+                {
+                    self.opening(machine).push_back(Opening::NoProject);
+                }
             }
             Command::Accounts => self.cover(app, Over::Accounts),
             Command::Kept => self.take_kept(app),
@@ -1931,6 +1979,9 @@ impl Screen {
                 (String::new(), project, String::new(), agent, state, nothing, nothing, Queue::default())
             }
         };
+        let alone = self.alone();
+        // As T3 Code's header names the project of a thread without one, whatever the user has titled it.
+        let project = if alone { Some(NO_PROJECT.to_owned()) } else { project };
         let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
         let (calls, among_calls) = match &self.shown {
             Shown::Thread(conversation) => {
@@ -1969,8 +2020,9 @@ impl Screen {
         let reachable = self.reachable();
         let choosing = matches!(&self.shown, Shown::New(New { stage, .. }) if !matches!(stage, Stage::Starting(_)));
         let (worktree, naming) = (choosing && self.choice.is_on(), choosing && self.choice.has_keyboard());
-        // The views of a thread the daemon has, which it is asked for.
+        // The views of a thread the daemon has, which it is asked for, and those of them that are of its repository.
         let views = reachable && self.shown_id().is_some();
+        let git = views && !alone;
         let Queue { turn, waits, editing, held } = queue;
         let queue = reachable && !editing;
         // As T3 Code's composer takes no message while a rewind runs.
@@ -2007,17 +2059,23 @@ impl Screen {
             (queue && waits).then(|| key(Command::EditQueued)).flatten(),
             away.then(|| own("ctrl+end", "latest", true)).flatten(),
             self.unattaches().then(|| own("backspace", "unattach", true)).flatten(),
-            views.then(|| key(Command::Changes)).flatten(),
+            git.then(|| key(Command::Changes)).flatten(),
             self.rewinds().then(|| key(Command::Rewind)).flatten(),
             (views && self.has_agents()).then(|| key(Command::Agents)).flatten(),
             (reachable && !self.starting() && self.selection().is_some()).then(|| key(Command::Settings)).flatten(),
             naming.then(|| own("tab", "message", false)).flatten(),
             (worktree && !naming).then(|| own("tab", "branch", false)).flatten(),
-            choosing.then(|| named(Command::Worktree, if worktree { "no worktree" } else { "worktree" })).flatten(),
+            (choosing && !alone)
+                .then(|| named(Command::Worktree, if worktree { "no worktree" } else { "worktree" }))
+                .flatten(),
+            // As T3 Code offers under a new thread in a project to start without one.
+            (choosing && !alone && works(Command::NewWithoutProject))
+                .then(|| key(Command::NewWithoutProject))
+                .flatten(),
             own("ctrl+c", "quit", false),
             views.then(|| key(Command::Terminal)).flatten(),
             (calls && !editing).then(|| key(Command::Calls)).flatten(),
-            views.then(|| key(Command::Git)).flatten(),
+            git.then(|| key(Command::Git)).flatten(),
             reachable.then(|| key(Command::Issues)).flatten(),
             (!naming && !editing).then(|| key(Command::Image)).flatten(),
             (!naming).then(|| own("shift+enter", "new line", true)).flatten(),
@@ -2460,8 +2518,7 @@ impl Screen {
             return;
         }
         let (folder, agent, project) = self.here();
-        let here =
-            Here { machine: self.on, thread: self.shown_id(), folder: &folder, agent: agent.as_deref(), project };
+        let here = self.list_here(&folder, agent.as_deref(), project);
         self.list.draw(app, &here);
     }
 
@@ -3278,6 +3335,12 @@ impl Screen {
         self.visited = ended;
     }
 
+    /// Where the page shown is, for the list: in `folder`, on `agent`, and in `project`, as [`Screen::here`] has them.
+    fn list_here<'a>(&self, folder: &'a str, agent: Option<&'a str>, project: Option<ProjectAt>) -> Here<'a> {
+        let alone = self.starts_alone().is_some();
+        Here { machine: self.on, thread: self.shown_id(), folder, agent, project, alone }
+    }
+
     /// Where the page shown is: its folder, its agent, and its project, if it is a thread its daemon has.
     fn here(&self) -> (String, Option<String>, Option<ProjectAt>) {
         match &self.shown {
@@ -3299,8 +3362,7 @@ impl Screen {
             return false;
         }
         let (folder, agent, project) = self.here();
-        let here =
-            Here { machine: self.on, thread: self.shown_id(), folder: &folder, agent: agent.as_deref(), project };
+        let here = self.list_here(&folder, agent.as_deref(), project);
         let chosen = self.list.key(app, key, &here);
         self.list_chose(app, chosen);
         true
@@ -3562,20 +3624,28 @@ impl Screen {
 
     /// Takes `project`, as the daemon answers the addition or the renaming asked first. A project added while the
     /// user waits in the list shows, as T3 Code shows it: its newest thread, if it has one, and else a new thread in
-    /// it, on the agent of the page shown.
+    /// it, on the agent of the page shown. The project of the threads without a project shows a new thread in it, as
+    /// T3 Code's does, wherever it was asked for from.
     fn project_answered(&mut self, app: &App, machine: Machine, project: Project) {
-        let added = matches!(self.opening(machine).pop_front(), Some(Opening::AddProject(_)));
+        let asked = self.opening(machine).pop_front();
         let (id, folder) = (At::new(machine, project.id), project.folder.clone());
         self.list.update_project(machine, project);
-        if added && self.over == Some(Over::List) {
-            match self.list.newest_in(id) {
+        let (_, agent, _) = self.here();
+        match asked {
+            Some(Opening::AddProject(_)) if self.over == Some(Over::List) => match self.list.newest_in(id) {
                 Some(thread) => self.open(app, thread),
                 None => {
-                    let (_, agent, _) = self.here();
                     self.show_page(app, machine, Shown::New(New::carried(agent, None, folder)));
                     self.list.choose_project(id);
                 }
+            },
+            // The new thread being started, which holds its first message, keeps the page.
+            Some(Opening::NoProject) if !self.starting() => {
+                let new = self.new_from_here(machine, agent, folder);
+                self.show_page(app, machine, Shown::New(new));
+                self.list.choose_project(id);
             }
+            _ => {}
         }
         self.list_changed(app);
     }
@@ -3622,6 +3692,14 @@ impl Screen {
                 self.list.tell(format!("Cannot add it: {}", shown_reason(app, reason)));
                 if self.over == Some(Over::List) {
                     self.list.add_again(machine, &folder);
+                }
+            }
+            Opening::NoProject => {
+                let said = format!("Could not start without a project: {}", shown_reason(app, reason));
+                match self.over {
+                    Some(Over::List) => self.list.tell(said),
+                    Some(Over::Search) => self.search.tell(said),
+                    _ => self.note(said),
                 }
             }
             Opening::RenameProject => {
@@ -3766,7 +3844,7 @@ impl Screen {
         if self.editing().is_some() {
             return self.end_edit(app, Edited::Saved);
         }
-        let worktree = self.choice.wanted();
+        let (worktree, alone) = (self.choice.wanted(), self.alone());
         let files = self.attached.clone();
         // What a new thread starts on is settled as its first message is sent, and holds however often it is sent.
         let starts = match &self.shown {
@@ -3779,6 +3857,7 @@ impl Screen {
             Shown::New(New { folder, stage, .. }) => {
                 Starting::new(starts, worktree, text, files).map(|mut starting| {
                     starting.then_new = how == Sending::ThenNew;
+                    starting.alone = alone;
                     if (self.send)(self.on, starting.message(folder)) {
                         self.opening.entry(self.on).or_default().push_back(Opening::Start);
                     }
@@ -4023,8 +4102,10 @@ impl Screen {
                 texts.push(self.message.text());
                 files.append(&mut self.attached);
                 self.body.clear();
-                let (agent, folder) = (Some(thread.agent.clone()), thread.folder.clone());
-                self.replace_shown(app, id.machine, Shown::New(New::named(agent, folder)));
+                // A thread without a project worked in a folder of its own, and a new one in its place takes another.
+                let scratch = self.offered(id.machine).and_then(|offered| offered.scratch.clone());
+                let folder = scratch.filter(|_| self.alone()).unwrap_or_else(|| thread.folder.clone());
+                self.replace_shown(app, id.machine, Shown::New(New::named(Some(thread.agent.clone()), folder)));
                 self.empty_box();
                 self.notes =
                     vec![format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")];
@@ -4081,7 +4162,12 @@ impl Screen {
             }
         }
         for asked in self.opening.remove(&machine).unwrap_or_default() {
-            if let Opening::Thread(_) | Opening::AddProject(_) | Opening::RenameProject | Opening::SetDefaults = asked {
+            if let Opening::Thread(_)
+            | Opening::AddProject(_)
+            | Opening::NoProject
+            | Opening::RenameProject
+            | Opening::SetDefaults = asked
+            {
                 self.refused(app, machine, asked, DROPPED);
             }
         }
@@ -5790,6 +5876,7 @@ mod tests {
             agent: agent.map(str::to_owned),
             folder: folder.to_owned(),
             worktree: None,
+            first: None,
             send_id: unnamed_id(),
         }
     }
@@ -5800,6 +5887,7 @@ mod tests {
             agent: Some("test".to_owned()),
             folder: PROJECT.to_owned(),
             worktree,
+            first: None,
             send_id: unnamed_id(),
         }
     }

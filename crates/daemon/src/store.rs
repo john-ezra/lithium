@@ -74,6 +74,8 @@ struct Inner {
     defaults: PathBuf,
     writer: PathBuf,
     schedules: PathBuf,
+    /// Null Code's home, where the threads without a project are kept, for a store given one.
+    home: Option<PathBuf>,
     content: Content,
     next_thread: AtomicU64,
     /// Where the highest id given is written, and the highest written there, held while it is written.
@@ -271,6 +273,16 @@ impl Store {
     /// Opens the state in `directory`, creating it if it is missing and making it private to this user either way.
     /// While the store is open no other may open the same directory; trying is a `WouldBlock` error.
     pub fn open(directory: &Path) -> io::Result<Self> {
+        Self::opened(directory, None)
+    }
+
+    /// Opens the state in `directory`, as [`Store::open`] does, for a daemon that keeps its threads without a project
+    /// under `home`, Null Code's home, where nothing is made until the first of them is asked for.
+    pub fn open_with_home(directory: &Path, home: &Path) -> io::Result<Self> {
+        Self::opened(directory, Some(home.to_owned()))
+    }
+
+    fn opened(directory: &Path, home: Option<PathBuf>) -> io::Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
         let lock = OpenOptions::new()
@@ -324,6 +336,7 @@ impl Store {
             defaults,
             writer,
             schedules,
+            home,
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -416,6 +429,11 @@ impl Store {
     /// Where the daemon keeps its scheduled tasks.
     pub(crate) fn schedules(&self) -> &Path {
         &self.0.schedules
+    }
+
+    /// Null Code's home, if the store was given one, where the daemon keeps the threads without a project.
+    pub(crate) fn home(&self) -> Option<&Path> {
+        self.0.home.as_deref()
     }
 
     /// Where the daemon makes the worktrees it makes for threads.

@@ -101,7 +101,9 @@
 //!
 //! The daemon's threads are kept in projects, each a [`Project`]: a folder the user added, which no other project
 //! has, under a title of the user's. Every thread belongs to one, [`Thread::project`], the project of the folder it
-//! was started in, or, for one an agent delegated a task to, its parent's. A [`ClientMessage::AddProject`] adds a
+//! was started in, or, for one an agent delegated a task to, its parent's. A thread needs no project of the user's:
+//! one started without works in a folder of its own that the daemon makes for it, and belongs to a project the daemon
+//! makes for all such threads, as [`ClientMessage::NoProject`] says. A [`ClientMessage::AddProject`] adds a
 //! folder as a project, or finds the project that has it, and a [`ClientMessage::RenameProject`] and a
 //! [`ClientMessage::RemoveProject`] rename and remove one, and a [`ClientMessage::SetProjectDefaults`] sets what its
 //! new threads start on; removing a project deletes its threads, as
@@ -194,7 +196,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 53;
+pub const PROTOCOL_VERSION: u32 = 54;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,11 +230,18 @@ pub enum ClientMessage {
     /// as is one whose thread is deleted before the daemon answers it. On a connection that follows the thread already,
     /// the answer takes the place of what came of the thread before it, as a [`DaemonMessage::Snapshot`] does, and the
     /// thread's events go on after it, once each.
+    ///
+    /// A start in the folder [`DaemonMessage::Scratch`] names starts a thread without a project, as T3 Code's does: it
+    /// belongs to the project of that folder, and works in a new folder of its own that the daemon makes there, named
+    /// by the day, the opening words of `first`, which is the text of the message the client is to send it first, and
+    /// the end of `send_id`. It is given no worktree, whatever `worktree` asks.
     Start {
         agent: Option<String>,
         folder: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<NewWorktree>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first: Option<String>,
         send_id: SendId,
     },
     /// Follows the thread the daemon has as `thread`, as a start follows the thread it starts. A connection follows
@@ -416,6 +425,11 @@ pub enum ClientMessage {
     /// The daemon answers with [`DaemonMessage::ProjectRemoved`] once it is gone, or with [`DaemonMessage::Refused`],
     /// when the threads deleted until then stay deleted.
     RemoveProject { project: ProjectId },
+    /// Asks for the project that holds the threads without a project, as T3 Code's "No project" is: an ordinary
+    /// project, known by its folder, which [`DaemonMessage::Scratch`] names, and made, titled `No project`, with that
+    /// folder, the first time it is asked for. The daemon answers with [`DaemonMessage::Project`], or with
+    /// [`DaemonMessage::Refused`] where it offers no such threads.
+    NoProject,
     /// Asks `ask` of the daemon's connection to Linear, which the daemon answers with a [`DaemonMessage::Linear`]
     /// naming `request`, which may come after the answers to what was sent after it. Only this, and an agent's own
     /// call of the daemon's tools for issues, has the daemon reach Linear.
@@ -623,6 +637,15 @@ pub enum DaemonMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
     },
+    /// The folder of the project that holds the threads without a project, each of which works in a folder of its
+    /// own inside it, for a connection that follows the list, after the [`DaemonMessage::List`] that answers it: a
+    /// project with this folder is that project, whatever its title, and a [`ClientMessage::Start`] in it starts such
+    /// a thread. With no folder the daemon offers no such threads, as T3 Code offers none where its home is inside a
+    /// Git work tree, and a client then offers no way to start one.
+    Scratch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+    },
     /// A thread that started, or whose summary changed, which replaces any summary of it the client's list holds.
     Listed {
         thread: ThreadSummary,
@@ -636,7 +659,8 @@ pub enum DaemonMessage {
     ProjectUnlisted {
         project: ProjectId,
     },
-    /// The project a [`ClientMessage::AddProject`] or a [`ClientMessage::RenameProject`] asked for, as it stands.
+    /// The project a [`ClientMessage::AddProject`], a [`ClientMessage::RenameProject`], or a
+    /// [`ClientMessage::NoProject`] asked for, as it stands.
     Project {
         project: Project,
     },

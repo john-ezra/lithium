@@ -930,7 +930,7 @@ esac
         let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
         let store = Store::open(&directory.0).unwrap();
         let daemon = Arc::new(Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap());
-        let thread = daemon.start(SendId::new().unwrap(), None, clone.to_str().unwrap(), None).await.unwrap();
+        let thread = daemon.start(SendId::new().unwrap(), None, clone.to_str().unwrap(), None, None).await.unwrap();
         (Caller { daemon, thread: thread.id() }, thread, remote, bin)
     }
 

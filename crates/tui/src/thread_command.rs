@@ -368,7 +368,13 @@ mod tests {
         let thread = runtime.block_on(async {
             let mut link = Link::connect(&socket).await.unwrap();
             let folder = folder.into_os_string().into_string().unwrap();
-            let start = ClientMessage::Start { agent: None, folder, worktree: None, send_id: SendId::new().unwrap() };
+            let start = ClientMessage::Start {
+                agent: None,
+                folder,
+                worktree: None,
+                first: None,
+                send_id: SendId::new().unwrap(),
+            };
             link.tell(&start).await.unwrap();
             loop {
                 if let DaemonMessage::Opened { thread } = link.next().await.unwrap() {

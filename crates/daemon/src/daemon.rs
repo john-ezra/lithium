@@ -12,6 +12,7 @@ use crate::naming::BranchNaming;
 use crate::projects::{Projects, home_of, no_such_project};
 use crate::remembered::{DefaultMode, Remembering, Writing};
 use crate::schedules::Schedules;
+use crate::scratch::{self, Scratch};
 use crate::search::{Found, Searching};
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::sync::Syncing;
@@ -281,6 +282,8 @@ pub(crate) struct Daemon {
     linear: Arc<Linear>,
     default_mode: DefaultMode,
     schedules: Schedules,
+    /// Where the threads without a project are kept, and whether this daemon offers them.
+    scratch: Scratch,
     /// What asks for linked pull requests to be read at once, which each thread's moments tell.
     syncing: Arc<Syncing>,
 }
@@ -506,6 +509,7 @@ impl Daemon {
             remembering: Remembering::open(store.remembered().to_owned()),
             writing: Writing::open(store.writer().to_owned()),
             default_mode: DefaultMode::open(store.defaults().to_owned()),
+            scratch: Scratch::new(store.home().map(Path::to_owned)),
             store,
             git,
             terminals,
@@ -527,12 +531,17 @@ impl Daemon {
     /// still has, the one of lowest id should several carry its name, or is under way, when it is a start sent again,
     /// answered as the first is. The error says, for the user, why there is none, and then there is no new worktree or
     /// branch either, and the start, sent again, is carried out afresh. Must be called inside a Tokio runtime.
+    ///
+    /// A start in the scratch folder is a thread without a project: it works in a folder of its own, made there and
+    /// named by `first`, the text of the message it is to be sent first, as [`scratch::claim`] names it, with no
+    /// worktree whatever `worktree` asks, as T3 Code turns such a request into a start in the thread's own folder.
     pub(crate) async fn start(
         &self,
         send_id: SendId,
         agent: Option<&str>,
         folder: &str,
         worktree: Option<&NewWorktree>,
+        first: Option<&str>,
     ) -> Result<Arc<Thread>, String> {
         loop {
             let (under_way, making) = {
@@ -561,7 +570,7 @@ impl Daemon {
             // Only the start that put its making among those under way makes it, and only while it is there.
             if let Some(telling) = making {
                 let ending = Ending { daemon: self, send_id, under_way: &under_way, telling };
-                let outcome = self.make(send_id, &under_way, agent, folder, worktree).await;
+                let outcome = self.make(send_id, &under_way, agent, folder, worktree, first).await;
                 ending.tell(&outcome);
                 return outcome;
             }
@@ -583,9 +592,10 @@ impl Daemon {
         agent: Option<&str>,
         folder: &str,
         worktree: Option<&NewWorktree>,
+        first: Option<&str>,
     ) -> Result<Arc<Thread>, String> {
-        let first = self.agents.first();
-        let Some(agent) = agent.or(first.as_deref()) else {
+        let default = self.agents.first();
+        let Some(agent) = agent.or(default.as_deref()) else {
             return Err("this daemon has no agents".to_owned());
         };
         let Some(constructor) = self.agents.constructor(agent) else {
@@ -595,7 +605,13 @@ impl Daemon {
         };
         let (chooses, launching) = (self.agents.chooses(agent), self.agents.launching(agent));
         let folder = resolve_folder(folder)?;
-        let project = self.project_of(folder.clone()).await?;
+        // Known by its folder, as T3 Code knows its own, where this daemon offers such threads.
+        let alone = self.scratch.folder(&self.git).await.is_ok_and(|scratch| scratch == folder);
+        let (project, folder, worktree) = match alone {
+            true => (self.no_project().await?.id, own_folder(folder, first.unwrap_or_default(), send_id).await?, None),
+            false => (self.project_of(folder.clone()).await?, folder, worktree),
+        };
+        let own = alone.then(|| folder.clone());
         let (path, mut origin, made) = self.place(folder, worktree).await?;
         origin.project = Some(project);
         let (store, name) = (self.store.clone(), agent.to_owned());
@@ -605,6 +621,8 @@ impl Daemon {
         let stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
             Err(error) => {
+                // Only an empty folder goes, which is the one just made.
+                let _ = own.map(std::fs::remove_dir);
                 return Err(self.unplaced(made, format!("the daemon cannot keep a new thread: {error}")).await);
             }
         };
@@ -638,7 +656,8 @@ impl Daemon {
     /// launch's selection, or else, with no message, has it hold that selection until one comes.
     pub(crate) async fn launch(&self, launch: Launch<'_>) -> Result<Arc<Thread>, Unlaunched> {
         let Launch { start, agent, folder, worktree, message, selection } = launch;
-        let thread = self.start(start, Some(agent), folder, worktree).await.map_err(Unlaunched::Unstarted)?;
+        let first = message.as_ref().map(|(text, _)| text.as_str());
+        let thread = self.start(start, Some(agent), folder, worktree, first).await.map_err(Unlaunched::Unstarted)?;
         match (message, selection) {
             (Some((text, send_id)), selection) => {
                 let sent = Sent { text, send_id, selection, steer: None, attachments: Vec::new(), unattended: true };
@@ -764,6 +783,28 @@ impl Daemon {
                 .map_err(|error| format!("the daemon cannot keep the project: {error}"))
         });
         added.await.unwrap_or_else(|_| Err("the daemon failed in adding the project".to_owned()))
+    }
+
+    /// The project that holds the threads without a project, as [`ClientMessage::NoProject`] says: the one whose
+    /// folder is the scratch folder, which is made, with that folder, if there is none. The error says, for the user,
+    /// why there is none.
+    ///
+    /// [`ClientMessage::NoProject`]: nullcode_protocol::ClientMessage::NoProject
+    pub(crate) async fn no_project(&self) -> Result<Project, String> {
+        let folder = self.scratch.folder(&self.git).await?;
+        let projects = self.projects.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&folder)
+                .map_err(|error| format!("cannot make the folder for threads without a project: {error}"))?;
+            let found = projects.of_folder_titled(&resolve_folder(&folder)?, scratch::TITLE);
+            found.map_err(|error| format!("the daemon cannot keep the project: {error}"))
+        });
+        found.await.unwrap_or_else(|_| Err("the daemon failed in making the project".to_owned()))
+    }
+
+    /// The scratch folder, a start in which is a thread without a project, if this daemon offers such threads.
+    pub(crate) async fn scratch_folder(&self) -> Option<String> {
+        self.scratch.folder(&self.git).await.ok()
     }
 
     /// Renames the project `id` to `title`. The error says, for the user, why not.
@@ -1381,6 +1422,16 @@ fn made_folder(typed: &str) -> Result<String, String> {
     resolve_folder(&path)
 }
 
+/// A new folder in the scratch folder `scratch`, for the thread the start named `start` starts, whose first message
+/// is `first`, as [`scratch::claim`] makes and names it. The error says, for the user, why there is none.
+async fn own_folder(scratch: String, first: &str, start: SendId) -> Result<String, String> {
+    let (first, now) = (first.to_owned(), i64::try_from(crate::projects::now() / 1000).unwrap_or(i64::MAX));
+    let claimed = tokio::task::spawn_blocking(move || scratch::claim(Path::new(&scratch), now, &first, start)).await;
+    let cannot = |error: io::Error| format!("the daemon cannot make the thread a folder of its own: {error}");
+    let folder = claimed.map_err(io::Error::other).flatten().map_err(cannot)?;
+    folder.into_os_string().into_string().map_err(|_| cannot(io::Error::other("its name is not UTF-8")))
+}
+
 /// The folder at the absolute path `folder`, with every link resolved, so that a thread names its folder the same
 /// way however a client reached it.
 fn resolve_folder(folder: &str) -> Result<String, String> {
@@ -1453,7 +1504,8 @@ mod tests {
                     }
                     taken
                 });
-                let started = runtime.block_on(daemon.start(SendId::new().unwrap(), None, folder, None)).unwrap().id();
+                let started =
+                    runtime.block_on(daemon.start(SendId::new().unwrap(), None, folder, None, None)).unwrap().id();
                 taking.store(false, Ordering::Relaxed);
                 (started, lister.join().unwrap())
             });
@@ -1485,8 +1537,9 @@ mod tests {
         let directory = TestDirectory::new();
         let agents = Agents::new().register("quiet", |_, _| -> Box<dyn Agent> { Box::new(Quiet) });
         let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, isolated(), no_terminals()).unwrap();
-        let thread =
-            runtime.block_on(daemon.start(SendId::new().unwrap(), None, directory.0.to_str().unwrap(), None)).unwrap();
+        let thread = runtime
+            .block_on(daemon.start(SendId::new().unwrap(), None, directory.0.to_str().unwrap(), None, None))
+            .unwrap();
         // Each turn changes the thread to working and back to idle, in a window of a few instructions that lists
         // taken over and over, by several clients at once, meet in enough turns.
         const LISTERS: usize = 4;
@@ -1541,7 +1594,7 @@ mod tests {
             // A new thread's summaries each differ from the last: untitled and idle, working on its first message,
             // and idle under that message's title.
             let thread = runtime
-                .block_on(daemon.start(SendId::new().unwrap(), None, directory.0.to_str().unwrap(), None))
+                .block_on(daemon.start(SendId::new().unwrap(), None, directory.0.to_str().unwrap(), None, None))
                 .unwrap();
             let title = format!("message {round}");
             let (taking, listing) = (AtomicBool::new(true), Barrier::new(LISTERS + 1));
@@ -1653,11 +1706,11 @@ mod tests {
         let directory = TestDirectory::new();
         let (daemon, store, folder) = testing(&directory, || Box::new(TestAgent::default()));
         let send_id = SendId::new().unwrap();
-        let first = runtime.block_on(daemon.start(send_id, None, &folder, None)).unwrap();
+        let first = runtime.block_on(daemon.start(send_id, None, &folder, None, None)).unwrap();
 
         // All that [`Daemon::delete`] does before it takes the thread out of the table.
         runtime.block_on(first.delete(store)).unwrap();
-        let again = runtime.block_on(daemon.start(send_id, None, &folder, None)).unwrap();
+        let again = runtime.block_on(daemon.start(send_id, None, &folder, None, None)).unwrap();
 
         assert_ne!(again.id(), first.id(), "the start sent again was given the thread being deleted");
         assert!(again.subscribe().is_some(), "the thread started again cannot be followed");
@@ -1788,7 +1841,7 @@ mod tests {
             let id = daemon.change_account(add).unwrap();
             let (account, name, value) = (id.clone(), "ANTHROPIC_API_KEY".to_owned(), secret.to_owned());
             daemon.change_account(AccountChange::SetVariable { account, name, value }).unwrap();
-            runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&id), &folder, None)).unwrap();
+            runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&id), &folder, None, None)).unwrap();
         });
         serving(&|_, daemon| {
             let told = serde_json::to_string(&daemon.accounts()).unwrap();
@@ -1857,7 +1910,8 @@ mod tests {
         }
         let key = "AIza-a-key-no-one-is-told".to_owned();
         daemon.change_account(AccountChange::SignInWithApiKey { account: account.clone(), key }).unwrap();
-        let thread = runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&account), &folder, None)).unwrap();
+        let thread =
+            runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&account), &folder, None, None)).unwrap();
 
         thread.send(Sent::typed("Hello")).unwrap();
         until("the turn's failure", &|| thread.hold_summary().unwrap().summary().state == ThreadState::Failed);
@@ -1876,7 +1930,8 @@ mod tests {
         let (daemon, _store, here) = testing(&directory, || Box::new(TestAgent::default()));
         let elsewhere = directory.beside("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
-        let start = |folder: &str| runtime.block_on(daemon.start(SendId::new().unwrap(), None, folder, None)).unwrap();
+        let start =
+            |folder: &str| runtime.block_on(daemon.start(SendId::new().unwrap(), None, folder, None, None)).unwrap();
         let (removed, also) = (start(&here), start(&here));
         let kept = start(elsewhere.to_str().unwrap());
 
@@ -1907,7 +1962,7 @@ mod tests {
         let (daemon, _store, folder) = testing(&directory, || Box::new(TestAgent::default()));
 
         let listed = daemon.list().0.len();
-        let again = runtime.block_on(daemon.start(send_id, None, &folder, None)).unwrap();
+        let again = runtime.block_on(daemon.start(send_id, None, &folder, None, None)).unwrap();
 
         assert_eq!(listed, 6, "a thread file carrying a start another carries was not loaded");
         assert_eq!(again.id(), ThreadId(1), "the start sent again was answered with a later thread");
@@ -1929,7 +1984,8 @@ mod tests {
         let send_id = SendId::new().unwrap();
         let start = || {
             let (daemon, folder) = (daemon.clone(), folder.clone());
-            runtime.spawn(async move { daemon.start(send_id, None, &folder, None).await.map(|thread| thread.id()) })
+            runtime
+                .spawn(async move { daemon.start(send_id, None, &folder, None, None).await.map(|thread| thread.id()) })
         };
 
         let first = start();
@@ -1962,10 +2018,10 @@ mod tests {
 
         let panicked = runtime.block_on(runtime.spawn({
             let (daemon, folder) = (daemon.clone(), folder.clone());
-            async move { daemon.start(send_id, None, &folder, None).await.map(|thread| thread.id()) }
+            async move { daemon.start(send_id, None, &folder, None, None).await.map(|thread| thread.id()) }
         }));
         let left = daemon.starting().len();
-        let again = runtime.block_on(daemon.start(send_id, None, &folder, None));
+        let again = runtime.block_on(daemon.start(send_id, None, &folder, None, None));
 
         // What a daemon that comes back loads, each file a thread of its own.
         let files = std::fs::read_dir(directory.0.join("threads")).unwrap().count();
@@ -1998,7 +2054,8 @@ mod tests {
         let send_id = SendId::new().unwrap();
         let start = || {
             let (daemon, folder) = (daemon.clone(), folder.clone());
-            runtime.spawn(async move { daemon.start(send_id, None, &folder, None).await.map(|thread| thread.id()) })
+            runtime
+                .spawn(async move { daemon.start(send_id, None, &folder, None, None).await.map(|thread| thread.id()) })
         };
         let under_way = || daemon.starting().get(&send_id).map(Arc::strong_count);
 

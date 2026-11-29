@@ -557,6 +557,7 @@ impl Client {
             agent: Some("test".to_owned()),
             folder: places.folder(),
             worktree: None,
+            first: None,
             send_id,
         })
         .await;

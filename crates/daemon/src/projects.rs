@@ -80,13 +80,23 @@ impl Projects {
     /// has the folder, or else a new one, titled by the folder's last name, which the file keeps before it is told of.
     /// The error says why the file could not keep the new ones, and then none is made.
     pub(crate) fn of_folders<'a>(&self, folders: impl IntoIterator<Item = &'a str>) -> io::Result<Vec<Project>> {
+        self.titled(folders.into_iter().map(|folder| (folder, title_of(folder))))
+    }
+
+    /// The project of `folder`, as [`Self::of_folders`] finds or makes it, a new one titled `title`.
+    pub(crate) fn of_folder_titled(&self, folder: &str, title: &str) -> io::Result<Project> {
+        self.titled([(folder, title.to_owned())]).map(|mut found| found.remove(0))
+    }
+
+    /// The project of each folder, as [`Self::of_folders`] says, a new one under the title that comes with its folder.
+    fn titled<'a>(&self, folders: impl IntoIterator<Item = (&'a str, String)>) -> io::Result<Vec<Project>> {
         let mut held = self.lock();
         let (mut found, mut made) = (Vec::new(), Vec::new());
         let mut next = held.next;
-        for folder in folders {
+        for (folder, title) in folders {
             let had = held.projects.iter().chain(&made).find(|project| project.folder == folder).cloned();
             let project = had.unwrap_or_else(|| {
-                let (title, folder, added) = (title_of(folder), folder.to_owned(), Some(now()));
+                let (folder, added) = (folder.to_owned(), Some(now()));
                 let project =
                     Project { id: ProjectId(next), title, folder, added, active: None, defaults: Defaults::default() };
                 next += 1;

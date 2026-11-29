@@ -86,6 +86,7 @@ async fn a_thread_rewound_to_before_a_message_with_its_files_is_as_it_was_before
         agent: Some("writer".to_owned()),
         folder: text(&project).to_owned(),
         worktree: Some(NewWorktree { branch: None }),
+        first: None,
         send_id: SendId::new().unwrap(),
     };
     client.send(start).await;
@@ -126,6 +127,7 @@ async fn a_rewind_the_provider_refuses_leaves_the_files_and_what_the_user_staged
         agent: Some("writer".to_owned()),
         folder: text(&project).to_owned(),
         worktree: Some(NewWorktree { branch: None }),
+        first: None,
         send_id: SendId::new().unwrap(),
     };
     client.send(start).await;
@@ -168,6 +170,7 @@ async fn a_thread_deleted_takes_its_checkpoints_and_leaves_another_threads() {
             agent: Some("writer".to_owned()),
             folder: text(&project).to_owned(),
             worktree: None,
+            first: None,
             send_id,
         };
         client.send(start).await;

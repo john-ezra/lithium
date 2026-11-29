@@ -192,6 +192,7 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
         agent: Some(agent.to_owned()),
         folder: folder.to_owned(),
         worktree: None,
+        first: None,
         send_id: SendId::new().unwrap(),
     };
     writer.write_all(&encode(&start)).await?;

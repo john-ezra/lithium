@@ -1,7 +1,7 @@
 use nullcode_protocol::{local_socket_path, log_panics_by_place_only};
 use nullcoded::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LocalSocket, Provided, Provider, Store, TOOLS_MODE, Terminals,
-    TestAgent, bridge, claude_writer, codex_writer, serve, state_directory,
+    TestAgent, bridge, claude_writer, codex_writer, home_directory, serve, state_directory,
 };
 use std::io::Write;
 use std::net::SocketAddr;
@@ -27,7 +27,12 @@ fn main() -> ExitCode {
 #[tokio::main]
 async fn daemon() -> ExitCode {
     log_panics_by_place_only("nullcoded");
-    let store = match state_directory().and_then(|directory| Ok((Store::open(&directory)?, directory))) {
+    // Nothing is made in the home until the first thread without a project is asked for.
+    let opened = |directory: &Path| match home_directory() {
+        Some(home) => Store::open_with_home(directory, &home),
+        None => Store::open(directory),
+    };
+    let store = match state_directory().and_then(|directory| Ok((opened(&directory)?, directory))) {
         Ok((store, directory)) => {
             eprintln!("nullcoded: keeping state in {}", directory.display());
             store

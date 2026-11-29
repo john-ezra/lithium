@@ -56,6 +56,8 @@ pub enum Command {
     /// Opens the thread in this row of the list, counted from 1.
     Jump(u8),
     NewThread,
+    /// Shows a new thread that has no project, as T3 Code's new thread without a project does.
+    NewWithoutProject,
     Rename,
     Retitle,
     Pin,
@@ -154,6 +156,7 @@ pub const COMMANDS: &[Entry] = &[
     unlisted(yielding(entry(Command::Palette, "commandPalette.toggle", &["ctrl+k"], Place::Anywhere, "search", "Search commands, projects, and threads", &[]))),
     entry(Command::Threads, "sidebar.toggle", &["ctrl+t"], Place::PageOrList, "threads", "Show threads", &["sidebar", "list"]),
     entry(Command::NewThread, "chat.new", &["n"], Place::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
+    yielding(entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], Place::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"])),
     entry(Command::Stop, "thread.stop", &["escape"], Place::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"]),
     entry(Command::Kept, "composer.restoreKept", &["ctrl+r"], Place::Page, "kept", "Put back what was kept", &["kept", "draft", "restore"]),
     unlisted(yielding(entry(Command::Queue, "composer.sendAlternate", &["ctrl+enter"], Place::Page, "queue", "Queue message", &["queue", "send later"]))),

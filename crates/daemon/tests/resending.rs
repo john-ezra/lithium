@@ -74,7 +74,13 @@ fn send(thread: ThreadId, text: &str, send_id: SendId) -> ClientMessage {
 }
 
 fn start(folder: &str, send_id: SendId) -> ClientMessage {
-    ClientMessage::Start { agent: Some("noting".to_owned()), folder: folder.to_owned(), worktree: None, send_id }
+    ClientMessage::Start {
+        agent: Some("noting".to_owned()),
+        folder: folder.to_owned(),
+        worktree: None,
+        first: None,
+        send_id,
+    }
 }
 
 /// The thread's user messages, by their text and their identifiers, waiting or in the conversation, in order.
@@ -320,6 +326,7 @@ async fn a_start_sent_again_on_the_connection_that_follows_its_thread_is_answere
         agent: Some("streaming".to_owned()),
         folder: folder.clone(),
         worktree: None,
+        first: None,
         send_id: started,
     };
 

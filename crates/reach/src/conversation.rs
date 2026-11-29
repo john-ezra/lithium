@@ -922,6 +922,8 @@ fn command(places: &Places, program: &Path, path: Option<&OsStr>) -> Command {
         .env("HOME", &places.home)
         .env("TERM", "xterm-256color")
         .env("NULLCODE_STATE_DIR", &places.state)
+        // Beside the state, so that the daemon neither makes nor asks Git about the user's own.
+        .env("NULLCODE_HOME", places.state.with_file_name("nullcode"))
         .env("NULLCODE_SOCKET", &places.socket);
     if let Some(path) = path.map(OsStr::to_owned).or_else(|| std::env::var_os("PATH")) {
         command.env("PATH", path);

@@ -228,13 +228,16 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&Hello::current());
     let folder = snapshot.folder.clone();
     let agent = Some("test".to_owned());
-    round_trip(&ClientMessage::Start { agent, folder: folder.clone(), worktree: None, send_id });
-    round_trip(&ClientMessage::Start { agent: None, folder: folder.clone(), worktree: None, send_id });
+    round_trip(&ClientMessage::Start { agent, folder: folder.clone(), worktree: None, first: None, send_id });
+    round_trip(&ClientMessage::Start { agent: None, folder: folder.clone(), worktree: None, first: None, send_id });
+    let first = Some(text.clone());
+    round_trip(&ClientMessage::Start { agent: None, folder: folder.clone(), worktree: None, first, send_id });
     for branch in [None, Some("feat/login".to_owned())] {
         round_trip(&ClientMessage::Start {
             agent: None,
             folder: folder.clone(),
             worktree: Some(NewWorktree { branch }),
+            first: None,
             send_id,
         });
     }
@@ -470,6 +473,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Remembered { agent: text.clone(), remembered });
     round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });
     round_trip(&ClientMessage::AddProject { folder: "~/work".to_owned() });
+    round_trip(&ClientMessage::NoProject);
+    round_trip(&DaemonMessage::Scratch { folder: Some("/home/someone/.nullcode/scratch".to_owned()) });
+    round_trip(&DaemonMessage::Scratch { folder: None });
     round_trip(&ClientMessage::RenameProject { project: project.id, title: text.clone() });
     round_trip(&ClientMessage::RemoveProject { project: project.id });
     round_trip(&ClientMessage::SetProjectDefaults { project: project.id, defaults: own });

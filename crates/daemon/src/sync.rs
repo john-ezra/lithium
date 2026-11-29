@@ -399,7 +399,7 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
         let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
         let store = Store::open(&directory.0).unwrap();
         let daemon = Daemon::open(store.clone(), agents, runs, Terminals::with_shell(["/bin/false"])).unwrap();
-        let thread = daemon.start(SendId::new().unwrap(), None, root.to_str().unwrap(), None).await.unwrap();
+        let thread = daemon.start(SendId::new().unwrap(), None, root.to_str().unwrap(), None, None).await.unwrap();
         let read = |state, ended| PullRequestSnapshot {
             state,
             title: "Add the greeting".to_owned(),

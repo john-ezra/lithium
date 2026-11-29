@@ -49,6 +49,7 @@ async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>
             agent: Some("where".to_owned()),
             folder,
             worktree,
+            first: None,
             send_id: SendId::new().unwrap(),
         })
         .await;
@@ -619,7 +620,7 @@ async fn a_thread_whose_worktree_was_deleted_by_hand_says_so_and_sends_the_agent
 /// The daemon itself, `nullcoded`, to serve at `path` with its state beside the socket, as [`known`] runs it.
 fn nullcoded(path: &SocketPath) -> Command {
     let mut command = known(env!("CARGO_BIN_EXE_nullcoded"));
-    command.env("NULLCODE_STATE_DIR", path.state()).env("NULLCODE_SOCKET", &path.0);
+    command.env("NULLCODE_STATE_DIR", path.state()).env("NULLCODE_HOME", path.home()).env("NULLCODE_SOCKET", &path.0);
     command
 }
 
@@ -664,6 +665,7 @@ async fn a_daemon_whose_environment_names_another_repository_still_makes_the_wor
             agent: Some("test".to_owned()),
             folder,
             worktree,
+            first: None,
             send_id: SendId::new().unwrap(),
         })
         .await;
@@ -925,6 +927,7 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
             agent: Some("where".to_owned()),
             folder: text(&slow).to_owned(),
             worktree,
+            first: None,
             send_id: SendId::new().unwrap(),
         })
         .await;
@@ -1047,6 +1050,7 @@ fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_noth
                 agent: Some("where".to_owned()),
                 folder,
                 worktree,
+                first: None,
                 send_id: SendId::new().unwrap(),
             })
             .await;
@@ -1119,6 +1123,7 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
                 agent: Some("test".to_owned()),
                 folder,
                 worktree,
+                first: None,
                 send_id: SendId::new().unwrap(),
             })
             .await;
@@ -1171,6 +1176,9 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
     .unwrap();
     let environment = [("GIT_ALLOW_PROTOCOL", Path::new("ssh")), ("PATH", Path::new(&path_given))];
     let _daemon = Daemon::start(&path, &environment);
+    // Listing has the daemon ask Git, as a read, whether its home is inside a repository, once, before any making.
+    Client::join(&path.0).await.list().await;
+    let of_the_home = std::fs::read_to_string(&seen).unwrap().lines().count();
     let mut client = Client::join(&path.0).await;
     let answer = |message: Option<DaemonMessage>| match message.expect("the daemon answers") {
         DaemonMessage::Event { .. } => None,
@@ -1184,6 +1192,7 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
             agent: Some("test".to_owned()),
             folder: folder.clone(),
             worktree,
+            first: None,
             send_id: SendId::new().unwrap(),
         })
         .await;
@@ -1201,6 +1210,7 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
             agent: Some("test".to_owned()),
             folder,
             worktree: None,
+            first: None,
             send_id: SendId::new().unwrap(),
         })
         .await;
@@ -1234,7 +1244,7 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
             }
         }
         let name = name.unwrap_or_else(|| panic!("the daemon ran git with no command: {given}"));
-        let told = match (number < of_the_making, name, words.next()) {
+        let told = match ((of_the_home..of_the_making).contains(&number), name, words.next()) {
             (true, "worktree", Some("remove")) | (true, "branch", Some("-D")) => ("", "1"),
             (true, "rev-parse" | "for-each-ref" | "branch" | "worktree", _) => ("ssh", "-"),
             (false, "rev-parse" | "symbolic-ref", _) => ("", "1"),

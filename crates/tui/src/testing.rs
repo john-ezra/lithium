@@ -32,8 +32,8 @@ pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
         ClientMessage::Send { thread, text, selection, steer, attachments, .. } => {
             ClientMessage::Send { thread, text, send_id: unnamed_id(), selection, steer, attachments }
         }
-        ClientMessage::Start { agent, folder, worktree, .. } => {
-            ClientMessage::Start { agent, folder, worktree, send_id: unnamed_id() }
+        ClientMessage::Start { agent, folder, worktree, first, .. } => {
+            ClientMessage::Start { agent, folder, worktree, first, send_id: unnamed_id() }
         }
         other => other,
     };

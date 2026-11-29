@@ -617,6 +617,7 @@ async fn a_start_that_names_no_agent_starts_the_thread_on_the_first_one_register
             agent: None,
             folder: temp_folder(),
             worktree: None,
+            first: None,
             send_id: SendId::new().unwrap(),
         })
         .await;
@@ -662,24 +663,28 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
             agent: Some("codex".to_owned()),
             folder: temp_folder(),
             worktree: None,
+            first: None,
             send_id: SendId::new().unwrap(),
         },
         ClientMessage::Start {
             agent: Some("test".to_owned()),
             folder: "relative/path".to_owned(),
             worktree: None,
+            first: None,
             send_id: SendId::new().unwrap(),
         },
         ClientMessage::Start {
             agent: Some("test".to_owned()),
             folder: "/no/such/folder/anywhere".to_owned(),
             worktree: None,
+            first: None,
             send_id: SendId::new().unwrap(),
         },
         ClientMessage::Start {
             agent: Some("test".to_owned()),
             folder: file.to_str().unwrap().to_owned(),
             worktree: None,
+            first: None,
             send_id: SendId::new().unwrap(),
         },
         ClientMessage::Open { thread: ThreadId(41) },

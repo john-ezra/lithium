@@ -340,6 +340,18 @@ struct Found {
     commit: String,
 }
 
+/// Whether a folder is inside a Git work tree, as [`Git::work_tree`] finds.
+pub(crate) enum WorkTree {
+    /// Inside the work tree whose top this is.
+    Inside(String),
+    Outside,
+    /// Git could not be run to its end, so nothing is known.
+    Unsaid,
+}
+
+/// Why a `git` could not be run where there is none to run, in words for the user.
+const NOT_INSTALLED: &str = "git is not installed, or not on the daemon's PATH";
+
 /// What a `git` command ended with.
 struct Ran {
     /// Its exit status's code, which a command ended by a signal has none of.
@@ -422,6 +434,22 @@ impl Git {
         let at = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
         let at = self.run(folder, Purpose::Read, PRINTED, at).await.ok()?;
         (at.code == Some(0)).then(|| at.value().to_owned())
+    }
+
+    /// Whether `folder` is inside a Git work tree, and the top of the one it is inside, as T3 Code asks of its home:
+    /// a folder Git refuses to say it of is inside none, as is any folder where `git` is not installed.
+    pub(crate) async fn work_tree(&self, folder: &Path) -> WorkTree {
+        let _reading = self.reading.acquire().await.expect("the reads are never closed");
+        let asked = ["rev-parse", "--is-inside-work-tree", "--show-toplevel"];
+        match self.run(folder, Purpose::Read, PRINTED, asked).await {
+            Ok(said) if said.code != Some(0) => WorkTree::Outside,
+            Ok(said) => match said.stdout.split_once('\n') {
+                Some(("true", top)) => WorkTree::Inside(top.strip_suffix('\n').unwrap_or(top).to_owned()),
+                _ => WorkTree::Outside,
+            },
+            Err(why) if why == NOT_INSTALLED => WorkTree::Outside,
+            Err(_) => WorkTree::Unsaid,
+        }
     }
 
     /// The files under `folder` that Git does not ignore, tracked or not, by their paths from it, as many as `most`
@@ -689,7 +717,7 @@ impl Git {
         let groups = if matches!(purpose, Purpose::Undo) { &self.undoing } else { &self.groups };
         let cannot = |error: io::Error| match error.kind() {
             io::ErrorKind::NotFound if !folder.is_dir() => format!("{} is not there", folder.display()),
-            io::ErrorKind::NotFound => "git is not installed, or not on the daemon's PATH".to_owned(),
+            io::ErrorKind::NotFound => NOT_INSTALLED.to_owned(),
             _ => format!("git cannot be run: {error}"),
         };
         let overran = || match purpose {

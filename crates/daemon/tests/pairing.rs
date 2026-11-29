@@ -27,6 +27,7 @@ impl<'a> Daemon<'a> {
         std::fs::write(path.state().join("writer.json"), serde_json::to_vec(&writer).unwrap()).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_nullcoded"))
             .env("NULLCODE_STATE_DIR", path.state())
+            .env("NULLCODE_HOME", path.home())
             .env("NULLCODE_SOCKET", &path.0)
             .env("NULLCODE_LISTEN", listen)
             .stdin(Stdio::null())

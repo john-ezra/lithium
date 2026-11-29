@@ -385,6 +385,7 @@ impl Spawned {
         setting(&mut command);
         let process = command
             .env("NULLCODE_STATE_DIR", path.state())
+            .env("NULLCODE_HOME", path.home())
             .env("NULLCODE_SOCKET", &path.0)
             .env("SHELL", "/bin/sh")
             .env("HOME", &home)
@@ -480,6 +481,7 @@ impl Connection {
             agent: Some("test".to_owned()),
             folder: folder.to_owned(),
             worktree: None,
+            first: None,
             send_id: SendId::new().unwrap(),
         })
     }

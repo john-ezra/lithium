@@ -33,7 +33,7 @@ fn agents() -> Agents {
 async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>) -> Thread {
     let folder = text(folder).to_owned();
     let send_id = SendId::new().unwrap();
-    client.send(ClientMessage::Start { agent: Some("quiet".to_owned()), folder, worktree, send_id }).await;
+    client.send(ClientMessage::Start { agent: Some("quiet".to_owned()), folder, worktree, first: None, send_id }).await;
     loop {
         match client.message().await.expect("the daemon answers") {
             DaemonMessage::Event { .. } => {}

@@ -275,7 +275,7 @@ echo "[{\"url\":\"https://github.com/Owner/Repo/pull/7\",\"state\":\"$state\",\"
         let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
         let store = Store::open(&directory.0).unwrap();
         let daemon = Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap();
-        let thread = daemon.start(SendId::new().unwrap(), None, clone.to_str().unwrap(), None).await.unwrap();
+        let thread = daemon.start(SendId::new().unwrap(), None, clone.to_str().unwrap(), None, None).await.unwrap();
         thread.set_head(Some(Head::Branch("work".to_owned())));
         let kept = || {
             let found = thread.read(|held| held.branch_pull_request.clone()).unwrap();

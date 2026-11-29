@@ -256,8 +256,10 @@ const REMOVES_THREADS: &str = "Those threads are deleted from Null Code. Provide
 const REMOVES: &[&str] =
     &["This removes only the project entry, not the files on disk.", "This action cannot be undone."];
 
-/// What the list says in place of its rows while there is no project, as T3 Code's start does.
+/// What the list says in place of its rows while there is no project, as T3 Code's start does, and where a thread can
+/// be started without one.
 const NO_PROJECT: [&str; 2] = ["What should we work on?", "Add a project to start your first thread."];
+const NO_PROJECT_OR_ALONE: [&str; 2] = ["What should we work on?", "Add a project, or start without one."];
 
 /// The keys while a deletion asks to be confirmed, once the confirming keys act, but for the last, which acts at once;
 /// the same where the confirmation offers the thread's worktree; and where it removes a project.
@@ -371,6 +373,7 @@ const PROJECT_KEYS: &[Named] = &[
 ];
 const NO_PROJECT_KEYS: &[Named] = &[
     Run(Command::AddProject),
+    Run(Command::NewWithoutProject),
     Own("esc", "back"),
     Run(Command::Schedules),
     Run(Command::Writer),
@@ -469,6 +472,8 @@ pub struct Here<'a> {
     pub folder: &'a str,
     pub agent: Option<&'a str>,
     pub project: Option<ProjectAt>,
+    /// Whether a thread without a project can be started now.
+    pub alone: bool,
 }
 
 /// The word for `state`, as the list and a thread's bar both show it, and its color.
@@ -1139,6 +1144,7 @@ impl List {
             Command::Threads => self.behind,
             Command::Archived => true,
             Command::AddProject | Command::Notify | Command::Writer | Command::Schedules => shown,
+            Command::NewWithoutProject => here.alone,
             Command::NewThread => {
                 shown && (thread.is_some() || project || (chosen.is_none() && !here.folder.is_empty()))
             }
@@ -1618,6 +1624,7 @@ impl List {
         let rows = rows(&self.projects, &self.threads, self.archive, &self.open_settled, open);
         let empty = match () {
             () if self.archive && rows.is_empty() => Some(NO_ARCHIVED),
+            () if self.projects.is_empty() && !self.archive && here.alone => Some(NO_PROJECT_OR_ALONE),
             () if self.projects.is_empty() && !self.archive => Some(NO_PROJECT),
             () => None,
         };

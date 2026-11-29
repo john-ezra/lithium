@@ -118,8 +118,9 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                     return Ok(());
                 };
                 let opened = match decode(&line).map_err(|error| unreadable(lines.number, error))? {
-                    ClientMessage::Start { agent, folder, worktree, send_id } => {
-                        starting = Some(Starting::carried_out(daemon, Start { agent, folder, worktree, send_id }));
+                    ClientMessage::Start { agent, folder, worktree, first, send_id } => {
+                        let start = Start { agent, folder, worktree, first, send_id };
+                        starting = Some(Starting::carried_out(daemon, start));
                         continue;
                     }
                     ClientMessage::Open { thread: id } => {
@@ -146,6 +147,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         writer.send(&list).await?;
                         writer.send(&daemon.new_threads()).await?;
                         writer.send(&DaemonMessage::Writer { writer: daemon.writing(), writers: daemon.writers() }).await?;
+                        writer.send(&DaemonMessage::Scratch { folder: daemon.scratch_folder().await }).await?;
                         continue;
                     }
                     ClientMessage::SetWriter { writer: chosen } => {
@@ -273,6 +275,11 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                     ClientMessage::AddProject { folder } => {
                         let daemon = daemon.clone();
                         acting = Some(tokio::spawn(async move { project_answer(daemon.add_project(folder).await) }));
+                        continue;
+                    }
+                    ClientMessage::NoProject => {
+                        let daemon = daemon.clone();
+                        acting = Some(tokio::spawn(async move { project_answer(daemon.no_project().await) }));
                         continue;
                     }
                     ClientMessage::RenameProject { project, title } => {
@@ -569,10 +576,12 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
 }
 
 /// A start as the client asked for it.
+#[derive(Clone)]
 struct Start {
     agent: Option<String>,
     folder: String,
     worktree: Option<NewWorktree>,
+    first: Option<String>,
     send_id: SendId,
 }
 
@@ -586,10 +595,10 @@ impl Starting {
     /// `start` carried out by `daemon`, on its own.
     fn carried_out(daemon: &Arc<Daemon>, start: Start) -> Self {
         let daemon = daemon.clone();
-        let Start { agent, folder, worktree, send_id } = &start;
-        let (agent, folder, worktree, send_id) = (agent.clone(), folder.clone(), worktree.clone(), *send_id);
-        let task =
-            tokio::spawn(async move { daemon.start(send_id, agent.as_deref(), &folder, worktree.as_ref()).await });
+        let Start { agent, folder, worktree, first, send_id } = start.clone();
+        let task = tokio::spawn(async move {
+            daemon.start(send_id, agent.as_deref(), &folder, worktree.as_ref(), first.as_deref()).await
+        });
         Self { start, task }
     }
 }
@@ -938,7 +947,7 @@ mod tests {
         // The follower takes the thread's end, the one thing ready, and waits for room to hand it on.
         tokio::task::yield_now().await;
         let send_id = SendId::new().unwrap();
-        let start = Start { agent: None, folder: "/".to_owned(), worktree: None, send_id };
+        let start = Start { agent: None, folder: "/".to_owned(), worktree: None, first: None, send_id };
         again.send(Unanswered { start: Some(start), back }).unwrap();
         queue.recv().await.unwrap();
         following.await.unwrap();
@@ -966,7 +975,8 @@ mod tests {
             let daemon = Arc::new(Daemon::open(store.clone(), agents, git, terminals).unwrap());
             let folder = directory.0.to_str().unwrap().to_owned();
             let send_id = SendId::new().unwrap();
-            let start = ClientMessage::Start { agent: None, folder: folder.clone(), worktree: None, send_id };
+            let start =
+                ClientMessage::Start { agent: None, folder: folder.clone(), worktree: None, first: None, send_id };
             let (client, served) = tokio::io::duplex(1 << 20);
             let (reader, mut writer) = tokio::io::split(client);
             let mut lines = BufReader::new(reader).lines();
@@ -983,7 +993,7 @@ mod tests {
                     thread.id
                 }
                 // As another client starts it.
-                false => daemon.start(send_id, None, &folder, None).await.unwrap().id(),
+                false => daemon.start(send_id, None, &folder, None, None).await.unwrap().id(),
             };
 
             writer.write_all(&encode(&start)).await.unwrap();
@@ -1063,7 +1073,13 @@ mod tests {
             let terminals = crate::Terminals::with_shell(["/bin/false"]);
             let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), agents, git, terminals).unwrap());
             let folder = directory.0.to_str().unwrap().to_owned();
-            let start = ClientMessage::Start { agent: None, folder, worktree: None, send_id: SendId::new().unwrap() };
+            let start = ClientMessage::Start {
+                agent: None,
+                folder,
+                worktree: None,
+                first: None,
+                send_id: SendId::new().unwrap(),
+            };
             let mut written = [encode(&Hello::current()), encode(&start)].concat();
             if !ended {
                 assert_eq!(written.pop(), Some(b'\n'));

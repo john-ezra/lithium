@@ -230,7 +230,7 @@ esac
         let runs = Git::with_settings("/dev/null").given(&[("PATH", OsStr::new(&path))]);
         let store = Store::open(&directory.0).unwrap();
         let daemon = Arc::new(Daemon::open(store, agents, runs, Terminals::with_shell(["/bin/false"])).unwrap());
-        let thread = daemon.start(SendId::new().unwrap(), None, folder.to_str().unwrap(), None).await.unwrap();
+        let thread = daemon.start(SendId::new().unwrap(), None, folder.to_str().unwrap(), None, None).await.unwrap();
         let caller = Caller { daemon: daemon.clone(), thread: thread.id() };
         let Value::Object(arguments) = json!({"url": URL}) else { unreachable!() };
         let said = (WATCH.call)(caller, arguments).await.map_err(|failure| failure.message).unwrap();

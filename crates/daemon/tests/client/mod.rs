@@ -44,6 +44,11 @@ impl SocketPath {
     pub fn state(&self) -> PathBuf {
         self.0.parent().unwrap().join("state")
     }
+
+    /// Null Code's home for the daemon, beside the socket, so that no test makes or reads the user's own.
+    pub fn home(&self) -> PathBuf {
+        self.0.parent().unwrap().join("nullcode")
+    }
 }
 
 impl Drop for SocketPath {
@@ -120,7 +125,7 @@ impl Run {
 
     fn start_serving(path: &SocketPath, agents: Agents, git: Git, listen: Vec<SocketAddr>) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let store = Store::open(&path.state()).expect("open the state");
+        let store = Store::open_with_home(&path.state(), &path.home()).expect("open the state");
         let socket = {
             let _entered = runtime.enter();
             LocalSocket::bind(&path.0).expect("bind the socket")
@@ -238,6 +243,7 @@ impl Client {
             agent: Some(agent.to_owned()),
             folder: folder.to_owned(),
             worktree: None,
+            first: None,
             send_id: SendId::new().unwrap(),
         })
         .await;
@@ -251,7 +257,7 @@ impl Client {
     }
 
     /// Follows the daemon's list on this connection, returning it as it stands, once the daemon has said what new
-    /// threads start on and who writes, which come with it.
+    /// threads start on, who writes, and where threads without a project are kept, which come with it.
     pub async fn list(&mut self) -> Vec<ThreadSummary> {
         self.send(ClientMessage::List).await;
         let threads = match self.message().await {
@@ -263,8 +269,12 @@ impl Client {
             other => panic!("the daemon did not say what new threads start on: {other:?}"),
         }
         match self.message().await {
-            Some(DaemonMessage::Writer { .. }) => threads,
+            Some(DaemonMessage::Writer { .. }) => {}
             other => panic!("the daemon did not say who writes: {other:?}"),
+        }
+        match self.message().await {
+            Some(DaemonMessage::Scratch { .. }) => threads,
+            other => panic!("the daemon did not say where threads without a project are kept: {other:?}"),
         }
     }
 
