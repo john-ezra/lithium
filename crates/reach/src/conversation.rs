@@ -6,7 +6,7 @@
 
 use crate::terminal::Terminal;
 use lithium_protocol::{
-    Answer, Delivery, Hello, ItemKind, ItemState, TaskStatus, Thread, ThreadId, Writer, decode,
+    Answer, Delivery, Hello, Home, ItemKind, ItemState, TaskStatus, Thread, ThreadId, Writer, decode,
     temporary_path_for_sockets,
 };
 use lithium_reach::shell_stand_in::{EXIT, HEARD, PROMPT};
@@ -216,7 +216,7 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
         .map_err(|error| format!("cannot make the socket's directory: {error}"))?;
     Ok(Places {
         home: canonical(Path::new(&home))?,
-        state: scratch.0.join("state"),
+        lithium: Home::at(scratch.0.join("lithium")),
         socket,
         folder,
         programs: vec![canonical(daemon)?, canonical(interface)?],
@@ -251,7 +251,7 @@ fn converse_with_the_test_agent(
     // The bar names the project of the new thread, and says it is idle after it, once the interface has connected.
     terminal.wait_for(NEW_THREAD, WAIT)?;
     terminal.wait_for("idle", WAIT)?;
-    let file = ThreadFile::new(&places.state, &[]);
+    let file = ThreadFile::new(&places.lithium.userdata(), &[]);
     // The thread starts in a new worktree, on a branch the daemon names, as Enter leaves the branch empty.
     terminal.type_keys(CONTROL_G).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for("worktree on branch", WAIT)?;
@@ -292,7 +292,7 @@ fn converse_with_the_test_agent(
     first.finish(keeps().into_iter().chain(terminal_runs).collect())?;
     let exchange = [Turn { message: MESSAGE, items: vec![said(lithiumd::REPLY)] }];
     file.holds(&exchange)?;
-    let worktree = places.state.join("worktrees/folder").join(BRANCH);
+    let worktree = places.lithium.worktrees().join("folder").join(BRANCH);
     if !worktree.join(README).is_file() {
         return Err(format!("the thread's worktree is not at {}, with the repository's commit", worktree.display()));
     }
@@ -363,7 +363,7 @@ fn converse_with_claude(
         Running::new("lithium, holding turns with Claude: answered, denied, and interrupted", starting, runs);
     terminal.wait_for(NEW_THREAD, WAIT)?;
     terminal.wait_for("idle", WAIT)?;
-    let file = ThreadFile::new(&places.state, &[others]);
+    let file = ThreadFile::new(&places.lithium.userdata(), &[others]);
     for (turn, answer) in [(1, CONTROL_Y), (2, CONTROL_N)] {
         send(&mut terminal, CALL_A_TOOL)?;
         file.wait_until("a request for permission", |thread| answered(thread) == turn - 1 && asks(thread))?;
@@ -533,10 +533,10 @@ impl DaemonRuns {
         });
         made.map_err(|error| format!("cannot write the settings for git: {error}"))?;
         let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
-        let chosen = std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&places.state)
-            .and_then(|()| std::fs::write(places.state.join("writer.json"), serde_json::to_vec(&writer)?));
+        let state = places.lithium.userdata();
+        let chosen = std::fs::create_dir(places.lithium.path())
+            .and_then(|()| std::fs::DirBuilder::new().mode(0o700).create(&state))
+            .and_then(|()| std::fs::write(state.join("writer.json"), serde_json::to_vec(&writer)?));
         chosen.map_err(|error| format!("cannot choose who writes for the daemon: {error}"))?;
         let shell = std::fs::canonicalize(shell).map_err(|error| format!("{}: {error}", shell.display()))?;
         let mut runs = Self { bin, path, git: PathBuf::new(), git_programs: PathBuf::new(), settings, shell };
@@ -921,9 +921,7 @@ fn command(places: &Places, program: &Path, path: Option<&OsStr>) -> Command {
         .env_clear()
         .env("HOME", &places.home)
         .env("TERM", "xterm-256color")
-        .env("LITHIUM_STATE_DIR", &places.state)
-        // Beside the state, so that the daemon neither makes nor asks Git about the user's own.
-        .env("LITHIUM_HOME", places.state.with_file_name("lithium"))
+        .env("LITHIUM_HOME", places.lithium.path())
         .env("LITHIUM_SOCKET", &places.socket);
     if let Some(path) = path.map(OsStr::to_owned).or_else(|| std::env::var_os("PATH")) {
         command.env("PATH", path);

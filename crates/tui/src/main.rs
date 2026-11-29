@@ -44,7 +44,8 @@ use interface::Interface;
 use link::{Link, Outbox};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
-    ClientMessage, ProjectId, ThreadId, ThreadSummary, local_socket_path, log_panics_by_place_only, state_directory,
+    ClientMessage, Home, ProjectId, ThreadId, ThreadSummary, local_socket_path, log_panics_by_place_only,
+    refuse_unread_settings,
 };
 use machine::{Machine, Machines};
 use notify::Notifications;
@@ -81,6 +82,10 @@ fn usage() -> String {
 fn main() -> ExitCode {
     // Set before the interface takes the terminal, whose own hook restores it and then calls this one.
     log_panics_by_place_only("lithium");
+    if let Err(unread) = refuse_unread_settings() {
+        eprintln!("{}", failure(&unread));
+        return ExitCode::FAILURE;
+    }
     let mut args = std::env::args_os().skip(1).peekable();
     if args.next_if(|first| first == "pair").is_some() {
         return pair(args);
@@ -334,7 +339,7 @@ fn show(
         };
         outboxes.insert(machine, outbox);
     }
-    let state = state_directory().ok();
+    let state = Home::of_this_user().ok().map(|home| home.userdata());
     let drafts = state.as_deref().map_or_else(Drafts::none, Drafts::in_state);
     let terminal = Box::new(notify::Terminal);
     let notifications = match &state {

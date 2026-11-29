@@ -26,7 +26,6 @@ impl<'a> Daemon<'a> {
         let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
         std::fs::write(path.state().join("writer.json"), serde_json::to_vec(&writer).unwrap()).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_lithiumd"))
-            .env("LITHIUM_STATE_DIR", path.state())
             .env("LITHIUM_HOME", path.home())
             .env("LITHIUM_SOCKET", &path.0)
             .env("LITHIUM_LISTEN", listen)

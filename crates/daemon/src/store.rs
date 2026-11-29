@@ -1,13 +1,20 @@
-//! The daemon's state on disk, in a directory private to the user:
+//! What the daemon keeps on disk, in Lithium's home, laid out as T3 Code lays out its own:
+//!
+//! ```text
+//! userdata/              the daemon's state, private to the user, and the interface's own files
+//! worktrees/<repository>/<branch>
+//!                        each Git worktree the daemon made for a thread, by its repository's name and its branch's
+//!                        as it was made, each made a folder's own name
+//! scratch/               the folders of the threads without a project, made with the first of them
+//! ```
+//!
+//! The state, in `userdata`:
 //!
 //! ```text
 //! lock                   held by the one daemon using the directory
 //! threads/<id>.jsonl     each thread: a header line, then the changes that made it, one per line, only appended
 //! content/<sha256>       an image or a long output, kept once however many conversations refer to it
 //! last-thread            the highest id a thread has been given, once a thread has been deleted
-//! worktrees/<repository>/<branch>
-//!                        each Git worktree the daemon made for a thread, by its repository's name and its branch's
-//!                        as it was made, each made a folder's own name
 //! machines/              this machine's key and its pairings with others, which the daemon's pairing keeps
 //! projects.json          the projects, the folders the user added, which the daemon's projects keep
 //! accounts.json          the user's accounts with the providers, with the values of their variables and their API
@@ -33,8 +40,8 @@ pub(crate) use journal::{Journal, Unrecorded};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
-    Attachment, ContentHash, DelegatedFrom, ItemId, ProjectId, SendId, Thread, ThreadEvent, ThreadId, Upload, decode,
-    encode,
+    Attachment, ContentHash, DelegatedFrom, Home, ItemId, ProjectId, SendId, Thread, ThreadEvent, ThreadId, Upload,
+    decode, encode,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -58,13 +65,13 @@ pub const VERSION: u32 = 4;
 /// end of a `u64`, so choosing the next id never overflows.
 const MAX_ID: u64 = (1 << 53) - 1;
 
-/// The daemon's state directory, open for use. Clones share it.
+/// The daemon's state, in Lithium's home, open for use. Clones share it.
 #[derive(Clone)]
 pub struct Store(Arc<Inner>);
 
 struct Inner {
+    home: Home,
     threads: PathBuf,
-    worktrees: PathBuf,
     machines: PathBuf,
     projects: PathBuf,
     accounts: PathBuf,
@@ -74,8 +81,6 @@ struct Inner {
     defaults: PathBuf,
     writer: PathBuf,
     schedules: PathBuf,
-    /// Lithium's home, where the threads without a project are kept, for a store given one.
-    home: Option<PathBuf>,
     content: Content,
     next_thread: AtomicU64,
     /// Where the highest id given is written, and the highest written there, held while it is written.
@@ -270,19 +275,14 @@ impl Settling {
 }
 
 impl Store {
-    /// Opens the state in `directory`, creating it if it is missing and making it private to this user either way.
-    /// While the store is open no other may open the same directory; trying is a `WouldBlock` error.
-    pub fn open(directory: &Path) -> io::Result<Self> {
-        Self::opened(directory, None)
-    }
-
-    /// Opens the state in `directory`, as [`Store::open`] does, for a daemon that keeps its threads without a project
-    /// under `home`, Lithium's home, where nothing is made until the first of them is asked for.
-    pub fn open_with_home(directory: &Path, home: &Path) -> io::Result<Self> {
-        Self::opened(directory, Some(home.to_owned()))
-    }
-
-    fn opened(directory: &Path, home: Option<PathBuf>) -> io::Result<Self> {
+    /// Opens the state in Lithium's home `home`, making the home if it is missing, and in it the state directory,
+    /// private to this user whether it is new or not, and the folder for worktrees. The home and that folder are left
+    /// as the user's settings make them, as T3 Code leaves its own. While the store is open no other may open the
+    /// same home; trying is a `WouldBlock` error.
+    pub fn open(home: &Path) -> io::Result<Self> {
+        let home = Home::at(home);
+        let directory = &home.userdata();
+        std::fs::create_dir_all(home.worktrees())?;
         DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
         let lock = OpenOptions::new()
@@ -302,7 +302,6 @@ impl Store {
         let lock = Lock(lock);
         let threads = private_directory(directory, "threads")?;
         let content = private_directory(directory, "content")?;
-        let worktrees = private_directory(directory, "worktrees")?;
         let machines = private_directory(directory, "machines")?;
         let projects = directory.join("projects.json");
         let (accounts, profiles) = (directory.join("accounts.json"), directory.join("accounts"));
@@ -325,8 +324,8 @@ impl Store {
         let next_thread = highest.max(written) + 1;
         let content = Content::open(content)?;
         Ok(Self(Arc::new(Inner {
+            home,
             threads,
-            worktrees,
             machines,
             projects,
             accounts,
@@ -336,7 +335,6 @@ impl Store {
             defaults,
             writer,
             schedules,
-            home,
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -431,14 +429,9 @@ impl Store {
         &self.0.schedules
     }
 
-    /// Lithium's home, if the store was given one, where the daemon keeps the threads without a project.
-    pub(crate) fn home(&self) -> Option<&Path> {
-        self.0.home.as_deref()
-    }
-
-    /// Where the daemon makes the worktrees it makes for threads.
-    pub(crate) fn worktrees(&self) -> &Path {
-        &self.0.worktrees
+    /// Lithium's home, which holds this state, the worktrees the daemon makes, and the threads without a project.
+    pub(crate) fn home(&self) -> &Home {
+        &self.0.home
     }
 
     /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, which began as
@@ -876,21 +869,23 @@ pub(crate) mod tests {
     /// The most a path inside a [`TestDirectory`] may add to its own, so that a socket may be bound at it.
     const LONGEST_INSIDE: usize = 32;
 
-    /// The state directory's name inside a [`TestDirectory`].
-    const STATE: &str = "state";
-
-    /// A test's state directory, `0`, which is left for the store to make, inside a [`TestFolder`] of the test's own,
-    /// so that whatever the test keeps [beside](Self::beside) the state goes with it, and a socket may be bound at
-    /// any path of up to [`LONGEST_INSIDE`] bytes in it.
+    /// A test's home for Lithium, `0`, which is left for the store to make, inside a [`TestFolder`] of the test's
+    /// own, so that whatever the test keeps [beside](Self::beside) the home goes with it, and a socket may be bound
+    /// at any path of up to [`LONGEST_INSIDE`] bytes in it.
     pub(crate) struct TestDirectory(pub PathBuf, TestFolder);
 
     impl TestDirectory {
         pub(crate) fn new() -> Self {
             let own = TestFolder::new("lithiumd-store-test", LONGEST_INSIDE);
-            Self(own.path().join(STATE), own)
+            Self(own.path().join("lithium"), own)
         }
 
-        /// A path named `name` outside the state directory, which goes with the test directory.
+        /// The state directory, in the home.
+        pub(crate) fn state(&self) -> PathBuf {
+            Home::at(&self.0).userdata()
+        }
+
+        /// A path named `name` outside the home, which goes with the test directory.
         pub(crate) fn beside(&self, name: &str) -> PathBuf {
             self.1.path().join(name)
         }
@@ -903,7 +898,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn thread_file(&self, id: u64) -> PathBuf {
-            self.1.path().join(thread_file_inside(id))
+            self.state().join(format!("threads/{id}.jsonl"))
         }
 
         /// The lines of thread `id`'s file after its header.
@@ -911,11 +906,6 @@ pub(crate) mod tests {
             let text = std::fs::read_to_string(self.thread_file(id)).unwrap();
             text.lines().skip(1).map(str::to_owned).collect()
         }
-    }
-
-    /// Where thread `id`'s file is inside a [`TestDirectory`].
-    fn thread_file_inside(id: u64) -> String {
-        format!("{STATE}/threads/{id}.jsonl")
     }
 
     /// The store in `directory`, opened and started as a daemon starts it, every thread file read and none kept.
@@ -1254,7 +1244,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_file_whose_ids_leave_no_room_after_them_is_refused_and_the_rest_load() {
         let directory = TestDirectory::new();
-        std::fs::create_dir_all(directory.0.join("threads")).unwrap();
+        std::fs::create_dir_all(directory.state().join("threads")).unwrap();
         let (changes, thread) = one_exchange();
         let top_item = r#"{"type":"item_started","item":18446744073709551615,"kind":"user_message","text":"Hi"}"#;
         let top_wake = r#"{"type":"woke","item":18446744073709551615,"text":"A task finished."}"#;
@@ -1289,7 +1279,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         for name in ["1.jsonl", "01.jsonl", "+2.jsonl", "3.jsonl.bak", "notes.jsonl", "4.json"] {
-            std::fs::write(directory.0.join("threads").join(name), header(1, VERSION)).unwrap();
+            std::fs::write(directory.state().join("threads").join(name), header(1, VERSION)).unwrap();
         }
 
         let mut loaded = Vec::new();
@@ -1377,14 +1367,14 @@ pub(crate) mod tests {
     #[test]
     fn the_state_directory_is_made_private_to_this_user_whether_new_or_not() {
         let directory = TestDirectory::new();
-        let new = directory.0.join("new");
-        std::fs::create_dir(&directory.0).unwrap();
-        std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let new = Home::at(directory.beside("new")).userdata();
+        std::fs::create_dir_all(directory.state()).unwrap();
+        std::fs::set_permissions(directory.state(), std::fs::Permissions::from_mode(0o755)).unwrap();
 
         drop(Store::open(&directory.0).unwrap());
-        drop(Store::open(&new).unwrap());
+        drop(Store::open(&directory.beside("new")).unwrap());
 
-        for path in [&directory.0, &new] {
+        for path in [&directory.state(), &new] {
             let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "{} is {mode:o}", path.display());
         }
@@ -1396,7 +1386,7 @@ pub(crate) mod tests {
             store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
         let attachment = store.keep(thread.id, "image/png", image.to_vec()).unwrap();
         let Attachment::Stored { sha256, .. } = &attachment else { panic!("the image was not stored: {attachment:?}") };
-        let file = directory.0.join("content").join(sha256.to_string());
+        let file = directory.state().join("content").join(sha256.to_string());
         journal.record(&ThreadEvent::AttachmentAdded { item: ItemId(0), attachment });
         (thread.id, journal, file)
     }
@@ -1457,7 +1447,11 @@ pub(crate) mod tests {
         );
 
         assert_eq!(given, [1, 2, 3]);
-        assert_eq!(std::fs::read_to_string(directory.0.join("last-thread")).unwrap(), "2\n", "more than a number kept");
+        assert_eq!(
+            std::fs::read_to_string(directory.state().join("last-thread")).unwrap(),
+            "2\n",
+            "more than a number kept"
+        );
     }
 
     /// A daemon that stopped after a thread's file was removed, and before its content was, leaves content no thread
@@ -1493,8 +1487,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_start_refused_for_want_of_an_id_takes_none_and_the_state_opens_again() {
         let directory = TestDirectory::new();
-        std::fs::create_dir_all(&directory.0).unwrap();
-        std::fs::write(directory.0.join("last-thread"), format!("{}\n", MAX_ID - 1)).unwrap();
+        std::fs::create_dir_all(directory.state()).unwrap();
+        std::fs::write(directory.state().join("last-thread"), format!("{}\n", MAX_ID - 1)).unwrap();
         let store = Store::open(&directory.0).unwrap();
         let StoredThread { thread, journal, .. } =
             store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
@@ -1505,7 +1499,7 @@ pub(crate) mod tests {
         drop((store, journal));
 
         assert_eq!((thread.id.0, refused), (MAX_ID, [true, true]));
-        assert_eq!(std::fs::read_to_string(directory.0.join("last-thread")).unwrap(), format!("{MAX_ID}\n"));
+        assert_eq!(std::fs::read_to_string(directory.state().join("last-thread")).unwrap(), format!("{MAX_ID}\n"));
         assert!(Store::open(&directory.0).is_ok(), "the state no longer opens");
     }
 
@@ -1515,17 +1509,17 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_damaged_last_thread_is_refused_saying_what_to_do_and_one_left_half_written_is_passed_over() {
         let directory = TestDirectory::new();
-        std::fs::create_dir_all(&directory.0).unwrap();
-        std::fs::write(directory.0.join("last-thread"), b"twelve\n").unwrap();
+        std::fs::create_dir_all(directory.state()).unwrap();
+        std::fs::write(directory.state().join("last-thread"), b"twelve\n").unwrap();
 
         let refused = Store::open(&directory.0).err().map(|error| error.to_string()).unwrap_or_default();
 
         assert!(refused.contains("last-thread"), "the refusal does not name the file: {refused}");
         assert!(refused.contains("put back the highest id"), "the refusal does not say what to do: {refused}");
-        std::fs::write(directory.0.join("last-thread"), b"12\n").unwrap();
-        std::fs::write(directory.0.join("last-thread.incoming"), b"1").unwrap();
+        std::fs::write(directory.state().join("last-thread"), b"12\n").unwrap();
+        std::fs::write(directory.state().join("last-thread.incoming"), b"1").unwrap();
         let store = Store::open(&directory.0).unwrap();
-        assert!(!directory.0.join("last-thread.incoming").exists(), "what was left half written is still there");
+        assert!(!directory.state().join("last-thread.incoming").exists(), "what was left half written is still there");
         assert_eq!(
             store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap().thread.id,
             ThreadId(13)

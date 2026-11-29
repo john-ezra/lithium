@@ -59,8 +59,6 @@ pub use codex::{Codex, CodexAgent};
 pub use daemon::Agents;
 pub use git::Git;
 pub use git::SETTINGS as GIT_SETTINGS;
-pub use lithium_protocol::state_directory;
-pub use scratch::home_directory;
 pub use socket::LocalSocket;
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread};
 pub use terminal::Terminals;

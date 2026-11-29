@@ -37,7 +37,7 @@ fn agents() -> Agents {
 
 /// Where the daemon serving at `path` makes worktrees of the repository named `name`, its links resolved.
 fn worktrees(path: &SocketPath, name: &str) -> PathBuf {
-    std::fs::canonicalize(path.state()).unwrap().join("worktrees").join(name)
+    std::fs::canonicalize(path.home()).unwrap().join("worktrees").join(name)
 }
 
 /// Starts a thread on `where` in `folder` with `worktree`, and returns what the daemon answers, passing over the events
@@ -115,7 +115,7 @@ fn kept(path: &SocketPath) -> (Vec<String>, Vec<String>) {
         names.sort();
         names
     };
-    let worktrees = path.state().join("worktrees");
+    let worktrees = path.home().join("worktrees");
     let made = names(worktrees.clone()).into_iter().flat_map(|repository| {
         names(worktrees.join(&repository)).into_iter().map(move |name| format!("{repository}/{name}"))
     });
@@ -617,10 +617,10 @@ async fn a_thread_whose_worktree_was_deleted_by_hand_says_so_and_sends_the_agent
     assert!(thread.worktree, "the thread forgot the daemon made its worktree");
 }
 
-/// The daemon itself, `lithiumd`, to serve at `path` with its state beside the socket, as [`known`] runs it.
+/// The daemon itself, `lithiumd`, to serve at `path` with its home beside the socket, as [`known`] runs it.
 fn lithiumd(path: &SocketPath) -> Command {
     let mut command = known(env!("CARGO_BIN_EXE_lithiumd"));
-    command.env("LITHIUM_STATE_DIR", path.state()).env("LITHIUM_HOME", path.home()).env("LITHIUM_SOCKET", &path.0);
+    command.env("LITHIUM_HOME", path.home()).env("LITHIUM_SOCKET", &path.0);
     command
 }
 
@@ -980,7 +980,7 @@ async fn a_worktree_gets_a_folder_of_its_own_under_its_repository_whatever_the_n
     let second_long = start_in_worktree(&mut client, &project, Some(&format!("{long}c"))).await;
     let in_broken = start_in_worktree(&mut client, &broken.join("sub\nfolder"), None).await;
 
-    let all = std::fs::canonicalize(path.state()).unwrap().join("worktrees");
+    let all = std::fs::canonicalize(path.home()).unwrap().join("worktrees");
     let short = "a".repeat(64);
     assert_eq!(in_dotted.folder, text(&all.join("repository/lithium-1")));
     assert_eq!(first_long.folder, text(&all.join("project").join(&short)));

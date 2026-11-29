@@ -150,7 +150,7 @@ async fn the_machines_files_are_the_users_alone() {
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
 
     for (daemon, list) in [(&target, files::ALLOWED), (&caller, files::REACHES)] {
-        let directory = daemon.directory.0.join("machines");
+        let directory = daemon.directory.state().join("machines");
         assert_eq!(mode(&directory), 0o700);
         assert_eq!((mode(&directory.join(files::KEY)), mode(&directory.join(list))), (0o600, 0o600));
     }

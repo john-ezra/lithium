@@ -90,7 +90,7 @@ async fn converse(
         Agents::new().register("claude", move |folder, session| Box::new(claude.agent(folder, session)))
     };
     let socket = directory.join("lithiumd.sock");
-    let store = Store::open(&directory.join("state")).map_err(|error| error.to_string())?;
+    let store = Store::open(&directory.join("home")).map_err(|error| error.to_string())?;
     let listening = LocalSocket::bind(&socket).map_err(|error| error.to_string())?;
     let served =
         tokio::spawn(serve(listening, store.clone(), agents, Git::installed(), Terminals::login(), Vec::new()));

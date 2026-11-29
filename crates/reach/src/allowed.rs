@@ -4,15 +4,17 @@
 //!
 //! - a socket they make is of the Unix or the Internet family;
 //! - an address they connect or send to is the daemon's own socket, where it really is;
-//! - a file they open in the user's home directory, where other tools keep theirs, is in the daemon's state
-//!   directory, the thread's folder, the socket's directory, or a program the check runs, both as the path is written
-//!   and where it leads; anything outside the home directory is theirs to open. The `git` the daemon runs is not
+//! - a file they open in the user's home directory, where other tools keep theirs, is in Lithium's home, which holds
+//!   its state, the worktrees it makes, and the folders of the threads without a project, or in the thread's folder,
+//!   the socket's directory, or a program the check runs, both as the path is written and where it leads; anything
+//!   outside the home directory is theirs to open. The `git` the daemon runs is not
 //!   judged by this rule, since Lithium puts no fence around Git;
 //! - nothing the observer refuses for hiding an open or a connection from it, and nothing it cannot see.
 //!
 //! A call none of these judges is allowed.
 
 use crate::reach::{Address, Reach, Reached};
+use lithium_protocol::Home;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -21,8 +23,8 @@ use std::path::{Path, PathBuf};
 pub struct Places {
     /// The user's home directory.
     pub home: PathBuf,
-    /// The daemon's state directory.
-    pub state: PathBuf,
+    /// Lithium's home.
+    pub lithium: Home,
     /// The daemon's socket.
     pub socket: PathBuf,
     /// The folder the thread works in.
@@ -100,8 +102,9 @@ impl Allowed {
     /// Whether `path` is in the home directory and in none of the places there that are Lithium's.
     fn fenced(&self, path: &Path) -> bool {
         let places = &self.places;
-        let own = [&places.state, &places.folder].into_iter().chain(&places.programs);
+        let own = [&places.folder].into_iter().chain(&places.programs);
         path.starts_with(&places.home)
+            && !path.starts_with(places.lithium.path())
             && !under_any(path, own)
             && !places.socket.parent().is_some_and(|directory| path.starts_with(directory))
     }
@@ -119,7 +122,7 @@ mod tests {
     fn allowed() -> Allowed {
         Allowed::new(Places {
             home: "/home/user".into(),
-            state: "/home/user/.local/state/lithium".into(),
+            lithium: Home::at("/home/user/.lithium"),
             socket: "/run/user/1000/lithium/lithiumd.sock".into(),
             folder: "/home/user/Projects/app".into(),
             programs: vec!["/home/user/.local/bin/node".into()],
@@ -140,14 +143,15 @@ mod tests {
         let plain = |path: &str| judged(None, path, path);
 
         for own in [
-            "/home/user/.local/state/lithium/threads/1.jsonl",
+            "/home/user/.lithium/userdata/threads/1.jsonl",
+            "/home/user/.lithium/worktrees/app/lithium-1/src/main.rs",
             "/home/user/Projects/app/src/main.rs",
             "/home/user/.local/bin/node",
             "/etc/hostname",
         ] {
             assert_eq!(plain(own), None, "{own}");
         }
-        for other in ["/home/user/.local/state/lithium-other/x", "/home/user/.config/tool/credentials"] {
+        for other in ["/home/user/.lithium-other/x", "/home/user/.config/tool/credentials"] {
             assert!(plain(other).is_some(), "{other} was allowed");
         }
         let into_home = judged(None, "/home/user/Projects/app/link", "/home/user/.ssh/id_ed25519");

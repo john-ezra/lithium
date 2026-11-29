@@ -506,7 +506,7 @@ impl Git {
             &folder_name(&branch, "worktree"),
         )?;
         let Some(path) = directory.to_str().map(str::to_owned) else {
-            return Err("the daemon's state directory has a name that is not UTF-8".to_owned());
+            return Err("the folder the daemon makes worktrees in has a name that is not UTF-8".to_owned());
         };
         let made = Making { repository: PathBuf::from(&repository), directory, branch, commit };
         let worktree = Worktree { path, branch: made.branch.clone(), repository };

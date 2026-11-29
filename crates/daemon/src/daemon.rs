@@ -509,7 +509,7 @@ impl Daemon {
             remembering: Remembering::open(store.remembered().to_owned()),
             writing: Writing::open(store.writer().to_owned()),
             default_mode: DefaultMode::open(store.defaults().to_owned()),
-            scratch: Scratch::new(store.home().map(Path::to_owned)),
+            scratch: Scratch::new(store.home().clone()),
             store,
             git,
             terminals,
@@ -743,7 +743,8 @@ impl Daemon {
             let started_at = self.git.commit(Path::new(&folder)).await;
             return Ok((folder, Origin { started_at, ..Origin::default() }, None));
         };
-        let made = self.git.make_worktree(Path::new(&folder), branch.as_deref(), self.store.worktrees()).await?;
+        let made =
+            self.git.make_worktree(Path::new(&folder), branch.as_deref(), &self.store.home().worktrees()).await?;
         let (worktree, started_at) = (Some(made.worktree.clone()), Some(made.commit().to_owned()));
         let origin = Origin { worktree, started_at, project: None };
         Ok((made.folder.clone(), origin, Some(made)))
@@ -1661,7 +1662,7 @@ mod tests {
             };
             store.close();
             drop(thread);
-            directory.0.join("content").join(sha256.to_string())
+            directory.state().join("content").join(sha256.to_string())
         };
         let waiting = ThreadEvent::MessageWaiting {
             item: ItemId(0),
@@ -1864,7 +1865,7 @@ mod tests {
         });
         let variables = vec![("ANTHROPIC_API_KEY".to_owned(), secret.to_owned())];
         assert_eq!(*started.lock().unwrap(), [variables.clone(), variables]);
-        let mode = std::fs::metadata(directory.0.join("accounts.json")).unwrap().permissions().mode();
+        let mode = std::fs::metadata(directory.state().join("accounts.json")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
 
@@ -2029,7 +2030,7 @@ mod tests {
         let again = runtime.block_on(daemon.start(send_id, None, &folder, None, None));
 
         // What a daemon that comes back loads, each file a thread of its own.
-        let files = std::fs::read_dir(directory.0.join("threads")).unwrap().count();
+        let files = std::fs::read_dir(directory.state().join("threads")).unwrap().count();
 
         assert!(panicked.is_err_and(|error| error.is_panic()), "the start did not panic");
         assert_eq!(left, 0, "the start that panicked is still under way");
@@ -2082,6 +2083,10 @@ mod tests {
 
         assert_eq!(makings, 2, "a making ran beside another of the same start");
         assert_eq!(second, third, "the starts left were answered with two threads");
-        assert_eq!(std::fs::read_dir(directory.0.join("threads")).unwrap().count(), 1, "one start made more files");
+        assert_eq!(
+            std::fs::read_dir(directory.state().join("threads")).unwrap().count(),
+            1,
+            "one start made more files"
+        );
     }
 }

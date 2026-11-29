@@ -1,7 +1,7 @@
-use lithium_protocol::{local_socket_path, log_panics_by_place_only};
+use lithium_protocol::{Home, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
 use lithiumd::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LocalSocket, Provided, Provider, Store, TOOLS_MODE, Terminals,
-    TestAgent, bridge, claude_writer, codex_writer, home_directory, serve, state_directory,
+    TestAgent, bridge, claude_writer, codex_writer, serve,
 };
 use std::io::Write;
 use std::net::SocketAddr;
@@ -27,18 +27,17 @@ fn main() -> ExitCode {
 #[tokio::main]
 async fn daemon() -> ExitCode {
     log_panics_by_place_only("lithiumd");
-    // Nothing is made in the home until the first thread without a project is asked for.
-    let opened = |directory: &Path| match home_directory() {
-        Some(home) => Store::open_with_home(directory, &home),
-        None => Store::open(directory),
-    };
-    let store = match state_directory().and_then(|directory| Ok((opened(&directory)?, directory))) {
-        Ok((store, directory)) => {
-            eprintln!("lithiumd: keeping state in {}", directory.display());
+    if let Err(unread) = refuse_unread_settings() {
+        eprintln!("lithiumd: {unread}");
+        return ExitCode::FAILURE;
+    }
+    let store = match Home::of_this_user().and_then(|home| Ok((Store::open(home.path())?, home))) {
+        Ok((store, home)) => {
+            eprintln!("lithiumd: keeping everything in {}", home.path().display());
             store
         }
         Err(error) => {
-            eprintln!("lithiumd: cannot open the state directory: {error}");
+            eprintln!("lithiumd: cannot open its home: {error}");
             return ExitCode::FAILURE;
         }
     };

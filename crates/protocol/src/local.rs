@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -48,28 +47,60 @@ pub fn local_socket_path() -> PathBuf {
     }
 }
 
-/// Where this user's Lithium keeps its state on this machine: `$LITHIUM_STATE_DIR` when it is set, else `lithium`
-/// in `$XDG_STATE_HOME`, else `.local/state/lithium` in the home directory, on macOS as on Linux. The daemon keeps its
-/// threads there, and the interface its drafts, so they must agree on it as on the socket.
-pub fn state_directory() -> io::Result<PathBuf> {
-    let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    resolve_state_directory(variable("LITHIUM_STATE_DIR"), variable("XDG_STATE_HOME"), variable("HOME")).ok_or_else(
-        || io::Error::new(io::ErrorKind::NotFound, "neither LITHIUM_STATE_DIR, XDG_STATE_HOME, nor HOME is set"),
-    )
+/// Lithium's home on this machine, which holds everything it keeps, laid out as T3 Code lays out its own: its state in
+/// `userdata`, the worktrees the daemon makes in `worktrees`, and the folders of the threads without a project in
+/// `scratch`. The daemon and the interface must agree on it as on the socket, which is why it lives with the
+/// protocol.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Home(PathBuf);
+
+impl Home {
+    /// This user's: `$LITHIUM_HOME` when it is set, else `.lithium` in the home directory, on macOS as on Linux,
+    /// named from the root either way.
+    pub fn of_this_user() -> io::Result<Self> {
+        let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+        let home = variable("LITHIUM_HOME")
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(variable("HOME")?).join(".lithium")))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "neither LITHIUM_HOME nor HOME is set"))?;
+        Ok(Self(std::path::absolute(home)?))
+    }
+
+    /// The home at `path`.
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self(path.into())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The state directory: where the daemon keeps its threads and the rest of its state, and the interface its own
+    /// files.
+    pub fn userdata(&self) -> PathBuf {
+        self.0.join("userdata")
+    }
+
+    /// Where the daemon makes the worktrees it makes for threads.
+    pub fn worktrees(&self) -> PathBuf {
+        self.0.join("worktrees")
+    }
+
+    /// The scratch folder, where each thread without a project has a folder of its own.
+    pub fn scratch(&self) -> PathBuf {
+        self.0.join("scratch")
+    }
 }
 
-fn resolve_state_directory(
-    chosen: Option<OsString>,
-    state_home: Option<OsString>,
-    home: Option<OsString>,
-) -> Option<PathBuf> {
-    if let Some(chosen) = chosen {
-        return Some(chosen.into());
-    }
-    // The XDG base directory specification has a relative XDG_STATE_HOME ignored.
-    match state_home.map(PathBuf::from).filter(|path| path.is_absolute()) {
-        Some(state_home) => Some(state_home.join("lithium")),
-        None => home.map(|home| PathBuf::from(home).join(".local/state/lithium")),
+/// Why a program of Lithium's must not go on, where `LITHIUM_STATE_DIR` is set. It named the state directory before
+/// everything Lithium keeps went under its home, and is no longer read: a run that sets it to stay off the user's own
+/// state would, were it passed over, be on the user's own home.
+pub fn refuse_unread_settings() -> Result<(), String> {
+    match std::env::var_os("LITHIUM_STATE_DIR").filter(|value| !value.is_empty()) {
+        None => Ok(()),
+        Some(_) => Err("LITHIUM_STATE_DIR is set, and is no longer read. Lithium keeps everything in its home, with \
+                        its state in userdata there: unset it, and set LITHIUM_HOME to keep the home elsewhere."
+            .to_owned()),
     }
 }
 
@@ -101,18 +132,6 @@ impl LocalUser {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_state_directory_is_the_one_chosen_else_under_the_xdg_state_home_else_under_home() {
-        let os = |text: &str| Some(OsString::from(text));
-        let resolve = resolve_state_directory;
-
-        assert_eq!(resolve(os("/chosen"), os("/state"), os("/home/me")), Some(PathBuf::from("/chosen")));
-        assert_eq!(resolve(None, os("/state"), os("/home/me")), Some(PathBuf::from("/state/lithium")));
-        assert_eq!(resolve(None, os("relative"), os("/home/me")), Some(PathBuf::from("/home/me/.local/state/lithium")));
-        assert_eq!(resolve(None, None, os("/home/me")), Some(PathBuf::from("/home/me/.local/state/lithium")));
-        assert_eq!(resolve(None, None, None), None);
-    }
 
     /// A folder of the test's own, removed with what it holds when dropped.
     struct Own(PathBuf);

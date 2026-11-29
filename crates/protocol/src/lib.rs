@@ -180,7 +180,9 @@ pub use linear::{
     Binding, IssueLink, IssueLinkSource, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, Team,
     TeamIssues,
 };
-pub use local::{LONGEST_SOCKET_PATH, LocalUser, local_socket_path, state_directory, temporary_path_for_sockets};
+pub use local::{
+    Home, LONGEST_SOCKET_PATH, LocalUser, local_socket_path, refuse_unread_settings, temporary_path_for_sockets,
+};
 pub use log::log_panics_by_place_only;
 pub use schedule::{
     NewSchedule, RunStatus, SHORTEST_INTERVAL, Schedule, ScheduleAct, ScheduleId, ScheduledTask, ThreadMode,

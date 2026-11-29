@@ -384,7 +384,6 @@ impl Spawned {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lithiumd"));
         setting(&mut command);
         let process = command
-            .env("LITHIUM_STATE_DIR", path.state())
             .env("LITHIUM_HOME", path.home())
             .env("LITHIUM_SOCKET", &path.0)
             .env("SHELL", "/bin/sh")

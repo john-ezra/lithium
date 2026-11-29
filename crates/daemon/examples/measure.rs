@@ -1,6 +1,6 @@
 //! Measures what the daemon's storage writes to disk against what it keeps, so the result can be set beside the 37
 //! bytes written per byte kept measured in T3 Code. Each load is a real daemon serving a real client over its
-//! socket, with its state on disk in a directory of its own under the one given.
+//! socket, with a home on disk of its own under the directory given.
 //!
 //! The clock is Tokio's paused clock, which jumps ahead whenever every task is waiting on it, so a reply streams at
 //! a real agent's pace and the daemon combines appends exactly as it would, while a load of many minutes runs in
@@ -11,7 +11,7 @@
 //! The directory must be on a disk: the kernel counts no writes for a file in memory, such as on tmpfs.
 
 use lithium_protocol::{
-    Attachment, ClientMessage, DaemonMessage, Hello, ItemKind, SendId, Thread, ThreadEvent, decode, encode,
+    Attachment, ClientMessage, DaemonMessage, Hello, Home, ItemKind, SendId, Thread, ThreadEvent, decode, encode,
 };
 use lithiumd::{Agent, Agents, Git, LocalSocket, Start, Store, Terminals, TestAgent, Turn, TurnFuture, serve};
 use std::collections::HashSet;
@@ -114,20 +114,22 @@ impl Measurement {
     }
 }
 
-/// Measures `turns` turns of a thread on the agent registered in `agents` as `agent`.
+/// Measures `turns` turns of a thread on the agent registered in `agents` as `agent`, of a daemon whose home is
+/// `directory`.
 fn measure(directory: &Path, agents: Agents, agent: &str, turns: usize) -> std::io::Result<Measurement> {
     let socket_path = std::env::temp_dir().join(format!("lithium-measure-{}.sock", std::process::id()));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build()?;
     let before = counter::bytes_written()?;
     let store = Store::open(directory)?;
-    // The thread works in its own state directory, which is there now, named as the daemon names a folder.
+    let state = Home::at(directory).userdata();
+    // The thread works in the daemon's own home, which is there now, named as the daemon names a folder.
     let folder = std::fs::canonicalize(directory)?;
     let (thread, lasted) = runtime.block_on(async {
         let started = tokio::time::Instant::now();
         let socket = LocalSocket::bind(&socket_path)?;
         let daemon =
             tokio::spawn(serve(socket, store.clone(), agents, Git::installed(), Terminals::login(), Vec::new()));
-        let writeback = tokio::spawn(write_back(directory.join("threads")));
+        let writeback = tokio::spawn(write_back(state.join("threads")));
         let thread = converse(&socket_path, agent, &folder, turns).await;
         daemon.abort();
         writeback.abort();
@@ -145,8 +147,8 @@ fn measure(directory: &Path, agents: Agents, agent: &str, turns: usize) -> std::
         }
         Ok(total)
     };
-    let (thread_files, _) = size_of(directory.join("threads"))?;
-    let (content_files, content_count) = size_of(directory.join("content"))?;
+    let (thread_files, _) = size_of(state.join("threads"))?;
+    let (content_files, content_count) = size_of(state.join("content"))?;
     let mut text = 0;
     let mut referred = 0;
     let mut distinct = HashSet::new();
@@ -163,7 +165,7 @@ fn measure(directory: &Path, agents: Agents, agent: &str, turns: usize) -> std::
         }
     }
     assert_eq!(distinct.len(), content_count, "not one file for each distinct content");
-    let kept = thread_files + content_files + std::fs::metadata(directory.join("lock"))?.len();
+    let kept = thread_files + content_files + std::fs::metadata(state.join("lock"))?.len();
     Ok(Measurement { lasted, written, thread_files, content_files, content_count, kept, text, referred })
 }
 
@@ -187,7 +189,7 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
     };
     writer.write_all(&encode(&Hello::current())).await?;
     let _: Hello = decode(&next().await?)?;
-    let folder = folder.to_str().ok_or(std::io::Error::other("the state directory's path is not UTF-8"))?;
+    let folder = folder.to_str().ok_or(std::io::Error::other("the home's path is not UTF-8"))?;
     let start = ClientMessage::Start {
         agent: Some(agent.to_owned()),
         folder: folder.to_owned(),

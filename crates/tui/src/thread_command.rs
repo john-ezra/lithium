@@ -356,10 +356,10 @@ mod tests {
     #[test]
     fn a_send_that_waits_prints_the_reply_or_exits_2_on_a_question() {
         let places = TestDirectory::new("thread-command");
-        let (socket, state, folder) = (places.socket("lithiumd.sock"), places.0.join("state"), places.0.join("folder"));
+        let (socket, home, folder) = (places.socket("lithiumd.sock"), places.0.join("home"), places.0.join("folder"));
         std::fs::create_dir_all(&folder).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let store = Store::open(&state).unwrap();
+        let store = Store::open(&home).unwrap();
         let listening = runtime.block_on(async { LocalSocket::bind(&socket) }).unwrap();
         let agents = Agents::new().register("test", |_, _| Box::new(Asks(TestAgent::default())));
         let terminals = Terminals::with_shell(["/bin/false"]);

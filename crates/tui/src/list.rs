@@ -2345,7 +2345,7 @@ mod tests {
 
     /// The worktree "Write the notes" works in, which no other thread does, holding `uncommitted`.
     fn worktree(uncommitted: Option<Uncommitted>) -> Option<Removable> {
-        let folder = "/home/someone/.local/state/lithium/worktrees/project/lithium-1".to_owned();
+        let folder = "/home/someone/.lithium/worktrees/project/lithium-1".to_owned();
         Some(Removable { folder, uncommitted })
     }
 

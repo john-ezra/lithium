@@ -40,7 +40,7 @@ const REPLY_ENDS: &str = "arrives.";
 /// The start of the test agent's reply, which shows once for each reply, whole or cut off.
 const REPLY_STARTS: &str = "Hello from the";
 
-/// A directory of its own for one test, with the daemon's socket, its state, and a folder for its threads.
+/// A directory of its own for one test, with the daemon's socket, its home, and a folder for its threads.
 struct Places {
     directory: TestDirectory,
 }
@@ -56,8 +56,8 @@ impl Places {
         self.directory.socket("lithiumd.sock")
     }
 
-    fn state(&self) -> PathBuf {
-        self.directory.0.join("state")
+    fn home(&self) -> PathBuf {
+        self.directory.0.join("lithium")
     }
 
     /// The terminals the daemon opens, whose shell is `sh` at home here, so that it reads no one's start-up files and
@@ -156,13 +156,13 @@ impl Daemon {
 
     /// A daemon whose test agent is the one `agent` makes.
     fn of(places: &Places, agent: impl Fn() -> Box<dyn Agent> + Send + Sync + 'static) -> Self {
-        Self::on(places, &places.state(), agent)
+        Self::on(places, &places.home(), agent)
     }
 
-    /// A daemon on the store at `state` whose test agent is the one `agent` makes.
-    fn on(places: &Places, state: &Path, agent: impl Fn() -> Box<dyn Agent> + Send + Sync + 'static) -> Self {
+    /// A daemon on the store in the home `home` whose test agent is the one `agent` makes.
+    fn on(places: &Places, home: &Path, agent: impl Fn() -> Box<dyn Agent> + Send + Sync + 'static) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let store = Store::open(state).unwrap();
+        let store = Store::open(home).unwrap();
         let socket = runtime.block_on(async { LocalSocket::bind(&places.socket()) }).unwrap();
         let agents = Agents::new().register("test", move |_, _| agent());
         // Git with no settings of the user's, as the daemon's tests run it.

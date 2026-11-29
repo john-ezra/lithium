@@ -4769,7 +4769,7 @@ mod tests {
             head: Some(Head::Branch("lithium-1".to_owned())),
             worktree: true,
             project: project_of(PROJECT),
-            ..Thread::new(THREAD, "test", "/home/someone/.local/state/lithium/worktrees/project/lithium-1")
+            ..Thread::new(THREAD, "test", "/home/someone/.lithium/worktrees/project/lithium-1")
         };
         let (app, _) = showing(110, 10, made.clone());
         app.proxy().send(list()).unwrap();

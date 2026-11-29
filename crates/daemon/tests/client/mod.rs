@@ -4,7 +4,7 @@
 
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, Hello, ItemId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId,
+    ClientMessage, DaemonMessage, Hello, Home, ItemId, RuntimeMode, Selection, SendId, Thread, ThreadEvent, ThreadId,
     ThreadSummary, decode, encode,
 };
 use lithium_testing::TestFolder;
@@ -40,14 +40,14 @@ impl SocketPath {
         Self(folder.socket(SOCKET), Default::default(), folder)
     }
 
-    /// The daemon's state directory, beside the socket.
-    pub fn state(&self) -> PathBuf {
-        self.0.parent().unwrap().join("state")
-    }
-
     /// Lithium's home for the daemon, beside the socket, so that no test makes or reads the user's own.
     pub fn home(&self) -> PathBuf {
         self.0.parent().unwrap().join("lithium")
+    }
+
+    /// The daemon's state directory, in its home.
+    pub fn state(&self) -> PathBuf {
+        Home::at(self.home()).userdata()
     }
 }
 
@@ -64,7 +64,7 @@ impl Drop for SocketPath {
     }
 }
 
-/// Serves a daemon on `agents` at `path`, keeping its state beside the socket, until `path` is dropped.
+/// Serves a daemon on `agents` at `path`, whose home is beside the socket, until `path` is dropped.
 pub fn start_daemon(path: &SocketPath, agents: Agents) {
     start_daemon_with(path, agents, isolated_git());
 }
@@ -125,7 +125,7 @@ impl Run {
 
     fn start_serving(path: &SocketPath, agents: Agents, git: Git, listen: Vec<SocketAddr>) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let store = Store::open_with_home(&path.state(), &path.home()).expect("open the state");
+        let store = Store::open(&path.home()).expect("open the state");
         let socket = {
             let _entered = runtime.enter();
             LocalSocket::bind(&path.0).expect("bind the socket")

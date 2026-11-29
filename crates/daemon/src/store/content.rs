@@ -247,7 +247,7 @@ pub(super) mod tests {
     }
 
     fn stored_files(directory: &TestDirectory) -> Vec<PathBuf> {
-        let entries = std::fs::read_dir(directory.0.join("content")).unwrap();
+        let entries = std::fs::read_dir(directory.state().join("content")).unwrap();
         entries.map(|entry| entry.unwrap().path()).collect()
     }
 
@@ -279,8 +279,8 @@ pub(super) mod tests {
             preview: None,
         };
         assert_eq!(attachment, expected);
-        assert_eq!(stored_files(&directory), [directory.0.join("content").join(sha256)]);
-        assert_eq!(std::fs::read(directory.0.join("content").join(sha256)).unwrap(), b"abc");
+        assert_eq!(stored_files(&directory), [directory.state().join("content").join(sha256)]);
+        assert_eq!(std::fs::read(directory.state().join("content").join(sha256)).unwrap(), b"abc");
     }
 
     #[test]
@@ -297,7 +297,7 @@ pub(super) mod tests {
         };
         assert_eq!(size, text.len() as u64);
         assert_eq!(preview, "€".repeat(PREVIEW_LIMIT / 3));
-        assert_eq!(std::fs::read_to_string(directory.0.join("content").join(sha256.to_string())).unwrap(), text);
+        assert_eq!(std::fs::read_to_string(directory.state().join("content").join(sha256.to_string())).unwrap(), text);
     }
 
     #[test]
@@ -328,13 +328,13 @@ pub(super) mod tests {
             let (store, thread) = keeping(&directory);
             store.keep(thread, "image/png", b"kept".to_vec()).unwrap()
         };
-        let half = directory.0.join("content").join(format!("{INCOMING}0"));
+        let half = directory.state().join("content").join(format!("{INCOMING}0"));
         std::fs::write(&half, b"half").unwrap();
 
         let (store, thread) = keeping(&directory);
 
         let Attachment::Stored { sha256, .. } = kept else { panic!("not stored") };
-        assert_eq!(stored_files(&directory), [directory.0.join("content").join(sha256.to_string())]);
+        assert_eq!(stored_files(&directory), [directory.state().join("content").join(sha256.to_string())]);
         assert_eq!(store.keep(thread, "image/png", b"kept".to_vec()).unwrap(), kept);
     }
 }

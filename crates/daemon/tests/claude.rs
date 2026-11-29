@@ -1065,9 +1065,9 @@ fn a_daemon_that_is_stopping_keeps_its_state_until_its_adapters_are_gone() {
     running.block_on(partly_replied(&path.0));
     let started = started_by(&launches);
 
-    let (state, group) = (path.state(), started.group);
+    let (home, group) = (path.home(), started.group);
     let while_ending = running.stop_after(async move {
-        let opened = lithiumd::Store::open(&state).map(drop);
+        let opened = lithiumd::Store::open(&home).map(drop);
         claude.stop().await;
         (opened, emptied(group).await)
     });
@@ -1075,7 +1075,7 @@ fn a_daemon_that_is_stopping_keeps_its_state_until_its_adapters_are_gone() {
     let (opened, emptied) = while_ending;
     assert_eq!(opened.err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock), "the state was given up");
     assert!(emptied, "the adapter's group was left with a process in it");
-    assert!(lithiumd::Store::open(&path.state()).is_ok(), "the daemon kept its state once it had stopped");
+    assert!(lithiumd::Store::open(&path.home()).is_ok(), "the daemon kept its state once it had stopped");
 }
 
 /// A file read twice in one turn is one file on disk, however many calls returned it.
