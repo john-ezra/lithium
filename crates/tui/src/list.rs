@@ -1007,6 +1007,7 @@ impl List {
         let thread = self.chosen_thread(app).map(|(_, thread)| thread);
         let project = matches!(self.chosen(app), Some(Spot::Project(_)));
         match command {
+            Command::Threads => "Hide threads",
             Command::Pin if thread.is_some_and(|thread| thread.place.pinned.is_some()) => "Unpin thread",
             Command::Settle if thread.is_some_and(|thread| thread.place.settled.is_some()) => "Un-settle thread",
             Command::Delete if project => "Remove project",

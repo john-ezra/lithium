@@ -257,6 +257,8 @@ pub fn build(
         keys,
         send: Box::new(send),
     }));
+    // The page the screen starts on is the first that back can go to.
+    screen.borrow_mut().moved_to_page();
     if nowhere {
         screen.borrow_mut().show_list(app);
     } else {
@@ -2250,7 +2252,8 @@ impl Screen {
                     self.rewind.show(app, conversation.borrow().thread());
                 }
             }
-            Over::Search => self.draw_over(app),
+            // The palette is shown, and given the keyboard, once it covers the page.
+            Over::Search => {}
             Over::Accounts => {
                 self.accounts_on = self.on;
                 let accounts = self.offered(self.on).map(|offered| offered.accounts.clone()).unwrap_or_default();
@@ -3826,14 +3829,16 @@ impl Screen {
     /// Shows the search in place of the page or of the view that shows there, which escape goes back to. A view stays
     /// as it is under the search, as T3 Code's palette leaves what it covers in place.
     fn show_search(&mut self, app: &App) {
+        // Asked before the palette covers it, since what works depends on what has the keyboard.
         let offered = self.palette_commands(app);
-        self.search.show(self.shown_id().map(|shown| shown.id), offered);
         let focused = app.focused();
         if let Some(over) = self.over.take() {
             self.view_of(over).visible(false);
             self.searched_from = Some((over, focused));
         }
         self.cover(app, Over::Search);
+        self.search.show(self.shown_id().map(|shown| shown.id), offered);
+        self.draw_over(app);
     }
 
     /// The view that shows `over`.

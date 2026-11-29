@@ -100,7 +100,8 @@ pub struct Entry {
     pub place: Place,
     /// Whether the keys line drops it first, where it has no room for every key.
     pub yields: bool,
-    /// Whether the palette lists it, as T3 Code's lists neither itself nor its thread jumps.
+    /// Whether the palette lists it, as T3 Code's lists neither itself, nor its thread jumps, nor the composer's ways
+    /// to send.
     pub listed: bool,
 }
 
@@ -134,11 +135,11 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::NewThread, "chat.new", &["n"], Place::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
     entry(Command::Stop, "thread.stop", &["escape"], Place::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"]),
     entry(Command::Kept, "composer.restoreKept", &["ctrl+r"], Place::Page, "kept", "Put back what was kept", &["kept", "draft", "restore"]),
-    yielding(entry(Command::Queue, "composer.sendAlternate", &["ctrl+enter"], Place::Page, "queue", "Queue message", &["queue", "send later"])),
-    yielding(entry(Command::SendInBackground, "composer.sendBackground", &["ctrl+alt+enter", "ctrl+enter"], Place::Page, "background", "Start in background", &["background", "send", "start"])),
-    yielding(entry(Command::SendAndNew, "composer.sendAndNewThread", &["ctrl+alt+enter"], Place::Page, "send and new", "Send and start new thread", &["send", "new thread"])),
-    yielding(entry(Command::SendNow, "thread.steerQueuedMessage", &["ctrl+shift+enter"], Place::Page, "send now", "Send waiting message now", &["steer", "send now"])),
-    entry(Command::EditQueued, "thread.editQueuedMessage", &["ctrl+q"], Place::Page, "edit", "Edit waiting message", &["edit", "queued"]),
+    unlisted(yielding(entry(Command::Queue, "composer.sendAlternate", &["ctrl+enter"], Place::Page, "queue", "Queue message", &["queue", "send later"]))),
+    unlisted(yielding(entry(Command::SendInBackground, "composer.sendBackground", &["ctrl+alt+enter", "ctrl+enter"], Place::Page, "background", "Start in background", &["background", "send", "start"]))),
+    unlisted(yielding(entry(Command::SendAndNew, "composer.sendAndNewThread", &["ctrl+alt+enter"], Place::Page, "send and new", "Send and start new thread", &["send", "new thread"]))),
+    unlisted(yielding(entry(Command::SendNow, "thread.steerQueuedMessage", &["ctrl+shift+enter"], Place::Page, "send now", "Send waiting message now", &["steer", "send now"]))),
+    unlisted(entry(Command::EditQueued, "thread.editQueuedMessage", &["ctrl+q"], Place::Page, "edit", "Edit waiting message", &["edit", "queued"])),
     yielding(entry(Command::Changes, "diff.toggle", &["ctrl+o"], Place::Page, "changes", "Show changes", &["diff", "changes", "files"])),
     yielding(entry(Command::Rewind, "thread.rewind", &["ctrl+e"], Place::Page, "edit from here", "Edit from here", &["rewind", "revert", "undo"])),
     yielding(entry(Command::Agents, "thread.agents", &["ctrl+a"], Place::Page, "agents", "Show agents", &["agents", "tasks", "delegated"])),
