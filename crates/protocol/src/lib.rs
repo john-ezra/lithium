@@ -103,7 +103,9 @@
 //! has, under a title of the user's. Every thread belongs to one, [`Thread::project`], the project of the folder it
 //! was started in, or, for one an agent delegated a task to, its parent's. A thread needs no project of the user's:
 //! one started without works in a folder of its own that the daemon makes for it, and belongs to a project the daemon
-//! makes for all such threads, as [`ClientMessage::NoProject`] says. A [`ClientMessage::AddProject`] adds a
+//! makes for all such threads, as [`ClientMessage::NoProject`] says, until a
+//! [`ClientMessage::ProjectFromThread`] makes that folder a project, which the thread then belongs to, told as a
+//! [`ThreadEvent::ProjectChanged`]. A [`ClientMessage::AddProject`] adds a
 //! folder as a project, or finds the project that has it, and a [`ClientMessage::RenameProject`] and a
 //! [`ClientMessage::RemoveProject`] rename and remove one, and a [`ClientMessage::SetProjectDefaults`] sets what its
 //! new threads start on; removing a project deletes its threads, as
@@ -432,6 +434,13 @@ pub enum ClientMessage {
     /// folder, the first time it is asked for. The daemon answers with [`DaemonMessage::Project`], or with
     /// [`DaemonMessage::Refused`] where it offers no such threads.
     NoProject,
+    /// Turns `thread`, one without a project, into a project where it stands, as T3 Code's Turn into project does: a
+    /// project titled with the thread's title, whose folder is the thread's own, or the project that has that folder
+    /// already, to which the thread moves, and with it every other thread without a project that works in that
+    /// folder, archived or not, each as a [`ThreadEvent::ProjectChanged`]. Nothing on disk moves, and Git is not set
+    /// up. It is refused for any other thread, and while any of those threads has a turn running or a message
+    /// waiting. The daemon answers with [`DaemonMessage::Project`], or with [`DaemonMessage::Refused`].
+    ProjectFromThread { thread: ThreadId },
     /// Asks `ask` of the daemon's connection to Linear, which the daemon answers with a [`DaemonMessage::Linear`]
     /// naming `request`, which may come after the answers to what was sent after it. Only this, and an agent's own
     /// call of the daemon's tools for issues, has the daemon reach Linear.
@@ -661,8 +670,8 @@ pub enum DaemonMessage {
     ProjectUnlisted {
         project: ProjectId,
     },
-    /// The project a [`ClientMessage::AddProject`], a [`ClientMessage::RenameProject`], or a
-    /// [`ClientMessage::NoProject`] asked for, as it stands.
+    /// The project a [`ClientMessage::AddProject`], a [`ClientMessage::RenameProject`], a
+    /// [`ClientMessage::NoProject`], or a [`ClientMessage::ProjectFromThread`] asked for, as it stands.
     Project {
         project: Project,
     },
@@ -1243,6 +1252,10 @@ pub enum ThreadEvent {
         at: u64,
     },
     Unarchived,
+    /// The thread was moved to the project `project`, which [`Thread::project`] gives from then on.
+    ProjectChanged {
+        project: ProjectId,
+    },
     /// The pull request `link` names was linked to the thread.
     PullRequestLinked {
         link: PullRequestLink,
@@ -1369,7 +1382,8 @@ pub struct Thread {
     /// The name the daemon knows the thread's agent by, which a [`ClientMessage::Start`] gave.
     pub agent: String,
     /// The project the thread belongs to: the project of the folder it was started in, which a worktree the daemon
-    /// made for it was made from, or, for a thread an agent delegated a task to, its parent's.
+    /// made for it was made from, or, for a thread an agent delegated a task to, its parent's, until it is moved to
+    /// another, as [`ThreadEvent::ProjectChanged`] says.
     pub project: ProjectId,
     /// The absolute path, on the daemon's machine, of the folder the agent works in.
     pub folder: String,
@@ -2205,6 +2219,7 @@ impl Thread {
             ThreadEvent::Unsettled => self.place.settled = None,
             ThreadEvent::Archived { at } => self.place.archived = Some(*at),
             ThreadEvent::Unarchived => self.place.archived = None,
+            ThreadEvent::ProjectChanged { project } => self.project = *project,
             ThreadEvent::PullRequestLinked { link } => {
                 if !self.pull_requests.iter().any(|held| held.names(&link.host, &link.repository, link.number)) {
                     self.pull_requests.push(link.clone());

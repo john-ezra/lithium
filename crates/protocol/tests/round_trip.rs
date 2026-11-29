@@ -474,6 +474,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Listed { thread: summaries[2].clone() });
     round_trip(&ClientMessage::AddProject { folder: "~/work".to_owned() });
     round_trip(&ClientMessage::NoProject);
+    round_trip(&ClientMessage::ProjectFromThread { thread: ThreadId(1) });
     round_trip(&DaemonMessage::Scratch { folder: Some("/home/someone/.lithium/scratch".to_owned()) });
     round_trip(&DaemonMessage::Scratch { folder: None });
     round_trip(&ClientMessage::RenameProject { project: project.id, title: text.clone() });
@@ -555,6 +556,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Unsettled,
         ThreadEvent::Archived { at: 2 },
         ThreadEvent::Unarchived,
+        ThreadEvent::ProjectChanged { project: ProjectId(2) },
         ThreadEvent::Woke { item, text: text.clone() },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone() },
         ThreadEvent::TextAppended { item, text: text.clone() },

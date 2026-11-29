@@ -11,7 +11,7 @@ pub(crate) use acts::{Asked, act, add, check, future_once};
 pub(crate) use run::{Trigger, keep, run};
 
 use crate::store::replace;
-use lithium_protocol::{RunStatus, ScheduleId, ScheduledTask, SendId, ThreadId};
+use lithium_protocol::{ProjectId, RunStatus, ScheduleId, ScheduledTask, SendId, ThreadId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io;
@@ -216,6 +216,22 @@ impl Schedules {
         if let Err(error) = forgotten {
             eprintln!("lithiumd: the scheduled tasks of a deleted thread cannot be removed: {error}");
         }
+    }
+
+    /// Has every task bound to one of `threads` start its threads in `project`, to which those threads moved, as T3
+    /// Code moves a thread's tasks with it. The error says, for the user, why the file could not keep it.
+    pub(crate) fn move_threads(&self, threads: &[ThreadId], project: ProjectId) -> Result<(), String> {
+        let moves =
+            |task: &ScheduledTask| task.project != project && task.thread.is_some_and(|of| threads.contains(&of));
+        if !self.lock().tasks.iter().any(|kept| moves(&kept.task)) {
+            return Ok(());
+        }
+        self.change(|held| {
+            for kept in held.tasks.iter_mut().filter(|kept| moves(&kept.task)) {
+                kept.task.project = project;
+            }
+            Ok(())
+        })
     }
 
     /// Holds the task `id` as running, unless it is already.

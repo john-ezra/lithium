@@ -296,6 +296,18 @@ impl Thread {
         state.turn.is_none() && state.thread.waiting.is_empty()
     }
 
+    /// Whether the thread has work it has yet to end, as T3 Code counts it: a turn runs, or a message waits for one.
+    pub(crate) fn working(&self) -> bool {
+        Record::working_locked(&self.record.lock())
+    }
+
+    /// Moves the thread to the project `project`, once the thread's file holds the move, which the list and the
+    /// thread's clients are then told; one of that project already is left as it is. The error says, for the user,
+    /// why it was not moved, as a thread that [works](Self::working) is not, which T3 Code moves none of.
+    pub(crate) fn move_to(&self, project: ProjectId) -> Result<(), String> {
+        self.record.move_to(project)
+    }
+
     /// The pull requests linked to the thread, in the order they were linked.
     pub(crate) fn pull_requests(&self) -> Vec<PullRequestLink> {
         self.record.lock().thread.pull_requests.clone()
@@ -1643,6 +1655,31 @@ impl Record {
         }
     }
 
+    /// Whether the thread, held as `state`, works, as [`Thread::working`] says.
+    fn working_locked(state: &State) -> bool {
+        // A message's turn runs from when the message is to be handed to the agent, before the thread says it does.
+        state.turn.is_some() || state.thread.running_turn.is_some() || !state.thread.waiting.is_empty()
+    }
+
+    /// Moves the thread to the project `project`, as [`Thread::move_to`] says.
+    fn move_to(&self, project: ProjectId) -> Result<(), String> {
+        let state = &mut self.lock();
+        if state.thread.project == project {
+            return Ok(());
+        }
+        if Self::working_locked(state) {
+            return Err("it still has work in progress. Finish or stop it first.".to_owned());
+        }
+        let event = ThreadEvent::ProjectChanged { project };
+        match state.journal.record_whole(&event) {
+            Ok(()) => {}
+            Err(Unrecorded::Closed) => return Err("the daemon is stopping".to_owned()),
+            Err(Unrecorded::Failed(why)) => return Err(why),
+        }
+        Self::tell_locked(state, event);
+        Ok(())
+    }
+
     /// Changes how the thread is kept, at `now`, as [`Thread::organize`] says, refusing what T3 Code refuses, in its
     /// words.
     fn organize(&self, change: Organize, now: u64) -> Result<(), String> {
@@ -1892,6 +1929,7 @@ impl Record {
         // without building one.
         let summary = &state.summary;
         if state.thread.state() != summary.state
+            || state.thread.project != summary.project
             || state.thread.title() != summary.title
             || state.thread.head != summary.head
             || state.thread.unseen() != summary.unseen

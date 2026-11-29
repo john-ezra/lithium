@@ -2025,6 +2025,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Unsettled
         | ThreadEvent::Archived { .. }
         | ThreadEvent::Unarchived
+        | ThreadEvent::ProjectChanged { .. }
         | ThreadEvent::Woke { .. }
         | ThreadEvent::TurnCompleted
         | ThreadEvent::ItemStarted { .. }

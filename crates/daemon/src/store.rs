@@ -148,7 +148,7 @@ pub(crate) struct Origin {
     /// The commit the thread's folder was at when the thread started, if Git could say, which what has changed in
     /// the folder is told from.
     pub started_at: Option<String>,
-    /// The project the thread belongs to, which a thread kept before projects were does not record.
+    /// The project the thread started in, which a thread kept before projects were does not record.
     pub project: Option<ProjectId>,
 }
 

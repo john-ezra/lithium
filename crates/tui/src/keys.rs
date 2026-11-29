@@ -64,6 +64,8 @@ pub enum Command {
     Settle,
     Archive,
     Unread,
+    /// Turns a thread without a project into a project where it stands, as T3 Code's Turn into project does.
+    TurnIntoProject,
     Unarchive,
     Delete,
     Defaults,
@@ -195,6 +197,7 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::Defaults, "project.defaults", &["s"], Place::List, "defaults", "Set new thread defaults", &["defaults", "project settings"]),
     entry(Command::Archive, "thread.archive", &["e"], Place::List, "archive", "Archive thread", &["archive"]),
     entry(Command::Unread, "thread.markUnread", &["u"], Place::List, "mark unread", "Mark unread", &["unread"]),
+    entry(Command::TurnIntoProject, "thread.turnIntoProject", &["m"], Place::List, "turn into project", "Turn into project", &["project", "turn into project", "promote", "no project"]),
     entry(Command::Unarchive, "thread.unarchive", &["u"], Place::List, "unarchive", "Unarchive thread", &["unarchive", "restore"]),
     from_page(entry(Command::AddProject, "project.add", &["a"], Place::List, "add project", "Add project", &["add project", "folder", "directory", "browse"])),
     entry(Command::Notify, "notifications.cycle", &["b"], Place::List, "notify", "Change thread notifications", &["notifications", "notify", "sound"]),

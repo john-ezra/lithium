@@ -87,6 +87,8 @@ pub enum Chosen {
     Writer,
     /// The thread to have titled again by the user's provider.
     Retitle(ThreadAt),
+    /// The thread without a project to turn into a project where it stands, and its title now.
+    TurnIntoProject(ThreadAt, String),
 }
 
 /// A row the cursor may be on: a project's, or a thread's.
@@ -151,6 +153,9 @@ pub struct List {
     pub named: KeysLine,
     projects: HashMap<ProjectAt, Project>,
     threads: HashMap<ThreadAt, ThreadSummary>,
+    /// The scratch folder of each machine whose daemon offers threads without a project, whose project is the one
+    /// that has it, as T3 Code knows its own.
+    scratch: HashMap<Machine, String>,
     /// The machines whose daemons have listed their threads on the connection the link to each is on. A number held
     /// from an earlier connection may name another conversation on a daemon that came back on other state, so none
     /// is deleted by it.
@@ -408,6 +413,7 @@ const THREAD_KEYS: &[Named] = &[
     Run(Command::Settle),
     Run(Command::Archive),
     Run(Command::Unread),
+    Run(Command::TurnIntoProject),
     Run(Command::AddProject),
     Run(Command::Notify),
     Run(Command::Archived),
@@ -575,6 +581,7 @@ impl List {
             keys,
             projects: HashMap::new(),
             threads: HashMap::new(),
+            scratch: HashMap::new(),
             listed: HashSet::new(),
             cursor: None,
             behind: false,
@@ -979,6 +986,26 @@ impl List {
         };
     }
 
+    /// Takes it that `machine`'s daemon keeps its threads without a project in `folder`, or offers none.
+    pub fn scratch(&mut self, machine: Machine, folder: Option<String>) {
+        match folder {
+            Some(folder) => self.scratch.insert(machine, folder),
+            None => self.scratch.remove(&machine),
+        };
+    }
+
+    /// Whether `thread` is one without a project: its project has its daemon's scratch folder.
+    fn alone(&self, thread: ThreadAt) -> bool {
+        let project =
+            self.threads.get(&thread).and_then(|held| self.projects.get(&At::new(thread.machine, held.project)));
+        project.is_some_and(|project| self.scratch.get(&thread.machine) == Some(&project.folder))
+    }
+
+    /// Says that the daemon turned the thread titled `title` into a project, in T3 Code's words.
+    pub fn turned(&mut self, app: &App, title: &str) {
+        self.say(format!("Project created: {}", one_line(app, title)));
+    }
+
     /// Asks again for the folder to add, with `folder` typed, as the daemon would not add it.
     pub fn add_again(&mut self, machine: Machine, folder: &str) {
         self.ask(Asking::Folder(machine), folder);
@@ -1155,6 +1182,10 @@ impl List {
             Command::Defaults => shown && project,
             // As T3 Code offers to archive, or to mark unread, only a thread that does not run.
             Command::Archive | Command::Unread => shown && thread.is_some_and(|thread| !runs(thread.state)),
+            // As T3 Code offers it only for a thread without a project, and not while that thread runs.
+            Command::TurnIntoProject => {
+                shown && self.chosen_thread(app).is_some_and(|(at, thread)| self.alone(at) && !runs(thread.state))
+            }
             Command::Unarchive => self.archive && thread.is_some(),
             Command::Delete => thread.is_some() || (shown && project),
             Command::Jump(row) => self.nth_thread(row, self.here).is_some(),
@@ -1232,6 +1263,9 @@ impl List {
             }
             (Command::Retitle, Some(Spot::Thread(id))) => Some(Chosen::Retitle(id)),
             (Command::Unread, Some(Spot::Thread(id))) => Some(Chosen::MarkUnread(id)),
+            (Command::TurnIntoProject, Some(Spot::Thread(id))) => {
+                Some(Chosen::TurnIntoProject(id, self.threads.get(&id)?.title.clone()))
+            }
             (Command::Pin, Some(Spot::Thread(thread))) => {
                 let change =
                     if self.threads.get(&thread)?.place.pinned.is_some() { Organize::Unpin } else { Organize::Pin };

@@ -734,6 +734,9 @@ enum Opening {
     RemoveProject(ProjectId),
     /// A thread the user organized, as `change` asked, which the daemon answers by [`DaemonMessage::Organized`].
     Organize(ThreadId, Organize),
+    /// A thread without a project the user turned into a project, by its title as it was then, which the daemon
+    /// answers by [`DaemonMessage::Project`].
+    ProjectFromThread(String),
     /// A change to the accounts, which the daemon answers by [`DaemonMessage::AccountChanged`].
     ChangeAccount,
 }
@@ -1215,6 +1218,7 @@ impl Screen {
             }
             DaemonMessage::Scratch { folder } => {
                 self.offered.entry(machine).or_default().scratch.clone_from(folder);
+                self.list.scratch(machine, folder.clone());
                 self.list_changed(app);
             }
             DaemonMessage::ProjectListed { project } => {
@@ -3409,6 +3413,13 @@ impl Screen {
                     self.list.tell(format!("Not {done}, as the daemon could not be reached."));
                 }
             }
+            Some(Chosen::TurnIntoProject(thread, title)) => {
+                if (self.send)(thread.machine, ClientMessage::ProjectFromThread { thread: thread.id }) {
+                    self.opening(thread.machine).push_back(Opening::ProjectFromThread(title));
+                } else {
+                    self.list.tell("Not turned into a project, as the daemon could not be reached.".to_owned());
+                }
+            }
             Some(Chosen::Writer) => self.cover(app, Over::Writer),
             Some(Chosen::Retitle(thread)) => {
                 if !(self.send)(thread.machine, ClientMessage::RegenerateTitle { thread: thread.id }) {
@@ -3645,6 +3656,7 @@ impl Screen {
                 self.show_page(app, machine, Shown::New(new));
                 self.list.choose_project(id);
             }
+            Some(Opening::ProjectFromThread(title)) => self.list.turned(app, &title),
             _ => {}
         }
         self.list_changed(app);
@@ -3704,6 +3716,9 @@ impl Screen {
             }
             Opening::RenameProject => {
                 self.list.tell(format!("Cannot rename it: {}", shown_reason(app, reason)));
+            }
+            Opening::ProjectFromThread(_) => {
+                self.list.tell(format!("Could not turn thread into a project: {}", shown_reason(app, reason)));
             }
             Opening::SetDefaults => {
                 self.list.tell(format!("Cannot set its defaults: {}", shown_reason(app, reason)));
@@ -4166,6 +4181,7 @@ impl Screen {
             | Opening::AddProject(_)
             | Opening::NoProject
             | Opening::RenameProject
+            | Opening::ProjectFromThread(_)
             | Opening::SetDefaults = asked
             {
                 self.refused(app, machine, asked, DROPPED);

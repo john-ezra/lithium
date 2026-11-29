@@ -282,6 +282,13 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         acting = Some(tokio::spawn(async move { project_answer(daemon.no_project().await) }));
                         continue;
                     }
+                    ClientMessage::ProjectFromThread { thread } => {
+                        let daemon = daemon.clone();
+                        acting = Some(tokio::spawn(async move {
+                            project_answer(daemon.project_from_thread(thread).await)
+                        }));
+                        continue;
+                    }
                     ClientMessage::RenameProject { project, title } => {
                         let daemon = daemon.clone();
                         acting = Some(tokio::spawn(async move {

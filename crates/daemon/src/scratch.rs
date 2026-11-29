@@ -57,6 +57,13 @@ impl Scratch {
     }
 }
 
+/// Whether `folder` is a thread's own in the scratch folder `scratch`: the folder above it is that one, with every
+/// link of both resolved where it can be, as T3 Code tells it.
+pub(crate) fn holds(scratch: &str, folder: &str) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    Path::new(folder).parent().is_some_and(|above| real(above) == real(Path::new(scratch)))
+}
+
 /// `path`, absolute, with every link resolved in as much of it as is there, the rest as written.
 fn resolved(path: &Path) -> PathBuf {
     let there = path.ancestors().find_map(|above| Some((std::fs::canonicalize(above).ok()?, above)));

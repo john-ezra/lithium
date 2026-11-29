@@ -813,6 +813,63 @@ impl Daemon {
         self.scratch.folder(&self.git).await.ok()
     }
 
+    /// Turns the thread `id`, one without a project, into a project where it stands, as
+    /// [`ClientMessage::ProjectFromThread`] says and T3 Code's Turn into project does, refusing what it refuses, in
+    /// its words: the project is titled with the thread's title, or by its folder's name where it has none yet, and
+    /// has the thread's own folder, and the thread moves to it with every other thread without a project that works
+    /// in that folder, and the scheduled tasks bound to them. A thread whose project has that folder already is one
+    /// an earlier turning left partly moved, which this ends. The error says, for the user, why it was not done, and
+    /// the threads moved until then stay moved.
+    ///
+    /// [`ClientMessage::ProjectFromThread`]: lithium_protocol::ClientMessage::ProjectFromThread
+    pub(crate) async fn project_from_thread(&self, id: ThreadId) -> Result<Project, String> {
+        let stands = |thread: &Thread| {
+            let held = thread.hold_summary()?;
+            let summary = held.summary();
+            Some((summary.project, summary.folder.clone(), summary.title.clone()))
+        };
+        let thread = self.thread(id).ok_or("Thread not found.")?;
+        let (project, folder, title) = stands(&thread).ok_or("Thread not found.")?;
+        let scratch = self.scratch.folder(&self.git).await.ok();
+        let alone = |project: ProjectId| {
+            let held = self.projects.get(project).map(|project| project.folder);
+            held.is_some() && held == scratch
+        };
+        let own = scratch.as_deref().is_some_and(|scratch| scratch::holds(scratch, &folder));
+        let rooted = self.projects.get(project).is_some_and(|project| project.folder == folder);
+        if !own || !(alone(project) || rooted) {
+            return Err("Only a No project thread with its own folder can become a project.".to_owned());
+        }
+        let served: Vec<(ThreadId, Arc<Thread>)> =
+            self.lock().iter().map(|(id, served)| (*id, served.thread.clone())).collect();
+        let works_there = |(other, thread): (ThreadId, Arc<Thread>)| {
+            let (project, theirs, title) = stands(&thread)?;
+            (theirs == folder && alone(project)).then_some((other, thread, title))
+        };
+        let mut moving: Vec<(ThreadId, Arc<Thread>, String)> = served.into_iter().filter_map(works_there).collect();
+        // The thread asked of first, as T3 Code names the first that works.
+        moving.sort_unstable_by_key(|(other, ..)| (*other != id, other.0));
+        if let Some((_, _, title)) = moving.iter().find(|(_, other, _)| other.working()) {
+            return Err(format!("\"{title}\" is still working. Finish or stop it first."));
+        }
+        let projects = self.projects.clone();
+        let made = tokio::task::spawn_blocking(move || match title.is_empty() {
+            true => projects.of_folders([folder.as_str()]).map(|mut found| found.remove(0)),
+            false => projects.of_folder_titled(&folder, &title),
+        });
+        let Ok(Ok(project)) = made.await else { return Err("Could not create the project.".to_owned()) };
+        let threads: Vec<ThreadId> = moving.iter().map(|(id, ..)| *id).collect();
+        if self.schedules.move_threads(&threads, project.id).is_err() {
+            return Err("Could not move the thread's scheduled tasks.".to_owned());
+        }
+        for (_, other, title) in &moving {
+            if other.move_to(project.id).is_err() {
+                return Err(format!("Could not move \"{title}\". Try again."));
+            }
+        }
+        Ok(project)
+    }
+
     /// Renames the project `id` to `title`. The error says, for the user, why not.
     pub(crate) async fn rename_project(&self, id: ProjectId, title: String) -> Result<Project, String> {
         let projects = self.projects.clone();
@@ -1383,13 +1440,14 @@ async fn tell_commands(
 }
 
 /// Gives each of `stored`, the threads loaded as the daemon starts, in increasing order of id, its project: the one its
-/// file records, while there is one, and else, for a thread kept before projects were, its parent's, for a thread an
+/// file records, which is the one it was last moved to, if it was moved, and else the one it started in, while there
+/// is one, and else, for a thread kept before projects were, its parent's, for a thread an
 /// agent delegated a task to, or the project of its folder, as [`home_of`] says, which is made if none has it. The
 /// error says why a project made for one could not be kept.
 fn place_in_projects(projects: &Projects, stored: &mut [StoredThread], git: &Git) -> io::Result<()> {
     let mut placed = HashMap::new();
     for thread in stored {
-        let recorded = thread.origin.project.filter(|project| projects.get(*project).is_some());
+        let recorded = Some(thread.thread.project).filter(|project| projects.get(*project).is_some());
         // A parent has a lower id than its child, so it is placed first.
         let parent = || thread.thread.delegated_from.as_ref().and_then(|from| placed.get(&from.thread)).copied();
         let project = match recorded.or_else(parent) {
@@ -1792,6 +1850,70 @@ mod tests {
         let home = Some(format!("{repository}/sub"));
         let submodule = Some(format!("{outer}/libs/library"));
         assert_eq!(first, [(1, Some(plain)), (2, home.clone()), (3, home), (4, submodule)]);
+        assert_eq!(again, first, "the daemon started again placed the threads otherwise");
+    }
+
+    /// A thread without a project turned into a project belongs, with the thread its agent delegated a task to, which
+    /// works in its folder, to the project of that folder, titled as it is, and so both do once the daemon has started
+    /// again; a thread without a project that works in another folder stays where it was.
+    #[test]
+    fn a_thread_turned_into_a_project_takes_those_in_its_folder_and_no_other_and_keeps_them_over_a_restart() {
+        let directory = TestDirectory::new();
+        // Each thread's title and its project's title and folder, by the thread's id.
+        let placed = |daemon: &Daemon| {
+            let (threads, _, projects) = daemon.list();
+            let of = |thread: &ThreadSummary| {
+                let project = projects.iter().find(|project| project.id == thread.project).unwrap();
+                (thread.id, (project.title.clone(), project.folder.clone()))
+            };
+            threads.iter().map(of).collect::<HashMap<_, _>>()
+        };
+        let (turned, child, other, folder, scratch, first) = {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _entered = runtime.enter();
+            let (daemon, _store, _) = testing(&directory, || Box::new(TestAgent::new(Duration::ZERO)));
+            let scratch = runtime.block_on(daemon.no_project()).unwrap().folder;
+            let alone = |text: &str| {
+                let start = SendId::new().unwrap();
+                let thread = runtime.block_on(daemon.start(start, None, &scratch, None, Some(text))).unwrap();
+                thread.send(Sent::typed(text.to_owned())).unwrap();
+                thread
+            };
+            let (turned, other) = (alone("Sort the photos"), alone("Count the words"));
+            let asked = crate::delegation::Asked {
+                task: "Check the dates".to_owned(),
+                title: None,
+                worktree: false,
+                role: None,
+                agent: None,
+                model: None,
+                mode: None,
+                plan: None,
+                request: None,
+            };
+            let Ok(task) = runtime.block_on(crate::delegation::delegate(&daemon, turned.id(), asked)) else {
+                panic!("the task was not delegated")
+            };
+            let child = daemon.thread(task.child).unwrap();
+            let told = || turned.task(task.id).is_some_and(|task| task.delivered.is_some());
+            until("the end of every turn", &|| {
+                told() && ![&turned, &child, &other].iter().any(|thread| thread.working())
+            });
+
+            let project = runtime.block_on(daemon.project_from_thread(turned.id())).unwrap();
+
+            assert_eq!((project.title.as_str(), &project.folder), ("Sort the photos", &turned.folder()));
+            (turned.id(), child.id(), other.id(), turned.folder(), scratch, placed(&daemon))
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (daemon, _store, _) = testing(&directory, || Box::new(TestAgent::new(Duration::ZERO)));
+        let again = placed(&daemon);
+
+        let project = ("Sort the photos".to_owned(), folder);
+        assert_eq!(first[&turned], project);
+        assert_eq!(first[&child], project, "the thread working in the folder was left behind");
+        assert_eq!(first[&other].1, scratch, "a thread working in another folder was moved");
         assert_eq!(again, first, "the daemon started again placed the threads otherwise");
     }
 
