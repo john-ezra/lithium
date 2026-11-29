@@ -4096,7 +4096,10 @@ impl Screen {
     /// view over the page, and the list while it asks something, run only those their keys line names and those that
     /// work anywhere.
     fn keys_here(&self, app: &App) -> KeysFrom {
+        // Find takes every key but those of the commands that come before it.
+        let finding = self.over.is_none() && self.find.is_open();
         let (heading, hints) = match self.over {
+            None if finding => ("Here, on the page", self.named.all()),
             None => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),
             Some(Over::List) => ("Here, in the threads list", self.list.named.all()),
             Some(Over::Changes) => ("Here, in the changes", self.changes.named.all()),
@@ -4113,11 +4116,9 @@ impl Screen {
         };
         let place = self.place();
         let in_view = self.over.is_some_and(|over| over != Over::List || self.list.asks_the_user());
-        // Find takes every key but those of the commands that come before it.
-        let finding = self.over.is_none() && self.find.is_open();
         let runs = |entry: &&keys::Entry| match in_view {
             true => entry.place == Place::Anywhere,
-            false => entry.place.holds(place) && (!finding || page_first(entry.command)),
+            false => entry.place.holds(place) && !(finding && page_then(entry.command)),
         };
         let named = hints.iter().filter_map(|hint| hint.command);
         let others = keys::COMMANDS.iter().filter(runs).map(|entry| entry.command);
