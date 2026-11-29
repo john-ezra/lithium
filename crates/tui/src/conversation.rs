@@ -8,6 +8,7 @@ use crate::fit::{
     broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
 };
 use crate::frame::Room;
+use crate::keys::Hint;
 use crate::{attach, input, page};
 use nullcode_protocol::{
     Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
@@ -200,6 +201,15 @@ impl Conversation {
         self.draw_panel(app);
     }
 
+    /// The keys that answer what asks, as the panel names them, for the keys view; none where nothing asks.
+    pub fn answer_hints(&self) -> &'static [Hint] {
+        match self.asking_item() {
+            Some((Asking { answering: Answering::Request, .. }, item)) => request_hints(item),
+            Some((Asking { answering: Answering::Question(_), .. }, _)) => QUESTION_HINTS,
+            None => &[],
+        }
+    }
+
     /// What the panel would show of the request or the question that asks, in rows at the room's width, if one
     /// asks. Its keys want the rows that naming them takes, and a question's choices a row each with them; and none
     /// while they cannot act or the panel is too narrow for one of them whole.
@@ -217,7 +227,7 @@ impl Conversation {
             }
         };
         let line = wrapped(app, &self.led(app, asking, line), room).len().min(LINE_ROWS);
-        let whole = named.iter().all(|hint| hint.chars().count() <= room);
+        let whole = named.iter().all(|hint| hint.to_string().chars().count() <= room);
         let keys = match self.reachable && whole {
             true => choices + hint_rows(named, room).len(),
             false => 0,
@@ -1496,7 +1506,8 @@ fn choices_shown(
 const WORDS: &str = "In your own words";
 
 /// The keys that choose among a question's rows.
-const QUESTION_HINTS: &[&str] = &["tab next", "shift+tab back", "ctrl+y choose"];
+const QUESTION_HINTS: &[Hint] =
+    &[Hint::own("tab", "next"), Hint::own("shift+tab", "back"), Hint::own("ctrl+y", "choose")];
 
 /// The questions of `item` in the conversation, in rows of `room` columns, each whole, since it is something the
 /// user reads: its mark, then its text, as [`one_line`] makes it, broken into rows as [`wrapped`] breaks them, and
@@ -1595,28 +1606,29 @@ fn request_line(request: &Item) -> String {
 
 /// The keys that answer a request, and one that allows it for the session, where it takes that. Enter denies it
 /// with words, where it takes them, which the message box says instead.
-const REQUEST_HINTS: &[&str] = &["ctrl+y allow", "ctrl+n deny", "ctrl+s allow for session"];
+const REQUEST_HINTS: &[Hint] =
+    &[Hint::own("ctrl+y", "allow"), Hint::own("ctrl+n", "deny"), Hint::own("ctrl+s", "allow for session")];
 
 /// The keys that answer a request or choose for questions, which are never text, whether or not anything asks.
 const ANSWER_KEYS: &[&str] = &["ctrl+y", "ctrl+n", "ctrl+s"];
 
 /// The keys that answer `request`.
-fn request_hints(request: &Item) -> &'static [&'static str] {
+fn request_hints(request: &Item) -> &'static [Hint] {
     let session = request.request.as_ref().is_some_and(|request| request.takes.session);
     &REQUEST_HINTS[..if session { 3 } else { 2 }]
 }
 
 /// `hints` in rows of at most `width` columns, as many to a row as fit.
-fn hint_rows(hints: &[&str], width: usize) -> Vec<String> {
+fn hint_rows(hints: &[Hint], width: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
-    for hint in hints {
+    for hint in hints.iter().map(Hint::to_string) {
         match rows.last_mut() {
             // Every hint is of characters one column wide.
             Some(row) if row.chars().count() + 3 + hint.chars().count() <= width => {
                 row.push_str(" · ");
-                row.push_str(hint);
+                row.push_str(&hint);
             }
-            _ => rows.push((*hint).to_owned()),
+            _ => rows.push(hint),
         }
     }
     rows

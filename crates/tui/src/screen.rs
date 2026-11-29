@@ -4097,7 +4097,7 @@ impl Screen {
     /// work anywhere.
     fn keys_here(&self, app: &App) -> KeysFrom {
         let (heading, hints) = match self.over {
-            None => ("Here, on the page", self.named.all()),
+            None => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),
             Some(Over::List) => ("Here, in the threads list", self.list.named.all()),
             Some(Over::Changes) => ("Here, in the changes", self.changes.named.all()),
             Some(Over::Chooser) => ("Here, in the chooser", self.chooser.named.all()),
@@ -4113,9 +4113,11 @@ impl Screen {
         };
         let place = self.place();
         let in_view = self.over.is_some_and(|over| over != Over::List || self.list.asks_the_user());
+        // Find takes every key but those of the commands that come before it.
+        let finding = self.over.is_none() && self.find.is_open();
         let runs = |entry: &&keys::Entry| match in_view {
             true => entry.place == Place::Anywhere,
-            false => entry.place.holds(place),
+            false => entry.place.holds(place) && (!finding || page_first(entry.command)),
         };
         let named = hints.iter().filter_map(|hint| hint.command);
         let others = keys::COMMANDS.iter().filter(runs).map(|entry| entry.command);
@@ -4128,6 +4130,14 @@ impl Screen {
         }
         let ran = ran.into_iter().map(|command| (command, self.command_title(app, command))).collect();
         KeysFrom { heading, hints, ran }
+    }
+
+    /// The keys that answer what the thread on the page asks, as its panel names them.
+    fn answer_hints(&self) -> Vec<Hint> {
+        match &self.shown {
+            Shown::Thread(conversation) => conversation.borrow().answer_hints().to_vec(),
+            Shown::New(_) => Vec::new(),
+        }
     }
 
     /// What the keys view lists, each command by every key that runs it as the keys are bound now, a row for each as
