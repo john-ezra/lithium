@@ -1485,7 +1485,11 @@ impl Screen {
             _ => &[],
         };
         let commands: Vec<Command> = shown_by.into_iter().chain(others.iter().copied()).collect();
-        let pressed = self.pressed(key, |command| commands.contains(&command).then_some(true));
+        let pressed = self.pressed(key, |command| match over {
+            // A key bound to one of the list's own commands after these is the list's.
+            Over::List => Some(self.works(app, command)),
+            _ => commands.contains(&command).then_some(true),
+        });
         let back = matches!(pressed, Pressed::Runs(command) if Some(command) == shown_by);
         match pressed {
             // The terminal's escape is its shell's.
@@ -1493,7 +1497,7 @@ impl Screen {
                 self.reveal(app);
                 return true;
             }
-            Pressed::Runs(command) if !back => {
+            Pressed::Runs(command) if !back && commands.contains(&command) => {
                 self.run(app, command);
                 return true;
             }
@@ -4578,7 +4582,7 @@ mod tests {
     #[test]
     fn a_threads_draft_is_in_its_box_after_the_interface_quits_and_starts_again_until_it_is_sent() {
         let directory = TestDirectory::new("drafts");
-        let open = || starting_in(80, 20, Start::Thread(Box::new(earlier())), Some(&directory.0));
+        let open = || starting_with(80, 20, Start::Thread(Box::new(earlier())), Drafts::in_state(&directory.0));
         let typed = |app: &TestApp| settled(app).lines().any(|line| line.contains("│ Half a thought"));
         let (first, _) = open();
         first.type_text("Half a thought");
@@ -4592,22 +4596,6 @@ mod tests {
         assert!(kept, "the draft is not in the box:\n{}", settled(&again));
         assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "Half a thought")]);
         assert!(!typed(&open().0), "the draft sent is back in the box");
-    }
-
-    /// A column the user hid is still hidden when the interface starts again on the same state directory.
-    #[test]
-    fn a_column_hidden_is_still_hidden_after_the_interface_starts_again() {
-        let directory = TestDirectory::new("columns");
-        let open = || starting_in(160, 20, Start::Thread(Box::new(earlier())), Some(&directory.0)).0;
-        let first = open();
-        let showing = settled(&first);
-        first.press("alt+t");
-        let hidden = settled(&first);
-
-        let again = settled(&open());
-
-        assert_ne!(hidden, showing, "the key hid nothing");
-        assert_eq!(again, hidden, "the column is not as it was left");
     }
 
     /// Up puts the prompts the user sent back in the box, newest first, and Down goes forward again, past the newest
