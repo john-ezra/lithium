@@ -1515,7 +1515,7 @@ impl Screen {
             Command::SendAndNew => reachable && thread.is_some() && !editing && self.typed_any(),
             Command::Back => !self.starting() && self.step_to(true).is_some(),
             Command::Forward => !self.starting() && self.step_to(false).is_some(),
-            Command::Jump(row) => !self.starting() && self.list.nth_thread(row).is_some(),
+            Command::Jump(row) => !self.starting() && self.list.nth_thread(row, self.shown_id()).is_some(),
             // The list's own, which [`List::works`] says of.
             _ => false,
         }
@@ -1608,7 +1608,7 @@ impl Screen {
                 }
             }
             Command::Jump(row) => {
-                if let Some(thread) = self.list.nth_thread(row) {
+                if let Some(thread) = self.list.nth_thread(row, self.shown_id()) {
                     self.open(app, thread);
                 }
             }

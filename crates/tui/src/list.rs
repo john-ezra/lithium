@@ -162,11 +162,11 @@ pub struct List {
     archive: bool,
     /// The projects whose settled threads show, as their row was opened to show them.
     open_settled: HashSet<ProjectAt>,
-    /// The thread the screen shows, as the list was last told: its row shows though it is settled and its project's
-    /// settled threads do not.
+    /// The thread the screen shows, as the list was told when it last drew or took the keyboard: its row shows though
+    /// it is settled and its project's settled threads do not.
     here: Option<ThreadAt>,
-    /// What the list asked when the palette covered it, a confirmation and what is typed, kept for its showing again.
-    aside: Option<(Option<Confirmation>, Option<Asking>)>,
+    /// Whether the palette covers the list, which then draws as it does without the keyboard.
+    covered: bool,
     /// The time by the machine's clock, in seconds since the Unix epoch, for how long ago a thread was archived.
     now: Box<dyn Fn() -> u64>,
     /// The first of the list's lines shown, its rows and, in the column, the blank lines between its projects.
@@ -569,7 +569,7 @@ impl List {
             archive: false,
             open_settled: HashSet::new(),
             here: None,
-            aside: None,
+            covered: false,
             now: Box::new(now),
             top: 0,
             drawn: 0,
@@ -853,24 +853,20 @@ impl List {
         self.archive = false;
         self.confirming = None;
         self.asking = None;
-        self.aside = None;
+        self.covered = false;
         self.typing.visible(false);
     }
 
-    /// Lends the keyboard to what covers the list, the palette, until [`List::shown_again`]: beside it the list shows
-    /// as it does without the keyboard, with what it asks set aside.
+    /// Takes it that the palette covers the list, until [`List::shown_again`]: beside the palette the list draws as
+    /// it does without the keyboard, and all it holds goes on as it is.
     pub fn covered(&mut self) {
-        self.keyboard = false;
-        self.aside = Some((self.confirming.take(), self.asking.take()));
+        self.covered = true;
     }
 
-    /// Takes it that the list shows again, having been covered, with the keyboard and what it asked, so that a
-    /// confirmation it asks acts only once it has shown for [`ARM_AFTER`] again, as on any showing.
+    /// Takes it that the list shows again, having been covered, so that a confirmation it asks acts only once it has
+    /// shown for [`ARM_AFTER`] again, as on any showing.
     pub fn shown_again(&mut self) {
-        self.keyboard = true;
-        if let Some((confirming, asking)) = self.aside.take() {
-            (self.confirming, self.asking) = (confirming, asking);
-        }
+        self.covered = false;
         if let Some(confirming) = &mut self.confirming {
             confirming.showing = None;
         }
@@ -980,8 +976,8 @@ impl List {
 
     /// The thread in the `row`th row of threads, counted from 1, that the list shows but its archive, as T3 Code
     /// counts the rows its thread jumps reach.
-    pub fn nth_thread(&self, row: u8) -> Option<ThreadAt> {
-        let rows = rows(&self.projects, &self.threads, false, &self.open_settled, self.here_row());
+    pub fn nth_thread(&self, row: u8, here: Option<ThreadAt>) -> Option<ThreadAt> {
+        let rows = rows(&self.projects, &self.threads, false, &self.open_settled, self.row_shown(here));
         let mut threads = rows.iter().filter_map(|row| match row.spot() {
             Spot::Thread(thread) => Some(thread),
             _ => None,
@@ -991,12 +987,12 @@ impl List {
 
     /// The rows the list shows, as [`rows`] gives them.
     fn rows(&self) -> Vec<Row<'_>> {
-        rows(&self.projects, &self.threads, self.archive, &self.open_settled, self.here_row())
+        rows(&self.projects, &self.threads, self.archive, &self.open_settled, self.row_shown(self.here))
     }
 
-    /// The row the thread the screen shows is in, if the list has it.
-    fn here_row(&self) -> Option<ThreadAt> {
-        self.here.filter(|here| self.threads.contains_key(here)).map(|here| self.row_of(here))
+    /// The row `here`, the thread the screen shows, is in, if the list has it.
+    fn row_shown(&self, here: Option<ThreadAt>) -> Option<ThreadAt> {
+        here.filter(|here| self.threads.contains_key(here)).map(|here| self.row_of(here))
     }
 
     /// Chooses the first thread that asks, but `shown`, the thread the screen shows; else `shown`; else the row
@@ -1135,7 +1131,7 @@ impl List {
             Command::Archive | Command::Unread => shown && thread.is_some_and(|thread| !runs(thread.state)),
             Command::Unarchive => self.archive && thread.is_some(),
             Command::Delete => thread.is_some() || (shown && project),
-            Command::Jump(row) => self.nth_thread(row).is_some(),
+            Command::Jump(row) => self.nth_thread(row, self.here).is_some(),
             _ => false,
         }
     }
@@ -1185,7 +1181,7 @@ impl List {
             (Command::Notify, _) => Some(Chosen::Notify),
             (Command::Writer, _) => Some(Chosen::Writer),
             (Command::Schedules, _) => Some(Chosen::Schedules),
-            (Command::Jump(row), _) => self.nth_thread(row).map(Chosen::Open),
+            (Command::Jump(row), _) => self.nth_thread(row, self.here).map(Chosen::Open),
             // As T3 Code carries into a new thread what the page shown runs on, not what the thread marked does.
             (Command::NewThread, Some(Spot::Thread(id))) => {
                 let thread = self.threads.get(&id)?;
@@ -1525,6 +1521,19 @@ impl List {
     /// Its rows show from the one that keeps the row chosen in view, or without the keyboard the open thread's.
     pub fn draw(&mut self, app: &App, here: &Here) {
         self.here = here.thread;
+        if !self.covered {
+            return self.draw_now(app, here);
+        }
+        // Under the palette what the list asks is out of the drawing alone, so that all that reaches it meanwhile does.
+        let asked = (self.confirming.take(), self.asking.take());
+        self.keyboard = false;
+        self.draw_now(app, here);
+        self.keyboard = true;
+        (self.confirming, self.asking) = asked;
+    }
+
+    /// Draws the list as [`List::draw`] says, by what it holds now.
+    fn draw_now(&mut self, app: &App, here: &Here) {
         let order = self.order();
         if self.cursor.is_none_or(|cursor| !order.contains(&cursor)) {
             self.cursor = first(&self.rows());
@@ -1585,7 +1594,7 @@ impl List {
         let room = self.fits(app, keys);
         self.rows.clear();
         self.drawn = 0;
-        let open = self.here_row();
+        let open = self.row_shown(self.here);
         let rows = rows(&self.projects, &self.threads, self.archive, &self.open_settled, open);
         let empty = match () {
             () if self.archive && rows.is_empty() => Some(NO_ARCHIVED),
