@@ -2,10 +2,10 @@
 //! and stops it.
 
 use super::Caller;
-use super::arguments::{interaction_mode, invalid, object, one_of, runtime_mode, text, timeout};
+use super::arguments::{interaction_mode, invalid, number, object, one_of, runtime_mode, text, timeout};
 use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
-use crate::delegation::{self, Asked, mode_name, status_name};
-use nullcode_protocol::{ItemKind, ItemState, RuntimeMode, Task, ThreadState};
+use crate::delegation::{self, Asked, mode_name, remote, status_name};
+use nullcode_protocol::{ItemKind, ItemState, ProjectId, RuntimeMode, Task, ThreadState};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
@@ -30,7 +30,8 @@ pub(super) const DELEGATE: Tool = Tool {
     title: "Delegate a task to another agent",
     description: "Starts a child thread on an agent, given only `task` as its first message: none of this \
                   conversation reaches it. It works in this thread's folder, or with `isolation` 'worktree' in a \
-                  checkout of its own. Returns its `taskId` at once, unless `mode` is 'wait'; once the child settles, this thread is told what it came to. Put no secrets in \
+                  checkout of its own, or with `target.environmentId` on another machine, in its project of this \
+                  repository or the one `target.projectId` names. Returns its `taskId` at once, unless `mode` is 'wait'; once the child settles, this thread is told what it came to. Put no secrets in \
                   `task`.",
     input: delegate_input,
     access: Access::Acts,
@@ -98,6 +99,10 @@ fn delegate_input() -> Value {
                         Defaults to this thread's."},
                     "model": {"type": "string", "description": "A model id of that agent's. Defaults to this \
                         thread's on the same agent, else the agent's own default."},
+                    "environmentId": {"type": "string", "description": "A machine `environment_links` lists, to \
+                        run the task there as an ordinary thread of its own, on its own agents."},
+                    "projectId": {"type": "integer", "minimum": 0, "description": "With `environmentId`: a \
+                        project of that machine's. Defaults to its project of this thread's repository."},
                 },
                 "additionalProperties": false,
             },
@@ -142,9 +147,28 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> Calling {
             plan: interaction_mode(&arguments)?,
             request: text(&arguments, "clientRequestId", REQUEST_LIMIT)?,
         };
-        let task = delegation::delegate(&caller.daemon, caller.thread, asked)
-            .await
-            .map_err(|refusal| Failure { code: refusal.code, message: refusal.message })?;
+        let machine = text(&target, "environmentId", usize::MAX)?;
+        let project = number(&target, "projectId", 0)?.map(|project| ProjectId(project as u64));
+        let refused = |refusal: delegation::Refusal| Failure { code: refusal.code, message: refusal.message };
+        let task = match machine {
+            Some(machine) => {
+                let gone =
+                    || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
+                let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
+                remote::delegate(&caller.daemon, parent, machine, project, asked).await.map_err(refused)?
+            }
+            None => {
+                let parent = caller.daemon.thread(caller.thread).map(|parent| parent.project());
+                if project.is_some() && project != parent {
+                    return Err(invalid(
+                        "A task on this machine runs in this thread's project. Omit target.projectId, or pass \
+                         target.environmentId to run it in that machine's project."
+                            .to_owned(),
+                    ));
+                }
+                delegation::delegate(&caller.daemon, caller.thread, asked).await.map_err(refused)?
+            }
+        };
         let waited = match waits {
             true => Some(wait(&caller, &task, timeout(&arguments, WAIT, LONGEST_WAIT)).await),
             false => None,
@@ -156,7 +180,8 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> Calling {
 /// Waits for `task` as [`delegation::wait`] says, and says whether it ended.
 async fn wait(caller: &Caller, task: &Task, timeout: Duration) -> bool {
     let Some(parent) = caller.daemon.thread(caller.thread) else { return false };
-    let child = caller.daemon.thread(task.child);
+    // A child on another machine asks its questions there.
+    let child = task.machine.is_none().then(|| caller.daemon.thread(task.child)).flatten();
     delegation::wait(&parent, child.as_ref(), task.id, timeout).await
 }
 
@@ -173,15 +198,18 @@ fn task_id(arguments: &Map<String, Value>) -> Result<u32, Failure> {
 fn cancel(caller: Caller, arguments: Map<String, Value>) -> Calling {
     Box::pin(async move {
         let id = task_id(&arguments)?;
-        // Read only to refuse one too long, as nothing keeps either.
-        text(&arguments, "reason", REASON_LIMIT)?;
+        // Read only to refuse one too long; only a task on another machine is told the reason.
+        let reason = text(&arguments, "reason", REASON_LIMIT)?;
         text(&arguments, "clientRequestId", REQUEST_LIMIT)?;
         let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
         let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
         let Some(task) = parent.task(id) else {
             return Err(Failure { code: "task_not_found", message: format!("This thread delegated no task {id}.") });
         };
-        delegation::cancel(&caller.daemon, &parent, &task);
+        match task.machine {
+            Some(_) => remote::cancel(caller.daemon.machines.clone(), parent, &task, reason),
+            None => delegation::cancel(&caller.daemon, &parent, &task),
+        }
         let status = task.ended.as_ref().map_or("cancel_requested", |ended| status_name(ended.status));
         Ok(json!({"taskId": id, "status": status}))
     })
@@ -195,7 +223,9 @@ async fn read(caller: &Caller, id: u32, timed_out: bool) -> Result<Value, Failur
     let Some(task) = parent.task(id) else {
         return Err(Failure { code: "task_not_found", message: format!("This thread delegated no task {id}.") });
     };
-    let child = caller.daemon.thread(task.child).and_then(|child| child.subscribe()).map(|(child, _)| child);
+    // A child on another machine is read there, by `thread_read`; its questions and approvals are answered there.
+    let local = task.machine.is_none().then(|| caller.daemon.thread(task.child)).flatten();
+    let child = local.and_then(|child| child.subscribe()).map(|(child, _)| child);
     let open = |kind| {
         let open = |item: &&nullcode_protocol::Item| item.kind == kind && item.state == ItemState::Open;
         child.as_ref().and_then(|child| child.items.iter().find(open).map(|item| item.id.0))
@@ -225,7 +255,8 @@ async fn read(caller: &Caller, id: u32, timed_out: bool) -> Result<Value, Failur
     let selection = task.selection.as_ref();
     let mut said = json!({
         "taskId": task.id,
-        "childThreadId": task.child.0,
+        "childThreadId": task.machine.is_none().then_some(task.child.0),
+        "remoteChild": task.machine.as_ref().map(|machine| json!({"environmentId": machine, "threadId": task.child.0})),
         "title": task.title,
         "status": status,
         "workState": work,

@@ -81,6 +81,12 @@ impl Launching {
         *self.lock() = setup;
     }
 
+    /// An account's program started as `setup` says, whatever it is changed to.
+    #[cfg(test)]
+    pub(crate) fn of(setup: Setup) -> Self {
+        Self(Arc::new(Mutex::new(setup)))
+    }
+
     fn lock(&self) -> MutexGuard<'_, Setup> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.0.lock().expect("an account's setup is consistent")
@@ -88,7 +94,7 @@ impl Launching {
 }
 
 /// How an account's program is started.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Setup {
     /// Set over the daemon's own environment, in the order set.
     pub variables: Vec<(String, String)>,
@@ -140,7 +146,7 @@ impl Setup {
 }
 
 /// `value`, with a leading `~` read as `home`.
-fn from_home(value: &str, home: &Path) -> OsString {
+pub(crate) fn from_home(value: &str, home: &Path) -> OsString {
     match value.strip_prefix('~') {
         Some("") => home.as_os_str().to_owned(),
         Some(rest) if rest.starts_with('/') => home.join(&rest[1..]).into_os_string(),

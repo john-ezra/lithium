@@ -20,8 +20,8 @@ use crate::tools::Tools;
 use crate::writer::{Write, Writer};
 use nullcode_protocol::{
     CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model,
-    ModelList, NewWorktree, Project, ProjectId, Remembered, Removable, RuntimeMode, Selection, SendId, Task,
-    TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
+    ModelList, NewWorktree, Project, ProjectId, ProjectRepository, Remembered, Removable, RuntimeMode, Selection,
+    SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -479,13 +479,14 @@ impl Daemon {
             threads.insert(id, Served::taken_up(stored, agent, chooses, &store, &list, account, &git));
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &Served| served.thread.clone()).collect();
-        crate::delegation::resume(&store, &loaded);
+        let machines = Arc::new(Machines::new(store.machines().to_owned()));
+        crate::delegation::resume(&store, &machines, &loaded);
         let endpoint = agents.linear.clone().unwrap_or_else(|| linear::ENDPOINT.to_owned());
         let linear = Arc::new(Linear::new(store.linear().to_owned(), endpoint));
         Ok(Self {
             linear,
             agents,
-            machines: Arc::new(Machines::new(store.machines().to_owned())),
+            machines,
             remembering: Remembering::open(store.remembered().to_owned()),
             writing: Writing::open(store.writer().to_owned()),
             default_mode: DefaultMode::open(store.defaults().to_owned()),
@@ -1229,6 +1230,20 @@ impl Daemon {
     /// The project `id`, if the daemon has it.
     pub(crate) fn project(&self, id: ProjectId) -> Option<Project> {
         self.projects.get(id)
+    }
+
+    /// The repository of each project's folder, as Git says now, in increasing order of the project's id.
+    pub(crate) fn repositories(&self) -> impl Future<Output = Vec<ProjectRepository>> + Send + 'static {
+        let (projects, ()) = self.projects.listed(|| ());
+        let git = self.git.clone();
+        async move {
+            let mut repositories = Vec::with_capacity(projects.len());
+            for project in projects {
+                let repository = git.repository(Path::new(&project.folder)).await;
+                repositories.push(ProjectRepository { project: project.id, repository });
+            }
+            repositories
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Served>> {

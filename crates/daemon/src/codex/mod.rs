@@ -14,8 +14,8 @@ mod translate;
 
 use crate::accounts::{Launching, Setup};
 use crate::agent::{
-    Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, RewindFuture, Start, Turn, TurnFailed, TurnFuture,
-    WakeFuture,
+    Agent, Commander, EndedFuture, FromUser, Lister, NotRewound, OpenItem, RewindFuture, Start, Turn, TurnFailed,
+    TurnFuture, WakeFuture,
 };
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
@@ -751,9 +751,9 @@ impl CodexAgent {
     /// Has Codex drop its conversation's history from the turn `to` opened on, as T3 Code does: from the first turn
     /// of Codex's own that turn and those after it started, in the kept app-server or a new one that resumes the
     /// conversation. When none started one, Codex's conversation is already as it was before that turn.
-    async fn revert(&mut self, to: ItemId) -> Result<(), String> {
+    async fn revert(&mut self, to: ItemId) -> Result<(), NotRewound> {
         let (Some(at), Some(thread)) = (self.turns.iter().position(|(opening, _)| *opening == to), self.thread) else {
-            return Err(NOT_RUN_HERE.to_owned());
+            return Err(NotRewound::Cannot(NOT_RUN_HERE.to_owned()));
         };
         let Some(before) = self.turns[at..].iter().find_map(|(_, named)| named.clone()) else {
             self.turns.truncate(at);
@@ -767,7 +767,13 @@ impl CodexAgent {
         }
         let mut server = match kept {
             Some(server) => server,
-            None => self.codex.connect(thread, &self.folder, self.conversation.as_deref()).await?.0,
+            None => {
+                self.codex
+                    .connect(thread, &self.folder, self.conversation.as_deref())
+                    .await
+                    .map_err(NotRewound::Failed)?
+                    .0
+            }
         };
         let (id, params) =
             (server.next_id(), ThreadRevertParams { thread_id: server.conversation.clone(), before_turn_id: before });
@@ -777,19 +783,18 @@ impl CodexAgent {
         if !matches!(reverted, Err(Unanswered::Stopped(_))) {
             self.server = Some(server);
         }
-        match reverted {
+        let failed = match reverted {
             Ok(_) => {
                 self.turns.truncate(at);
-                Ok(())
+                return Ok(());
             }
-            Err(Unanswered::Refused(error)) => {
-                Err(format!("Codex could not take the conversation back: {}", error.message))
-            }
+            Err(Unanswered::Refused(error)) => format!("Codex could not take the conversation back: {}", error.message),
             Err(Unanswered::Unreadable) => {
-                Err(format!("Codex answered in a way Null Code cannot follow. {}", versions(version.as_deref())))
+                format!("Codex answered in a way Null Code cannot follow. {}", versions(version.as_deref()))
             }
-            Err(Unanswered::Stopped(why)) => Err(why),
-        }
+            Err(Unanswered::Stopped(why)) => why,
+        };
+        Err(NotRewound::Failed(failed))
     }
 }
 
@@ -1240,8 +1245,8 @@ impl Following<'_> {
                         Ok(input) => input,
                         // The message is the turn's now, so it goes, pointing Codex to every file, as Codex would
                         // find no file whose stored copy cannot be read.
-                        Err(TurnFailed(why)) => {
-                            eprintln!("nullcoded: steered Codex without an image inline: {why}");
+                        Err(TurnFailed(_)) => {
+                            eprintln!("nullcoded: steered Codex without an image inline, which could not be read");
                             vec![UserInput::Text { text: attachments::with_paths(&message.text, &attached) }]
                         }
                     };

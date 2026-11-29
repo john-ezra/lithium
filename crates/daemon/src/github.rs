@@ -38,7 +38,6 @@ pub(crate) struct PullRequest {
     pub(crate) number: u64,
     pub(crate) url: String,
     pub(crate) title: String,
-    pub(crate) head_ref_name: String,
     #[serde(default)]
     pub(crate) is_draft: bool,
 }
@@ -225,11 +224,9 @@ pub(crate) async fn pr(git: &Git, folder: &Path, args: &[&str], input: Option<&s
 
 /// The open pull request whose head is the branch `head`, if there is one.
 pub(crate) async fn open_pull_request(git: &Git, folder: &Path, head: &str) -> Result<Option<PullRequest>, String> {
-    let fields = "number,url,title,headRefName,isDraft";
-    let asked = ["pr", "list", "--head", head, "--state", "open", "--limit", "20", "--json", fields];
-    let listed: Vec<PullRequest> = serde_json::from_str(&gh(git, folder, &asked).await?)
-        .map_err(|_| "GitHub CLI returned invalid PR list JSON.".to_owned())?;
-    Ok(listed.into_iter().find(|pull_request| pull_request.head_ref_name == head))
+    let listed = of_branch(git, folder, head, "open", "number,url,title,isDraft").await?;
+    let invalid = |_| "GitHub CLI returned invalid PR list JSON.".to_owned();
+    listed.into_iter().next().map(|pull| serde_json::from_value(pull).map_err(invalid)).transpose()
 }
 
 /// A pull request of a branch, as a listing of the branch's tells of one.
@@ -243,11 +240,7 @@ pub(crate) struct OfBranch {
 /// The pull request whose head is the branch `head`, as T3 Code takes a branch's: its open one, and else the one
 /// updated last, if it has any.
 pub(crate) async fn branch_pull_request(git: &Git, folder: &Path, head: &str) -> Result<Option<OfBranch>, String> {
-    let fields = "url,headRefName,state,headRefOid,baseRefName,updatedAt";
-    let asked = ["pr", "list", "--head", head, "--state", "all", "--limit", "20", "--json", fields];
-    let listed: Vec<Value> = serde_json::from_str(&gh(git, folder, &asked).await?)
-        .map_err(|_| "GitHub CLI returned invalid PR list JSON.".to_owned())?;
-    let mut listed: Vec<&Value> = listed.iter().filter(|pull| pull["headRefName"] == head).collect();
+    let mut listed = of_branch(git, folder, head, "all", "url,state,headRefOid,baseRefName,updatedAt").await?;
     // GitHub writes its times alike, to the second in UTC, so they sort as text.
     listed.sort_by(|left, right| right["updatedAt"].as_str().cmp(&left["updatedAt"].as_str()));
     let chosen = listed.iter().find(|pull| pull["state"] == "OPEN").or(listed.first());
@@ -258,6 +251,69 @@ pub(crate) async fn branch_pull_request(git: &Git, folder: &Path, head: &str) ->
         head: pull["headRefOid"].as_str().map(str::to_owned),
         base: text(&pull["baseRefName"]),
     }))
+}
+
+/// The pull requests in `state`, with `fields`, of the folder's branch `head`, as T3 Code tells one of a branch from
+/// one of another fork's branch of the same name: its head is a branch of that name, of the repository the branch is
+/// pushed to where GitHub and the remote's address both name one, and else of the repository it goes into.
+async fn of_branch(git: &Git, folder: &Path, head: &str, state: &str, fields: &str) -> Result<Vec<Value>, String> {
+    let fields = format!("{fields},headRefName,headRepository,headRepositoryOwner,isCrossRepository");
+    let asked = ["pr", "list", "--head", head, "--state", state, "--limit", "20", "--json", &fields];
+    let listed: Vec<Value> = serde_json::from_str(&gh(git, folder, &asked).await?)
+        .map_err(|_| "GitHub CLI returned invalid PR list JSON.".to_owned())?;
+    let pushed_to = pushed_to(git, folder, head).await;
+    let ours = |pull: &Value| {
+        let owner = pull["headRepositoryOwner"]["login"].as_str();
+        let held_in = owner.zip(pull["headRepository"]["name"].as_str());
+        let held_in = held_in.map(|(owner, name)| format!("{owner}/{name}").to_lowercase());
+        pull["headRefName"] == head
+            && match (&pushed_to, held_in) {
+                (Some(pushed_to), Some(held_in)) => *pushed_to == held_in,
+                _ => pull["isCrossRepository"] != true,
+            }
+    };
+    Ok(listed.into_iter().filter(ours).collect())
+}
+
+/// The repository, as `owner/name` in lower case, that the folder's branch `branch` is pushed to, as the address of its
+/// remote names it: the remote it tracks a branch of, and else the primary remote.
+async fn pushed_to(git: &Git, folder: &Path, branch: &str) -> Option<String> {
+    let remote = git.setting(folder, &format!("branch.{branch}.remote")).await.filter(|remote| remote != ".");
+    let remote = match remote {
+        Some(remote) => remote,
+        None => git.primary_remote(folder).await?,
+    };
+    repository_of(&git.setting(folder, &format!("remote.{remote}.url")).await?)
+}
+
+/// The repository, as its path in lower case, that the remote address `url` names, as T3 Code reads one: the path after
+/// the host of a URL, or after the colon of `host:path` or `user@host:path`, with at least two parts, less any `.git`.
+fn repository_of(url: &str) -> Option<String> {
+    let url = url.trim();
+    let path = match url.split_once("://") {
+        Some((scheme, rest)) if ["ssh", "http", "https", "git"].contains(&scheme.to_lowercase().as_str()) => {
+            rest.split(['?', '#']).next()?.split_once('/')?.1
+        }
+        Some(_) => return None,
+        None => {
+            let (place, path) = url.split_once(':')?;
+            // A host alone of one letter is a Windows drive.
+            let host = match place.split_once('@') {
+                Some((user, host)) if !user.is_empty() => host,
+                None if place.chars().count() >= 2 => place,
+                _ => return None,
+            };
+            if host.is_empty() || host.contains(['/', '\\', '@']) {
+                return None;
+            }
+            path
+        }
+    };
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let parts: Vec<&str> = path.split('/').collect();
+    let named = parts.len() >= 2 && parts.iter().all(|part| !part.is_empty() && !part.contains(char::is_whitespace));
+    named.then(|| path.to_lowercase())
 }
 
 /// The repository's default branch, as GitHub has it, or `None` where it cannot say.

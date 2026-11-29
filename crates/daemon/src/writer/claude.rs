@@ -1,9 +1,11 @@
-//! Claude writing, as T3 Code runs it: `claude -p` once, on the model chosen, with no tools, slash commands, hooks, or
-//! tool servers but those its own settings would force, keeping no session, and answering in the shape a schema gives.
-//! The images the user attached go with the prompt as Claude takes them inline.
+//! Claude writing, as T3 Code runs it: `claude -p` once, on the model chosen, under the account's own `--settings`,
+//! with no tools, slash commands, hooks, or tool servers but those its own settings would force, keeping no session,
+//! and answering in the shape a schema gives. The images the user attached go with the prompt as Claude takes them
+//! inline.
 
 use super::{WRITING_LIMIT, Write, Writing, given, said, variables};
 use crate::accounts::Launching;
+use crate::claude::launch;
 use crate::git::Git;
 use crate::git::actions::Scratch;
 use nullcode_protocol::Bytes;
@@ -23,7 +25,10 @@ pub fn claude(git: &Git, launching: Launching) -> Write {
     let git = git.clone();
     Arc::new(move |writing| {
         let (git, variables, setup) = (git.clone(), variables(&launching), launching.now());
-        Box::pin(async move { write(&git, &variables, writing).await.map_err(|why| setup.hidden(&why)) })
+        Box::pin(async move {
+            let written = write(&git, &variables, &setup.arguments, writing).await;
+            written.map_err(|why| setup.hidden(&why))
+        })
     })
 }
 
@@ -35,7 +40,20 @@ struct Ran {
     stderr: String,
 }
 
-async fn write(git: &Git, variables: &[(String, OsString)], writing: Writing) -> Result<Value, String> {
+/// Writes as `writing` asks, under `variables` and the settings the account's launch `arguments` give.
+async fn write(
+    git: &Git,
+    variables: &[(String, OsString)],
+    arguments: &[String],
+    writing: Writing,
+) -> Result<Value, String> {
+    // Over the account's own, which may name its endpoint or credentials, so that Claude writes as the account does.
+    let mut settings = Value::Object(launch::settings(arguments, &writing.folder)?.unwrap_or_default());
+    settings["disableAllHooks"] = json!(true);
+    if writing.options.get("fastMode").is_some_and(|value| value.id == "on") {
+        settings["fastMode"] = json!(true);
+    }
+    let settings = settings.to_string();
     let apart = match writing.apart {
         true => Some(Scratch::new().map_err(|error| format!("Failed to create title directory: {error}"))?),
         false => None,
@@ -43,10 +61,10 @@ async fn write(git: &Git, variables: &[(String, OsString)], writing: Writing) ->
     let folder = apart.as_ref().map_or(writing.folder.as_path(), |apart| apart.0.as_path());
     let images = image_blocks(&writing).await;
     let scratch = Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
-    let mut ran = attempt(git, variables, folder, &scratch.0, &writing, images.as_deref()).await?;
+    let mut ran = attempt(git, variables, folder, &scratch.0, &writing, &settings, images.as_deref()).await?;
     // A model behind an endpoint that takes no images rejects them, so the writing goes on without.
     if !ran.success && images.is_some() {
-        ran = attempt(git, variables, folder, &scratch.0, &writing, None).await?;
+        ran = attempt(git, variables, folder, &scratch.0, &writing, &settings, None).await?;
     }
     if !ran.success {
         let detail =
@@ -77,21 +95,24 @@ async fn attempt(
     folder: &Path,
     scratch: &Path,
     writing: &Writing,
+    settings: &str,
     images: Option<&[Value]>,
 ) -> Result<Ran, String> {
-    let ran = run(git, variables, folder, scratch, writing, images, true).await?;
+    let ran = run(git, variables, folder, scratch, writing, settings, images, true).await?;
     if ran.success || !ran.stderr.contains(NO_SESSION_PERSISTENCE_REJECTED) {
         return Ok(ran);
     }
-    run(git, variables, folder, scratch, writing, images, false).await
+    run(git, variables, folder, scratch, writing, settings, images, false).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     git: &Git,
     variables: &[(String, OsString)],
     folder: &Path,
     scratch: &Path,
     writing: &Writing,
+    settings: &str,
     images: Option<&[Value]>,
     no_session: bool,
 ) -> Result<Ran, String> {
@@ -121,11 +142,7 @@ async fn run(
     if let Some(effort) = chosen("effort").filter(|effort| *effort != "default") {
         args.extend(["--effort".into(), effort.to_owned()]);
     }
-    let mut settings = json!({ "disableAllHooks": true });
-    if chosen("fastMode") == Some("on") {
-        settings["fastMode"] = json!(true);
-    }
-    args.extend(["--settings".into(), settings.to_string(), "--tools".into(), String::new()]);
+    args.extend(["--settings".into(), settings.to_owned(), "--tools".into(), String::new()]);
     args.push("--disable-slash-commands".into());
     if no_session {
         args.push(NO_SESSION_PERSISTENCE.into());

@@ -70,10 +70,10 @@ pub trait Agent: Send + 'static {
 
     /// Takes the provider's conversation back to before the turn that the item `to` opened, between turns, so that the
     /// next turn follows on from the turn before that one, or starts the conversation afresh if there was none: the
-    /// thread keeps its first `kept` turns. The error says, for the user, why it could not, when the conversation is as
-    /// it was. Only an agent that [rewinds](Self::rewinds) is asked.
+    /// thread keeps its first `kept` turns. The error says why it could not, when the conversation is as it was. Only
+    /// an agent that [rewinds](Self::rewinds) is asked.
     fn rewind(&mut self, _to: ItemId, _kept: usize) -> RewindFuture<'_> {
-        Box::pin(std::future::ready(Err(CANNOT_REWIND.to_owned())))
+        Box::pin(std::future::ready(Err(NotRewound::Cannot(CANNOT_REWIND.to_owned()))))
     }
 }
 
@@ -87,7 +87,16 @@ pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
 
 pub type EndedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 
-pub type RewindFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+pub type RewindFuture<'a> = Pin<Box<dyn Future<Output = Result<(), NotRewound>> + Send + 'a>>;
+
+/// Why an agent's provider's conversation was not taken back, in words for the user.
+#[derive(Debug)]
+pub enum NotRewound {
+    /// The provider was asked and failed to.
+    Failed(String),
+    /// The agent knows without asking the provider that it cannot, so asking again will not change it.
+    Cannot(String),
+}
 
 /// Lists the models an agent offers, asking its provider, for no thread.
 pub type Lister = Arc<dyn Fn() -> ListFuture + Send + Sync>;
@@ -205,8 +214,8 @@ pub(crate) async fn wake(agent: &mut dyn Agent) -> Option<String> {
 
 /// Has `agent` take its provider's conversation back to before the turn the item `to` opened, as [`Agent::rewind`]
 /// says, and says why not, as when the agent panics.
-pub(crate) async fn rewind(agent: &mut dyn Agent, to: ItemId, kept: usize) -> Result<(), String> {
-    caught(move || agent.rewind(to, kept)).await.unwrap_or_else(|panic| Err(panicked(panic).0))
+pub(crate) async fn rewind(agent: &mut dyn Agent, to: ItemId, kept: usize) -> Result<(), NotRewound> {
+    caught(move || agent.rewind(to, kept)).await.unwrap_or_else(|panic| Err(NotRewound::Failed(panicked(panic).0)))
 }
 
 /// What the future `start` makes comes to, or the panic of the call that makes it or of the future.
@@ -444,11 +453,21 @@ impl Turn {
         self.opening
     }
 
-    /// Starts an item that holds `text` so far.
+    /// Starts an item that holds `text` so far, as [`Self::recorded`] keeps it.
     pub fn start_item(&mut self, kind: ItemKind, text: &str) -> OpenItem {
         self.record.take_up();
-        let text = text.to_owned();
+        let text = self.recorded(kind, text);
         OpenItem(self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text }))
+    }
+
+    /// `text`, of an item of `kind`, as the turn keeps it: for an item that tells the user how the turn went, which
+    /// may carry what the agent's program or its provider said of a failure, without the values of the agent's
+    /// account, as [`Account::hidden`] says.
+    fn recorded(&self, kind: ItemKind, text: &str) -> String {
+        match kind {
+            ItemKind::Failure | ItemKind::Notice | ItemKind::Compaction => self.account.hidden(text),
+            _ => text.to_owned(),
+        }
     }
 
     pub fn append(&mut self, item: &OpenItem, text: &str) {
@@ -530,9 +549,8 @@ impl Turn {
 
     /// Ends the turn as `ending` says. The items the agent left open are completed, and those of a turn that failed
     /// or was interrupted fail with it, since they never finished, as do requests and questions no one answered; an
-    /// item of its own then says why the turn ended, without the values of the agent's account, as
-    /// [`Account::hidden`] says. A turn that completes releases the held messages no person wrote, as
-    /// [`Record::release_unattended`] says.
+    /// item of its own then says why the turn ended, as [`Self::recorded`] keeps it. A turn that completes releases
+    /// the held messages no person wrote, as [`Record::release_unattended`] says.
     pub(crate) fn finish(self, ending: Ending) {
         self.record.take_up();
         let why = match ending {
@@ -540,7 +558,7 @@ impl Turn {
                 self.record.release_unattended();
                 None
             }
-            Ending::Failed(TurnFailed(reason)) => Some((ItemKind::Failure, self.account.hidden(&reason))),
+            Ending::Failed(TurnFailed(reason)) => Some((ItemKind::Failure, self.recorded(ItemKind::Failure, &reason))),
             Ending::Interrupted(reason) => Some((ItemKind::Interruption, reason)),
         };
         self.record.end_open(|item, kind| match why {

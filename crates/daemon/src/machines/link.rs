@@ -33,7 +33,7 @@ enum Failed {
 impl Machines {
     /// A link to the machine `name`, which this one reaches, at the first of its addresses that answers, or the answer
     /// that says why there is none.
-    pub(super) async fn link(&self, name: &str) -> Result<Channel, MachinesAnswer> {
+    pub(crate) async fn link(&self, name: &str) -> Result<Channel, MachinesAnswer> {
         let refused = |reason| MachinesAnswer::Refused { reason };
         let reaches = files::read_reaches(&self.directory).map_err(|error| refused(said(error)))?;
         let Some(reach) = reaches.into_iter().find(|reach| reach.name == name) else {

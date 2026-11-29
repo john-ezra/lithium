@@ -4,7 +4,7 @@
 
 mod attach;
 mod commands;
-mod launch;
+pub(crate) mod launch;
 mod options;
 mod translate;
 
@@ -12,8 +12,8 @@ pub use translate::takes_up;
 
 use crate::accounts::Launching;
 use crate::agent::{
-    Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, RewindFuture, Start, Turn, TurnFailed, TurnFuture,
-    WakeFuture,
+    Agent, Commander, EndedFuture, FromUser, Lister, NotRewound, OpenItem, RewindFuture, Start, Turn, TurnFailed,
+    TurnFuture, WakeFuture,
 };
 use crate::attachments;
 use crate::child::group::Groups;
@@ -1242,9 +1242,9 @@ impl Agent for ClaudeAgent {
                 _ if kept == 0 => None,
                 Some(at) if at > 0 => match &self.turns[at - 1].1 {
                     Some(cursor) => Some(cursor.clone()),
-                    None => return Err(NO_CURSOR.to_owned()),
+                    None => return Err(NotRewound::Cannot(NO_CURSOR.to_owned())),
                 },
-                _ => return Err(NO_CURSOR.to_owned()),
+                _ => return Err(NotRewound::Cannot(NO_CURSOR.to_owned())),
             };
             if resume_at.is_none() {
                 self.session = None;

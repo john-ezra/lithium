@@ -9,7 +9,8 @@
 //! thread runs a turn as it starts; a tool that only reads may be called at any time.
 
 use super::{
-    Caller, capabilities, delegate, issues, launch, links, pull_requests, queue, schedule, send, threads, watching,
+    Caller, capabilities, delegate, environments, issues, launch, links, pull_requests, queue, schedule, send, threads,
+    watching,
 };
 use crate::jsonrpc::{self, Message};
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,7 @@ pub(super) struct Failure {
 /// Every tool the daemon serves, in the order they are listed.
 const TOOLS: &[Tool] = &[
     capabilities::TOOL,
+    environments::TOOL,
     delegate::DELEGATE,
     delegate::STATUS,
     delegate::CANCEL,

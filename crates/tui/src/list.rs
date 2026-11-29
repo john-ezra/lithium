@@ -542,13 +542,12 @@ impl List {
     }
 
     /// Takes `thread`'s summary, of `machine`, in place of any the list holds. A thread chosen that this settles or
-    /// archives leaves chosen the next thread after it that is not settled, or else the first from the top, as T3
-    /// Code goes on to it; where there is none, the nearest thread's row, or else the row of the settled threads that
-    /// now holds it, or else its project's. Any other row chosen that this takes out of the rows leaves the row after
-    /// it chosen, or else the one before.
+    /// archives leaves chosen the next thread of its project after it that is not settled, as T3 Code goes on to it,
+    /// or else the row above it. Any other row chosen that this takes out of the rows leaves the row after it chosen,
+    /// or else the one before.
     pub fn update(&mut self, machine: Machine, thread: ThreadSummary) {
         let before = self.order();
-        let (id, project, place) = (At::new(machine, thread.id), At::new(machine, thread.project), thread.place);
+        let (id, place) = (At::new(machine, thread.id), thread.place);
         let held = self.threads.get(&id).map(|held| held.place);
         self.threads.insert(id, thread);
         let Some(cursor) = self.cursor else { return };
@@ -563,16 +562,14 @@ impl List {
         }
         let Some(at) = before.iter().position(|row| *row == cursor) else { return };
         let shown = |row: &&Spot| **row != cursor && after.contains(row);
-        let onward = || before[at + 1..].iter().chain(&before[..at]).filter(shown);
-        let near = || before[at + 1..].iter().chain(before[..at].iter().rev()).filter(shown);
         if !parked {
-            self.cursor = near().next().copied();
+            self.cursor = before[at + 1..].iter().chain(before[..at].iter().rev()).find(shown).copied();
             return;
         }
+        let in_project = |row: &&Spot| !matches!(row, Spot::Project(_));
         let active = |row: &&Spot| matches!(row, Spot::Thread(other) if self.threads[other].place.settled.is_none());
-        let nearest = || near().find(|row| matches!(row, Spot::Thread(_)));
-        let holding = [Spot::Settled(project), Spot::Project(project)].into_iter().find(|row| after.contains(row));
-        self.cursor = onward().find(active).or_else(nearest).copied().or(holding);
+        let next = before[at + 1..].iter().take_while(in_project).filter(shown).find(active);
+        self.cursor = next.or_else(|| before[..at].iter().rev().find(shown)).copied();
     }
 
     /// Takes `project` in place of any the list holds of the same id.

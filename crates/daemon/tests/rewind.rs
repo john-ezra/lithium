@@ -6,7 +6,7 @@ mod repository;
 
 use client::{Client, SocketPath, start_daemon};
 use nullcode_protocol::{ClientMessage, DaemonMessage, Diff, ItemId, NewWorktree, SendId, Thread};
-use nullcoded::{Agent, Agents, RewindFuture, Start, Turn, TurnFuture};
+use nullcoded::{Agent, Agents, NotRewound, RewindFuture, Start, Turn, TurnFuture};
 use repository::{git, repository, text};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -37,7 +37,8 @@ impl Agent for Writer {
 
     fn rewind(&mut self, to: ItemId, _kept: usize) -> RewindFuture<'_> {
         if self.refuses {
-            return Box::pin(std::future::ready(Err("Codex could not take the conversation back".to_owned())));
+            let refused = NotRewound::Failed("Codex could not take the conversation back".to_owned());
+            return Box::pin(std::future::ready(Err(refused)));
         }
         self.rewound.lock().unwrap().push(to);
         Box::pin(std::future::ready(Ok(())))

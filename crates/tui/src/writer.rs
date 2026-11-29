@@ -53,16 +53,13 @@ pub struct WriterPage {
 }
 
 /// Who writes once the agent `agent`, an account with the provider named `provider`, is chosen, as T3 Code has each
-/// provider write by default: Codex on its text generation model at low effort, Claude on Haiku, and Antigravity on
-/// the model its sessions run unless told.
+/// provider write by default: Codex on its text generation model at low effort, Claude on Haiku, by the name Claude's
+/// own list gives it, which T3 Code takes as an alias of its default, and Antigravity on the model its sessions run
+/// unless told.
 fn provider_default(provider: &str, agent: &str) -> Writer {
     let model = match provider {
         "codex" => Writer::default().model,
-        "claude" => Some(Model {
-            id: "claude-haiku-5-5".to_owned(),
-            name: "Claude Haiku 5.5".to_owned(),
-            description: String::new(),
-        }),
+        "claude" => Some(Model { id: "haiku".to_owned(), name: "Haiku".to_owned(), description: String::new() }),
         _ => None,
     };
     Writer { agent: agent.to_owned(), model, options: Options::new() }
@@ -176,21 +173,23 @@ impl WriterPage {
         Some(writer)
     }
 
-    /// The models the agent that writes lists, and the options of the model chosen, as listed with it.
-    fn listing(&self) -> (&[Model], &[nullcode_protocol::ModelOption]) {
-        let Some(writer) = &self.writer else { return (&[], &[]) };
+    /// The models the agent that writes lists, the id of the one it writes on, which is the model chosen, or else the
+    /// one it lists as running on unless told, as T3 Code marks it, and the options listed with that model.
+    fn listing(&self) -> (&[Model], Option<&str>, &[nullcode_protocol::ModelOption]) {
+        let Some(writer) = &self.writer else { return (&[], None, &[]) };
         match self.models.get(&writer.agent) {
-            Some(ModelList::Listed { models, options, .. }) => {
-                let chosen = writer.model.as_ref().and_then(|model| options.get(&model.id));
-                (models, chosen.map_or(&[], Vec::as_slice))
+            Some(ModelList::Listed { models, options, default }) => {
+                let current = writer.model.as_ref().map(|model| model.id.as_str()).or(default.as_deref());
+                let offered = current.and_then(|id| options.get(id));
+                (models, current, offered.map_or(&[], Vec::as_slice))
             }
-            _ => (&[], &[]),
+            _ => (&[], None, &[]),
         }
     }
 
     /// The choices, in the order of the writer's lines.
     fn choices(&self) -> Vec<Choice> {
-        let (models, options) = self.listing();
+        let (models, _, options) = self.listing();
         let agents = self.writers.iter().cloned().map(Choice::Agent);
         let models = models.iter().cloned().map(Choice::Model);
         let values = options
@@ -234,9 +233,9 @@ impl WriterPage {
             Some(ModelList::Listed { models, .. }) => models.is_empty().then(|| "The provider lists none.".to_owned()),
         };
         lines.extend(said.iter().flat_map(|said| wrapped(app, said, inside)).map(Drawn::Said));
-        let (models, options) = self.listing();
+        let (models, current, options) = self.listing();
         for model in models {
-            let chosen = writer.model.as_ref().is_some_and(|chosen| chosen.id == model.id);
+            let chosen = current == Some(model.id.as_str());
             let (name, description) = (one_line(app, &model.name), one_line(app, &model.description));
             lines.push(choice(Choice::Model(model.clone()), name, description, chosen));
         }

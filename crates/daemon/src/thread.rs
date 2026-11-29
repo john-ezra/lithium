@@ -1,5 +1,7 @@
 use crate::account::{Account, Following};
-use crate::agent::{self, Agent, CANNOT_REWIND, EndedFuture, Ending, FromUser, Opening, Start, Turn, TurnFailed};
+use crate::agent::{
+    self, Agent, CANNOT_REWIND, EndedFuture, Ending, FromUser, NotRewound, Opening, Start, Turn, TurnFailed,
+};
 use crate::checkpoint::Checkpoints;
 use crate::delegation;
 use crate::naming::{Said, TitledFrom, Titling};
@@ -240,7 +242,8 @@ impl Thread {
     /// The number of the task delegated to the thread `child` that has yet to end, if one has.
     pub(crate) fn open_task_of(&self, child: ThreadId) -> Option<u32> {
         let state = self.record.lock();
-        state.thread.tasks.iter().find(|task| task.child == child && task.ended.is_none()).map(|task| task.id)
+        let open = |task: &&Task| task.machine.is_none() && task.child == child && task.ended.is_none();
+        state.thread.tasks.iter().find(open).map(|task| task.id)
     }
 
     /// Records that the thread's agent delegated a task, made by `task` of its number and of the thread's latest item,
@@ -842,12 +845,13 @@ async fn rewind(
         _ => None,
     };
     // As in T3 Code, the provider goes first, so that one that refuses leaves the folder and its index as they are.
-    if let Err(why) = agent::rewind(agent, message, kept).await {
+    if let Err(not) = agent::rewind(agent, message, kept).await {
+        let (why, advice) = match not {
+            NotRewound::Failed(why) => (why, " Try again; if it keeps failing, check the provider."),
+            NotRewound::Cannot(why) => (why, ""),
+        };
         let why = account.hidden(why.trim_end_matches('.'));
-        return Err(format!(
-            "The provider could not roll back this conversation: {why}. Try again; if it keeps failing, check the \
-             provider."
-        ));
+        return Err(format!("The provider could not roll back this conversation: {why}.{advice}"));
     }
     if let Some(checkpoints) = restoring
         && let Err(why) = checkpoints.restore(folder, kept).await

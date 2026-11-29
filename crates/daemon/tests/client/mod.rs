@@ -10,6 +10,7 @@ use nullcode_protocol::{
 use nullcode_testing::TestFolder;
 use nullcoded::{Agents, Git, LocalSocket, Store, Terminals, serve};
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -69,6 +70,12 @@ pub fn start_daemon_with(path: &SocketPath, agents: Agents, git: Git) {
     path.1.lock().unwrap().push(run);
 }
 
+/// Serves a daemon as [`start_daemon`] does, listening for other machines at `listen`.
+pub fn start_daemon_listening(path: &SocketPath, agents: Agents, listen: SocketAddr) {
+    let run = Run::start_serving(path, agents, isolated_git(), vec![listen]);
+    path.1.lock().unwrap().push(run);
+}
+
 /// The terminals a test's daemon opens, whose shell is `sh` at home beside the socket, so that it reads no one's
 /// start-up files and keeps any history there.
 pub fn isolated_terminals(path: &SocketPath) -> Terminals {
@@ -108,6 +115,10 @@ impl Run {
 
     /// Starts a daemon as [`Self::start`] does, running `git` as `git` says.
     pub fn start_with(path: &SocketPath, agents: Agents, git: Git) -> Self {
+        Self::start_serving(path, agents, git, Vec::new())
+    }
+
+    fn start_serving(path: &SocketPath, agents: Agents, git: Git, listen: Vec<SocketAddr>) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let store = Store::open(&path.state()).expect("open the state");
         let socket = {
@@ -115,7 +126,7 @@ impl Run {
             LocalSocket::bind(&path.0).expect("bind the socket")
         };
         let terminals = isolated_terminals(path);
-        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone(), Vec::new()));
+        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone(), listen));
         Self { runtime, store, git, terminals, serving }
     }
 
@@ -193,6 +204,15 @@ impl Client {
         assert_eq!(decode::<MachinesHello>(&client.line().await.unwrap()).unwrap(), MachinesHello::current());
         let answer = decode(&client.line().await.unwrap()).unwrap();
         (client, answer)
+    }
+
+    /// Asks the daemon at `path` `request` of its machines, on a connection of its own, as `nullcode pair` does.
+    pub async fn ask_machines(path: &Path, request: &MachinesRequest) -> MachinesAnswer {
+        let mut client = Self::connect(path).await;
+        client.write(&[encode(&MachinesHello::current()), encode(request)].concat()).await;
+        decode::<Hello>(&client.line().await.unwrap()).unwrap();
+        assert_eq!(decode::<MachinesHello>(&client.line().await.unwrap()).unwrap(), MachinesHello::current());
+        decode(&client.line().await.unwrap()).unwrap()
     }
 
     /// Links to the daemon of `machine` through the daemon at `path`, as [`Self::link`] does, and exchanges hellos
