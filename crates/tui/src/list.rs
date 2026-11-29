@@ -291,7 +291,7 @@ impl Row<'_> {
 
 /// Where a thread stands, as its row says it: its deletion awaiting the daemon, finished unseen, or in a state.
 #[derive(Clone, Copy)]
-enum Stands {
+pub enum Stands {
     Deleting,
     Done,
     In(ThreadState),
@@ -299,7 +299,7 @@ enum Stands {
 
 impl Stands {
     /// The word for it, and its color.
-    fn word(self, theme: &Theme) -> (&'static str, Color) {
+    pub fn word(self, theme: &Theme) -> (&'static str, Color) {
         match self {
             Stands::Deleting => ("deleting", theme.muted),
             Stands::Done => ("done", theme.success),
@@ -308,7 +308,7 @@ impl Stands {
     }
 
     /// The mark that says it in a narrow list, in the word's color: none for a thread at rest.
-    fn mark(self) -> &'static str {
+    pub fn mark(self) -> &'static str {
         match self {
             Stands::Deleting => "·",
             Stands::Done => "✓",

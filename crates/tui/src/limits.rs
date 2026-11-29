@@ -1,6 +1,6 @@
 //! The words a thread's page gives the user's usage limits on its agent's provider account, as the daemon last heard
-//! of them, and how full the thread's context window is, from the fullest to the least, for the page to choose among
-//! as its room allows.
+//! of them, and how full the thread's context window is: for its session row from the fullest to the least, to choose
+//! among as its room allows, and for its details a window at a time, in the same words and colours.
 
 use crate::fit::columns;
 use nullcode_protocol::{Context, Heard, Limits, Models};
@@ -13,6 +13,12 @@ const OLD_AFTER: u64 = 15 * 60;
 
 /// How much of a window is used before it shows in the colour of a warning, as Claude Code warns.
 const NEAR: u8 = 75;
+
+/// What says that nothing has been heard yet, of the limits or of how full the context window is.
+pub const NOT_YET_KNOWN: &str = "not yet known";
+
+/// What says of the limits that the agent's provider offers no way to hear of them.
+const NO_SOURCE: &str = "no source";
 
 /// The ways to say a thread's limits, each fullest first, and each the same as the one before it or less of it.
 pub struct Said {
@@ -42,8 +48,8 @@ impl Form {
 pub fn said(limits: &Limits, now: u64, theme: &Theme) -> Said {
     let words = |text: &str| Said { fuller: vec![Form(vec![text.to_owned().fg(theme.muted)])], kept: Vec::new() };
     let windows = match limits {
-        Limits::NoSource => return words("limits: no source"),
-        Limits::NotYetKnown => return words("limits: not yet known"),
+        Limits::NoSource => return words(&format!("limits: {NO_SOURCE}")),
+        Limits::NotYetKnown => return words(&format!("limits: {NOT_YET_KNOWN}")),
         Limits::Heard { windows } => windows,
     };
     let windows: Vec<Window> = windows.iter().map(|heard| Window::of(heard, now)).collect();
@@ -66,24 +72,73 @@ pub fn said(limits: &Limits, now: u64, theme: &Theme) -> Said {
     }
 }
 
+/// A window of the limits, as a thread's details say it.
+pub struct Gauge {
+    pub name: String,
+    /// How much of it is used, in percent, and the colour that says so, where that is known and still holds.
+    pub used: Option<(u8, Color)>,
+    /// When it resets, or that it has, where the provider said when.
+    pub reset: Option<String>,
+}
+
+/// What a thread's details say of its limits.
+pub enum Gauged {
+    /// That nothing is known of them, and why.
+    Unknown(&'static str),
+    /// Each window heard, and how long ago the oldest of them was, once that matters.
+    Heard { windows: Vec<Gauge>, age: Option<String> },
+}
+
+/// What a thread's details say of `limits` at `now`, in seconds since the Unix epoch: every window, each in the words
+/// and the colour [`said`] gives it.
+pub fn gauged(limits: &Limits, now: u64, theme: &Theme) -> Gauged {
+    let windows = match limits {
+        Limits::NoSource => return Gauged::Unknown(NO_SOURCE),
+        Limits::NotYetKnown => return Gauged::Unknown(NOT_YET_KNOWN),
+        Limits::Heard { windows } => windows,
+    };
+    let windows: Vec<Window> = windows.iter().map(|heard| Window::of(heard, now)).collect();
+    let age = age(&windows.iter().collect::<Vec<_>>(), now);
+    let gauge = |window: Window| Gauge {
+        used: window.used.map(|used| (used, color(Some(used), theme))),
+        reset: window.reset(),
+        name: window.name,
+    };
+    Gauged::Heard { windows: windows.into_iter().map(gauge).collect(), age }
+}
+
+/// How full a context window is, as the session row and a thread's details both say it.
+pub struct Fill {
+    /// The tokens used, as T3 Code writes a count.
+    pub used: String,
+    /// Where the provider says the window's size: the size, likewise; how full the window is, in percent, at most a
+    /// hundred, as T3 Code has it; and the colour that says so, of a warning from 80% full and of an error from 90%,
+    /// as T3 Code colours it.
+    pub of: Option<(String, u8, Color)>,
+}
+
+/// How full `context` is.
+pub fn fill(Context { used, size }: Context, theme: &Theme) -> Fill {
+    let of = size.filter(|size| *size > 0).map(|size| {
+        let full = (used as f64 / size as f64 * 100.0).round().min(100.0) as u8;
+        let color = match full {
+            90.. => theme.error,
+            80.. => theme.warning,
+            _ => theme.muted,
+        };
+        (tokens(size), full, color)
+    });
+    Fill { used: tokens(used), of }
+}
+
 /// `said`, with how full the context window is in front of the fullest of it, as the fullest of all, so that it gives
-/// way first. It says the tokens used, against the window's size where that is known, as T3 Code says them, and is in
-/// the colour of a warning from 80% full, and of an error from 90%, as T3 Code colours it.
+/// way first. It says the tokens used, against the window's size where that is known, as T3 Code says them, in the
+/// colour [`fill`] gives it.
 pub fn with_context(mut said: Said, context: Option<Context>, theme: &Theme) -> Said {
-    let Some(Context { used, size }) = context else { return said };
-    let (words, color) = match size.filter(|size| *size > 0) {
-        Some(size) => {
-            let full = (used as f64 / size as f64 * 100.0).round();
-            let color = if full >= 90.0 {
-                theme.error
-            } else if full >= 80.0 {
-                theme.warning
-            } else {
-                theme.muted
-            };
-            (format!("context {} / {}", tokens(used), tokens(size)), color)
-        }
-        None => (format!("context {}", tokens(used)), theme.muted),
+    let Some(context) = context else { return said };
+    let (words, color) = match fill(context, theme) {
+        Fill { used, of: Some((size, _, color)) } => (format!("context {used} / {size}"), color),
+        Fill { used, of: None } => (format!("context {used}"), theme.muted),
     };
     let mut spans = vec![words.fg(color)];
     if let Some(Form(fullest)) = said.fuller.first().or(said.kept.first()) {
@@ -116,23 +171,30 @@ fn form(windows: &[&Window], theme: &Theme, said: fn(&Window) -> String) -> Form
         if !spans.is_empty() {
             spans.push(" · ".fg(theme.muted));
         }
-        let color = match window.used {
-            Some(100..) => theme.error,
-            Some(used) if used >= NEAR => theme.warning,
-            _ => theme.muted,
-        };
-        spans.push(said(window).fg(color));
+        spans.push(said(window).fg(color(window.used, theme)));
     }
     Form(spans)
 }
 
-/// `form`, which says `windows`, and how long ago the oldest of them was heard, once that matters.
-fn aged(Form(mut spans): Form, windows: &[&Window], now: u64, theme: &Theme) -> Form {
+/// The colour of a window `used` percent used: of a warning near its limit, and of an error at it.
+fn color(used: Option<u8>, theme: &Theme) -> Color {
+    match used {
+        Some(100..) => theme.error,
+        Some(used) if used >= NEAR => theme.warning,
+        _ => theme.muted,
+    }
+}
+
+/// How long ago the oldest of `windows` was heard, once that matters.
+fn age(windows: &[&Window], now: u64) -> Option<String> {
     let oldest = windows.iter().map(|window| window.heard).min().unwrap_or(now);
     let age = now.saturating_sub(oldest);
-    if age >= OLD_AFTER {
-        spans.push(format!(" ({} ago)", duration(age)).fg(theme.muted));
-    }
+    (age >= OLD_AFTER).then(|| format!("{} ago", duration(age)))
+}
+
+/// `form`, which says `windows`, and how long ago the oldest of them was heard, once that matters.
+fn aged(Form(mut spans): Form, windows: &[&Window], now: u64, theme: &Theme) -> Form {
+    spans.extend(age(windows, now).map(|age| format!(" ({age})").fg(theme.muted)));
     Form(spans)
 }
 
@@ -175,21 +237,29 @@ impl Window {
         self.used.is_some() || matches!(self.resets, Reset::Passed)
     }
 
-    /// The window's name, how much of it is used, and when it resets.
-    fn whole(&self) -> String {
-        match (&self.resets, self.used) {
-            (Reset::In(left), Some(used)) => format!("{} {used}%, resets in {}", self.name, duration(*left)),
-            (Reset::In(left), None) => format!("{} resets in {}", self.name, duration(*left)),
-            (Reset::Unknown | Reset::Passed, _) => self.used(),
+    /// When it resets, or that it has, where the provider said when.
+    fn reset(&self) -> Option<String> {
+        match self.resets {
+            Reset::Unknown => None,
+            Reset::In(left) => Some(format!("resets in {}", duration(left))),
+            Reset::Passed => Some("has reset".to_owned()),
         }
     }
 
-    /// The window's name and how much of it is used, or else when it resets.
+    /// The window's name, how much of it is used, and when it resets.
+    fn whole(&self) -> String {
+        match (self.used, self.reset()) {
+            (Some(used), Some(reset)) => format!("{} {used}%, {reset}", self.name),
+            _ => self.used(),
+        }
+    }
+
+    /// The window's name and how much of it is used, or else when it resets, or that it has.
     fn used(&self) -> String {
-        match (&self.resets, self.used) {
-            (Reset::Passed, _) => format!("{} has reset", self.name),
-            (_, Some(used)) => format!("{} {used}%", self.name),
-            (_, None) => self.whole(),
+        match (self.used, self.reset()) {
+            (Some(used), _) => format!("{} {used}%", self.name),
+            (None, Some(reset)) => format!("{} {reset}", self.name),
+            (None, None) => self.name.clone(),
         }
     }
 }

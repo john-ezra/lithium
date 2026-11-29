@@ -9,9 +9,10 @@
 //! that what they ask the user asks on its page too.
 //!
 //! A thread shows as a bar, a row under it of what its agent runs on and its limits, its conversation, and a message
-//! box. The screen decides which shows, and keeps what the connection follows: a thread opened once stays followed, so
-//! going back to it shows it at once, as it stands, and each new connection the link brings after one drops is asked
-//! again for every thread followed.
+//! box, and, where the terminal is wide enough, its details in a column on the page's right, which say what the row
+//! says in its place. The screen decides which shows, and keeps what the connection follows: a thread opened once
+//! stays followed, so going back to it shows it at once, as it stands, and each new connection the link brings after
+//! one drops is asked again for every thread followed.
 
 use crate::accounts::{self, Accounts};
 use crate::actions::{self, Actions};
@@ -21,6 +22,7 @@ use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
 use crate::chooser::{self, Chooser, Choosing, Chose};
 use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled};
+use crate::details::{self, Details};
 use crate::drafts::Drafts;
 use crate::find::{self, FindLine};
 use crate::fit::{
@@ -96,8 +98,8 @@ pub fn build(
 ) {
     let theme = app.theme();
     let (width, height) = app.size();
-    // The page's, which each view that shows over the page shares, and the list's.
-    let (room, threads) = (Room::new(width, height), Room::new(width, height));
+    // The page's, which each view that shows over the page shares, the list's, and the details'.
+    let (room, threads, beside) = (Room::new(width, height), Room::new(width, height), Room::new(0, height));
     // Each is cut to fit, so that the bar is a row.
     let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
     let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -167,11 +169,12 @@ pub fn build(
     let issues = Issues::new(app, &room);
     let schedules = Schedules::new(app, &room);
     let writer = WriterPage::new(app, &room);
+    let details = Details::new(app, &beside);
     let main = View::new(app).column().grow(1.0);
     main.add(&page).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view).add(&actions.view);
     main.add(&rewind.view).add(&search.view).add(&issues.view).add(&accounts.view).add(&schedules.view);
     main.add(&writer.view);
-    app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main));
+    app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
     let mut following = HashSet::new();
     let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
@@ -239,6 +242,8 @@ pub fn build(
         limits,
         session_said: RefCell::default(),
         session_room: Cell::new(false),
+        details,
+        detailed: Cell::new(false),
         now: Box::new(move || now()),
         message_box,
         message: message.clone(),
@@ -256,6 +261,7 @@ pub fn build(
         main,
         room,
         threads,
+        beside,
         columns: Columns::default(),
         refusal,
         visited: None,
@@ -274,7 +280,7 @@ pub fn build(
     } else {
         screen.borrow_mut().reveal(app);
     }
-    // What the session row says of the limits ages as time passes.
+    // What the session row and the details say of the limits ages as time passes.
     app.set_interval(AGES_EVERY, {
         let screen = Rc::downgrade(&screen);
         move |cx| {
@@ -827,6 +833,10 @@ struct Screen {
     session_said: RefCell<SessionSaid>,
     /// Whether the page, as last laid out, has room for the session row, whether it says anything or not.
     session_room: Cell<bool>,
+    /// On the page's right, where the terminal is wide enough, the details of the thread shown.
+    details: Details,
+    /// Whether the details, as last drawn, say all that the session row would, which is then not drawn.
+    detailed: Cell<bool>,
     /// The time, in seconds since the Unix epoch.
     now: Box<dyn Fn() -> u64>,
     /// Whose lower border names the keys that work now, but for those that answer a request.
@@ -859,6 +869,8 @@ struct Screen {
     room: Room,
     /// The list's room: the threads column, or else the whole terminal.
     threads: Room,
+    /// The details' room: the details column, of no columns where it does not show.
+    beside: Room,
     /// How the terminal's columns were last shared out.
     columns: Columns,
     /// Under the bar, what the page says of the daemon: why the link to it is down, or that it does not yet follow
@@ -1860,7 +1872,8 @@ impl Screen {
         self.title.visible(!title.is_empty());
         self.title.set_text(title);
         self.status.set_text(status);
-        let session = self.say_session(app, width);
+        self.detailed.set(self.say_details(app));
+        let session = !self.detailed.get() && self.say_session(app, width);
         let about = self.about_daemon(app);
         let reachable = self.reachable();
         let choosing = matches!(&self.shown, Shown::New(New { stage, .. }) if !matches!(stage, Stage::Starting(_)));
@@ -1979,8 +1992,47 @@ impl Screen {
         says
     }
 
+    /// Has the details say what they say of the page shown, if they show, and says whether they then say all that
+    /// the session row would: the page leaves the row out there, and draws it where the column does not show, or is
+    /// too short for all of it, so that the limits are in view either way.
+    fn say_details(&self, app: &App) -> bool {
+        if self.columns.details == 0 {
+            return false;
+        }
+        let conversation = match &self.shown {
+            Shown::Thread(conversation) => Some(conversation.borrow()),
+            Shown::New(_) => None,
+        };
+        let said = details::Said {
+            thread: conversation.as_ref().map(|conversation| conversation.thread()),
+            runs_on: self.runs_on(app),
+            agents: self.agents_of().map(|(_, agents)| agents).unwrap_or_default(),
+            now: (self.now)(),
+        };
+        self.details.draw(app, &said)
+    }
+
     /// What the session row would say now of the thread shown, if a thread is, in a terminal `width` columns wide.
     fn session_says(&self, app: &App, width: usize) -> Option<SessionSaid> {
+        let (model, mode) = self.runs_on(app)?;
+        let said = match &self.shown {
+            Shown::Thread(conversation) => {
+                let conversation = conversation.borrow();
+                let thread = conversation.thread();
+                let said = limits::said(&thread.limits, (self.now)(), &self.theme);
+                limits::with_context(said, thread.context, &self.theme)
+            }
+            Shown::New(_) => limits::Said { fuller: Vec::new(), kept: Vec::new() },
+        };
+        // The row's margins.
+        let (left, right) = session(app, &model, &mode, &said, width.saturating_sub(2));
+        Some((left, right.map(|form| form.0.clone()).unwrap_or_default()))
+    }
+
+    /// The model, with its options, and the mode that the page shown says its thread runs on, which the session row
+    /// and the details both say from here, so that they cannot differ: nothing for a new thread whose agent takes no
+    /// choice, or is yet to be named.
+    fn runs_on(&self, app: &App) -> Option<(String, String)> {
         let shown = |part: Option<&str>| part.map(|part| cut_end(app, &one_line(app, part), SETTING_MOST));
         // A thread whose agent takes the user's choice shows what a message sent now would run on, with the model the
         // program says it runs on where none is chosen.
@@ -1993,11 +2045,11 @@ impl Screen {
             let model = [Some(model)].into_iter().chain(options).flatten().filter(|part| !part.is_empty());
             (model.collect::<Vec<_>>().join(" · "), mode)
         };
-        let (model, mode, said) = match &self.shown {
+        match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let (model, mode) = match self.selection() {
+                Some(match self.selection() {
                     Some(mut selection) => {
                         // A message sent in the mode the thread runs in goes to the program's session as it is, which
                         // the program may have moved into another mode by itself.
@@ -2014,26 +2066,25 @@ impl Screen {
                         let (model, mode) = (thread.settings.model.as_deref(), thread.settings.mode.as_deref());
                         (shown(model).unwrap_or_default(), shown(mode).unwrap_or_default())
                     }
-                };
-                let said = limits::said(&thread.limits, (self.now)(), &self.theme);
-                (model, mode, limits::with_context(said, thread.context, &self.theme))
+                })
             }
-            Shown::New(_) => {
-                let (model, mode) = chosen(self.selection()?, None);
-                (model, mode, limits::Said { fuller: Vec::new(), kept: Vec::new() })
-            }
-        };
-        // The row's margins.
-        let (left, right) = session(app, &model, &mode, &said, width.saturating_sub(2));
-        Some((left, right.map(|form| form.0.clone()).unwrap_or_default()))
+            Shown::New(_) => Some(chosen(self.selection()?, None)),
+        }
     }
 
-    /// Has the session row say again what it says of the limits, as time has aged it, if the page shows, has room for
-    /// the row, and what the row would say has changed: the rest of the page is left as it is, unless the row comes to
-    /// say something where it said nothing, or the other way round, which changes the rows the page shares out. While
-    /// a view covers the page, the row is said again as the page shows again.
+    /// Has the details and the session row say again what they say of the limits, as time has aged it, if the page
+    /// shows: the details, if they show, and the row, if they leave it to be drawn, the page has room for it, and
+    /// what it would say has changed. The rest of the page is left as it is, unless the row comes to say something
+    /// where it said nothing, or the other way round, which changes the rows the page shares out. While a view covers
+    /// the page, both are said again as the page shows again.
     fn age(&self, app: &App) {
-        if !self.page_shows() || !self.session_room.get() {
+        if !self.page_shows() {
+            return;
+        }
+        if self.say_details(app) != self.detailed.get() {
+            return self.refresh(app);
+        }
+        if self.detailed.get() || !self.session_room.get() {
             return;
         }
         let width = usize::from(self.room.width());
@@ -2262,13 +2313,17 @@ impl Screen {
     }
 
     /// Shares the terminal's columns out as [`frame::share`] decides, among the threads, which show beside the page
-    /// wherever a page is behind them, and what shows beside them, and gives each its room. The list is the threads
-    /// column where that has columns, and else the whole screen while it has the keyboard.
+    /// wherever a page is behind them, what shows beside them, and the details, which show beside the page while no
+    /// view is over it, and gives each its room. The list is the threads column where that has columns, and else the
+    /// whole screen while it has the keyboard.
     fn frame(&mut self, app: &App) {
         let (width, height) = app.size();
-        self.columns = frame::share(width, frame::Wants { threads: !self.nowhere, details: false });
+        let paged = !self.nowhere && matches!(self.over, None | Some(Over::List));
+        self.columns = frame::share(width, frame::Wants { threads: !self.nowhere, details: paged });
         let (beside, listing) = (self.columns.threads > 0, self.over == Some(Over::List));
         self.room.set(self.columns.page, height);
+        self.beside.set(self.columns.details, height);
+        self.details.view.width(self.columns.details).visible(self.columns.details > 0);
         self.threads.set(if beside { self.columns.threads } else { width }, height);
         self.list.set_column(beside);
         self.list.view.width(self.threads.width()).visible(beside || listing);
@@ -4026,6 +4081,10 @@ impl Screen {
             app.focus(&focused);
         }
         self.draw_over(app);
+        // The page beside the threads has its room beside the details again.
+        if self.page_shows() {
+            self.refresh(app);
+        }
     }
 
     /// Acts on `key` while the palette shows, and says whether it did: a key it does not take is typed.

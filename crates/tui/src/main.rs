@@ -6,6 +6,7 @@ mod catch_up;
 mod changes;
 mod chooser;
 mod conversation;
+mod details;
 mod drafts;
 mod find;
 mod fit;
