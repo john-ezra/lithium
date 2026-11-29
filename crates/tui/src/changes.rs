@@ -8,8 +8,10 @@
 //! the folder, as [`printable`] leaves it, broken to fit, its every space kept, as it is laid out in rows. Only the
 //! rows that fit are given widgets, so a change of thousands of lines costs what a screenful does.
 
-use crate::fit::{broken, columns, cut_end, cut_start, fitted, one_line, printable, shown_reason, wrapped};
+use crate::fit::{broken, columns, cut_end, cut_start, one_line, printable, shown_reason, wrapped};
 use crate::frame::Room;
+use crate::keys::Hint;
+use crate::keys_line::KeysLine;
 use crate::machine::ThreadAt;
 use nullcode_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Since};
 use opentui::input::KeyEvent;
@@ -48,6 +50,8 @@ pub struct Changes {
     rule: Text,
     rows: View,
     keys: Text,
+    /// What the keys line names, which the keys view lists whole.
+    pub named: KeysLine,
     /// The thread whose changes show, and what is known of them.
     thread: Option<ThreadAt>,
     /// The turns of the thread that have ended, by the item that opened each, the oldest first, and the one whose own
@@ -135,7 +139,7 @@ enum Hunked<'a> {
 
 impl Changes {
     /// A view of no changes, hidden.
-    pub fn new(app: &App, room: &Room) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -171,6 +175,7 @@ impl Changes {
             rule,
             rows,
             keys,
+            named,
             thread: None,
             turns: Vec::new(),
             turn: None,
@@ -371,7 +376,7 @@ impl Changes {
         app: &App,
         down: Option<&str>,
         reachable: bool,
-        (threads, terminal): (Option<String>, Option<String>),
+        (threads, terminal): (Option<Hint>, Option<Hint>),
     ) {
         let (width, _) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
@@ -404,20 +409,20 @@ impl Changes {
         let files = self.files_read();
         let parts = self.parts(app);
         let scrolls = parts.change > 0 && self.chosen_rows(app) > parts.change;
-        let other_way = if self.side_by_side { "s one column" } else { "s side by side" };
+        let other_way = if self.side_by_side { Hint::own("s", "one column") } else { Hint::own("s", "side by side") };
         let keys = [
-            Some("esc back"),
-            (files > 1).then_some("tab file"),
+            Some(Hint::own("esc", "back")),
+            (files > 1).then_some(Hint::own("tab", "file")),
             (files > 0 && width >= SIDE_BY_SIDE_LEAST).then_some(other_way),
-            (!self.turns.is_empty()).then_some("←→ turn"),
-            scrolls.then_some("↑↓ scroll"),
-            reachable.then_some("r read again"),
-            threads.as_deref(),
-            Some("ctrl+c quit"),
-            terminal.as_deref().filter(|_| reachable),
+            (!self.turns.is_empty()).then_some(Hint::own("←→", "turn")),
+            scrolls.then_some(Hint::own("↑↓", "scroll")),
+            reachable.then_some(Hint::own("r", "read again")),
+            threads,
+            Some(Hint::own("ctrl+c", "quit")),
+            terminal.filter(|_| reachable),
         ];
-        let keys: Vec<&str> = keys.into_iter().flatten().collect();
-        self.keys.set_text(fitted(app, &keys, usize::from(width)));
+        let keys: Vec<Hint> = keys.into_iter().flatten().collect();
+        self.keys.set_text(self.named.row(app, keys, usize::from(width)));
         self.files.clear();
         self.rows.clear();
         let said = match &self.state {

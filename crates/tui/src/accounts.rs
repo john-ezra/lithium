@@ -3,8 +3,10 @@
 //! its program is started with, its launch arguments, and how it signs in, which the view's keys change. The value of a
 //! variable and an API key are typed in as dots and never drawn: the view says only that one is set.
 
-use crate::fit::{columns, cut_end, fitted, one_line, shown_reason};
+use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
+use crate::keys::Hint;
+use crate::keys_line::KeysLine;
 use crate::limits;
 use nullcode_protocol::{Account, AccountChange, SignIn};
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
@@ -97,6 +99,8 @@ pub struct Accounts {
     prompt: Text,
     notice: Text,
     keys: Text,
+    /// What the keys line names, which the keys view lists whole.
+    pub named: KeysLine,
     accounts: Vec<Account>,
     /// The name of the machine whose accounts show, where the interface links to more than one.
     machine: Option<String>,
@@ -111,7 +115,7 @@ pub struct Accounts {
 }
 
 impl Accounts {
-    pub fn new(app: &App, room: &Room, now: Box<dyn Fn() -> u64>) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, now: Box<dyn Fn() -> u64>) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -130,6 +134,7 @@ impl Accounts {
             prompt,
             notice,
             keys,
+            named,
             accounts,
             machine: None,
             cursor,
@@ -290,29 +295,38 @@ impl Accounts {
     }
 
     /// The keys that work now, the most important first.
-    fn keys_now(&self) -> Vec<&'static str> {
+    fn keys_now(&self) -> Vec<Hint> {
         let mut keys = match &self.asking {
-            Some((Asking::Remove(..), _)) => return vec!["ctrl+y remove", "any other key keeps it"],
-            Some(_) => return vec!["enter save", "esc cancel", "ctrl+u clear", "ctrl+c quit"],
+            Some((Asking::Remove(..), _)) => {
+                return vec![Hint::own("ctrl+y", "remove"), Hint::own("any other key", "keeps it")];
+            }
+            Some(_) => {
+                return vec![
+                    Hint::own("enter", "save"),
+                    Hint::own("esc", "cancel"),
+                    Hint::own("ctrl+u", "clear"),
+                    Hint::own("ctrl+c", "quit"),
+                ];
+            }
             None => Vec::new(),
         };
         let account = self.accounts.get(self.cursor.account());
         match self.cursor {
             Row::Account(_) => {
-                keys.extend(["a add account", "r rename"]);
+                keys.extend([Hint::own("a", "add account"), Hint::own("r", "rename")]);
                 if account.is_some_and(|account| !account.is_first()) {
-                    keys.push("d remove");
+                    keys.push(Hint::own("d", "remove"));
                 }
-                keys.push("v add variable");
+                keys.push(Hint::own("v", "add variable"));
             }
-            Row::Variable(..) => keys.extend(["enter set value", "d unset"]),
-            Row::Arguments(_) => keys.push("enter edit"),
+            Row::Variable(..) => keys.extend([Hint::own("enter", "set value"), Hint::own("d", "unset")]),
+            Row::Arguments(_) => keys.push(Hint::own("enter", "edit")),
             Row::SignIn(_) if account.and_then(|account| account.sign_in) == Some(SignIn::ApiKey) => {
-                keys.extend(["enter use Google account", "k replace key"]);
+                keys.extend([Hint::own("enter", "use Google account"), Hint::own("k", "replace key")]);
             }
-            Row::SignIn(_) => keys.push("enter use API key"),
+            Row::SignIn(_) => keys.push(Hint::own("enter", "use API key")),
         }
-        keys.extend(["esc back", "↑↓ move", "ctrl+c quit"]);
+        keys.extend([Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")]);
         keys
     }
 
@@ -342,7 +356,11 @@ impl Accounts {
             .set_text(self.machine.as_ref().map_or_else(|| "Accounts".to_owned(), |on| format!("Accounts on {on}")));
         let asked = self.asked(app);
         self.prompt.visible(asked.is_some()).set_text(cut_end(app, asked.as_deref().unwrap_or_default(), inside));
-        self.keys.set_text(fitted(app, &self.keys_now(), usize::from(width)));
+        let named = match self.asking {
+            Some((Asking::Remove(..), _)) => self.named.asked(app, self.keys_now(), usize::from(width)),
+            _ => self.named.row(app, self.keys_now(), usize::from(width)),
+        };
+        self.keys.set_text(named);
         self.rows.clear();
         let theme = self.theme;
         let mut lines: Vec<(Option<Row>, View)> = Vec::new();

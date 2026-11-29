@@ -23,12 +23,11 @@ use crate::chooser::{self, Chooser, Choosing, Chose};
 use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled};
 use crate::drafts::Drafts;
 use crate::find::{self, FindLine};
-use crate::fit::{
-    columns, cut_end, cut_start, fitted_yielding, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
-};
+use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::{self, Columns, Room};
 use crate::issues::{self, Issues};
-use crate::keys::{self, Command, Keys, Place, Pressed};
+use crate::keys::{self, Command, Hint, Keys, Place, Pressed};
+use crate::keys_line::KeysLine;
 use crate::limits::{self, Form, Said};
 use crate::link::{Disconnected, On, Reconnected};
 use crate::list::{Chosen, Here, List, branch_shown, organizing, standing_word, state_word};
@@ -153,20 +152,22 @@ pub fn build(
         move || now()
     });
     list.set_notifying(notifications.mode().hint());
-    let changes = Changes::new(app, &room);
+    let named = || KeysLine::new(&keys);
+    let changes = Changes::new(app, &room, named());
     let terminal = TerminalPage::new(app, &room);
-    let chooser = Chooser::new(app, &room);
-    let agents = Agents::new(app, &room);
-    let actions = Actions::new(app, &room);
-    let accounts = Accounts::new(app, &room, {
+    let chooser = Chooser::new(app, &room, named());
+    let agents = Agents::new(app, &room, named());
+    let actions = Actions::new(app, &room, named());
+    let accounts = Accounts::new(app, &room, named(), {
         let now = now.clone();
         Box::new(move || now())
     });
-    let rewind = Rewind::new(app, &room);
-    let search = Search::new(app, &room, home.clone());
-    let issues = Issues::new(app, &room);
-    let schedules = Schedules::new(app, &room);
-    let writer = WriterPage::new(app, &room);
+    let rewind = Rewind::new(app, &room, named());
+    let search = Search::new(app, &room, named(), home.clone());
+    let issues = Issues::new(app, &room, named());
+    let schedules = Schedules::new(app, &room, named());
+    let writer = WriterPage::new(app, &room, named());
+    let page_keys = named();
     let main = View::new(app).column().grow(1.0);
     main.add(&page).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view).add(&actions.view);
     main.add(&rewind.view).add(&search.view).add(&issues.view).add(&accounts.view).add(&schedules.view);
@@ -217,6 +218,7 @@ pub fn build(
         issues,
         search,
         searched_from: None,
+        keys_from: None,
         find_after: None,
         accounts,
         schedules,
@@ -265,6 +267,7 @@ pub fn build(
         focused: true,
         notifications,
         keys,
+        named: page_keys,
         send: Box::new(send),
     }));
     // The page the screen starts on is the first that back can go to.
@@ -479,6 +482,8 @@ enum Over {
     Issues,
     /// The search of the daemon's threads.
     Search,
+    /// Every key, which shows in the search's view.
+    Keys,
     /// The user's accounts with the providers.
     Accounts,
     /// The daemon's scheduled tasks.
@@ -491,7 +496,9 @@ impl Over {
     /// Whether it is about the thread shown, and so goes when the thread does.
     fn is_about_the_thread(self) -> bool {
         match self {
-            Self::List | Self::Search | Self::Issues | Self::Accounts | Self::Schedules | Self::Writer => false,
+            Self::List | Self::Search | Self::Keys | Self::Issues | Self::Accounts | Self::Schedules | Self::Writer => {
+                false
+            }
             Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions | Self::Rewind => true,
         }
     }
@@ -791,6 +798,8 @@ struct Screen {
     /// The view the search shows in place of, which stays as it was, unseen, for escape to give back, and what had the
     /// keyboard in it.
     searched_from: Option<(Over, Option<AnyWidget>)>,
+    /// Where the keys view was opened, while it shows.
+    keys_from: Option<KeysFrom>,
     /// What find is to look for in a thread chosen in the search once it shows, from the message that matched.
     find_after: Option<(ThreadAt, String, ItemId)>,
     accounts: Accounts,
@@ -876,6 +885,8 @@ struct Screen {
     notifications: Notifications,
     /// The keys that run the commands, as the table binds them, and the keybindings file over it.
     keys: Rc<RefCell<Keys>>,
+    /// What the page's keys line names, which the keys view lists whole.
+    named: KeysLine,
     send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
 }
 
@@ -933,10 +944,46 @@ fn shown_by(over: Over) -> Option<Command> {
         Over::Rewind => Some(Command::Rewind),
         Over::Issues => Some(Command::Issues),
         Over::Search => Some(Command::Palette),
+        Over::Keys => Some(Command::Keys),
         Over::Accounts => Some(Command::Accounts),
         // The list's own key that gives the page back is among its commands.
         Over::List | Over::Schedules | Over::Writer => None,
     }
+}
+
+/// Where the keys view was opened, as it stood then.
+struct KeysFrom {
+    /// The heading its keys are listed under.
+    heading: &'static str,
+    /// The keys its keys line named, whether the line had room for them or not.
+    hints: Vec<Hint>,
+    /// The commands whose keys ran them there, those the keys line named first, each as the palette would call it
+    /// there.
+    ran: Vec<(Command, &'static str)>,
+}
+
+/// The headings the keys view lists the commands that do not work where it was opened under, by where they work.
+const PLACES: [(Place, &str); 4] = [
+    (Place::Anywhere, "Anywhere but the terminal"),
+    (Place::Page, "On a thread's page"),
+    (Place::PageOrList, "On the page and in the list"),
+    (Place::List, "In the threads list"),
+];
+
+/// Where the commands of `place` work, in the few words a row of the keys view has for it.
+fn place_word(place: Place) -> &'static str {
+    match place {
+        Place::Anywhere => "anywhere",
+        Place::Page => "page",
+        Place::List => "list",
+        Place::PageOrList => "page and list",
+    }
+}
+
+/// `text` with its first letter a capital, as the commands' titles have theirs.
+fn capitalized(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
 }
 
 /// The most lines of the message box's text that show at once.
@@ -1313,7 +1360,8 @@ impl Screen {
             self.kept_drafts.flush();
         }
         // As T3 Code opens its command palette from anywhere but the terminal.
-        if let Pressed::Runs(_) = self.command_key(app, key, |command| command == Command::Palette) {
+        if let Pressed::Runs(_) = self.command_key(app, key, |command| keys::entry_of(command).place == Place::Anywhere)
+        {
             return true;
         }
         if let Some(over) = self.over {
@@ -1424,7 +1472,7 @@ impl Screen {
             Over::Actions => self.actions_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Rewind => self.rewind_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Issues => self.issues_key(app, key, back) && !key.matches("ctrl+c"),
-            Over::Search => self.search_key(app, key, back) && !key.matches("ctrl+c"),
+            Over::Search | Over::Keys => self.search_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Accounts => self.accounts_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Schedules => self.schedules_key(app, key) && !key.matches("ctrl+c"),
             Over::Writer => self.writer_key(app, key) && !key.matches("ctrl+c"),
@@ -1492,6 +1540,7 @@ impl Screen {
         }
         match command {
             Command::Palette => !matches!(self.over, Some(Over::Terminal | Over::Search)),
+            Command::Keys => !matches!(self.over, Some(Over::Terminal | Over::Keys)),
             Command::Threads | Command::AddProject => !self.starting(),
             Command::Accounts => true,
             Command::Kept => !self.kept.is_empty(),
@@ -1531,7 +1580,8 @@ impl Screen {
             return self.list_chose(app, chosen);
         }
         match command {
-            Command::Palette => self.show_search(app),
+            Command::Palette => self.show_search(app, Over::Search),
+            Command::Keys => self.show_search(app, Over::Keys),
             Command::Threads => self.show_list(app),
             // The list's own, which the palette runs from a page: the list shows, and runs it.
             Command::AddProject => {
@@ -1877,45 +1927,47 @@ impl Screen {
         let works = |command| self.works(app, command);
         // Each with whether it gives way first where the row has no room for every key, so that quitting, the tool
         // calls, and the Git actions stay named on a terminal of 80 columns.
-        let named =
-            |command: Command, word: &str| Some((bindings.hint(command, word, works)?, keys::entry_of(command).yields));
+        let named = |command: Command, word: &'static str| bindings.hint(command, word, works);
         let key = |command: Command| named(command, keys::entry_of(command).hint);
-        let own = |hint: &str, yields: bool| Some((hint.to_owned(), yields));
+        let own = |key: &'static str, does: &'static str, yields: bool| {
+            let hint = Hint::own(key, does);
+            Some(if yields { hint.yielding() } else { hint })
+        };
         let hints = [
             (queue && stops).then(|| key(Command::Stop)).flatten(),
             (queue && running && !stops).then(|| named(Command::Stop, "interrupt")).flatten(),
-            (reachable && editing).then(|| own("esc cancel", false)).flatten(),
+            (reachable && editing).then(|| own("esc", "cancel", false)).flatten(),
             key(Command::Threads),
             (!self.kept.is_empty()).then(|| key(Command::Kept)).flatten(),
             sends
                 .then(|| match () {
-                    () if editing => own("enter save", false),
-                    () if resumes => own("enter resume", false),
-                    () => own("enter send", false),
+                    () if editing => own("enter", "save", false),
+                    () if resumes => own("enter", "resume", false),
+                    () => own("enter", "send", false),
                 })
                 .flatten(),
-            (reachable && editing).then(|| own("ctrl+x remove", false)).flatten(),
+            (reachable && editing).then(|| own("ctrl+x", "remove", false)).flatten(),
             // While a turn runs, the ways to send into it matter more than the help that gives way after them.
             (queue && turn).then(|| key(Command::Queue)).flatten(),
             (reachable && turn && (editing || waits)).then(|| key(Command::SendNow)).flatten(),
             (queue && waits).then(|| key(Command::EditQueued)).flatten(),
-            away.then(|| own("ctrl+end latest", true)).flatten(),
-            self.unattaches().then(|| own("backspace unattach", true)).flatten(),
+            away.then(|| own("ctrl+end", "latest", true)).flatten(),
+            self.unattaches().then(|| own("backspace", "unattach", true)).flatten(),
             views.then(|| key(Command::Changes)).flatten(),
             self.rewinds().then(|| key(Command::Rewind)).flatten(),
             (views && self.has_agents()).then(|| key(Command::Agents)).flatten(),
             (reachable && !self.starting() && self.selection().is_some()).then(|| key(Command::Settings)).flatten(),
-            naming.then(|| own("tab message", false)).flatten(),
-            (worktree && !naming).then(|| own("tab branch", false)).flatten(),
+            naming.then(|| own("tab", "message", false)).flatten(),
+            (worktree && !naming).then(|| own("tab", "branch", false)).flatten(),
             choosing.then(|| named(Command::Worktree, if worktree { "no worktree" } else { "worktree" })).flatten(),
-            own("ctrl+c quit", false),
+            own("ctrl+c", "quit", false),
             views.then(|| key(Command::Terminal)).flatten(),
             (calls && !editing).then(|| key(Command::Calls)).flatten(),
             views.then(|| key(Command::Git)).flatten(),
             reachable.then(|| key(Command::Issues)).flatten(),
             (!naming && !editing).then(|| key(Command::Image)).flatten(),
-            (!naming).then(|| own("shift+enter new line", true)).flatten(),
-            scrolls.then(|| own("pgup pgdn scroll", true)).flatten(),
+            (!naming).then(|| own("shift+enter", "new line", true)).flatten(),
+            scrolls.then(|| own("pgup pgdn", "scroll", true)).flatten(),
             self.shown_id().is_some().then(|| key(Command::Find)).flatten(),
             self.up(self.on).then(|| key(Command::Palette)).flatten(),
             key(Command::Accounts),
@@ -1925,22 +1977,20 @@ impl Screen {
         let threads_key = bindings.key_of(Command::Threads, works);
         drop(bindings);
         let menu = (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu);
-        let hints = hints.into_iter().flatten().filter(|(hint, _)| {
-            let key = hint.split(' ').next().unwrap_or_default();
-            menu.is_none_or(|menu| !menu.takes(key))
-        });
+        let hints = hints.into_iter().flatten().filter(|hint| menu.is_none_or(|menu| !menu.takes(&hint.key)));
         let finding = self.find.is_open() && self.shown_id().is_some();
-        let fixed = |hints: &[&str]| hints.iter().map(|hint| ((*hint).to_owned(), false)).collect::<Vec<_>>();
-        let hints: Vec<(String, bool)> = match (among_calls, finding) {
-            (true, _) => fixed(&["↑↓ call", "enter open or close", "esc back", "ctrl+c quit"]),
-            (false, true) => {
-                let scroll = scrolls.then_some(("pgup pgdn scroll".to_owned(), true));
-                let mut hints = fixed(&["enter next", "shift+enter previous", "esc close"]);
-                hints.extend(scroll);
-                hints.extend(fixed(&["ctrl+c quit"]));
-                hints
+        let quit = Hint::own("ctrl+c", "quit");
+        let hints: Vec<Hint> = match (among_calls, finding) {
+            (true, _) => {
+                vec![Hint::own("↑↓", "call"), Hint::own("enter", "open or close"), Hint::own("esc", "back"), quit]
             }
-            (false, false) => fixed(menu.map_or(&[][..], Menu::hints)).into_iter().chain(hints).collect(),
+            (false, true) => {
+                let scroll = scrolls.then(|| Hint::own("pgup pgdn", "scroll").yielding());
+                let find =
+                    [Hint::own("enter", "next"), Hint::own("shift+enter", "previous"), Hint::own("esc", "close")];
+                find.into_iter().chain(scroll).chain([quit]).collect()
+            }
+            (false, false) => menu.map_or(&[][..], Menu::hints).iter().cloned().chain(hints).collect(),
         };
         if let Shown::Thread(conversation) = &self.shown {
             self.find.show_count(conversation.borrow().found());
@@ -1948,7 +1998,7 @@ impl Screen {
         // The page's keys are named only while it has the keyboard, as they act only then.
         let hints = if self.over.is_none() { hints } else { Vec::new() };
         // The border's two corners, and a stretch of it on each side of the title.
-        self.message_box.bottom_title(fitted_yielding(app, hints, width.saturating_sub(4)));
+        self.message_box.bottom_title(self.named.row(app, hints, width.saturating_sub(4)));
         let others = self.list.asking_besides(self.shown_id());
         let threads_key = threads_key.map(|key| format!(" · {key}")).unwrap_or_default();
         let says = match others {
@@ -2329,8 +2379,8 @@ impl Screen {
                     self.rewind.show(app, conversation.borrow().thread());
                 }
             }
-            // The palette is shown, and given the keyboard, once it covers the page.
-            Over::Search => {}
+            // The palette and the keys view are shown, and given the keyboard, once they cover the page.
+            Over::Search | Over::Keys => {}
             Over::Accounts => {
                 self.accounts_on = self.on;
                 let accounts = self.offered(self.on).map(|offered| offered.accounts.clone()).unwrap_or_default();
@@ -2976,8 +3026,9 @@ impl Screen {
             Over::Rewind => self.rewind.hide(),
             Over::Issues => self.issues.hide(),
             Over::Schedules => self.schedules.hide(),
-            Over::Search => {
+            Over::Search | Over::Keys => {
                 self.search.hide();
+                self.keys_from = None;
                 // What the search showed in place of goes with it, where escape did not give it back.
                 if let Some((under, _)) = self.searched_from.take() {
                     self.hide(under);
@@ -3019,6 +3070,11 @@ impl Screen {
                 self.agents.draw(app, &title, agents);
             }
             Some(Over::Search) => self.search.draw(app, &self.list.on(self.on), down),
+            Some(Over::Keys) => {
+                // Listed anew, so that a key the keybindings file has just rebound is named as it is bound now.
+                self.search.list_keys(self.keys_listed());
+                self.search.draw(app, &self.list.on(self.on), down);
+            }
             Some(Over::Actions) => {
                 if let Shown::Thread(conversation) = &self.shown {
                     let conversation = conversation.borrow();
@@ -3949,11 +4005,18 @@ impl Screen {
         self.redraw(app);
     }
 
-    /// Shows the search in place of the page or of the view that shows there, which escape goes back to. A view stays
-    /// as it is under the search, as T3 Code's palette leaves what it covers in place.
-    fn show_search(&mut self, app: &App) {
-        // Asked before the palette covers it, since what works depends on what has the keyboard.
-        let offered = self.palette_commands(app);
+    /// Shows `which` of the palette and the keys view in place of the page or of the view that shows there, which
+    /// escape goes back to. A view stays as it is under it, as T3 Code's palette leaves what it covers in place. Where
+    /// the other of the two shows, it goes first, so that this one shows over what that one covered.
+    fn show_search(&mut self, app: &App, which: Over) {
+        if matches!(self.over, Some(Over::Search | Over::Keys)) {
+            self.leave_search(app);
+        }
+        // Asked before the view covers it, since what works depends on what has the keyboard.
+        let (offered, from) = match which {
+            Over::Keys => (Vec::new(), Some(self.keys_here(app))),
+            _ => (self.palette_commands(app), None),
+        };
         let focused = app.focused();
         if let Some(over) = self.over.take() {
             self.view_of(over).visible(false);
@@ -3962,9 +4025,95 @@ impl Screen {
             }
             self.searched_from = Some((over, focused));
         }
-        self.cover(app, Over::Search);
-        self.search.show(self.shown_id().map(|shown| shown.id), offered);
+        self.cover(app, which);
+        match from {
+            Some(from) => {
+                self.keys_from = Some(from);
+                self.search.show_keys(self.keys_listed());
+            }
+            None => self.search.show(self.shown_id().map(|shown| shown.id), offered),
+        }
         self.draw_over(app);
+    }
+
+    /// Where the keyboard is now, for the keys view: the heading for it, every key its keys line names, and every
+    /// command whose key runs it there now. On the page and in the list those are the table's that work there; a
+    /// view over the page, and the list while it asks something, run only those their keys line names and those that
+    /// work anywhere.
+    fn keys_here(&self, app: &App) -> KeysFrom {
+        let (heading, hints) = match self.over {
+            None => ("Here, on the page", self.named.all()),
+            Some(Over::List) => ("Here, in the threads list", self.list.named.all()),
+            Some(Over::Changes) => ("Here, in the changes", self.changes.named.all()),
+            Some(Over::Chooser) => ("Here, in the chooser", self.chooser.named.all()),
+            Some(Over::Agents) => ("Here, among the agents", self.agents.named.all()),
+            Some(Over::Actions) => ("Here, in the Git actions", self.actions.named.all()),
+            Some(Over::Rewind) => ("Here, in Edit from here", self.rewind.named.all()),
+            Some(Over::Issues) => ("Here, in the issues", self.issues.named.all()),
+            Some(Over::Accounts) => ("Here, in the accounts", self.accounts.named.all()),
+            Some(Over::Schedules) => ("Here, in the scheduled tasks", self.schedules.named.all()),
+            Some(Over::Writer) => ("Here, in the writer", self.writer.named.all()),
+            // The terminal's keys are its shell's, and the other two give way before this is asked.
+            Some(Over::Terminal | Over::Search | Over::Keys) => ("Here", Vec::new()),
+        };
+        let place = self.place();
+        let in_view = self.over.is_some_and(|over| over != Over::List || self.list.asks_the_user());
+        let runs = |entry: &&keys::Entry| match in_view {
+            true => entry.place == Place::Anywhere,
+            false => entry.place.holds(place),
+        };
+        let named = hints.iter().filter_map(|hint| hint.command);
+        let others = keys::COMMANDS.iter().filter(runs).map(|entry| entry.command);
+        let others = others.filter(|command| self.works(app, *command));
+        let mut ran: Vec<Command> = Vec::new();
+        for command in named.chain(others) {
+            if !ran.contains(&command) {
+                ran.push(command);
+            }
+        }
+        let ran = ran.into_iter().map(|command| (command, self.command_title(app, command))).collect();
+        KeysFrom { heading, hints, ran }
+    }
+
+    /// What the keys view lists, each command by the key that runs it as the keys are bound now: first the keys that
+    /// work where it was opened, in the order its keys line names them, then the commands that run there besides, and
+    /// then the rest of the table under where each works, as T3 Code lists its keybindings in groups.
+    fn keys_listed(&self) -> Vec<search::Section> {
+        let Some(from) = &self.keys_from else { return Vec::new() };
+        let bindings = self.keys.borrow();
+        let ran = |command: Command| from.ran.iter().any(|(ran, _)| *ran == command);
+        let listed = |command: Command, here: bool| {
+            let entry = keys::entry_of(command);
+            // Where it does not run now, the key is the one bound to it, whatever else that key runs meanwhile.
+            let bound = if here { bindings.bound(command, ran) } else { bindings.bound(command, |_| false) };
+            let title = from.ran.iter().find(|(ran, _)| *ran == command).map_or(entry.title, |(_, title)| title);
+            let when = bound.as_ref().and_then(|bound| bound.when.as_ref()).map(|when| format!("when {when}"));
+            let place = here.then(|| place_word(entry.place).to_owned()).into_iter().chain(when);
+            search::Listed {
+                does: title.to_owned(),
+                key: bound.map(|bound| bound.key),
+                place: place.collect::<Vec<_>>().join(", "),
+                words: [entry.hint, entry.name].into_iter().chain(entry.keywords.iter().copied()).collect(),
+            }
+        };
+        let named = from.hints.iter().map(|hint| match hint.command {
+            Some(command) => listed(command, true),
+            None => search::Listed {
+                does: capitalized(hint.does),
+                key: Some(hint.key.to_string()),
+                place: String::new(),
+                words: Vec::new(),
+            },
+        });
+        let hinted = |command: Command| from.hints.iter().any(|hint| hint.command == Some(command));
+        let others =
+            from.ran.iter().filter(|(command, _)| !hinted(*command)).map(|(command, _)| listed(*command, true));
+        let mut sections = vec![(from.heading, named.chain(others).collect())];
+        for (place, heading) in PLACES {
+            let rest = keys::COMMANDS.iter().filter(|entry| entry.place == place && !ran(entry.command));
+            sections.push((heading, rest.map(|entry| listed(entry.command, false)).collect()));
+        }
+        sections
     }
 
     /// The view that shows `over`.
@@ -3979,7 +4128,7 @@ impl Screen {
             Over::Rewind => &self.rewind.view,
             Over::Issues => &self.issues.view,
             Over::Schedules => &self.schedules.view,
-            Over::Search => &self.search.view,
+            Over::Search | Over::Keys => &self.search.view,
             Over::Accounts => &self.accounts.view,
             Over::Writer => &self.writer.view,
         }
@@ -4009,7 +4158,7 @@ impl Screen {
         }
     }
 
-    /// Hides the palette, giving back what it showed in place of as it was, or else the page.
+    /// Hides the palette or the keys view, giving back what it showed in place of as it was, or else the page.
     fn leave_search(&mut self, app: &App) {
         let Some((over, focused)) = self.searched_from.take() else { return self.reveal(app) };
         self.hide(Over::Search);
@@ -4028,7 +4177,8 @@ impl Screen {
         self.draw_over(app);
     }
 
-    /// Acts on `key` while the palette shows, and says whether it did: a key it does not take is typed.
+    /// Acts on `key` while the palette or the keys view shows, and says whether it did: a key it does not take is
+    /// typed.
     fn search_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         let Some(chosen) = self.search.key(key, &self.list.on(self.on), back) else { return false };
         match chosen {
@@ -4036,7 +4186,9 @@ impl Screen {
             // A command runs where the palette was opened: in the list, or else on the page.
             Some(search::Chosen::Run(command)) => {
                 self.leave_search(app);
-                if self.over.is_some_and(|over| over != Over::List) {
+                // One that works anywhere runs over the view the palette covered.
+                let anywhere = keys::entry_of(command).place == Place::Anywhere;
+                if self.over.is_some_and(|over| over != Over::List) && !anywhere {
                     self.reveal(app);
                 }
                 if self.works(app, command) {
@@ -4090,7 +4242,7 @@ impl Screen {
         {
             self.search.unanswered("the daemon cannot be reached");
         }
-        if self.over == Some(Over::Search) {
+        if matches!(self.over, Some(Over::Search | Over::Keys)) {
             self.draw_over(app);
         }
     }
@@ -4463,6 +4615,21 @@ mod tests {
 
         assert!(!rows(&unmoved)[0].starts_with("Threads"), "the default key still ran it:\n{unmoved}");
         assert!(rows(&list)[0].starts_with("Threads"), "the key bound did not run it:\n{list}");
+    }
+
+    /// The keys view names a command by the key that runs it now: one the keybindings file has rebound shows by the
+    /// key bound, and not by the table's, which no longer runs it.
+    #[test]
+    fn the_keys_view_names_a_rebound_command_by_the_key_bound_and_not_the_default() {
+        rebind(r#"[{ "key": "alt+d", "command": "diff.toggle" }]"#);
+        let (app, _) = screen();
+        app.press("alt+k");
+        app.type_text("diff");
+        app.advance(search::PAUSE);
+        let keys = settled(&app);
+
+        assert!(keys.contains("alt+d"), "the key bound is not named:\n{keys}");
+        assert!(!keys.contains("ctrl+o"), "the default key is still named:\n{keys}");
     }
 
     /// Opens the thread numbered `thread`, titled `title`, from the palette, as the daemon answers its request numbered
@@ -5607,7 +5774,7 @@ mod tests {
         assert!(!folder_itself.contains("worktree on"), "{folder_itself}");
         assert!(keys(&folder_itself).contains("ctrl+g worktree"), "{folder_itself}");
         assert_eq!(choice(&chosen), "in a new worktree on branch named by the daemon", "{chosen}");
-        assert_eq!(keys(&chosen), "ctrl+t threads · tab message · ctrl+g no worktree · ctrl+c quit", "{chosen}");
+        assert_eq!(keys(&chosen), "ctrl+t threads · tab message · ctrl+g no worktree · alt+k keys", "{chosen}");
         assert_eq!(choice(&named), "in a new worktree on branch feat/login", "{named}");
         assert!(typing.contains("│ Hello"), "the message was not typed in its box:\n{typing}");
         assert!(keys(&typing).starts_with("ctrl+t threads · enter send · tab branch · ctrl+g no worktree"), "{typing}");

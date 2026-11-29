@@ -2,8 +2,10 @@
 //! then the tasks it delegated, newest first, each with where it stands, what it is, and what it runs on. Enter opens
 //! the one chosen, and x stops one that runs, as escape on its own page would.
 
-use crate::fit::{columns, cut_end, fitted, one_line};
+use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
+use crate::keys::Hint;
+use crate::keys_line::KeysLine;
 use crate::machine::ThreadAt;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -38,6 +40,8 @@ pub struct Agents {
     title: Text,
     rows: View,
     keys: Text,
+    /// What the keys line names, which the keys view lists whole.
+    pub named: KeysLine,
     shown: Vec<Agent>,
     /// The row chosen.
     cursor: usize,
@@ -52,10 +56,16 @@ const STATE_COLUMNS: usize = 10;
 /// The fewest columns a title is cut to before what its agent runs on gives way to it.
 const TITLE_LEAST: usize = 12;
 
-const KEYS: &[&str] = &["enter open", "esc back", "x stop", "↑↓ choose", "ctrl+c quit"];
+const KEYS: &[Hint] = &[
+    Hint::own("enter", "open"),
+    Hint::own("esc", "back"),
+    Hint::own("x", "stop"),
+    Hint::own("↑↓", "choose"),
+    Hint::own("ctrl+c", "quit"),
+];
 
 impl Agents {
-    pub fn new(app: &App, room: &Room) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -63,7 +73,7 @@ impl Agents {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&keys);
         view.visible(false);
-        Self { view, title, rows, keys, shown: Vec::new(), cursor: 0, theme, room: room.clone() }
+        Self { view, title, rows, keys, named, shown: Vec::new(), cursor: 0, theme, room: room.clone() }
     }
 
     /// Shows the agents of the thread `title`, `agents`, from the first.
@@ -106,7 +116,7 @@ impl Agents {
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         self.title.set_text(cut_end(app, &format!("Agents · {}", one_line(app, title)), inside));
-        self.keys.set_text(fitted(app, KEYS, usize::from(width)));
+        self.keys.set_text(self.named.row(app, KEYS.to_vec(), usize::from(width)));
         self.rows.clear();
         let theme = &self.theme;
         let room = usize::from(height).saturating_sub(2);

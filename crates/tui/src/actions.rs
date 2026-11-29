@@ -9,8 +9,10 @@
 //! shows until another is run or the view is closed. What the daemon sends is from outside, so each path and each
 //! reason is made one line before it shows.
 
-use crate::fit::{columns, cut_end, cut_start, fitted, one_line, shown_reason};
+use crate::fit::{columns, cut_end, cut_start, one_line, shown_reason};
 use crate::frame::Room;
+use crate::keys::Hint;
+use crate::keys_line::KeysLine;
 use crate::machine::ThreadAt;
 use nullcode_protocol::{GitAct, GitAction, GitDone, GitStatus, PullRequestState};
 use opentui::input::KeyEvent;
@@ -91,6 +93,8 @@ pub struct Actions {
     message_box: View,
     message: Textarea,
     keys: Text,
+    /// What the keys line names, which the keys view lists whole.
+    pub named: KeysLine,
     theme: Theme,
     /// Where it draws.
     room: Room,
@@ -109,7 +113,7 @@ pub struct Actions {
 }
 
 impl Actions {
-    pub fn new(app: &App, room: &Room) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -143,6 +147,7 @@ impl Actions {
             message_box,
             message,
             keys,
+            named,
             theme,
             room: room.clone(),
             thread: None,
@@ -419,7 +424,7 @@ impl Actions {
         for line in lines.into_iter().take(room) {
             self.rows.add(&line.view(app));
         }
-        self.keys.set_text(fitted(app, &self.key_names(reachable), usize::from(width)));
+        self.keys.set_text(self.named.row(app, self.key_names(reachable), usize::from(width)));
     }
 
     /// Where the folder stands: the folder, and the branch with its upstream and how far it is from it.
@@ -529,7 +534,7 @@ impl Actions {
         Some(Line::text(cut_end(app, &text, inside), if said.failed { theme.error } else { theme.success }))
     }
 
-    fn key_names(&self, reachable: bool) -> Vec<&'static str> {
+    fn key_names(&self, reachable: bool) -> Vec<Hint> {
         let idle = self.acts(reachable);
         match &self.stage {
             Stage::Menu => {
@@ -539,50 +544,54 @@ impl Actions {
                     |at: usize| status.is_some_and(|status| menu(status).get(at).is_some_and(|item| item.1.is_none()));
                 [
                     (idle && quick.act.is_some()).then_some(quick_key(&quick)),
-                    (idle && enabled(0)).then_some("c commit"),
-                    (idle && enabled(1)).then_some("p push"),
-                    (idle && enabled(2)).then_some("r create pr"),
-                    Some("esc back"),
-                    Some("ctrl+c quit"),
+                    (idle && enabled(0)).then_some(Hint::own("c", "commit")),
+                    (idle && enabled(1)).then_some(Hint::own("p", "push")),
+                    (idle && enabled(2)).then_some(Hint::own("r", "create pr")),
+                    Some(Hint::own("esc", "back")),
+                    Some(Hint::own("ctrl+c", "quit")),
                 ]
                 .into_iter()
                 .flatten()
                 .collect()
             }
             Stage::Commit(form) => [
-                idle.then_some("enter commit"),
-                idle.then_some("ctrl+n commit on new branch"),
-                Some(if form.on_files { "tab message" } else { "tab files" }),
-                form.on_files.then_some("space include"),
-                form.on_files.then_some("a all"),
-                Some("esc cancel"),
-                Some("ctrl+c quit"),
-                (!form.on_files).then_some("shift+enter new line"),
+                idle.then_some(Hint::own("enter", "commit")),
+                idle.then_some(Hint::own("ctrl+n", "commit on new branch")),
+                Some(if form.on_files { Hint::own("tab", "message") } else { Hint::own("tab", "files") }),
+                form.on_files.then_some(Hint::own("space", "include")),
+                form.on_files.then_some(Hint::own("a", "all")),
+                Some(Hint::own("esc", "cancel")),
+                Some(Hint::own("ctrl+c", "quit")),
+                (!form.on_files).then_some(Hint::own("shift+enter", "new line")),
             ]
             .into_iter()
             .flatten()
             .collect(),
             Stage::Confirm(pending) => {
                 let feature = feature_branch_unavailable(pending, self.status()).is_none();
-                [idle.then_some("enter continue"), (idle && feature).then_some("f feature branch"), Some("esc abort")]
-                    .into_iter()
-                    .flatten()
-                    .collect()
+                [
+                    idle.then_some(Hint::own("enter", "continue")),
+                    (idle && feature).then_some(Hint::own("f", "feature branch")),
+                    Some(Hint::own("esc", "abort")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
             }
         }
     }
 }
 
 /// The key line's name for the quick action.
-fn quick_key(quick: &Quick) -> &'static str {
+fn quick_key(quick: &Quick) -> Hint {
     match quick.label {
-        "Commit" => "enter commit",
-        "Commit & push" => "enter commit & push",
-        "Commit, push & PR" => "enter commit, push & pr",
-        "Push" => "enter push",
-        "Push & create PR" => "enter push & create pr",
-        "Pull" => "enter pull",
-        _ => "enter create pr",
+        "Commit" => Hint::own("enter", "commit"),
+        "Commit & push" => Hint::own("enter", "commit & push"),
+        "Commit, push & PR" => Hint::own("enter", "commit, push & pr"),
+        "Push" => Hint::own("enter", "push"),
+        "Push & create PR" => Hint::own("enter", "push & create pr"),
+        "Pull" => Hint::own("enter", "pull"),
+        _ => Hint::own("enter", "create pr"),
     }
 }
 

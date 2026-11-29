@@ -5,8 +5,10 @@
 //! chooser, from a project's row in the list, sets what the project's new threads start on, and the mode new threads
 //! start in where a project names none, as T3 Code's settings for new threads do, each choice sent as it is made.
 
-use crate::fit::{columns, cut_end, fitted, one_line, shown_reason, wrapped};
+use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
+use crate::keys::Hint;
+use crate::keys_line::KeysLine;
 use nullcode_protocol::{
     DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, Remembered, RuntimeMode, Selection,
 };
@@ -96,7 +98,8 @@ enum Line {
 }
 
 /// The keys that work in the chooser, the most important first.
-const KEYS: &[&str] = &["enter choose", "esc back", "↑↓ move", "ctrl+c quit"];
+const KEYS: &[Hint] =
+    &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
 
 /// The columns before a choice's name: the cursor's mark and the mark of what is chosen.
 const MARKS: usize = 4;
@@ -106,6 +109,8 @@ pub struct Chooser {
     title: Text,
     rows: View,
     keys: Text,
+    /// What the keys line names, which the keys view lists whole.
+    pub named: KeysLine,
     /// The agents whose models are offered, in the daemon's order.
     agents: Vec<String>,
     /// The agent of what is chosen, if any is: none where a project's defaults name no model.
@@ -134,7 +139,7 @@ pub struct Chooser {
 
 impl Chooser {
     /// A chooser, hidden.
-    pub fn new(app: &App, room: &Room) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -147,6 +152,7 @@ impl Chooser {
             title,
             rows,
             keys,
+            named,
             agents: Vec::new(),
             agent: None,
             selection: Selection::default(),
@@ -407,7 +413,7 @@ impl Chooser {
             None => "Model, options, and permission mode".to_owned(),
         };
         self.title.set_text(cut_end(app, &title, inside));
-        self.keys.set_text(fitted(app, KEYS, usize::from(width)));
+        self.keys.set_text(self.named.row(app, KEYS.to_vec(), usize::from(width)));
         let lines: Vec<Drawn> = self
             .lines(app, inside)
             .into_iter()

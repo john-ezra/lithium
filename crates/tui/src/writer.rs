@@ -5,8 +5,10 @@
 //! made, as T3 Code saves a setting as it changes.
 
 use crate::chooser::{Drawn, draw_choices};
-use crate::fit::{cut_end, fitted, one_line, shown_reason, wrapped};
+use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
+use crate::keys::Hint;
+use crate::keys_line::KeysLine;
 use nullcode_protocol::{Account, Model, ModelList, OptionValue, Options, Writer};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -31,13 +33,16 @@ enum Choice {
 }
 
 /// The keys that work in the writer, the most important first.
-const KEYS: &[&str] = &["enter choose", "esc back", "↑↓ move", "ctrl+c quit"];
+const KEYS: &[Hint] =
+    &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
 
 pub struct WriterPage {
     pub view: View,
     title: Text,
     rows: View,
     keys: Text,
+    /// What the keys line names, which the keys view lists whole.
+    pub named: KeysLine,
     /// Who writes, and the agents that can, once the daemon has said.
     writer: Option<Writer>,
     writers: Vec<String>,
@@ -70,7 +75,7 @@ fn provider_default(provider: &str, agent: &str) -> Writer {
 
 impl WriterPage {
     /// A writer, hidden.
-    pub fn new(app: &App, room: &Room) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -85,6 +90,7 @@ impl WriterPage {
             title,
             rows,
             keys,
+            named,
             writer,
             writers,
             models,
@@ -224,7 +230,7 @@ impl WriterPage {
             .as_ref()
             .map_or_else(|| "Text generation model".to_owned(), |on| format!("Text generation model on {on}"));
         self.title.set_text(cut_end(app, &title, inside));
-        self.keys.set_text(fitted(app, KEYS, usize::from(width)));
+        self.keys.set_text(self.named.row(app, KEYS.to_vec(), usize::from(width)));
         let Some(writer) = &self.writer else {
             self.rows.clear();
             let said = Text::new(app, "Asking the daemon who writes.").fg(self.theme.muted).wrap(WrapMode::None);

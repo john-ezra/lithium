@@ -238,52 +238,6 @@ pub fn broken(app: &App, line: &str, room: usize) -> Vec<String> {
     pieces
 }
 
-/// `hints`, the most important first, joined in a title that takes at most `room` of `app`'s columns: as many as
-/// fit, dropped from the least important end.
-pub fn fitted(app: &App, hints: &[&str], room: usize) -> String {
-    (1..=hints.len())
-        .rev()
-        .map(|kept| format!(" {} ", hints[..kept].join(" · ")))
-        .find(|title| columns(app, title) <= room)
-        .unwrap_or_default()
-}
-
-/// `hints`, the most important first, in lines of at most `room` of `app`'s columns, each hint whole on its line and
-/// set off as [`fitted`] sets them off, in at most `rows` lines: those the lines have no room for are dropped from the
-/// least important end, and a hint too long for a line alone is cut to it.
-pub fn fitted_lines(app: &App, hints: &[&str], room: usize, rows: usize) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for hint in hints {
-        if let Some(last) = lines.last_mut() {
-            let longer = format!("{last} · {hint}");
-            if columns(app, &longer) < room {
-                *last = longer;
-                continue;
-            }
-        }
-        if lines.len() == rows {
-            break;
-        }
-        lines.push(format!(" {}", cut_end(app, hint, room.saturating_sub(2))));
-    }
-    lines
-}
-
-/// `hints`, as [`fitted`] joins them, but where they do not all fit, those that yield give way first, the last of them
-/// first, so that the keys that matter most keep their place however many come before them.
-pub fn fitted_yielding(app: &App, mut hints: Vec<(String, bool)>, room: usize) -> String {
-    fn named(hints: &[(String, bool)]) -> Vec<&str> {
-        hints.iter().map(|(hint, _)| hint.as_str()).collect()
-    }
-    let fits = |hints: &[(String, bool)]| columns(app, &format!(" {} ", named(hints).join(" · "))) <= room;
-    while !fits(&hints)
-        && let Some(last) = hints.iter().rposition(|(_, yields)| *yields)
-    {
-        hints.remove(last);
-    }
-    fitted(app, &named(&hints), room)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,7 +312,6 @@ mod tests {
         assert_eq!(columns(&app, "修复 🚀"), 7);
         assert_eq!(cut_end(&app, "修复套接字模块", 6), "修复…");
         assert_eq!(cut_start(&app, "~/项目/代码", 6), "…/代码");
-        assert_eq!(fitted(&app, &["🚀 launch", "esc back"], 12), " 🚀 launch ");
         for room in 0..20 {
             assert!(columns(&app, &cut_end(&app, "修复套接字模块 🚀🚀", room)) <= room);
             assert!(columns(&app, &cut_start(&app, "🚀🚀 ~/项目/代码", room)) <= room);

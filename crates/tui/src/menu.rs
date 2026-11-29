@@ -4,6 +4,7 @@
 
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
+use crate::keys::Hint;
 use nullcode_protocol::{ClientMessage, Command, CommandList, FileEntry, Skill};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -492,11 +493,10 @@ impl Menu {
     }
 
     /// The keys the menu that shows takes, for the keys line.
-    pub fn hints(&self) -> &'static [&'static str] {
-        match self.entries.is_empty() {
-            true => &["esc close"],
-            false => &["enter choose", "↑↓ move", "esc close"],
-        }
+    pub fn hints(&self) -> &'static [Hint] {
+        const EMPTY: &[Hint] = &[Hint::own("esc", "close")];
+        const OFFERING: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("↑↓", "move"), Hint::own("esc", "close")];
+        if self.entries.is_empty() { EMPTY } else { OFFERING }
     }
 
     /// Whether the menu that shows takes `key`, as the keys line names it, from the box and the page.

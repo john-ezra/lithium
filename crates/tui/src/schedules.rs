@@ -3,8 +3,10 @@
 //! The user adds a task, runs one now, pauses or resumes one, and deletes one, which asks to be confirmed first.
 
 use crate::conversation::ARM_AFTER;
-use crate::fit::{columns, cut_end, fitted, one_line, wrapped};
+use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::frame::Room;
+use crate::keys::Hint;
+use crate::keys_line::KeysLine;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
@@ -94,6 +96,8 @@ pub struct Schedules {
     when: Input,
     every: Input,
     keys: Text,
+    /// What the keys line names, which the keys view lists whole.
+    pub named: KeysLine,
     tasks: Vec<ScheduledTask>,
     zone: TimeZone,
     /// Whether the daemon has told of its tasks on this connection.
@@ -111,14 +115,36 @@ pub struct Schedules {
     room: Room,
 }
 
-const KEYS: &[&str] = &["n new task", "r run now", "p pause", "d delete", "esc back", "↑↓ choose", "ctrl+c quit"];
-const PAUSED_KEYS: &[&str] =
-    &["n new task", "r run now", "p resume", "d delete", "esc back", "↑↓ choose", "ctrl+c quit"];
-const EMPTY_KEYS: &[&str] = &["n new task", "esc back", "ctrl+c quit"];
-const CONFIRM_KEYS: &[&str] = &["ctrl+y delete", "any other key keeps it"];
-const TEXT_KEYS: &[&str] = &["enter save", "↑↓ field", "esc cancel"];
-const CHOICE_KEYS: &[&str] = &["enter save", "←→ change", "↑↓ field", "esc cancel"];
-const DAY_KEYS: &[&str] = &["enter save", "←→ day", "space on or off", "↑↓ field", "esc cancel"];
+const KEYS: &[Hint] = &[
+    Hint::own("n", "new task"),
+    Hint::own("r", "run now"),
+    Hint::own("p", "pause"),
+    Hint::own("d", "delete"),
+    Hint::own("esc", "back"),
+    Hint::own("↑↓", "choose"),
+    Hint::own("ctrl+c", "quit"),
+];
+const PAUSED_KEYS: &[Hint] = &[
+    Hint::own("n", "new task"),
+    Hint::own("r", "run now"),
+    Hint::own("p", "resume"),
+    Hint::own("d", "delete"),
+    Hint::own("esc", "back"),
+    Hint::own("↑↓", "choose"),
+    Hint::own("ctrl+c", "quit"),
+];
+const EMPTY_KEYS: &[Hint] = &[Hint::own("n", "new task"), Hint::own("esc", "back"), Hint::own("ctrl+c", "quit")];
+const CONFIRM_KEYS: &[Hint] = &[Hint::own("ctrl+y", "delete"), Hint::own("any other key", "keeps it")];
+const TEXT_KEYS: &[Hint] = &[Hint::own("enter", "save"), Hint::own("↑↓", "field"), Hint::own("esc", "cancel")];
+const CHOICE_KEYS: &[Hint] =
+    &[Hint::own("enter", "save"), Hint::own("←→", "change"), Hint::own("↑↓", "field"), Hint::own("esc", "cancel")];
+const DAY_KEYS: &[Hint] = &[
+    Hint::own("enter", "save"),
+    Hint::own("←→", "day"),
+    Hint::own("space", "on or off"),
+    Hint::own("↑↓", "field"),
+    Hint::own("esc", "cancel"),
+];
 
 /// The columns a row's state takes, its longest word and a gap.
 const STATE_COLUMNS: usize = 11;
@@ -132,7 +158,7 @@ const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const WHEN_FORMAT: &str = "%Y-%m-%d %H:%M";
 
 impl Schedules {
-    pub fn new(app: &App, room: &Room) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let zone_text = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -193,6 +219,7 @@ impl Schedules {
             when,
             every,
             keys,
+            named,
             tasks: Vec::new(),
             zone: TimeZone::UTC,
             told: false,
@@ -549,7 +576,7 @@ impl Schedules {
             self.theme.foreground
         });
         self.notice.visible(!notice_lines.is_empty());
-        let keys: &[&str] = match (&self.adding, &self.confirming) {
+        let keys: &[Hint] = match (&self.adding, &self.confirming) {
             (Some(form), _) => match form.field {
                 Field::Project | Field::Workspace | Field::Repeats => CHOICE_KEYS,
                 Field::Days => DAY_KEYS,
@@ -560,7 +587,12 @@ impl Schedules {
             (None, None) if self.tasks.get(self.cursor).is_some_and(|task| !task.enabled) => PAUSED_KEYS,
             (None, None) => KEYS,
         };
-        self.keys.set_text(fitted(app, keys, usize::from(width)));
+        let question = self.adding.is_none() && self.confirming.is_some();
+        let named = match question {
+            true => self.named.asked(app, keys.to_vec(), usize::from(width)),
+            false => self.named.row(app, keys.to_vec(), usize::from(width)),
+        };
+        self.keys.set_text(named);
         let room = usize::from(height).saturating_sub(2 + notice_lines.len());
         self.rows.clear();
         self.rows.visible(self.adding.is_none());

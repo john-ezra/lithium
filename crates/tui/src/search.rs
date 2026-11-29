@@ -1,3 +1,7 @@
+//! The searchable view, which lists one of two things. The keys view, which alt+k shows, lists every key: those that
+//! work where it was opened first, then the rest of the commands by where they work, as T3 Code's settings list its
+//! keybindings in groups under a search; what is typed narrows it, and it only shows, so enter runs nothing.
+//!
 //! The command palette, which ctrl+k shows in place of whatever shows, as T3 Code's does. With nothing typed it lists
 //! under "Actions" every command that works where it was opened, with its key, and then, as "Recent Threads", the
 //! threads started last but the thread shown. What is typed matches the commands and the projects here, and is sent
@@ -8,9 +12,10 @@
 //! after `>`, only the commands are matched. Enter runs the command chosen, opens the project chosen at its latest
 //! thread, or opens the thread chosen, at its match where a message matched, which find then looks for.
 
-use crate::fit::{columns, cut_end, fitted, folder_as_shown, one_line};
+use crate::fit::{columns, cut_end, folder_as_shown, one_line};
 use crate::frame::Room;
-use crate::keys::{Command, entry_of};
+use crate::keys::{Command, Hint, entry_of};
+use crate::keys_line::{self, KeysLine};
 use crate::list::{OnMachine, branch_shown};
 use nullcode_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
 use nullcode_protocol::{
@@ -39,10 +44,49 @@ const TITLE_LEAST: usize = 12;
 const THREAD_LIMIT: usize = 20;
 const SECONDARY_LIMIT: usize = 3;
 
+/// What each view says to type while nothing is typed, the keys view as T3 Code's "Search keybindings".
+const PALETTE_ASKS: &str = "Search commands, projects, and threads...";
+const KEYS_ASK: &str = "Search keys...";
+
 /// What, typed first, has only the commands matched, as T3 Code's palette has it.
 const ACTIONS_ONLY: char = '>';
 
-const KEYS: &[&str] = &["enter open", "esc back", "↑↓ choose", "ctrl+c quit"];
+const KEYS: &[Hint] =
+    &[Hint::own("enter", "open"), Hint::own("esc", "back"), Hint::own("↑↓", "choose"), Hint::own("ctrl+c", "quit")];
+
+/// The keys view's own keys.
+const KEYS_VIEW_KEYS: &[Hint] = &[Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
+
+/// The most columns the keys view's column of keys takes.
+const KEY_MOST: usize = 20;
+
+/// A key the keys view lists.
+pub struct Listed {
+    /// What it does.
+    pub does: String,
+    /// The key that runs it now, or none where no key does, which the row then says, as T3 Code says Unassigned.
+    pub key: Option<String>,
+    /// What narrows where it works, beside the heading it is listed under.
+    pub place: String,
+    /// The other words it is found by.
+    pub words: Vec<&'static str>,
+}
+
+impl Listed {
+    /// Whether it matches `query`, in lower case: in what it does, its key, where it works, or its other words, as
+    /// T3 Code's search of its keybindings matches a row.
+    fn matches(&self, query: &str) -> bool {
+        let found = |text: &str| text.to_lowercase().contains(query);
+        let key = self.key.as_deref().unwrap_or(UNASSIGNED);
+        found(&self.does) || found(key) || found(&self.place) || self.words.iter().any(|word| found(word))
+    }
+}
+
+/// What the keys view says in place of the key of a command no key runs, as T3 Code does.
+const UNASSIGNED: &str = "unassigned";
+
+/// The keys the keys view lists under one heading.
+pub type Section = (&'static str, Vec<Listed>);
 
 /// A command the palette offers, named as it is where the palette was opened, with the key that runs it there.
 pub struct Offered {
@@ -83,6 +127,8 @@ enum Choice {
     /// A thread listed with nothing typed, or found by its title, or else by what `hint` says.
     Thread(ThreadId, Option<nullcode_protocol::Hint>),
     Message(FoundMessage),
+    /// A key the keys view lists, by its section and its place in it.
+    Key(usize, usize),
 }
 
 /// What tells a row from every other while the rows change under it.
@@ -92,6 +138,7 @@ enum ChoiceKey {
     Project(ProjectId),
     Thread(ThreadId),
     Message(ThreadId, ItemId),
+    Key(usize, usize),
 }
 
 /// How well a row matched what is typed, as T3 Code ranks its palette's rows: its quality, the quality its group ranks
@@ -127,6 +174,10 @@ pub struct Search {
     rows: View,
     notice: Text,
     keys: Text,
+    /// What the palette's keys line names, which the keys view lists whole.
+    pub named: KeysLine,
+    /// The keys the view lists, while it is the keys view and not the palette.
+    listed: Option<Vec<Section>>,
     /// The number of the last request sent, while it waits for its answer.
     asked: Option<u64>,
     requests: u64,
@@ -153,7 +204,7 @@ pub struct Search {
 
 impl Search {
     /// A palette not shown, hidden, which shows folders in `home`, the home directory, from a `~`.
-    pub fn new(app: &App, room: &Room, home: Option<String>) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, home: Option<String>) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -164,7 +215,7 @@ impl Search {
             .bg(theme.highlight_bg)
             .child(&title)
             .child(&status);
-        let input = Input::new(app).placeholder("Search commands, projects, and threads...").grow(1.0);
+        let input = Input::new(app).placeholder(PALETTE_ASKS).grow(1.0);
         let typing = View::new(app).row().padding_x(1).child(&input);
         let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
         let notice = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
@@ -180,6 +231,8 @@ impl Search {
             rows,
             notice,
             keys,
+            named,
+            listed: None,
             asked: None,
             requests: 0,
             answer: None,
@@ -200,6 +253,24 @@ impl Search {
     pub fn show(&mut self, shown: Option<ThreadId>, offered: Vec<Offered>) {
         self.shown = shown;
         self.offered = offered;
+        self.listed = None;
+        self.input.placeholder(PALETTE_ASKS);
+        self.shown_anew();
+    }
+
+    /// Shows the keys view with nothing typed, listing `listed`, and gives it the keyboard.
+    pub fn show_keys(&mut self, listed: Vec<Section>) {
+        self.listed = Some(listed);
+        self.input.placeholder(KEYS_ASK);
+        self.shown_anew();
+    }
+
+    /// Takes `listed` as what the keys view lists now, with what is typed in it as it is.
+    pub fn list_keys(&mut self, listed: Vec<Section>) {
+        self.listed = Some(listed);
+    }
+
+    fn shown_anew(&mut self) {
         self.input.set_value("");
         self.asked = None;
         self.answer = None;
@@ -235,7 +306,7 @@ impl Search {
             return None;
         }
         let query = self.input.value();
-        if query.trim().is_empty() || query.starts_with(ACTIONS_ONLY) {
+        if query.trim().is_empty() || query.starts_with(ACTIONS_ONLY) || self.listed.is_some() {
             self.asked = None;
             self.answer = None;
             return None;
@@ -268,8 +339,8 @@ impl Search {
     }
 
     /// Acts on `key`, and says what the user chose by it, if anything: up and down move among the rows, enter chooses
-    /// the one chosen, and escape, or the key that shows the palette, which `back` says it is, goes back. Every other
-    /// key is what is typed.
+    /// the one chosen, but a key the keys view lists, which it only shows, and escape, or the key that shows the
+    /// view, which `back` says it is, goes back. Every other key is what is typed.
     pub fn key(&mut self, key: &KeyEvent, list: &OnMachine, back: bool) -> Option<Option<Chosen>> {
         let choices = self.choices(list);
         let at = self.at(&choices);
@@ -293,7 +364,7 @@ impl Search {
                     let find = found.find.clone();
                     Some(Chosen::Find { thread: found.thread, item: found.item, find })
                 }
-                None => None,
+                Some(Choice::Key(..)) | None => None,
             },
             () => return None,
         };
@@ -307,12 +378,26 @@ impl Search {
             Choice::Project(project) => ChoiceKey::Project(*project),
             Choice::Thread(thread, _) => ChoiceKey::Thread(*thread),
             Choice::Message(found) => ChoiceKey::Message(found.thread, found.item),
+            Choice::Key(section, at) => ChoiceKey::Key(*section, *at),
         }
+    }
+
+    /// The keys the keys view lists that what is typed matches, under their headings, in the order given.
+    fn keys_matching(&self, listed: &[Section]) -> Vec<(&'static str, Vec<Choice>)> {
+        let query = self.input.value().trim().to_lowercase();
+        let sections = listed.iter().enumerate().map(|(section, (heading, keys))| {
+            let matching = keys.iter().enumerate().filter(|(_, key)| key.matches(&query));
+            (*heading, matching.map(|(at, _)| Choice::Key(section, at)).collect())
+        });
+        sections.collect()
     }
 
     /// The rows that can be chosen, as what is typed matches the commands offered, the projects and threads of `list`,
     /// and the messages of the last answer, under their headings in the order they show.
     fn sections(&self, list: &OnMachine) -> Vec<(&'static str, Vec<Choice>)> {
+        if let Some(listed) = &self.listed {
+            return self.keys_matching(listed);
+        }
         let typed = self.input.value();
         let (actions_only, query) = match typed.strip_prefix(ACTIONS_ONLY) {
             Some(query) => (true, query),
@@ -439,13 +524,18 @@ impl Search {
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let theme = self.theme;
-        self.title.set_text(cut_end(app, "Search", inside));
+        let title = if self.listed.is_some() { "Keys" } else { "Search" };
+        self.title.set_text(cut_end(app, title, inside));
         let status = down.unwrap_or_default();
-        let fits = columns(app, "Search") + 1 + columns(app, status) <= inside;
+        let fits = columns(app, title) + 1 + columns(app, status) <= inside;
         self.status.set_text(if fits { status } else { "" });
         let said = self.said.clone().unwrap_or_default();
         self.notice.visible(!said.is_empty()).set_text(cut_end(app, &one_line(app, &said), inside));
-        self.keys.set_text(fitted(app, KEYS, usize::from(width)));
+        let keys = match self.listed {
+            Some(_) => keys_line::row(app, KEYS_VIEW_KEYS, None, usize::from(width)),
+            None => self.named.row(app, KEYS.to_vec(), usize::from(width)),
+        };
+        self.keys.set_text(keys);
         let sections = self.sections(list);
         let choices: Vec<Choice> = sections.iter().flat_map(|(_, choices)| choices.iter().cloned()).collect();
         let at = self.at(&choices);
@@ -468,10 +558,11 @@ impl Search {
         }
         // Said once the search is done, as T3 Code says it: here once the daemon has answered, or where it is not asked.
         let actions_only = self.input.value().starts_with(ACTIONS_ONLY);
-        if lines.is_empty() && (self.answer.is_some() || actions_only) {
-            let said = match actions_only {
-                true => "No matching actions.",
-                false => "No matching commands, projects, or threads.",
+        if lines.is_empty() && (self.answer.is_some() || actions_only || self.listed.is_some()) {
+            let said = match (&self.listed, actions_only) {
+                (Some(_), _) => "No keys match your search.",
+                (None, true) => "No matching actions.",
+                (None, false) => "No matching commands, projects, or threads.",
             };
             let none = Text::new(app, cut_end(app, said, inside)).fg(theme.muted).padding_x(1);
             self.rows.add(&none.wrap(WrapMode::None));
@@ -502,6 +593,10 @@ impl Search {
                 let Some(project) = list.project(*project) else { return Vec::new() };
                 let folder = folder_as_shown(&project.folder, self.home.as_deref());
                 return vec![self.named_line(app, &project.title, &folder, chosen)];
+            }
+            Choice::Key(section, at) => {
+                let listed = self.listed.as_ref().and_then(|listed| listed.get(*section)?.1.get(*at));
+                return listed.map(|listed| self.key_line(app, listed, chosen)).into_iter().collect();
             }
             Choice::Thread(thread, _) => *thread,
             Choice::Message(found) => found.thread,
@@ -579,6 +674,33 @@ impl Search {
         line.add(&Text::new(app, cut_end(app, &one_line(app, name), name_room)).grow(1.0).wrap(WrapMode::None));
         if !beside.is_empty() {
             line.add(&Text::new(app, format!("  {beside}")).fg(self.theme.muted).shrink(0.0).wrap(WrapMode::None));
+        }
+        line
+    }
+
+    /// The one line of a key the keys view lists: its key, in a column as wide as the widest listed needs, what it
+    /// does, and muted at its right where it works, which gives way to what it does.
+    fn key_line(&self, app: &App, listed: &Listed, chosen: bool) -> View {
+        let room = usize::from(self.room.width()).saturating_sub(4);
+        let keys = self.listed.iter().flatten().flat_map(|(_, keys)| keys);
+        let widest = keys.map(|listed| columns(app, listed.key.as_deref().unwrap_or(UNASSIGNED))).max();
+        let column = widest.unwrap_or(0).min(KEY_MOST).min(room / 2);
+        let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
+        if chosen {
+            line.bg(self.theme.surface);
+        }
+        line.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
+        let key = match &listed.key {
+            Some(key) => Text::new(app, cut_end(app, key, column)).fg(self.theme.accent),
+            None => Text::new(app, cut_end(app, UNASSIGNED, column)).fg(self.theme.muted),
+        };
+        line.add(&key.width(u16::try_from(column + 2).unwrap_or(u16::MAX)).shrink(0.0).wrap(WrapMode::None));
+        let room = room.saturating_sub(column + 2);
+        let place = cut_end(app, &listed.place, room.saturating_sub(TITLE_LEAST + 2));
+        let does_room = if place.is_empty() { room } else { room.saturating_sub(2 + columns(app, &place)) };
+        line.add(&Text::new(app, cut_end(app, &listed.does, does_room)).grow(1.0).wrap(WrapMode::None));
+        if !place.is_empty() {
+            line.add(&Text::new(app, format!("  {place}")).fg(self.theme.muted).shrink(0.0).wrap(WrapMode::None));
         }
         line
     }

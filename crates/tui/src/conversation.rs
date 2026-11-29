@@ -2527,7 +2527,7 @@ mod tests {
             app.press(key);
         }
 
-        assert_eq!(keys(&frame), "ctrl+t threads · ctrl+c quit · ctrl+x calls · ctrl+v image");
+        assert_eq!(keys(&frame), "ctrl+t threads · ctrl+c quit · ctrl+x calls · ctrl+v image · alt+k keys");
         assert_eq!(panel(&frame).first(), Some(&format!("? {WRITE}")), "the request no longer shows:\n{frame}");
         assert!(!panel(&frame).iter().any(|row| row.contains("ctrl+")), "the panel offers the keys:\n{frame}");
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
@@ -2605,7 +2605,7 @@ mod tests {
             ];
             assert_eq!(panel(&frame), shown, "{frame}");
             assert!(frame.contains("? Which library? · asking"), "the question is not marked as asking:\n{frame}");
-            assert!(keys(&frame).starts_with("esc interrupt · ctrl+t threads · enter send"), "{frame}");
+            assert!(keys(&frame).starts_with("esc interrupt · ctrl+t threads"), "{frame}");
         }
     }
 

@@ -506,7 +506,7 @@ mod tests {
         app.proxy().send(DaemonMessage::NoDiff { thread: THREAD, request, reason }).unwrap();
         let again = settled(&app);
 
-        assert!(keys(&changes).ends_with("ctrl+c quit · ctrl+] terminal"), "{changes}");
+        assert!(keys(&changes).contains("ctrl+c quit · ctrl+] terminal"), "{changes}");
         assert!(sent.borrow().contains(&ClientMessage::OpenTerminal { thread: THREAD, size, following: 1 }));
         assert_eq!(rows(&shown), ["terminal · ~/project idle · ctrl+] thread", "$ ls", "notes.txt src", "$"]);
         assert!(rows(&back)[0].starts_with("Earlier question"), "{back}");

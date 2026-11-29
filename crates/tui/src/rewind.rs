@@ -6,8 +6,10 @@
 //! acts only while the keys line has room to name it, which leaves ctrl+w off first.
 
 use crate::conversation::ARM_AFTER;
-use crate::fit::{cut_end, fitted, one_line, wrapped};
+use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
+use crate::keys::Hint;
+use crate::keys_line::KeysLine;
 use nullcode_protocol::{ItemId, ItemKind, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -21,8 +23,8 @@ const SAID: &str = "Rewind chat to before this message. Your prompt returns to t
                     also undoes your own edits.";
 
 /// The keys that rewind, as the keys line names them, the one that reverts the files last, so that it gives way first.
-const KEEP: &str = "ctrl+y revert and keep changes";
-const REVERT: &str = "ctrl+w revert files too";
+const KEEP: Hint = Hint::own("ctrl+y", "revert and keep changes");
+const REVERT: Hint = Hint::own("ctrl+w", "revert files too");
 
 /// What the user chose in the view.
 #[derive(Debug, PartialEq, Eq)]
@@ -42,6 +44,8 @@ pub struct Rewind {
     said: Text,
     rows: View,
     keys: Text,
+    /// What the keys line names, which the keys view lists whole.
+    pub named: KeysLine,
     thread: Option<ThreadId>,
     /// The messages that may be rewound to before, oldest first, by their item and their text.
     messages: Vec<(ItemId, String)>,
@@ -59,7 +63,7 @@ pub struct Rewind {
 }
 
 impl Rewind {
-    pub fn new(app: &App, room: &Room) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
         let theme = app.theme();
         let title = Text::new(app, TITLE).fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -75,6 +79,7 @@ impl Rewind {
             said,
             rows,
             keys,
+            named,
             thread: None,
             messages,
             cursor: 0,
@@ -123,7 +128,7 @@ impl Rewind {
             () if key.kind == KeyEventKind::Repeat => return None,
             () if key.matches("ctrl+y") || key.matches("ctrl+w") => {
                 let files = key.matches("ctrl+w");
-                if !self.keys_line(app).contains(if files { REVERT } else { KEEP }) {
+                if !self.keys_line(app).contains(&(if files { REVERT } else { KEEP }).to_string()) {
                     return None;
                 }
                 let (thread, (message, prompt)) = (self.thread?, self.messages.get(self.cursor)?.clone());
@@ -172,26 +177,27 @@ impl Rewind {
     }
 
     /// The keys the view names, the ones that rewind only once they act.
-    fn keys_named(&self, acting: bool) -> Vec<&'static str> {
+    fn keys_named(&self, acting: bool) -> Vec<Hint> {
         let rewinding = [Some(KEEP), self.worktree.then_some(REVERT)];
         let rewinding = rewinding.into_iter().flatten().filter(|_| acting);
-        ["↑↓ message"].into_iter().chain(rewinding).chain(["esc cancel", "ctrl+c quit"]).collect()
+        let after = [Hint::own("esc", "cancel"), Hint::own("ctrl+c", "quit")];
+        [Hint::own("↑↓", "message")].into_iter().chain(rewinding).chain(after).collect()
     }
 
     /// The keys line as it is drawn now, each key that rewinds on it only once it acts and while it fits.
     fn keys_line(&self, app: &App) -> String {
-        fitted(app, &self.keys_named(self.armed.get()), usize::from(self.room.width()))
+        self.named.asked(app, self.keys_named(self.armed.get()), usize::from(self.room.width()))
     }
 
     /// Has the keys that rewind act, and be named, once what shows now has shown for [`ARM_AFTER`].
     fn arm(&mut self, app: &App) {
         self.armed = Rc::default();
         let (armed, keys, named) = (Rc::downgrade(&self.armed), self.keys.clone(), self.keys_named(true));
-        let room = self.room.clone();
+        let (room, line) = (self.room.clone(), self.named.clone());
         app.set_timeout(ARM_AFTER, move |cx| {
             if let Some(armed) = Weak::upgrade(&armed) {
                 armed.set(true);
-                keys.set_text(fitted(cx.app(), &named, usize::from(room.width())));
+                keys.set_text(line.asked(cx.app(), named, usize::from(room.width())));
             }
         });
     }

@@ -17,11 +17,10 @@
 //! for none.
 
 use crate::conversation::ARM_AFTER;
-use crate::fit::{
-    columns, cut_end, cut_start, fitted, fitted_lines, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within,
-};
+use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
-use crate::keys::{Command, Keys, Place, Pressed, entry_of};
+use crate::keys::{Command, Hint, Keys, Place, Pressed, entry_of};
+use crate::keys_line::{self, KeysLine};
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
 use nullcode_protocol::{
@@ -148,6 +147,8 @@ pub struct List {
     input: Input,
     notice: Text,
     keys: Text,
+    /// What the keys line names, which the keys view lists whole.
+    pub named: KeysLine,
     projects: HashMap<ProjectAt, Project>,
     threads: HashMap<ThreadAt, ThreadSummary>,
     /// The machines whose daemons have listed their threads on the connection the link to each is on. A number held
@@ -260,9 +261,13 @@ const NO_PROJECT: [&str; 2] = ["What should we work on?", "Add a project to star
 
 /// The keys while a deletion asks to be confirmed, once the confirming keys act, but for the last, which acts at once;
 /// the same where the confirmation offers the thread's worktree; and where it removes a project.
-const CONFIRM_KEYS: &[&str] = &["ctrl+y delete", "any other key keeps it"];
-const WORKTREE_KEYS: &[&str] = &["ctrl+y delete", "ctrl+w delete with worktree", "any other key keeps it"];
-const REMOVE_KEYS: &[&str] = &["ctrl+y remove", "any other key keeps it"];
+const CONFIRM_KEYS: &[Hint] = &[Hint::own("ctrl+y", "delete"), Hint::own("any other key", "keeps it")];
+const WORKTREE_KEYS: &[Hint] = &[
+    Hint::own("ctrl+y", "delete"),
+    Hint::own("ctrl+w", "delete with worktree"),
+    Hint::own("any other key", "keeps it"),
+];
+const REMOVE_KEYS: &[Hint] = &[Hint::own("ctrl+y", "remove"), Hint::own("any other key", "keeps it")];
 
 /// What the list asks of a folder to add, as T3 Code's palette begins it, in the home directory.
 const ADD_FROM: &str = "~/";
@@ -331,9 +336,6 @@ const MARK_COLUMNS: usize = 2;
 /// question.
 const WORD_LEAST: usize = 48;
 
-/// The rows a list in the column keeps for its rows before its keys take more than a row.
-const ROWS_LEAST: usize = 5;
-
 /// The columns before what a row says, which its marks keep: the open thread's, and the mark of the row chosen.
 const GUTTER: u16 = 3;
 
@@ -344,7 +346,7 @@ const TITLE_LEAST: usize = 12;
 /// key and its word, where it works.
 #[derive(Clone, Copy)]
 enum Named {
-    Own(&'static str),
+    Own(&'static str, &'static str),
     Command(Command),
 }
 
@@ -354,8 +356,8 @@ use Named::{Command as Run, Own};
 /// on the thread, as [`List::keys_now`] says: on a project; with no project; on the row of a project's settled threads,
 /// shut and open; in the archived threads, on a thread and elsewhere; and while it asks for a folder or a name.
 const PROJECT_KEYS: &[Named] = &[
-    Own("enter new thread"),
-    Own("esc back"),
+    Own("enter", "new thread"),
+    Own("esc", "back"),
     Run(Command::AddProject),
     Run(Command::Rename),
     Run(Command::Delete),
@@ -364,33 +366,38 @@ const PROJECT_KEYS: &[Named] = &[
     Run(Command::Schedules),
     Run(Command::Notify),
     Run(Command::Writer),
-    Own("↑↓ choose"),
-    Own("ctrl+c quit"),
+    Own("↑↓", "choose"),
+    Own("ctrl+c", "quit"),
 ];
-const NO_PROJECT_KEYS: &[Named] =
-    &[Run(Command::AddProject), Own("esc back"), Run(Command::Schedules), Run(Command::Writer), Own("ctrl+c quit")];
+const NO_PROJECT_KEYS: &[Named] = &[
+    Run(Command::AddProject),
+    Own("esc", "back"),
+    Run(Command::Schedules),
+    Run(Command::Writer),
+    Own("ctrl+c", "quit"),
+];
 const SHUT_KEYS: &[Named] = &[
-    Own("enter show settled"),
-    Own("esc back"),
+    Own("enter", "show settled"),
+    Own("esc", "back"),
     Run(Command::AddProject),
     Run(Command::Archived),
     Run(Command::Schedules),
-    Own("↑↓ choose"),
-    Own("ctrl+c quit"),
+    Own("↑↓", "choose"),
+    Own("ctrl+c", "quit"),
 ];
 const OPEN_KEYS: &[Named] = &[
-    Own("enter hide settled"),
-    Own("esc back"),
+    Own("enter", "hide settled"),
+    Own("esc", "back"),
     Run(Command::AddProject),
     Run(Command::Archived),
     Run(Command::Schedules),
-    Own("↑↓ choose"),
-    Own("ctrl+c quit"),
+    Own("↑↓", "choose"),
+    Own("ctrl+c", "quit"),
 ];
 const THREAD_KEYS: &[Named] = &[
-    Own("enter open"),
+    Own("enter", "open"),
     Run(Command::NewThread),
-    Own("esc back"),
+    Own("esc", "back"),
     Run(Command::Delete),
     Run(Command::Rename),
     Run(Command::Retitle),
@@ -403,14 +410,14 @@ const THREAD_KEYS: &[Named] = &[
     Run(Command::Archived),
     Run(Command::Schedules),
     Run(Command::Writer),
-    Own("↑↓ choose"),
-    Own("ctrl+c quit"),
+    Own("↑↓", "choose"),
+    Own("ctrl+c", "quit"),
 ];
 const ARCHIVED_KEYS: &[Named] =
-    &[Run(Command::Unarchive), Run(Command::Delete), Own("esc back"), Own("↑↓ choose"), Own("ctrl+c quit")];
-const ARCHIVE_KEYS: &[Named] = &[Own("esc back"), Own("↑↓ choose"), Own("ctrl+c quit")];
-const ADD_KEYS: &[Named] = &[Own("enter add"), Own("esc cancel")];
-const RENAME_KEYS: &[Named] = &[Own("enter rename"), Own("esc cancel")];
+    &[Run(Command::Unarchive), Run(Command::Delete), Own("esc", "back"), Own("↑↓", "choose"), Own("ctrl+c", "quit")];
+const ARCHIVE_KEYS: &[Named] = &[Own("esc", "back"), Own("↑↓", "choose"), Own("ctrl+c", "quit")];
+const ADD_KEYS: &[Named] = &[Own("enter", "add"), Own("esc", "cancel")];
+const RENAME_KEYS: &[Named] = &[Own("enter", "rename"), Own("esc", "cancel")];
 
 /// What the list of archived threads says while it has none, as T3 Code's archive does.
 const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
@@ -577,6 +584,7 @@ impl List {
             machines,
             down: HashMap::new(),
             notifying: entry_of(Command::Notify).hint,
+            named: KeysLine::new(&bindings),
             bindings,
             theme,
         };
@@ -1041,6 +1049,11 @@ impl List {
         own.map(|(at, thread)| (*at, thread, self.asks(*at, None)))
     }
 
+    /// Whether the list asks something, to be typed or confirmed, and so runs none of its commands meanwhile.
+    pub fn asks_the_user(&self) -> bool {
+        self.asking.is_some() || self.confirming.is_some()
+    }
+
     /// Whether `key` goes on to what the user is asked to type, rather than to the list, which takes only enter and
     /// escape then.
     pub fn passes(&self, key: &KeyEvent) -> bool {
@@ -1359,7 +1372,7 @@ impl List {
 
     /// Has the confirming key act once `showing` has shown for [`ARM_AFTER`], if it is still what shows, and the keys
     /// then say so.
-    fn arm(&self, app: &App, showing: &Showing, named: &'static [&'static str]) {
+    fn arm(&self, app: &App, showing: &Showing, named: &'static [Hint]) {
         let (armed, keys): (Weak<Cell<bool>>, Text) = (Rc::downgrade(&showing.armed), self.keys.clone());
         let (room, column) = (self.room.clone(), self.column);
         app.set_timeout(ARM_AFTER, move |cx| {
@@ -1411,9 +1424,9 @@ impl List {
         usize::from(self.room.height()).saturating_sub(head + typing)
     }
 
-    /// `keys`, the most important first, as the list names them at its foot: on one row, and in the column over as
-    /// many as they need, of `rows` at most.
-    fn keys_lines(&self, app: &App, keys: &[&str], rows: usize) -> Vec<String> {
+    /// `keys`, those of a confirmation, the most important first, as the list names them at its foot: on one row,
+    /// and in the column over as many as they need, of `rows` at most.
+    fn keys_lines(&self, app: &App, keys: &[Hint], rows: usize) -> Vec<String> {
         keys_lines(app, keys, self.room.width(), self.column, rows)
     }
 
@@ -1513,7 +1526,7 @@ impl List {
     fn whole(&self, app: &App, confirming: &Confirmation) -> Option<Vec<String>> {
         let keys = confirming.keys();
         let shown = self.keys_lines(app, keys, usize::MAX);
-        let named = keys[..keys.len() - 1].iter().all(|key| shown.iter().any(|line| line.contains(key)));
+        let named = keys[..keys.len() - 1].iter().all(|key| shown.iter().any(|line| line.contains(&key.to_string())));
         let rows = self.rows_left();
         self.confirmation(app, confirming).filter(|lines| named && lines.len() + shown.len() <= rows)
     }
@@ -1756,7 +1769,7 @@ impl List {
     /// The keys that work in the list as it stands, but for a confirmation's, the most important first, `here` being
     /// where the page behind it is. On a thread they name what each would do to it, pinning or unpinning, settling or
     /// un-settling, and archiving only where the thread does not run, as T3 Code's menu of a thread does.
-    fn keys_now(&self, app: &App, here: &Here) -> Vec<String> {
+    fn keys_now(&self, app: &App, here: &Here) -> Vec<Hint> {
         let named = match (&self.asking, self.cursor) {
             (Some(Asking::Folder(_)), _) => ADD_KEYS,
             (Some(Asking::Name(_)), _) => RENAME_KEYS,
@@ -1782,8 +1795,8 @@ impl List {
         let bindings = self.bindings.borrow();
         let works = |command: Command| self.works(app, command, here);
         let named = named.iter().filter_map(|named| match *named {
-            Own("esc back") if !self.behind => None,
-            Own(own) => Some(own.to_owned()),
+            Own("esc", "back") if !self.behind => None,
+            Own(key, does) => Some(Hint::own(key, does)),
             // One that would work but for a title being written still names its key, for what it waits on.
             Run(command) if works(command) || (command == Command::Retitle && titling) => {
                 bindings.hint(command, word(command), works)
@@ -1794,8 +1807,8 @@ impl List {
     }
 
     /// Draws the list's foot, and says how many rows its keys take: the notice, what the list says or the
-    /// confirmation of a deletion, and under it the keys, which in the column take as many rows as they need while
-    /// the rows keep [`ROWS_LEAST`]. A confirmation whose showing has changed, or begun, shows anew, its key acting
+    /// confirmation of a deletion, and under it the keys, on one row, but a confirmation's, which are named whole on
+    /// as many as they need. A confirmation whose showing has changed, or begun, shows anew, its key acting
     /// after [`ARM_AFTER`] again. One what it deletes is gone from, that cannot reach the daemon, whose rows the
     /// daemon has yet to list on the connection the link is on, or that no longer shows whole, ends saying why.
     fn draw_foot(&mut self, app: &App, down: bool, here: &Here) -> usize {
@@ -1829,18 +1842,16 @@ impl List {
             self.notice.fg(if refusing { self.theme.error } else { self.theme.muted }).visible(!said.is_empty());
             self.notice.set_text(said.join("\n"));
             let keys = if self.keyboard { self.keys_now(app, here) } else { Vec::new() };
-            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-            let (wanted, left) =
-                (self.keys_lines(app, &keys, usize::MAX).len(), self.rows_left().saturating_sub(notice));
-            let rows = wanted.min(left.saturating_sub(ROWS_LEAST).max(self.keys_least(app))).min(left);
-            let keys = self.keys_lines(app, &keys, rows);
-            self.keys.visible(!keys.is_empty()).set_text(keys.join("\n"));
-            return keys.len();
+            let rows = self.keys_least(app).min(self.rows_left().saturating_sub(notice));
+            let named = self.named.row(app, keys, usize::from(self.room.width()));
+            self.keys.visible(rows > 0).set_text(named);
+            return rows;
         };
         self.notice.fg(self.theme.warning).visible(true);
         self.notice.set_text(lines.join("\n"));
         let confirming = self.confirming.as_mut().expect("a confirmation is asked");
         let named = confirming.keys();
+        self.named.take(named.to_vec());
         if matches!(confirming.offer, Offer::Asking) {
             confirming.showing = None;
         } else if confirming.showing.as_ref().map(|showing| &showing.lines) != Some(&lines) {
@@ -1879,7 +1890,7 @@ impl Confirmation {
     }
 
     /// The keys that act while it is asked.
-    fn keys(&self) -> &'static [&'static str] {
+    fn keys(&self) -> &'static [Hint] {
         match (&self.target, &self.offer) {
             (Target::Project(_), _) => REMOVE_KEYS,
             (Target::Thread(_), Offer::Worktree(_)) => WORKTREE_KEYS,
@@ -1934,12 +1945,12 @@ fn named(app: &App, title: &str) -> String {
     }
 }
 
-/// `keys`, the most important first, as a list `width` columns wide names them at its foot: on one row, and in the
-/// `column` over as many as they need, of `rows` at most.
-fn keys_lines(app: &App, keys: &[&str], width: u16, column: bool, rows: usize) -> Vec<String> {
+/// `keys`, those of a confirmation, the most important first, as a list `width` columns wide names them at its foot:
+/// on one row, and in the `column` over as many as they need, of `rows` at most.
+fn keys_lines(app: &App, keys: &[Hint], width: u16, column: bool, rows: usize) -> Vec<String> {
     match column {
-        true => fitted_lines(app, keys, usize::from(width.saturating_sub(GUTTER - 1)), rows),
-        false => vec![fitted(app, keys, usize::from(width))].into_iter().take(rows).collect(),
+        true => keys_line::lines(app, keys, usize::from(width.saturating_sub(GUTTER - 1)), rows),
+        false => vec![keys_line::row(app, keys, None, usize::from(width))].into_iter().take(rows).collect(),
     }
 }
 

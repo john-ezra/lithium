@@ -1,6 +1,6 @@
 //! The interface's commands, each with its name, its default keys, and where it works, as T3 Code keeps its shortcuts
-//! as data: one table, which the keys that are pressed, the keys lines, and the palette all read, and which a
-//! keybindings file rebinds as T3 Code's does.
+//! as data: one table, which the keys that are pressed, the keys lines, the palette, and the keys view all read, and
+//! which a keybindings file rebinds as T3 Code's does.
 //!
 //! The file is `keybindings.json` in Null Code's state directory on the machine the interface runs on, as T3 Code
 //! keeps its own in its state directory: a JSON array of rules, each a `key`, a `command` by its name, and an optional
@@ -14,6 +14,7 @@
 
 use opentui::input::{KeyEvent, Modifiers, Shortcut};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -21,6 +22,8 @@ use std::time::SystemTime;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
     Palette,
+    /// Shows every key, as T3 Code's settings list its keybindings.
+    Keys,
     Threads,
     Find,
     Git,
@@ -191,6 +194,7 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::Archived, "sidebar.archived", &["v"], Place::List, "archived", "Show archived threads", &["archived", "archive"]),
     entry(Command::Schedules, "schedules.open", &["t"], Place::List, "scheduled tasks", "Open scheduled tasks", &["schedule", "scheduled", "tasks", "workflows"]),
     entry(Command::Writer, "textGeneration.model", &["w"], Place::List, "writer", "Choose who writes titles and messages", &["writer", "titles", "commit messages", "model"]),
+    entry(Command::Keys, "keybindings.toggle", &["f1", "alt+k"], Place::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
 ];
 
 /// The table's entry for `command`.
@@ -203,7 +207,8 @@ pub fn entry_of(command: Command) -> &'static Entry {
 struct Binding {
     shortcut: Shortcut,
     command: Command,
-    when: Option<When>,
+    /// The condition, and as the file wrote it.
+    when: Option<(When, String)>,
 }
 
 /// The keys that run each command: the table's, with those of the keybindings file in place of a command's own.
@@ -281,7 +286,7 @@ impl Keys {
             if !binding.shortcut.matches(key) || !entry_of(binding.command).place.holds(place) {
                 continue;
             }
-            if !binding.when.as_ref().is_none_or(|when| when.holds(&context)) {
+            if !binding.when.as_ref().is_none_or(|(when, _)| when.holds(&context)) {
                 continue;
             }
             match works(binding.command) {
@@ -293,31 +298,78 @@ impl Keys {
         if bound { Pressed::Idle } else { Pressed::Unbound }
     }
 
-    /// The key that runs `command`, as the keys line and the palette name it, if one does, where `works` says which
-    /// commands work now: the last bound to it that no later binding of a command that works takes, as T3 Code
-    /// names a command's shortcut.
-    pub fn key_of(&self, command: Command, works: impl Fn(Command) -> bool) -> Option<String> {
+    /// The key that runs `command`, as the keys lines, the palette, and the keys view name it, if one does, where
+    /// `works` says which commands work now: the last bound to it that no later binding of a command that works
+    /// takes, as T3 Code names a command's shortcut. A binding whose `when` is `false` binds nothing, as T3 Code
+    /// shows one unassigned.
+    pub fn bound(&self, command: Command, works: impl Fn(Command) -> bool) -> Option<Bound> {
         let place = entry_of(command).place;
         let mut taken: Vec<Shortcut> = Vec::new();
         for binding in self.bindings.iter().rev() {
             let other = entry_of(binding.command).place;
             let shares = other.holds(place) || place.holds(other);
             let other_idle = binding.command != command && !works(binding.command);
-            if taken.contains(&binding.shortcut) || !shares || other_idle {
+            let never = matches!(&binding.when, Some((When::Name(name), _)) if name == "false");
+            if taken.contains(&binding.shortcut) || !shares || other_idle || never {
                 continue;
             }
             taken.push(binding.shortcut);
             if binding.command == command {
-                return Some(shown(binding.shortcut));
+                let when = binding.when.as_ref().map(|(_, written)| written.clone());
+                return Some(Bound { key: shown(binding.shortcut), when });
             }
         }
         None
     }
 
-    /// The keys line's `word` for `command`, after its key, as `ctrl+t threads`, or `None` where no key runs it, with
-    /// `works` saying which commands work now.
-    pub fn hint(&self, command: Command, word: &str, works: impl Fn(Command) -> bool) -> Option<String> {
-        self.key_of(command, works).map(|key| format!("{key} {word}"))
+    /// The key of [`Keys::bound`] alone.
+    pub fn key_of(&self, command: Command, works: impl Fn(Command) -> bool) -> Option<String> {
+        self.bound(command, works).map(|bound| bound.key)
+    }
+
+    /// What a keys line names `command` by: its key, and `does`, its word for it, or `None` where no key runs it,
+    /// with `works` saying which commands work now.
+    pub fn hint(&self, command: Command, does: &'static str, works: impl Fn(Command) -> bool) -> Option<Hint> {
+        let key = self.key_of(command, works)?;
+        Some(Hint { key: key.into(), does, command: Some(command), yields: entry_of(command).yields })
+    }
+}
+
+/// The key bound to a command, as it is named, and the `when` its rule gave it, as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bound {
+    pub key: String,
+    pub when: Option<String>,
+}
+
+/// A key as a view names it: the key, and what it does. A view names the keys that work in it now, the most useful
+/// first, to its keys line, which the keys view lists whole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hint {
+    pub key: Cow<'static, str>,
+    /// What it does, in the keys line's word for it.
+    pub does: &'static str,
+    /// The command of the table it runs, where it is one, and not a key of the view's own.
+    pub command: Option<Command>,
+    /// Whether it gives way first where the row has no room for every key.
+    pub yields: bool,
+}
+
+impl Hint {
+    /// A key of a view's own, which is no command.
+    pub const fn own(key: &'static str, does: &'static str) -> Self {
+        Self { key: Cow::Borrowed(key), does, command: None, yields: false }
+    }
+
+    pub fn yielding(mut self) -> Self {
+        self.yields = true;
+        self
+    }
+}
+
+impl std::fmt::Display for Hint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} {}", self.key, self.does)
     }
 }
 
@@ -375,7 +427,7 @@ fn rules(text: &str) -> Vec<Binding> {
         let when = match rule.when.as_deref().map(str::trim) {
             None => None,
             Some(when) if when.is_empty() || when.chars().count() > WHEN_MOST => return None,
-            Some(when) => Some(When::parse(when)?),
+            Some(when) => Some((When::parse(when)?, when.to_owned())),
         };
         Some(Binding { shortcut: shortcut(key)?, command, when })
     });

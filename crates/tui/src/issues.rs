@@ -6,8 +6,10 @@
 //! thread can be started from it, in the project bound to its team, with the issue in its box.
 
 use crate::actions::Line;
-use crate::fit::{columns, cut_end, fitted, one_line, shown_reason, wrapped};
+use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
+use crate::keys::Hint;
+use crate::keys_line::KeysLine;
 use nullcode_protocol::{
     IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues, ThreadId,
 };
@@ -59,6 +61,8 @@ pub struct Issues {
     status: Text,
     rows: View,
     keys: Text,
+    /// What the keys line names, which the keys view lists whole.
+    pub named: KeysLine,
     theme: Theme,
     /// Where it draws.
     room: Room,
@@ -83,7 +87,7 @@ pub struct Issues {
 }
 
 impl Issues {
-    pub fn new(app: &App, room: &Room) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -104,6 +108,7 @@ impl Issues {
             status,
             rows,
             keys,
+            named,
             theme,
             room: room.clone(),
             stage: Stage::Issues,
@@ -370,7 +375,7 @@ impl Issues {
         for line in lines.into_iter().take(room) {
             self.rows.add(&line.view(app));
         }
-        self.keys.set_text(fitted(app, &self.key_names(here, reachable), usize::from(width)));
+        self.keys.set_text(self.named.row(app, self.key_names(here, reachable), usize::from(width)));
     }
 
     /// How the connection stands, as T3 Code's settings sum it up.
@@ -488,41 +493,44 @@ impl Issues {
         (lines, Some(chosen))
     }
 
-    fn key_names(&self, here: &Here, reachable: bool) -> Vec<&'static str> {
+    fn key_names(&self, here: &Here, reachable: bool) -> Vec<Hint> {
         let connected = self.said.as_ref().is_some_and(|said| said.connected);
         let chosen = self.rows_listed().get(self.cursor).map(|(team, issue)| (team.team.clone(), issue.key.clone()));
         match self.stage {
             Stage::Key => [
-                (reachable && !self.typed.is_empty()).then_some("enter connect"),
-                Some(if connected { "esc cancel" } else { "esc back" }),
-                Some("ctrl+c quit"),
+                (reachable && !self.typed.is_empty()).then_some(Hint::own("enter", "connect")),
+                Some(if connected { Hint::own("esc", "cancel") } else { Hint::own("esc", "back") }),
+                Some(Hint::own("ctrl+c", "quit")),
             ]
             .into_iter()
             .flatten()
             .collect(),
-            Stage::Teams { .. } => {
-                vec!["↑↓ team", if reachable { "space bind" } else { "" }, "esc done", "ctrl+c quit"]
-                    .into_iter()
-                    .filter(|hint| !hint.is_empty())
-                    .collect()
-            }
+            Stage::Teams { .. } => [
+                Some(Hint::own("↑↓", "team")),
+                reachable.then_some(Hint::own("space", "bind")),
+                Some(Hint::own("esc", "done")),
+                Some(Hint::own("ctrl+c", "quit")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             Stage::Issues => {
                 let linked =
                     chosen.as_ref().is_some_and(|(team, key)| here.linked.iter().any(|link| link.names(team, key)));
                 [
-                    chosen.is_some().then_some("↑↓ issue"),
+                    chosen.is_some().then_some(Hint::own("↑↓", "issue")),
                     (reachable && chosen.is_some() && here.thread.is_some()).then_some(if linked {
-                        "l unlink"
+                        Hint::own("l", "unlink")
                     } else {
-                        "l link"
+                        Hint::own("l", "link")
                     }),
-                    (reachable && chosen.is_some()).then_some("n new thread"),
-                    (reachable && self.connected() && here.project.is_some()).then_some("t teams"),
-                    reachable.then_some("r refresh"),
-                    reachable.then_some(if connected { "k replace key" } else { "k key" }),
-                    (reachable && connected).then_some("x disconnect"),
-                    Some("esc back"),
-                    Some("ctrl+c quit"),
+                    (reachable && chosen.is_some()).then_some(Hint::own("n", "new thread")),
+                    (reachable && self.connected() && here.project.is_some()).then_some(Hint::own("t", "teams")),
+                    reachable.then_some(Hint::own("r", "refresh")),
+                    reachable.then_some(if connected { Hint::own("k", "replace key") } else { Hint::own("k", "key") }),
+                    (reachable && connected).then_some(Hint::own("x", "disconnect")),
+                    Some(Hint::own("esc", "back")),
+                    Some(Hint::own("ctrl+c", "quit")),
                 ]
                 .into_iter()
                 .flatten()
