@@ -63,9 +63,9 @@ usage: nullcode [--on <machine>] [--agent <name>] [<folder>]
 
 const ABOUT: &str = "\
 Shows a new thread in the project the daemon has had most recently at work, which starts with the first message sent
-to it, or, with no project, the list, to add one. The thread starts on the agent the daemon knows as <name>, or else
-on the agent a new thread in the project starts on: the project's own default, the agent last used, or the daemon's
-first agent. Given <folder>, shows the oldest thread of the project of <folder>, or, where it has none or <name> is
+to it, or, with no project, the list, to add one or to start without one. The thread starts on the agent the daemon
+knows as <name>, or else on the agent a new thread in the project starts on: the project's own default, the agent last
+used, or the daemon's first agent. Given <folder>, shows the oldest thread of the project of <folder>, or, where it has none or <name> is
 given, a new thread in it, the daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, ctrl+t lists every project the
 daemon has, with its threads, and those of every machine this one pairs with, to open another, start one, or add,
 rename, or remove a project. With --on, the thread shown first, and the project of <folder>, are on <machine>, a
