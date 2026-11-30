@@ -1097,8 +1097,10 @@ async fn a_command_is_sent_to_antigravity_as_the_user_wrote_it() {
 
     converse(&path.0, &["/compact".to_owned()]).await;
 
-    let prompt = &given.lock().unwrap()[0].sent[2];
-    assert_eq!(prompt["params"]["prompt"], json!([{"type": "text", "text": "/compact"}]), "{prompt}");
+    let given = given.lock().unwrap();
+    let prompts: Vec<_> = given[0].sent.iter().filter(|line| line["method"] == "session/prompt").collect();
+    let blocks: Vec<_> = prompts.iter().map(|prompt| &prompt["params"]["prompt"]).collect();
+    assert_eq!(blocks, [&json!([{"type": "text", "text": "/compact"}])], "{prompts:?}");
 }
 
 /// A request still open as Antigravity ends its turn is answered as cancelled then, with no further message sent.
