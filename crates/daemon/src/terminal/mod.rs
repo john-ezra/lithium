@@ -22,7 +22,7 @@ mod pty;
 mod screen;
 mod shell;
 
-pub(crate) use shell::Shell;
+pub(crate) use shell::{Shell, login_shell};
 
 use crate::child::group::Groups;
 use lithium_protocol::{Bytes, TerminalEvent, TerminalId, TerminalSize, ThreadId};

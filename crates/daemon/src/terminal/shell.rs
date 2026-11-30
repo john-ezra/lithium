@@ -78,7 +78,7 @@ impl Shell {
     pub(crate) fn command(&self, folder: &Path) -> Command {
         let mut command = match self {
             Shell::Login => {
-                let program = chosen(std::env::var_os("SHELL"), account_shell);
+                let program = login_shell();
                 let mut command = Command::new(&program);
                 // A shell started with a name that begins with a dash is a login shell, by long convention.
                 let mut login = OsString::from("-");
@@ -95,6 +95,11 @@ impl Shell {
         command.current_dir(folder).env_clear().envs(environment(std::env::vars_os()));
         command
     }
+}
+
+/// The user's shell, as [`Shell::Login`] chooses it.
+pub(crate) fn login_shell() -> PathBuf {
+    chosen(std::env::var_os("SHELL"), account_shell)
 }
 
 /// The shell `SHELL` names, else the one `account` reads the user's account to name, else `/bin/sh`. A shell named by

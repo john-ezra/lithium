@@ -1,7 +1,7 @@
 use lithium_protocol::{Home, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
 use lithiumd::{
-    Agents, Antigravity, Bridge, Claude, Codex, Git, LocalSocket, Provided, Provider, Store, TOOLS_MODE, Terminals,
-    TestAgent, bridge, claude_writer, codex_writer, serve,
+    Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provided, Provider, SERVICE_COMMAND, Store,
+    TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, serve, service, take_login_environment,
 };
 use std::io::Write;
 use std::net::SocketAddr;
@@ -15,13 +15,21 @@ use tokio::signal::unix::{SignalKind, signal};
 /// own, well within this; this bounds whatever no one foresaw.
 const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
-/// Runs the daemon, or, as `lithiumd tools`, the bridge a provider's program reaches the daemon's tools through, which
-/// starts no runtime.
+/// Runs the daemon, or, as `lithiumd --login`, the daemon in what the user's login shell sets up, as its service runs
+/// it; or, as `lithiumd tools`, the bridge a provider's program reaches the daemon's tools through, which starts no
+/// runtime; or, as `lithiumd service`, the command that installs, restarts, and removes its service.
 fn main() -> ExitCode {
-    if std::env::args_os().nth(1).is_some_and(|mode| mode == TOOLS_MODE) {
-        return bridge();
+    let mut args = std::env::args_os().skip(1);
+    match args.next() {
+        Some(mode) if mode == TOOLS_MODE => bridge(),
+        Some(command) if command == SERVICE_COMMAND => service(args),
+        first => {
+            if first.is_some_and(|first| first == LOGIN) {
+                take_login_environment();
+            }
+            daemon()
+        }
     }
-    daemon()
 }
 
 #[tokio::main]
