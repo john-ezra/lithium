@@ -208,7 +208,7 @@ impl Machines {
         if allow {
             allowed_as = allowed.iter().find(|allowed| allowed.key == key).map(|allowed| allowed.name.clone());
             if allowed_as.is_none() {
-                allowed.push(Allowed { name: name.to_owned(), key, access: Access::FullControl });
+                allowed.push(Allowed { name: name.to_owned(), key, access: Access::FullControl, last_connected: None });
                 files::write_allowed(&self.directory, allowed)?;
             }
         }

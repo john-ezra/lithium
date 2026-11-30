@@ -9,8 +9,11 @@
 //!
 //! A key is X25519's, in lowercase hexadecimal: `key` holds this machine's private key, made once, and each list the
 //! other machines' public keys. A machine this one reaches that is switched off has `"off":true` after its key, and one
-//! switched on has no such member, as a file written before a machine could be switched off has none. Only full
-//! control is granted yet; the level is kept so that the format need not change once others are. `reachable.json`
+//! switched on has no such member, as a file written before a machine could be switched off has none. A machine this
+//! one allows has `"last_connected":<seconds since the Unix epoch>` after its access once it has held a link to this
+//! one, the time it last came to hold one where it held none, and no such member before, as a file written before
+//! the time was kept has none; it goes with the machine's entry, and so with the pairing. Only full control is
+//! granted yet; the level is kept so that the format need not change once others are. `reachable.json`
 //! holds how other machines can reach this one, `nobody`, `code`, or `tailscale`, once the user has set it, and is not
 //! there before. A file of another format or version is not read, and is left as it is.
 
@@ -47,6 +50,10 @@ pub(super) struct Allowed {
     pub name: String,
     pub key: PublicKey,
     pub access: Access,
+    /// When it last came to hold a link to this machine where it held none, in seconds since the Unix epoch, if it
+    /// ever has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_connected: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

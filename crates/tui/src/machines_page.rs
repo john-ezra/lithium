@@ -32,7 +32,9 @@ use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::link::{Answered, Disconnected};
-use crate::machines::{self, ADDRESS_FAULT, direction, is_pairing_link, lasting, pairing_link, read_pairing_link};
+use crate::machines::{
+    self, ADDRESS_FAULT, clock, direction, is_pairing_link, lasting, pairing_link, read_pairing_link,
+};
 use lithium_protocol::machines::{
     Allowed, Entry, Linked, MachinesAnswer, MachinesRequest, PairingCode, ReachableBy, Side, TailnetDevice, UnusedCode,
     Ways, reached_back_at,
@@ -1127,16 +1129,16 @@ impl MachinesPage {
         }
     }
 
-    /// What the daemon last said of the links `allowed`, a machine this one allows, holds to this machine: that it is
-    /// connected now, and for how long, as T3 Code says of a client, or when it last connected, or that it has not
-    /// since the daemon started, which is all the daemon keeps of it.
+    /// What the daemon last said of the links `allowed`, a machine this one allows, holds to this machine, as T3 Code
+    /// says of a client: that it is connected now, and for how long, or when it last connected, or that it has not
+    /// yet.
     fn reaching(&self, allowed: &Allowed) -> String {
         match (allowed.connected, allowed.last_connected) {
             _ if self.lost => "Not yet told by the daemon whether it is connected".to_owned(),
             (true, Some(since)) => format!("Connected for {}", lasting(self.now.saturating_sub(since))),
             (true, None) => "Connected".to_owned(),
             (false, Some(at)) => format!("Last connected at {}", clock(at)),
-            (false, None) => "Not connected since this machine's daemon started".to_owned(),
+            (false, None) => "Not connected yet".to_owned(),
         }
     }
 
@@ -1278,13 +1280,6 @@ fn reach_by_hand(name: &str) -> String {
          on Tailscale, link it from the page's list of devices not reached from here; if not, make a code on {name} with a, and \
          pair with it here with p."
     )
-}
-
-/// The time `at`, in seconds since the Unix epoch, by this machine's clock, to the minute, as the schedules say a time.
-fn clock(at: u64) -> String {
-    let at = i64::try_from(at).ok().and_then(|at| jiff::Timestamp::from_second(at).ok());
-    let at = at.unwrap_or(jiff::Timestamp::UNIX_EPOCH).to_zoned_datetime(jiff::tz::TimeZone::system());
-    at.strftime("%Y-%m-%d %H:%M").to_string()
 }
 
 /// `text` followed by spaces to fill `width` of `app`'s columns.

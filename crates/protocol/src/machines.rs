@@ -26,8 +26,8 @@
 //! tells that machine to stop each task this daemon's agents delegated there that has yet to end, which is a request
 //! that machine carries out, and then ends every link this daemon holds to it, so that this daemon holds no link to it
 //! once it is off. Of a machine it allows, the daemon says whether it holds a link to this one now, and when it last
-//! came to, as it has seen since it started and keeps in memory alone. And it lists the codes it made that no machine
-//! has used, each by a number [`MachinesRequest::Revoke`] takes, so that a code not yet used can be taken back.
+//! came to, which it keeps with the pairing, on this machine alone. And it lists the codes it made that no machine has
+//! used, each by a number [`MachinesRequest::Revoke`] takes, so that a code not yet used can be taken back.
 //!
 //! # The pairing code
 //!
@@ -273,15 +273,14 @@ pub struct Reached {
     pub off: bool,
 }
 
-/// A machine allowed to reach this one, and what the daemon has seen of its links to this one since it started, which
-/// it keeps in memory alone.
+/// A machine allowed to reach this one, and how its links to this one stand.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Allowed {
     pub name: String,
     /// Whether it holds a link to this one now.
     pub connected: bool,
-    /// When it last came to hold a link to this one where it held none, in seconds since the Unix epoch, if it has
-    /// since the daemon started.
+    /// When it last came to hold a link to this one where it held none, in seconds since the Unix epoch, if it ever
+    /// has since it was paired, as the daemon keeps with the pairing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_connected: Option<u64>,
 }

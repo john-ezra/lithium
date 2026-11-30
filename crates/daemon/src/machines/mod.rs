@@ -2,10 +2,10 @@
 //! describes: the codes this daemon makes, kept in memory alone, listed while they are good and unused, and revoked on
 //! request, the listeners at which other machines pair with them and link to this one, the pairing this daemon makes
 //! with another's code, the pairing over Tailscale, as [`tailnet`] says, the two lists, kept in `machines` in the state
-//! directory, as [`files`] says, with whether each machine reached is switched off, the links, as [`link`] says, with
-//! what the daemon has seen of those other machines hold to it, the switching of a machine off, which leaves this
-//! daemon no link to it, and how other machines can reach this one, which has the daemon listen or not, as
-//! [`reachable`] says.
+//! directory, as [`files`] says, with whether each machine reached is switched off and when each machine allowed last
+//! connected, the links, as [`link`] says, with how many each other machine holds to it now, the switching of a
+//! machine off, which leaves this daemon no link to it, and how other machines can reach this one, which has the
+//! daemon listen or not, as [`reachable`] says.
 
 mod files;
 mod link;
@@ -73,7 +73,7 @@ pub(crate) struct Machines {
     /// The machines being switched off now, by the names they are reached by, from before the tasks delegated to each
     /// are told to stop until it is off.
     going_off: Mutex<Vec<String>>,
-    /// What the daemon has seen, since it started, of the links each machine holds to this one, kept nowhere else.
+    /// Each machine that holds a link to this one now, with how many, kept nowhere else.
     seen: Mutex<Vec<link::Seen>>,
     /// The machines allowed in memory alone, each while a pairing that asks it to reach this one waits on its answer,
     /// by that pairing's number, as [`tailnet`] says.
@@ -297,7 +297,7 @@ impl Machines {
     fn list(&self) -> Result<MachinesAnswer, String> {
         let reaches = files::read_reaches(&self.directory).map_err(said)?;
         let mut allowed = files::read_allowed(&self.directory).map_err(said)?;
-        let stands = |allowed: Allowed| self.stands(allowed.name, allowed.key);
+        let stands = |allowed: Allowed| self.stands(allowed);
         let mut machines: Vec<Linked> = reaches
             .into_iter()
             .map(|reach| {
@@ -501,7 +501,7 @@ impl Machines {
                 return Ok(false);
             }
             allowed.retain(|allowed| allowed.key != caller && allowed.name != name);
-            allowed.push(Allowed { name, key: caller, access: Access::FullControl });
+            allowed.push(Allowed { name, key: caller, access: Access::FullControl, last_connected: None });
             files::write_allowed(&self.directory, allowed).map(|()| true)
         });
         // The code is used whatever came of it.
