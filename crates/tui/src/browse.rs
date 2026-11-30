@@ -174,13 +174,11 @@ impl Browser {
     }
 
     /// Whether adding `value` makes its folder, as T3 Code's button says it before it is pressed: where the daemon has
-    /// listed the folder typed, no row is highlighted, and the path names nothing listed.
+    /// listed the folder typed and the path names nothing listed, whether or not a row is highlighted, since the path
+    /// typed is the one added.
     fn creates(&self, value: &str) -> bool {
         let Some(typed) = typed(value).filter(|_| self.can_list(value)) else { return false };
         let Some(listing) = self.listing(value) else { return false };
-        if self.highlighted.is_some() {
-            return false;
-        }
         match typed.part {
             "" => matches!(listing, Listed::Unread { .. }),
             part => visible(self.folders(value), part).1.is_none(),
