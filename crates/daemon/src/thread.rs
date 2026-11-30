@@ -843,13 +843,6 @@ async fn answer(
         {
             checkpoints.before_turn(Path::new(&folder), record.turns()).await;
         }
-        // The checkpoint takes a while, in which the message may have been held, as a stop holds it, or deleted: it
-        // is then not the one to answer now.
-        if let Opening::Message(message) = &opening
-            && record.first_to_answer().is_none_or(|next| next.id != message.id)
-        {
-            continue;
-        }
         let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), account.clone(), &opening)
         else {
             return;
