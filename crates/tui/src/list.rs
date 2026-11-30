@@ -88,6 +88,8 @@ pub enum Chosen {
     Schedules,
     /// The writer, to choose who writes the text Lithium has written for the user.
     Writer,
+    /// The machines page.
+    Machines,
     /// The thread to have titled again by the user's provider.
     Retitle(ThreadAt),
     /// The thread without a project to turn into a project where it stands, and its title now.
@@ -373,6 +375,7 @@ const PROJECT_KEYS: &[Named] = &[
     Run(Command::Schedules),
     Run(Command::Notify),
     Run(Command::Writer),
+    Run(Command::Machines),
     Own("↑↓", "choose"),
     Own("ctrl+c", "quit"),
 ];
@@ -382,6 +385,7 @@ const NO_PROJECT_KEYS: &[Named] = &[
     Own("esc", "back"),
     Run(Command::Schedules),
     Run(Command::Writer),
+    Run(Command::Machines),
     Own("ctrl+c", "quit"),
 ];
 const SHUT_KEYS: &[Named] = &[
@@ -419,6 +423,7 @@ const THREAD_KEYS: &[Named] = &[
     Run(Command::Archived),
     Run(Command::Schedules),
     Run(Command::Writer),
+    Run(Command::Machines),
     Own("↑↓", "choose"),
     Own("ctrl+c", "quit"),
 ];
@@ -675,6 +680,46 @@ impl List {
         }
     }
 
+    /// Forgets everything of `machine`, which the interface no longer links to, of the machines it now links to,
+    /// `machines`: its projects and threads leave the rows, and what the list asks or waits on of it ends. The cursor
+    /// on one of its rows goes as [`Self::replace`] moves it, for `shown`.
+    pub fn forget(&mut self, app: &App, machine: Machine, machines: Machines, shown: Option<ThreadAt>) {
+        self.machines = machines;
+        self.projects.retain(|at, _| at.machine != machine);
+        self.threads.retain(|at, _| at.machine != machine);
+        self.deleting.retain(|at, _| at.machine != machine);
+        self.removing.retain(|at, _| at.machine != machine);
+        self.scratch.remove(&machine);
+        self.listed.remove(&machine);
+        self.down.remove(&machine);
+        let of_it = |target: Target| match target {
+            Target::Thread(at) => at.machine == machine,
+            Target::Project(at) => at.machine == machine,
+        };
+        self.confirming.take_if(|confirming| of_it(confirming.target));
+        let asked = match self.asking {
+            Some(Asking::Folder(at)) => at == machine,
+            Some(Asking::Name(target)) => of_it(target),
+            Some(Asking::Machine(_)) | None => false,
+        };
+        if asked {
+            self.asking = None;
+            self.typing.visible(false);
+            app.blur();
+        }
+        if !self.order().iter().any(|row| Some(*row) == self.cursor) {
+            self.cursor = None;
+            if self.keyboard {
+                self.choose_for(shown);
+            }
+        }
+    }
+
+    /// Takes it that the interface links to `machines` now, of which those it linked to before are still among them.
+    pub fn set_machines(&mut self, machines: Machines) {
+        self.machines = machines;
+    }
+
     /// Takes it that the link to the daemon of `machine` is down, as `down` names it, or up, if it is none.
     pub fn set_down(&mut self, machine: Machine, down: Option<&'static str>) {
         match down {
@@ -814,9 +859,10 @@ impl List {
         Some((one_line(app, group.title()), on))
     }
 
-    /// The project first in the list but `besides`, of whichever machine, in which T3 Code's home starts a new thread.
-    pub fn home(&self, besides: ProjectAt) -> Option<(Machine, &Project)> {
-        let others = self.projects.iter().filter(|(at, _)| **at != besides);
+    /// The project first in the list but `besides`, if it names one, of whichever machine, in which T3 Code's home
+    /// starts a new thread.
+    pub fn home(&self, besides: Option<ProjectAt>) -> Option<(Machine, &Project)> {
+        let others = self.projects.iter().filter(|(at, _)| Some(**at) != besides);
         let first = others.min_by(|(one_at, one), (other_at, other)| {
             comes_before(one, other).then_with(|| one_at.machine.cmp(&other_at.machine))
         });
@@ -1217,7 +1263,7 @@ impl List {
         match command {
             Command::Threads => self.behind,
             Command::Archived => true,
-            Command::AddProject | Command::Notify | Command::Writer | Command::Schedules => shown,
+            Command::AddProject | Command::Notify | Command::Writer | Command::Machines | Command::Schedules => shown,
             Command::NewWithoutProject => here.alone,
             Command::NewThread => {
                 shown && (thread.is_some() || project || (chosen.is_none() && !here.folder.is_empty()))
@@ -1287,6 +1333,7 @@ impl List {
             }
             (Command::Notify, _) => Some(Chosen::Notify),
             (Command::Writer, _) => Some(Chosen::Writer),
+            (Command::Machines, _) => Some(Chosen::Machines),
             (Command::Schedules, _) => Some(Chosen::Schedules),
             (Command::Jump(row), _) => self.nth_thread(row, self.here).map(Chosen::Open),
             // As T3 Code carries into a new thread what the page shown runs on, not what the thread marked does.

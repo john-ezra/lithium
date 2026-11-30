@@ -13,7 +13,7 @@ use std::io;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 /// How many messages of the threads and the list a client follows may wait for its socket. Beyond that a thread's
@@ -148,6 +148,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         writer.send(&daemon.new_threads()).await?;
                         writer.send(&DaemonMessage::Writer { writer: daemon.writing(), writers: daemon.writers() }).await?;
                         writer.send(&DaemonMessage::Scratch { folder: daemon.scratch_folder().await }).await?;
+                        // Another machine's client has no say in this machine's pairings.
+                        if !linked {
+                            let changes = daemon.machines.follow();
+                            if let Ok((reaches, allowed)) = daemon.machines.lists() {
+                                writer.send(&DaemonMessage::Machines { reaches, allowed }).await?;
+                            }
+                            followed.spawn(follow_machines(daemon.clone(), changes, outbox.clone()));
+                        }
                         continue;
                     }
                     ClientMessage::SetWriter { writer: chosen } => {
@@ -909,6 +917,23 @@ async fn follow_list(
             Err(RecvError::Closed) => return None,
         };
         if outbox.send(message).await.is_err() {
+            return None;
+        }
+    }
+}
+
+/// Sends the machines the daemon reaches and those it allows to `outbox` at each change to either list that `changes`
+/// tells of, until the connection ends. Lists that cannot be read are not sent, and the next change sends them.
+async fn follow_machines(
+    daemon: Arc<Daemon>,
+    mut changes: watch::Receiver<()>,
+    outbox: mpsc::Sender<DaemonMessage>,
+) -> Option<ThreadId> {
+    loop {
+        changes.changed().await.ok()?;
+        if let Ok((reaches, allowed)) = daemon.machines.lists()
+            && outbox.send(DaemonMessage::Machines { reaches, allowed }).await.is_err()
+        {
             return None;
         }
     }

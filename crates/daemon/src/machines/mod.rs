@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 /// How long a code is good for once it is made.
@@ -53,6 +53,8 @@ pub(crate) struct Machines {
     listening: Mutex<Vec<SocketAddr>>,
     /// The links the machines allowed hold to this one, by the key of the machine that holds each.
     links: Mutex<Vec<(PublicKey, AbortHandle)>>,
+    /// Told each time a list is written, so that a client following the list shows the machines as they are.
+    changed: watch::Sender<()>,
 }
 
 /// What came of a client's request: an answer, or, for a link, the link made.
@@ -77,6 +79,20 @@ impl Machines {
             writing: Mutex::default(),
             listening: Mutex::default(),
             links: Mutex::default(),
+            changed: watch::channel(()).0,
+        }
+    }
+
+    /// What tells of each change to either list, from now on.
+    pub(crate) fn follow(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// Both lists, as [`MachinesRequest::List`] answers them, or why they cannot be read.
+    pub(crate) fn lists(&self) -> Result<(Vec<Reached>, Vec<String>), String> {
+        match self.list()? {
+            MachinesAnswer::Machines { reaches, allowed } => Ok((reaches, allowed)),
+            _ => unreachable!("a list answers with the lists"),
         }
     }
 
@@ -133,6 +149,7 @@ impl Machines {
         files::write_reaches(&self.directory, reaches).map_err(|error| {
             format!("the other machine allows this one, and this machine could not keep it: {error}")
         })?;
+        self.changed.send_replace(());
         Ok(MachinesAnswer::Done)
     }
 
@@ -165,7 +182,9 @@ impl Machines {
             }
         };
         match forgot {
-            Some(written) => written.map(|()| MachinesAnswer::Done).map_err(said),
+            Some(written) => {
+                written.map(|()| self.changed.send_replace(())).map(|()| MachinesAnswer::Done).map_err(said)
+            }
             None => Err("this machine has no machine by that name in that list".to_owned()),
         }
     }
@@ -290,6 +309,9 @@ impl Machines {
             allowed.push(Allowed { name, key: caller, access: Access::FullControl });
             files::write_allowed(&self.directory, allowed).map(|()| true)
         });
+        if matches!(kept, Ok(true)) {
+            self.changed.send_replace(());
+        }
         kept.unwrap_or_else(|error| {
             eprintln!("lithiumd: cannot keep the pairing another machine made: {error}");
             false

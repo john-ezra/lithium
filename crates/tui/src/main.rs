@@ -22,6 +22,7 @@ mod link;
 mod list;
 mod machine;
 mod machines;
+mod machines_page;
 mod menu;
 mod notify;
 mod page;
@@ -42,17 +43,15 @@ mod writer;
 
 use drafts::Drafts;
 use interface::Interface;
-use link::{Link, Outbox};
+use link::{Link, Links, Reach};
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
-    ClientMessage, Home, ProjectId, ThreadId, ThreadSummary, local_socket_path, log_panics_by_place_only,
-    refuse_unread_settings,
+    Home, ProjectId, ThreadId, ThreadSummary, local_socket_path, log_panics_by_place_only, refuse_unread_settings,
 };
 use machine::{Machine, Machines};
 use notify::Notifications;
 use opentui::prelude::*;
 use screen::Start;
-use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -316,29 +315,20 @@ fn first_thread(threads: &[ThreadSummary], project: ProjectId) -> Option<ThreadI
 /// `links` to it, if there is one, and over a new connection through the daemon at `path` once there is none.
 fn show(
     app: &App,
-    mut links: Vec<(Machine, Link)>,
+    mut made: Vec<(Machine, Link)>,
     machines: Machines,
     on: Machine,
     path: PathBuf,
     start: Start,
     home: Option<String>,
 ) {
-    let mut outboxes = HashMap::<Machine, Outbox>::new();
+    let mut links = Links::new(path, app.proxy());
     for machine in machines.all() {
-        let outbox = match links.iter().position(|(linked, _)| *linked == machine) {
-            Some(at) => {
-                let (_, link) = links.swap_remove(at);
-                let listed = link.listed();
-                let outbox = link.carry(machine, path.clone(), app.proxy());
-                if !listed {
-                    outbox.send(ClientMessage::List);
-                }
-                outbox
-            }
+        match made.iter().position(|(linked, _)| *linked == machine) {
+            Some(at) => links.carry(machine, made.swap_remove(at).1),
             // A machine reached in the background, so that one slow to answer holds up nothing.
-            None => Link::later(machine, machines.name(machine).to_owned(), path.clone(), app.proxy()),
-        };
-        outboxes.insert(machine, outbox);
+            None => links.link(machine, machines.name(machine)),
+        }
     }
     let state = Home::of_this_user().ok().map(|home| home.userdata());
     let drafts = state.as_deref().map_or_else(Drafts::none, Drafts::in_state);
@@ -349,8 +339,21 @@ fn show(
     };
     let keys = state.as_deref().map_or_else(keys::Keys::defaults, keys::Keys::in_state);
     let interface = state.as_deref().map_or_else(Interface::kept_nowhere, Interface::in_state);
-    let send = move |machine, message| outboxes.get(&machine).is_some_and(|outbox| outbox.send(message));
-    screen::build(app, on, start, home, machines, drafts, notifications, keys, interface, unix_now, send);
+    let send = links.sender();
+    screen::build(
+        app,
+        on,
+        start,
+        home,
+        machines,
+        drafts,
+        notifications,
+        keys,
+        interface,
+        unix_now,
+        send,
+        Box::new(links),
+    );
 }
 
 /// The time, in seconds since the Unix epoch, by the machine's clock.

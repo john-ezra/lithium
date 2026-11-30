@@ -1,7 +1,8 @@
 //! The interface's link to its daemon: a connection, and once the app runs, a new connection each time one drops. A
 //! link may be to another machine's daemon, which the interface's own daemon links it to, over the same connection.
-//! The interface holds a link to each machine, and the app is told what comes over each, and what becomes of it, as
-//! the bare message for this machine's and inside [`On`] for another's.
+//! The interface holds a link to each machine, in [`Links`], which gains one as a machine is paired with and ends one
+//! as a machine is forgotten, and the app is told what comes over each, and what becomes of it, as the bare message
+//! for this machine's and inside [`On`] for another's.
 
 use crate::machine::Machine;
 use lithium_protocol::machines::{MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest};
@@ -10,14 +11,18 @@ use lithium_protocol::{
     ThreadSummary, decode, encode,
 };
 use opentui::app::{AppProxy, ProxyError};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 
 /// How long the daemon has to say hello once it accepts the connection, which it does at once.
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
@@ -64,6 +69,88 @@ pub struct Reconnected;
 pub struct On<M> {
     pub machine: Machine,
     pub said: M,
+}
+
+/// What the screen has the links do as the machines this one pairs with change, and what it asks this machine's
+/// daemon of them, beside the messages it hands each machine's daemon.
+pub trait Reach {
+    /// Links to the daemon of `machine`, newly paired with under `name`, as a dropped link is brought back.
+    fn link(&mut self, machine: Machine, name: &str);
+    /// Ends the link to the daemon of `machine`, no longer paired with, of which the app is told nothing more.
+    fn unlink(&mut self, machine: Machine);
+    /// Asks this machine's daemon `asked`, on a connection of its own, the app being told its answer as [`Answered`],
+    /// numbered `request`.
+    fn ask(&mut self, request: u64, asked: MachinesRequest);
+}
+
+/// What this machine's daemon answered the request of [`Reach::ask`] numbered `request`, or why it did not, in words
+/// for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answered {
+    pub request: u64,
+    pub answer: Result<MachinesAnswer, String>,
+}
+
+/// The links to the daemon of each machine the interface links to, on the current Tokio runtime, through the daemon
+/// at `path`, telling the app by `proxy` what comes over each.
+#[derive(Clone)]
+pub struct Links {
+    path: PathBuf,
+    proxy: AppProxy,
+    carried: Rc<RefCell<HashMap<Machine, Carried>>>,
+}
+
+/// A link being carried, and the task that carries it, which ends it.
+struct Carried {
+    outbox: Outbox,
+    task: AbortHandle,
+}
+
+impl Links {
+    pub fn new(path: PathBuf, proxy: AppProxy) -> Self {
+        Self { path, proxy, carried: Rc::default() }
+    }
+
+    /// Carries `link`, made to the daemon of `machine` before the app ran, asking it for the list if it was not.
+    pub fn carry(&self, machine: Machine, link: Link) {
+        let listed = link.listed();
+        let carried = link.carry(machine, self.path.clone(), self.proxy.clone());
+        if !listed {
+            carried.outbox.send(ClientMessage::List);
+        }
+        self.carried.borrow_mut().insert(machine, carried);
+    }
+
+    /// What hands a message to the daemon of a machine, and says whether its connection took it: one to a machine not
+    /// linked to is taken by none.
+    pub fn sender(&self) -> impl FnMut(Machine, ClientMessage) -> bool + 'static {
+        let carried = self.carried.clone();
+        move |machine, message| carried.borrow().get(&machine).is_some_and(|carried| carried.outbox.send(message))
+    }
+}
+
+impl Reach for Links {
+    fn link(&mut self, machine: Machine, name: &str) {
+        let carried = Link::later(machine, name.to_owned(), self.path.clone(), self.proxy.clone());
+        if let Some(before) = self.carried.borrow_mut().insert(machine, carried) {
+            before.task.abort();
+        }
+    }
+
+    fn unlink(&mut self, machine: Machine) {
+        if let Some(carried) = self.carried.borrow_mut().remove(&machine) {
+            carried.task.abort();
+        }
+    }
+
+    fn ask(&mut self, request: u64, asked: MachinesRequest) {
+        let (path, proxy) = (self.path.clone(), self.proxy.clone());
+        tokio::spawn(async move {
+            let answering = async { Link::connect_for_machines(&path).await?.ask(&asked).await };
+            let answer = answering.await.map_err(|error| error.to_string());
+            deliver(|| proxy.send(Answered { request, answer: answer.clone() })).await;
+        });
+    }
 }
 
 /// Where the app hands the daemon its messages: always to the connection it was last told of, by the link's start or a
@@ -338,16 +425,17 @@ impl Link {
         }
     }
 
-    /// Starts carrying messages on the current Tokio runtime, until the app ends: each later message from the daemon
-    /// reaches `proxy` as a [`DaemonMessage`], inside [`On`] if the link is to the daemon of `machine`, another than
-    /// this one, as everything the app is told of it is, and each message handed to the returned outbox goes to the
-    /// daemon, in order. When the connection ends the app is told it is [`Disconnected`], and the link tries at once to bring
-    /// it back from the daemon at `path`, or through it from the same machine's, and then again after each wait, the waits growing to [`LONGEST_WAIT`],
-    /// telling the app why each try failed, until one is [`Reconnected`]. A daemon that answers as no daemon this
-    /// interface may use, or a machine that does not allow this one, is not tried again. A connection that stayed up as long as the longest wait starts the waits
+    /// Starts carrying messages on the current Tokio runtime, until the app ends or the task returned is ended: each
+    /// later message from the daemon reaches `proxy` as a [`DaemonMessage`], inside [`On`] if the link is to the daemon
+    /// of `machine`, another than this one, as everything the app is told of it is, and each message handed to the
+    /// outbox returned goes to the daemon, in order. When the connection ends the app is told it is [`Disconnected`],
+    /// and the link tries at once to bring it back from the daemon at `path`, or through it from the same machine's,
+    /// and then again after each wait, the waits growing to [`LONGEST_WAIT`], telling the app why each try failed,
+    /// until one is [`Reconnected`]. A daemon that answers as no daemon this interface may use, or a machine that does
+    /// not allow this one, is not tried again. A connection that stayed up as long as the longest wait starts the waits
     /// over, so that a daemon that keeps dropping it is tried no more often than the longest wait allows. No timer
     /// runs while the link is up.
-    pub fn carry(mut self, machine: Machine, path: PathBuf, proxy: AppProxy) -> Outbox {
+    fn carry(mut self, machine: Machine, path: PathBuf, proxy: AppProxy) -> Carried {
         let told = Told { machine, proxy };
         for held in std::mem::take(&mut self.held) {
             // Only an app that has ended refuses it, and then nothing is to be told.
@@ -356,21 +444,21 @@ impl Link {
         let (connection, queue) = mpsc::unbounded_channel();
         let outbox = Outbox(Arc::new(Mutex::new(connection)));
         let on = self.on.clone();
-        tokio::spawn(keep(Some((self, queue)), path, on, outbox.clone(), told));
-        outbox
+        let task = tokio::spawn(keep(Some((self, queue)), path, on, outbox.clone(), told)).abort_handle();
+        Carried { outbox, task }
     }
 
     /// Carries messages as [`Self::carry`] does, over a link to the daemon of the machine this one knows as `on`, which
     /// is not yet up, without holding anything up for it: the app is told at once that it is [`Disconnected`], as it is
     /// when a link drops, and the link is then brought up as a dropped one is brought back.
-    pub fn later(machine: Machine, on: String, path: PathBuf, proxy: AppProxy) -> Outbox {
+    fn later(machine: Machine, on: String, path: PathBuf, proxy: AppProxy) -> Carried {
         let told = Told { machine, proxy };
         let (connection, _) = mpsc::unbounded_channel();
         let outbox = Outbox(Arc::new(Mutex::new(connection)));
         let reason = format!("lithium has yet to reach {on}");
         let _ = told.send(Disconnected { reason, retrying: true });
-        tokio::spawn(keep(None, path, Some(on), outbox.clone(), told));
-        outbox
+        let task = tokio::spawn(keep(None, path, Some(on), outbox.clone(), told)).abort_handle();
+        Carried { outbox, task }
     }
 
     /// Carries messages over the connection until it ends, and says why it ended, or nothing if the app has ended.

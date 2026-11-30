@@ -72,6 +72,8 @@ pub enum Command {
     AddProject,
     Notify,
     Writer,
+    /// Shows the machines this one reaches and those it allows, as T3 Code's connections settings do.
+    Machines,
     Archived,
     Schedules,
 }
@@ -204,6 +206,7 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::Archived, "sidebar.archived", &["v"], Place::List, "archived", "Show archived threads", &["archived", "archive"]),
     entry(Command::Schedules, "schedules.open", &["t"], Place::List, "scheduled tasks", "Open scheduled tasks", &["schedule", "scheduled", "tasks", "workflows"]),
     entry(Command::Writer, "textGeneration.model", &["w"], Place::List, "writer", "Choose who writes titles and messages", &["writer", "titles", "commit messages", "model"]),
+    from_page(entry(Command::Machines, "connections.open", &["c"], Place::List, "machines", "Open machines", &["machines", "environments", "connections", "pair", "link", "allow"])),
     entry(Command::ThreadsColumn, "sidebar.collapse", &["alt+t"], Place::PageOrList, "threads column", "Hide threads column", &["sidebar", "threads", "column", "collapse", "hide", "show"]),
     entry(Command::DetailsColumn, "threadPanel.toggle", &["alt+i"], Place::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]),
     entry(Command::Keys, "keybindings.toggle", &["f1", "alt+k"], Place::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),

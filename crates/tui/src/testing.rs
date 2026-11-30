@@ -5,10 +5,11 @@ use crate::conversation::ARM_AFTER;
 use crate::drafts::Drafts;
 use crate::interface::Interface;
 use crate::keys::Keys;
-use crate::link::Disconnected;
+use crate::link::{Disconnected, Reach};
 use crate::machine::{Machine, Machines};
 use crate::notify::{Notifications, Tell};
 use crate::screen::{Start, build};
+use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
     Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Project, ProjectId, Question,
     SendId, Takes, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, decode,
@@ -214,8 +215,20 @@ fn built(
             }
             taken
         },
+        Box::new(Reached),
     );
     app
+}
+
+/// The links of a screen these tests build, which link to nothing, and ask nothing.
+struct Reached;
+
+impl Reach for Reached {
+    fn link(&mut self, _: Machine, _: &str) {}
+
+    fn unlink(&mut self, _: Machine) {}
+
+    fn ask(&mut self, _: u64, _: MachinesRequest) {}
 }
 
 thread_local! {

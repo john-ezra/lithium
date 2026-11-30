@@ -257,7 +257,8 @@ impl Client {
     }
 
     /// Follows the daemon's list on this connection, returning it as it stands, once the daemon has said what new
-    /// threads start on, who writes, and where threads without a project are kept, which come with it.
+    /// threads start on, who writes, where threads without a project are kept, and which machines it reaches and
+    /// allows, which come with it.
     pub async fn list(&mut self) -> Vec<ThreadSummary> {
         self.send(ClientMessage::List).await;
         let threads = match self.message().await {
@@ -273,8 +274,12 @@ impl Client {
             other => panic!("the daemon did not say who writes: {other:?}"),
         }
         match self.message().await {
-            Some(DaemonMessage::Scratch { .. }) => threads,
+            Some(DaemonMessage::Scratch { .. }) => {}
             other => panic!("the daemon did not say where threads without a project are kept: {other:?}"),
+        }
+        match self.message().await {
+            Some(DaemonMessage::Machines { .. }) => threads,
+            other => panic!("the daemon did not say which machines it reaches: {other:?}"),
         }
     }
 
