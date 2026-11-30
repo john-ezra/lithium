@@ -456,6 +456,16 @@ pub fn build(
         Screen::search_due,
     ));
     screen.borrow().find.on_typed(after_pause(&screen, find::PAUSE, Screen::find_changed, Screen::find_due));
+    screen.borrow().list.on_typed({
+        let screen = Rc::downgrade(&screen);
+        move |cx| {
+            if let Some(screen) = screen.upgrade()
+                && let Ok(mut screen) = screen.try_borrow_mut()
+            {
+                screen.list_typed(cx.app());
+            }
+        }
+    });
     message.on_submit(move |cx, text| screen.borrow_mut().send_typed(cx.app(), text, Sending::Steering));
     message.focus();
 }
@@ -1420,6 +1430,11 @@ impl Screen {
                 self.refresh(app);
             }
             DaemonMessage::Commands { .. } => {}
+            DaemonMessage::Browsed { request, listed } => {
+                if self.list.browsed(machine, *request, listed.clone()) {
+                    self.list_changed(app);
+                }
+            }
             DaemonMessage::Files { request, entries, .. } => {
                 self.menu.found(*request, entries.clone());
                 self.refresh(app);
@@ -3886,7 +3901,9 @@ impl Screen {
             Opening::AddProject(folder) => {
                 self.list.tell(format!("Cannot add it: {}", shown_reason(app, reason)));
                 if self.over == Some(Over::List) {
-                    self.list.add_again(machine, &folder);
+                    let (here_folder, agent, project) = self.here();
+                    let here = self.list_here(&here_folder, agent.as_deref(), project);
+                    self.list.add_again(machine, &folder, &here);
                 }
             }
             Opening::NoProject => {
@@ -4775,6 +4792,7 @@ impl Screen {
     /// Redraws what shows the list: the threads, if they show, the palette, and the thread's word of the others that
     /// ask; and tells the user of each thread that has come to want them.
     fn list_changed(&mut self, app: &App) {
+        self.browse();
         let rows = self.list.row_threads().map(|(id, thread, asks)| {
             (id, thread.title.as_str(), Watched { state: thread.state, asks, unseen: thread.unseen })
         });
@@ -4784,6 +4802,21 @@ impl Screen {
             self.draw_over(app);
         }
         self.refresh(app);
+    }
+
+    /// Asks the daemon of the machine the list asks for a folder of for the folders under what is typed, where the list
+    /// has yet to ask for them.
+    fn browse(&mut self) {
+        let Some((machine, asks)) = self.list.browse() else { return };
+        if !(self.up(machine) && (self.send)(machine, asks)) {
+            self.list.not_browsed();
+        }
+    }
+
+    /// Takes it that the user changed what is typed in the list.
+    fn list_typed(&mut self, app: &App) {
+        self.list.typed_anew();
+        self.list_changed(app);
     }
 
     /// Shares the terminal's columns out again, and redraws all that shows, as for a terminal of a new size.

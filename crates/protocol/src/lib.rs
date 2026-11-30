@@ -153,6 +153,7 @@
 
 mod account;
 mod attachment;
+mod browse;
 mod choice;
 mod diff;
 mod frame;
@@ -173,6 +174,7 @@ pub mod tools;
 
 pub use account::{Account, AccountChange, SignIn};
 pub use attachment::{Attachment, ContentHash, Upload};
+pub use browse::{Folder, Listed};
 pub use choice::{ModelOption, OptionValue, Options, Remembered, Writer};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
@@ -421,6 +423,14 @@ pub enum ClientMessage {
     /// nothing. The daemon answers with [`DaemonMessage::Project`], the project added or the one that had the folder,
     /// or with [`DaemonMessage::Refused`].
     AddProject { folder: String },
+    /// Asks for the folders under `path`, as the user typed it so far, to browse to the folder of a project to add, as
+    /// T3 Code's `filesystem.browse` lists them: `~` names the home directory of the daemon's machine, a path from `.`
+    /// or `..` starts from `from`, and the path is otherwise absolute. A path that ends in `/`, or `~` alone, lists
+    /// that folder; any other lists the folder above it, keeping the names that begin with its last part, whatever
+    /// their case. Names that begin with a dot are kept only where the path ends in `/` or its last part begins with a
+    /// dot. `request` is the client's number for the request, which the answer, a [`DaemonMessage::Browsed`], names,
+    /// and which may come after the answers to what was sent after it.
+    Browse { path: String, from: Option<String>, request: u64 },
     /// Renames the project `project` to `title`, without the spaces around it, which must hold something else. The
     /// daemon answers with [`DaemonMessage::Project`], or with [`DaemonMessage::Refused`].
     RenameProject { project: ProjectId, title: String },
@@ -669,6 +679,11 @@ pub enum DaemonMessage {
     /// A project removed, which leaves the client's list once each of its threads has.
     ProjectUnlisted {
         project: ProjectId,
+    },
+    /// What the daemon found of the folder the [`ClientMessage::Browse`] numbered `request` asked for.
+    Browsed {
+        request: u64,
+        listed: Listed,
     },
     /// The project a [`ClientMessage::AddProject`], a [`ClientMessage::RenameProject`], a
     /// [`ClientMessage::NoProject`], or a [`ClientMessage::ProjectFromThread`] asked for, as it stands.
