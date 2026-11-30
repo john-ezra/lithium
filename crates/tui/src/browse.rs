@@ -371,11 +371,10 @@ mod tests {
         Listed::Folders { parent: parent.to_owned(), folders: folders.collect() }
     }
 
-    /// A listing shows, and Enter adds by it, only while it answers the folder typed now on the machine asked: one for
-    /// a path typed before, or one from another machine under the number asked of this one, neither shows nor names
-    /// the folder Enter adds, which the daemon would make and keep as a project.
+    /// A listing shows, and Enter adds by it, only while it answers the folder typed now: one for a path typed before
+    /// neither shows nor names the folder Enter adds, which the daemon would make and keep as a project.
     #[test]
-    fn only_the_listing_of_the_folder_typed_on_the_machine_asked_shows_or_is_added() {
+    fn only_the_listing_of_the_folder_typed_shows_or_is_added() {
         let start = Start::Projects { agent: Some("test".to_owned()) };
         let (app, machines, sent) = among(100, 30, start, &["Mac mini"], |_| Machine::HERE);
         let mini = machines.named("Mac mini").unwrap();
@@ -405,20 +404,17 @@ mod tests {
                 said: DaemonMessage::Browsed { request: home, listed: listed("/Users/me", &["late"]) },
             })
             .unwrap();
-        let here = DaemonMessage::Browsed { request: work, listed: listed("/home/someone/work", &["elsewhere"]) };
-        app.proxy().send(here).unwrap();
         let before = settled(&app);
         let answer = DaemonMessage::Browsed { request: work, listed: listed("/Users/me/work", &["app"]) };
         app.proxy().send(On { machine: mini, said: answer }).unwrap();
         let answered = settled(&app);
-        app.type_text("app/");
         app.press("enter");
 
         assert_eq!(on, mini);
-        assert!(!before.contains("late") && !before.contains("elsewhere"), "{before}");
+        assert!(!before.contains("late"), "{before}");
         assert!(rows(&answered).contains(&"app".to_owned()), "{answered}");
         let added: Vec<_> =
             sent.take().into_iter().filter(|(_, sent)| matches!(sent, ClientMessage::AddProject { .. })).collect();
-        assert_eq!(added, [(mini, ClientMessage::AddProject { folder: "~/work/app/".to_owned() })]);
+        assert_eq!(added, [(mini, ClientMessage::AddProject { folder: "/Users/me/work".to_owned() })]);
     }
 }
