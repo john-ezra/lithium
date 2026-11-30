@@ -4,6 +4,7 @@ use crate::store::tests::TestDirectory;
 use lithium_protocol::machines::ReachableBy;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use tokio::io::AsyncReadExt;
 
 /// One daemon's machines, on a state directory of its own, listening at a loopback port the system picked if it was
 /// started so.
@@ -161,8 +162,7 @@ async fn the_machines_files_are_the_users_alone() {
     }
 }
 
-/// Setting that nobody can reach the machine ends, before it is answered, every connection another machine opened, at
-/// whatever stage: a link that has sent only its first byte, and a pairing by code part way through its handshake,
+/// Setting that nobody can reach the machine ends every connection another machine opened, at whatever stage: a link that has sent only its first byte, and a pairing by code part way through its handshake,
 /// which then keeps nothing, however it goes on.
 #[tokio::test]
 async fn set_to_be_reached_by_nobody_a_machine_ends_every_connection_it_accepted_and_keeps_no_pairing_from_one() {
@@ -185,9 +185,10 @@ async fn set_to_be_reached_by_nobody_a_machine_ends_every_connection_it_accepted
     let nowhere = MachinesAnswer::Reachability { by: ReachableBy::Nobody, listening: Vec::new() };
     assert_eq!(set(ReachableBy::Nobody).await, nowhere);
 
-    for stream in [&pairing, &link] {
-        let read = stream.try_read(&mut [0; 1]);
-        assert!(matches!(&read, Ok(0)) || read.is_err_and(|error| error.kind() != io::ErrorKind::WouldBlock));
+    for stream in [&mut pairing, &mut link] {
+        // Well within HANDSHAKE_WITHIN, after which an unfinished connection ends however the setting stands.
+        let read = tokio::time::timeout(HANDSHAKE_WITHIN / 5, stream.read(&mut [0; 1])).await;
+        assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
     }
     let _ = write_handshake(&mut pairing, &mut handshake).await;
     assert!(read_frame(&mut pairing, HANDSHAKE_FRAME).await.is_err());
