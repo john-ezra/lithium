@@ -55,7 +55,7 @@ pub use agent::{
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use attachments::Attached;
 pub use child::Adapter;
-pub use claude::{ADAPTER as CLAUDE_ADAPTER, Claude, ClaudeAgent, takes_up as claude_takes_up};
+pub use claude::{Claude, ClaudeAgent, adapter as claude_adapter, takes_up as claude_takes_up};
 pub use codex::{Codex, CodexAgent};
 pub use daemon::Agents;
 pub use git::Git;

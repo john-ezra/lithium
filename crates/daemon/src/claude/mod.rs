@@ -169,8 +169,21 @@ impl Asked {
     }
 }
 
-/// The adapter in this repository.
-pub const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../adapters/claude/main.js");
+/// The adapter's folder, as the build names it: absolute for a build that runs where it was built, and relative to the
+/// folder the program is in for an install.
+const ADAPTER_DIR: &str = env!(
+    "LITHIUM_CLAUDE_ADAPTER_DIR",
+    "the repository's .cargo/config.toml sets LITHIUM_CLAUDE_ADAPTER_DIR, for a build run in the repository"
+);
+
+/// The adapter this program starts, `main.js` in the folder its build names, which, where that folder is relative, is
+/// taken from the folder this program is in, with every link in its path resolved, since a tool manager may start it
+/// through a link.
+pub fn adapter() -> io::Result<PathBuf> {
+    let program = std::fs::canonicalize(std::env::current_exe()?)?;
+    // An absolute folder takes the place of the program's in the join.
+    Ok(program.parent().expect("a program is a file in a folder").join(ADAPTER_DIR).join("main.js"))
+}
 
 /// The only variables of the daemon's environment an adapter process is started with. The adapter is Lithium's
 /// own part, so Lithium chooses its environment, and no switch of Node's or the SDK's that would have it write
@@ -229,11 +242,11 @@ impl Claude {
         }
     }
 
-    /// Reaches Claude through adapter processes, each started from the command `command` makes with only the
-    /// [`ADAPTER_ENVIRONMENT`] of `environment`, and driving `program`, or the SDK's own copy of `claude` if there
+    /// Reaches Claude through adapter processes, each started from the command `command` makes, if it can, with only
+    /// the [`ADAPTER_ENVIRONMENT`] of `environment`, and driving `program`, or the SDK's own copy of `claude` if there
     /// is none, in the whole of `environment`.
     pub fn spawning(
-        command: impl Fn() -> Command + Send + Sync + 'static,
+        command: impl Fn() -> io::Result<Command> + Send + Sync + 'static,
         environment: impl IntoIterator<Item = (OsString, OsString)>,
         program: Option<String>,
     ) -> Self {
@@ -247,9 +260,15 @@ impl Claude {
         let launch = {
             let groups = groups.clone();
             move |thread, issued| -> Pin<Box<dyn Future<Output = _> + Send>> {
-                let (mut command, groups) = (command(), groups.clone());
-                command.env_clear().envs(adapters.iter().cloned());
-                Box::pin(async move { Adapter::spawn(&mut command, "Claude's adapter", thread, &groups, issued).await })
+                let groups = groups.clone();
+                let command = command().map(|mut command| {
+                    command.env_clear().envs(adapters.iter().cloned());
+                    command
+                });
+                Box::pin(async move {
+                    let mut command = command?;
+                    Adapter::spawn(&mut command, "Claude's adapter", thread, &groups, issued).await
+                })
             }
         };
         // As Node reads an environment that is not UTF-8.
@@ -292,13 +311,15 @@ impl Claude {
         self.groups.kill_all();
     }
 
-    /// The adapter in this repository, run by the `node` on `PATH`, driving the `claude` on `PATH`, whose login it
-    /// reuses.
+    /// The [`adapter`] this program starts, run by the `node` on `PATH`, driving the `claude` on `PATH`, whose login
+    /// it reuses. The adapter is found once, here, since a program whose file has since been replaced, as a build
+    /// replaces it, can no longer say where it is.
     pub fn installed() -> Self {
-        let node = || {
+        let adapter = adapter().map_err(|error| error.kind());
+        let node = move || {
             let mut node = Command::new("node");
-            node.arg(ADAPTER);
-            node
+            node.arg(adapter.clone()?);
+            Ok(node)
         };
         Self { program: Program::OnPath, ..Self::spawning(node, std::env::vars_os(), None) }
     }
@@ -1273,7 +1294,7 @@ mod tests {
             ("LITHIUM_TEST_MADE_UP".into(), "made up".into()),
             ("DEBUG_CLAUDE_AGENT_SDK".into(), "1".into()),
         ];
-        Claude::spawning(|| Command::new("env"), environment, None)
+        Claude::spawning(|| Ok(Command::new("env")), environment, None)
     }
 
     #[tokio::test]

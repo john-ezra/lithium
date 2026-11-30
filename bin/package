@@ -1,0 +1,68 @@
+#!/bin/sh
+# Builds the archive that installs Lithium on this machine, Linux on x86-64 or macOS on Apple silicon, as
+# target/dist/lithium-<version>-<platform>.tar.gz, with the workspace's version and the platform named as mise names
+# it, linux-x64 or macos-arm64. The archive holds one folder, of that name, which runs wherever it is unpacked:
+#
+#   bin/lithiumd, bin/lithium   the daemon and the interface
+#   lib/opentui/                OpenTUI's shared library, which the interface loads, and the notices it ships with
+#   lib/claude/                 Claude's adapter, with the Agent SDK at the version its lockfile pins
+#
+# The build names each part's folder relative to the folder its program is in, so nothing needs to be set to run it;
+# node, claude, and every other program Lithium runs are still taken from PATH. Nothing is published.
+set -eu
+cd "$(dirname "$0")/.."
+
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64)
+        platform=linux-x64
+        library=libopentui.so
+        ;;
+    Darwin-arm64)
+        platform=macos-arm64
+        library=libopentui.dylib
+        ;;
+    *)
+        echo "package: no archive is made for $(uname -s) $(uname -m)" >&2
+        exit 1
+        ;;
+esac
+
+bin/fetch-opentui
+version=$(cargo pkgid -p lithiumd | sed 's/.*@//')
+name="lithium-$version-$platform"
+target=${CARGO_TARGET_DIR:-target}
+
+# The paths of the dependencies' sources, which a panic's message names, are given from Cargo's home, which is in the
+# user's own; the workspace's are already relative.
+LITHIUM_CLAUDE_ADAPTER_DIR=../lib/claude LITHIUM_OPENTUI_LIBRARY_DIR=../lib/opentui \
+    RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo" \
+    cargo build --profile dist --locked --bin lithiumd --bin lithium
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+root="$work/$name"
+mkdir -p "$root/bin" "$root/lib/opentui" "$root/lib/claude" "$work/adapter"
+cp "$target/dist/lithiumd" "$target/dist/lithium" "$root/bin/"
+native=.native/opentui
+cp "$native/$library" "$native"/LICENSE* "$native"/AUTHORS* "$native"/PATENTS* "$native/FFMPEG-SOURCE.md" \
+    "$root/lib/opentui/"
+
+# Into a copy of the adapter, so that the repository's own installed SDK, whatever it is, never reaches an install.
+# The audit and the update check are requests of npm's own that installing what the lockfile pins does not need.
+adapter=adapters/claude
+cp "$adapter/main.js" "$adapter/package.json" "$adapter/package-lock.json" "$adapter/.npmrc" "$work/adapter/"
+(cd "$work/adapter" && npm ci --no-audit --no-fund --no-update-notifier)
+cp "$work/adapter/main.js" "$work/adapter/package.json" "$root/lib/claude/"
+mv "$work/adapter/node_modules" "$root/lib/claude/"
+
+# Owners by number, as this machine's user means nothing where the archive is unpacked. BSD tar, which macOS has,
+# would otherwise also add a ._ entry for each file with extended attributes.
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+    set -- --owner=0 --group=0 --numeric-owner
+else
+    set -- --uid 0 --gid 0 --numeric-owner --no-mac-metadata --no-xattrs
+fi
+tar "$@" -czf "$work/$name.tar.gz" -C "$work" "$name"
+mkdir -p "$target/dist"
+mv "$work/$name.tar.gz" "$target/dist/"
+echo "package: made $target/dist/$name.tar.gz" >&2
