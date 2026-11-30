@@ -682,7 +682,7 @@ mod tests {
                 "prompt=$(cat); printf '%s\\n----\\n' \"$prompt\" >> \"$0.prompts\"\n",
                 "case \"$prompt\" in\n",
                 "  *'You write concise git commit messages.'*) echo '{\"subject\":\"Add the greeting.\",\"body\":\"\"}' > \"$out\";;\n",
-                "  *) echo '{\"title\":\"Add the greeting\",\"body\":\"## Summary\\n- Greets\\n\\n## Testing\\n- Not run\"}' > \"$out\";;\n",
+                "  *) printf '%s\\n' '{\"title\":\"Add the greeting\",\"body\":\"## Summary\\n- Greets\\n\\n## Testing\\n- Not run\"}' > \"$out\";;\n",
                 "esac\n",
             ),
         );
