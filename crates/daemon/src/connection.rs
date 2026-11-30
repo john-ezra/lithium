@@ -151,8 +151,8 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         // Another machine's client has no say in this machine's pairings.
                         if !linked {
                             let changes = daemon.machines.follow();
-                            if let Ok((reaches, allowed)) = daemon.machines.lists() {
-                                writer.send(&DaemonMessage::Machines { reaches, allowed }).await?;
+                            if let Ok((machines, listening)) = daemon.machines.lists() {
+                                writer.send(&DaemonMessage::Machines { machines, listening }).await?;
                             }
                             followed.spawn(follow_machines(daemon.clone(), changes, outbox.clone()));
                         }
@@ -922,8 +922,8 @@ async fn follow_list(
     }
 }
 
-/// Sends the machines the daemon reaches and those it allows to `outbox` at each change to either list that `changes`
-/// tells of, until the connection ends. Lists that cannot be read are not sent, and the next change sends them.
+/// Sends the machines the daemon is linked with, and where it listens, to `outbox` at each change that `changes` tells
+/// of, until the connection ends. Lists that cannot be read are not sent, and the next change sends them.
 async fn follow_machines(
     daemon: Arc<Daemon>,
     mut changes: watch::Receiver<()>,
@@ -931,8 +931,8 @@ async fn follow_machines(
 ) -> Option<ThreadId> {
     loop {
         changes.changed().await.ok()?;
-        if let Ok((reaches, allowed)) = daemon.machines.lists()
-            && outbox.send(DaemonMessage::Machines { reaches, allowed }).await.is_err()
+        if let Ok((machines, listening)) = daemon.machines.lists()
+            && outbox.send(DaemonMessage::Machines { machines, listening }).await.is_err()
         {
             return None;
         }

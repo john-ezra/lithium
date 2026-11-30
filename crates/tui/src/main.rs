@@ -291,11 +291,13 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-/// The machines the daemon at `path` pairs with, in the order it lists them.
+/// The machines the daemon at `path` reaches, in the order it lists them.
 async fn paired(path: &Path) -> io::Result<Vec<Reached>> {
     let mut link = Link::connect_for_machines(path).await?;
     match link.ask(&MachinesRequest::List).await? {
-        MachinesAnswer::Machines { reaches, .. } => Ok(reaches),
+        MachinesAnswer::Machines { machines, .. } => {
+            Ok(machines.into_iter().filter_map(|linked| linked.reaches).collect())
+        }
         _ => Err(io::Error::other("the daemon answered with what was not asked")),
     }
 }

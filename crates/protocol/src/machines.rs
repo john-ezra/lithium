@@ -8,9 +8,13 @@
 //! [`MachinesAnswer::Done`] makes the connection one with another machine's daemon. A connection that came over a link
 //! speaks only the thread protocol, so no link is made from the far end of another.
 //!
-//! Pairing by code is one-way: the machine that pairs, the caller, reaches the other, the target, and not the reverse.
-//! Pairing over Tailscale goes both ways unless the client asks for one: the caller reaches and allows the target, and
-//! the target reaches and allows the caller. Each side names the other itself, so no name travels between them.
+//! A link runs one way: one machine reaches another, which allows it to. Pairing by code links the machine that pairs,
+//! the caller, to the other, the target: the caller reaches the target, and not the reverse. Pairing over Tailscale
+//! links whichever [`Ways`] the client asks for: the caller to the target, the target back to the caller, or both, each
+//! its own link. Each side names the other itself, so no name travels between them.
+//!
+//! A daemon keeps the machines it reaches and those it allows in two lists, and knows a machine in both, possibly by two
+//! names, for one by its key. So it tells its clients of each machine once, as a [`Linked`], with each way it is linked.
 //!
 //! # The pairing code
 //!
@@ -44,13 +48,14 @@
 //! port, and goes on only for such a device of its own user that holds that source address; for any other, or where
 //! its Tailscale cannot say, it closes the connection having sent nothing, and so does one whose handshake has not ended five seconds after it accepted the
 //! connection. A caller that finds the target's key is its own closes the connection before its last message. Once the
-//! handshake ends, the caller sends one transport message: [`ONE_WAY`], or [`BOTH_WAYS`] followed by the port, two
-//! bytes big-endian and never 0, at which it listens at the address the connection comes from. The target keeps the
-//! caller's key among the machines it allows, and, both ways, among those it reaches, at that address and port, under
-//! the name its own Tailscale gives the caller's device, or, in a list that keeps the caller already, by the name it
-//! has there, at the new address, and answers with one transport message, [`GRANTED`] once it keeps them, or
-//! [`REFUSED`] where another machine has that name in a list that does not keep the caller already, or the lists could
-//! not be written, and closes the connection.
+//! handshake ends, the caller sends one transport message: [`ONE_WAY`], or [`BOTH_WAYS`] or [`ONLY_BACK`] followed by
+//! the port, two bytes big-endian and never 0, at which it listens at the address the connection comes from. The target
+//! keeps the caller's key among the machines it allows, but for [`ONLY_BACK`], and, for [`BOTH_WAYS`] and
+//! [`ONLY_BACK`], among those it reaches, at that address and port, under the name its own Tailscale gives the caller's
+//! device, or, in a list that keeps the caller already, by the name it has there, at the new address, and answers with
+//! one transport message, [`GRANTED`] once it keeps them, or [`REFUSED`] where another machine has that name in a list
+//! that does not keep the caller already, or the lists could not be written, and closes the connection. A target of
+//! machines version 2, which knows no [`ONLY_BACK`], closes the connection having answered nothing.
 //!
 //! A link is `Noise_IK_25519_ChaChaPoly_BLAKE2s`, every handshake payload empty: the caller knows the target's key
 //! from pairing, and sends its own in the first message, so that the target learns which of the machines it allows is
@@ -70,7 +75,7 @@ use std::net::{IpAddr, SocketAddr};
 
 /// The version of the machines protocol's messages. Any change a peer of the previous version would misread raises
 /// it.
-pub const MACHINES_VERSION: u32 = 2;
+pub const MACHINES_VERSION: u32 = 3;
 
 /// The line a client sends first to speak the machines protocol, and the line the daemon answers it with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,11 +111,12 @@ pub enum MachinesRequest {
     /// Pairs with the machine at `address` with the code it made, and keeps it as `name`, to reach at that address.
     /// Answered with [`MachinesAnswer::Done`] once both sides keep the pairing.
     Pair { name: String, address: SocketAddr, code: PairingCode },
-    /// Both lists. Answered with [`MachinesAnswer::Machines`].
+    /// Each machine this one is linked with. Answered with [`MachinesAnswer::Machines`].
     List,
-    /// Forgets the machine `name` in the list `side`, ending every link a machine forgotten from the machines allowed
-    /// holds to this one. Answered with [`MachinesAnswer::Done`].
-    Forget { name: String, side: Side },
+    /// Forgets the machine `name` in the list `side`, and, `both_ways`, in the other list too, where the daemon finds it
+    /// by its key, ending every link a machine forgotten from the machines allowed holds to this one. Answered with
+    /// [`MachinesAnswer::Done`].
+    Forget { name: String, side: Side, both_ways: bool },
     /// Links this connection to the daemon of the machine `name`, which this one reaches. Answered with
     /// [`MachinesAnswer::Done`] once linked, after which the connection carries, both ways and unchanged, what the
     /// far daemon's connection does, which begins, as every connection does, with that daemon's `Hello`; or with
@@ -122,12 +128,12 @@ pub enum MachinesRequest {
     /// signed out.
     Tailnet,
     /// Pairs over Tailscale with no code with `device`, one of the devices [`MachinesRequest::Tailnet`] lists, by the
-    /// name Tailscale gives it or by one of its addresses, dialing it at `port`, or at [`SHARED_PORT`] if `None`. This
-    /// daemon keeps it as `name`, or as Tailscale names it if `None`, to reach, and, `both_ways`, to allow, as the
-    /// device's daemon keeps this machine by the name its own Tailscale gives it; each keeps a machine it keeps already
-    /// by the name it has, at the new address. Answered with
-    /// [`MachinesAnswer::Paired`] once both sides keep the pairing.
-    PairTailnet { device: String, name: Option<String>, port: Option<u16>, both_ways: bool },
+    /// name Tailscale gives it or by one of its addresses, dialing it at `port`, or at [`SHARED_PORT`] if `None`, and
+    /// links the `ways` asked. This daemon keeps it as `name`, or as Tailscale names it if `None`, to reach if this
+    /// machine is to reach it, and to allow if it is to reach this one, as the device's daemon keeps this machine by the
+    /// name its own Tailscale gives it; each keeps a machine it keeps already by the name it has, at the new address.
+    /// Answered with [`MachinesAnswer::Paired`] once both sides keep the pairing.
+    PairTailnet { device: String, name: Option<String>, port: Option<u16>, ways: Ways },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,17 +145,21 @@ pub enum MachinesAnswer {
         seconds: u64,
         listening: Vec<SocketAddr>,
     },
-    /// Both lists.
+    /// Each machine this one is linked with, the machines it reaches first, in the order it keeps them, and then
+    /// those that only reach it, and the addresses the daemon listens at now for other machines.
     Machines {
-        reaches: Vec<Reached>,
-        allowed: Vec<String>,
+        machines: Vec<Linked>,
+        listening: Vec<SocketAddr>,
     },
-    /// The devices a [`MachinesRequest::Tailnet`] asked for, in the order of their names.
+    /// The devices a [`MachinesRequest::Tailnet`] asked for, in the order of their names, and where they reach this
+    /// machine: its IPv4 address on the tailnet at the port its daemon listens at there, or at every address, if it
+    /// does.
     Tailnet {
         devices: Vec<TailnetDevice>,
+        reached_at: Option<SocketAddr>,
     },
     /// The pairing a [`MachinesRequest::PairTailnet`] made: the name this daemon keeps the device by, and the address
-    /// it reaches it at.
+    /// it dialed it at, at which it reaches it if it does.
     Paired {
         name: String,
         address: SocketAddr,
@@ -181,6 +191,49 @@ pub enum Side {
 pub struct Reached {
     pub name: String,
     pub addresses: Vec<SocketAddr>,
+}
+
+/// A machine this one is linked with, which the daemon knows for one by its key, and each way it is linked: never
+/// neither.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Linked {
+    /// The name this machine reaches it by, and where, if this machine reaches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaches: Option<Reached>,
+    /// The name this machine allows it to reach this one under, if it may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<String>,
+}
+
+impl Linked {
+    /// The name it is shown by: the one it is reached by, or else the one it is allowed under.
+    pub fn name(&self) -> &str {
+        self.reaches.as_ref().map(|reached| reached.name.as_str()).or(self.allowed.as_deref()).unwrap_or_default()
+    }
+}
+
+/// Which ways a pairing over Tailscale links two machines: the caller is the machine that pairs, the target the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ways {
+    /// The caller reaches the target.
+    There,
+    /// The target reaches the caller.
+    Back,
+    /// Both.
+    Both,
+}
+
+impl Ways {
+    /// Whether the caller comes to reach the target.
+    pub fn there(self) -> bool {
+        matches!(self, Self::There | Self::Both)
+    }
+
+    /// Whether the target comes to reach the caller.
+    pub fn back(self) -> bool {
+        matches!(self, Self::Back | Self::Both)
+    }
 }
 
 /// A device on the tailnet signed in as the same Tailscale user as this machine.
@@ -232,6 +285,9 @@ pub const ONE_WAY: u8 = 0;
 
 /// What a caller pairing over Tailscale sends, before its port, for a pairing both ways.
 pub const BOTH_WAYS: u8 = 1;
+
+/// What a caller pairing over Tailscale sends, before its port, for a pairing that links only the target to it.
+pub const ONLY_BACK: u8 = 2;
 
 /// The port at which every install listens at its Tailscale address unless told another, and which pairing over
 /// Tailscale dials unless given another.

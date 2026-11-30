@@ -47,7 +47,7 @@ use crate::search::{self, Search};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
-use lithium_protocol::machines::Reached;
+use lithium_protocol::machines::Linked;
 use lithium_protocol::{
     Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, NewWorktree, Organize,
     Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId,
@@ -61,6 +61,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::net::SocketAddr;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -1447,8 +1448,8 @@ impl Screen {
             }
             // Asked only by another machine's daemon, as it delegates a task.
             DaemonMessage::Repositories { .. } => {}
-            DaemonMessage::Machines { reaches, allowed } if machine == Machine::HERE => {
-                self.machines_listed(app, reaches, allowed);
+            DaemonMessage::Machines { machines, listening } if machine == Machine::HERE => {
+                self.machines_listed(app, machines, listening);
             }
             // Of the pairings of another machine's daemon, which this one has no say in.
             DaemonMessage::Machines { .. } => {}
@@ -2695,20 +2696,26 @@ impl Screen {
         shows
     }
 
-    /// Takes the machines this one reaches, `reaches`, and those it allows, `allowed`, as its daemon lists them now:
-    /// each newly reached is linked to as one whose link has dropped is, and each no longer reached is forgotten.
-    fn machines_listed(&mut self, app: &App, reaches: &[Reached], allowed: &[String]) {
+    /// Takes the machines this one is linked with, `linked`, and where its daemon listens, `listening`, as the daemon
+    /// lists them now: each newly reached is linked to as one whose link has dropped is, and each no longer reached is
+    /// forgotten. A machine whose daemon refused this one's link is linked to again, as the change may be its linking
+    /// back to this one.
+    fn machines_listed(&mut self, app: &App, linked: &[Linked], listening: &[SocketAddr]) {
         let mut machines = self.machines.clone();
-        let Changed { came, went } = machines.pair_with(reaches.iter().cloned());
+        let Changed { came, went } = machines.pair_with(linked.iter().filter_map(|linked| linked.reaches.clone()));
         for (machine, _) in went {
             self.forget_machine(app, machine, &machines);
         }
         self.machines = machines;
         self.list.set_machines(self.machines.clone());
-        for (machine, name) in came {
+        let refused = self.machines.all().filter(|machine| {
+            *machine != Machine::HERE && self.disconnected.get(machine).is_some_and(|down| !down.retrying)
+        });
+        let refused: Vec<_> = refused.map(|machine| (machine, self.machines.name(machine).to_owned())).collect();
+        for (machine, name) in came.into_iter().chain(refused) {
             self.reach.link(machine, &name);
         }
-        self.machines_page.listed(reaches.to_vec(), allowed.to_vec());
+        self.machines_page.listed(linked.to_vec(), listening.to_vec());
         self.redraw(app);
     }
 
@@ -7271,8 +7278,11 @@ mod tests {
         };
         app.proxy().send(On { machine: a, said: list("/Users/a/app", "Port the app") }).unwrap();
         app.proxy().send(On { machine: b, said: list("/Users/b/web", "Fix the site") }).unwrap();
-        let reached = |addresses| Reached { name: "B".to_owned(), addresses };
-        app.proxy().send(DaemonMessage::Machines { reaches: vec![reached(Vec::new())], allowed: Vec::new() }).unwrap();
+        let reached = |addresses| {
+            let reaches = Some(lithium_protocol::machines::Reached { name: "B".to_owned(), addresses });
+            DaemonMessage::Machines { machines: vec![Linked { reaches, allowed: None }], listening: Vec::new() }
+        };
+        app.proxy().send(reached(Vec::new())).unwrap();
         app.press("ctrl+t");
         let left = settled(&app);
         choose(&app, "Fix the site");
@@ -7291,8 +7301,7 @@ mod tests {
         app.type_text("Hello");
         app.press("enter");
         let (on, last) = sent.borrow().last().cloned().unwrap();
-        let moved = reached(vec!["192.0.2.8:7300".parse().unwrap()]);
-        app.proxy().send(DaemonMessage::Machines { reaches: vec![moved], allowed: Vec::new() }).unwrap();
+        app.proxy().send(reached(vec!["192.0.2.8:7300".parse().unwrap()])).unwrap();
         app.press("ctrl+t");
         let moved = settled(&app);
 
