@@ -1,3 +1,8 @@
 [env]
 OPENTUI_LIB_DIR = { value = ".native/opentui", relative = true }
 OPENTUI_LIB_HINT = "run bin/fetch-opentui, which downloads OpenTUI's native library into .native/opentui"
+# Where the programs find their parts as they run: the daemon Claude's adapter, and the interface OpenTUI's library.
+# Each is a folder, absolute here, so that a build runs where it was built; bin/package names each relative to the
+# folder the program is in, so that an install runs wherever it is unpacked.
+LITHIUM_CLAUDE_ADAPTER_DIR = { value = "adapters/claude", relative = true }
+LITHIUM_OPENTUI_LIBRARY_DIR = { value = ".native/opentui", relative = true }

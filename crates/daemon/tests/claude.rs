@@ -2436,7 +2436,7 @@ fn stand_in(launches: &Path, first: &str) -> Claude {
     let command = move || {
         let mut command = Command::new("sh");
         command.args(["-c", STAND_IN, "stand-in"]).arg(&launches).arg(&first).arg(&sent);
-        command
+        Ok(command)
     };
     Claude::spawning(command, [("PATH".into(), std::env::var_os("PATH").unwrap())], Some(PROGRAM.to_owned()))
 }
@@ -2559,7 +2559,7 @@ fn a_message_handed_to_claude_as_the_daemon_stopped_is_never_sent_again_and_its_
 #[tokio::test(flavor = "multi_thread")]
 async fn an_adapter_that_cannot_start_fails_each_turn_and_the_thread_still_takes_messages() {
     let path = SocketPath::new();
-    start_daemon(&path, Claude::spawning(|| Command::new("/no/such/adapter"), [], None));
+    start_daemon(&path, Claude::spawning(|| Ok(Command::new("/no/such/adapter")), [], None));
 
     let (thread, _) = converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
 

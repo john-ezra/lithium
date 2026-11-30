@@ -28,9 +28,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 
-/// The adapter in this repository.
-const ADAPTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../adapters/claude/main.js");
-
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
@@ -79,10 +76,11 @@ async fn converse(
     let me = std::env::current_exe().map_err(|error| error.to_string())?;
     let recording = std::path::absolute(recording).map_err(|error| error.to_string())?;
     let program = find_on_path("claude").ok_or("there is no claude on PATH")?;
+    let adapter = lithiumd::claude_adapter().map_err(|error| format!("cannot find Claude's adapter: {error}"))?;
     let tee = move || {
         let mut command = Command::new(&me);
-        command.arg("--tee").arg(&recording).args(["node", ADAPTER]);
-        command
+        command.arg("--tee").arg(&recording).arg("node").arg(&adapter);
+        Ok(command)
     };
     let claude = Claude::spawning(tee, std::env::vars_os(), Some(program));
     let agents = {

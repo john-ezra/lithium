@@ -220,8 +220,19 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
         socket,
         folder,
         programs: vec![canonical(daemon)?, canonical(interface)?],
+        libraries: vec![opentui_library(interface)?],
         git: Vec::new(),
     })
+}
+
+/// The folder the `interface` finds OpenTUI's library in, as its build names it, a relative folder taken from the
+/// interface's own, with every link in its path resolved, as the loader takes it.
+fn opentui_library(interface: &Path) -> Result<PathBuf, String> {
+    let folder = Path::new(env!("LITHIUM_OPENTUI_LIBRARY_DIR"));
+    let interface = std::fs::canonicalize(interface).map_err(|error| format!("{}: {error}", interface.display()))?;
+    // An absolute folder takes the place of the interface's in the join.
+    let folder = interface.parent().expect("a program is a file in a folder").join(folder);
+    std::fs::canonicalize(&folder).map_err(|error| format!("{}: {error}", folder.display()))
 }
 
 /// Holds the conversation with the daemon's built-in test agent, recording each program's run in `runs` as it ends, or,
@@ -598,9 +609,10 @@ struct Claude {
 /// The Agent SDK's package, in the adapter's directory.
 const SDK: &str = "node_modules/@anthropic-ai/claude-agent-sdk";
 
-/// The directory of the daemon's adapter, without the `..` the daemon names it by where it can be followed.
+/// The directory of the daemon's adapter, without any `..` or link in its path where it can be followed.
 fn adapter_directory() -> PathBuf {
-    let directory = Path::new(lithiumd::CLAUDE_ADAPTER).parent().expect("the adapter is a file in a directory");
+    let adapter = lithiumd::claude_adapter().expect("the check can learn where its own program is");
+    let directory = adapter.parent().expect("the adapter is a file in a directory");
     std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_owned())
 }
 

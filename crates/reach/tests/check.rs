@@ -33,6 +33,7 @@ impl Probed {
             socket: directory.join("home/run/lithiumd.sock"),
             folder: directory.join("home/folder"),
             programs: vec![PROBE.into()],
+            libraries: Vec::new(),
             git: Vec::new(),
         };
         Self { places, directory }

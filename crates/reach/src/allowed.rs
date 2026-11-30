@@ -6,9 +6,9 @@
 //! - an address they connect or send to is the daemon's own socket, where it really is;
 //! - a file they open in the user's home directory, where other tools keep theirs, is in Lithium's home, which holds
 //!   its state, the worktrees it makes, and the folders of the threads without a project, or in the thread's folder,
-//!   the socket's directory, or a program the check runs, both as the path is written and where it leads; anything
-//!   outside the home directory is theirs to open. The `git` the daemon runs is not
-//!   judged by this rule, since Lithium puts no fence around Git;
+//!   the socket's directory, a program the check runs, or the folder a program's own library is in, both as the path
+//!   is written and where it leads; anything outside the home directory is theirs to open. The `git` the daemon runs
+//!   is not judged by this rule, since Lithium puts no fence around Git;
 //! - nothing the observer refuses for hiding an open or a connection from it, and nothing it cannot see.
 //!
 //! A call none of these judges is allowed.
@@ -31,6 +31,9 @@ pub struct Places {
     pub folder: PathBuf,
     /// The programs the check runs, each a file or a directory it runs from, with everything in it.
     pub programs: Vec<PathBuf>,
+    /// The folders the programs' own libraries are in, where their builds have the loader find them, as the
+    /// interface finds OpenTUI's, with everything in each.
+    pub libraries: Vec<PathBuf>,
     /// The `git` the daemon runs, and Git's own directory of programs, each a file or a directory with everything in
     /// it: what a process running one of them opens is not judged.
     pub git: Vec<PathBuf>,
@@ -102,7 +105,7 @@ impl Allowed {
     /// Whether `path` is in the home directory and in none of the places there that are Lithium's.
     fn fenced(&self, path: &Path) -> bool {
         let places = &self.places;
-        let own = [&places.folder].into_iter().chain(&places.programs);
+        let own = [&places.folder].into_iter().chain(&places.programs).chain(&places.libraries);
         path.starts_with(&places.home)
             && !path.starts_with(places.lithium.path())
             && !under_any(path, own)
@@ -126,6 +129,7 @@ mod tests {
             socket: "/run/user/1000/lithium/lithiumd.sock".into(),
             folder: "/home/user/Projects/app".into(),
             programs: vec!["/home/user/.local/bin/node".into()],
+            libraries: vec!["/home/user/src/lithium/.native/opentui".into()],
             git: vec!["/usr/bin/git".into()],
         })
     }
@@ -147,6 +151,7 @@ mod tests {
             "/home/user/.lithium/worktrees/app/lithium-1/src/main.rs",
             "/home/user/Projects/app/src/main.rs",
             "/home/user/.local/bin/node",
+            "/home/user/src/lithium/.native/opentui/libopentui.so",
             "/etc/hostname",
         ] {
             assert_eq!(plain(own), None, "{own}");

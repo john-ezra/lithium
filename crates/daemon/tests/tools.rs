@@ -118,7 +118,8 @@ fn options_file(path: &SocketPath) -> PathBuf {
 fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let agents = Agents::new();
     let bridge = Bridge::new(agents.tools(), BRIDGE.into(), path.0.clone()).unwrap();
-    let claude = Claude::spawning(stand_in(STAND_IN, path), [path_variable()], None).offering(bridge);
+    let command = stand_in(STAND_IN, path);
+    let claude = Claude::spawning(move || Ok(command()), [path_variable()], None).offering(bridge);
     let registered = claude.clone();
     let listed: lithiumd::Lister = Arc::new(|| {
         Box::pin(std::future::ready(ModelList::Listed {
