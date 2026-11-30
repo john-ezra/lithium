@@ -61,7 +61,8 @@ done
 "#;
 
 /// Stands in for `codex app-server`: answers the handshake, records the line that starts the conversation in the file
-/// `$1`, whole once there, and holds each turn open until the user interrupts it.
+/// `$1`, and the line that starts the last turn in `$1.turn`, each whole once there, and holds each turn open until the
+/// user interrupts it.
 const CODEX: &str = r#"
 OPTIONS=$1
 while read -r line; do
@@ -74,7 +75,10 @@ while read -r line; do
         printf '%s\n' "$line" > "$OPTIONS.part"
         mv "$OPTIONS.part" "$OPTIONS"
         printf '{"id":%s,"result":{"thread":{"id":"conversation"}}}\n' "$id" ;;
-    *'"method":"turn/start"'*) printf '{"id":%s,"result":{"turn":{"id":"turn","items":[],"status":"inProgress","error":null}}}\n' "$id" ;;
+    *'"method":"turn/start"'*)
+        printf '%s\n' "$line" > "$OPTIONS.turn.part"
+        mv "$OPTIONS.turn.part" "$OPTIONS.turn"
+        printf '{"id":%s,"result":{"turn":{"id":"turn","items":[],"status":"inProgress","error":null}}}\n' "$id" ;;
     *'"method":"turn/interrupt"'*)
         printf '{"id":%s,"result":{}}\n' "$id"
         printf '{"method":"turn/completed","params":{"threadId":"conversation","turn":{"id":"turn","items":[],"status":"interrupted","error":null}}}\n' ;;
@@ -347,8 +351,8 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
 }
 
 /// Codex's app-server starts a conversation with the daemon's tools as two tool servers, both the bridge with one
-/// live token, one of them for the tools Codex is to call only directly; and a call through the bridge is answered
-/// for the thread.
+/// live token, one of them for the tools Codex is to call only directly, and each turn with Lithium's guidance in
+/// entries Codex takes whole; and a call through the bridge is answered for the thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_is_given_the_daemons_tools_and_a_call_from_it_is_answered() {
     let path = SocketPath::new();
@@ -368,6 +372,17 @@ async fn codex_is_given_the_daemons_tools_and_a_call_from_it_is_answered() {
         assert_eq!(server["env"], all["env"], "{started}");
     }
     assert_eq!(all["disabled_tools"], direct["enabled_tools"], "{started}");
+    // Codex cuts an entry of its context longer than 4,000 bytes short without saying so.
+    let turn =
+        until("started a turn", async || std::fs::read_to_string(options_file(&path).with_extension("turn")).ok())
+            .await;
+    let turn: Value = serde_json::from_str(turn.trim_end()).unwrap();
+    let guidance = turn["params"]["additionalContext"].as_object().unwrap_or_else(|| panic!("no guidance in {turn}"));
+    assert!(guidance.keys().any(|key| key != "lithium_runtime"), "nothing on how to use the tools in {turn}");
+    for (key, entry) in guidance {
+        let bytes = entry["value"].as_str().unwrap().len();
+        assert!(bytes <= 4_000, "the entry {key} of Lithium's guidance is {bytes} bytes, more than Codex takes whole");
+    }
     let answer = Bridged::start(all).capabilities().await;
     assert_eq!(answer["result"]["isError"], false, "{answer}");
     assert_eq!(answer["result"]["structuredContent"]["caller"]["agent"], "codex", "{answer}");
