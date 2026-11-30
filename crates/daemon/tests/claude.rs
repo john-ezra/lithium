@@ -8,11 +8,11 @@ use ItemKind::{
 };
 use client::{Client, Run, SocketPath, temp_folder};
 use lithium_protocol::{
-    Answer, Attachment, Bytes, ClientMessage, DaemonMessage, Heard, Item, ItemId, ItemKind, ItemState, Limit, Limits,
-    Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread, ThreadEvent, Upload, Used,
-    Window,
+    AccountChange, Answer, Attachment, Bytes, ClientMessage, CommandList, DaemonMessage, Heard, Item, ItemId, ItemKind,
+    ItemState, Limit, Limits, ModelList, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes,
+    Thread, ThreadEvent, Upload, Used, Window,
 };
-use lithiumd::{Adapter, Agents, Claude};
+use lithiumd::{Adapter, Agents, Claude, Commander, Lister, Provided, Provider};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -2455,6 +2455,55 @@ fn stand_in(launches: &Path, first: &str) -> Claude {
 fn stand_in_agents(launches: &Path) -> Agents {
     let claude = stand_in(launches, "lasts");
     Agents::new().register("claude", move |folder, kept| Box::new(claude.agent(folder, kept)))
+}
+
+/// The text the user's own launch arguments add to Claude's prompt, from a file and inline, reaches Claude with
+/// Lithium's guidance, as T3 Code carries both, since Claude Code puts the SDK's text in place of what its command line
+/// adds.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claude_with_lithiums_guidance() {
+    let path = SocketPath::new();
+    let launches = path.0.with_file_name("launches");
+    let file = path.0.with_file_name("append.md");
+    std::fs::write(&file, "From the file.\n").unwrap();
+    let claude = stand_in(&launches, "lasts");
+    let provider = Provider {
+        name: "Claude".to_owned(),
+        hears_limits: false,
+        takes_arguments: true,
+        takes_key: false,
+        agent: Arc::new(move |launching| {
+            let claude = claude.on(launching);
+            let constructor = Arc::new(move |folder: &Path, session| Box::new(claude.agent(folder, session)) as _);
+            let lister: Lister =
+                Arc::new(|| Box::pin(std::future::ready(ModelList::Unavailable { reason: "-".into() })));
+            let commander: Commander =
+                Arc::new(|_: &Path| Box::pin(std::future::ready(CommandList::Unavailable { reason: "-".into() })));
+            Provided { constructor, lister, commander, changed: None, live: false, writer: None }
+        }),
+    };
+    client::start_daemon(&path, Agents::new().provide("claude", provider));
+    let mut client = Client::join(&path.0).await;
+    let arguments = format!("--append-system-prompt-file '{}' --append-system-prompt 'Inline words.'", file.display());
+    let change = AccountChange::SetArguments { account: "claude".to_owned(), arguments };
+    client.send(ClientMessage::ChangeAccount { change }).await;
+    while let Some(message) = client.message().await {
+        match message {
+            DaemonMessage::AccountChanged { .. } => break,
+            DaemonMessage::Refused { .. } => panic!("the arguments were refused: {message:?}"),
+            _ => {}
+        }
+    }
+    let mut thread = client.start("claude", &temp_folder()).await;
+
+    client.exchange(&mut thread, "First").await;
+
+    let given: Value =
+        serde_json::from_str(std::fs::read_to_string(&launches).unwrap().lines().next().unwrap()).unwrap();
+    let appended = given["systemPrompt"]["append"].as_str().unwrap();
+    let lithiums = appended.replace("From the file.", "").replace("Inline words.", "");
+    assert!(appended.contains("From the file.") && appended.contains("Inline words."), "{appended}");
+    assert!(!lithiums.trim().is_empty(), "Lithium's guidance did not reach Claude: {appended}");
 }
 
 /// What the daemon keeps of a session must outlive the daemon, or a restart would start Claude afresh.
