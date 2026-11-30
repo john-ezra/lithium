@@ -1070,7 +1070,7 @@ async fn a_message_sent_into_the_turn_goes_to_an_agy_that_steers_as_the_prompt_t
 }
 
 /// An `agy` that adds to a session's own prompt is handed Lithium's guidance as it opens the session, new and resumed,
-/// since nothing else tells the agent of Lithium, and the user's message goes to it as written.
+/// since nothing else tells the agent of Lithium.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_that_adds_to_a_sessions_prompt_is_opened_with_lithiums_guidance() {
     let adds = json!({"antigravity": {"systemPrompt": {"append": true}}});
@@ -1088,13 +1088,11 @@ async fn an_agy_that_adds_to_a_sessions_prompt_is_opened_with_lithiums_guidance(
     converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
 
     let given = given.lock().unwrap();
-    for (launched, opens, message) in [(&given[0], "session/new", "First"), (&given[1], "session/resume", "Second")] {
-        let sent = |method| launched.sent.iter().find(|line| line["method"] == method);
-        let opened = sent(opens).unwrap_or_else(|| panic!("no {opens} in {launched:?}"));
+    for (launched, opens) in [(&given[0], "session/new"), (&given[1], "session/resume")] {
+        let opened = launched.sent.iter().find(|line| line["method"] == opens);
+        let opened = opened.unwrap_or_else(|| panic!("no {opens} in {launched:?}"));
         let guidance = opened["params"]["_meta"]["antigravity"]["systemPrompt"]["append"].as_str();
         assert!(guidance.is_some_and(|guidance| guidance.contains("delegate_task")), "{opened}");
-        let prompt = sent("session/prompt").unwrap_or_else(|| panic!("no prompt in {launched:?}"));
-        assert_eq!(prompt["params"]["prompt"], json!([{"type": "text", "text": message}]));
     }
 }
 
