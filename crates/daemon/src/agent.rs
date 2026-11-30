@@ -3,7 +3,7 @@
 use crate::account::Account;
 use crate::attachments::Attached;
 use crate::store::Store;
-use crate::thread::{BegunTurn, Closed, Record};
+use crate::thread::Record;
 use lithium_protocol::{
     Answer, Attachment, Command, CommandList, Context, Input, ItemId, ItemKind, Limit, ModelList, Question, Reply,
     Selection, Settings, Takes, ThreadEvent, ThreadId, WaitingMessage,
@@ -276,20 +276,12 @@ pub enum FromUser {
     Steer(ItemId),
 }
 
-/// What the thread asks a turn to be opened by.
-pub(crate) enum Opens {
-    /// The message that waits next for the agent, whichever that is, and as it reads, as the turn begins.
-    NextMessage,
-    /// The agent itself, for this reason, in words for the user.
-    Woke(String),
-}
-
 /// What opens a turn in the thread's record.
 pub(crate) enum Opening {
     /// The waiting message the turn answers, which joins the conversation.
     Message(WaitingMessage),
-    /// The agent itself, whose reason for starting the turn joined the conversation as the turn began.
-    Woke,
+    /// The agent's reason for starting the turn by itself, in words for the user.
+    Woke(String),
 }
 
 impl Opening {
@@ -297,7 +289,7 @@ impl Opening {
     pub(crate) fn start(&self) -> Start<'_> {
         match self {
             Self::Message(message) => Start::Message(&message.text),
-            Self::Woke => Start::Woke,
+            Self::Woke(_) => Start::Woke,
         }
     }
 }
@@ -333,26 +325,21 @@ impl OpenItem {
 }
 
 impl Turn {
-    /// Starts the turn `opens` asks for, as [`Record::begin_turn`] says, and returns it with what fires as the user
-    /// interrupts it and what opened it: `Ok(None)` if it was to answer the next message and none waits that the
-    /// agent may be given, and [`Closed`] if the thread's file can no longer be written, as once the store has
-    /// closed: a turn the file never heard of would give the agent a message that is still waiting once the daemon
-    /// comes back, and could not be told of then.
+    /// Starts the turn `opening` opens, with what fires as the user interrupts it; or `None` if the thread's file can
+    /// no longer be written, as once the store has closed: a turn the file never heard of would give the agent a
+    /// message that is still waiting once the daemon comes back, and could not be told of then.
     pub(crate) fn begin(
         record: Arc<Record>,
         store: Store,
         account: Account,
-        opens: Opens,
-    ) -> Result<Option<(Self, oneshot::Receiver<()>, Opening)>, Closed> {
-        let Some(BegunTurn { item, opening, from_user, interrupted }) = record.begin_turn(opens)? else {
-            return Ok(None);
-        };
-        let (chose, attached) = match &opening {
+        opening: &Opening,
+    ) -> Option<(Self, oneshot::Receiver<()>)> {
+        let (chose, attached) = match opening {
             Opening::Message(message) => (message.selection.clone(), attached(&store, &message.attachments)),
-            Opening::Woke => (None, Vec::new()),
+            Opening::Woke(_) => (None, Vec::new()),
         };
-        let turn = Self { record, store, account, from_user, opening: item, chose, attached, set_aside: false };
-        Ok(Some((turn, interrupted, opening)))
+        let (opening, from_user, interrupted) = record.begin_turn(opening)?;
+        Some((Self { record, store, account, from_user, opening, chose, attached, set_aside: false }, interrupted))
     }
 
     /// The turn a daemon that stopped left running in the thread, if there is one.

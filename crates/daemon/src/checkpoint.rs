@@ -1,9 +1,8 @@
 //! A thread's checkpoints, one of its folder as each turn ends, as T3 Code keeps them: the checkpoint numbered `n` is
 //! of the folder once the thread's first `n` turns had ended, `0` before any. As each turn ends, its own is made; and
 //! before a turn that does not follow one ended so, as a thread's first turn, the first since the daemon started, or
-//! the first after a rewind, the one it starts from is made if it is missing, within [`BASELINE_WITHIN`], and let go
-//! of again if the turn then does not begin, as when the user stops the thread meanwhile. A turn's changes are what
-//! differs from the checkpoint before it to its own; and the folder may be put back as the checkpoint
+//! the first after a rewind, the one it starts from is made if it is missing, within [`BASELINE_WITHIN`]. A turn's
+//! changes are what differs from the checkpoint before it to its own; and the folder may be put back as the checkpoint
 //! before a turn holds it, as the user rewinds the conversation to before it. A thread deleted lets go of them all.
 //! What Git does of each is [`crate::git`]'s to say.
 
@@ -45,20 +44,13 @@ impl Checkpoints {
         format!("{REFERENCES}/{}/rewinding", self.name)
     }
 
-    /// Makes the checkpoint numbered `n`, which the next turn starts from, of `folder`, if it is missing, and says
-    /// whether it made it.
-    pub(crate) async fn before_turn(&self, folder: &Path, n: usize) -> bool {
+    /// Makes the checkpoint numbered `n`, which the next turn starts from, of `folder`, if it is missing.
+    pub(crate) async fn before_turn(&self, folder: &Path, n: usize) {
         let reference = self.reference(n);
-        // A turn whose checkpoint could not be made shows no changes of its own, as in T3 Code.
-        !self.git.has_checkpoint(folder, &reference).await
-            && self.git.capture(folder, &reference, Some(BASELINE_WITHIN)).await.is_ok()
-    }
-
-    /// Lets go of the checkpoint numbered `n` that [`Self::before_turn`] made for a turn that then did not begin, so
-    /// that the turn that does begin starts from `folder` as it is then: kept, it would have a rewind of that turn
-    /// take away what the user changed in the folder meanwhile.
-    pub(crate) async fn unused(&self, folder: &Path, n: usize) {
-        self.git.forget_checkpoints(folder, &[self.reference(n)]).await;
+        if !self.git.has_checkpoint(folder, &reference).await {
+            // A turn whose checkpoint could not be made shows no changes of its own, as in T3 Code.
+            let _ = self.git.capture(folder, &reference, Some(BASELINE_WITHIN)).await;
+        }
     }
 
     /// Makes the checkpoint numbered `n` of `folder`, as the turn that makes it `n` ends.
