@@ -747,7 +747,9 @@ impl MachinesPage {
             Asking::Name(address, _) => format!("Name to know {address} by: "),
             Asking::Allowed => "Name to know the machine that pairs with the code by: ".to_owned(),
             Asking::Nobody => {
-                return Some("Let nobody reach this machine? The machines it allows lose their links to it.".to_owned());
+                return Some(
+                    "Let nobody reach this machine? The machines it allows lose their links to it.".to_owned(),
+                );
             }
             Asking::TurnOff(switch, _) => {
                 let name = one_line(app, self.shown().map_or("", Linked::name));
@@ -797,7 +799,9 @@ impl MachinesPage {
             self.notice.fg(if refusing { theme.error } else { theme.muted });
         }
         let named = match self.asking {
-            Some((Asking::TurnOff(..) | Asking::Nobody, _)) => self.named.asked(app, self.keys_now(), usize::from(width)),
+            Some((Asking::TurnOff(..) | Asking::Nobody, _)) => {
+                self.named.asked(app, self.keys_now(), usize::from(width))
+            }
             _ => self.named.row(app, self.keys_now(), usize::from(width)),
         };
         self.keys.set_text(named);

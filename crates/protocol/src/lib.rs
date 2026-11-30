@@ -886,7 +886,9 @@ pub enum DaemonMessage {
     /// whenever a link is made or forgotten, by whichever client, or by another machine pairing with this one. Where
     /// the daemon listens is told in [`DaemonMessage::Reachability`] alone. A connection that came over a link from
     /// another machine is sent none.
-    Machines { machines: Vec<machines::Linked> },
+    Machines {
+        machines: Vec<machines::Linked>,
+    },
 }
 
 /// The repository a project's folder is a clone of, as its primary remote names it: `host/path`, in lowercase, without

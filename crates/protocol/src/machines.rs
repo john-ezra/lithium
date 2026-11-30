@@ -168,7 +168,9 @@ pub enum MachinesAnswer {
     },
     /// Each machine this one is linked with, the machines it reaches first, in the order it keeps them, and then
     /// those that only reach it. Where the daemon listens is [`MachinesAnswer::Reachability`]'s to say.
-    Machines { machines: Vec<Linked> },
+    Machines {
+        machines: Vec<Linked>,
+    },
     /// The devices a [`MachinesRequest::Tailnet`] asked for, in the order of their names, and where they reach this
     /// machine: its IPv4 address on the tailnet at the port its daemon listens at there, or at every address, if it
     /// does.
