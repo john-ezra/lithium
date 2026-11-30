@@ -109,7 +109,7 @@ impl Machines {
         });
         let mut links = lock(&self.links);
         links.retain(|(_, link)| !link.is_finished());
-        links.push((caller, carrying.abort_handle()));
+        links.push((caller, carrying));
     }
 
     /// Ends every link the machine whose key is `key` holds to this one.

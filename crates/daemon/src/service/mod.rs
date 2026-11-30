@@ -23,7 +23,7 @@ mod manager;
 
 pub use login::take_login_environment;
 
-use lithium_protocol::machines::SHARED_PORT;
+use lithium_protocol::machines::{ReachableBy, SHARED_PORT};
 use manager::Manager;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
@@ -126,7 +126,7 @@ impl Service {
             self.name,
             program.display(),
             self.manager.log(&self.home, &self.name),
-            given(&settings, on_tailnet)
+            given(&settings, on_tailnet, crate::machines::stored_reachability())
         ))
     }
 
@@ -179,30 +179,87 @@ fn settings() -> Result<Vec<(&'static str, String)>, String> {
 }
 
 /// What `install` says the service runs with, so that a setting dropped by leaving it out is seen, and, if it gave the
-/// service `LITHIUM_LISTEN` itself, `on_tailnet`, that it did.
-fn given(settings: &[(&str, String)], on_tailnet: bool) -> String {
+/// service `LITHIUM_LISTEN` itself, `on_tailnet`, that it did, and what other machines its daemon then lets in, as
+/// `stored`, the setting the daemon will find, says.
+fn given(settings: &[(&str, String)], on_tailnet: bool, stored: Result<Option<ReachableBy>, String>) -> String {
     let given = if settings.is_empty() {
         "none of LITHIUM_LISTEN, LITHIUM_HOME, and LITHIUM_SOCKET".to_owned()
     } else {
         let given = settings.iter().map(|(variable, value)| format!("{variable}={}", shell_quoted(value)));
         given.collect::<Vec<_>>().join(" ")
     };
-    let unreached = if on_tailnet {
-        format!(
-            " LITHIUM_LISTEN=tailscale is given it since Tailscale is installed here and LITHIUM_LISTEN is not set: it \
-             listens for other machines at this machine's Tailscale address, port {SHARED_PORT}. To have it listen \
-             elsewhere, install it with LITHIUM_LISTEN set; lithium pair --reachable-by sets which machines can reach \
-             it, and wins over LITHIUM_LISTEN once set."
-        )
-    } else if settings.iter().any(|(variable, _)| *variable == "LITHIUM_LISTEN") {
-        String::new()
-    } else {
-        " Without LITHIUM_LISTEN, no other machine can reach it.".to_owned()
-    };
+    let named = settings.iter().any(|(variable, _)| *variable == "LITHIUM_LISTEN");
     format!(
         "It runs with {given}. Each install sets these anew, from its own environment only: to change one, run it \
-         again with every one the service should have.{unreached}"
+         again with every one the service should have. {}",
+        reached(named, on_tailnet, stored)
     )
+}
+
+/// What other machines the daemon of a service given a place to listen, if `named`, by `install` itself, if
+/// `on_tailnet`, lets in, and where it listens, as the setting it will find, `stored`, says: the setting, where there
+/// is one, as the daemon puts it in force, and else what `LITHIUM_LISTEN` says.
+fn reached(named: bool, on_tailnet: bool, stored: Result<Option<ReachableBy>, String>) -> String {
+    let tailnet = format!("this machine's Tailscale address, port {SHARED_PORT}");
+    let defaulted =
+        "LITHIUM_LISTEN=tailscale is given it since Tailscale is installed here and LITHIUM_LISTEN is not set";
+    let by = match stored {
+        Err(why) => {
+            return format!("It cannot read how this machine is set to be reached, so it listens nowhere: {why}");
+        }
+        Ok(None) if on_tailnet => {
+            return format!(
+                "{defaulted}: it listens for other machines at {tailnet}. To have it listen elsewhere, install it with \
+                 LITHIUM_LISTEN set; lithium pair --reachable-by sets which machines can reach it, and wins over \
+                 LITHIUM_LISTEN once set."
+            );
+        }
+        Ok(None) if named => {
+            return "It listens for other machines where LITHIUM_LISTEN names; lithium pair --reachable-by sets which \
+                    machines can reach it, and wins over LITHIUM_LISTEN once set."
+                .to_owned();
+        }
+        Ok(None) => {
+            return "Without LITHIUM_LISTEN, no other machine can reach it; lithium pair --reachable-by sets which \
+                    machines can, and wins over LITHIUM_LISTEN once set."
+                .to_owned();
+        }
+        Ok(Some(by)) => by,
+    };
+    let set = match by {
+        ReachableBy::Nobody => "set to be reached by no other machine",
+        ReachableBy::Code => "set to be reached by code only",
+        ReachableBy::Tailscale => "set to be reached by your devices on Tailscale and by code",
+    };
+    match by {
+        ReachableBy::Nobody if on_tailnet => format!(
+            "{defaulted}, but this machine is {set}, which wins, so it listens nowhere: lithium pair --reachable-by \
+             changes that."
+        ),
+        ReachableBy::Nobody if named => format!(
+            "LITHIUM_LISTEN names where to listen, but this machine is {set}, which wins, so it listens nowhere: \
+             lithium pair --reachable-by changes that."
+        ),
+        ReachableBy::Nobody => {
+            format!("This machine is {set}, so it listens nowhere: lithium pair --reachable-by changes that.")
+        }
+        _ if on_tailnet => format!(
+            "{defaulted}: this machine is {set}, so it listens for other machines at {tailnet}. lithium pair \
+             --reachable-by changes which machines can reach it."
+        ),
+        _ if named => format!(
+            "This machine is {set}, so it listens for other machines where LITHIUM_LISTEN names. lithium pair \
+             --reachable-by changes which machines can reach it."
+        ),
+        _ if crate::tailscale::installed() => format!(
+            "LITHIUM_LISTEN names no place, but this machine is {set}, which wins, so it listens for other machines \
+             at {tailnet}: lithium pair --reachable-by nobody has it listen nowhere."
+        ),
+        _ => format!(
+            "This machine is {set}, but LITHIUM_LISTEN names no place and Tailscale is not installed here, so it has \
+             nowhere to listen, and no other machine can reach it."
+        ),
+    }
 }
 
 /// `value` as a shell reads it back, quoted where it must be.

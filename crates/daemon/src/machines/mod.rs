@@ -13,6 +13,7 @@ mod tailnet;
 mod tests;
 
 pub(crate) use link::{Channel, carry};
+pub(crate) use reachable::stored_reachability;
 
 use crate::tailscale;
 use files::{Access, Allowed, Reach};
@@ -29,7 +30,7 @@ use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
-use tokio::task::AbortHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 /// How long a code is good for once it is made.
 const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
@@ -56,7 +57,7 @@ pub(crate) struct Machines {
     /// The addresses the daemon listens at now.
     listening: Mutex<Vec<SocketAddr>>,
     /// The links the machines allowed hold to this one, by the key of the machine that holds each.
-    links: Mutex<Vec<(PublicKey, AbortHandle)>>,
+    links: Mutex<Vec<(PublicKey, JoinHandle<()>)>>,
     /// Told each time a list is written, so that a client following the list shows the machines as they are.
     changed: watch::Sender<()>,
     /// How other machines can reach this one.
@@ -213,10 +214,34 @@ impl Machines {
         Ok(key)
     }
 
-    /// Listens for other machines at `place`, as `first`, the first try at it, left it, for as long as the future runs,
-    /// trying again while it cannot be listened at, and answers each connection, handing `serve` the connection each
-    /// link carries, to serve as a client's.
-    async fn listen(self: Arc<Self>, place: Listen, first: Bound, serve: mpsc::UnboundedSender<DuplexStream>) {
+    /// Listens for other machines at `place`, as `first`, the first try at it, left it, until `stop` ends, trying again
+    /// while it cannot be listened at, and answers each connection, handing `serve` the connection each link carries,
+    /// to serve as a client's. Every connection it accepted and has yet to hand on is ended, whatever stage its
+    /// handshake is at, before it returns.
+    async fn listen(
+        self: Arc<Self>,
+        place: Listen,
+        first: Bound,
+        serve: mpsc::UnboundedSender<DuplexStream>,
+        stop: impl Future<Output = ()>,
+    ) {
+        let mut accepted = JoinSet::new();
+        tokio::select! {
+            () = self.answer_at(place, first, &serve, &mut accepted) => {}
+            () = stop => {}
+        }
+        accepted.shutdown().await;
+    }
+
+    /// Listens at `place`, as [`Self::listen`] does, answering each connection on a task among `accepted`, for as long
+    /// as the future runs.
+    async fn answer_at(
+        self: &Arc<Self>,
+        place: Listen,
+        first: Bound,
+        serve: &mpsc::UnboundedSender<DuplexStream>,
+        accepted: &mut JoinSet<()>,
+    ) {
         let listener = match first {
             Ok((listener, _)) => listener,
             Err(why) => {
@@ -231,23 +256,26 @@ impl Machines {
             }
         };
         loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let (machines, serve) = (self.clone(), serve.clone());
-                    tokio::spawn(async move {
-                        // A connection that has not finished its handshake in time is dropped, which closes it.
-                        if let Ok(Ok(Some((channel, caller)))) =
-                            tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await
-                        {
-                            machines.serve_link(channel, caller, &serve);
-                        }
-                    });
-                }
-                Err(error) => {
-                    eprintln!("lithiumd: accepting another machine's connection failed: {error}");
-                    // Such failures, like running out of file descriptors, last a while; do not spin on them.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
+            tokio::select! {
+                incoming = listener.accept() => match incoming {
+                    Ok((stream, _)) => {
+                        let (machines, serve) = (self.clone(), serve.clone());
+                        accepted.spawn(async move {
+                            // A connection that has not finished its handshake in time is dropped, which closes it.
+                            if let Ok(Ok(Some((channel, caller)))) =
+                                tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await
+                            {
+                                machines.serve_link(channel, caller, &serve);
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        eprintln!("lithiumd: accepting another machine's connection failed: {error}");
+                        // Such failures, like running out of file descriptors, last a while; do not spin on them.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                },
+                Some(_) = accepted.join_next() => {}
             }
         }
     }

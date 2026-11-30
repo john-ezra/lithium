@@ -1,8 +1,10 @@
 //! How other machines can reach this one, as the protocol crate's `machines` documentation says: the user's setting,
 //! kept in `machines` in the state directory once it is set, as [`files`] says, and before that taken from where the
 //! daemon was started to listen, and the listeners it has the daemon run. A listener exists only while the setting
-//! lets some machine in: one task runs them all, starting them as the setting turns on and ending them, and every link
-//! other machines hold to this one, as it turns off, with no restart and no thread touched.
+//! lets some machine in: one task runs them all, starting them as the setting turns on and ending them as it turns
+//! off, each with every connection it accepted, at whatever stage, and then every link other machines hold to this
+//! one, with no restart and no thread touched. Only an accepted connection keeps a pairing or makes a link, so once
+//! they are all ended, which the change waits for before it is told, none is kept or made until a listener runs again.
 
 use super::{Bound, Listen, Machines, files, lock};
 use crate::tailscale;
@@ -46,6 +48,8 @@ struct Listeners {
     named: Vec<Listen>,
     serve: mpsc::UnboundedSender<DuplexStream>,
     running: JoinSet<()>,
+    /// What stops each listener as it is dropped.
+    stops: Vec<oneshot::Sender<()>>,
 }
 
 impl Listeners {
@@ -60,6 +64,13 @@ impl Listeners {
             Err(NOWHERE.to_owned())
         }
     }
+}
+
+/// The setting kept in the state directory of this user's Lithium home, as a daemon started here would find it, or
+/// why it cannot be read.
+pub(crate) fn stored_reachability() -> Result<Option<ReachableBy>, String> {
+    let home = lithium_protocol::Home::of_this_user().map_err(|error| error.to_string())?;
+    files::read_reachable(&home.userdata().join("machines")).map_err(|error| error.to_string())
 }
 
 impl Machines {
@@ -85,7 +96,7 @@ impl Machines {
         };
         self.reachable.by.send_replace(by);
         let asked = lock(&self.reachable.asked).take();
-        let mut listeners = Listeners { named, serve, running: JoinSet::new() };
+        let mut listeners = Listeners { named, serve, running: JoinSet::new(), stops: Vec::new() };
         let machines = self.clone();
         async move {
             let Some(mut asked) = asked else { return };
@@ -174,18 +185,27 @@ impl Machines {
             if let Ok((_, bound)) = &first {
                 self.listening_at(*bound);
             }
-            listeners.running.spawn(self.clone().listen(place, first, listeners.serve.clone()));
+            let (stop, stopped) = oneshot::channel();
+            listeners.stops.push(stop);
+            let stopped = async {
+                let _ = stopped.await;
+            };
+            listeners.running.spawn(self.clone().listen(place, first, listeners.serve.clone(), stopped));
         }
     }
 
-    /// Ends every listener, and every link another machine holds to this one, before it returns.
+    /// Ends every listener, with every connection it accepted, and then every link another machine holds to this one,
+    /// each closed before this returns.
     async fn close(&self, listeners: &mut Listeners) {
-        listeners.running.shutdown().await;
+        listeners.stops.clear();
+        while listeners.running.join_next().await.is_some() {}
         for at in lock(&self.listening).drain(..) {
             eprintln!("lithiumd: stopped listening for other machines at {at}");
         }
-        for (_, link) in lock(&self.links).drain(..) {
+        let links: Vec<_> = lock(&self.links).drain(..).collect();
+        for (_, link) in links {
             link.abort();
+            let _ = link.await;
         }
     }
 }
