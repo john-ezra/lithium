@@ -8,12 +8,56 @@ use std::path::{Path, PathBuf};
 const TAKING_ANY_VALUE: &[&str] = &["append-system-prompt"];
 
 /// The flags that are not passed on as they are written: the folders are passed as the SDK's own options, the text
-/// added to the prompt goes in the SDK's prompt, which `claude` would put in place of its own, and the permission
-/// mode is the thread's, as the user chooses it for each.
-const NOT_PASSED_ON: &[&str] =
-    &["add-dir", "plugin-dir", "permission-mode", "dangerously-skip-permissions", "append-system-prompt"];
+/// added to the prompt goes in the SDK's prompt, as [`appended`] gives it, which `claude` would put in place of its
+/// own, and the permission mode is the thread's, as the user chooses it for each.
+const NOT_PASSED_ON: &[&str] = &[
+    "add-dir",
+    "plugin-dir",
+    "permission-mode",
+    "dangerously-skip-permissions",
+    "append-system-prompt",
+    "append-system-prompt-file",
+];
 
-/// Adds the account's `arguments`, split into words, to the SDK's `options`.
+/// The text the account's `arguments` add to Claude's prompt, as `claude` adds it and T3 Code reads it: the text of
+/// the file `--append-system-prompt-file` names, from `folder` where the name is relative, less one line break at its
+/// end, then the text `--append-system-prompt` gives; or `None` where they add none. Claude Code puts the SDK's text in
+/// place of what its command line adds, so the file is read here. The error says, for the user, why the text cannot be
+/// had.
+pub(super) fn appended(arguments: &[String], folder: &Path) -> Result<Option<String>, String> {
+    let mut flags = flags(arguments);
+    let missing = |flag: &str, what: &str| {
+        format!(
+            "The {flag} launch argument has no {what}. Add it after the flag in the Claude launch arguments, then send \
+             the message again."
+        )
+    };
+    let inline = match flags.remove("append-system-prompt") {
+        Some(Value::Null) => return Err(missing("--append-system-prompt", "text")),
+        inline => inline.and_then(|text| text.as_str().map(str::to_owned)),
+    };
+    let file = match flags.remove("append-system-prompt-file") {
+        None => None,
+        Some(Value::String(name)) if !name.is_empty() => {
+            let path = in_folder(&name, folder);
+            let text = std::fs::read_to_string(&path).map_err(|_| {
+                format!(
+                    "Claude could not read the --append-system-prompt-file launch argument at {}. Fix the path in the \
+                     Claude launch arguments, then send the message again.",
+                    path.display()
+                )
+            })?;
+            let text = text.strip_suffix('\n').map_or(text.as_str(), |text| text.strip_suffix('\r').unwrap_or(text));
+            Some(text.to_owned())
+        }
+        Some(_) => return Err(missing("--append-system-prompt-file", "file path")),
+    };
+    let texts: Vec<String> = [file, inline].into_iter().flatten().filter(|text| !text.is_empty()).collect();
+    Ok((!texts.is_empty()).then(|| texts.join("\n\n")))
+}
+
+/// Adds the account's `arguments`, split into words, to the SDK's `options`, but for the text they add to the
+/// prompt.
 pub(super) fn add(options: &mut Value, arguments: &[String]) {
     if arguments.is_empty() {
         return;
@@ -26,9 +70,6 @@ pub(super) fn add(options: &mut Value, arguments: &[String]) {
     let plugins = plugin_directories(arguments);
     if !plugins.is_empty() {
         options["plugins"] = plugins.iter().map(|path| json!({"type": "local", "path": path})).collect();
-    }
-    if let Some(text) = flags.get("append-system-prompt").and_then(Value::as_str).filter(|text| !text.is_empty()) {
-        options["systemPrompt"]["append"] = json!(text);
     }
     let passed_on = flags.iter().filter(|(name, _)| !NOT_PASSED_ON.contains(&name.as_str()));
     let mut extra: Map<String, Value> = passed_on.map(|(name, value)| (name.clone(), value.clone())).collect();
@@ -60,13 +101,19 @@ pub(crate) fn settings(arguments: &[String], folder: &Path) -> Result<Option<Map
     if value.is_empty() || value.starts_with('{') {
         return object(value).map(Some).ok_or_else(|| unreadable(None));
     }
+    let path = in_folder(value, folder);
+    let text = std::fs::read_to_string(&path).map_err(|_| unreadable(Some(&path)))?;
+    object(&text).map(Some).ok_or_else(|| unreadable(Some(&path)))
+}
+
+/// The file a launch argument names by `value`, as `claude` finds it: with a leading `~` read as the home folder, and
+/// from `folder` where it is relative.
+fn in_folder(value: &str, folder: &Path) -> PathBuf {
     let named = match std::env::var_os("HOME") {
         Some(home) => PathBuf::from(from_home(value, Path::new(&home))),
         None => PathBuf::from(value),
     };
-    let path = folder.join(named);
-    let text = std::fs::read_to_string(&path).map_err(|_| unreadable(Some(&path)))?;
-    object(&text).map(Some).ok_or_else(|| unreadable(Some(&path)))
+    folder.join(named)
 }
 
 /// The object `text` holds, as T3 Code reads settings: as JSON, but that comments and trailing commas are passed over.

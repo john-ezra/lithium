@@ -18,6 +18,7 @@ use crate::agent::{
 use crate::attachments;
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
+use crate::guidance::{Guidance, Tools};
 use crate::tools::{Bridge, Issued, Server};
 use lithium_protocol::{
     Answer, CommandList, Context, ItemId, ItemKind, ModelList, RuntimeMode, Selection, Takes, ThreadId,
@@ -333,12 +334,19 @@ impl Claude {
             Box::pin(async move {
                 let unlisted = |reason: &str| ModelList::Unavailable { reason: reason.to_owned() };
                 let here = std::env::current_dir().ok().filter(|folder| folder.to_str().is_some());
-                let (Some(here), Ok(adapter)) = (here, (claude.launch)(None, None).await) else {
+                let Some(here) = here else {
+                    return unlisted("Claude's adapter would not start to say which models Claude offers.");
+                };
+                let on = On { mode: "default", ..On::default() };
+                let options = match claude.agent(&here, None).options(&on, None) {
+                    Ok(options) => options,
+                    Err(reason) => return unlisted(&reason),
+                };
+                let Ok(adapter) = (claude.launch)(None, None).await else {
                     return unlisted("Claude's adapter would not start to say which models Claude offers.");
                 };
                 let mut kept = Kept::new(adapter, On::default());
-                let on = On { mode: "default", ..On::default() };
-                kept.adapter.send(&claude.agent(&here, None).options(&on, None));
+                kept.adapter.send(&options);
                 let call = json!({"type": "supported_models", "fields": options::MODEL_FIELDS});
                 match kept.call(call).await {
                     Some(Answered::With(listed)) => options::models(listed)
@@ -357,12 +365,17 @@ impl Claude {
         Arc::new(move |folder: &Path| {
             let (claude, folder) = (claude.clone(), folder.to_owned());
             Box::pin(async move {
+                let on = On { mode: "default", ..On::default() };
+                let options = match claude.agent(&folder, None).options(&on, None) {
+                    Ok(options) => options,
+                    Err(reason) => return CommandList::Unavailable { reason },
+                };
                 let Ok(adapter) = (claude.launch)(None, None).await else {
                     let reason = "Claude's adapter would not start to say which commands Claude offers.";
                     return CommandList::Unavailable { reason: reason.to_owned() };
                 };
                 let mut kept = Kept::new(adapter, On::default());
-                kept.adapter.send(&claude.agent(&folder, None).options(&On { mode: "default", ..On::default() }, None));
+                kept.adapter.send(&options);
                 let commands = kept.listed("supported_commands", &commands::COMMAND_FIELDS).await;
                 let skills = kept.listed("skills", &commands::SKILL_FIELDS).await;
                 commands::listed(commands, skills)
@@ -713,13 +726,26 @@ const WOKEN: &str = "Claude started this turn by itself.";
 
 impl ClaudeAgent {
     /// The options for the SDK's `query()`, which the adapter passes on untouched, to run on `on`, with the daemon's
-    /// tools as the tool server `tools`, if Claude is offered them.
-    fn options(&self, on: &On, tools: Option<&Server>) -> Value {
+    /// tools as the tool server `tools`, if Claude is offered them; or, for the user, why the text the account's launch
+    /// arguments add to Claude's prompt cannot be had.
+    fn options(&self, on: &On, tools: Option<&Server>) -> Result<Value, String> {
+        let setup = self.claude.launching.now();
+        // Claude Code holds a tool server's tools back until Claude loads them by its ToolSearch.
+        let held_back = if tools.is_some() { Tools::Deferred } else { Tools::Absent };
+        // The model and effort can change within the session, after these options are sent, so Claude is told of
+        // neither, as T3 Code tells it.
+        let guidance = Guidance { harness: "Claude Code", model: None, effort: None, tools: held_back }.text();
+        // The user's own text comes last, as T3 Code puts it.
+        let appended = match launch::appended(&setup.arguments, &self.folder)? {
+            Some(text) => format!("{guidance}\n\n{text}"),
+            None => guidance,
+        };
         let mut options = json!({
             "cwd": self.folder,
             "includePartialMessages": true,
-            // As `claude` itself behaves in the folder: its own prompt, and the user's, project's and local settings.
-            "systemPrompt": {"type": "preset", "preset": "claude_code"},
+            // As `claude` itself behaves in the folder: its own prompt, with Lithium's guidance added, and the user's,
+            // project's and local settings.
+            "systemPrompt": {"type": "preset", "preset": "claude_code", "append": appended},
             "settingSources": ["user", "project", "local"],
             // Claude Code asks, through the adapter's permission callback, before whatever its settings and its mode do
             // not allow, and puts its questions to the user there too.
@@ -750,7 +776,6 @@ impl ClaudeAgent {
         if let Some(message) = &self.resume_at {
             options["resumeSessionAt"] = json!(message);
         }
-        let setup = self.claude.launching.now();
         if let Some(environment) = &self.claude.environment {
             let mut environment = environment.clone();
             let home = environment.get("HOME").and_then(Value::as_str).map(PathBuf::from);
@@ -771,7 +796,7 @@ impl ClaudeAgent {
             // The daemon's own tools, which it checks itself, are never put to the user.
             options["allowedTools"] = json!(["mcp__lithium__*"]);
         }
-        options
+        Ok(options)
     }
 
     /// An adapter that has taken `prompt`, the message `turn` answers, as the user message identified as `uuid`, on
@@ -822,8 +847,9 @@ impl ClaudeAgent {
         let would_not_start = |error: io::Error| TurnFailed(format!("Claude's adapter would not start: {error}"));
         let issued = self.claude.bridge.as_ref().map(|bridge| bridge.issue(turn.thread())).transpose();
         let (tools, issued) = issued.map_err(would_not_start)?.unzip();
+        let options = self.options(&on, tools.as_ref()).map_err(TurnFailed)?;
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
-        adapter.send(&self.options(&on, tools.as_ref()));
+        adapter.send(&options);
         let mut kept = Kept::new(adapter, on);
         let content = kept.content(prompt).await;
         let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
@@ -1308,7 +1334,7 @@ mod tests {
         }
         assert_eq!(names, ADAPTER_ENVIRONMENT);
 
-        let options = claude.agent(Path::new("/"), None).options(&On::default(), None);
+        let options = claude.agent(Path::new("/"), None).options(&On::default(), None).unwrap();
         let given = &options["env"];
         assert_eq!(
             (&given["LITHIUM_TEST_MADE_UP"], &given["DEBUG_CLAUDE_AGENT_SDK"]),
@@ -1325,8 +1351,10 @@ mod tests {
 
     #[test]
     fn no_option_that_would_turn_on_debug_output_is_set() {
-        let options =
-            printing_its_environment().agent(Path::new("/"), Some("session".to_owned())).options(&On::default(), None);
+        let options = printing_its_environment()
+            .agent(Path::new("/"), Some("session".to_owned()))
+            .options(&On::default(), None)
+            .unwrap();
 
         let set: Vec<_> = DEBUGGING.iter().filter(|&&option| options.get(option).is_some()).collect();
         assert!(set.is_empty(), "set {set:?}");

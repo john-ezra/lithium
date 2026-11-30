@@ -26,6 +26,7 @@ mod files;
 mod git;
 mod git_actions;
 mod github;
+mod guidance;
 mod head;
 mod jsonrpc;
 mod linear;

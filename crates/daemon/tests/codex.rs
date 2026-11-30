@@ -284,8 +284,20 @@ async fn take(
     if exchange.sent.get("method").is_some() && exchange.sent.get("id").is_some() {
         ids.insert(exchange.sent["id"].clone(), line["id"].clone());
     }
-    note(line);
+    note(unguided(line));
     true
+}
+
+/// `line`, which the daemon sent Codex, for comparing with what these tests expect: a turn's start without the
+/// guidance Lithium sends beside the user's input, whose words are the daemon's and not these tests' to hold, and which
+/// must be there.
+fn unguided(mut line: Value) -> Value {
+    if line["method"] == "turn/start" {
+        let params = line["params"].as_object_mut().unwrap();
+        let guidance = params.remove("additionalContext").expect("a turn starts with Lithium's guidance");
+        assert!(guidance.as_object().is_some_and(|entries| !entries.is_empty()), "no guidance in {guidance}");
+    }
+    line
 }
 
 /// Stands, among the lines a scripted app-server writes, for a line that is not UTF-8, which a `String` cannot hold.
@@ -1717,7 +1729,7 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 /// The lines launch `number` of a [`STAND_IN`] noting its launches in `launches` was sent.
 fn sent_to(launches: &Path, number: usize) -> Vec<Value> {
     let sent = std::fs::read_to_string(format!("{}.{number}", launches.display())).unwrap_or_default();
-    sent.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    sent.lines().map(|line| unguided(serde_json::from_str(line).unwrap())).collect()
 }
 
 /// Holds a conversation with Codex through [`STAND_IN`] processes whose first launch does as `first` says, sending

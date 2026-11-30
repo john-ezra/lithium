@@ -17,6 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
+use std::collections::BTreeMap;
 
 /// The Codex whose schema `schema/schema.json` holds, as `codex --version` names it.
 pub const SCHEMA_OF: &str = "codex-cli 0.172.0";
@@ -380,6 +381,23 @@ pub struct TurnStartParams {
     /// Plan or not, which names a model, and so is left out where none is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_mode: Option<CollaborationMode>,
+    /// What Lithium tells the model beside the user's input, each entry under a key, in whose order Codex gives them
+    /// to the model.
+    pub additional_context: BTreeMap<String, AdditionalContextEntry>,
+}
+
+/// Definition `v2/AdditionalContextEntry`, of which Lithium sends the application's own.
+#[derive(Debug, Serialize)]
+pub struct AdditionalContextEntry {
+    pub kind: AdditionalContextKind,
+    pub value: String,
+}
+
+/// Definition `v2/AdditionalContextKind`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AdditionalContextKind {
+    Application,
 }
 
 /// Definition `v2/UserInput`, of which Lithium sends text, and images by the URL of their data.
@@ -1697,6 +1715,10 @@ mod tests {
                 approvals_reviewer,
                 sandbox_policy,
                 collaboration_mode: Some(CollaborationMode { mode, settings }),
+                additional_context: BTreeMap::from([(
+                    "lithium_runtime".to_owned(),
+                    AdditionalContextEntry { kind: AdditionalContextKind::Application, value: "Lithium".to_owned() },
+                )]),
             }));
         }
         let mut written: Vec<_> = requests.into_iter().map(|one| ("ClientRequest", request(7, one))).collect();
