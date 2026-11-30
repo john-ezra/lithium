@@ -517,6 +517,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
+                    ClientMessage::Browse { path, from, request } => {
+                        let outbox = outbox.clone();
+                        reading.spawn(async move {
+                            let listed = crate::browse::listed(path, from).await;
+                            let _ = outbox.send(DaemonMessage::Browsed { request, listed }).await;
+                        });
+                        continue;
+                    }
                     ClientMessage::Search { query, request } => {
                         let (found, outbox) = (daemon.search(query), outbox.clone());
                         reading.spawn(async move {

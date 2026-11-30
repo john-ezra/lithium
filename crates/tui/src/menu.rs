@@ -536,7 +536,7 @@ fn skill_score(skill: &Skill, query: &str) -> Option<u32> {
 /// How well `value` matches `query`, both lowercased, lower being better, from the bases for a match that is whole, at
 /// its start, at the start of a word after one of `marks`, and anywhere, and for one of the query's characters in
 /// order but apart, if `apart` is given; the further in and the longer the value, the worse.
-fn matching(
+pub(crate) fn matching(
     value: &str,
     query: &str,
     [whole, start, word, anywhere]: [u32; 4],
