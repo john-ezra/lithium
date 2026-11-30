@@ -2693,7 +2693,7 @@ impl Screen {
     /// each newly reached is linked to as one whose link has dropped is, and each no longer reached is forgotten.
     fn machines_listed(&mut self, app: &App, reaches: &[Reached], allowed: &[String]) {
         let mut machines = self.machines.clone();
-        let Changed { came, went } = machines.pair_with(reaches.iter().map(|reached| reached.name.clone()));
+        let Changed { came, went } = machines.pair_with(reaches.iter().cloned());
         for (machine, _) in went {
             self.forget_machine(app, machine, &machines);
         }
@@ -7251,7 +7251,7 @@ mod tests {
 
     /// With A and B paired and a thread of each listed, under the same number, forgetting A while the interface runs
     /// leaves B the machine it was: A's rows go and B's stay, and a key on B's thread or its project, and a message in
-    /// B's thread once open, go to B's daemon.
+    /// B's thread once open, go to B's daemon. B listed at another address then is another machine, and its rows go.
     #[test]
     fn a_machine_forgotten_leaves_each_other_machine_acted_on_at_its_own_daemon() {
         let (app, machines, sent) = among(100, 24, Start::Thread(Box::new(earlier())), &["A", "B"], |_| Machine::HERE);
@@ -7264,8 +7264,8 @@ mod tests {
         };
         app.proxy().send(On { machine: a, said: list("/Users/a/app", "Port the app") }).unwrap();
         app.proxy().send(On { machine: b, said: list("/Users/b/web", "Fix the site") }).unwrap();
-        let reached = Reached { name: "B".to_owned(), addresses: vec!["192.0.2.8:7300".parse().unwrap()] };
-        app.proxy().send(DaemonMessage::Machines { reaches: vec![reached], allowed: Vec::new() }).unwrap();
+        let reached = |addresses| Reached { name: "B".to_owned(), addresses };
+        app.proxy().send(DaemonMessage::Machines { reaches: vec![reached(Vec::new())], allowed: Vec::new() }).unwrap();
         app.press("ctrl+t");
         let left = settled(&app);
         choose(&app, "Fix the site");
@@ -7283,12 +7283,17 @@ mod tests {
         settled(&app);
         app.type_text("Hello");
         app.press("enter");
+        let (on, last) = sent.borrow().last().cloned().unwrap();
+        let moved = reached(vec!["192.0.2.8:7300".parse().unwrap()]);
+        app.proxy().send(DaemonMessage::Machines { reaches: vec![moved], allowed: Vec::new() }).unwrap();
+        app.press("ctrl+t");
+        let moved = settled(&app);
 
         assert!(!left.contains("Port the app") && left.contains("Fix the site"), "{left}");
         assert_eq!(retitled, Some((b, ClientMessage::RegenerateTitle { thread: THREAD })));
         let project = project_of("/Users/b/web");
         assert_eq!(renamed, Some((b, ClientMessage::RenameProject { project, title: "web two".to_owned() })));
-        let (on, last) = sent.borrow().last().cloned().unwrap();
         assert_eq!((on, unnamed(&[last])), (b, vec![message(THREAD, "Hello")]));
+        assert!(!moved.contains("Fix the site"), "{moved}");
     }
 }

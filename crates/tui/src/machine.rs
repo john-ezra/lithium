@@ -8,7 +8,14 @@
 //! other machine is given while the interface runs, not by its place among the others: what is held of a machine
 //! forgotten names it alone, and nothing of it can be taken for another machine's, one paired later under the same
 //! name included.
+//!
+//! A machine stays the one it was only while the daemon lists it under the same name at the same addresses. The
+//! daemon tells a machine apart by its key, but lists no key to its clients, as `lithium pair --list` shows none, so
+//! the name and the addresses are all of what it records that a client sees. And the daemon lists only its latest
+//! lists, so a machine forgotten and another paired under its name may be heard of as one change: a machine of the
+//! same name at other addresses is taken for a machine of its own, whose link starts anew.
 
+use lithium_protocol::machines::Reached;
 use lithium_protocol::{ProjectId, ThreadId};
 use std::rc::Rc;
 
@@ -41,11 +48,11 @@ pub type ProjectAt = At<ProjectId>;
 /// What the interface calls the machine it runs on, beside the names it gave the machines it pairs with.
 pub const THIS_MACHINE: &str = "this machine";
 
-/// The machines the interface links to: this one, and each it pairs with now, by the name it was paired under, which
-/// the daemon keeps one machine to.
+/// The machines the interface links to: this one, and each it pairs with now, as the daemon lists it, by the name it
+/// was paired under, which the daemon keeps one machine to, and where it is reached.
 #[derive(Clone, Debug)]
 pub struct Machines {
-    named: Rc<[(Machine, String)]>,
+    named: Rc<[(Machine, Reached)]>,
     /// The number the next machine learned of is given.
     next: u32,
 }
@@ -60,9 +67,10 @@ pub struct Changed {
 }
 
 impl Machines {
-    /// This machine, and the machines it pairs with, `paired`, by their names.
-    pub fn new(paired: impl IntoIterator<Item = String>) -> Self {
-        let mut machines = Self { named: Rc::new([(Machine::HERE, THIS_MACHINE.to_owned())]), next: 1 };
+    /// This machine, and the machines it pairs with, `paired`, as its daemon lists them.
+    pub fn new(paired: impl IntoIterator<Item = Reached>) -> Self {
+        let here = Reached { name: THIS_MACHINE.to_owned(), addresses: Vec::new() };
+        let mut machines = Self { named: Rc::new([(Machine::HERE, here)]), next: 1 };
         machines.pair_with(paired);
         machines
     }
@@ -73,24 +81,28 @@ impl Machines {
         Self::new([])
     }
 
-    /// Takes the machines this one pairs with to be those named `paired` now: a machine of a name it pairs with
-    /// already stays the machine it was, one of a new name is a machine of its own, and one whose name is not among
-    /// them is no longer paired with. Says what changed.
-    pub fn pair_with(&mut self, paired: impl IntoIterator<Item = String>) -> Changed {
-        let paired: Vec<String> = paired.into_iter().collect();
-        let (kept, went): (Vec<_>, Vec<_>) =
-            self.named.iter().cloned().partition(|(machine, name)| *machine == Machine::HERE || paired.contains(name));
+    /// Takes the machines this one pairs with to be `paired` now, as its daemon lists them: a machine listed as it was
+    /// stays the machine it was, any other is a machine of its own, and one no longer listed as it was is no longer
+    /// paired with. Says what changed.
+    pub fn pair_with(&mut self, paired: impl IntoIterator<Item = Reached>) -> Changed {
+        let paired: Vec<Reached> = paired.into_iter().collect();
+        let (kept, went): (Vec<_>, Vec<_>) = self
+            .named
+            .iter()
+            .cloned()
+            .partition(|(machine, reached)| *machine == Machine::HERE || paired.contains(reached));
         let mut named = kept;
         let mut came = Vec::new();
-        for name in paired {
-            if !named.iter().any(|(machine, held)| *machine != Machine::HERE && *held == name) {
+        for reached in paired {
+            if !named.iter().any(|(machine, held)| *machine != Machine::HERE && *held == reached) {
                 let machine = Machine(self.next);
                 self.next += 1;
-                came.push((machine, name.clone()));
-                named.push((machine, name));
+                came.push((machine, reached.name.clone()));
+                named.push((machine, reached));
             }
         }
         self.named = named.into();
+        let went = went.into_iter().map(|(machine, reached)| (machine, reached.name)).collect();
         Changed { came, went }
     }
 
@@ -107,13 +119,13 @@ impl Machines {
 
     /// The machine paired under `name`, if this one pairs with one so named.
     pub fn named(&self, name: &str) -> Option<Machine> {
-        self.named.iter().skip(1).find(|(_, paired)| paired == name).map(|(machine, _)| *machine)
+        self.named.iter().skip(1).find(|(_, paired)| paired.name == name).map(|(machine, _)| *machine)
     }
 
     /// The name of `machine`: the one it was paired under, or [`THIS_MACHINE`], or nothing for one no longer paired
     /// with.
     pub fn name(&self, machine: Machine) -> &str {
-        self.named.iter().find(|(held, _)| *held == machine).map_or("", |(_, name)| name)
+        self.named.iter().find(|(held, _)| *held == machine).map_or("", |(_, reached)| &reached.name)
     }
 
     /// The name `machine` was paired under, if it is another than this one.

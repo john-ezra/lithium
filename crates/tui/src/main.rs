@@ -44,7 +44,7 @@ mod writer;
 use drafts::Drafts;
 use interface::Interface;
 use link::{Link, Links, Reach};
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, Reached};
 use lithium_protocol::{
     Home, ProjectId, ThreadId, ThreadSummary, local_socket_path, log_panics_by_place_only, refuse_unread_settings,
 };
@@ -291,11 +291,11 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-/// The names of the machines the daemon at `path` pairs with, in the order it lists them.
-async fn paired(path: &Path) -> io::Result<Vec<String>> {
+/// The machines the daemon at `path` pairs with, in the order it lists them.
+async fn paired(path: &Path) -> io::Result<Vec<Reached>> {
     let mut link = Link::connect_for_machines(path).await?;
     match link.ask(&MachinesRequest::List).await? {
-        MachinesAnswer::Machines { reaches, .. } => Ok(reaches.into_iter().map(|reached| reached.name).collect()),
+        MachinesAnswer::Machines { reaches, .. } => Ok(reaches),
         _ => Err(io::Error::other("the daemon answered with what was not asked")),
     }
 }
