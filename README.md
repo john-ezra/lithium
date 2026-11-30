@@ -53,7 +53,7 @@ Each line of those settings answers to something:
 - `minimum_release_age = "0s"`. mise holds back a release until it is 24 hours old, and this has it take one the day it is cut.
 - No `auto_update`. Nothing upgrades Lithium unasked, for the reason below.
 
-To upgrade, `mise upgrade github:john-ezra/lithium`, then `lithiumd service restart`. mise unpacks the new version into a folder beside the old one and moves its `latest` link, and the service runs the daemon by that link, so the restart runs the new one. The restart is the user's to time: it ends every running turn, as any stop of the daemon does. Until it, the daemon still running is the old version, and an interface of the new one speaks to it only where the two versions share a protocol, as [Releasing](#releasing) numbers them.
+To upgrade, `mise upgrade github:john-ezra/lithium`, then `lithiumd service restart`. mise unpacks the new version into a folder beside the old one and moves its `latest` link, and the service runs the daemon by that link, so the restart runs the new one. The restart is the user's to time: it ends every running turn, as any stop of the daemon does. Until it, the daemon still running is the old version, and an interface of the new one speaks to it only where the two versions share a protocol, as [Releasing](#releasing) numbers them. mise keeps the list of a tool's releases for an hour, so an upgrade run within an hour of its last look at them says all is up to date though a newer release is out: `MISE_FETCH_REMOTE_VERSIONS_CACHE=0s mise upgrade github:john-ezra/lithium` has it look afresh.
 
 ## Building
 
