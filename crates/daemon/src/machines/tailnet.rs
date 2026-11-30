@@ -174,6 +174,7 @@ impl Machines {
             }
             files::write_reaches(&self.directory, reaches)?;
         }
+        self.changed.send_replace(());
         Ok(Some(kept))
     }
 }
