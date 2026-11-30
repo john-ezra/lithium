@@ -61,8 +61,8 @@ impl Machines {
         let back = match both_ways {
             false => None,
             true => Some(self.tailnet_port(&status.addresses).ok_or(
-                "this machine does not listen at its Tailscale address, so the other could not reach it back: start \
-                 its daemon with LITHIUM_LISTEN=tailscale, or pair one way, with --one-way",
+                "this machine does not listen at its IPv4 Tailscale address, so the other could not reach it back: \
+                 start its daemon with LITHIUM_LISTEN=tailscale, or pair one way, with --one-way",
             )?),
         };
         let own = self.key()?;
@@ -85,10 +85,12 @@ impl Machines {
         Ok(MachinesAnswer::Paired { name, address })
     }
 
-    /// The port at which this daemon listens at one of `addresses`, its own on the tailnet, or at every address.
+    /// The port at which this daemon listens at its IPv4 address among `addresses`, its own on the tailnet, or at
+    /// every address: where the other machine, dialed over IPv4, reaches it back at the address it is dialed from.
     fn tailnet_port(&self, addresses: &[IpAddr]) -> Option<u16> {
         let listening = lock(&self.listening);
-        let at = listening.iter().find(|bound| bound.ip().is_unspecified() || addresses.contains(&bound.ip()));
+        let reached = |ip: IpAddr| ip.is_unspecified() || ip.is_ipv4() && addresses.contains(&ip);
+        let at = listening.iter().find(|bound| reached(bound.ip()));
         at.map(SocketAddr::port)
     }
 
