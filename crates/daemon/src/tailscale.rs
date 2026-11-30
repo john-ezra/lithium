@@ -180,6 +180,9 @@ async fn ask(args: &[&str]) -> Result<Answer, Unavailable> {
     let program = program().ok_or(Unavailable::NotInstalled)?;
     let mut command = tokio::process::Command::new(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    // The macOS app's binary is the app and the command both, and takes itself for the app where no shell started it,
+    // as under a login service, unless told so.
+    command.env("TAILSCALE_BE_CLI", "1");
     let output = tokio::time::timeout(ANSWERED_WITHIN, command.output())
         .await
         .map_err(|_| Unavailable::Unanswered)?
