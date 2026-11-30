@@ -4409,6 +4409,9 @@ impl Screen {
             }
             self.terminal.disconnected();
         }
+        if machine == Machine::HERE {
+            self.machines_page.daemon_lost();
+        }
         self.redraw(app);
     }
 

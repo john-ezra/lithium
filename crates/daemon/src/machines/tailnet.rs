@@ -9,7 +9,7 @@ use super::{Machines, PAIRED_WITHIN, files, lock, named, said};
 use crate::tailscale::{self, Owner};
 use lithium_protocol::machines::{
     BOTH_WAYS, Entry, GRANTED, HANDSHAKE_FRAME, MachinesAnswer, ONE_WAY, ONLY_BACK, REFUSED, ReachableBy,
-    TAILNET_PAIRING, TailnetDevice, Ways,
+    TAILNET_PAIRING, TailnetDevice, Ways, reached_back_at,
 };
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -23,14 +23,12 @@ impl Machines {
     pub(super) async fn tailnet(&self) -> Result<MachinesAnswer, String> {
         let status = tailscale::status().await.map_err(|why| why.to_string())?;
         let reaches = files::read_reaches(&self.directory).map_err(said)?;
-        let ip = status.addresses.iter().copied().find(IpAddr::is_ipv4);
-        let reached_at = ip.zip(self.tailnet_port(&status.addresses)).map(|(ip, port)| SocketAddr::new(ip, port));
         let devices = status.devices.into_iter().filter(|device| device.owner == Owner::Own).map(|device| {
             let at = |reach: &&Reach| reach.addresses.iter().any(|address| device.addresses.contains(&address.ip()));
             let reached = reaches.iter().find(at).map(|reach| reach.name.clone());
             TailnetDevice { name: device.name, addresses: device.addresses, online: device.online, reached }
         });
-        Ok(MachinesAnswer::Tailnet { devices: devices.collect(), reached_at })
+        Ok(MachinesAnswer::Tailnet { devices: devices.collect(), own: status.addresses })
     }
 
     /// Pairs over Tailscale with `device`, named as Tailscale names it or by one of its addresses, at `port`, linking
@@ -136,13 +134,9 @@ impl Machines {
         Awaited { machines: self, number, key }
     }
 
-    /// The port at which this daemon listens at its IPv4 address among `addresses`, its own on the tailnet, or at
-    /// every address: where the other machine, dialed over IPv4, reaches it back at the address it is dialed from.
+    /// [`reached_back_at`] where this daemon listens now, among `addresses`, its own on the tailnet.
     fn tailnet_port(&self, addresses: &[IpAddr]) -> Option<u16> {
-        let listening = lock(&self.listening);
-        let reached = |ip: IpAddr| ip.is_unspecified() || ip.is_ipv4() && addresses.contains(&ip);
-        let at = listening.iter().find(|bound| reached(bound.ip()));
-        at.map(SocketAddr::port)
+        reached_back_at(addresses, &lock(&self.listening))
     }
 
     /// Hears a machine that pairs with this one over Tailscale, whose first byte has been read, and keeps it if this

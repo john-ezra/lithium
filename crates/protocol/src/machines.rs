@@ -171,12 +171,12 @@ pub enum MachinesAnswer {
     Machines {
         machines: Vec<Linked>,
     },
-    /// The devices a [`MachinesRequest::Tailnet`] asked for, in the order of their names, and where they reach this
-    /// machine: its IPv4 address on the tailnet at the port its daemon listens at there, or at every address, if it
-    /// does.
+    /// The devices a [`MachinesRequest::Tailnet`] asked for, in the order of their names, and this machine's own
+    /// addresses on the tailnet, as its Tailscale gives them, which [`reached_back_at`] crosses with where the daemon
+    /// listens.
     Tailnet {
         devices: Vec<TailnetDevice>,
-        reached_at: Option<SocketAddr>,
+        own: Vec<IpAddr>,
     },
     /// The pairing a [`MachinesRequest::PairTailnet`] made: the name this daemon keeps the device by, and the address
     /// it dialed it at, at which it reaches it if it does.
@@ -337,6 +337,14 @@ pub const ONLY_BACK: u8 = 2;
 /// The port at which every install listens at its Tailscale address unless told another, and which pairing over
 /// Tailscale dials unless given another.
 pub const SHARED_PORT: u16 = 7300;
+
+/// The port at which a daemon listening at `listening` listens at its IPv4 address among `own`, its addresses on the
+/// tailnet, or at every address: where another machine, which a pairing over Tailscale dials over IPv4, reaches it back
+/// at the address it was dialed from. `None` where it listens at neither, so that it cannot be linked back to.
+pub fn reached_back_at(own: &[IpAddr], listening: &[SocketAddr]) -> Option<u16> {
+    let reached = |ip: IpAddr| ip.is_unspecified() || ip.is_ipv4() && own.contains(&ip);
+    listening.iter().find(|bound| reached(bound.ip())).map(SocketAddr::port)
+}
 
 /// The most bytes of the connection one transport message of a link carries, which with its tag fills the largest
 /// frame.
