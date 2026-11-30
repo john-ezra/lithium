@@ -289,11 +289,13 @@ async fn take(
 }
 
 /// `line`, which the daemon sent Codex, for comparing with what these tests expect: a turn's start without the
-/// guidance Lithium sends beside the user's input, whose words are the daemon's and not these tests' to hold.
+/// guidance Lithium sends beside the user's input, whose words are the daemon's and not these tests' to hold, and which
+/// must be there.
 fn unguided(mut line: Value) -> Value {
     if line["method"] == "turn/start" {
         let params = line["params"].as_object_mut().unwrap();
-        params.remove("additionalContext").expect("a turn starts with Lithium's guidance");
+        let guidance = params.remove("additionalContext").expect("a turn starts with Lithium's guidance");
+        assert!(guidance.as_object().is_some_and(|entries| !entries.is_empty()), "no guidance in {guidance}");
     }
     line
 }

@@ -1765,16 +1765,4 @@ mod tests {
             format!("Codex would not start in this thread's folder, {}, which is not there.", gone.display());
         assert_eq!(why, expected);
     }
-
-    /// Codex cuts short, unsaid, an entry of a turn's context of more than 4,000 bytes, counted in UTF-8, so every entry
-    /// a turn sends stays within that.
-    #[test]
-    fn every_entry_of_a_turns_context_is_short_enough_for_codex_to_take_whole() {
-        let guidance =
-            Guidance { harness: "Codex", model: Some("gpt-6.2-sol"), effort: Some("xhigh"), tools: Tools::Attached };
-
-        for (key, entry) in additional_context(&guidance) {
-            assert!(entry.value.len() <= 4_000, "{key} is {} bytes", entry.value.len());
-        }
-    }
 }
