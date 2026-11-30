@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "lithium"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jiff 1.0.3",
  "lithium-protocol",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "lithium-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "serde",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "lithium-reach"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "lithium-protocol",
@@ -736,14 +736,14 @@ dependencies = [
 
 [[package]]
 name = "lithium-testing"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "lithium-protocol",
 ]
 
 [[package]]
 name = "lithiumd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "agent-client-protocol-schema",
  "jiff 1.0.3",
