@@ -2660,7 +2660,14 @@ impl Screen {
     /// Acts on `key` while the machines page is shown, and says whether it did, as it does every key: what it asks
     /// goes to this machine's daemon, and escape goes back to the list.
     fn machines_key(&mut self, app: &App, key: &KeyEvent) -> bool {
-        match self.machines_page.key(key) {
+        let chosen = self.machines_page.key(key);
+        self.machines_chose(app, chosen);
+        true
+    }
+
+    /// Acts on what the user chose on the machines page, if anything.
+    fn machines_chose(&mut self, app: &App, chosen: Option<machines_page::Chosen>) {
+        match chosen {
             Some(machines_page::Chosen::Back) => self.show_list(app),
             Some(machines_page::Chosen::Ask { request, asked }) => {
                 self.reach.ask(request, asked);
@@ -2668,7 +2675,6 @@ impl Screen {
             }
             None => self.draw_over(app),
         }
-        true
     }
 
     /// Hands the machines page what this machine's daemon answered it, and says whether the page shows a code.
@@ -3594,8 +3600,9 @@ impl Screen {
             }
             Some(Chosen::Writer) => self.cover(app, Over::Writer),
             Some(Chosen::Machines) => {
-                self.machines_page.open();
+                let asked = self.machines_page.open();
                 self.cover(app, Over::Machines);
+                self.machines_chose(app, asked);
             }
             Some(Chosen::Retitle(thread)) => {
                 if !(self.send)(thread.machine, ClientMessage::RegenerateTitle { thread: thread.id }) {

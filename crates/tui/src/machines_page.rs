@@ -2,9 +2,11 @@
 //! environments and the clients its server allows: the machines this one reaches, each with its addresses and how its
 //! link stands, and those it allows to reach it. From it the user pairs with a machine, by its address and a code or
 //! by a pairing link, which carries both; allows one, seeing the code and the pairing links it is to be given until the
-//! code is used, runs out, or the page is left; and forgets one of either list, once confirmed. Each goes to this
-//! machine's daemon, which alone pairs and keeps the pairings, and which tells the interface of every change to either
-//! list, by whichever client, as [`lithium_protocol::DaemonMessage::Machines`].
+//! code is used, runs out, or the page is left; and forgets one of either list, once confirmed. Below them it lists
+//! the devices on the tailnet signed in to Tailscale as this machine's user, which the daemon reads from this
+//! machine's Tailscale as the page opens and again on r, and pairs with the one the user picks, with no code. Each
+//! goes to this machine's daemon, which alone pairs and keeps the pairings, and which tells the interface of every
+//! change to either list, by whichever client, as [`lithium_protocol::DaemonMessage::Machines`].
 
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
@@ -12,7 +14,7 @@ use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::link::{Answered, Disconnected};
 use crate::machines::{self, ADDRESS_FAULT, is_pairing_link, pairing_link, read_pairing_link};
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, PairingCode, Reached, Side};
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, PairingCode, Reached, Side, TailnetDevice};
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -29,11 +31,13 @@ pub enum Chosen {
     },
 }
 
-/// A row the cursor can be on: a machine of one of the two lists, by its name.
+/// A row the cursor can be on, by what it shows, so that the cursor stays on it however the lists change around it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Row {
-    side: Side,
-    name: String,
+enum Row {
+    /// A machine of one of the two lists, by its name there.
+    Machine(Side, String),
+    /// A device on the tailnet, by the name Tailscale gives it, which no other device on the tailnet has.
+    Device(String),
 }
 
 /// What the page asks the user to type, or to confirm.
@@ -47,8 +51,8 @@ enum Asking {
     Name(SocketAddr, PairingCode),
     /// The name to know the machine allowed by.
     Allowed,
-    /// Whether to forget the machine of the row, which ctrl+y confirms.
-    Forget(Row),
+    /// Whether to forget the machine of a list, which ctrl+y confirms.
+    Forget(Side, String),
 }
 
 /// A code the daemon made for one machine to pair with this one, as the page shows it until it is used, runs out, or
@@ -72,6 +76,12 @@ pub struct MachinesPage {
     pub named: KeysLine,
     /// The machines this one reaches and those it allows, as the daemon last told, once it has.
     lists: Option<(Vec<Reached>, Vec<String>)>,
+    /// The devices on the tailnet as the daemon last listed them, or why it could not, once it has answered since the
+    /// page opened.
+    tailnet: Option<Result<Vec<TailnetDevice>, String>>,
+    /// The number of the request for the tailnet's devices yet to be answered, if any. It waits apart from `waiting`,
+    /// as Tailscale may be slow to answer and nothing else on the page waits on it.
+    listing: Option<u64>,
     cursor: Option<Row>,
     /// What the user is asked to type, if anything, and what they have typed.
     asking: Option<(Asking, String)>,
@@ -86,8 +96,8 @@ pub struct MachinesPage {
     room: Room,
 }
 
-/// The keys while nothing is asked, the most important first, but for forget, which names itself on a row.
-const KEYS: &[Hint] = &[Hint::own("p", "pair"), Hint::own("a", "allow")];
+/// The keys while nothing is asked, the most important first, but for those that name themselves on a row.
+const KEYS: &[Hint] = &[Hint::own("p", "pair by code"), Hint::own("a", "allow"), Hint::own("r", "refresh Tailscale")];
 const MOVE_KEYS: &[Hint] = &[Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
 
 impl MachinesPage {
@@ -111,6 +121,8 @@ impl MachinesPage {
             keys,
             named,
             lists: None,
+            tailnet: None,
+            listing: None,
             cursor: None,
             asking: None,
             code: None,
@@ -122,11 +134,13 @@ impl MachinesPage {
         }
     }
 
-    /// Shows the page as it is first opened: nothing asked, no code, and the cursor on the first machine.
-    pub fn open(&mut self) {
-        (self.asking, self.code, self.said) = (None, None, None);
+    /// Shows the page as it is first opened: nothing asked, no code, the cursor on the first machine, and the tailnet's
+    /// devices yet to be listed, which the daemon is to be asked for.
+    pub fn open(&mut self) -> Option<Chosen> {
+        (self.asking, self.code, self.said, self.tailnet) = (None, None, None, None);
         self.cursor = self.rows_in_order().into_iter().next();
         self.view.visible(true);
+        self.list_tailnet()
     }
 
     /// Shows the page again as it was, as when what covered it goes.
@@ -144,28 +158,56 @@ impl MachinesPage {
         if self.code.as_ref().is_some_and(|code| allowed.contains(&code.name)) {
             self.code = None;
         }
-        let at = self.cursor.as_ref().and_then(|cursor| self.rows_in_order().iter().position(|row| row == cursor));
-        self.lists = Some((reaches, allowed));
+        self.keeping_cursor(|page| page.lists = Some((reaches, allowed)));
         let rows = self.rows_in_order();
-        if !self.cursor.as_ref().is_some_and(|cursor| rows.contains(cursor)) {
-            self.cursor = at.and_then(|at| rows.get(at.min(rows.len().saturating_sub(1)))).or(rows.first()).cloned();
-        }
-        if let Some((Asking::Forget(row), _)) = &self.asking
-            && !rows.contains(row)
+        if let Some((Asking::Forget(side, name), _)) = &self.asking
+            && !rows.contains(&Row::Machine(*side, name.clone()))
         {
             self.asking = None;
         }
     }
 
+    /// Changes the rows by `change`, keeping the cursor on what it was on where that is still listed, or else at its
+    /// place.
+    fn keeping_cursor(&mut self, change: impl FnOnce(&mut Self)) {
+        let at = self.cursor.as_ref().and_then(|cursor| self.rows_in_order().iter().position(|row| row == cursor));
+        change(self);
+        let rows = self.rows_in_order();
+        if !self.cursor.as_ref().is_some_and(|cursor| rows.contains(cursor)) {
+            self.cursor = at.and_then(|at| rows.get(at.min(rows.len().saturating_sub(1)))).or(rows.first()).cloned();
+        }
+    }
+
+    /// Asks the daemon for the tailnet's devices, unless it has yet to answer the last time it was asked.
+    fn list_tailnet(&mut self) -> Option<Chosen> {
+        if self.listing.is_some() {
+            return None;
+        }
+        self.asked += 1;
+        self.listing = Some(self.asked);
+        Some(Chosen::Ask { request: self.asked, asked: MachinesRequest::Tailnet })
+    }
+
     /// Takes the answer to what was asked, if it is to the request the page waits on, and says whether a code shows.
     pub fn answered(&mut self, app: &App, Answered { request, answer }: Answered, now: u64) -> bool {
+        if self.listing.take_if(|waits_on| *waits_on == request).is_some() {
+            let listed = match answer {
+                Ok(MachinesAnswer::Tailnet { devices }) => Ok(devices),
+                Err(reason) | Ok(MachinesAnswer::Refused { reason } | MachinesAnswer::Unreachable { reason }) => {
+                    Err(reason)
+                }
+                Ok(_) => Err("the daemon answered with what was not asked".to_owned()),
+            };
+            self.keeping_cursor(|page| page.tailnet = Some(listed));
+            return self.code.is_some();
+        }
         let Some((_, asked)) = self.waiting.take_if(|(waits_on, _)| *waits_on == request) else {
             return self.code.is_some();
         };
         let failed = |doing: &str, reason: &str| (format!("Cannot {doing}: {}", shown_reason(app, reason)), true);
         let doing = match &asked {
             MachinesRequest::Allow { .. } => "allow it",
-            MachinesRequest::Pair { .. } => "pair",
+            MachinesRequest::Pair { .. } | MachinesRequest::PairTailnet { .. } => "pair",
             _ => "forget it",
         };
         self.said = match (asked, answer) {
@@ -177,6 +219,9 @@ impl MachinesPage {
                 None
             }
             (asked, Ok(MachinesAnswer::Done)) => machines::done(&asked).map(|said| (said, false)),
+            (MachinesRequest::PairTailnet { both_ways, .. }, Ok(MachinesAnswer::Paired { name, address })) => {
+                Some((machines::paired(both_ways, &name, address), false))
+            }
             _ => Some(failed(doing, "the daemon answered with what was not asked")),
         };
         self.code.is_some()
@@ -192,7 +237,7 @@ impl MachinesPage {
     /// Takes `text`, pasted, as typed, if the page asks for something to be typed.
     pub fn paste(&mut self, text: &str) {
         if let Some((asking, typed)) = &mut self.asking
-            && !matches!(asking, Asking::Forget(_))
+            && !matches!(asking, Asking::Forget(..))
         {
             typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
         }
@@ -215,13 +260,20 @@ impl MachinesPage {
             () if key.matches("down") => {
                 self.cursor = at.and_then(|at| rows.get((at + 1).min(rows.len() - 1))).cloned();
             }
+            () if key.matches("r") => return self.list_tailnet(),
             () if self.waiting.is_some() => {}
             () if key.matches("p") => self.asking = Some((Asking::Address, String::new())),
             () if key.matches("a") => self.asking = Some((Asking::Allowed, String::new())),
-            () if key.matches("d") => {
-                self.asking = self.cursor.clone().map(|row| (Asking::Forget(row), String::new()));
-            }
-            () => {}
+            () => match self.cursor.clone() {
+                Some(Row::Machine(side, name)) if key.matches("d") => {
+                    self.asking = Some((Asking::Forget(side, name), String::new()));
+                }
+                Some(Row::Device(device)) if key.matches("enter") || key.matches("o") => {
+                    let both_ways = key.matches("enter");
+                    return Some(self.ask(MachinesRequest::PairTailnet { device, name: None, port: None, both_ways }));
+                }
+                _ => {}
+            },
         }
         None
     }
@@ -231,8 +283,8 @@ impl MachinesPage {
     /// other key keeps the machine.
     fn typed(&mut self, key: &KeyEvent) -> Option<Chosen> {
         let (asking, typed) = self.asking.as_mut()?;
-        if let Asking::Forget(row) = asking {
-            let Row { side, name } = row.clone();
+        if let Asking::Forget(side, name) = asking {
+            let (side, name) = (*side, name.clone());
             self.asking = None;
             return key.matches("ctrl+y").then(|| self.ask(MachinesRequest::Forget { name, side }));
         }
@@ -256,7 +308,7 @@ impl MachinesPage {
                         return Some(self.ask(MachinesRequest::Pair { name: typed.to_owned(), address, code }));
                     }
                     Asking::Allowed => return Some(self.ask(MachinesRequest::Allow { name: typed.to_owned() })),
-                    Asking::Forget(_) => unreachable!("forgetting is confirmed before"),
+                    Asking::Forget(..) => unreachable!("forgetting is confirmed before"),
                 };
                 match next {
                     Ok(next) => self.asking = Some((next, String::new())),
@@ -284,14 +336,21 @@ impl MachinesPage {
     /// The rows the cursor can be on, in the order they show.
     fn rows_in_order(&self) -> Vec<Row> {
         let Some((reaches, allowed)) = &self.lists else { return Vec::new() };
-        let reaches = reaches.iter().map(|reached| Row { side: Side::Reaches, name: reached.name.clone() });
-        reaches.chain(allowed.iter().map(|name| Row { side: Side::Allowed, name: name.clone() })).collect()
+        let reaches = reaches.iter().map(|reached| Row::Machine(Side::Reaches, reached.name.clone()));
+        let allowed = allowed.iter().map(|name| Row::Machine(Side::Allowed, name.clone()));
+        let devices = self.devices().iter().map(|device| Row::Device(device.name.clone()));
+        reaches.chain(allowed).chain(devices).collect()
+    }
+
+    /// The tailnet's devices as the daemon last listed them, if it could.
+    fn devices(&self) -> &[TailnetDevice] {
+        self.tailnet.as_ref().and_then(|listed| listed.as_deref().ok()).unwrap_or_default()
     }
 
     /// The keys that work now, the most important first.
     fn keys_now(&self) -> Vec<Hint> {
         match &self.asking {
-            Some((Asking::Forget(_), _)) => {
+            Some((Asking::Forget(..), _)) => {
                 return vec![Hint::own("ctrl+y", "forget"), Hint::own("any other key", "keeps it")];
             }
             Some((asking, _)) => {
@@ -307,10 +366,12 @@ impl MachinesPage {
         }
         let mut keys = Vec::new();
         if self.waiting.is_none() && self.lists.is_some() {
-            keys.extend(KEYS.iter().cloned());
-            if self.cursor.is_some() {
-                keys.push(Hint::own("d", "forget"));
+            match self.cursor {
+                Some(Row::Device(_)) => keys.extend([Hint::own("enter", "pair"), Hint::own("o", "pair one way")]),
+                Some(Row::Machine(..)) => keys.push(Hint::own("d", "forget")),
+                None => {}
             }
+            keys.extend(KEYS.iter().cloned());
         }
         keys.extend(MOVE_KEYS.iter().cloned());
         keys
@@ -324,11 +385,11 @@ impl MachinesPage {
             Asking::Code(address) => format!("Pairing code from {address}: "),
             Asking::Name(address, _) => format!("Name to know {address} by: "),
             Asking::Allowed => "Name to know the machine allowed by: ".to_owned(),
-            Asking::Forget(Row { side: Side::Reaches, name }) => {
+            Asking::Forget(Side::Reaches, name) => {
                 let name = one_line(app, name);
                 return Some(format!("Forget {name}? This forgets its pairing here, and its threads no longer show."));
             }
-            Asking::Forget(Row { side: Side::Allowed, name }) => {
+            Asking::Forget(Side::Allowed, name) => {
                 return Some(format!("Forget {}? It can no longer reach this machine.", one_line(app, name)));
             }
         };
@@ -355,7 +416,7 @@ impl MachinesPage {
             self.notice.fg(if refusing { theme.error } else { theme.muted });
         }
         let named = match self.asking {
-            Some((Asking::Forget(_), _)) => self.named.asked(app, self.keys_now(), usize::from(width)),
+            Some((Asking::Forget(..), _)) => self.named.asked(app, self.keys_now(), usize::from(width)),
             _ => self.named.row(app, self.keys_now(), usize::from(width)),
         };
         self.keys.set_text(named);
@@ -378,7 +439,7 @@ impl MachinesPage {
                 }
                 None => ("connected".to_owned(), theme.success),
             };
-            let row = Row { side: Side::Reaches, name: reached.name.clone() };
+            let row = Row::Machine(Side::Reaches, reached.name.clone());
             let said = [
                 (one_line(app, &reached.name), None),
                 (addresses.join(", "), Some(theme.muted)),
@@ -391,11 +452,50 @@ impl MachinesPage {
         }
         lines.push((None, line(&text("It allows").bold())));
         for name in allowed {
-            let row = Row { side: Side::Allowed, name: name.clone() };
+            let row = Row::Machine(Side::Allowed, name.clone());
             lines.push((Some(row.clone()), self.machine_line(app, &row, &[(one_line(app, name), None)], inside)));
         }
         if allowed.is_empty() {
             lines.push((None, muted("    None yet: a allows one, with a code it pairs by.")));
+        }
+        let heading = line(&text("Your devices on Tailscale").bold());
+        if self.listing.is_some() && self.tailnet.is_some() {
+            heading.add(&text("   asking Tailscale again").fg(theme.muted));
+        }
+        lines.push((None, heading));
+        match &self.tailnet {
+            None => lines.push((None, muted("    Asking Tailscale for this machine's devices."))),
+            Some(Err(reason)) => {
+                let said = format!("{}: r asks again, and p pairs by code.", shown_reason(app, reason));
+                lines.extend(wrapped(app, &said, inside.saturating_sub(4)).iter().map(|piece| {
+                    let piece = format!("    {piece}");
+                    (None, muted(&piece))
+                }));
+            }
+            Some(Ok(devices)) if devices.is_empty() => {
+                lines
+                    .push((None, muted("    None: no other device is signed in to Tailscale as this machine's user.")));
+            }
+            Some(Ok(devices)) => {
+                for device in devices {
+                    let row = Row::Device(device.name.clone());
+                    let addresses: Vec<String> = device.addresses.iter().map(ToString::to_string).collect();
+                    let online = match device.online {
+                        true => ("online".to_owned(), Some(theme.success)),
+                        false => ("offline".to_owned(), Some(theme.warning)),
+                    };
+                    // Read from the lists, not the device, so that it changes as they do, with no new ask of Tailscale.
+                    let reached = reaches.iter().find(|reached| {
+                        reached.addresses.iter().any(|address| device.addresses.contains(&address.ip()))
+                    });
+                    let mut said =
+                        vec![(one_line(app, &device.name), None), (addresses.join(", "), Some(theme.muted)), online];
+                    if let Some(reached) = reached {
+                        said.push((format!("paired, as {}", one_line(app, &reached.name)), Some(theme.muted)));
+                    }
+                    lines.push((Some(row.clone()), self.machine_line(app, &row, &said, inside)));
+                }
+            }
         }
         if let Some(code) = &self.code {
             lines.push((None, line(&text(""))));
@@ -429,7 +529,7 @@ impl MachinesPage {
         }
     }
 
-    /// The line of the machine of `row`, marked where the cursor is, saying `said`, each part in its color, or the
+    /// The line of the machine or the device of `row`, marked where the cursor is, saying `said`, each part in its color, or the
     /// text's, a gap between them.
     fn machine_line(&self, app: &App, row: &Row, said: &[(String, Option<Color>)], inside: usize) -> View {
         let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);

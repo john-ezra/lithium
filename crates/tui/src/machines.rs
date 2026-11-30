@@ -58,6 +58,19 @@ pub fn read_pairing_link(typed: &str) -> Result<(SocketAddr, PairingCode), Strin
     Ok((address, PairingCode::read(code)?))
 }
 
+/// What is said once the daemon has paired over Tailscale, `both_ways` or not, keeping the device as `name`, reached at
+/// `address`.
+pub fn paired(both_ways: bool, name: &str, address: SocketAddr) -> String {
+    let name = printable_line(name);
+    match both_ways {
+        true => format!(
+            "Paired both ways: this machine reaches {name} at {address}, and {name} reaches this machine at its \
+             Tailscale address."
+        ),
+        false => format!("Paired: this machine reaches {name} at {address}."),
+    }
+}
+
 /// What is said once the daemon has done `request`, if it is a pairing or a forgetting.
 pub fn done(request: &MachinesRequest) -> Option<String> {
     match request {
@@ -160,14 +173,7 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
         }
         (request, MachinesAnswer::Done) if let Some(said) = done(&request) => Ok(said),
         (MachinesRequest::PairTailnet { both_ways, .. }, MachinesAnswer::Paired { name, address }) => {
-            let name = printable_line(&name);
-            Ok(match both_ways {
-                true => format!(
-                    "Paired both ways: this machine reaches {name} at {address}, and {name} reaches this machine at its \
-                     Tailscale address."
-                ),
-                false => format!("Paired: this machine reaches {name} at {address}."),
-            })
+            Ok(paired(both_ways, &name, address))
         }
         (MachinesRequest::Tailnet, MachinesAnswer::Tailnet { devices }) => Ok(tailnet_listed(&devices)),
         (MachinesRequest::List, MachinesAnswer::Machines { reaches, allowed }) => {
