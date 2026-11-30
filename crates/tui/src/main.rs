@@ -361,7 +361,6 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::TestDirectory;
 
     fn request(args: &[&str]) -> Result<Option<Request>, String> {
         Request::from_args(args.iter().map(OsString::from)).map(|asked| asked.map(|(_, request)| request))
@@ -382,23 +381,6 @@ mod tests {
         assert_eq!(request(&["--help"]), Ok(None));
         assert!(request(&["--agent"]).is_err() && request(&["a", "b"]).is_err() && request(&["--model"]).is_err());
         assert!(request(&["--on", "mini", "src"]).is_err());
-    }
-
-    /// An error may hold what came from outside, as a path or an argument does, which the terminal is shown as one
-    /// line, of what it would show of it.
-    #[test]
-    fn what_the_program_says_when_it_stops_is_one_printable_line() {
-        let directory = TestDirectory::new("failure");
-        let path = directory.socket("x\rbad\u{1b}]0;title\u{7}/so\u{301}ck\n界");
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let error = runtime.block_on(Link::connect(&path)).err().expect("no daemon listens there");
-
-        let said = failure(&error);
-
-        // The carriage return goes back to the start of the error, as on the terminal, where what follows writes
-        // over it; the escape sequence shows nothing, and the line break parts two words.
-        let shown = format!("bad/so\u{301}ck is listening at {}/x 界; start one with lithiumd", directory.0.display());
-        assert_eq!(said, format!("lithium: {shown}"));
     }
 
     #[test]

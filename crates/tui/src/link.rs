@@ -189,7 +189,11 @@ impl Link {
         let stream = UnixStream::connect(path).await.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Failed::Unanswered(io::Error::new(
                 error.kind(),
-                format!("no daemon is listening at {}; start one with lithiumd", path.display()),
+                format!(
+                    "no daemon is listening at {}; start it as a service, from every login on, with `lithiumd service \
+                     install`, or once, in a terminal, with `lithiumd`",
+                    path.display()
+                ),
             )),
             // The socket and the directories to it are this account's own wherever its daemon serves.
             io::ErrorKind::PermissionDenied => Failed::Refused(io::Error::new(
