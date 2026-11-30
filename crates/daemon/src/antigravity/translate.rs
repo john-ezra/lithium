@@ -378,7 +378,7 @@ fn parts(content: Each<ToolContent>, steps: &mut Vec<Step>) -> Vec<(String, Vec<
 }
 
 /// What Antigravity said, in answer to `initialize`, of how it speaks the protocol.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Agreed {
     /// The version of the protocol it speaks.
     pub version: u64,
@@ -390,6 +390,9 @@ pub(crate) struct Agreed {
     /// Whether a prompt sent while a turn runs joins that turn, as `agy` from 1.5.0 takes one, where before it
     /// refused one.
     pub steers: bool,
+    /// Whether it adds what a session is opened with under `_meta.antigravity.systemPrompt.append` to the session's
+    /// own prompt, as it says under its capabilities' `_meta`.
+    pub appends: bool,
 }
 
 /// What the result of `initialize` says, or `None` if it does not say which version of the protocol Antigravity
@@ -406,12 +409,14 @@ pub(crate) fn initialized(result: &RawValue) -> Option<Agreed> {
         embedded: prompts.embedded_context.unwrap_or(false),
     };
     let steers = answer.agent_info.and_then(|info| info.version).is_some_and(|version| steers(&version));
+    let appends = capabilities.meta.as_ref().and_then(|meta| meta.pointer("/antigravity/systemPrompt/append"));
     Some(Agreed {
         version: answer.protocol_version,
         resume,
         load: capabilities.load_session.unwrap_or(false),
         prompts,
         steers,
+        appends: appends == Some(&serde_json::Value::Bool(true)),
     })
 }
 
@@ -643,6 +648,13 @@ pub(crate) fn allowed_unasked(mode: RuntimeMode, kind: Option<&str>, ours: bool)
     }
 }
 
+/// Whether the prompt whose result is `result` was taken into the session, as T3 Code counts it: unless it ended
+/// cancelled or refused.
+pub(crate) fn taken(result: &RawValue) -> bool {
+    let reason = serde_json::from_str::<PromptAnswer>(result.get()).ok().and_then(|answer| answer.stop_reason);
+    !matches!(reason.as_deref(), Some("cancelled" | "refusal"))
+}
+
 /// Why a turn ended, when Antigravity gives a reason Lithium does not know, or none.
 pub(crate) const UNKNOWN_REASON: &str = "Antigravity ended the turn for a reason Lithium does not know.";
 
@@ -688,6 +700,8 @@ struct AgentCapabilities {
     session_capabilities: Option<SessionCapabilities>,
     #[serde(default, deserialize_with = "lenient")]
     prompt_capabilities: Option<PromptCapabilities>,
+    #[serde(rename = "_meta", default)]
+    meta: Option<serde_json::Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1488,25 +1502,13 @@ mod tests {
 
         let resumes = json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true,
             "sessionCapabilities": {"resume": {}, "made_up": 7}}, "authMethods": [{"made": "up"}]});
-        assert_eq!(
-            read(resumes),
-            Some(Agreed { version: 1, resume: true, load: true, prompts: Prompts::default(), steers: false })
-        );
+        assert_eq!(read(resumes), Some(Agreed { version: 1, resume: true, load: true, ..Agreed::default() }));
         let odd = json!({"protocolVersion": 2, "agentCapabilities": {"loadSession": "yes", "sessionCapabilities": 7}});
-        assert_eq!(
-            read(odd),
-            Some(Agreed { version: 2, resume: false, load: false, prompts: Prompts::default(), steers: false })
-        );
+        assert_eq!(read(odd), Some(Agreed { version: 2, resume: false, load: false, ..Agreed::default() }));
         let turned_off = json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": false}}});
-        assert_eq!(
-            read(turned_off),
-            Some(Agreed { version: 1, resume: false, load: false, prompts: Prompts::default(), steers: false })
-        );
+        assert_eq!(read(turned_off), Some(Agreed { version: 1, resume: false, load: false, ..Agreed::default() }));
         let null = json!({"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": null}}});
-        assert_eq!(
-            read(null),
-            Some(Agreed { version: 1, resume: false, load: false, prompts: Prompts::default(), steers: false })
-        );
+        assert_eq!(read(null), Some(Agreed { version: 1, resume: false, load: false, ..Agreed::default() }));
         let steers = |version: &str| {
             let answer = json!({"protocolVersion": 1, "agentInfo": {"name": "agy", "version": version}});
             read(answer).is_some_and(|agreed| agreed.steers)

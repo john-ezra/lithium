@@ -11,7 +11,7 @@ use lithium_protocol::{
     Answer, Attachment, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits, Model,
     OptionValue, Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread,
 };
-use lithiumd::{Adapter, Agents, Antigravity};
+use lithiumd::{Adapter, Agents, Antigravity, Bridge};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io;
@@ -120,9 +120,31 @@ fn normal(line: &Value) -> Value {
     line
 }
 
-/// The lines the daemon wrote to its `launch`th process, as [`normal`] puts them.
+/// The lines the daemon wrote to its `launch`th process, as [`normal`] puts them and [`unguided`].
 fn sent(given: &Given, launch: usize) -> Vec<Value> {
-    given.lock().unwrap()[launch].sent.iter().map(normal).collect()
+    unguided(given.lock().unwrap()[launch].sent.iter().map(normal).collect())
+}
+
+/// `lines`, which the daemon wrote to one process, for comparing with what these tests expect: each prompt without
+/// where the agent runs, which Lithium tells the session after the message, and whose words are the daemon's and not
+/// these tests' to hold. The first prompt that is not a command must tell it.
+fn unguided(mut lines: Vec<Value>) -> Vec<Value> {
+    let mut first = true;
+    for line in lines.iter_mut().filter(|line| line["method"] == "session/prompt") {
+        let prompt = line["params"]["prompt"].as_array_mut().unwrap();
+        let told = prompt
+            .last()
+            .and_then(|block| block["text"].as_str())
+            .is_some_and(|text| text.starts_with("<runtime_info>"));
+        if told {
+            prompt.pop();
+        }
+        let command = prompt[0]["text"].as_str().unwrap().starts_with('/');
+        if !command && std::mem::take(&mut first) {
+            assert!(told, "the session was not told where the agent runs: {line}");
+        }
+    }
+    lines
 }
 
 /// The processes of the recording `name`, under the fixtures, with the thread's folder for the recording's.
@@ -1045,8 +1067,7 @@ async fn a_message_sent_into_the_turn_goes_to_an_agy_that_steers_as_the_prompt_t
             json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt",
                 "params": {"sessionId": SESSION, "prompt": [{"type": "text", "text": text}]}})
         };
-        let sent = given.lock().unwrap()[0].sent.clone();
-        assert_eq!(sent[2..], [prompt(2, "First"), prompt(3, "Second")], "agy {version}");
+        assert_eq!(sent(&given, 0)[2..], [prompt(2, "First"), prompt(3, "Second")], "agy {version}");
         let expected: &[_] = match steers {
             true => &[
                 (UserMessage, "First", false),
@@ -1063,6 +1084,21 @@ async fn a_message_sent_into_the_turn_goes_to_an_agy_that_steers_as_the_prompt_t
         };
         assert_eq!(conversation(&thread), expected, "agy {version}");
     }
+}
+
+/// A command reaches Antigravity as the user wrote it, though the session has been told nothing of Lithium yet and has
+/// the daemon's tools, since `agy` runs a command only where the prompt starts with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_is_sent_to_antigravity_as_the_user_wrote_it() {
+    let path = SocketPath::new();
+    let (antigravity, given) = scripted(vec![[ready(false), turn(2, "Compacted")].concat()]);
+    let bridge = Bridge::new(Agents::new().tools(), env!("CARGO_BIN_EXE_lithiumd").into(), path.0.clone()).unwrap();
+    client::start_daemon(&path, agents(&antigravity.offering(bridge)));
+
+    converse(&path.0, &["/compact".to_owned()]).await;
+
+    let prompt = &given.lock().unwrap()[0].sent[2];
+    assert_eq!(prompt["params"]["prompt"], json!([{"type": "text", "text": "/compact"}]), "{prompt}");
 }
 
 /// A request still open as Antigravity ends its turn is answered as cancelled then, with no further message sent.

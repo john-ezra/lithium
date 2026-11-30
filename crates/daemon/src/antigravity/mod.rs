@@ -7,6 +7,7 @@
 
 mod attach;
 mod rpc;
+mod told;
 mod translate;
 mod write;
 
@@ -16,12 +17,14 @@ use crate::agent::{
 };
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited};
+use crate::guidance::{Guidance, Tools};
 use crate::tools::{Bridge, Issued, Server};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     AuthenticateRequest, CancelNotification, EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer,
-    McpServerStdio, NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse,
-    ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest,
+    McpServerStdio, Meta, NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome,
+    RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest,
+    SetSessionModeRequest,
 };
 use lithium_protocol::{Answer, CommandList, ItemId, Model, ModelList, Selection, Takes, ThreadId};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
@@ -391,6 +394,12 @@ struct Connection {
     prompts: attach::Prompts,
     /// Whether this `agy` takes a prompt sent while a turn runs into that turn.
     steers: bool,
+    /// Whether the daemon's tools are attached to the session.
+    tools: Tools,
+    /// Whether the session's own prompt carries how to link pull requests, as [`appending`] has `agy` add it.
+    linked: bool,
+    /// What the session has been told of Lithium's guidance.
+    told: told::Told,
     /// The folder of the session's thread, and where the commands it offers are kept.
     folder: PathBuf,
     offered: Arc<Mutex<Offered>>,
@@ -557,13 +566,19 @@ impl Connection {
         Ok(())
     }
 
-    /// Sends `text` as a prompt in the session, writes it whole, and returns the call's id; or `None` if `agy` ends
-    /// first, so that the prompt did not reach it. The prompt's answer is the model's work, which may take as long as
-    /// the work does, so only the user's interrupt ends the wait, which needs no more than that `agy` is let go.
+    /// Sends `text` as a prompt in the session, with what the session does not hold of Lithium's guidance, writes it
+    /// whole, and returns the call's id; or `None` if `agy` ends first, so that the prompt did not reach it. The
+    /// prompt's answer is the model's work, which may take as long as the work does, so only the user's interrupt ends
+    /// the wait, which needs no more than that `agy` is let go.
     async fn prompt(&mut self, text: &str, turn: &mut Turn) -> Result<Option<i64>, TurnFailed> {
-        let blocks = attach::prompt(text, turn.attachments(), self.prompts).await?;
+        let mut blocks = attach::prompt(text, turn.attachments(), self.prompts).await?;
+        // Told of the model the session runs on, as Antigravity last said it, and of no effort, as T3 Code tells it.
+        let guidance =
+            Guidance { harness: HARNESS, model: self.config.model.as_deref(), effort: None, tools: self.tools };
+        let told = self.told.tell(text, &mut blocks, &guidance, self.linked);
         let prompt = PromptRequest::new(self.session.clone(), blocks);
         let (id, line) = self.calls.call("session/prompt", prompt);
+        self.told.sent(id, told);
         self.adapter.send(&line);
         loop {
             let written = tokio::select! {
@@ -589,6 +604,15 @@ fn mcp_server(tools: &Server) -> McpServer {
 
 /// The name Antigravity knows the daemon's tool server by.
 const TOOL_SERVER: &str = "lithium";
+
+/// What Lithium's guidance calls the program the agent runs in.
+const HARNESS: &str = "Antigravity";
+
+/// What a session is opened with to have `agy` add `linking`, how to link pull requests, to the session's own prompt,
+/// as T3 Code has it added, since it is the same for the whole session.
+fn appending(linking: &str) -> Meta {
+    Meta::from_iter([("antigravity".to_owned(), serde_json::json!({"systemPrompt": {"append": linking}}))])
+}
 
 /// The answer to a permission request that allows nothing, as the protocol answers one whose turn is cancelled.
 fn cancelled() -> RequestPermissionResponse {
@@ -664,6 +688,7 @@ impl AntigravityAgent {
         let issued = self.antigravity.bridge.as_ref().map(|bridge| bridge.issue(turn.thread())).transpose();
         let (tools, issued) = issued.map_err(would_not_start)?.unzip();
         let servers: Vec<McpServer> = tools.iter().map(mcp_server).collect();
+        let tools = if tools.is_some() { Tools::Attached } else { Tools::Absent };
         let setup = self.antigravity.launching.now();
         let keyed = setup.key.is_some();
         let adapter = (self.antigravity.launch)(Some(turn.thread()), self.folder.clone(), issued, setup.clone())
@@ -676,6 +701,9 @@ impl AntigravityAgent {
             config: Configurable::observing(Arc::clone(&self.antigravity.levels)),
             prompts: attach::Prompts::default(),
             steers: false,
+            tools,
+            linked: false,
+            told: told::Told::default(),
             folder: self.folder.clone(),
             offered: Arc::clone(&self.antigravity.offered),
         };
@@ -696,6 +724,9 @@ impl AntigravityAgent {
         };
         connection.prompts = agreed.prompts;
         connection.steers = agreed.steers;
+        let guidance = Guidance { harness: HARNESS, model: None, effort: None, tools };
+        let appended = guidance.pull_request_linking().filter(|_| agreed.appends).map(appending);
+        connection.linked = appended.is_some();
         if keyed {
             let signing_in = connection.call("authenticate", AuthenticateRequest::new(API_KEY), turn).await;
             if let Err(unanswered) = signing_in {
@@ -704,7 +735,7 @@ impl AntigravityAgent {
             }
         }
         let Some(session) = self.session.clone() else {
-            let params = NewSessionRequest::new(self.folder.clone()).mcp_servers(servers);
+            let params = NewSessionRequest::new(self.folder.clone()).mcp_servers(servers).meta(appended);
             let opened = match connection.call("session/new", params, turn).await {
                 Ok(result) => result,
                 Err(unanswered) => {
@@ -724,12 +755,13 @@ impl AntigravityAgent {
             connection
                 .call(
                     "session/resume",
-                    ResumeSessionRequest::new(session.clone(), self.folder.clone()).mcp_servers(servers),
+                    ResumeSessionRequest::new(session.clone(), self.folder.clone()).mcp_servers(servers).meta(appended),
                     turn,
                 )
                 .await
         } else if agreed.load {
-            let params = LoadSessionRequest::new(session.clone(), self.folder.clone()).mcp_servers(servers);
+            let params =
+                LoadSessionRequest::new(session.clone(), self.folder.clone()).mcp_servers(servers).meta(appended);
             connection.call("session/load", params, turn).await
         } else {
             return Err(self.lost(turn));
@@ -857,6 +889,7 @@ impl AntigravityAgent {
             };
             match connection.calls.read(&line) {
                 Ok(Incoming::Answer { id, outcome, .. }) if id == prompt => {
+                    connection.told.answered(id, &outcome);
                     for (_, open) in asked {
                         eprintln!(
                             "lithiumd: answered as cancelled a permission request still open as Antigravity's turn ended"
@@ -929,7 +962,9 @@ impl AntigravityAgent {
                     eprintln!("lithiumd: refused a request of Antigravity's for a method Lithium does not serve");
                     connection.adapter.send(&rpc::refuse(id));
                 }
-                Ok(Incoming::Answer { id, .. }) if superseded.contains(&id) => {}
+                Ok(Incoming::Answer { id, outcome, .. }) if superseded.contains(&id) => {
+                    connection.told.answered(id, &outcome)
+                }
                 Ok(Incoming::Answer { .. } | Incoming::Stray) => {
                     eprintln!("lithiumd: skipped an answer from Antigravity to no call Lithium awaits");
                 }
@@ -1000,7 +1035,16 @@ impl Agent for AntigravityAgent {
                 return Ok(());
             };
             let (connection, prompt) = self.deliver(text, turn).await?;
-            self.follow(connection, prompt, turn).await
+            let followed = self.follow(connection, prompt, turn).await;
+            // As T3 Code takes a compaction: the command alone, ended well.
+            if followed.is_ok()
+                && told::compacts(text)
+                && turn.attachments().is_empty()
+                && let Some(connection) = &mut self.connection
+            {
+                connection.told.compacted();
+            }
+            followed
         })
     }
 
