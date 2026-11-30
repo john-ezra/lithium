@@ -4,7 +4,8 @@
 //! by a pairing link, which carries both; allows one, seeing the code and the pairing links it is to be given until the
 //! code is used, runs out, or the page is left; and forgets one of either list, once confirmed. Below them it lists
 //! the devices on the tailnet signed in to Tailscale as this machine's user, which the daemon reads from this
-//! machine's Tailscale as the page opens and again on r, and pairs with the one the user picks, with no code. Each
+//! machine's Tailscale as the page opens and again on r, and pairs with the one the user picks, by the address it
+//! shows, with no code. Each
 //! goes to this machine's daemon, which alone pairs and keeps the pairings, and which tells the interface of every
 //! change to either list, by whichever client, as [`lithium_protocol::DaemonMessage::Machines`].
 
@@ -18,7 +19,7 @@ use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, PairingCode, R
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// What the user chose on the page.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,8 +37,9 @@ pub enum Chosen {
 enum Row {
     /// A machine of one of the two lists, by its name there.
     Machine(Side, String),
-    /// A device on the tailnet, by the name Tailscale gives it, which no other device on the tailnet has.
-    Device(String),
+    /// A device on the tailnet, by the address the daemon dials it at, its first, which is its own on the tailnet as
+    /// its name need not be.
+    Device(IpAddr),
 }
 
 /// What the page asks the user to type, or to confirm.
@@ -268,8 +270,8 @@ impl MachinesPage {
                 Some(Row::Machine(side, name)) if key.matches("d") => {
                     self.asking = Some((Asking::Forget(side, name), String::new()));
                 }
-                Some(Row::Device(device)) if key.matches("enter") || key.matches("o") => {
-                    let both_ways = key.matches("enter");
+                Some(Row::Device(address)) if key.matches("enter") || key.matches("o") => {
+                    let (device, both_ways) = (address.to_string(), key.matches("enter"));
                     return Some(self.ask(MachinesRequest::PairTailnet { device, name: None, port: None, both_ways }));
                 }
                 _ => {}
@@ -338,7 +340,7 @@ impl MachinesPage {
         let Some((reaches, allowed)) = &self.lists else { return Vec::new() };
         let reaches = reaches.iter().map(|reached| Row::Machine(Side::Reaches, reached.name.clone()));
         let allowed = allowed.iter().map(|name| Row::Machine(Side::Allowed, name.clone()));
-        let devices = self.devices().iter().map(|device| Row::Device(device.name.clone()));
+        let devices = self.devices().iter().filter_map(|device| device.addresses.first().copied().map(Row::Device));
         reaches.chain(allowed).chain(devices).collect()
     }
 
@@ -445,7 +447,7 @@ impl MachinesPage {
                 (addresses.join(", "), Some(theme.muted)),
                 (stands.0, Some(stands.1)),
             ];
-            lines.push((Some(row.clone()), self.machine_line(app, &row, &said, inside)));
+            lines.push((Some(row.clone()), self.machine_line(app, Some(&row), &said, inside)));
         }
         if reaches.is_empty() {
             lines.push((None, muted("    None yet: p pairs with a machine.")));
@@ -453,49 +455,10 @@ impl MachinesPage {
         lines.push((None, line(&text("It allows").bold())));
         for name in allowed {
             let row = Row::Machine(Side::Allowed, name.clone());
-            lines.push((Some(row.clone()), self.machine_line(app, &row, &[(one_line(app, name), None)], inside)));
+            lines.push((Some(row.clone()), self.machine_line(app, Some(&row), &[(one_line(app, name), None)], inside)));
         }
         if allowed.is_empty() {
             lines.push((None, muted("    None yet: a allows one, with a code it pairs by.")));
-        }
-        let heading = line(&text("Your devices on Tailscale").bold());
-        if self.listing.is_some() && self.tailnet.is_some() {
-            heading.add(&text("   asking Tailscale again").fg(theme.muted));
-        }
-        lines.push((None, heading));
-        match &self.tailnet {
-            None => lines.push((None, muted("    Asking Tailscale for this machine's devices."))),
-            Some(Err(reason)) => {
-                let said = format!("{}: r asks again, and p pairs by code.", shown_reason(app, reason));
-                lines.extend(wrapped(app, &said, inside.saturating_sub(4)).iter().map(|piece| {
-                    let piece = format!("    {piece}");
-                    (None, muted(&piece))
-                }));
-            }
-            Some(Ok(devices)) if devices.is_empty() => {
-                lines
-                    .push((None, muted("    None: no other device is signed in to Tailscale as this machine's user.")));
-            }
-            Some(Ok(devices)) => {
-                for device in devices {
-                    let row = Row::Device(device.name.clone());
-                    let addresses: Vec<String> = device.addresses.iter().map(ToString::to_string).collect();
-                    let online = match device.online {
-                        true => ("online".to_owned(), Some(theme.success)),
-                        false => ("offline".to_owned(), Some(theme.warning)),
-                    };
-                    // Read from the lists, not the device, so that it changes as they do, with no new ask of Tailscale.
-                    let reached = reaches.iter().find(|reached| {
-                        reached.addresses.iter().any(|address| device.addresses.contains(&address.ip()))
-                    });
-                    let mut said =
-                        vec![(one_line(app, &device.name), None), (addresses.join(", "), Some(theme.muted)), online];
-                    if let Some(reached) = reached {
-                        said.push((format!("paired, as {}", one_line(app, &reached.name)), Some(theme.muted)));
-                    }
-                    lines.push((Some(row.clone()), self.machine_line(app, &row, &said, inside)));
-                }
-            }
         }
         if let Some(code) = &self.code {
             lines.push((None, line(&text(""))));
@@ -521,6 +484,45 @@ impl MachinesPage {
             let left = code.until.saturating_sub(now);
             lines.push((None, muted(&format!("Expires in {}m {}s", left / 60, left % 60))));
         }
+        let heading = line(&text("Your devices on Tailscale").bold());
+        if self.listing.is_some() && self.tailnet.is_some() {
+            heading.add(&text("   asking Tailscale again").fg(theme.muted));
+        }
+        lines.push((None, heading));
+        match &self.tailnet {
+            None => lines.push((None, muted("    Asking Tailscale for this machine's devices."))),
+            Some(Err(reason)) => {
+                let said = format!("{}: r asks again, and p pairs by code.", shown_reason(app, reason));
+                lines.extend(wrapped(app, &said, inside.saturating_sub(4)).iter().map(|piece| {
+                    let piece = format!("    {piece}");
+                    (None, muted(&piece))
+                }));
+            }
+            Some(Ok(devices)) if devices.is_empty() => {
+                lines
+                    .push((None, muted("    None: no other device is signed in to Tailscale as this machine's user.")));
+            }
+            Some(Ok(devices)) => {
+                for device in devices {
+                    let row = device.addresses.first().copied().map(Row::Device);
+                    let addresses: Vec<String> = device.addresses.iter().map(ToString::to_string).collect();
+                    let online = match device.online {
+                        true => ("online".to_owned(), Some(theme.success)),
+                        false => ("offline".to_owned(), Some(theme.warning)),
+                    };
+                    // Read from the lists, not the device, so that it changes as they do, with no new ask of Tailscale.
+                    let reached = reaches.iter().find(|reached| {
+                        reached.addresses.iter().any(|address| device.addresses.contains(&address.ip()))
+                    });
+                    let mut said =
+                        vec![(one_line(app, &device.name), None), (addresses.join(", "), Some(theme.muted)), online];
+                    if let Some(reached) = reached {
+                        said.push((format!("paired, as {}", one_line(app, &reached.name)), Some(theme.muted)));
+                    }
+                    lines.push((row.clone(), self.machine_line(app, row.as_ref(), &said, inside)));
+                }
+            }
+        }
         let room = usize::from(height).saturating_sub(2 + usize::from(asked.is_some()) + noticed.len());
         let at = lines.iter().position(|(row, _)| row.is_some() && *row == self.cursor).unwrap_or(0);
         let top = (at + 1).saturating_sub(room);
@@ -529,11 +531,11 @@ impl MachinesPage {
         }
     }
 
-    /// The line of the machine or the device of `row`, marked where the cursor is, saying `said`, each part in its color, or the
-    /// text's, a gap between them.
-    fn machine_line(&self, app: &App, row: &Row, said: &[(String, Option<Color>)], inside: usize) -> View {
+    /// The line of the machine or the device of `row`, if the cursor can be on it, marked where it is, saying `said`,
+    /// each part in its color, or the text's, a gap between them.
+    fn machine_line(&self, app: &App, row: Option<&Row>, said: &[(String, Option<Color>)], inside: usize) -> View {
         let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
-        let chosen = self.cursor.as_ref() == Some(row);
+        let chosen = row.is_some() && self.cursor.as_ref() == row;
         if chosen {
             view.bg(self.theme.surface);
         }
