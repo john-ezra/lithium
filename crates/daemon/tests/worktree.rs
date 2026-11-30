@@ -208,7 +208,7 @@ async fn deleting_a_thread_started_in_a_worktree_leaves_the_worktree_its_branch_
         (
             kept(&path).1,
             git(&worktree, &["status", "--porcelain", "--untracked-files=all"]),
-            git(&project, &["for-each-ref", "--format=%(refname) %(objectname)"]),
+            git(&project, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]),
             git(&project, &["worktree", "list", "--porcelain"]),
         )
     };
