@@ -8,10 +8,11 @@ The text in `mod.rs` beside this file is adapted from T3 Code, `github.com/pingd
 | `PULL_REQUEST_LINKING` | `PULL_REQUEST_LINKING_INSTRUCTIONS` in the same file |
 | `ORCHESTRATION` | `t3CodeOrchestrationSections` in `packages/provider-core/src/server/orchestrationInstructions.ts`, with native subagents |
 | `DEFERRED` | The last sentence of `CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS` in `apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts` |
-| `Guidance::around`, the `<lithium_instructions>` and `<user_request>` blocks | `t3AcpPromptWithInstructions` in `packages/provider-core/src/server/orchestrationInstructions.ts` |
 | `LICENSE` | `LICENSE`, unchanged |
 
-How each provider is handed the text follows T3 Code too: Claude's in `makeClaudeQueryOptions` in `apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts`; Codex's in `apps/server/src/provider/CodexDeveloperInstructions.ts` and `buildCodexTurnStartParams` in `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts`; and Antigravity's in `resolvePromptParts` and the delivery state around it in `packages/provider-acp/src/server/adapter.ts`, `antigravitySessionMeta` in `apps/server/src/provider/acp/AntigravityAcpSupport.ts`, and `makeAntigravityAcpAdapterFlavor` in `apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts`. No code is copied from those; Lithium's adapters do what they describe.
+How Claude and Codex are handed the text follows T3 Code too: Claude's in `makeClaudeQueryOptions` in `apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts`, and Codex's in `apps/server/src/provider/CodexDeveloperInstructions.ts` and `buildCodexTurnStartParams` in `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts`. No code is copied from those; Lithium's adapters do what they describe.
+
+Antigravity is handed it otherwise than in T3 Code. T3 Code has `agy` add only the pull request block to a session's own prompt, through `antigravitySessionMeta` in `apps/server/src/provider/acp/AntigravityAcpSupport.ts`, and sends the rest with the user's message, through `resolvePromptParts` and the delivery state around it in `packages/provider-acp/src/server/adapter.ts`. Lithium has `agy` add all of it to the session's prompt, so that the user's message goes as written and nothing need be sent again once a session compacts its context. An `agy` that adds nothing to a session's prompt is told nothing.
 
 ## What was changed
 
@@ -28,8 +29,9 @@ T3 Code's sentences are kept wherever they are true of Lithium, with "T3 Code" a
   - says which of Lithium's tools take a linked machine's `environmentId`, where T3 Code's all do;
   - says an unlinked machine is paired with `lithium pair`, in place of linking it from the chat or in T3 Code's settings.
 - The third section, on visuals and preview, is left out: Lithium has none of its tools.
-- The block around the user's message is `<lithium_instructions>` where T3 Code's is `<t3_code_instructions>`. It holds the orchestration sections alone. Of what else T3 Code puts in it, none is kept:
-  - the interaction mode sections, Default and Plan, which T3 Code tells Agent Client Protocol agents alone, since Lithium sets Antigravity's own Plan mode for a thread that plans, and its default otherwise, which tells the agent;
+- The `<runtime_info>` line names no model to Antigravity, where T3 Code's names the one the session runs on: the session's prompt is set as the session opens, and the user may change the model after.
+- Of what T3 Code tells Agent Client Protocol agents alone, in the block it puts around the user's message, none is kept:
+  - the interaction mode sections, Default and Plan, since Lithium sets Antigravity's own Plan mode for a thread that plans, and its default otherwise, which tells the agent;
   - the paragraph on deferred tools reached through `tool_search` and `tool_call`, since Lithium attaches its tool server to the session directly and holds no tool back;
   - the fallback that calls the tools through the terminal, since Lithium has no such command;
   - the browser and device sections, since Lithium has none of their tools.

@@ -109,42 +109,25 @@ fn expected(steps: &[Step]) -> Vec<Value> {
     steps.iter().filter_map(|step| if let Step::Expect(line) = step { Some(normal(line)) } else { None }).collect()
 }
 
-/// `line` with what is said of the client's capabilities as the protocol reads it, whether every capability
-/// Lithium does not offer is said to be off or left out.
+/// `line` for comparing with what these tests expect: with what is said of the client's capabilities as the protocol
+/// reads it, whether every capability Lithium does not offer is said to be off or left out, and without Lithium's
+/// guidance, which a session is opened with where `agy` adds it to the session's prompt, and whose words are the
+/// daemon's and not these tests' to hold.
 fn normal(line: &Value) -> Value {
     let mut line = line.clone();
     if line["method"] == "initialize" {
         let params: InitializeRequest = serde_json::from_value(line["params"].clone()).unwrap();
         line["params"] = serde_json::to_value(params).unwrap();
     }
+    if let Some(params) = line.get_mut("params").and_then(Value::as_object_mut) {
+        params.remove("_meta");
+    }
     line
 }
 
-/// The lines the daemon wrote to its `launch`th process, as [`normal`] puts them and [`unguided`].
+/// The lines the daemon wrote to its `launch`th process, as [`normal`] puts them.
 fn sent(given: &Given, launch: usize) -> Vec<Value> {
-    unguided(given.lock().unwrap()[launch].sent.iter().map(normal).collect())
-}
-
-/// `lines`, which the daemon wrote to one process, for comparing with what these tests expect: each prompt without
-/// where the agent runs, which Lithium tells the session after the message, and whose words are the daemon's and not
-/// these tests' to hold. The first prompt that is not a command must tell it.
-fn unguided(mut lines: Vec<Value>) -> Vec<Value> {
-    let mut first = true;
-    for line in lines.iter_mut().filter(|line| line["method"] == "session/prompt") {
-        let prompt = line["params"]["prompt"].as_array_mut().unwrap();
-        let told = prompt
-            .last()
-            .and_then(|block| block["text"].as_str())
-            .is_some_and(|text| text.starts_with("<runtime_info>"));
-        if told {
-            prompt.pop();
-        }
-        let command = prompt[0]["text"].as_str().unwrap().starts_with('/');
-        if !command && std::mem::take(&mut first) {
-            assert!(told, "the session was not told where the agent runs: {line}");
-        }
-    }
-    lines
+    given.lock().unwrap()[launch].sent.iter().map(normal).collect()
 }
 
 /// The processes of the recording `name`, under the fixtures, with the thread's folder for the recording's.
@@ -1086,21 +1069,33 @@ async fn a_message_sent_into_the_turn_goes_to_an_agy_that_steers_as_the_prompt_t
     }
 }
 
-/// A command reaches Antigravity as the user wrote it, though the session has been told nothing of Lithium yet and has
-/// the daemon's tools, since `agy` runs a command only where the prompt starts with it.
+/// An `agy` that adds to a session's own prompt is handed Lithium's guidance as it opens the session, new and resumed,
+/// since nothing else tells the agent of Lithium, and the user's message goes to it as written.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_command_is_sent_to_antigravity_as_the_user_wrote_it() {
+async fn an_agy_that_adds_to_a_sessions_prompt_is_opened_with_lithiums_guidance() {
+    let adds = json!({"antigravity": {"systemPrompt": {"append": true}}});
+    let capabilities = json!({"sessionCapabilities": {"resume": {}}, "_meta": adds});
+    let appends = answer(0, json!({"protocolVersion": 1, "agentCapabilities": capabilities}));
+    let opening =
+        |opened: Value| vec![Step::Take, Step::Write(appends.clone()), Step::Take, Step::Write(answer(1, opened))];
+    let first = [opening(json!({"sessionId": SESSION})), turn(2, "One"), vec![Step::Exit]].concat();
+    let second = [opening(json!({})), turn(2, "Two")].concat();
+    let (antigravity, given) = scripted(vec![first, second]);
     let path = SocketPath::new();
-    let (antigravity, given) = scripted(vec![[ready(false), turn(2, "Compacted")].concat()]);
     let bridge = Bridge::new(Agents::new().tools(), env!("CARGO_BIN_EXE_lithiumd").into(), path.0.clone()).unwrap();
     client::start_daemon(&path, agents(&antigravity.offering(bridge)));
 
-    converse(&path.0, &["/compact".to_owned()]).await;
+    converse(&path.0, &["First".to_owned(), "Second".to_owned()]).await;
 
     let given = given.lock().unwrap();
-    let prompts: Vec<_> = given[0].sent.iter().filter(|line| line["method"] == "session/prompt").collect();
-    let blocks: Vec<_> = prompts.iter().map(|prompt| &prompt["params"]["prompt"]).collect();
-    assert_eq!(blocks, [&json!([{"type": "text", "text": "/compact"}])], "{prompts:?}");
+    for (launched, opens, message) in [(&given[0], "session/new", "First"), (&given[1], "session/resume", "Second")] {
+        let sent = |method| launched.sent.iter().find(|line| line["method"] == method);
+        let opened = sent(opens).unwrap_or_else(|| panic!("no {opens} in {launched:?}"));
+        let guidance = opened["params"]["_meta"]["antigravity"]["systemPrompt"]["append"].as_str();
+        assert!(guidance.is_some_and(|guidance| guidance.contains("delegate_task")), "{opened}");
+        let prompt = sent("session/prompt").unwrap_or_else(|| panic!("no prompt in {launched:?}"));
+        assert_eq!(prompt["params"]["prompt"], json!([{"type": "text", "text": message}]));
+    }
 }
 
 /// A request still open as Antigravity ends its turn is answered as cancelled then, with no further message sent.

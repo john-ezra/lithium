@@ -26,32 +26,19 @@ pub(crate) enum Tools {
 impl Guidance<'_> {
     /// Where the agent runs, and, with the tools attached, how it links pull requests.
     pub(crate) fn runtime(&self) -> String {
-        let runtime = self.runtime_info();
-        match self.pull_request_linking() {
-            Some(linking) => format!("{runtime}\n\n{linking}"),
-            None => runtime,
-        }
-    }
-
-    /// Where the agent runs, alone, for a program that carries how to link pull requests in the session's own prompt.
-    pub(crate) fn runtime_info(&self) -> String {
         let model =
             self.model.map(single_line).filter(|model| !model.is_empty() && model != "auto" && model != "default");
         let model = model.map_or(String::new(), |model| format!(", as {model}"));
         let effort = self.effort.map(single_line).filter(|effort| !effort.is_empty());
         let effort = effort.map_or(String::new(), |effort| format!(" with {effort} reasoning effort"));
         let harness = single_line(self.harness);
-        format!(
+        let runtime = format!(
             "<runtime_info>In case you're asked: you are running in Lithium through the {harness} harness{model}{effort}. \
              No need to mention this otherwise.</runtime_info>"
-        )
-    }
-
-    /// How the agent links pull requests, with the tools attached, which is the same for the whole session.
-    pub(crate) fn pull_request_linking(&self) -> Option<&'static str> {
+        );
         match self.tools {
-            Tools::Absent => None,
-            Tools::Attached | Tools::Deferred => Some(PULL_REQUEST_LINKING),
+            Tools::Absent => runtime,
+            Tools::Attached | Tools::Deferred => format!("{runtime}\n\n{PULL_REQUEST_LINKING}"),
         }
     }
 
@@ -69,19 +56,6 @@ impl Guidance<'_> {
     pub(crate) fn text(&self) -> String {
         let runtime = self.runtime();
         std::iter::once(runtime.as_str()).chain(self.orchestration()).collect::<Vec<_>>().join("\n\n")
-    }
-
-    /// `prompt`, the user's message, with how to use the daemon's tools before it, each marked as what it is, for a
-    /// program with no field for a client's instructions; or `None` without the tools.
-    pub(crate) fn around(&self, prompt: &str) -> Option<String> {
-        let orchestration = self.orchestration();
-        if orchestration.is_empty() {
-            return None;
-        }
-        let instructions = orchestration.join("\n\n");
-        Some(format!(
-            "<lithium_instructions>\n{instructions}\n</lithium_instructions>\n\n<user_request>\n{prompt}\n</user_request>"
-        ))
     }
 }
 

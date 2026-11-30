@@ -648,13 +648,6 @@ pub(crate) fn allowed_unasked(mode: RuntimeMode, kind: Option<&str>, ours: bool)
     }
 }
 
-/// Whether the prompt whose result is `result` was taken into the session, as T3 Code counts it: unless it ended
-/// cancelled or refused.
-pub(crate) fn taken(result: &RawValue) -> bool {
-    let reason = serde_json::from_str::<PromptAnswer>(result.get()).ok().and_then(|answer| answer.stop_reason);
-    !matches!(reason.as_deref(), Some("cancelled" | "refusal"))
-}
-
 /// Why a turn ended, when Antigravity gives a reason Lithium does not know, or none.
 pub(crate) const UNKNOWN_REASON: &str = "Antigravity ended the turn for a reason Lithium does not know.";
 
