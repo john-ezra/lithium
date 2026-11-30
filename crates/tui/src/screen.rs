@@ -1445,6 +1445,8 @@ impl Screen {
                     self.draw_over(app);
                 }
             }
+            // No view shows it.
+            DaemonMessage::Reachability { .. } => {}
             // Asked only by another machine's daemon, as it delegates a task.
             DaemonMessage::Repositories { .. } => {}
             DaemonMessage::Machines { reaches, allowed } if machine == Machine::HERE => {

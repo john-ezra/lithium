@@ -224,8 +224,9 @@ async fn call(
     let second = match read_frame(&mut stream, HANDSHAKE_FRAME).await {
         Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
             return Err(format!(
-                "the daemon at {address} took no pairing over Tailscale: its Tailscale does not place this machine \
-                 as a device of its own user, or the daemon there is of a Lithium that cannot pair so"
+                "the daemon at {address} took no pairing over Tailscale: it is set to be reached by code only, its \
+                 Tailscale does not place this machine as a device of its own user, or the daemon there is of a \
+                 Lithium that cannot pair so"
             ));
         }
         second => second.map_err(failed)?,

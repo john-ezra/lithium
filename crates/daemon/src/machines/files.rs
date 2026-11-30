@@ -1,16 +1,20 @@
-//! The three files of `machines` in the state directory, each one line of JSON:
+//! The four files of `machines` in the state directory, each one line of JSON:
 //!
 //! ```text
-//! key            {"format":"lithium-key","version":1,"private":"<64 hex digits>"}
-//! reaches.json   {"format":"lithium-reaches","version":1,"machines":[{"name":"Mac mini","addresses":["192.0.2.7:7300"],"key":"<64 hex digits>"}]}
-//! allowed.json   {"format":"lithium-allowed","version":1,"machines":[{"name":"Framework","key":"<64 hex digits>","access":"full_control"}]}
+//! key              {"format":"lithium-key","version":1,"private":"<64 hex digits>"}
+//! reaches.json     {"format":"lithium-reaches","version":1,"machines":[{"name":"Mac mini","addresses":["192.0.2.7:7300"],"key":"<64 hex digits>"}]}
+//! allowed.json     {"format":"lithium-allowed","version":1,"machines":[{"name":"Framework","key":"<64 hex digits>","access":"full_control"}]}
+//! reachable.json   {"format":"lithium-reachable","version":1,"by":"code"}
 //! ```
 //!
 //! A key is X25519's, in lowercase hexadecimal: `key` holds this machine's private key, made once, and each list the
 //! other machines' public keys. Only full control is granted yet; the level is kept so that the format need not
-//! change once others are. A file of another format or version is not read, and is left as it is.
+//! change once others are. `reachable.json` holds how other machines can reach this one, `nobody`, `code`, or
+//! `tailscale`, once the user has set it, and is not there before. A file of another format or version is not read,
+//! and is left as it is.
 
 use super::noise::{PrivateKey, PublicKey};
+use lithium_protocol::machines::ReachableBy;
 use lithium_protocol::{decode, encode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -21,6 +25,7 @@ use std::path::Path;
 pub(super) const KEY: &str = "key";
 pub(super) const REACHES: &str = "reaches.json";
 pub(super) const ALLOWED: &str = "allowed.json";
+pub(super) const REACHABLE: &str = "reachable.json";
 
 const VERSION: u32 = 1;
 
@@ -110,6 +115,22 @@ pub(super) fn read_allowed(directory: &Path) -> io::Result<Vec<Allowed>> {
 pub(super) fn write_allowed(directory: &Path, machines: Vec<Allowed>) -> io::Result<()> {
     let file = ListFile { format: "lithium-allowed".to_owned(), version: VERSION, machines };
     crate::store::replace(&directory.join(ALLOWED), &encode(&file))
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReachableFile {
+    format: String,
+    version: u32,
+    by: ReachableBy,
+}
+
+pub(super) fn read_reachable(directory: &Path) -> io::Result<Option<ReachableBy>> {
+    Ok(read::<ReachableFile>(directory, REACHABLE, "lithium-reachable")?.map(|file| file.by))
+}
+
+pub(super) fn write_reachable(directory: &Path, by: ReachableBy) -> io::Result<()> {
+    let file = ReachableFile { format: "lithium-reachable".to_owned(), version: VERSION, by };
+    crate::store::replace(&directory.join(REACHABLE), &encode(&file))
 }
 
 fn hex(bytes: &[u8; 32]) -> String {

@@ -1,11 +1,13 @@
 //! Pairing this machine with others, and linking to them, as the protocol crate's `machines` documentation
 //! describes: the codes this daemon makes, kept in memory alone, the listeners at which other machines pair with them
 //! and link to this one, the pairing this daemon makes with another's code, the pairing over Tailscale, as [`tailnet`]
-//! says, the two lists, kept in `machines` in the state directory, as [`files`] says, and the links, as [`link`] says.
+//! says, the two lists, kept in `machines` in the state directory, as [`files`] says, the links, as [`link`] says, and
+//! how other machines can reach this one, which has the daemon listen or not, as [`reachable`] says.
 
 mod files;
 mod link;
 mod noise;
+mod reachable;
 mod tailnet;
 #[cfg(test)]
 mod tests;
@@ -57,6 +59,8 @@ pub(crate) struct Machines {
     links: Mutex<Vec<(PublicKey, AbortHandle)>>,
     /// Told each time a list is written, so that a client following the list shows the machines as they are.
     changed: watch::Sender<()>,
+    /// How other machines can reach this one.
+    reachable: reachable::Setting,
 }
 
 /// What came of a client's request: an answer, or, for a link, the link made.
@@ -82,6 +86,7 @@ impl Machines {
             listening: Mutex::default(),
             links: Mutex::default(),
             changed: watch::channel(()).0,
+            reachable: reachable::Setting::default(),
         }
     }
 
@@ -112,6 +117,8 @@ impl Machines {
             MachinesRequest::PairTailnet { device, name, port, both_ways } => {
                 self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT), both_ways).await
             }
+            MachinesRequest::Reachability => Ok(self.reachability_answer()),
+            MachinesRequest::SetReachability { by } => self.set_reachability(by).await,
         };
         Answered::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
     }
@@ -206,24 +213,23 @@ impl Machines {
         Ok(key)
     }
 
-    /// Listens for other machines at `place` for as long as the future runs, trying again while it cannot be listened
-    /// at, and answers each connection, handing `serve` the connection each link carries, to serve as a client's.
-    pub(crate) async fn listen(self: Arc<Self>, place: Listen, serve: mpsc::UnboundedSender<DuplexStream>) {
-        let mut said = false;
-        let listener = loop {
-            match place.bind().await {
-                Ok(bound) => break bound,
-                Err(why) => {
-                    if !std::mem::replace(&mut said, true) {
-                        eprintln!("lithiumd: {why}");
-                    }
+    /// Listens for other machines at `place`, as `first`, the first try at it, left it, for as long as the future runs,
+    /// trying again while it cannot be listened at, and answers each connection, handing `serve` the connection each
+    /// link carries, to serve as a client's.
+    async fn listen(self: Arc<Self>, place: Listen, first: Bound, serve: mpsc::UnboundedSender<DuplexStream>) {
+        let listener = match first {
+            Ok((listener, _)) => listener,
+            Err(why) => {
+                eprintln!("lithiumd: {why}");
+                loop {
                     tokio::time::sleep(LISTEN_AGAIN_AFTER).await;
+                    if let Ok((listener, bound)) = place.bind().await {
+                        self.bound(bound);
+                        break listener;
+                    }
                 }
             }
         };
-        let (listener, bound) = listener;
-        lock(&self.listening).push(bound);
-        eprintln!("lithiumd: listening for other machines at {bound}");
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
@@ -251,7 +257,7 @@ impl Machines {
     async fn hear(&self, mut stream: TcpStream) -> io::Result<Option<(Channel, PublicKey)>> {
         match stream.read_u8().await? {
             PAIRING => self.paired(stream).await.map(|()| None),
-            TAILNET_PAIRING => self.paired_over_tailnet(stream).await.map(|()| None),
+            TAILNET_PAIRING if self.pairs_over_tailnet() => self.paired_over_tailnet(stream).await.map(|()| None),
             LINK => self.linked(stream).await,
             _ => Ok(None),
         }
@@ -387,9 +393,12 @@ impl From<SocketAddr> for Listen {
     }
 }
 
+/// A listener, and where it listens, or, for the log, why there is none yet.
+type Bound = Result<(TcpListener, SocketAddr), String>;
+
 impl Listen {
-    /// A listener at this place, and where it listens, or, for the log, why there is none yet.
-    async fn bind(self) -> Result<(TcpListener, SocketAddr), String> {
+    /// A listener at this place, as [`Bound`] says.
+    async fn bind(self) -> Bound {
         let cannot = |why: &dyn std::fmt::Display| match self {
             Self::At(address) => {
                 format!("cannot listen for other machines at {address} yet, and will try again: {why}")

@@ -200,7 +200,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 57;
+pub const PROTOCOL_VERSION: u32 = 58;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -851,6 +851,14 @@ pub enum DaemonMessage {
         request: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<String>,
+    },
+    /// How this machine can be reached, as [`machines::MachinesAnswer::Reachability`] says it, for a connection of this
+    /// machine's own that follows the list: after the [`DaemonMessage::List`] that answers it, and again whenever it
+    /// changes, as it is set or as the daemon comes to listen at another address. A connection that came over a link
+    /// from another machine is sent none.
+    Reachability {
+        by: machines::ReachableBy,
+        listening: Vec<std::net::SocketAddr>,
     },
     /// The repository of each project, as the [`ClientMessage::Repositories`] numbered `request` asked, in increasing
     /// order of the project's id.

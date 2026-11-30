@@ -5,11 +5,13 @@
 mod client;
 
 use client::{Client, SocketPath, temp_folder};
-use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, PairingCode, Reached, Side};
+use lithium_protocol::machines::{
+    MachinesAnswer, MachinesHello, MachinesRequest, PairingCode, ReachableBy, Reached, Side,
+};
 use lithium_protocol::{ItemKind, Writer, decode, encode};
 use lithiumd::REPLY;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -287,4 +289,49 @@ async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_
         let (_, linked) = Client::link(&from.0, to).await;
         assert_eq!(linked, MachinesAnswer::Done, "no link to {to}");
     }
+}
+
+/// A machine set to be reached by code only takes no pairing with no code, from a device of its own Tailscale user,
+/// and keeps nothing of it, while a pairing by code goes on; set to be reached by nobody, it stops listening at once,
+/// the link another machine holds to it ends, that machine reaches it no more, and nothing does once it is started
+/// again with the place to listen it was started with.
+#[tokio::test]
+async fn a_machine_set_to_be_reached_by_nobody_is_reached_by_none_though_started_again_to_listen() {
+    let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
+    let target_tailscale = tailscale(&target_path, "framework", Some(1), &[("mac-mini", 1, false)]);
+    let caller_tailscale = tailscale(&caller_path, "mac-mini", Some(1), &[("framework", 1, false)]);
+    whois(&target_tailscale, "mac-mini", Some(1));
+    let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let listen = address.to_string();
+    let target = Daemon::start_asking(&target_path, &listen, Some(&target_tailscale));
+    let caller = Daemon::start_asking(&caller_path, "", Some(&caller_tailscale));
+    let set = |target: &Daemon, by| target.ask(&MachinesRequest::SetReachability { by });
+    let nowhere = MachinesAnswer::Reachability { by: ReachableBy::Nobody, listening: Vec::new() };
+
+    let code_only = MachinesAnswer::Reachability { by: ReachableBy::Code, listening: vec![address] };
+    assert_eq!(set(&target, ReachableBy::Code), code_only);
+    let pair = MachinesRequest::PairTailnet {
+        device: "framework".to_owned(),
+        name: None,
+        port: Some(address.port()),
+        both_ways: false,
+    };
+    assert!(matches!(caller.ask(&pair), MachinesAnswer::Refused { .. }));
+    let nothing = MachinesAnswer::Machines { reaches: Vec::new(), allowed: Vec::new() };
+    assert_eq!((caller.ask(&MachinesRequest::List), target.ask(&MachinesRequest::List)), (nothing.clone(), nothing));
+    let (code, _) = code_for(&target, "Framework");
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
+    assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
+    let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
+
+    assert_eq!(set(&target, ReachableBy::Nobody), nowhere);
+    assert_eq!(linked.line().await, None);
+    assert!(TcpStream::connect(address).is_err());
+    let (_, answer) = Client::link(&caller_path.0, "Mac mini").await;
+    assert!(matches!(answer, MachinesAnswer::Unreachable { .. }), "{answer:?}");
+
+    target.stop();
+    let target = Daemon::start_asking(&target_path, &listen, Some(&target_tailscale));
+    assert_eq!(target.ask(&MachinesRequest::Reachability), nowhere);
+    assert!(TcpStream::connect(address).is_err());
 }

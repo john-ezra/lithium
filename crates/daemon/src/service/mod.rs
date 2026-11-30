@@ -191,7 +191,8 @@ fn given(settings: &[(&str, String)], on_tailnet: bool) -> String {
         format!(
             " LITHIUM_LISTEN=tailscale is given it since Tailscale is installed here and LITHIUM_LISTEN is not set: it \
              listens for other machines at this machine's Tailscale address, port {SHARED_PORT}. To have it listen \
-             elsewhere, install it with LITHIUM_LISTEN set, or set empty for nowhere."
+             elsewhere, install it with LITHIUM_LISTEN set; lithium pair --reachable-by sets which machines can reach \
+             it, and wins over LITHIUM_LISTEN once set."
         )
     } else if settings.iter().any(|(variable, _)| *variable == "LITHIUM_LISTEN") {
         String::new()

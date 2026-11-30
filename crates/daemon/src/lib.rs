@@ -79,9 +79,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// Serves every thread in `store` whose agent is among `agents`, and every thread clients start on them, to each
 /// client that connects to `socket`, until the future is dropped, which closes the socket. It learns where each
 /// thread's folder stands, and makes worktrees, with `git`, and opens a thread's terminal with `terminals`. Other
-/// machines pair with it, and link to it, at each place in `listen`, at which it listens for as long, a port of 0
-/// being one the system picks, and each link a machine it allows makes is served as a client is. The error is the
-/// failure to list the stored threads. Must be polled inside a multi-threaded Tokio runtime.
+/// machines pair with it, and link to it, while the user's setting of how they reach it lets them, or, until the user
+/// has set it, while `listen` names any place: at each place in `listen`, a port of 0 being one the system picks, or,
+/// where it names none, at this machine's Tailscale address. It listens no longer than the future runs, and each link
+/// a machine it allows makes is served as a client is. The error is the failure to list the stored threads. Must be
+/// polled inside a multi-threaded Tokio runtime.
 pub async fn serve(
     socket: LocalSocket,
     store: Store,
@@ -98,9 +100,7 @@ pub async fn serve(
     let mut listening = tokio::task::JoinSet::new();
     // Held here, so that waiting for a link never ends for want of a listener.
     let (linked, mut links) = tokio::sync::mpsc::unbounded_channel();
-    for place in listen {
-        listening.spawn(daemon.machines.clone().listen(place, linked.clone()));
-    }
+    listening.spawn(daemon.machines.keep_listening(listen, linked.clone()));
     let mut watching = tokio::task::JoinSet::new();
     watching.spawn(watch::run(daemon.clone()));
     watching.spawn(sync::run(daemon.clone()));
