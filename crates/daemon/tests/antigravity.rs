@@ -1069,6 +1069,23 @@ async fn a_message_sent_into_the_turn_goes_to_an_agy_that_steers_as_the_prompt_t
     }
 }
 
+/// A command reaches Antigravity as the user wrote it, though the session has been told nothing of Lithium yet and has
+/// the daemon's tools, since `agy` runs a command only where the prompt starts with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_is_sent_to_antigravity_as_the_user_wrote_it() {
+    let path = SocketPath::new();
+    let (antigravity, given) = scripted(vec![[ready(false), turn(2, "Compacted")].concat()]);
+    let bridge = Bridge::new(Agents::new().tools(), env!("CARGO_BIN_EXE_lithiumd").into(), path.0.clone()).unwrap();
+    client::start_daemon(&path, agents(&antigravity.offering(bridge)));
+
+    converse(&path.0, &["/compact".to_owned()]).await;
+
+    let given = given.lock().unwrap();
+    let prompts: Vec<_> = given[0].sent.iter().filter(|line| line["method"] == "session/prompt").collect();
+    let blocks: Vec<_> = prompts.iter().map(|prompt| &prompt["params"]["prompt"]).collect();
+    assert_eq!(blocks, [&json!([{"type": "text", "text": "/compact"}])], "{prompts:?}");
+}
+
 /// An `agy` that adds to a session's own prompt is handed Lithium's guidance as it opens the session, new and resumed,
 /// since nothing else tells the agent of Lithium.
 #[tokio::test(flavor = "multi_thread")]
