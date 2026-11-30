@@ -54,8 +54,8 @@ impl Daemon {
         self.ask(MachinesRequest::Pair { name: name.to_owned(), address, code: code.clone() }).await
     }
 
-    async fn list(&self) -> MachinesAnswer {
-        self.ask(MachinesRequest::List).await
+    async fn list(&self) -> Vec<Linked> {
+        listed(self.ask(MachinesRequest::List).await)
     }
 }
 
@@ -74,14 +74,20 @@ async fn said_of(machines: &Machines, request: MachinesRequest) -> MachinesAnswe
     }
 }
 
-fn machines(reaches: &[(&str, SocketAddr)], allowed: &[&str]) -> MachinesAnswer {
-    MachinesAnswer::Machines {
-        reaches: reaches
-            .iter()
-            .map(|(name, address)| Reached { name: (*name).to_owned(), addresses: vec![*address] })
-            .collect(),
-        allowed: allowed.iter().map(|name| (*name).to_owned()).collect(),
+fn listed(answer: MachinesAnswer) -> Vec<Linked> {
+    match answer {
+        MachinesAnswer::Machines { machines, .. } => machines,
+        other => panic!("no list: {other:?}"),
     }
+}
+
+/// Machines this one reaches, at one address each, and machines that only reach it.
+fn machines(reaches: &[(&str, SocketAddr)], allowed: &[&str]) -> Vec<Linked> {
+    let reached = reaches.iter().map(|(name, address)| Linked {
+        reaches: Some(Reached { name: (*name).to_owned(), addresses: vec![*address] }),
+        allowed: None,
+    });
+    reached.chain(allowed.iter().map(|name| Linked { reaches: None, allowed: Some((*name).to_owned()) })).collect()
 }
 
 /// A target that made a code for "Framework", listening, and a caller that paired with it as "Mac mini".
@@ -100,8 +106,8 @@ async fn a_code_pairs_two_daemons_and_each_lists_the_other_as_kept() {
     assert_eq!(target.list().await, machines(&[], &["Framework"]));
     assert_eq!(caller.list().await, machines(&[("Mac mini", address)], &[]));
     let again = |daemon: &Daemon| Machines::new(daemon.machines.directory.clone());
-    assert_eq!(said_of(&again(&target), MachinesRequest::List).await, machines(&[], &["Framework"]));
-    assert_eq!(said_of(&again(&caller), MachinesRequest::List).await, machines(&[("Mac mini", address)], &[]));
+    assert_eq!(listed(said_of(&again(&target), MachinesRequest::List).await), machines(&[], &["Framework"]));
+    assert_eq!(listed(said_of(&again(&caller), MachinesRequest::List).await), machines(&[("Mac mini", address)], &[]));
 }
 
 #[tokio::test]
@@ -133,7 +139,7 @@ async fn a_wrong_a_used_and_an_expired_code_each_pair_nothing() {
 #[tokio::test]
 async fn forgetting_a_machine_takes_it_off_its_list() {
     let (target, caller, _) = paired().await;
-    let forget = |name: &str, side| MachinesRequest::Forget { name: name.to_owned(), side };
+    let forget = |name: &str, side| MachinesRequest::Forget { name: name.to_owned(), side, both_ways: false };
 
     assert_eq!(caller.ask(forget("Mac mini", Side::Reaches)).await, MachinesAnswer::Done);
     assert_eq!(target.ask(forget("Framework", Side::Allowed)).await, MachinesAnswer::Done);

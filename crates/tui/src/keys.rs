@@ -72,7 +72,7 @@ pub enum Command {
     AddProject,
     Notify,
     Writer,
-    /// Shows the machines this one reaches and those it allows, as T3 Code's connections settings do.
+    /// Shows each machine linked with this one, and which ways, as T3 Code's settings for linked machines do.
     Machines,
     Archived,
     Schedules,

@@ -28,7 +28,9 @@ fn call(caller: Caller, _arguments: Map<String, Value>) -> Calling {
     Box::pin(async move {
         let machines = caller.daemon.machines.clone();
         let reaches = match machines.answer(MachinesRequest::List).await {
-            Answered::Said(MachinesAnswer::Machines { reaches, .. }) => reaches,
+            Answered::Said(MachinesAnswer::Machines { machines, .. }) => {
+                machines.into_iter().filter_map(|machine| machine.reaches).collect()
+            }
             Answered::Said(MachinesAnswer::Refused { reason }) => {
                 return Err(Failure { code: "orchestration_error", message: reason });
             }

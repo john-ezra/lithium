@@ -151,12 +151,10 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         // Another machine's client has no say in this machine's pairings.
                         if !linked {
                             let changes = daemon.machines.follow();
-                            if let Ok((reaches, allowed)) = daemon.machines.lists() {
-                                writer.send(&DaemonMessage::Machines { reaches, allowed }).await?;
+                            if let Ok(machines) = daemon.machines.lists() {
+                                writer.send(&DaemonMessage::Machines { machines }).await?;
                             }
                             followed.spawn(follow_machines(daemon.clone(), changes, outbox.clone()));
-                        }
-                        if !linked {
                             let changes = daemon.machines.follow_reachability();
                             let (by, listening) = daemon.machines.reachability();
                             writer.send(&DaemonMessage::Reachability { by, listening }).await?;
@@ -520,6 +518,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         tokio::spawn(async move {
                             let answer = crate::linear::answer(daemon, ask).await;
                             let _ = outbox.send(DaemonMessage::Linear { request, answer }).await;
+                        });
+                        continue;
+                    }
+                    ClientMessage::Browse { path, from, request } => {
+                        let outbox = outbox.clone();
+                        reading.spawn(async move {
+                            let listed = crate::browse::listed(path, from).await;
+                            let _ = outbox.send(DaemonMessage::Browsed { request, listed }).await;
                         });
                         continue;
                     }
@@ -928,8 +934,8 @@ async fn follow_list(
     }
 }
 
-/// Sends the machines the daemon reaches and those it allows to `outbox` at each change to either list that `changes`
-/// tells of, until the connection ends. Lists that cannot be read are not sent, and the next change sends them.
+/// Sends the machines the daemon is linked with to `outbox` at each change that `changes` tells of, until the
+/// connection ends. Lists that cannot be read are not sent, and the next change sends them.
 async fn follow_machines(
     daemon: Arc<Daemon>,
     mut changes: watch::Receiver<()>,
@@ -937,8 +943,8 @@ async fn follow_machines(
 ) -> Option<ThreadId> {
     loop {
         changes.changed().await.ok()?;
-        if let Ok((reaches, allowed)) = daemon.machines.lists()
-            && outbox.send(DaemonMessage::Machines { reaches, allowed }).await.is_err()
+        if let Ok(machines) = daemon.machines.lists()
+            && outbox.send(DaemonMessage::Machines { machines }).await.is_err()
         {
             return None;
         }

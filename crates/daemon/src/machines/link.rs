@@ -83,7 +83,8 @@ impl Machines {
             return Ok(None);
         }
         let caller = remote(&handshake)?;
-        if !files::read_allowed(&self.directory)?.iter().any(|allowed| allowed.key == caller) {
+        let awaited = lock(&self.awaited).iter().any(|(_, key)| *key == caller);
+        if !awaited && !files::read_allowed(&self.directory)?.iter().any(|allowed| allowed.key == caller) {
             return Ok(None);
         }
         write_handshake(&mut stream, &mut handshake).await?;

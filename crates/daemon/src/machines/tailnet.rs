@@ -8,36 +8,50 @@ use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remo
 use super::{Machines, PAIRED_WITHIN, files, lock, named, said};
 use crate::tailscale::{self, Owner};
 use lithium_protocol::machines::{
-    BOTH_WAYS, GRANTED, HANDSHAKE_FRAME, MachinesAnswer, ONE_WAY, REFUSED, TAILNET_PAIRING, TailnetDevice,
+    BOTH_WAYS, Entry, GRANTED, HANDSHAKE_FRAME, MachinesAnswer, ONE_WAY, ONLY_BACK, REFUSED, TAILNET_PAIRING,
+    TailnetDevice, Ways,
 };
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::Ordering;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 impl Machines {
-    /// The devices of the user's own on the tailnet, each with the machine this one reaches at its address, if any.
+    /// The devices of the user's own on the tailnet, each with the machine this one reaches at its address, if any,
+    /// and where they reach this machine, if they can.
     pub(super) async fn tailnet(&self) -> Result<MachinesAnswer, String> {
         let status = tailscale::status().await.map_err(|why| why.to_string())?;
         let reaches = files::read_reaches(&self.directory).map_err(said)?;
+        let ip = status.addresses.iter().copied().find(IpAddr::is_ipv4);
+        let reached_at = ip.zip(self.tailnet_port(&status.addresses)).map(|(ip, port)| SocketAddr::new(ip, port));
         let devices = status.devices.into_iter().filter(|device| device.owner == Owner::Own).map(|device| {
             let at = |reach: &&Reach| reach.addresses.iter().any(|address| device.addresses.contains(&address.ip()));
             let reached = reaches.iter().find(at).map(|reach| reach.name.clone());
             TailnetDevice { name: device.name, addresses: device.addresses, online: device.online, reached }
         });
-        Ok(MachinesAnswer::Tailnet { devices: devices.collect() })
+        Ok(MachinesAnswer::Tailnet { devices: devices.collect(), reached_at })
     }
 
-    /// Pairs over Tailscale with `device`, named as Tailscale names it or by one of its addresses, at `port`, keeping
-    /// it as `name`, or as Tailscale names it, to reach, and, `both_ways`, to allow, or, where this machine keeps it
-    /// already, by the name it keeps it by.
+    /// Pairs over Tailscale with `device`, named as Tailscale names it or by one of its addresses, at `port`, linking
+    /// `ways`: keeping it as `name`, or as Tailscale names it, or, where this machine keeps it already, by the name it
+    /// keeps it by, to reach if this machine is to reach it, and to allow if it is to reach this one. Where `known`
+    /// says which machine kept already the ways are for, it goes on only with that machine's key.
     pub(super) async fn pair_tailnet(
         &self,
         device: &str,
         name: Option<String>,
         port: u16,
-        both_ways: bool,
+        ways: Ways,
+        known: Option<Entry>,
     ) -> Result<MachinesAnswer, String> {
+        let known = match known {
+            None => None,
+            Some(Entry { side, name }) => match self.key_of(side, &name)? {
+                Some(key) => Some((key, name)),
+                None => return Err(format!("this machine no longer keeps {name} in that list")),
+            },
+        };
         let status = tailscale::status().await.map_err(|why| why.to_string())?;
         let found = status.devices.into_iter().find(|candidate| {
             candidate.name == device || candidate.addresses.iter().any(|address| address.to_string() == device)
@@ -58,31 +72,60 @@ impl Machines {
         if port == 0 {
             return Err("an address needs a port other than 0".to_owned());
         }
-        let back = match both_ways {
+        let back = match ways.back() {
             false => None,
             true => Some(self.tailnet_port(&status.addresses).ok_or(
-                "this machine does not listen at its IPv4 Tailscale address, so the other could not reach it back: \
-                 start its daemon with LITHIUM_LISTEN=tailscale, or pair one way, with --one-way",
+                "this machine does not listen at its IPv4 Tailscale address, so the other could not reach it: start \
+                 its daemon with LITHIUM_LISTEN=tailscale, or link the other to this machine from the other",
             )?),
         };
         let own = self.key()?;
         let address = SocketAddr::new(ip, port);
+        // The other, to be reached by, is allowed in memory before it is asked, and kept only once it has granted.
+        let mut awaited = None;
         // Whether this machine can keep the other is known once its key is, and settled before it is asked to keep this.
-        let keepable = |target: &PublicKey| {
+        let hold = |target: &PublicKey| {
+            if let Some((key, known)) = &known
+                && key != target
+            {
+                return Err(format!(
+                    "another machine answers at {address}, not the one this machine knows as {known}: forget {known}, \
+                     and link the machine at {address} afresh"
+                ));
+            }
             let reaches = files::read_reaches(&self.directory).map_err(said)?;
             let allowed = files::read_allowed(&self.directory).map_err(said)?;
-            unkept(&reaches, &allowed, &name, target, true, both_ways).map_or(Ok(()), |why| Err(why.to_owned()))
+            if let Some(why) = unkept(&reaches, &allowed, &name, target, ways.there(), ways.back()) {
+                return Err(why.to_owned());
+            }
+            if ways.back() && !allowed.iter().any(|kept| kept.key == *target) {
+                awaited = Some(self.await_machine(*target));
+            }
+            Ok(())
         };
-        let target = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, back, keepable))
+        let asked = match back {
+            None => vec![ONE_WAY],
+            Some(port) => [&[if ways.there() { BOTH_WAYS } else { ONLY_BACK }][..], &port.to_be_bytes()].concat(),
+        };
+        let target = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, &asked, hold))
             .await
             .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
-        let kept = self.keep(&name, target, Some(address), both_ways).map_err(|error| {
+        let reach = ways.there().then_some(address);
+        let kept = self.keep(&name, target, reach, ways.back()).map_err(|error| {
             format!("the other machine keeps this one, and this machine could not keep it: {error}")
         })?;
+        drop(awaited);
         let Some(name) = kept else {
             return Err("this machine came to keep another machine by that name as it paired".to_owned());
         };
         Ok(MachinesAnswer::Paired { name, address })
+    }
+
+    /// Allows the machine whose key is `key` in memory alone, until what this returns goes.
+    fn await_machine(&self, key: PublicKey) -> Awaited<'_> {
+        let number = self.awaits.fetch_add(1, Ordering::Relaxed);
+        lock(&self.awaited).push((number, key));
+        Awaited { machines: self, number, key }
     }
 
     /// The port at which this daemon listens at its IPv4 address among `addresses`, its own on the tailnet, or at
@@ -133,14 +176,14 @@ impl Machines {
         read_handshake(&mut handshake, &third)?;
         let caller = remote(&handshake)?;
         let mut transport = handshake.into_transport_mode().map_err(noise::failed)?;
-        let reach = match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await?[..] {
-            [ONE_WAY] => None,
-            [BOTH_WAYS, high, low] if u16::from_be_bytes([high, low]) != 0 => {
-                Some(SocketAddr::new(source.ip(), u16::from_be_bytes([high, low])))
+        let (reach, allow) = match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await?[..] {
+            [ONE_WAY] => (None, true),
+            [ways @ (BOTH_WAYS | ONLY_BACK), high, low] if u16::from_be_bytes([high, low]) != 0 => {
+                (Some(SocketAddr::new(source.ip(), u16::from_be_bytes([high, low]))), ways == BOTH_WAYS)
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "its request is not a pairing's")),
         };
-        let kept = self.keep(&name, caller, reach, true).unwrap_or_else(|error| {
+        let kept = self.keep(&name, caller, reach, allow).unwrap_or_else(|error| {
             eprintln!("lithiumd: cannot keep the pairing another machine made over Tailscale: {error}");
             None
         });
@@ -150,7 +193,7 @@ impl Machines {
 
     /// Keeps the machine whose key is `key`: among the machines this one reaches, at `reach`, if given, and among
     /// those it allows, if `allow`, in each list by the name it has there already, which the user may have chosen, or
-    /// else as `name`. Returns the name it reaches it by, or `name` where it does not reach it, or `None`, keeping
+    /// else as `name`. Returns the name it reaches it by, or else the name it allows it under, or `None`, keeping
     /// nothing, where [`unkept`] says it cannot keep it.
     fn keep(&self, name: &str, key: PublicKey, reach: Option<SocketAddr>, allow: bool) -> io::Result<Option<String>> {
         let _writing = lock(&self.writing);
@@ -159,23 +202,53 @@ impl Machines {
         if unkept(&reaches, &allowed, name, &key, reach.is_some(), allow).is_some() {
             return Ok(None);
         }
-        if allow && !allowed.iter().any(|allowed| allowed.key == key) {
-            allowed.push(Allowed { name: name.to_owned(), key, access: Access::FullControl });
-            files::write_allowed(&self.directory, allowed)?;
+        let mut allowed_as = None;
+        if allow {
+            allowed_as = allowed.iter().find(|allowed| allowed.key == key).map(|allowed| allowed.name.clone());
+            if allowed_as.is_none() {
+                allowed.push(Allowed { name: name.to_owned(), key, access: Access::FullControl });
+                files::write_allowed(&self.directory, allowed)?;
+            }
         }
-        let mut kept = name.to_owned();
+        let mut reached_as = None;
         if let Some(address) = reach {
             match reaches.iter_mut().find(|reach| reach.key == key) {
                 Some(reach) => {
                     reach.addresses = vec![address];
-                    kept.clone_from(&reach.name);
+                    reached_as = Some(reach.name.clone());
                 }
-                None => reaches.push(Reach { name: kept.clone(), addresses: vec![address], key }),
+                None => reaches.push(Reach { name: name.to_owned(), addresses: vec![address], key }),
             }
             files::write_reaches(&self.directory, reaches)?;
         }
         self.changed.send_replace(());
-        Ok(Some(kept))
+        let kept = if reach.is_some() { reached_as } else { allowed_as };
+        Ok(Some(kept.unwrap_or_else(|| name.to_owned())))
+    }
+}
+
+/// A machine this one allows in memory alone, while the pairing that asks it to reach this one waits on its answer, so
+/// that its daemon, which may come to reach this one as soon as it keeps it, is never refused, and so that nothing of a
+/// pairing that does not end granted is kept, nor told to a client, even where the daemon stops meanwhile. Once it
+/// goes, every link that machine holds to this one ends, unless this one allows it by then, or awaits it for another
+/// pairing.
+struct Awaited<'a> {
+    machines: &'a Machines,
+    number: u64,
+    key: PublicKey,
+}
+
+impl Drop for Awaited<'_> {
+    fn drop(&mut self) {
+        let still = {
+            let mut awaited = lock(&self.machines.awaited);
+            awaited.retain(|(number, _)| *number != self.number);
+            awaited.iter().any(|(_, key)| *key == self.key)
+        };
+        let allowed = files::read_allowed(&self.machines.directory).unwrap_or_default();
+        if !still && !allowed.iter().any(|allowed| allowed.key == self.key) {
+            self.machines.end_links(self.key);
+        }
     }
 }
 
@@ -207,14 +280,14 @@ fn unkept(
     }
 }
 
-/// Pairs over Tailscale with the daemon at `address`, as the machine whose key is `own`, asking it to reach this one
-/// back at `back`, its port, if given, and returns the far machine's key once it keeps this one. The far machine is
-/// asked to keep this one only once `keepable` says this one can keep it.
+/// Pairs over Tailscale with the daemon at `address`, as the machine whose key is `own`, asking it `asked`, the
+/// pairing's one transport message, and returns the far machine's key once it keeps this one. The far machine is
+/// asked to keep this one only once `hold`, given its key, has done what this one does first, as allowing it.
 async fn call(
     address: SocketAddr,
     own: &PrivateKey,
-    back: Option<u16>,
-    keepable: impl FnOnce(&PublicKey) -> Result<(), String>,
+    asked: &[u8],
+    hold: impl FnOnce(&PublicKey) -> Result<(), String>,
 ) -> Result<PublicKey, String> {
     let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
     let mut stream = TcpStream::connect(address).await.map_err(|error| format!("cannot reach {address}: {error}"))?;
@@ -236,15 +309,21 @@ async fn call(
     if target == own.public() {
         return Err(format!("the daemon at {address} is this machine's own"));
     }
-    keepable(&target)?;
+    hold(&target)?;
     write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
     let mut transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
-    let asked = match back {
-        None => vec![ONE_WAY],
-        Some(port) => [&[BOTH_WAYS][..], &port.to_be_bytes()].concat(),
+    noise::write_transport(&mut stream, &mut transport, asked).await.map_err(failed)?;
+    let answer = match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await {
+        // A daemon that cannot read what it was asked closes the connection unanswered.
+        Err(error) if asked[0] == ONLY_BACK && error.kind() == io::ErrorKind::UnexpectedEof => {
+            return Err(format!(
+                "the daemon at {address} did not take a request to reach this machine: it may be of an older Lithium, \
+                 which cannot be asked that. Update Lithium there, or link it to this machine from it"
+            ));
+        }
+        answer => answer.map_err(failed)?,
     };
-    noise::write_transport(&mut stream, &mut transport, &asked).await.map_err(failed)?;
-    match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.map_err(failed)?[..] {
+    match answer[..] {
         [GRANTED] => Ok(target),
         [REFUSED] => Err(format!(
             "the daemon at {address} refused the pairing: it keeps another machine by the name its Tailscale gives \
