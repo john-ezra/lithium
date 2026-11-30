@@ -8,7 +8,7 @@
 //! not yet given the change; the exchanges, as [`exchange`] says; the links, as [`link`] says, with whether one stands
 //! now between each member and this machine; the switching of a member off, which leaves this daemon no link to it;
 //! and how other machines can reach this one, which has the daemon listen or not, and from which this machine's own
-//! entry takes where the group dials it, as [`reachable`] says.
+//! entry takes where it listens, as [`reachable`] says.
 
 mod exchange;
 mod files;
@@ -341,7 +341,7 @@ impl Machines {
             .members()
             .map(|(entry, local)| Member {
                 name: local.name.clone(),
-                addresses: entry.addresses.clone(),
+                addresses: entry.dialed_at(),
                 off: local.off,
                 agent_link: local.agent_link,
                 connected: self.standing(&entry.key),
@@ -350,7 +350,7 @@ impl Machines {
             .collect();
         let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
         let here = own.and_then(|own| roster.of(&own)).filter(|kept| !kept.entry.removed);
-        let dialed_at = here.map_or_else(Vec::new, |kept| kept.entry.addresses.clone());
+        let dialed_at = here.map_or_else(Vec::new, |kept| kept.entry.dialed_at());
         Ok(MachinesAnswer::Machines { members, dialed_at, codes: self.unused() })
     }
 
@@ -358,7 +358,7 @@ impl Machines {
     fn forget(&self, name: &str) -> Result<MachinesAnswer, String> {
         let (key, told_at) = self.change(|roster| {
             let (entry, local) = roster.member(name).ok_or(NOT_A_MEMBER)?;
-            let (key, told_at) = (entry.key, if local.off { Vec::new() } else { entry.addresses.clone() });
+            let (key, told_at) = (entry.key, if local.off { Vec::new() } else { entry.dialed_at() });
             roster.remove(key);
             Ok((key, told_at))
         })?;

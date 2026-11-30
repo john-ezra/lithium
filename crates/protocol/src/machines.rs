@@ -74,7 +74,7 @@
 //! seconds after it accepted the connection. A caller that finds the target's key is its own closes the connection
 //! before its last message. Once the handshake ends, the target sends one transport message, [`GRANTED`] once it
 //! keeps the caller as a member, or [`REFUSED`], and closes the connection. The caller then keeps the target as a
-//! member, at the address it dialed.
+//! member, found at the address it dialed.
 //!
 //! A pairing over Tailscale is `Noise_XX_25519_ChaChaPoly_BLAKE2s`, every handshake payload empty, and proves nothing
 //! of itself: Tailscale on each machine is the proof. The caller dials an address its own Tailscale gives a device
@@ -84,12 +84,14 @@
 //! port, and goes on only for such a device of its own user that holds that source address; for any other, or where
 //! its Tailscale cannot say, it closes the connection having sent nothing, and so does one whose handshake has not
 //! ended five seconds after it accepted the connection. A caller that finds the target's key is its own closes the
-//! connection before its last message. Once the handshake ends, the caller sends one transport message, [`JOIN`], or,
-//! of an earlier Lithium, one of [`JOIN_AT`]. The target keeps the caller as a member, under the name its own
-//! Tailscale gives the caller's device, or by the name it has already, with no address, or, for [`JOIN_AT`], at the
-//! address the connection comes from and the port that follows; and answers with one transport message, [`GRANTED`]
-//! once it keeps it, or [`REFUSED`] where it could not, and closes the connection. The caller then keeps the target as
-//! a member, at the address it dialed.
+//! connection before its last message. Once the handshake ends, the caller sends one transport message: [`JOIN_AT`]
+//! followed by a two-byte big-endian port, where its daemon listens at that port at its IPv4 address on the tailnet,
+//! the one the connection comes from, or at every address, and [`JOIN`] alone where it listens at neither; a caller of
+//! an earlier Lithium may send [`ONLY_BACK`] in place of [`JOIN_AT`]. The target keeps the caller as a member, under
+//! the name its own Tailscale gives the caller's device, or by the name it has already, found, for [`JOIN_AT`] and
+//! [`ONLY_BACK`], at the address the connection comes from and the port that follows; and answers with one transport
+//! message, [`GRANTED`] once it keeps it, or [`REFUSED`] where it could not, and closes the connection. The caller then
+//! keeps the target as a member, found at the address it dialed.
 //!
 //! A link is `Noise_IK_25519_ChaChaPoly_BLAKE2s`, every handshake payload empty: the caller knows the target's key
 //! from the group, and sends its own in the first message, so that the target learns which of its members is calling,
@@ -116,27 +118,38 @@
 //!
 //! Each daemon keeps a roster of the group: an entry for each machine it has known as a member, itself among them, by
 //! key, which every member holds alike once they have exchanged. An entry is
-//! `{"key":"<64 hex digits>","name":"Mac mini","addresses":["192.0.2.7:7300"],"version":3}`, with `"removed":true` once
-//! the machine is removed: its key, the name the daemon that wrote the entry knows it by, the addresses it can be dialed
-//! at, none where it cannot, and a version. A daemon that changes an entry writes it with a version one above the one it
-//! holds for that key, which is above every version it has seen for it. Of two entries for one key the greater stands:
-//! the one of the higher version, and between two of one version, a removed one, then the one whose addresses are the
-//! greater, compared in order as lists, an empty list the least, then the one whose name is, by its bytes, so that every
-//! member settles on the same entry whatever order it heard them in. A removed machine's entry is kept, with no
-//! address, so that a member that had not heard brings nothing back, and a machine removed comes back only by an entry
-//! newer still, which pairing with it anew writes.
+//! `{"key":"<64 hex digits>","name":"Mac mini","joining":1764540000,"found":{"at":["192.0.2.7:7300"],"stamp":1764540000},"listens":{"at":["100.64.0.3:7300"],"stamp":1764540100}}`,
+//! with `"removed":true` once the machine is removed. It is three parts, each written by its own writers, so that none
+//! takes away what another wrote:
 //!
-//! A machine writes its own entry's addresses: those its daemon listens at for other machines, where it listens at
-//! particular addresses, and none while nobody can reach it; while it listens only at every address of the machine,
-//! where the group dials it is left as it stands. A member that pairs with a machine writes the address it dialed it
-//! at, which corrects the one the group holds.
+//! - Its membership: the name the daemon that last paired with it knows it by, the stamp of that pairing, its joining,
+//!   and whether it was removed since. Every pairing, by code or over Tailscale, on either side, writes a new joining,
+//!   and a removal marks the joining it removes, keeping its stamp.
+//! - Where members found it, `found`: the address a member that paired with it dialed it at, or, over Tailscale, the
+//!   one its connection came from with the port it gave, written by that pairing; a pairing that learns no address of
+//!   it, as the target of one by code, leaves this part as it stands. Pairing again with a member is how its address is
+//!   corrected.
+//! - Where it listens, `listens`: written by the machine alone, the addresses its daemon listens at for other
+//!   machines, an unspecified one such as `0.0.0.0:7300` where it listens at every address, none while nobody can
+//!   reach it, and left as it stands while it is set to be reached and listens nowhere yet.
 //!
-//! The one request yet is `{"type":"roster","members":[<entry>,...]}`, the caller's roster whole. The target takes the
-//! greater of each entry and its own, answers `{"type":"roster","members":[<entry>,...]}` with its roster as it then
-//! stands, and the caller takes the greater of each of those. A target that holds the caller as removed takes nothing
-//! from it, and answers with the caller's own entry alone, from which the caller learns that it was removed. A daemon
-//! that learns it was removed, either way, ends every link to and from the others and keeps a group of itself alone,
-//! with no entry, so that only a pairing makes it a member again.
+//! A part is written with a stamp: the time, in seconds since the Unix epoch, or one above the stamp held for that
+//! part where that is greater. A daemon takes each part of an entry another sends where it is the greater: a
+//! membership by its joining, then a removal, then the name, by its bytes; each part of addresses by its stamp, then by
+//! the addresses, compared in order as lists, an empty list the least. So every member settles on the same entry
+//! whatever order it heard of its parts in, a removal stands over its joining whatever the machine has since written
+//! of where it listens, and only a pairing anew makes a machine removed a member again. A removed machine's entry is
+//! kept, so that a member that had not heard brings nothing back. The group dials a machine where members found it,
+//! then at the particular addresses it listens at, and nowhere while it says it listens nowhere.
+//!
+//! The one request yet is `{"type":"roster","members":[<entry>,...]}`, the caller's roster whole, or, sent to a machine
+//! the caller holds as removed, as the daemon that removed it tells it once, that machine's own entry alone. The target
+//! takes each part of each entry as above, answers `{"type":"roster","members":[<entry>,...]}` with its roster as it
+//! then stands, and the caller takes each part of each of those. A target that holds the caller as removed takes
+//! nothing from it, and answers with the caller's own entry alone. So a machine removed is told of its removal and of
+//! no other machine, from which it learns that it was removed. A daemon that learns it was removed, either way, ends
+//! every link to and from the others and keeps a group of itself alone, with no entry, so that only a pairing makes it
+//! a member again.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -385,13 +398,18 @@ pub const TAILNET_PAIRING: u8 = 0x13;
 /// The first byte of a connection between two members of a group: format version 1, kind 4.
 pub const GROUP: u8 = 0x14;
 
-/// What a caller pairing over Tailscale sends once the handshake ends: that the two are to be one group.
+/// What a caller pairing over Tailscale sends once the handshake ends where it listens nowhere it could be dialed back
+/// at: that the two are to be one group.
 pub const JOIN: u8 = 0;
 
-/// What a caller pairing over Tailscale of an earlier Lithium may send in place of [`JOIN`], each followed by the port
-/// at which it listens at the address the connection comes from: once to be reached both ways, and once to be reached
-/// alone, as it asked then. A target takes either as [`JOIN`] with that address.
-pub const JOIN_AT: [u8; 2] = [1, 2];
+/// What a caller pairing over Tailscale sends in place of [`JOIN`] where it listens at the address the connection
+/// comes from, or at every address, followed by that port: that the two are to be one group, and where the caller was
+/// found. A daemon of an earlier Lithium takes it as a pairing both ways, reaching the caller there.
+pub const JOIN_AT: u8 = 1;
+
+/// What a caller pairing over Tailscale of an earlier Lithium may send in place of [`JOIN_AT`], to be reached alone,
+/// which a target takes as [`JOIN_AT`].
+pub const ONLY_BACK: u8 = 2;
 
 /// The port at which every install listens at its Tailscale address unless told another, and which pairing over
 /// Tailscale dials unless given another.

@@ -6,10 +6,10 @@
 
 use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
 use super::roster::{Naming, TAKEN};
-use super::{Machines, PAIRED_WITHIN, named};
+use super::{Machines, PAIRED_WITHIN, lock, named};
 use crate::tailscale::{self, Owner};
 use lithium_protocol::machines::{
-    GRANTED, HANDSHAKE_FRAME, JOIN, JOIN_AT, MachinesAnswer, REFUSED, TAILNET_PAIRING, TailnetDevice,
+    GRANTED, HANDSHAKE_FRAME, JOIN, JOIN_AT, MachinesAnswer, ONLY_BACK, REFUSED, TAILNET_PAIRING, TailnetDevice,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -23,7 +23,7 @@ impl Machines {
         let roster = self.roster()?;
         let devices = status.devices.into_iter().filter(|device| device.owner == Owner::Own).map(|device| {
             let at = |(entry, _): &(&super::roster::Entry, &super::roster::Local)| {
-                entry.addresses.iter().any(|address| device.addresses.contains(&address.ip()))
+                entry.dialed_at().iter().any(|address| device.addresses.contains(&address.ip()))
             };
             let member = roster.members().find(at).map(|(_, local)| local.name.clone());
             TailnetDevice { name: device.name, addresses: device.addresses, online: device.online, member }
@@ -41,6 +41,12 @@ impl Machines {
         port: u16,
     ) -> Result<MachinesAnswer, String> {
         let status = tailscale::status().await.map_err(|why| why.to_string())?;
+        // Where the other dials this machine back: at the address the connection comes from, its IPv4 one on the
+        // tailnet, where the daemon listens there or at every address.
+        let back = lock(&self.listening)
+            .iter()
+            .find(|bound| bound.ip().is_unspecified() || bound.is_ipv4() && status.addresses.contains(&bound.ip()))
+            .map(SocketAddr::port);
         let found = status.devices.into_iter().find(|candidate| {
             candidate.name == device || candidate.addresses.iter().any(|address| address.to_string() == device)
         });
@@ -72,7 +78,7 @@ impl Machines {
             Naming::Typed(typed) if self.roster()?.taken(typed, target) => Err(TAKEN.to_owned()),
             _ => Ok(()),
         };
-        let target = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, hold))
+        let target = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, back, hold))
             .await
             .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
         let name = self.change(|roster| {
@@ -126,7 +132,7 @@ impl Machines {
         let mut transport = handshake.into_transport_mode().map_err(noise::failed)?;
         let address = match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await?[..] {
             [JOIN] => None,
-            [asked, high, low] if JOIN_AT.contains(&asked) && u16::from_be_bytes([high, low]) != 0 => {
+            [JOIN_AT | ONLY_BACK, high, low] if u16::from_be_bytes([high, low]) != 0 => {
                 Some(SocketAddr::new(source.ip(), u16::from_be_bytes([high, low])))
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "its request is not a pairing's")),
@@ -140,12 +146,14 @@ impl Machines {
     }
 }
 
-/// Pairs over Tailscale with the daemon at `address`, as the machine whose key is `own`, and returns the far machine's
-/// key once it keeps this one as a member. The far machine is asked to keep this one only once `hold`, given its key,
-/// has found nothing here to refuse it for.
+/// Pairs over Tailscale with the daemon at `address`, as the machine whose key is `own`, saying that it listens at
+/// `back`, if given, at the address the connection comes from, and returns the far machine's key once it keeps this
+/// one as a member. The far machine is asked to keep this one only once `hold`, given its key, has found nothing here
+/// to refuse it for.
 async fn call(
     address: SocketAddr,
     own: &PrivateKey,
+    back: Option<u16>,
     hold: impl FnOnce(&PublicKey) -> Result<(), String>,
 ) -> Result<PublicKey, String> {
     let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
@@ -171,7 +179,11 @@ async fn call(
     hold(&target)?;
     write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
     let mut transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
-    noise::write_transport(&mut stream, &mut transport, &[JOIN]).await.map_err(failed)?;
+    let asked = match back {
+        Some(port) => [&[JOIN_AT][..], &port.to_be_bytes()].concat(),
+        None => vec![JOIN],
+    };
+    noise::write_transport(&mut stream, &mut transport, &asked).await.map_err(failed)?;
     match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.map_err(failed)?[..] {
         [GRANTED] => Ok(target),
         [REFUSED] => Err(format!(

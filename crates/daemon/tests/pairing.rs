@@ -341,15 +341,17 @@ fn listening(daemon: &Daemon) -> SocketAddr {
 /// A machine pairs with another with no code only on the word of the other's own Tailscale that the connection comes
 /// from a device of its own user: from another user's, or where Tailscale names no user, the pairing is refused and
 /// neither machine keeps anything; from its own user's, the two are one group, each knowing the other by the name its
-/// own Tailscale gives it and dialing it where it listens, and each links to the other.
+/// own Tailscale gives it and dialing it where it was found, the caller, which listens at every address, at the address
+/// its connection came from, and each links to the other.
 #[tokio::test]
 async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_ones_own_makes_one_group() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
     let target_tailscale = tailscale(&target_path, "framework", Some(1), &[("mac-mini", 1, false)]);
     let caller_tailscale = tailscale(&caller_path, "mac-mini", Some(1), &[("framework", 1, false)]);
     let target = Daemon::start_asking(&target_path, "127.0.0.1:0", Some(&target_tailscale));
-    let caller = Daemon::start_asking(&caller_path, "127.0.0.1:0", Some(&caller_tailscale));
-    let (target_at, caller_at) = (listening(&target), listening(&caller));
+    let caller = Daemon::start_asking(&caller_path, "0.0.0.0:0", Some(&caller_tailscale));
+    let target_at = listening(&target);
+    let caller_at = SocketAddr::from(([127, 0, 0, 1], listening(&caller).port()));
     let pair =
         MachinesRequest::PairTailnet { device: "framework".to_owned(), name: None, port: Some(target_at.port()) };
 

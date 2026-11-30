@@ -1,39 +1,92 @@
 //! The roster of the group, as the protocol crate's `machines` documentation describes it: an entry for each machine
 //! this daemon has known as a member, itself among them, which every member holds alike once they have exchanged, and,
-//! beside each entry of a member but this machine, what this daemon alone holds of it. An entry is changed only as
-//! [`Roster::write`] does, with a version above every one this daemon has seen for its key, and entries from another
-//! member are taken only as [`Roster::merge`] does, by the one rule [`Entry::outranks`] states, so that members that
-//! heard the same entries in any order hold the same roster.
+//! beside each entry of a member but this machine, what this daemon alone holds of it. An entry is three parts, each
+//! with writers of its own, so that no writer takes away what another wrote: its membership, which a pairing and a
+//! removal write; where members found it, which a pairing that learns where it is writes; and where it listens, which
+//! the machine alone writes. Each part is written with a stamp, as [`stamp`] gives it, and entries from another member
+//! are taken only as [`Roster::merge`] does, each part where it is the greater, so that members that heard the same
+//! entries in any order hold the same roster.
 //!
 //! What is this daemon's own goes with the entry of a member, never with a removed machine's: a machine removed
 //! loses its name here, its switch, and its agent link, and comes back, if it does, as a member newly learned of.
 
 use super::noise::PublicKey;
+use super::since_epoch;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::time::SystemTime;
 
 /// One machine's entry in the roster, as every member holds it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Entry {
     pub key: PublicKey,
-    /// The name the daemon that wrote the entry knows the machine by, which a daemon that learns of it from the entry
+    /// The name the daemon that last paired with it knows it by, which a daemon that learns of it from the entry
     /// takes.
     pub name: String,
-    /// Where the group dials it, none where it cannot.
-    #[serde(default)]
-    pub addresses: Vec<SocketAddr>,
+    /// The stamp of the pairing that last made it a member, which a removal keeps.
+    pub joining: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
-    pub version: u64,
+    /// Where members found it, as the last pairing that learned where it is wrote.
+    #[serde(default)]
+    pub found: Addresses,
+    /// Where it says it listens, every address of the machine among them where it listens there.
+    #[serde(default)]
+    pub listens: Addresses,
+}
+
+/// Addresses one part of an entry holds, with the stamp they were written with: none, of stamp 0, until they are.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Addresses {
+    pub at: Vec<SocketAddr>,
+    pub stamp: u64,
+}
+
+impl Addresses {
+    /// `at`, written over `held`.
+    fn written(at: Vec<SocketAddr>, held: &Self) -> Self {
+        Self { at, stamp: stamp(held.stamp) }
+    }
+
+    /// Takes `theirs` where it is the greater: by stamp, then by the addresses, compared in order as lists.
+    fn take(&mut self, theirs: Self) {
+        if (theirs.stamp, &theirs.at) > (self.stamp, &self.at) {
+            *self = theirs;
+        }
+    }
 }
 
 impl Entry {
-    /// Whether this entry stands over `other`, an entry for the same key: by version, then a removal, then the
-    /// addresses, then the name.
-    fn outranks(&self, other: &Self) -> bool {
-        let rank = |entry: &Self| (entry.version, entry.removed, entry.addresses.clone(), entry.name.clone());
-        rank(self) > rank(other)
+    /// Where the group dials the machine, in order: where members found it, then the particular addresses it listens
+    /// at; or nowhere, where it says it listens nowhere, as it does while nobody can reach it, which leaves no address
+    /// it was found at that would answer.
+    pub fn dialed_at(&self) -> Vec<SocketAddr> {
+        let Addresses { at: listens, stamp } = &self.listens;
+        if *stamp > 0 && listens.is_empty() {
+            return Vec::new();
+        }
+        let particular = listens.iter().filter(|address| !address.ip().is_unspecified());
+        let mut dialed = self.found.at.clone();
+        dialed.extend(particular.filter(|address| !self.found.at.contains(address)));
+        dialed
     }
+
+    /// Takes each part of `theirs`, an entry for the same key, where it is the greater: the membership by its joining,
+    /// then a removal, then the name, and each part of addresses as [`Addresses::take`] does.
+    fn take(&mut self, theirs: Self) {
+        if (theirs.joining, theirs.removed, &theirs.name) > (self.joining, self.removed, &self.name) {
+            (self.joining, self.removed, self.name) = (theirs.joining, theirs.removed, theirs.name);
+        }
+        self.found.take(theirs.found);
+        self.listens.take(theirs.listens);
+    }
+}
+
+/// The stamp a part of an entry is written with over one of stamp `held`: the time now, in seconds since the Unix
+/// epoch, or one above `held` where that is greater, so that what a daemon writes stands over all it has heard of,
+/// and a pairing made now over one made before, wherever that was heard of.
+fn stamp(held: u64) -> u64 {
+    since_epoch(SystemTime::now()).max(held + 1)
 }
 
 /// What this daemon alone holds of a member.
@@ -98,6 +151,15 @@ impl Roster {
         self.0.iter().map(|kept| kept.entry.clone()).collect()
     }
 
+    /// What this daemon tells the machine whose key is `key` of the group: its own entry alone where this daemon holds
+    /// it as removed, and otherwise every entry.
+    pub fn told_to(&self, key: &PublicKey) -> Vec<Entry> {
+        match self.of(key) {
+            Some(kept) if kept.entry.removed => vec![kept.entry.clone()],
+            _ => self.entries(),
+        }
+    }
+
     /// Whether this roster holds `entries` exactly, whatever their order.
     pub fn holds_exactly(&self, entries: &[Entry]) -> bool {
         self.0.len() == entries.len() && self.0.iter().all(|kept| entries.contains(&kept.entry))
@@ -154,58 +216,60 @@ impl Roster {
         (2..).map(|number| format!("{wanted} {number}")).find(|name| free(name)).expect("some number names none")
     }
 
-    /// Writes the entry of `key`, changed by `change`, with a version one above the one held for it, or of 1 for a key
-    /// not known, which then starts with no name, no address, and not removed.
-    pub fn write(&mut self, key: PublicKey, change: impl FnOnce(&mut Entry)) {
+    /// The entry of `key`, to change, which for a key not known starts with no name, and every part of stamp 0.
+    fn entry_mut(&mut self, key: PublicKey) -> &mut Entry {
         let at = match self.0.iter().position(|kept| kept.entry.key == key) {
             Some(at) => at,
             None => {
-                let entry = Entry { key, name: String::new(), addresses: Vec::new(), removed: false, version: 0 };
+                let (found, listens) = (Addresses::default(), Addresses::default());
+                let entry = Entry { key, name: String::new(), joining: 0, removed: false, found, listens };
                 self.0.push(Kept { entry, here: None });
                 self.0.len() - 1
             }
         };
-        let entry = &mut self.0[at].entry;
-        let version = entry.version + 1;
-        change(entry);
-        entry.version = version;
+        &mut self.0[at].entry
     }
 
-    /// Makes the machine whose key is `key`, which this one has just paired with, a member, dialed at `address`, where
-    /// it is given, and named as `naming` says, and returns its name here. A member already keeps its name, and takes
-    /// `address` where it is given. A name typed that another member has is refused, changing nothing.
+    /// Makes the machine whose key is `key`, which this one has just paired with, a member by a new joining, found at
+    /// `address`, where it is given, and named as `naming` says, and returns its name here. A member already keeps its
+    /// name. A name typed that another member has is refused, changing nothing.
     pub fn join(
         &mut self,
         key: PublicKey,
         naming: Naming,
         address: Option<SocketAddr>,
     ) -> Result<String, &'static str> {
-        if let Some(Kept { entry, here: Some(local) }) = self.of(&key) {
-            let name = local.name.clone();
-            if let Some(address) = address
-                && entry.addresses != [address]
-            {
-                self.write(key, |entry| entry.addresses = vec![address]);
-            }
-            return Ok(name);
-        }
-        let name = match naming {
-            Naming::Typed(name) if self.taken(&name, &key) => return Err(TAKEN),
-            Naming::Typed(name) => name,
-            Naming::Found(name) => self.named_after(&name),
+        let local = match self.of(&key).and_then(|kept| kept.here.clone()) {
+            Some(local) => local,
+            None => Local::new(match naming {
+                Naming::Typed(name) if self.taken(&name, &key) => return Err(TAKEN),
+                Naming::Typed(name) => name,
+                Naming::Found(name) => self.named_after(&name),
+            }),
         };
-        self.write(key, |entry| {
-            (entry.name, entry.addresses, entry.removed) = (name.clone(), address.into_iter().collect(), false);
-        });
-        self.set_local(key, Some(Local::new(name.clone())));
+        let name = local.name.clone();
+        let entry = self.entry_mut(key);
+        (entry.name, entry.joining, entry.removed) = (name.clone(), stamp(entry.joining), false);
+        if let Some(address) = address {
+            entry.found = Addresses::written(vec![address], &entry.found);
+        }
+        self.set_local(key, Some(local));
         Ok(name)
     }
 
-    /// Removes the machine whose key is `key` from the group: its entry removed, with no address, and nothing of it
-    /// held here.
+    /// Removes the machine whose key is `key` from the group: its joining removed, and nothing of it held here.
     pub fn remove(&mut self, key: PublicKey) {
-        self.write(key, |entry| (entry.removed, entry.addresses) = (true, Vec::new()));
+        self.entry_mut(key).removed = true;
         self.set_local(key, None);
+    }
+
+    /// Has the entry of this machine, whose key is `own`, say that it listens at `addresses`, where it has an entry,
+    /// not removed, that says otherwise.
+    pub fn listens_at(&mut self, own: PublicKey, addresses: Vec<SocketAddr>) {
+        if self.of(&own).is_some_and(|kept| !kept.entry.removed && kept.entry.listens.at != addresses) {
+            let entry = self.entry_mut(own);
+            entry.listens = Addresses::written(addresses, &entry.listens);
+        }
     }
 
     fn set_local(&mut self, key: PublicKey, local: Option<Local>) {
@@ -214,16 +278,15 @@ impl Roster {
         }
     }
 
-    /// Takes `theirs`, another member's entries, each where it outranks the one held for its key or none is held, this
-    /// machine being the one whose key is `own`: a machine that comes to be a member is named as one found is, and one
-    /// removed has nothing of it held here. Where this machine's own entry comes to be removed, it lets go of every
-    /// entry, keeping a group of itself alone, and says so.
+    /// Takes `theirs`, another member's entries, each part of each where it is the greater or no entry is held for its
+    /// key, this machine being the one whose key is `own`: a machine that comes to be a member is named as one found
+    /// is, and one removed has nothing of it held here. Where this machine's own entry comes to be removed, it lets go
+    /// of every entry, keeping a group of itself alone, and says so.
     pub fn merge(&mut self, theirs: Vec<Entry>, own: &PublicKey) -> Removed {
         for entry in theirs {
             let key = entry.key;
             match self.0.iter_mut().find(|kept| kept.entry.key == key) {
-                Some(kept) if entry.outranks(&kept.entry) => kept.entry = entry,
-                Some(_) => continue,
+                Some(kept) => kept.entry.take(entry),
                 None => self.0.push(Kept { entry, here: None }),
             }
             let kept = self.of(&key).expect("just held");
@@ -243,10 +306,12 @@ impl Roster {
     }
 
     /// Takes a machine an earlier Lithium kept, as [`super::files`] reads it, under its name there, or numbered where
-    /// a machine taken before has that name.
+    /// a machine taken before has that name, found at `addresses`, its joining and where it was found of stamp 1,
+    /// below every pairing's.
     pub fn keep_before(&mut self, key: PublicKey, addresses: Vec<SocketAddr>, local: Local) {
         let name = self.named_after(&local.name);
-        let entry = Entry { key, name: name.clone(), addresses, removed: false, version: 1 };
+        let (found, listens) = (Addresses { at: addresses, stamp: 1 }, Addresses::default());
+        let entry = Entry { key, name: name.clone(), joining: 1, removed: false, found, listens };
         self.0.push(Kept { entry, here: Some(Local { name, ..local }) });
     }
 }
@@ -261,6 +326,7 @@ pub(super) enum Removed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn key(byte: u8) -> PublicKey {
         PublicKey([byte; 32])
@@ -270,47 +336,50 @@ mod tests {
         SocketAddr::from(([192, 0, 2, 7], port))
     }
 
-    /// The names each member is known by here, and where each is dialed, in the order learned.
-    fn shown(roster: &Roster) -> Vec<(String, Vec<SocketAddr>)> {
-        roster.members().map(|(entry, local)| (local.name.clone(), entry.addresses.clone())).collect()
+    /// The members `roster` lists, each by the byte its test key repeats, in no order.
+    fn members(roster: &Roster) -> BTreeSet<u8> {
+        roster.member_keys().iter().map(|key| key.0[0]).collect()
     }
 
-    /// A machine removed on one member does not come back from a member that had not heard, whichever exchanges
-    /// first, and members that heard of the same changes in different orders end with the same roster, each keeping
-    /// the names it gave.
+    /// One exchange: the target takes what the caller tells it, and the caller what the target then tells it.
+    fn exchange((caller, caller_key): (&mut Roster, PublicKey), (target, target_key): (&mut Roster, PublicKey)) {
+        target.merge(caller.told_to(&target_key), &target_key);
+        caller.merge(target.told_to(&caller_key), &caller_key);
+    }
+
+    /// A machine removed on one member stays removed on every member, and lets go of the group, whatever it wrote of
+    /// itself while it was cut off, whichever members exchange first, and though a member that had not heard took
+    /// what it wrote; and every other member ends with the same members, one added meanwhile among them.
     #[test]
-    fn a_removed_machine_stays_removed_and_rosters_heard_in_any_order_end_the_same() {
+    fn a_removed_machine_stays_removed_whatever_it_wrote_meanwhile_and_whichever_members_exchange_first() {
         let (a, b, c, d) = (key(1), key(2), key(3), key(4));
-        let mut on_a = Roster::default();
-        on_a.join(b, Naming::Typed("Mac mini".to_owned()), Some(at(1))).unwrap();
-        on_a.join(c, Naming::Found("hs420".to_owned()), Some(at(2))).unwrap();
-        let mut on_b = Roster::default();
-        on_b.join(a, Naming::Typed("Framework".to_owned()), Some(at(3))).unwrap();
-        assert_eq!(on_b.merge(on_a.entries(), &b), Removed::NotHere);
-        let mut on_c = Roster::default();
-        assert_eq!(on_c.merge(on_b.entries(), &c), Removed::NotHere);
-        // A removes C, and B, which has not heard, corrects where C is dialed and adds D meanwhile.
-        on_a.remove(c);
-        on_b.write(c, |entry| entry.addresses = vec![at(9)]);
-        on_b.join(d, Naming::Found("Mac mini".to_owned()), Some(at(4))).unwrap();
+        let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for order in orders {
+            let (mut on_a, mut on_b, mut on_c) = (Roster::default(), Roster::default(), Roster::default());
+            on_a.join(b, Naming::Typed("B".to_owned()), Some(at(2))).unwrap();
+            on_b.join(a, Naming::Found("A".to_owned()), None).unwrap();
+            exchange((&mut on_a, a), (&mut on_b, b));
+            on_a.join(c, Naming::Typed("C".to_owned()), Some(at(3))).unwrap();
+            on_c.join(a, Naming::Found("A".to_owned()), None).unwrap();
+            exchange((&mut on_a, a), (&mut on_c, c));
+            exchange((&mut on_a, a), (&mut on_b, b));
+            let before = [members(&on_a), members(&on_b), members(&on_c)];
 
-        let mut b_first = on_a.clone();
-        b_first.merge(on_b.entries(), &a);
-        let mut a_first = on_b.clone();
-        a_first.merge(on_a.entries(), &b);
-        b_first.merge(a_first.entries(), &a);
-        a_first.merge(b_first.entries(), &b);
-        let told = on_c.merge(a_first.entries(), &c);
+            // B, cut off, comes to listen elsewhere twice; A removes it meanwhile, and C, not having heard, adds D.
+            on_b.listens_at(b, vec![at(7)]);
+            on_b.listens_at(b, vec![at(8)]);
+            on_a.remove(b);
+            on_c.join(d, Naming::Typed("D".to_owned()), Some(at(4))).unwrap();
+            for step in order.iter().chain(&order) {
+                match step {
+                    0 => exchange((&mut on_b, b), (&mut on_c, c)),
+                    1 => exchange((&mut on_a, a), (&mut on_c, c)),
+                    _ => exchange((&mut on_a, a), (&mut on_b, b)),
+                }
+            }
 
-        let sorted = |roster: &Roster| {
-            let mut entries = roster.entries();
-            entries.sort_by_key(|entry| entry.key.0);
-            entries
-        };
-        assert_eq!(sorted(&b_first), sorted(&a_first));
-        assert!(b_first.of(&c).unwrap().entry.removed);
-        assert_eq!(shown(&b_first), [("Mac mini".to_owned(), vec![at(1)]), ("Mac mini 2".to_owned(), vec![at(4)])]);
-        assert_eq!(shown(&a_first), [("Framework".to_owned(), vec![at(3)]), ("Mac mini".to_owned(), vec![at(4)])]);
-        assert_eq!((told, on_c.kept()), (Removed::Here, &[][..]));
+            assert_eq!(before, [[2, 3].into(), [1, 3].into(), [1, 2].into()]);
+            assert_eq!([members(&on_a), members(&on_b), members(&on_c)], [[3, 4].into(), [].into(), [1, 4].into()]);
+        }
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! key              {"format":"lithium-key","version":1,"private":"<64 hex digits>"}
-//! group.json       {"format":"lithium-group","version":1,"members":[{"key":"<64 hex digits>","name":"Mac mini","addresses":["192.0.2.7:7300"],"version":3,"here":{"name":"Mac mini","agent_link":true,"last_connected":1764540000}}]}
+//! group.json       {"format":"lithium-group","version":1,"members":[{"key":"<64 hex digits>","name":"Mac mini","joining":1764540000,"found":{"at":["192.0.2.7:7300"],"stamp":1764540000},"listens":{"at":[],"stamp":0},"here":{"name":"Mac mini","agent_link":true,"last_connected":1764540000}}]}
 //! reachable.json   {"format":"lithium-reachable","version":1,"by":"code"}
 //! ```
 //!
@@ -152,9 +152,9 @@ struct ListFile<T> {
 
 /// The roster the two lists of an earlier Lithium make: each machine in either a member, those reached first, in
 /// their order, and then those only allowed, in theirs, each under the name this daemon had for it, the one it reached
-/// it by where it had both, at the addresses it reached it at, or none, its switch and its agent link as they were,
-/// one only allowed switched on and with no agent link, as it had none, and when it last connected as allowed kept it.
-/// Each entry is of version 1 and names the machine as this daemon does. A name two machines had, one in each list, is
+/// it by where it had both, found at the addresses it reached it at, or none, its switch and its agent link as they
+/// were, one only allowed switched on and with no agent link, as it had none, and when it last connected as allowed
+/// kept it, each as [`super::roster::Roster::keep_before`] takes it. A name two machines had, one in each list, is
 /// taken by the one reached, and the other is named as a member learned of is. Neither list is changed.
 fn read_before(directory: &Path) -> io::Result<Vec<Kept>> {
     let reached =

@@ -197,7 +197,8 @@ impl Machines {
                      there: the user switches it on from the machines page, or with lithium pair --switch-on"
                 )));
             }
-            if entry.addresses.is_empty() {
+            let addresses = entry.dialed_at();
+            if addresses.is_empty() {
                 return Err(unmade(format!(
                     "{name} cannot be dialed: the group knows nowhere it listens for other machines. It can still \
                      link to this machine, and can be dialed once it is set to be reached"
@@ -207,7 +208,7 @@ impl Machines {
             let mut held = lock(&self.held);
             held.retain(|(_, ends)| !ends.is_closed());
             held.push((entry.key, ends));
-            (entry.key, entry.addresses.clone(), cut)
+            (entry.key, addresses, cut)
         };
         let own = self.key().map_err(unmade)?;
         let none = |tried| NoLink(Why::Tried { name: name.to_owned(), tried });

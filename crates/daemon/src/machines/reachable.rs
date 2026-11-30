@@ -6,11 +6,11 @@
 //! one, with no restart and no thread touched. Only an accepted connection keeps a pairing or makes a link, so once
 //! they are all ended, which the change waits for before it is told, none is kept or made until a listener runs again.
 //!
-//! Where the daemon listens is also where the group dials this machine, which its own entry in the roster says once it
-//! has one: the particular addresses it listens at, as each comes to be listened at, and none once nobody can reach it.
-//! While it listens only at every address of the machine, which says nothing of where it is, or at none yet, the entry
-//! is left as it stands, as the address a member dialed it at in pairing; and before the setting is put in force, as
-//! the daemon starts, nothing is taken from it.
+//! Where the daemon listens is what this machine's own entry in the roster says of where it listens, once it has one:
+//! the addresses it listens at, as each comes to be listened at, every address of the machine among them where it
+//! listens there, and none once nobody can reach it. While it is set to be reached and listens nowhere yet, that part
+//! is left as it stands; and before the setting is put in force, as the daemon starts, nothing is taken from it. Where
+//! members found it is theirs to write, and nothing here takes it away.
 
 use super::roster::Roster;
 use super::{Bound, Listen, Machines, files, lock};
@@ -167,16 +167,15 @@ impl Machines {
         self.publish();
     }
 
-    /// Has this machine's own entry say where the group dials it, as the module's documentation says, where that
-    /// changed.
+    /// Has this machine's own entry say where it listens, as the module's documentation says, where that changed.
     fn publish(&self) {
         if let Err(error) = self.rewrite(|_| Ok(())) {
-            eprintln!("lithiumd: cannot keep where the group dials this machine: {error}");
+            eprintln!("lithiumd: cannot keep where this machine listens: {error}");
         }
     }
 
     /// Changes `roster`, held for writing, so that this machine's own entry, where it has one and is not removed, says
-    /// where the group dials it, as the module's documentation says.
+    /// where it listens, as the module's documentation says.
     pub(super) fn take_where_listening(&self, roster: &mut Roster) -> Result<(), String> {
         if !self.reachable.in_force.load(Ordering::Relaxed) {
             return Ok(());
@@ -186,20 +185,15 @@ impl Machines {
         let (by, listening) = self.reachability();
         let addresses = match by {
             ReachableBy::Nobody => Vec::new(),
+            _ if listening.is_empty() => return Ok(()),
             _ => {
-                let mut particular: Vec<SocketAddr> =
-                    listening.into_iter().filter(|address| !address.ip().is_unspecified()).collect();
-                particular.sort();
-                particular.dedup();
-                if particular.is_empty() {
-                    return Ok(());
-                }
-                particular
+                let mut addresses = listening;
+                addresses.sort();
+                addresses.dedup();
+                addresses
             }
         };
-        if roster.of(&own).is_some_and(|kept| !kept.entry.removed && kept.entry.addresses != addresses) {
-            roster.write(own, |entry| entry.addresses = addresses);
-        }
+        roster.listens_at(own, addresses);
         Ok(())
     }
 

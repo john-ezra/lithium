@@ -7,10 +7,11 @@
 //! starts, and as the machines page opens or is refreshed; with each that has yet to be given its present roster, at
 //! once whenever its roster's entries change; and with one that has yet to be, whenever a link comes to stand between
 //! the two, either way. A member removed here is told once, at once, by the daemon that removed it, where it can be
-//! dialed and was switched on, so that it lets go of the group; any other learns of the removal as it would of any
-//! change. Each time is one attempt, at the member's addresses in order until one answers, as a link's are: one that
-//! fails is left to the next time, with no retry. A member running a Lithium before the group closes the connection,
-//! as it does every kind it does not know, and so is never exchanged with, while its links work as before.
+//! dialed and was switched on, so that it lets go of the group, and told its own entry alone; any other learns of the
+//! removal as it would of any change. Each time is one attempt, at the member's addresses in order until one answers,
+//! as a link's are: one that fails is left to the next time, with no retry. A member running a Lithium before the
+//! group closes the connection, as it does every kind it does not know, and so is never exchanged with, while its
+//! links work as before.
 //!
 //! Which roster each member has been given is known in memory alone, by a number this daemon gives its roster, one
 //! more each time its entries change: a member was given it where this daemon answered it with that roster, or took
@@ -142,13 +143,15 @@ impl Machines {
         let given = lock(&self.exchanges.given).clone();
         for (entry, local) in roster.members() {
             let due = which(&entry.key) && (all || given.get(&entry.key) != Some(&present));
-            if due && !local.off && !entry.addresses.is_empty() {
-                let _ = self.exchanges.asks.send(Due { key: entry.key, addresses: entry.addresses.clone() });
+            let addresses = entry.dialed_at();
+            if due && !local.off && !addresses.is_empty() {
+                let _ = self.exchanges.asks.send(Due { key: entry.key, addresses });
             }
         }
     }
 
-    /// Exchanges rosters with the member `due` names: gives it this daemon's, and takes the one it answers with.
+    /// Exchanges rosters with the machine `due` names: tells it the group, as [`Roster::told_to`] says, and takes the
+    /// roster it answers with.
     async fn exchange(self: Arc<Self>, Due { key, addresses }: Due) {
         let (Ok(own), Ok(roster)) = (self.key(), self.roster()) else { return };
         let mut made = None;
@@ -165,7 +168,7 @@ impl Machines {
         }
         let Some((mut stream, mut transport)) = made else { return };
         let asked = async {
-            send(&mut stream, &mut transport, &Request::Roster { members: roster.entries() }).await?;
+            send(&mut stream, &mut transport, &Request::Roster { members: roster.told_to(&key) }).await?;
             heard::<Answer>(&mut stream, &mut transport).await
         };
         match tokio::time::timeout(ANSWERED_WITHIN, asked).await {
@@ -235,8 +238,9 @@ impl Machines {
     /// holding the caller as given it; or, to a machine removed here, its own entry alone, taking nothing from it.
     fn answer_roster(&self, caller: PublicKey, members: Vec<Entry>) -> Result<Vec<Entry>, String> {
         let own = self.key()?.public();
-        if let Some(removed) = self.roster()?.of(&caller).filter(|kept| kept.entry.removed) {
-            return Ok(vec![removed.entry.clone()]);
+        let roster = self.roster()?;
+        if roster.of(&caller).is_some_and(|kept| kept.entry.removed) {
+            return Ok(roster.told_to(&caller));
         }
         let taken = self.rewrite(|roster| {
             roster.merge(members, &own);
