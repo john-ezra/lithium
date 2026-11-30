@@ -17,6 +17,7 @@
 //! value, made as it is asked for and dropped as it ends, however it ends, so that nothing of one acts for another, or
 //! for none.
 
+use crate::browse::{Browser, NEEDS_PROJECT, Step};
 use crate::chooser::{Drawn, draw_choices};
 use crate::conversation::ARM_AFTER;
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
@@ -27,8 +28,8 @@ use crate::keys_line::{self, KeysLine};
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_protocol::{
-    Head, Organize, Project, ProjectId, PullRequestBadge, PullRequestStanding, Removable, Retitled, SendId, ThreadId,
-    ThreadState, ThreadSummary, Uncommitted,
+    ClientMessage, Head, Listed, Organize, Project, ProjectId, PullRequestBadge, PullRequestStanding, Removable,
+    Retitled, SendId, ThreadId, ThreadState, ThreadSummary, Uncommitted,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -110,8 +111,8 @@ enum Spot {
 enum Asking {
     /// Which machine to add a project on, the cursor on this one, or on the first where this one is not among them.
     Machine(Machine),
-    /// The path of a folder to add as a project of the machine.
-    Folder(Machine),
+    /// The path of a folder to add as a project of the browser's machine, which lists the folders under what is typed.
+    Folder(Browser),
     /// A new name for the project or the thread.
     Name(Target),
 }
@@ -141,12 +142,15 @@ pub struct List {
     /// The projects whose removal the daemon has yet to answer, each as the list named it when it was confirmed.
     removing: HashMap<ProjectAt, String>,
     /// What the user is asked, if anything: to choose a machine, among `choices`, or to type, which `input` takes while
-    /// it shows, in `typing`, after `prompt`.
+    /// it shows, in `typing`, after `prompt`, with the folders under a folder typed in `folders`.
     asking: Option<Asking>,
     choices: View,
     typing: View,
     prompt: Text,
     input: Input,
+    folders: View,
+    /// The number of the last request the list made of a daemon, so that no answer to one is taken for another's.
+    requests: u64,
     notice: Text,
     keys: Text,
     /// What the keys line names, which the keys view lists whole.
@@ -431,7 +435,6 @@ const ARCHIVED_KEYS: &[Named] =
     &[Run(Command::Unarchive), Run(Command::Delete), Own("esc", "back"), Own("↑↓", "choose"), Own("ctrl+c", "quit")];
 const ARCHIVE_KEYS: &[Named] = &[Own("esc", "back"), Own("↑↓", "choose"), Own("ctrl+c", "quit")];
 const MACHINE_KEYS: &[Named] = &[Own("enter", "choose"), Own("esc", "cancel"), Own("↑↓", "move")];
-const ADD_KEYS: &[Named] = &[Own("enter", "add"), Own("esc", "cancel")];
 const RENAME_KEYS: &[Named] = &[Own("enter", "rename"), Own("esc", "cancel")];
 
 /// What the list of archived threads says while it has none, as T3 Code's archive does.
@@ -561,8 +564,10 @@ impl List {
         let input = Input::new(app);
         let typing = View::new(app).padding_x(1).child(&prompt).child(&input).visible(false);
         let choices = View::new(app).column().shrink(0.0).visible(false);
+        let folders = View::new(app).column().shrink(0.0).visible(false);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-        let foot = View::new(app).column().shrink(0.0).child(&notice).child(&choices).child(&typing).child(&keys);
+        let foot = View::new(app).column().shrink(0.0).child(&notice).child(&choices).child(&typing).child(&folders);
+        let foot = foot.child(&keys);
         // As wide as its room, which the screen gives it.
         let view = View::new(app).column().shrink(0.0).child(&bar).child(&rows).child(&foot);
         view.visible(false);
@@ -585,6 +590,8 @@ impl List {
             typing,
             prompt,
             input,
+            folders,
+            requests: 0,
             notice,
             keys,
             projects: HashMap::new(),
@@ -625,6 +632,7 @@ impl List {
         self.typing.padding_edge(Edge::Left, left);
         // Each choice begins with a column of its own, as the keys do.
         self.choices.padding_edge(Edge::Left, left - 1);
+        self.folders.padding_edge(Edge::Left, left - 1);
         // Each line of the keys begins with a column of its own.
         self.keys.padding_edge(Edge::Left, left - 1);
     }
@@ -668,6 +676,11 @@ impl List {
     /// T3 Code keeps an unreachable environment's.
     pub fn unlist(&mut self, machine: Machine) {
         self.listed.remove(&machine);
+        if let Some(Asking::Folder(browser)) = &mut self.asking
+            && browser.machine() == machine
+        {
+            browser.unasked();
+        }
         let before = self.deleting.len();
         self.deleting.retain(|at, _| at.machine != machine);
         if self.deleting.len() < before {
@@ -697,9 +710,9 @@ impl List {
             Target::Project(at) => at.machine == machine,
         };
         self.confirming.take_if(|confirming| of_it(confirming.target));
-        let asked = match self.asking {
-            Some(Asking::Folder(at)) => at == machine,
-            Some(Asking::Name(target)) => of_it(target),
+        let asked = match &self.asking {
+            Some(Asking::Folder(browser)) => browser.machine() == machine,
+            Some(Asking::Name(target)) => of_it(*target),
             Some(Asking::Machine(_)) | None => false,
         };
         if asked {
@@ -1094,8 +1107,8 @@ impl List {
     }
 
     /// Asks again for the folder to add, with `folder` typed, as the daemon would not add it.
-    pub fn add_again(&mut self, machine: Machine, folder: &str) {
-        self.ask(Asking::Folder(machine), folder);
+    pub fn add_again(&mut self, machine: Machine, folder: &str, here: &Here) {
+        self.ask_folder(machine, folder, here);
     }
 
     /// The rows of the list, in their order.
@@ -1182,7 +1195,8 @@ impl List {
     /// Whether `key` goes on to what the user is asked to type, rather than to the list, which takes only enter and
     /// escape then.
     pub fn passes(&self, key: &KeyEvent) -> bool {
-        self.types() && self.confirming.is_none() && !key.matches("enter") && !key.matches("escape")
+        let browses = matches!(self.asking, Some(Asking::Folder(_))) && Browser::takes(key);
+        self.types() && self.confirming.is_none() && !key.matches("enter") && !key.matches("escape") && !browses
     }
 
     /// Whether the list asks the user to type something, rather than to choose.
@@ -1326,7 +1340,7 @@ impl List {
             // As T3 Code asks which machine wherever more than one can take a project, and else goes on with the one.
             (Command::AddProject, _) => {
                 match self.can_add_on()[..] {
-                    [only] => self.ask(Asking::Folder(only), ADD_FROM),
+                    [only] => self.ask_folder(only, ADD_FROM, here),
                     _ => self.asking = Some(Asking::Machine(Machine::HERE)),
                 }
                 None
@@ -1439,12 +1453,12 @@ impl List {
     }
 
     /// Acts on `key`, but escape, while the list asks which machine to add a project on, the cursor on `at`: up and
-    /// down move it, and enter asks for the folder on the machine under it.
-    fn choose_machine(&mut self, key: &KeyEvent, at: Machine) -> Option<Chosen> {
+    /// down move it, and enter asks for the folder on the machine under it, `here` being where the page behind is.
+    fn choose_machine(&mut self, key: &KeyEvent, at: Machine, here: &Here) -> Option<Chosen> {
         let (machines, place) = self.machine_choices(at);
         let by = match () {
             () if key.matches("enter") => {
-                self.ask(Asking::Folder(machines[place]), ADD_FROM);
+                self.ask_folder(machines[place], ADD_FROM, here);
                 return None;
             }
             () if key.matches("up") => -1,
@@ -1457,30 +1471,46 @@ impl List {
     }
 
     /// Acts on `key` while the list asks what `asking` is: escape stops asking; a question of which machine takes
-    /// every other key; and enter takes what was typed, or says why not and asks again.
-    fn answered(&mut self, app: &App, key: &KeyEvent, asking: Asking, here: &Here) -> Option<Chosen> {
+    /// every other key; the browser takes its own while the list asks for a folder; and enter takes what was typed, or
+    /// says why not and asks again.
+    fn answered(&mut self, app: &App, key: &KeyEvent, mut asking: Asking, here: &Here) -> Option<Chosen> {
         self.said = None;
         if key.matches("escape") {
             self.typing.visible(false);
             app.blur();
             return None;
         }
-        let typed = self.input.value();
-        let (typed, title) = (typed.trim(), typed.trim().to_owned());
-        let chosen = match asking {
-            Asking::Machine(at) => return self.choose_machine(key, at),
-            Asking::Folder(machine) => {
-                self.folder_from(machine, typed, here).map(|folder| Some(Chosen::Add { machine, folder }))
+        let value = self.input.value();
+        let (typed, title) = (value.trim(), value.trim().to_owned());
+        let chosen = match &mut asking {
+            Asking::Machine(at) => return self.choose_machine(key, *at, here),
+            Asking::Folder(browser) => {
+                let machine = browser.machine();
+                match browser.key(key, &value) {
+                    Step::Stays => Err(None),
+                    Step::Types(value) => {
+                        self.input.set_value(&value);
+                        Err(None)
+                    }
+                    Step::Adds(path) => self
+                        .folder_from(machine, &path, here)
+                        .map(|folder| Some(Chosen::Add { machine, folder }))
+                        .map_err(Some),
+                }
             }
-            Asking::Name(Target::Thread(_)) if typed.is_empty() => Err("A thread's title cannot be empty.".to_owned()),
-            Asking::Name(Target::Project(_)) if typed.is_empty() => Err("A project's name cannot be empty.".to_owned()),
+            Asking::Name(Target::Thread(_)) if typed.is_empty() => {
+                Err(Some("A thread's title cannot be empty.".to_owned()))
+            }
+            Asking::Name(Target::Project(_)) if typed.is_empty() => {
+                Err(Some("A project's name cannot be empty.".to_owned()))
+            }
             // As T3 Code leaves a title as it was where it was not changed.
             Asking::Name(Target::Thread(thread)) => Ok(self
                 .threads
-                .get(&thread)
+                .get(thread)
                 .filter(|listed| listed.title != typed)
-                .map(|_| Chosen::Organize { thread, change: Organize::Rename(title) })),
-            Asking::Name(Target::Project(project)) => Ok(Some(Chosen::Rename { project, title })),
+                .map(|_| Chosen::Organize { thread: *thread, change: Organize::Rename(title) })),
+            Asking::Name(Target::Project(project)) => Ok(Some(Chosen::Rename { project: *project, title })),
         };
         match chosen {
             Ok(chosen) => {
@@ -1488,8 +1518,11 @@ impl List {
                 app.blur();
                 chosen
             }
+            // Asked still, saying why where what was typed was not taken.
             Err(why) => {
-                self.tell(why);
+                if let Some(why) = why {
+                    self.tell(why);
+                }
                 self.asking = Some(asking);
                 None
             }
@@ -1506,14 +1539,65 @@ impl List {
         if !relative {
             return Ok(typed.to_owned());
         }
+        let from = self.start_from(machine, here).ok_or(NEEDS_PROJECT)?;
+        Ok(format!("{}/{typed}", from.trim_end_matches('/')))
+    }
+
+    /// The folder of the project shown, if it is of `machine`, which a path from `.` starts from there.
+    fn start_from(&self, machine: Machine, here: &Here) -> Option<&str> {
         let project = match here.machine == machine {
             true => {
                 here.project.and_then(|id| self.projects.get(&id)).or_else(|| self.project_in(machine, here.folder))
             }
             false => None,
         };
-        let from = project.ok_or("Relative paths require an open project.")?;
-        Ok(format!("{}/{typed}", from.folder.trim_end_matches('/')))
+        project.map(|project| project.folder.as_str())
+    }
+
+    /// Asks the user for the folder to add as a project of `machine`, starting from `value`, and browses to it.
+    fn ask_folder(&mut self, machine: Machine, value: &str, here: &Here) {
+        let from = self.start_from(machine, here).map(str::to_owned);
+        self.ask(Asking::Folder(Browser::new(machine, from)), value);
+    }
+
+    /// What to ask the daemon of the machine the list asks for a folder of, for the folders under what is typed, if
+    /// anything.
+    pub fn browse(&mut self) -> Option<(Machine, ClientMessage)> {
+        let Some(Asking::Folder(browser)) = &mut self.asking else { return None };
+        let requests = &mut self.requests;
+        let asks = browser.asks(&self.input.value(), || {
+            *requests += 1;
+            *requests
+        });
+        asks.map(|asks| (browser.machine(), asks))
+    }
+
+    /// Takes it that what [`Self::browse`] gave last did not reach the daemon.
+    pub fn not_browsed(&mut self) {
+        if let Some(Asking::Folder(browser)) = &mut self.asking {
+            browser.unasked();
+        }
+    }
+
+    /// Takes what the daemon of `machine` said of the folder the request numbered `request` asked for, and says whether
+    /// the list shows it.
+    pub fn browsed(&mut self, machine: Machine, request: u64, listed: Listed) -> bool {
+        match &mut self.asking {
+            Some(Asking::Folder(browser)) => browser.listed(machine, request, listed),
+            _ => false,
+        }
+    }
+
+    /// Has `typed` run whenever the user changes what is typed.
+    pub fn on_typed(&self, mut typed: impl FnMut(&mut Cx<'_>) + 'static) {
+        self.input.on_change(move |cx, _| typed(cx));
+    }
+
+    /// Takes it that the user changed what is typed.
+    pub fn typed_anew(&mut self) {
+        if let Some(Asking::Folder(browser)) = &mut self.asking {
+            browser.typed_anew();
+        }
     }
 
     /// Asks the user to type what `asking` is, starting from `value`.
@@ -1593,9 +1677,19 @@ impl List {
 
     /// The rows the list has for its rows, its notice and its keys: all its room's but its head's, which is the bar,
     /// or in the column the margins, the heading and the row under it, with one above the foot while it has the
-    /// keyboard, and but those of what is asked: what is typed, a row, or two in a narrow list, or the question of
-    /// which machine, a row and one for each machine.
-    fn rows_left(&self) -> usize {
+    /// keyboard, and but those of what is asked: what is typed, a row, or two in a narrow list, with the folders under
+    /// a folder typed, or the question of which machine, a row and one for each machine.
+    fn rows_left(&self, app: &App) -> usize {
+        let room = self.rows_beside_typing();
+        let asked = match &self.asking {
+            Some(Asking::Folder(browser)) => self.folder_rows(app, browser, room),
+            _ => 0,
+        };
+        room.saturating_sub(asked)
+    }
+
+    /// The rows [`Self::rows_left`] gives, but for the folders under a folder typed.
+    fn rows_beside_typing(&self) -> usize {
         let head = match (self.column, self.keyboard) {
             (false, _) => 1,
             (true, false) => 4,
@@ -1608,6 +1702,12 @@ impl List {
             None => 0,
         };
         usize::from(self.room.height()).saturating_sub(head + asked)
+    }
+
+    /// The rows the folders under a folder typed take of `room`, the rows besides what is typed: as many as their
+    /// lines, of half the room at most, so that the threads still show above them.
+    fn folder_rows(&self, app: &App, browser: &Browser, room: usize) -> usize {
+        browser.lines(app, &self.input.value()).len().min(room / 2)
     }
 
     /// `keys`, those of a confirmation, the most important first, as the list names them at its foot: on one row,
@@ -1631,7 +1731,7 @@ impl List {
         if self.room.width() < 3 {
             return 0;
         }
-        self.rows_left().saturating_sub(self.notice_rows(app) + keys)
+        self.rows_left(app).saturating_sub(self.notice_rows(app) + keys)
     }
 
     /// The rows the notice takes, a refusal or a confirmation: as many as it needs, of all that are left but the
@@ -1642,7 +1742,7 @@ impl List {
             (None, Some(said)) if self.keyboard => wrapped(app, &said.text, self.inside()).len(),
             (None, _) => 0,
         };
-        lines.min(self.rows_left().saturating_sub(self.keys_least(app)))
+        lines.min(self.rows_left(app).saturating_sub(self.keys_least(app)))
     }
 
     /// What `confirming` says, whole, at the page's width. None where too little of what it names fits to tell it
@@ -1714,7 +1814,7 @@ impl List {
         let keys = confirming.keys();
         let shown = self.keys_lines(app, keys, usize::MAX);
         let named = keys[..keys.len() - 1].iter().all(|key| shown.iter().any(|line| line.contains(&key.to_string())));
-        let rows = self.rows_left();
+        let rows = self.rows_left(app);
         self.confirmation(app, confirming).filter(|lines| named && lines.len() + shown.len() <= rows)
     }
 
@@ -1741,6 +1841,7 @@ impl List {
             self.cursor = first(&self.rows());
         }
         let keys = self.draw_foot(app, here);
+        self.draw_folders(app);
         let theme = &self.theme;
         let (inside, across, narrow) = (self.inside(), self.across(), self.narrow());
         // The bar's colors, or in the column the heading's, which says by its color that the keyboard is here.
@@ -1774,15 +1875,15 @@ impl List {
         }
         self.status.set_text(status);
         self.title.fg(heading).set_text(title);
-        let prompt = match self.asking {
+        let prompt = match &self.asking {
             Some(Asking::Machine(_)) | None => None,
-            Some(Asking::Folder(machine)) => Some(match self.machines.paired_name(machine) {
+            Some(Asking::Folder(browser)) => Some(match self.machines.paired_name(browser.machine()) {
                 Some(name) => format!("Add project on {} ", one_line(app, name)),
                 None => "Add project ".to_owned(),
             }),
             // Which machine's it is, where its row is of other projects besides, as its removal and defaults say.
             Some(Asking::Name(Target::Project(id))) => {
-                let on = self.project_named(app, id).map(|(_, on)| on).unwrap_or_default();
+                let on = self.project_named(app, *id).map(|(_, on)| on).unwrap_or_default();
                 Some(format!("Rename{on} to "))
             }
             Some(Asking::Name(Target::Thread(_))) => Some("Rename to ".to_owned()),
@@ -1987,13 +2088,30 @@ impl List {
         self.choices.visible(true);
     }
 
+    /// Draws the folders under a folder typed, while the list asks for one, as the chooser draws its choices, from the
+    /// line that keeps the row highlighted in view; and else nothing.
+    fn draw_folders(&mut self, app: &App) {
+        let room = self.rows_beside_typing();
+        let Some(Asking::Folder(browser)) = &self.asking else {
+            self.folders.visible(false);
+            return;
+        };
+        let (lines, rows) = (browser.lines(app, &self.input.value()), self.folder_rows(app, browser, room));
+        let (inside, top) = (self.inside(), browser.top);
+        let top = draw_choices(app, &self.folders, &lines, top, rows, inside, &self.theme);
+        self.folders.visible(rows > 0);
+        if let Some(Asking::Folder(browser)) = &mut self.asking {
+            browser.top = top;
+        }
+    }
+
     /// The keys that work in the list as it stands, but for a confirmation's, the most important first, `here` being
     /// where the page behind it is. On a thread they name what each would do to it, pinning or unpinning, settling or
     /// un-settling, and archiving only where the thread does not run, as T3 Code's menu of a thread does.
     fn keys_now(&self, app: &App, here: &Here) -> Vec<Hint> {
         let named = match (&self.asking, self.cursor) {
             (Some(Asking::Machine(_)), _) => MACHINE_KEYS,
-            (Some(Asking::Folder(_)), _) => ADD_KEYS,
+            (Some(Asking::Folder(browser)), _) => return browser.keys(&self.input.value()),
             (Some(Asking::Name(_)), _) => RENAME_KEYS,
             (None, Some(Spot::Thread(_))) if self.archive => ARCHIVED_KEYS,
             (None, _) if self.archive => ARCHIVE_KEYS,
@@ -2065,8 +2183,12 @@ impl List {
             self.notice.fg(if refusing { self.theme.error } else { self.theme.muted }).visible(!said.is_empty());
             self.notice.set_text(said.join("\n"));
             let keys = if self.keyboard { self.keys_now(app, here) } else { Vec::new() };
-            let rows = self.keys_least(app).min(self.rows_left().saturating_sub(notice));
-            let named = self.named.row(app, keys, usize::from(self.room.width()));
+            let rows = self.keys_least(app).min(self.rows_left(app).saturating_sub(notice));
+            // The keys that answer which folder are named alone, so that what Enter does shows even in the column.
+            let named = match self.asking {
+                Some(Asking::Folder(_)) => self.named.asked(app, keys, usize::from(self.room.width())),
+                _ => self.named.row(app, keys, usize::from(self.room.width())),
+            };
             self.keys.visible(rows > 0).set_text(named);
             return rows;
         };
@@ -2651,13 +2773,18 @@ mod tests {
         app.press("a");
         app.type_text("work/app");
         app.press("enter");
-        let sent_then = sent.borrow().clone();
+        let sent_then = adds(&sent.borrow());
         app.proxy().send(DaemonMessage::Project { project: project("/home/someone/work/app") }).unwrap();
         let added = settled(&app);
 
         assert!(in_order(&asking, &["Threads", "What should we work on?", "a add project"]), "{asking}");
         assert_eq!(sent_then, [ClientMessage::AddProject { folder: "~/work/app".to_owned() }]);
         assert_eq!(rows(&added)[0], "new thread · app · test idle", "{added}");
+    }
+
+    /// What of `sent` adds a project, without the folders asked for as the path was typed.
+    fn adds(sent: &[ClientMessage]) -> Vec<ClientMessage> {
+        sent.iter().filter(|sent| matches!(sent, ClientMessage::AddProject { .. })).cloned().collect()
     }
 
     /// A project with no threads is listed still, and a path from `.` typed to add a project starts from the folder
@@ -2676,7 +2803,7 @@ mod tests {
         app.press("enter");
 
         assert!(rows(&listed).contains(&"empty".to_owned()), "{listed}");
-        assert_eq!(*sent.borrow(), [ClientMessage::AddProject { folder: format!("{PROJECT}/./docs") }]);
+        assert_eq!(adds(&sent.borrow()), [ClientMessage::AddProject { folder: format!("{PROJECT}/./docs") }]);
     }
 
     /// D on a project asks to confirm its removal, saying how many of its threads go with it, and only ctrl+y, once

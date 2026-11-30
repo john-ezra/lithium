@@ -14,6 +14,7 @@ mod accounts;
 mod agent;
 mod antigravity;
 mod attachments;
+mod browse;
 mod checkpoint;
 mod child;
 mod claude;

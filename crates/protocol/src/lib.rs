@@ -153,6 +153,7 @@
 
 mod account;
 mod attachment;
+mod browse;
 mod choice;
 mod diff;
 mod frame;
@@ -173,6 +174,7 @@ pub mod tools;
 
 pub use account::{Account, AccountChange, SignIn};
 pub use attachment::{Attachment, ContentHash, Upload};
+pub use browse::{Folder, Listed};
 pub use choice::{ModelOption, OptionValue, Options, Remembered, Writer};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
@@ -200,7 +202,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 57;
+pub const PROTOCOL_VERSION: u32 = 59;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,6 +423,14 @@ pub enum ClientMessage {
     /// nothing. The daemon answers with [`DaemonMessage::Project`], the project added or the one that had the folder,
     /// or with [`DaemonMessage::Refused`].
     AddProject { folder: String },
+    /// Asks for the folders under `path`, as the user typed it so far, to browse to the folder of a project to add, as
+    /// T3 Code's `filesystem.browse` lists them: `~` names the home directory of the daemon's machine, a path from `.`
+    /// or `..` starts from `from`, and the path is otherwise absolute. A path that ends in `/`, or `~` alone, lists
+    /// that folder; any other lists the folder above it, keeping the names that begin with its last part, whatever
+    /// their case. Names that begin with a dot are kept only where the path ends in `/` or its last part begins with a
+    /// dot. `request` is the client's number for the request, which the answer, a [`DaemonMessage::Browsed`], names,
+    /// and which may come after the answers to what was sent after it.
+    Browse { path: String, from: Option<String>, request: u64 },
     /// Renames the project `project` to `title`, without the spaces around it, which must hold something else. The
     /// daemon answers with [`DaemonMessage::Project`], or with [`DaemonMessage::Refused`].
     RenameProject { project: ProjectId, title: String },
@@ -670,6 +680,11 @@ pub enum DaemonMessage {
     ProjectUnlisted {
         project: ProjectId,
     },
+    /// What the daemon found of the folder the [`ClientMessage::Browse`] numbered `request` asked for.
+    Browsed {
+        request: u64,
+        listed: Listed,
+    },
     /// The project a [`ClientMessage::AddProject`], a [`ClientMessage::RenameProject`], a
     /// [`ClientMessage::NoProject`], or a [`ClientMessage::ProjectFromThread`] asked for, as it stands.
     Project {
@@ -858,13 +873,14 @@ pub enum DaemonMessage {
         request: u64,
         projects: Vec<ProjectRepository>,
     },
-    /// The machines the daemon reaches and those it allows, as [`machines::MachinesAnswer::Machines`] lists them, for
-    /// a connection of this machine's own that follows the list: after the [`DaemonMessage::List`] that answers it,
-    /// and again whenever either list changes, by whichever client, or by another machine pairing with this one. A
+    /// Each machine the daemon is linked with, and where it listens for other machines, as
+    /// [`machines::MachinesAnswer::Machines`] lists them, for a connection of this machine's own that follows the list:
+    /// after the [`DaemonMessage::List`] that answers it, and again whenever a link is made or forgotten, by whichever
+    /// client, or by another machine pairing with this one, and whenever the daemon comes to listen somewhere. A
     /// connection that came over a link from another machine is sent none.
     Machines {
-        reaches: Vec<machines::Reached>,
-        allowed: Vec<String>,
+        machines: Vec<machines::Linked>,
+        listening: Vec<std::net::SocketAddr>,
     },
 }
 
