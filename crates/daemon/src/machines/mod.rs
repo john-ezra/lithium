@@ -341,3 +341,22 @@ fn said(error: io::Error) -> String {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// The addresses at which other machines pair with this one: those `LITHIUM_LISTEN` names, each an IP address and a
+/// port, separated by spaces or commas, or none where it is unset.
+pub fn listen_addresses() -> Result<Vec<SocketAddr>, String> {
+    let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else { return Ok(Vec::new()) };
+    let listen = listen.into_string().map_err(|_| "LITHIUM_LISTEN is not UTF-8")?;
+    listen
+        .split([' ', ','])
+        .filter(|address| !address.is_empty())
+        .map(|address| {
+            address.parse().map_err(|_| {
+                format!(
+                    "LITHIUM_LISTEN holds {address:?}, which is not an IP address and a port, as 192.0.2.7:7300 or \
+                     [2001:db8::7]:7300"
+                )
+            })
+        })
+        .collect()
+}

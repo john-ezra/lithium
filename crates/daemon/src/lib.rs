@@ -60,6 +60,7 @@ pub use codex::{Codex, CodexAgent};
 pub use daemon::Agents;
 pub use git::Git;
 pub use git::SETTINGS as GIT_SETTINGS;
+pub use machines::listen_addresses;
 pub use service::{COMMAND as SERVICE_COMMAND, LOGIN, command as service, take_login_environment};
 pub use socket::LocalSocket;
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread};

@@ -4,7 +4,6 @@ use lithiumd::{
     TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, serve, service, take_login_environment,
 };
 use std::io::Write;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -49,7 +48,7 @@ async fn daemon() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let listen = match listen_addresses() {
+    let listen = match lithiumd::listen_addresses() {
         Ok(listen) => listen,
         Err(error) => {
             eprintln!("lithiumd: {error}");
@@ -114,25 +113,6 @@ async fn daemon() -> ExitCode {
         // Returning would wait for the runtime's tasks, which are what has not ended.
         Ending::Now => std::process::exit(1),
     }
-}
-
-/// The addresses at which other machines pair with this one: those `LITHIUM_LISTEN` names, each an IP address and a
-/// port, separated by spaces or commas, or none where it is unset.
-fn listen_addresses() -> Result<Vec<SocketAddr>, String> {
-    let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else { return Ok(Vec::new()) };
-    let listen = listen.into_string().map_err(|_| "LITHIUM_LISTEN is not UTF-8")?;
-    listen
-        .split([' ', ','])
-        .filter(|address| !address.is_empty())
-        .map(|address| {
-            address.parse().map_err(|_| {
-                format!(
-                    "LITHIUM_LISTEN holds {address:?}, which is not an IP address and a port, as 192.0.2.7:7300 or \
-                     [2001:db8::7]:7300"
-                )
-            })
-        })
-        .collect()
 }
 
 /// How a daemon that has stopped ends.

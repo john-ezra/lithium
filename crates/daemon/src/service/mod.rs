@@ -105,6 +105,8 @@ fn service() -> Result<Service, String> {
 impl Service {
     fn install(&self) -> Result<String, String> {
         let program = started_as().map_err(|error| format!("cannot name this program to the service: {error}"))?;
+        // Read as the daemon reads it, so that no service is written whose daemon would refuse to start.
+        crate::machines::listen_addresses()?;
         let settings = settings()?;
         let written = self.manager.written(&self.home, &self.name, &program, &settings)?;
         self.manager.linger()?;
