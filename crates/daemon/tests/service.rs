@@ -16,11 +16,12 @@ fn a_service_installed_from_a_program_reached_through_a_link_runs_it_through_the
     symlink(env!("CARGO_BIN_EXE_lithiumd"), version.join("bin").join("lithiumd")).unwrap();
     symlink("1.0.0", folder.path().join("installs").join("latest")).unwrap();
     let reached = folder.path().join("installs").join("latest").join("bin").join("lithiumd");
-    // Stand-ins for the service managers, which leave the user's own alone.
+    // Stand-ins for the service managers, and for logind, which says the user lingers, so that the user's own are
+    // left alone.
     let managers = folder.path().join("managers");
     std::fs::create_dir(&managers).unwrap();
-    for manager in ["systemctl", "launchctl"] {
-        std::fs::write(managers.join(manager), "#!/bin/sh\nexit 0\n").unwrap();
+    for (manager, script) in [("systemctl", "exit 0"), ("launchctl", "exit 0"), ("loginctl", "echo yes")] {
+        std::fs::write(managers.join(manager), format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(managers.join(manager), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let home = folder.path().join("home");

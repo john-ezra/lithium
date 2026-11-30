@@ -144,6 +144,41 @@ impl Manager {
         }
     }
 
+    /// Has the service run from boot on, and on after the user's last session ends, which systemd's user manager does
+    /// only for a user who lingers: turns lingering on where it is off, as T3 Code does as it installs, without asking
+    /// for a password, which the system's policy commonly lets users do for themselves, and fails where it cannot.
+    /// launchd has no such thing.
+    pub(super) fn linger(self) -> Result<(), String> {
+        let Self::Systemd = self else { return Ok(()) };
+        let user = user();
+        let shown = Command::new("loginctl")
+            .args(["show-user", &user, "--property=Linger", "--value"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        let lingers = shown.ok().filter(|shown| shown.status.success()).map(|shown| shown.stdout);
+        match lingers.as_deref().map(|lingers| String::from_utf8_lossy(lingers).trim().to_owned()).as_deref() {
+            Some("yes") => Ok(()),
+            Some("no") => {
+                let enabled = Command::new("loginctl")
+                    .args(["enable-linger", "--no-ask-password", &user])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .status();
+                match enabled {
+                    Ok(status) if status.success() => Ok(()),
+                    _ => Err("lingering is off, so systemd would stop the service when your last session ends, and \
+                              start it only when you log in again, and it could not be turned on: run `sudo loginctl \
+                              enable-linger \"$(id -un)\"`, then `lithiumd service install` again"
+                        .to_owned()),
+                }
+            }
+            _ => Err("cannot tell whether systemd keeps the service running once you log out: run `loginctl \
+                      show-user \"$(id -un)\" --property=Linger`, and check that systemd-logind runs"
+                .to_owned()),
+        }
+    }
+
     /// Has the service manager take the service `name` as written at `file`, start it at every login, and start it
     /// now, or again where it runs.
     pub(super) fn start(self, name: &str, file: &Path) -> Result<(), String> {
@@ -228,8 +263,13 @@ fn unit(name: &str) -> String {
 
 /// The user's launchd domain: the session the user logged in to.
 fn domain() -> String {
+    format!("gui/{}", user())
+}
+
+/// The user this runs as, by the user id.
+fn user() -> String {
     // SAFETY: getuid takes no arguments, touches no memory, and cannot fail.
-    format!("gui/{}", unsafe { libc::getuid() })
+    unsafe { libc::getuid() }.to_string()
 }
 
 /// The launchd agent `name`, in the user's domain.

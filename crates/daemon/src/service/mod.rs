@@ -107,6 +107,7 @@ impl Service {
         let program = started_as().map_err(|error| format!("cannot name this program to the service: {error}"))?;
         let settings = settings()?;
         let written = self.manager.written(&self.home, &self.name, &program, &settings)?;
+        self.manager.linger()?;
         write(&self.file, &written).map_err(|error| format!("cannot write {}: {error}", self.file.display()))?;
         self.manager.start(&self.name, &self.file)?;
         Ok(format!(
