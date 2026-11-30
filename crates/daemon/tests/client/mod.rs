@@ -8,7 +8,7 @@ use lithium_protocol::{
     ThreadSummary, decode, encode,
 };
 use lithium_testing::TestFolder;
-use lithiumd::{Agents, Git, LocalSocket, Store, Terminals, serve};
+use lithiumd::{Agents, Git, Listen, LocalSocket, Store, Terminals, serve};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -77,7 +77,7 @@ pub fn start_daemon_with(path: &SocketPath, agents: Agents, git: Git) {
 
 /// Serves a daemon as [`start_daemon`] does, listening for other machines at `listen`.
 pub fn start_daemon_listening(path: &SocketPath, agents: Agents, listen: SocketAddr) {
-    let run = Run::start_serving(path, agents, isolated_git(), vec![listen]);
+    let run = Run::start_serving(path, agents, isolated_git(), vec![listen.into()]);
     path.1.lock().unwrap().push(run);
 }
 
@@ -123,7 +123,7 @@ impl Run {
         Self::start_serving(path, agents, git, Vec::new())
     }
 
-    fn start_serving(path: &SocketPath, agents: Agents, git: Git, listen: Vec<SocketAddr>) -> Self {
+    fn start_serving(path: &SocketPath, agents: Agents, git: Git, listen: Vec<Listen>) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let store = Store::open(&path.home()).expect("open the state");
         let socket = {

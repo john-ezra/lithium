@@ -31,7 +31,8 @@ impl Daemon {
     /// Listens at a loopback port the system picks, and returns where.
     async fn listen(&mut self) -> SocketAddr {
         let (serve, _) = mpsc::unbounded_channel();
-        self.listening = Some(tokio::spawn(self.machines.clone().listen("127.0.0.1:0".parse().unwrap(), serve)));
+        self.listening =
+            Some(tokio::spawn(self.machines.clone().listen(Listen::At("127.0.0.1:0".parse().unwrap()), serve)));
         loop {
             if let Some(address) = lock(&self.machines.listening).first() {
                 return *address;

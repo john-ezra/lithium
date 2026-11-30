@@ -8,8 +8,9 @@
 //! [`MachinesAnswer::Done`] makes the connection one with another machine's daemon. A connection that came over a link
 //! speaks only the thread protocol, so no link is made from the far end of another.
 //!
-//! Pairing is one-way: the machine that pairs, the caller, reaches the other, the target, and not the reverse. Each
-//! side names the other itself, so no name travels between them.
+//! Pairing by code is one-way: the machine that pairs, the caller, reaches the other, the target, and not the reverse.
+//! Pairing over Tailscale goes both ways unless the client asks for one: the caller reaches and allows the target, and
+//! the target reaches and allows the caller. Each side names the other itself, so no name travels between them.
 //!
 //! # The pairing code
 //!
@@ -23,7 +24,7 @@
 //! # The link format
 //!
 //! What one daemon sends another over TCP. The caller's first byte gives the format's version, in its high four
-//! bits, and the kind of connection, in its low four: [`PAIRING`] or [`LINK`]. The Noise prologue is the ASCII bytes
+//! bits, and the kind of connection, in its low four: [`PAIRING`], [`TAILNET_PAIRING`], or [`LINK`]. The Noise prologue is the ASCII bytes
 //! of [`PROLOGUE`] followed by that byte, so that a handshake made for another version or kind fails. After the byte
 //! every message is a frame: a two-byte big-endian length, then that many bytes, one Noise message, of at most
 //! [`HANDSHAKE_FRAME`] bytes while the handshake lasts.
@@ -34,6 +35,20 @@
 //! seconds after it accepted the connection. A caller that finds the target's key is its own closes the connection
 //! before its last message. Once the handshake ends, the target sends one transport message, [`GRANTED`] once it
 //! keeps the caller's key, or [`REFUSED`], and closes the connection.
+//!
+//! A pairing over Tailscale is `Noise_XX_25519_ChaChaPoly_BLAKE2s`, every handshake payload empty, and proves nothing
+//! of itself: Tailscale on each machine is the proof. The caller dials an address its own Tailscale gives a device
+//! signed in as the same Tailscale user as the caller's machine, neither tagged nor shared in. The target, having read
+//! the first byte and nothing more, asks its own Tailscale who is at the connection's source address and port, and goes
+//! on only for such a device of its own user; for any other, or where its Tailscale cannot say, it closes the
+//! connection having sent nothing, and so does one whose handshake has not ended five seconds after it accepted the
+//! connection. A caller that finds the target's key is its own closes the connection before its last message. Once the
+//! handshake ends, the caller sends one transport message: [`ONE_WAY`], or [`BOTH_WAYS`] followed by the port, two
+//! bytes big-endian and never 0, at which it listens at the address the connection comes from. The target keeps the
+//! caller's key among the machines it allows, and, both ways, among those it reaches, at that address and port, under
+//! the name its own Tailscale gives the caller's device, and answers with one transport message, [`GRANTED`] once it
+//! keeps them, or [`REFUSED`] where another machine has that name in either list, or the lists could not be written,
+//! and closes the connection.
 //!
 //! A link is `Noise_IK_25519_ChaChaPoly_BLAKE2s`, every handshake payload empty: the caller knows the target's key
 //! from pairing, and sends its own in the first message, so that the target learns which of the machines it allows is
@@ -49,11 +64,11 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// The version of the machines protocol's messages. Any change a peer of the previous version would misread raises
 /// it.
-pub const MACHINES_VERSION: u32 = 1;
+pub const MACHINES_VERSION: u32 = 2;
 
 /// The line a client sends first to speak the machines protocol, and the line the daemon answers it with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +114,17 @@ pub enum MachinesRequest {
     /// far daemon's connection does, which begins, as every connection does, with that daemon's `Hello`; or with
     /// [`MachinesAnswer::Unreachable`] or [`MachinesAnswer::Refused`].
     Link { name: String },
+    /// The devices on the tailnet signed in as the same Tailscale user as this machine, as this machine's Tailscale
+    /// lists them, contacting none of them. Answered with [`MachinesAnswer::Tailnet`], or with
+    /// [`MachinesAnswer::Refused`] where Tailscale cannot be asked, as where it is not installed, not running, or
+    /// signed out.
+    Tailnet,
+    /// Pairs over Tailscale with no code with `device`, one of the devices [`MachinesRequest::Tailnet`] lists, by the
+    /// name Tailscale gives it or by one of its addresses, dialing it at `port`, or at [`SHARED_PORT`] if `None`. This
+    /// daemon keeps it as `name`, or as Tailscale names it if `None`, to reach, and, `both_ways`, to allow, as the
+    /// device's daemon keeps this machine by the name its own Tailscale gives it. Answered with
+    /// [`MachinesAnswer::Paired`] once both sides keep the pairing.
+    PairTailnet { device: String, name: Option<String>, port: Option<u16>, both_ways: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +140,16 @@ pub enum MachinesAnswer {
     Machines {
         reaches: Vec<Reached>,
         allowed: Vec<String>,
+    },
+    /// The devices a [`MachinesRequest::Tailnet`] asked for, in the order of their names.
+    Tailnet {
+        devices: Vec<TailnetDevice>,
+    },
+    /// The pairing a [`MachinesRequest::PairTailnet`] made: the name this daemon keeps the device by, and the address
+    /// it reaches it at.
+    Paired {
+        name: String,
+        address: SocketAddr,
     },
     Done,
     /// A request the daemon will not carry out, or could not, and why, in words for the user.
@@ -144,6 +180,19 @@ pub struct Reached {
     pub addresses: Vec<SocketAddr>,
 }
 
+/// A device on the tailnet signed in as the same Tailscale user as this machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailnetDevice {
+    /// What Tailscale calls it: the first label of its name on the tailnet, or else the name its system gives itself.
+    pub name: String,
+    /// Its IPv4 addresses on the tailnet, as Tailscale gives them.
+    pub addresses: Vec<IpAddr>,
+    /// Whether Tailscale says it is online.
+    pub online: bool,
+    /// The name of the machine this one reaches at one of those addresses, if it reaches one.
+    pub reached: Option<String>,
+}
+
 /// Why `name` cannot name a machine, if it cannot: it must hold at least one character and at most 64, none of them
 /// a control character, since it is drawn in a terminal, and neither begin nor end with white space.
 pub fn name_fault(name: &str) -> Option<&'static str> {
@@ -171,6 +220,19 @@ pub const PAIRING: u8 = 0x11;
 
 /// The first byte of a link: format version 1, kind 2.
 pub const LINK: u8 = 0x12;
+
+/// The first byte of a pairing over Tailscale: format version 1, kind 3.
+pub const TAILNET_PAIRING: u8 = 0x13;
+
+/// What a caller pairing over Tailscale sends for a pairing one way.
+pub const ONE_WAY: u8 = 0;
+
+/// What a caller pairing over Tailscale sends, before its port, for a pairing both ways.
+pub const BOTH_WAYS: u8 = 1;
+
+/// The port at which every install listens at its Tailscale address unless told another, and which pairing over
+/// Tailscale dials unless given another.
+pub const SHARED_PORT: u16 = 7300;
 
 /// The most bytes of the connection one transport message of a link carries, which with its tag fills the largest
 /// frame.

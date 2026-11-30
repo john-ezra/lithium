@@ -1,5 +1,6 @@
 //! Two daemons, each a process of its own, pairing over loopback through their own sockets, as `lithium pair` asks,
-//! and a client of one reaching the other's threads over a link, as `lithium --on` does.
+//! and a client of one reaching the other's threads over a link, as `lithium --on` does. Pairing over Tailscale asks a
+//! stand-in for `tailscale` on each daemon's `PATH`, which answers for loopback as the test writes.
 
 mod client;
 
@@ -9,7 +10,9 @@ use lithium_protocol::{ItemKind, Writer, decode, encode};
 use lithiumd::REPLY;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -21,11 +24,25 @@ struct Daemon<'a> {
 
 impl<'a> Daemon<'a> {
     fn start(path: &'a SocketPath, listen: &str) -> Self {
+        Self::start_asking(path, listen, None)
+    }
+
+    /// Starts a daemon as [`Self::start`] does, with `tailscale`, if given, the first folder on its `PATH`.
+    fn start_asking(path: &'a SocketPath, listen: &str, tailscale: Option<&Path>) -> Self {
         // The test agent, which writes nothing, writes in place of the user's provider, whose program would run.
         std::fs::create_dir_all(path.state()).unwrap();
         let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
         std::fs::write(path.state().join("writer.json"), serde_json::to_vec(&writer).unwrap()).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_lithiumd"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lithiumd"));
+        if let Some(tailscale) = tailscale {
+            let rest = std::env::var_os("PATH").unwrap_or_default();
+            command.env(
+                "PATH",
+                std::env::join_paths(std::iter::once(tailscale.to_owned()).chain(std::env::split_paths(&rest)))
+                    .unwrap(),
+            );
+        }
+        let child = command
             .env("LITHIUM_HOME", path.home())
             .env("LITHIUM_SOCKET", &path.0)
             .env("LITHIUM_LISTEN", listen)
@@ -172,4 +189,85 @@ async fn a_machine_forgotten_loses_its_link_and_is_refused_another() {
     assert_eq!(linked.line().await, None);
     let (_, answer) = Client::link(&caller_path.0, "Mac mini").await;
     assert!(matches!(answer, MachinesAnswer::Refused { .. }), "{answer:?}");
+}
+
+/// A stand-in for this machine's `tailscale`, in a folder beside the socket at `path`, saying that this machine is
+/// `own`, signed in as user 1, that its tailnet holds `peers`, each a name, a user, and whether it is tagged, and
+/// that whoever connects is as [`whois`] last wrote. Every device's address is loopback's, where the daemons listen.
+fn tailscale(path: &SocketPath, own: &str, peers: &[(&str, i64, bool)]) -> PathBuf {
+    let folder = path.0.parent().unwrap().join("tailscale");
+    std::fs::create_dir_all(&folder).unwrap();
+    let device = |name: &str, user: i64, tagged: bool| {
+        let tags = if tagged { serde_json::json!(["tag:server"]) } else { serde_json::Value::Null };
+        serde_json::json!({
+            "DNSName": format!("{name}.example-tailnet.ts.net."), "HostName": name, "UserID": user,
+            "TailscaleIPs": ["127.0.0.1", "fd7a:115c:a1e0::1"], "Online": true, "Tags": tags,
+        })
+    };
+    let peers: serde_json::Map<_, _> =
+        peers.iter().map(|(name, user, tagged)| (format!("nodekey:{name}"), device(name, *user, *tagged))).collect();
+    let status = serde_json::json!({ "BackendState": "Running", "Self": device(own, 1, false), "Peer": peers });
+    std::fs::write(folder.join("status.json"), status.to_string()).unwrap();
+    std::fs::write(folder.join("whois.json"), "").unwrap();
+    let script = "#!/bin/sh\ncase $1 in\nstatus) cat \"$(dirname \"$0\")/status.json\" ;;\n\
+                  whois) [ -s \"$(dirname \"$0\")/whois.json\" ] || { echo 'peer not found' >&2; exit 1; }\n\
+                  cat \"$(dirname \"$0\")/whois.json\" ;;\n*) exit 1 ;;\nesac\n";
+    std::fs::write(folder.join("tailscale"), script).unwrap();
+    std::fs::set_permissions(folder.join("tailscale"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    folder
+}
+
+/// Has the stand-in in `folder` say that whoever connects is the device `name`, signed in as `user`.
+fn whois(folder: &Path, name: &str, user: i64) {
+    let node = serde_json::json!({
+        "Node": { "Name": format!("{name}.example-tailnet.ts.net."), "User": user, "Addresses": ["127.0.0.1/32"] },
+        "UserProfile": { "ID": user },
+    });
+    std::fs::write(folder.join("whois.json"), node.to_string()).unwrap();
+}
+
+/// Where the daemon listens, as `lithium pair --allow` says, which makes a code no machine is given.
+fn listening(daemon: &Daemon) -> SocketAddr {
+    code_for(daemon, "nobody").1
+}
+
+/// A machine is linked to another with no code only on the word of the other's own Tailscale that the connection
+/// comes from a device of its own user: from another user's, the pairing is refused and neither machine keeps
+/// anything; from its own user's, each keeps the other both ways, by the name its own Tailscale gives it, and links.
+#[tokio::test]
+async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_ones_own_goes_both_ways() {
+    let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
+    let target_tailscale = tailscale(&target_path, "framework", &[("mac-mini", 1, false)]);
+    let caller_tailscale = tailscale(&caller_path, "mac-mini", &[("framework", 1, false)]);
+    let target = Daemon::start_asking(&target_path, "127.0.0.1:0", Some(&target_tailscale));
+    let caller = Daemon::start_asking(&caller_path, "127.0.0.1:0", Some(&caller_tailscale));
+    let (target_at, caller_at) = (listening(&target), listening(&caller));
+    let pair = MachinesRequest::PairTailnet {
+        device: "framework".to_owned(),
+        name: None,
+        port: Some(target_at.port()),
+        both_ways: true,
+    };
+    let nothing = MachinesAnswer::Machines { reaches: Vec::new(), allowed: Vec::new() };
+
+    whois(&target_tailscale, "mac-mini", 2);
+    let refused = caller.ask(&pair);
+
+    assert!(matches!(refused, MachinesAnswer::Refused { .. }), "{refused:?}");
+    assert_eq!((caller.ask(&MachinesRequest::List), target.ask(&MachinesRequest::List)), (nothing.clone(), nothing));
+
+    whois(&target_tailscale, "mac-mini", 1);
+    let paired = caller.ask(&pair);
+
+    assert_eq!(paired, MachinesAnswer::Paired { name: "framework".to_owned(), address: target_at });
+    let both = |name: &str, address| MachinesAnswer::Machines {
+        reaches: vec![Reached { name: name.to_owned(), addresses: vec![address] }],
+        allowed: vec![name.to_owned()],
+    };
+    assert_eq!(caller.ask(&MachinesRequest::List), both("framework", target_at));
+    assert_eq!(target.ask(&MachinesRequest::List), both("mac-mini", caller_at));
+    for (from, to) in [(&caller_path, "framework"), (&target_path, "mac-mini")] {
+        let (_, linked) = Client::link(&from.0, to).await;
+        assert_eq!(linked, MachinesAnswer::Done, "no link to {to}");
+    }
 }

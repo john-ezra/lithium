@@ -1,20 +1,22 @@
 //! Pairing this machine with others, and linking to them, as the protocol crate's `machines` documentation
 //! describes: the codes this daemon makes, kept in memory alone, the listeners at which other machines pair with them
-//! and link to this one, the pairing this daemon makes with another's code, the two lists, kept in `machines` in the
-//! state directory, as [`files`] says, and the links, as [`link`] says.
+//! and link to this one, the pairing this daemon makes with another's code, the pairing over Tailscale, as [`tailnet`]
+//! says, the two lists, kept in `machines` in the state directory, as [`files`] says, and the links, as [`link`] says.
 
 mod files;
 mod link;
 mod noise;
+mod tailnet;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use link::{Channel, carry};
 
+use crate::tailscale;
 use files::{Access, Allowed, Reach};
 use lithium_protocol::machines::{
-    GRANTED, HANDSHAKE_FRAME, LINK, MachinesAnswer, MachinesRequest, PAIRING, PairingCode, REFUSED, Reached, Side,
-    name_fault,
+    GRANTED, HANDSHAKE_FRAME, LINK, MachinesAnswer, MachinesRequest, PAIRING, PairingCode, REFUSED, Reached,
+    SHARED_PORT, Side, TAILNET_PAIRING, name_fault,
 };
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use std::io;
@@ -89,6 +91,10 @@ impl Machines {
             MachinesRequest::Forget { name, side } => self.forget(&name, side),
             MachinesRequest::Link { name } => {
                 return self.link(&name).await.map_or_else(Answered::Said, Answered::Linked);
+            }
+            MachinesRequest::Tailnet => self.tailnet().await,
+            MachinesRequest::PairTailnet { device, name, port, both_ways } => {
+                self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT), both_ways).await
             }
         };
         Answered::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
@@ -181,25 +187,22 @@ impl Machines {
         Ok(key)
     }
 
-    /// Listens for other machines at `address` for as long as the future runs, trying again while the address cannot
-    /// be listened at, and answers each connection, handing `serve` the connection each link carries, to serve as a
-    /// client's.
-    pub(crate) async fn listen(self: Arc<Self>, address: SocketAddr, serve: mpsc::UnboundedSender<DuplexStream>) {
+    /// Listens for other machines at `place` for as long as the future runs, trying again while it cannot be listened
+    /// at, and answers each connection, handing `serve` the connection each link carries, to serve as a client's.
+    pub(crate) async fn listen(self: Arc<Self>, place: Listen, serve: mpsc::UnboundedSender<DuplexStream>) {
         let mut said = false;
         let listener = loop {
-            match TcpListener::bind(address).await {
-                Ok(listener) => break listener,
-                Err(error) => {
+            match place.bind().await {
+                Ok(bound) => break bound,
+                Err(why) => {
                     if !std::mem::replace(&mut said, true) {
-                        eprintln!(
-                            "lithiumd: cannot listen for other machines at {address} yet, and will try again: {error}"
-                        );
+                        eprintln!("lithiumd: {why}");
                     }
                     tokio::time::sleep(LISTEN_AGAIN_AFTER).await;
                 }
             }
         };
-        let bound = listener.local_addr().unwrap_or(address);
+        let (listener, bound) = listener;
         lock(&self.listening).push(bound);
         eprintln!("lithiumd: listening for other machines at {bound}");
         loop {
@@ -229,6 +232,7 @@ impl Machines {
     async fn hear(&self, mut stream: TcpStream) -> io::Result<Option<(Channel, PublicKey)>> {
         match stream.read_u8().await? {
             PAIRING => self.paired(stream).await.map(|()| None),
+            TAILNET_PAIRING => self.paired_over_tailnet(stream).await.map(|()| None),
             LINK => self.linked(stream).await,
             _ => Ok(None),
         }
@@ -342,21 +346,71 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The addresses at which other machines pair with this one: those `LITHIUM_LISTEN` names, each an IP address and a
-/// port, separated by spaces or commas, or none where it is unset.
-pub fn listen_addresses() -> Result<Vec<SocketAddr>, String> {
+/// A place at which the daemon listens for other machines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listen {
+    /// An IP address and a port.
+    At(SocketAddr),
+    /// This machine's address on the tailnet, as its Tailscale gives it, at a port.
+    Tailscale { port: u16 },
+}
+
+/// The word `LITHIUM_LISTEN` takes for this machine's address on the tailnet, alone for [`SHARED_PORT`] or followed by
+/// a colon and another port.
+pub(crate) const TAILSCALE: &str = "tailscale";
+
+impl From<SocketAddr> for Listen {
+    fn from(address: SocketAddr) -> Self {
+        Self::At(address)
+    }
+}
+
+impl Listen {
+    /// A listener at this place, and where it listens, or, for the log, why there is none yet.
+    async fn bind(self) -> Result<(TcpListener, SocketAddr), String> {
+        let cannot = |why: &dyn std::fmt::Display| match self {
+            Self::At(address) => {
+                format!("cannot listen for other machines at {address} yet, and will try again: {why}")
+            }
+            Self::Tailscale { .. } => format!(
+                "cannot listen for other machines at this machine's Tailscale address yet, and will try again: {why}"
+            ),
+        };
+        let address = match self {
+            Self::At(address) => address,
+            Self::Tailscale { port } => {
+                let status = tailscale::status().await.map_err(|why| cannot(&why))?;
+                let address = status.addresses.first().ok_or_else(|| cannot(&tailscale::Unavailable::NoAddress))?;
+                SocketAddr::new(*address, port)
+            }
+        };
+        let listener = TcpListener::bind(address).await.map_err(|error| cannot(&error))?;
+        let bound = listener.local_addr().unwrap_or(address);
+        Ok((listener, bound))
+    }
+}
+
+/// The places at which other machines pair with this one: those `LITHIUM_LISTEN` names, separated by spaces or
+/// commas, each an IP address and a port or [`TAILSCALE`], or none where it is unset.
+pub fn listen_addresses() -> Result<Vec<Listen>, String> {
     let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else { return Ok(Vec::new()) };
     let listen = listen.into_string().map_err(|_| "LITHIUM_LISTEN is not UTF-8")?;
-    listen
-        .split([' ', ','])
-        .filter(|address| !address.is_empty())
-        .map(|address| {
-            address.parse().map_err(|_| {
-                format!(
-                    "LITHIUM_LISTEN holds {address:?}, which is not an IP address and a port, as 192.0.2.7:7300 or \
-                     [2001:db8::7]:7300"
-                )
-            })
-        })
-        .collect()
+    listen.split([' ', ',']).filter(|place| !place.is_empty()).map(listen_place).collect()
+}
+
+fn listen_place(place: &str) -> Result<Listen, String> {
+    let port = match place.strip_prefix(TAILSCALE) {
+        Some("") => Some(Ok(SHARED_PORT)),
+        Some(port) => port.strip_prefix(':').map(str::parse),
+        None => None,
+    };
+    match port {
+        Some(Ok(port)) => Ok(Listen::Tailscale { port }),
+        _ => place.parse().map(Listen::At).map_err(|_| {
+            format!(
+                "LITHIUM_LISTEN holds {place:?}, which is not an IP address and a port, as 192.0.2.7:7300 or \
+                 [2001:db8::7]:7300, nor {TAILSCALE} or {TAILSCALE}:<port>, for this machine's Tailscale address"
+            )
+        }),
+    }
 }
