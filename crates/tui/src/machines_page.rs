@@ -1,5 +1,6 @@
 //! The machines page, which c in the list shows in its place, as T3 Code's settings show the machines it links with:
-//! this machine, and where its daemon listens for other machines; each machine linked with this one, once, whichever
+//! this machine, how other machines can reach it, which enter there chooses among three, and where its daemon listens
+//! for them; each machine linked with this one, once, whichever
 //! ways it is linked, with its direction, its addresses, and how its link stands; and the devices on the tailnet signed
 //! in to Tailscale as this machine's user that this machine does not reach, which the daemon reads from this machine's
 //! Tailscale as the page opens and again on r.
@@ -15,7 +16,9 @@
 //!
 //! Each goes to this machine's daemon, which alone pairs and keeps the pairings, and knows a machine by its key, and
 //! which tells the interface of every change, by whichever client, as [`lithium_protocol::DaemonMessage::Machines`],
-//! and of where it listens, as [`lithium_protocol::DaemonMessage::Reachability`]. What the page shows of a direction is what the daemon last told, never what the page asked.
+//! and of how this machine can be reached, with where it listens, as [`lithium_protocol::DaemonMessage::Reachability`].
+//! What the page shows of a direction, or of how this machine can be reached, is what the daemon last told, never what
+//! the page asked.
 
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
@@ -46,6 +49,8 @@ pub enum Chosen {
 /// around it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
+    /// How this machine can be reached, the first row.
+    Reachable,
     Linked(Named),
     /// A device on the tailnet this machine does not reach, by the address the daemon dials it at, its first, which is its own
     /// on the tailnet as its name need not be.
@@ -100,6 +105,12 @@ enum Switch {
 
 const SWITCHES: [Switch; 3] = [Switch::There, Switch::Back, Switch::Forget];
 
+/// How this machine can be reached, each value in the order the choice of it lists them.
+const CHOICES: [ReachableBy; 3] = [ReachableBy::Nobody, ReachableBy::Code, ReachableBy::Tailscale];
+
+/// The width of the labels of the lines under This machine, in columns, the longer's.
+const LABEL: usize = "Listens for other machines at".len();
+
 /// What the page asks the user to type, or to confirm.
 #[derive(Clone, Debug)]
 enum Asking {
@@ -113,6 +124,9 @@ enum Asking {
     Allowed,
     /// Whether to turn off a switch of the machine shown, by asking the daemon the forgetting, which ctrl+y confirms.
     TurnOff(Switch, MachinesRequest),
+    /// Whether to let no machine reach this one, which ends the links of the machines it allows, and which ctrl+y
+    /// confirms.
+    Nobody,
 }
 
 /// A code the daemon made for one machine to pair with this one, as the page shows it until it is used, runs out, or
@@ -143,8 +157,9 @@ pub struct MachinesPage {
     pub named: KeysLine,
     /// Each machine linked with this one, as the daemon last told, once it has.
     machines: Option<Vec<Linked>>,
-    /// Where the daemon listens for other machines, as it last told.
-    listening: Vec<SocketAddr>,
+    /// How this machine can be reached, and where the daemon listens for other machines, as the daemon last told them,
+    /// once it has, in the one message that carries both, so that the two shown never disagree.
+    reachable: Option<(ReachableBy, Vec<SocketAddr>)>,
     /// The tailnet as the daemon last listed it, or why it could not, once it has answered since the page opened.
     tailnet: Option<Result<Tailnet, String>>,
     /// The number of the request for the tailnet's devices yet to be answered, if any. It waits apart from `waiting`,
@@ -153,6 +168,12 @@ pub struct MachinesPage {
     cursor: Option<Row>,
     /// The machine whose view shows, and the row of the view the cursor is on.
     opened: Option<(Named, Switch)>,
+    /// The value of how this machine can be reached that the cursor is on, while the choice of it shows in the list's
+    /// place.
+    choosing: Option<ReachableBy>,
+    /// The value the daemon last refused to set how this machine can be reached to, and why, which the choice shows
+    /// under that value until it is left or asked again.
+    refused: Option<(ReachableBy, String)>,
     /// What the user is asked to type, if anything, and what they have typed.
     asking: Option<(Asking, String)>,
     code: Option<Code>,
@@ -160,6 +181,8 @@ pub struct MachinesPage {
     waiting: Option<(u64, MachinesRequest)>,
     /// Whether the daemon has told the lists since the last request was asked.
     listed_since_asked: bool,
+    /// Whether the daemon has told how this machine can be reached since the last request was asked.
+    reached_since_asked: bool,
     /// Whether the daemon answered that it changed the lists, which it has yet to tell. Until it does the page shows
     /// the lists from before, and asks nothing more, so that a key pressed again is not taken for a second request.
     settling: bool,
@@ -198,15 +221,18 @@ impl MachinesPage {
             keys,
             named,
             machines: None,
-            listening: Vec::new(),
+            reachable: None,
             tailnet: None,
             listing: None,
             cursor: None,
             opened: None,
+            choosing: None,
+            refused: None,
             asking: None,
             code: None,
             waiting: None,
             listed_since_asked: false,
+            reached_since_asked: false,
             settling: false,
             asked: 0,
             said: None,
@@ -215,10 +241,11 @@ impl MachinesPage {
         }
     }
 
-    /// Shows the page as it is first opened: the list, nothing asked, no code, the cursor on the first machine, and
-    /// the tailnet's devices yet to be listed, which the daemon is to be asked for.
+    /// Shows the page as it is first opened: the list, nothing asked, no code, the cursor on its first row, and the
+    /// tailnet's devices yet to be listed, which the daemon is to be asked for.
     pub fn open(&mut self) -> Option<Chosen> {
         (self.asking, self.code, self.said, self.tailnet, self.opened) = (None, None, None, None, None);
+        (self.choosing, self.refused) = (None, None);
         self.cursor = self.rows_in_order().into_iter().next();
         self.view.visible(true);
         self.list_tailnet()
@@ -246,7 +273,7 @@ impl MachinesPage {
         let now = match &self.cursor {
             Some(Row::Device(ip)) => machines.iter().find(|linked| reached_at(linked, *ip)),
             Some(Row::Linked(named)) => named.now(before, &machines),
-            None => None,
+            Some(Row::Reachable) | None => None,
         };
         let cursor = now.map(|linked| Row::Linked(Named::of(linked)));
         let opened = self.opened.take();
@@ -267,9 +294,11 @@ impl MachinesPage {
         (self.listed_since_asked, self.settling) = (true, false);
     }
 
-    /// Takes where the daemon listens, `listening`, as the daemon now has it, with how this machine can be reached.
-    pub fn reached(&mut self, _by: ReachableBy, listening: Vec<SocketAddr>) {
-        self.listening = listening;
+    /// Takes how this machine can be reached, `by`, and where the daemon listens, `listening`, as the daemon now has
+    /// them.
+    pub fn reached(&mut self, by: ReachableBy, listening: Vec<SocketAddr>) {
+        self.reachable = Some((by, listening));
+        (self.reached_since_asked, self.settling) = (true, false);
     }
 
     /// Changes the rows by `change`, keeping the cursor on what it was on where that is still listed, or else at its
@@ -309,6 +338,26 @@ impl MachinesPage {
         let Some((_, asked)) = self.waiting.take_if(|(waits_on, _)| *waits_on == request) else {
             return self.code.is_some();
         };
+        if let MachinesRequest::SetReachability { by } = asked {
+            let refused = match answer {
+                Ok(MachinesAnswer::Reachability { .. }) => {
+                    self.settling = !self.reached_since_asked;
+                    None
+                }
+                Err(reason) | Ok(MachinesAnswer::Refused { reason } | MachinesAnswer::Unreachable { reason }) => {
+                    Some(shown_reason(app, &reason))
+                }
+                Ok(_) => Some("the daemon answered with what was not asked".to_owned()),
+            };
+            match (refused, self.choosing) {
+                (Some(reason), Some(_)) => self.refused = Some((by, reason)),
+                (Some(reason), None) => {
+                    self.said = Some((format!("Cannot change how this machine can be reached: {reason}"), true));
+                }
+                (None, _) => {}
+            }
+            return self.code.is_some();
+        }
         let failed = |doing: &str, reason: &str| (format!("Cannot {doing}: {}", shown_reason(app, reason)), true);
         let doing = match &asked {
             MachinesRequest::Allow { .. } => "make a code",
@@ -348,7 +397,7 @@ impl MachinesPage {
     /// Takes `text`, pasted, as typed, if the page asks for something to be typed.
     pub fn paste(&mut self, text: &str) {
         if let Some((asking, typed)) = &mut self.asking
-            && !matches!(asking, Asking::TurnOff(..))
+            && !matches!(asking, Asking::TurnOff(..) | Asking::Nobody)
         {
             typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
         }
@@ -374,6 +423,9 @@ impl MachinesPage {
         if self.opened.is_some() {
             return self.view_key(key);
         }
+        if self.choosing.is_some() {
+            return self.choice_key(key);
+        }
         let rows = self.rows_in_order();
         let at = self.cursor.as_ref().and_then(|cursor| rows.iter().position(|row| row == cursor)).unwrap_or(0);
         match () {
@@ -386,6 +438,9 @@ impl MachinesPage {
             () if key.matches("p") => self.asking = Some((Asking::Address, String::new())),
             () if key.matches("a") => self.asking = Some((Asking::Allowed, String::new())),
             () if key.matches("enter") => match self.cursor.clone() {
+                Some(Row::Reachable) if let Some((by, _)) = self.reachable => {
+                    (self.choosing, self.refused) = (Some(by), None);
+                }
                 Some(Row::Linked(named)) if self.machine(&named).is_some() => {
                     self.opened = Some((named, Switch::There));
                 }
@@ -432,6 +487,36 @@ impl MachinesPage {
         None
     }
 
+    /// Acts on `key` while the choice of how this machine can be reached shows: escape goes back to the list, and
+    /// enter sets the value the cursor is on, which only that does.
+    fn choice_key(&mut self, key: &KeyEvent) -> Option<Chosen> {
+        let on = self.choosing?;
+        let at = CHOICES.iter().position(|by| *by == on).unwrap_or(0);
+        match () {
+            () if key.matches("escape") => (self.choosing, self.refused) = (None, None),
+            () if key.matches("up") => self.choosing = Some(CHOICES[at.saturating_sub(1)]),
+            () if key.matches("down") => self.choosing = Some(CHOICES[(at + 1).min(CHOICES.len() - 1)]),
+            () if key.kind == KeyEventKind::Repeat || self.busy() => {}
+            () if key.matches("enter") => return self.reach_by(on),
+            () => {}
+        }
+        None
+    }
+
+    /// Sets how this machine can be reached to `by`, where it is not that now, asking first where that ends the links
+    /// of machines this one allows.
+    fn reach_by(&mut self, by: ReachableBy) -> Option<Chosen> {
+        if self.reachable.as_ref()?.0 == by {
+            return None;
+        }
+        let allows = self.machines.iter().flatten().any(|linked| linked.allowed.is_some());
+        if by == ReachableBy::Nobody && allows {
+            self.asking = Some((Asking::Nobody, String::new()));
+            return None;
+        }
+        Some(self.ask(MachinesRequest::SetReachability { by }))
+    }
+
     /// Turns `switch` of the machine shown: off, once confirmed, by forgetting that way, or, for the way back, on,
     /// where it can be from here, by pairing over Tailscale with that machine alone.
     fn turn(&mut self, switch: Switch) -> Option<Chosen> {
@@ -456,16 +541,29 @@ impl MachinesPage {
     }
 
     /// Where to dial `linked`, which this machine reaches, to ask it to reach this one, or why it cannot be asked from
-    /// here: it must be one of the user's devices on the tailnet, and this machine must listen at its address there.
+    /// here: this machine must let machines reach it, and listen at its address on the tailnet, and `linked` must be
+    /// one of the user's devices there.
     fn back_from_here(&self, linked: &Linked) -> Result<SocketAddr, String> {
         let name = linked.name();
         let elsewhere =
             format!("on {name}, link it to this machine, or make a code here with a for {name} to pair with.");
+        match &self.reachable {
+            None => return Err("Asking the daemon how this machine can be reached.".to_owned()),
+            Some((ReachableBy::Nobody, _)) => {
+                return Err(format!(
+                    "This machine can be reached by nobody, so {name} could not reach it: set Can be reached by, the \
+                     page's first row, to let machines in."
+                ));
+            }
+            Some((_, listening)) if listening.is_empty() => {
+                return Err(format!(
+                    "This machine listens at no address yet, so {name} could not reach it: its daemon tries again \
+                     every five seconds to listen where it was told to."
+                ));
+            }
+            Some(_) => {}
+        }
         match &self.tailnet {
-            _ if self.listening.is_empty() => Err(format!(
-                "This machine listens for no other machine, so {name} could not reach it: start its daemon with \
-                 LITHIUM_LISTEN naming where other machines reach it."
-            )),
             None => Err(format!("Asking Tailscale whether {name} can be asked from here.")),
             Some(Err(reason)) => Err(format!(
                 "Tailscale here cannot be asked ({reason}), so {name} cannot be asked from here: {elsewhere}"
@@ -491,13 +589,17 @@ impl MachinesPage {
     /// text, and any other key leaves it on, but a key held down, which asked it.
     fn typed(&mut self, key: &KeyEvent) -> Option<Chosen> {
         let (asking, typed) = self.asking.as_mut()?;
-        if let Asking::TurnOff(_, off) = asking {
+        let confirmed = match asking {
+            Asking::TurnOff(_, off) => Some(off.clone()),
+            Asking::Nobody => Some(MachinesRequest::SetReachability { by: ReachableBy::Nobody }),
+            _ => None,
+        };
+        if let Some(confirmed) = confirmed {
             if key.kind == KeyEventKind::Repeat {
                 return None;
             }
-            let off = off.clone();
             self.asking = None;
-            return key.matches("ctrl+y").then(|| self.ask(off));
+            return key.matches("ctrl+y").then(|| self.ask(confirmed));
         }
         match key.code {
             KeyCode::Escape => self.asking = None,
@@ -519,7 +621,7 @@ impl MachinesPage {
                         return Some(self.ask(MachinesRequest::Pair { name: typed.to_owned(), address, code }));
                     }
                     Asking::Allowed => return Some(self.ask(MachinesRequest::Allow { name: typed.to_owned() })),
-                    Asking::TurnOff(..) => unreachable!("turning off is confirmed before"),
+                    Asking::TurnOff(..) | Asking::Nobody => unreachable!("a question is confirmed before"),
                 };
                 match next {
                     Ok(next) => self.asking = Some((next, String::new())),
@@ -541,7 +643,7 @@ impl MachinesPage {
     fn ask(&mut self, asked: MachinesRequest) -> Chosen {
         self.asked += 1;
         self.waiting = Some((self.asked, asked.clone()));
-        self.listed_since_asked = false;
+        (self.listed_since_asked, self.reached_since_asked, self.refused) = (false, false, None);
         Chosen::Ask { request: self.asked, asked }
     }
 
@@ -560,7 +662,7 @@ impl MachinesPage {
         let Some(machines) = &self.machines else { return Vec::new() };
         let linked = machines.iter().map(|linked| Row::Linked(Named::of(linked)));
         let devices = self.unlinked().filter_map(|device| device.addresses.first().copied().map(Row::Device));
-        linked.chain(devices).collect()
+        [Row::Reachable].into_iter().chain(linked).chain(devices).collect()
     }
 
     /// The tailnet's devices as the daemon last listed them, if it could, but those at an address the daemon says this
@@ -583,6 +685,9 @@ impl MachinesPage {
                 let turns = if *switch == Switch::Forget { "forget" } else { "turn off" };
                 return vec![Hint::own("ctrl+y", turns), Hint::own("any other key", "keeps it")];
             }
+            Some((Asking::Nobody, _)) => {
+                return vec![Hint::own("ctrl+y", "let nobody in"), Hint::own("any other key", "keeps it")];
+            }
             Some((asking, _)) => {
                 let enter = match asking {
                     Asking::Name(..) => "pair",
@@ -595,6 +700,13 @@ impl MachinesPage {
             None => {}
         }
         let mut keys = Vec::new();
+        if let Some(on) = self.choosing {
+            if !self.busy() && self.reachable.as_ref().is_some_and(|(by, _)| *by != on) {
+                keys.push(Hint::own("enter", "set"));
+            }
+            keys.extend(MOVE_KEYS.iter().cloned());
+            return keys;
+        }
         if !self.busy() && self.machines.is_some() {
             match (&self.opened, self.shown()) {
                 (Some((_, switch)), Some(linked)) => {
@@ -613,6 +725,8 @@ impl MachinesPage {
                     }
                 }
                 _ => match self.cursor {
+                    Some(Row::Reachable) if self.reachable.is_some() => keys.push(Hint::own("enter", "choose")),
+                    Some(Row::Reachable) => {}
                     Some(Row::Linked(_)) => keys.push(Hint::own("enter", "open")),
                     Some(Row::Device(_)) => keys.push(Hint::own("enter", "link")),
                     None => {}
@@ -632,6 +746,9 @@ impl MachinesPage {
             Asking::Code(address) => format!("Pairing code from {address}: "),
             Asking::Name(address, _) => format!("Name to know {address} by: "),
             Asking::Allowed => "Name to know the machine that pairs with the code by: ".to_owned(),
+            Asking::Nobody => {
+                return Some("Let nobody reach this machine? The machines it allows lose their links to it.".to_owned());
+            }
             Asking::TurnOff(switch, _) => {
                 let name = one_line(app, self.shown().map_or("", Linked::name));
                 return Some(match switch {
@@ -680,15 +797,16 @@ impl MachinesPage {
             self.notice.fg(if refusing { theme.error } else { theme.muted });
         }
         let named = match self.asking {
-            Some((Asking::TurnOff(..), _)) => self.named.asked(app, self.keys_now(), usize::from(width)),
+            Some((Asking::TurnOff(..) | Asking::Nobody, _)) => self.named.asked(app, self.keys_now(), usize::from(width)),
             _ => self.named.row(app, self.keys_now(), usize::from(width)),
         };
         self.keys.set_text(named);
         let mut lines = Lines { app, theme, inside, drawn: Vec::new() };
-        match (&self.machines, self.shown()) {
-            (None, _) => lines.said("Asking the daemon which machines this one is linked with.", 0),
-            (Some(_), Some(linked)) => self.view_lines(&mut lines, linked, &down),
-            (Some(machines), None) => self.list_lines(&mut lines, machines, &down, now),
+        match (&self.machines, self.shown(), self.choosing) {
+            (None, _, _) => lines.said("Asking the daemon which machines this one is linked with.", 0),
+            (Some(_), _, Some(on)) => self.choice_lines(&mut lines, on),
+            (Some(_), Some(linked), None) => self.view_lines(&mut lines, linked, &down),
+            (Some(machines), None, None) => self.list_lines(&mut lines, machines, &down, now),
         }
         self.rows.clear();
         let room = usize::from(height).saturating_sub(2 + usize::from(asked.is_some()) + noticed.len());
@@ -709,12 +827,24 @@ impl MachinesPage {
     ) {
         let (app, muted) = (lines.app, Some(self.theme.muted));
         lines.text("This machine");
-        let listening: Vec<String> = self.listening.iter().map(SocketAddr::to_string).collect();
-        let listens = match &listening[..] {
-            [] => "nowhere, so no other machine can reach it".to_owned(),
-            addresses => addresses.join(", "),
-        };
-        lines.add(None, &[("  Listens for other machines at".to_owned(), muted), (listens, None)], None);
+        let chosen = Some(self.cursor == Some(Row::Reachable));
+        let label = pad(app, "Can be reached by", LABEL);
+        match &self.reachable {
+            Some((by, listening)) => {
+                let room = lines.inside.saturating_sub(4 + LABEL + 3);
+                let value = match reachable_by(*by) {
+                    full if columns(app, full) <= room => full,
+                    _ => reachable_by_shortly(*by),
+                };
+                lines.add(chosen, &[(label, None), (value.to_owned(), None)], None);
+                let listens = match &listening[..] {
+                    [] => "nowhere".to_owned(),
+                    addresses => addresses.iter().map(SocketAddr::to_string).collect::<Vec<_>>().join(", "),
+                };
+                lines.add(None, &[("    Listens for other machines at".to_owned(), muted), (listens, None)], None);
+            }
+            None => lines.add(chosen, &[(label, None), ("not yet told by the daemon".to_owned(), muted)], None),
+        }
         lines.text("");
         lines.add(None, &[("Linked".to_owned(), None)], Some(("direction".to_owned(), muted)));
         let named: Vec<[String; 2]> = machines
@@ -750,8 +880,13 @@ impl MachinesPage {
             let addresses: Vec<String> = code.listening.iter().map(SocketAddr::to_string).collect();
             lines.said(
                 &match &addresses[..] {
-                    [] => "This daemon listens at no address yet: start it with LITHIUM_LISTEN naming where other \
-                           machines reach it."
+                    [] if self.reachable.as_ref().is_some_and(|(by, _)| *by == ReachableBy::Nobody) => {
+                        "This machine can be reached by nobody, so no machine can pair with the code: Can be reached \
+                         by, above, lets machines in."
+                            .to_owned()
+                    }
+                    [] => "This daemon listened at no address as it made the code: the code is good at any address \
+                           shown above, under This machine."
                         .to_owned(),
                     addresses => format!(
                         "On {name}, pair with a pairing link, or with an address of {} and the code.",
@@ -793,6 +928,29 @@ impl MachinesPage {
                 if devices.is_empty() {
                     lines.said("None: this machine reaches every other device signed in to Tailscale as its user.", 4);
                 }
+            }
+        }
+    }
+
+    /// Adds the lines of the choice of how this machine can be reached to `lines`, the cursor on `on`: each value, the
+    /// one in force marked, with what it lets in, and why the daemon refused it, where it last did.
+    fn choice_lines(&self, lines: &mut Lines, on: ReachableBy) {
+        let muted = Some(self.theme.muted);
+        let (now, listening) = self.reachable.as_ref().map_or((None, &[][..]), |(by, at)| (Some(*by), &at[..]));
+        let listens = match listening {
+            [] => "listens nowhere".to_owned(),
+            addresses => {
+                format!("listens at {}", addresses.iter().map(SocketAddr::to_string).collect::<Vec<_>>().join(", "))
+            }
+        };
+        lines.add(None, &[("Can be reached by".to_owned(), None), (listens, muted)], None);
+        lines.text("");
+        for by in CHOICES {
+            let mark = if now == Some(by) { "●" } else { "○" };
+            lines.add(Some(on == by), &[(format!("{mark} {}", reachable_by(by)), None)], None);
+            lines.said(lets_in(by), 6);
+            if let Some((_, reason)) = self.refused.as_ref().filter(|(refused, _)| *refused == by) {
+                lines.said_in(&format!("Cannot set it: {reason}"), 6, self.theme.error);
             }
         }
     }
@@ -891,8 +1049,13 @@ impl Lines<'_> {
 
     /// Adds `said`, muted, broken into lines `indent` columns in.
     fn said(&mut self, said: &str, indent: usize) {
+        self.said_in(said, indent, self.theme.muted);
+    }
+
+    /// Adds `said` in `color`, broken into lines `indent` columns in.
+    fn said_in(&mut self, said: &str, indent: usize, color: Color) {
         for piece in wrapped(self.app, said, self.inside.saturating_sub(indent)) {
-            self.add(None, &[(format!("{}{piece}", " ".repeat(indent)), Some(self.theme.muted))], None);
+            self.add(None, &[(format!("{}{piece}", " ".repeat(indent)), Some(color))], None);
         }
     }
 }
@@ -905,6 +1068,32 @@ fn stands(theme: Theme, disconnected: Option<&Disconnected>) -> Part {
             (word.to_owned(), Some(theme.warning))
         }
         None => ("connected".to_owned(), Some(theme.success)),
+    }
+}
+
+/// Who can reach this machine, set to `by`, in words that follow "Can be reached by".
+fn reachable_by(by: ReachableBy) -> &'static str {
+    match by {
+        ReachableBy::Nobody => "Nobody",
+        ReachableBy::Code => "Machines paired by code",
+        ReachableBy::Tailscale => "Your Tailscale devices, and machines paired by code",
+    }
+}
+
+/// [`reachable_by`] in fewer words, for a narrow terminal.
+fn reachable_by_shortly(by: ReachableBy) -> &'static str {
+    match by {
+        ReachableBy::Tailscale => "Your Tailscale devices, and by code",
+        by => reachable_by(by),
+    }
+}
+
+/// What this machine lets in, set to be reached by `by`.
+fn lets_in(by: ReachableBy) -> &'static str {
+    match by {
+        ReachableBy::Nobody => "No other machine: the daemon listens nowhere, and the links of machines it allows end.",
+        ReachableBy::Code => "A machine that pairs with a code made here, and the machines this one allows.",
+        ReachableBy::Tailscale => "As by code, and also your devices on Tailscale, which pair with no code.",
     }
 }
 
@@ -968,8 +1157,9 @@ mod tests {
         ];
         app.proxy().send(listed(machines.clone())).unwrap();
         let page = settled(&app);
-        app.press("down");
-        app.press("down");
+        for _ in 0..3 {
+            app.press("down");
+        }
         app.press("enter");
         let opened = settled(&app);
         machines[2].reaches = reaching("hs420");

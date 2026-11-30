@@ -9,7 +9,7 @@ use super::{Machines, PAIRED_WITHIN, files, lock, named, said};
 use crate::tailscale::{self, Owner};
 use lithium_protocol::machines::{
     BOTH_WAYS, Entry, GRANTED, HANDSHAKE_FRAME, MachinesAnswer, ONE_WAY, ONLY_BACK, REFUSED, TAILNET_PAIRING,
-    TailnetDevice, Ways,
+    ReachableBy, TailnetDevice, Ways,
 };
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -74,6 +74,12 @@ impl Machines {
         }
         let back = match ways.back() {
             false => None,
+            true if self.reachability().0 == ReachableBy::Nobody => {
+                return Err("this machine can be reached by nobody, so the other could not reach it: let machines in, \
+                            with lithium pair --reachable-by code or Can be reached by on the machines page, or link \
+                            the other to this machine from the other"
+                    .to_owned());
+            }
             true => Some(self.tailnet_port(&status.addresses).ok_or(
                 "this machine does not listen at its IPv4 Tailscale address, so the other could not reach it: start \
                  its daemon with LITHIUM_LISTEN=tailscale, or link the other to this machine from the other",
