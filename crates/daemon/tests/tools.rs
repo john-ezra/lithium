@@ -377,8 +377,9 @@ async fn codex_is_given_the_daemons_tools_and_a_call_from_it_is_answered() {
         until("started a turn", async || std::fs::read_to_string(options_file(&path).with_extension("turn")).ok())
             .await;
     let turn: Value = serde_json::from_str(turn.trim_end()).unwrap();
-    let guidance = turn["params"]["additionalContext"].as_object().filter(|entries| !entries.is_empty());
-    for (key, entry) in guidance.unwrap_or_else(|| panic!("no guidance in {turn}")) {
+    let guidance = turn["params"]["additionalContext"].as_object().unwrap_or_else(|| panic!("no guidance in {turn}"));
+    assert!(guidance.keys().any(|key| key != "lithium_runtime"), "nothing on how to use the tools in {turn}");
+    for (key, entry) in guidance {
         let bytes = entry["value"].as_str().unwrap().len();
         assert!(bytes <= 4_000, "the entry {key} of Lithium's guidance is {bytes} bytes, more than Codex takes whole");
     }
