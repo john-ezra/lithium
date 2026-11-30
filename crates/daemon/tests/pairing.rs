@@ -220,12 +220,13 @@ async fn a_machine_switched_off_is_kept_and_not_linked_to_though_its_daemon_star
     let (_target, caller) = paired(&target_path, &caller_path);
     let switch = |caller: &Daemon, on| caller.ask(&MachinesRequest::Switch { name: "Mac mini".to_owned(), on });
 
-    assert_eq!(switch(&caller, false), MachinesAnswer::Done);
+    let switched = MachinesAnswer::Switched { stopped: 0, unstopped: 0 };
+    assert_eq!(switch(&caller, false), switched);
     caller.stop();
     let caller = Daemon::start(&caller_path, "");
     let kept = caller.linked();
     let (_, off) = Client::link(&caller_path.0, "Mac mini").await;
-    assert_eq!(switch(&caller, true), MachinesAnswer::Done);
+    assert_eq!(switch(&caller, true), switched);
     let (_, on) = Client::link(&caller_path.0, "Mac mini").await;
 
     assert_eq!(kept.iter().map(|linked| (linked.name(), linked.is_off())).collect::<Vec<_>>(), [("Mac mini", true)]);

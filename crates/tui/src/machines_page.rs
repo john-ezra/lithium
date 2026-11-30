@@ -12,8 +12,9 @@
 //! one is T3 Code's "Link back…", which asks the other machine to reach this one, and names that machine to the daemon,
 //! which goes on only where the machine that answers has its key. A machine that only reaches this one is come to be
 //! reached from the list of devices, as the daemon keeps no address of it to dial. A machine this one reaches has a
-//! third switch, Switched on, T3 Code's switch of a saved environment: off, at once and with nothing asked, the
-//! machine stays kept and nothing here links to it, until it is switched on again. Under the way from the other
+//! third switch, Switched on, T3 Code's switch of a saved environment: off, which is asked first, as it stops the
+//! tasks delegated there, the machine stays kept and nothing here links to it, until it is switched on again, which
+//! asks nothing. Under the way from the other
 //! machine to this one, where it is on, the view says whether that machine is connected now, or when it last was, as
 //! T3 Code says of each client that reaches it. Forget there forgets both. Pairing by code stays, for a machine not on
 //! the tailnet: p pairs with one by its address and code, or by a pairing link, and a makes a code for one to pair
@@ -139,7 +140,7 @@ enum Asking {
     Name(SocketAddr, PairingCode),
     /// The name to know the machine that pairs with a code by.
     Allowed,
-    /// Whether to turn off a switch of the machine shown, by asking the daemon the forgetting, which ctrl+y confirms.
+    /// Whether to turn off a switch of the machine shown, by asking the daemon this, which ctrl+y confirms.
     TurnOff(Switch, MachinesRequest),
     /// Whether to let no machine reach this one, which ends the links of the machines it allows, and which ctrl+y
     /// confirms.
@@ -421,6 +422,10 @@ impl MachinesPage {
                 self.code = Some(Code { id, code });
                 None
             }
+            (MachinesRequest::Switch { name, on }, Ok(MachinesAnswer::Switched { stopped, unstopped })) => {
+                self.settling = !self.listed_since_asked;
+                Some((machines::switched(&name, on, stopped, unstopped), false))
+            }
             (asked, Ok(MachinesAnswer::Done)) => {
                 self.settling = changed && !self.listed_since_asked;
                 machines::done(&asked).map(|said| (said, false))
@@ -584,17 +589,16 @@ impl MachinesPage {
         Some(self.ask(MachinesRequest::SetReachability { by }))
     }
 
-    /// Turns `switch` of the machine shown: off, once confirmed, by forgetting that way, or, for the way back, on,
-    /// where it can be from here, by pairing over Tailscale with that machine alone. Switching the machine on or off
-    /// forgets nothing, and is done at once, as T3 Code's switch is.
+    /// Turns `switch` of the machine shown: off, once confirmed, by forgetting that way, or by switching the machine
+    /// off, which stops the tasks delegated there; or on, at once, the machine switched off, and the way back, where
+    /// it can be from here, by pairing over Tailscale with that machine alone.
     fn turn(&mut self, switch: Switch) -> Option<Chosen> {
         let linked = self.shown()?.clone();
-        if switch == Switch::On {
-            let reached = linked.reaches.as_ref()?;
-            return Some(self.ask(MachinesRequest::Switch { name: reached.name.clone(), on: reached.off }));
-        }
         let forget = |name: &str, side, both_ways| MachinesRequest::Forget { name: name.to_owned(), side, both_ways };
+        let switched = |name: &str, on| MachinesRequest::Switch { name: name.to_owned(), on };
         let off = match (switch, &linked.reaches, linked.allowed_as()) {
+            (Switch::On, Some(reached), _) if reached.off => return Some(self.ask(switched(&reached.name, true))),
+            (Switch::On, Some(reached), _) => Some(switched(&reached.name, false)),
             (Switch::Forget, Some(reached), allowed) => Some(forget(&reached.name, Side::Reaches, allowed.is_some())),
             (Switch::Forget, None, Some(allowed)) => Some(forget(allowed, Side::Allowed, false)),
             (Switch::There, Some(reached), _) => Some(forget(&reached.name, Side::Reaches, false)),
@@ -758,7 +762,11 @@ impl MachinesPage {
     fn keys_now(&self) -> Vec<Hint> {
         match &self.asking {
             Some((Asking::TurnOff(switch, _), _)) => {
-                let turns = if *switch == Switch::Forget { "forget" } else { "turn off" };
+                let turns = match switch {
+                    Switch::Forget => "forget",
+                    Switch::On => "switch off",
+                    Switch::There | Switch::Back => "turn off",
+                };
                 return vec![Hint::own("ctrl+y", turns), Hint::own("any other key", "keeps it")];
             }
             Some((Asking::Nobody, _)) => {
@@ -833,15 +841,17 @@ impl MachinesPage {
                     "Let nobody reach this machine? The machines it allows lose their links to it.".to_owned(),
                 );
             }
-            Asking::Revoke(_, name) => {
+            Asking::Revoke(id, name) => {
                 let name = one_line(app, name);
-                return Some(format!("Revoke the code for {name}? No machine can pair with it then."));
+                return Some(format!("Revoke code {id} for {name}? No machine can pair with it then."));
             }
             Asking::TurnOff(switch, _) => {
                 let name = one_line(app, self.shown().map_or("", Linked::name));
                 return Some(match switch {
-                    // Switched at once, with nothing asked.
-                    Switch::On => return None,
+                    Switch::On => format!(
+                        "Switch off {name}? Tasks delegated there from this machine are stopped, and its threads no \
+                         longer show here."
+                    ),
                     Switch::There => {
                         format!(
                             "Stop reaching {name}? Its threads no longer show here, and agents here stop working there."
@@ -943,7 +953,7 @@ impl MachinesPage {
         }
         for code in self.unused() {
             let chosen = Some(self.cursor == Some(Row::Code(code.id)));
-            let label = pad(app, &format!("Code for {}", one_line(app, &code.name)), LABEL);
+            let label = pad(app, &format!("Code {} for {}", code.id, one_line(app, &code.name)), LABEL);
             let left = format!("not yet used, expires in {}", lasting(code.expires - self.now));
             lines.add(chosen, &[(label, None), (left, muted)], None);
         }
@@ -975,7 +985,7 @@ impl MachinesPage {
         if let Some((code, listed)) = made {
             lines.text("");
             let name = one_line(app, &listed.name);
-            lines.text(&format!("A code for {name} to pair with this machine, good once:"));
+            lines.text(&format!("Code {} for {name} to pair with this machine, good once:", listed.id));
             lines.text(&format!("    {}", code.code.written()));
             match &self.reachable {
                 None => lines.said("Not yet told by the daemon where it listens, so no pairing link shows.", 0),

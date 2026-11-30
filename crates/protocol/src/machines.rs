@@ -22,10 +22,12 @@
 //!
 //! A machine this one reaches is switched on until [`MachinesRequest::Switch`] switches it off, which the daemon keeps
 //! with the pairing: it stays kept, under its name, and the daemon links nothing to it, for an interface or for an
-//! agent, until it is switched on again, when it links as before with nothing paired anew. Of a machine it allows, the
-//! daemon says whether it holds a link to this one now, and when it last came to, as it has seen since it started and
-//! keeps in memory alone. And it lists the codes it made that no machine has used, each by a number
-//! [`MachinesRequest::Revoke`] takes, so that a code not yet used can be taken back.
+//! agent, until it is switched on again, when it links as before with nothing paired anew. Switching it off first
+//! stops, on that machine, each task this daemon's agents delegated there that has yet to end, and then ends every
+//! link this daemon holds to it, so that nothing of this machine's runs there or is linked there once it is off. Of a
+//! machine it allows, the daemon says whether it holds a link to this one now, and when it last came to, as it has
+//! seen since it started and keeps in memory alone. And it lists the codes it made that no machine has used, each by a
+//! number [`MachinesRequest::Revoke`] takes, so that a code not yet used can be taken back.
 //!
 //! # The pairing code
 //!
@@ -164,8 +166,9 @@ pub enum MachinesRequest {
     /// [`MachinesAnswer::Refused`], changing nothing, where it cannot be kept or the daemon has nowhere to listen.
     SetReachability { by: ReachableBy },
     /// Switches the machine `name`, which this one reaches, on or off, from now on and on every later start of the
-    /// daemon. Off, it stays kept, and a [`MachinesRequest::Link`] to it is refused. Answered with
-    /// [`MachinesAnswer::Done`].
+    /// daemon. Off, it stays kept, each task delegated there from this machine that has yet to end is stopped there
+    /// and ends here as cancelled, every link this daemon holds to it ends, and a [`MachinesRequest::Link`] to it is
+    /// refused. Answered with [`MachinesAnswer::Switched`], once it is so.
     Switch { name: String, on: bool },
     /// Revokes the code numbered `code`, which no machine can pair with from then on. Answered with
     /// [`MachinesAnswer::Done`], or with [`MachinesAnswer::Refused`] where the daemon holds no such code, as one used,
@@ -183,6 +186,13 @@ pub enum MachinesAnswer {
         code: PairingCode,
         seconds: u64,
         listening: Vec<SocketAddr>,
+    },
+    /// A [`MachinesRequest::Switch`] is in force. Switching off stopped `stopped` tasks delegated to the machine, and
+    /// could not tell it to stop `unstopped` more, as where it cannot be reached, which may still run there; each of
+    /// either ended here as cancelled. Switching on stops none.
+    Switched {
+        stopped: u32,
+        unstopped: u32,
     },
     /// Each machine this one is linked with, the machines it reaches first, in the order it keeps them, and then
     /// those that only reach it, and each code it made that is good still and yet to be used, in the order they were

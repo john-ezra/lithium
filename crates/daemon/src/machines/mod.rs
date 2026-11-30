@@ -3,8 +3,9 @@
 //! request, the listeners at which other machines pair with them and link to this one, the pairing this daemon makes
 //! with another's code, the pairing over Tailscale, as [`tailnet`] says, the two lists, kept in `machines` in the state
 //! directory, as [`files`] says, with whether each machine reached is switched off, the links, as [`link`] says, with
-//! what the daemon has seen of those other machines hold to it, and how other machines can reach this one, which has
-//! the daemon listen or not, as [`reachable`] says.
+//! what the daemon has seen of those other machines hold to it, the switching of a machine off, which leaves nothing
+//! of this daemon's running there or linked there, and how other machines can reach this one, which has the daemon
+//! listen or not, as [`reachable`] says.
 
 mod files;
 mod link;
@@ -32,8 +33,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{RwLock, RwLockReadGuard, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
+
+/// What a request that names a machine this one does not reach is refused with.
+const NOT_REACHED: &str = "this machine reaches no machine by that name";
 
 /// How long a code is good for once it is made.
 const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
@@ -63,6 +67,12 @@ pub(crate) struct Machines {
     listening: Mutex<Vec<SocketAddr>>,
     /// The links the machines allowed hold to this one, by the key of the machine that holds each.
     links: Mutex<Vec<(PublicKey, JoinHandle<()>)>>,
+    /// The links this daemon holds to the machines it reaches, and those it is making, by the key of the machine each
+    /// is to: what ends each once dropped, whoever carries it.
+    held: Mutex<Vec<(PublicKey, oneshot::Sender<()>)>>,
+    /// Held, shared, by each task being started on another machine until it is recorded, and whole while a machine is
+    /// switched off, so that the tasks stopped then are every task this daemon delegated there.
+    delegating: RwLock<()>,
     /// What the daemon has seen, since it started, of the links each machine holds to this one, kept nowhere else.
     seen: Mutex<Vec<link::Seen>>,
     /// The machines allowed in memory alone, each while a pairing that asks it to reach this one waits on its answer,
@@ -101,6 +111,8 @@ impl Machines {
             writing: Mutex::default(),
             listening: Mutex::default(),
             links: Mutex::default(),
+            held: Mutex::default(),
+            delegating: RwLock::default(),
             seen: Mutex::default(),
             awaited: Mutex::default(),
             awaits: AtomicU64::default(),
@@ -123,8 +135,21 @@ impl Machines {
         }
     }
 
-    /// Carries out `request` from a local client.
-    pub(crate) async fn answer(&self, request: MachinesRequest) -> Answered {
+    /// What a task being started on another machine holds until it is recorded, as [`Self::answer`] says of a machine
+    /// switched off.
+    pub(crate) async fn delegating(&self) -> RwLockReadGuard<'_, ()> {
+        self.delegating.read().await
+    }
+
+    /// Carries out `request` from a local client. A machine is switched off only once `stopping` has stopped the tasks
+    /// delegated to the machine it is given, by its name, and said how many that machine took the stop of and how many
+    /// it did not; no task is started on any machine meanwhile, so none is left running there that this daemon knows
+    /// of.
+    pub(crate) async fn answer(
+        &self,
+        request: MachinesRequest,
+        stopping: impl AsyncFnOnce(&str) -> (u32, u32),
+    ) -> Answered {
         let answer = match request {
             MachinesRequest::Allow { name } => self.allow(name),
             MachinesRequest::Pair { name, address, code } => self.pair(name, address, &code).await,
@@ -139,7 +164,20 @@ impl Machines {
             }
             MachinesRequest::Reachability => Ok(self.reachability_answer()),
             MachinesRequest::SetReachability { by } => self.set_reachability(by).await,
-            MachinesRequest::Switch { name, on } => self.switch(&name, on),
+            MachinesRequest::Switch { name, on: true } => {
+                self.switch(&name, true).map(|()| MachinesAnswer::Switched { stopped: 0, unstopped: 0 })
+            }
+            MachinesRequest::Switch { name, on: false } => {
+                let _none_started = self.delegating.write().await;
+                match self.key_of(Side::Reaches, &name) {
+                    Ok(Some(_)) => {
+                        let (stopped, unstopped) = stopping(&name).await;
+                        self.switch(&name, false).map(|()| MachinesAnswer::Switched { stopped, unstopped })
+                    }
+                    Ok(None) => Err(NOT_REACHED.to_owned()),
+                    Err(why) => Err(why),
+                }
+            }
             MachinesRequest::Revoke { code } => self.revoke(code),
         };
         Answered::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
@@ -186,20 +224,24 @@ impl Machines {
         Ok(MachinesAnswer::Done)
     }
 
-    /// Switches the machine reached as `name` on or off, and tells of it whether or not that changed anything, so that
-    /// whoever asked hears how it stands.
-    fn switch(&self, name: &str, on: bool) -> Result<MachinesAnswer, String> {
+    /// Switches the machine reached as `name` on or off, ending, as it goes off, every link this daemon holds to it,
+    /// and tells of it whether or not that changed anything, so that whoever asked hears how it stands.
+    fn switch(&self, name: &str, on: bool) -> Result<(), String> {
         let _writing = lock(&self.writing);
         let mut reaches = files::read_reaches(&self.directory).map_err(said)?;
         let Some(reach) = reaches.iter_mut().find(|reach| reach.name == name) else {
-            return Err("this machine reaches no machine by that name".to_owned());
+            return Err(NOT_REACHED.to_owned());
         };
+        let key = reach.key;
         if reach.off == on {
             reach.off = !on;
             files::write_reaches(&self.directory, reaches).map_err(said)?;
         }
+        if !on {
+            self.cut_links(key);
+        }
         self.changed.send_replace(());
-        Ok(MachinesAnswer::Done)
+        Ok(())
     }
 
     async fn pair(&self, name: String, address: SocketAddr, code: &PairingCode) -> Result<MachinesAnswer, String> {

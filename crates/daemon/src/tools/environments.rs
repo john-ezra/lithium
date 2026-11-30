@@ -4,8 +4,6 @@
 use super::Caller;
 use super::mcp::{Access, Calling, Failure, Tool};
 use crate::delegation::remote;
-use crate::machines::Answered;
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use serde_json::{Map, Value, json};
 use tokio::task::JoinSet;
 
@@ -27,14 +25,9 @@ const NOT_LISTED: &str = "Not listed: not paired yet. The user pairs a machine w
 fn call(caller: Caller, _arguments: Map<String, Value>) -> Calling {
     Box::pin(async move {
         let machines = caller.daemon.machines.clone();
-        let reaches = match machines.answer(MachinesRequest::List).await {
-            Answered::Said(MachinesAnswer::Machines { machines, .. }) => {
-                machines.into_iter().filter_map(|machine| machine.reaches).collect()
-            }
-            Answered::Said(MachinesAnswer::Refused { reason }) => {
-                return Err(Failure { code: "orchestration_error", message: reason });
-            }
-            _ => Vec::new(),
+        let reaches: Vec<_> = match machines.lists() {
+            Ok((machines, _)) => machines.into_iter().filter_map(|machine| machine.reaches).collect(),
+            Err(reason) => return Err(Failure { code: "orchestration_error", message: reason }),
         };
         // Each asked at once, so that a machine away holds up no other.
         let mut asking = JoinSet::new();

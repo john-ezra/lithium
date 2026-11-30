@@ -5,7 +5,7 @@
 //! over a link until it settles, then ends the task with what it came to, so that the parent is woken as for a child of
 //! its own. A link that drops, or a daemon of either machine that restarts, is followed again, backing off from two
 //! seconds to five minutes; a machine that no longer reaches or allows this one, or a thread deleted there, fails the
-//! task.
+//! task. A machine switched off has each task delegated there stopped first, as [`stop_delegated`] says.
 
 use super::{Asked, Refusal, inline, kept, result, title};
 use crate::connection::{Lines, Writer};
@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinSet;
 
 /// How long a follow waits before it tries again a machine that did not answer, at first and at most.
 const FIRST_RETRY: Duration = Duration::from_secs(2);
@@ -190,6 +191,8 @@ pub(crate) async fn delegate(
     let (mode, plan) = (asked.mode.unwrap_or(held.mode), asked.plan.unwrap_or(held.plan));
     super::within(&held, mode, plan)?;
 
+    // Until the task is recorded, so that a machine switched off meanwhile waits for it, and stops it.
+    let _recorded = daemon.machines.delegating().await;
     let mut far = reach(&daemon.machines, &machine).await.map_err(Unreached::refusal)?;
     let dropped = |_: io::Error| Refusal::new("orchestration_error", format!("The link to {machine} dropped."));
     let (agents, choosing, projects) = far.list().await.map_err(dropped)?;
@@ -440,22 +443,56 @@ async fn watch(mut far: Far, mut thread: Snapshot, parent: &Thread, task: u32) -
 /// reach its machine, as the thread may still run there. A task that has ended keeps what it came to.
 pub(crate) fn cancel(machines: Arc<Machines>, parent: Arc<Thread>, task: &Task, reason: Option<String>) {
     parent.dispose(task.id);
-    let (Some(machine), None) = (task.machine.clone(), &task.ended) else { return };
-    let (id, child) = (task.id, task.child);
+    if task.ended.is_some() {
+        return;
+    }
+    let task = task.clone();
     tokio::spawn(async move {
         let cancelled = reason.map_or_else(|| "Cancelled.".to_owned(), |reason| format!("Cancelled: {reason}"));
-        let text = match stop(&machines, &machine, child).await {
-            Ok(()) => cancelled,
-            Err(why) => format!("{cancelled} It could not be stopped on {machine} and may still run there: {why}"),
-        };
-        parent.end_task(id, TaskStatus::Cancelled, inline(text));
+        end_cancelled(&machines, &parent, &task, cancelled).await;
     });
 }
 
-/// Stops the thread `thread` of `machine` as the user's stop does, once its daemon has taken the stop.
-async fn stop(machines: &Machines, machine: &str, thread: ThreadId) -> Result<(), String> {
-    let mut far = reach(machines, machine).await.map_err(|unreached| unreached.reason)?;
-    far.send(&ClientMessage::Stop { thread }).await.map_err(|error| error.to_string())?;
-    // Answered after the stop, which the far daemon carries out as it reads it.
-    far.open(thread).await.map(|_| ()).map_err(|error| error.to_string())
+/// Stops, on `machine`, each task a thread of this daemon delegated there that has yet to end, as switching that
+/// machine off does: each ends here as cancelled, in words that say the machine was switched off, and its end wakes
+/// its parent, which did not ask for it. Says how many that machine took the stop of, and how many it did not, which
+/// may still run there.
+pub(crate) async fn stop_delegated(daemon: &Daemon, machine: &str) -> (u32, u32) {
+    let mut stopping = JoinSet::new();
+    for parent in daemon.threads() {
+        for task in parent.unended_tasks().into_iter().filter(|task| task.machine.as_deref() == Some(machine)) {
+            let (machines, parent) = (daemon.machines.clone(), parent.clone());
+            let cancelled = format!("Cancelled: {machine} was switched off on this machine.");
+            stopping.spawn(async move { end_cancelled(&machines, &parent, &task, cancelled).await });
+        }
+    }
+    let (mut stopped, mut unstopped) = (0, 0);
+    while let Some(took) = stopping.join_next().await {
+        *if took.unwrap_or(false) { &mut stopped } else { &mut unstopped } += 1;
+    }
+    (stopped, unstopped)
+}
+
+/// Ends `task` of `parent`, a task on another machine, here as cancelled, saying `cancelled`, and that it may still
+/// run there where its machine cannot be reached, and stops its thread there as the user's stop does. Says whether
+/// that machine took the stop.
+async fn end_cancelled(machines: &Machines, parent: &Thread, task: &Task, cancelled: String) -> bool {
+    let Some(machine) = &task.machine else { return false };
+    let far = reach(machines, machine).await;
+    let text = match &far {
+        Ok(_) => cancelled,
+        Err(unreached) => {
+            format!("{cancelled} It could not be stopped on {machine} and may still run there: {}", unreached.reason)
+        }
+    };
+    // Before the stop, which settles the thread there, so that the task ends as cancelled, not as its follower would
+    // end it with what the stopped thread came to.
+    parent.end_task(task.id, TaskStatus::Cancelled, inline(text));
+    let Ok(mut far) = far else { return false };
+    let stop = async {
+        far.send(&ClientMessage::Stop { thread: task.child }).await?;
+        // Answered after the stop, which the far daemon carries out as it reads it.
+        far.open(task.child).await
+    };
+    stop.await.is_ok()
 }

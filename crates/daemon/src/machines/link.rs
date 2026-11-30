@@ -1,7 +1,7 @@
 //! Links, as the protocol crate's `machines` documentation describes them: the link this daemon makes for a client of
-//! its own to a machine it reaches, unless that machine is switched off, the links the machines it allows make to it,
-//! with whether each holds one now and when it last came to, and the carrying of a connection's bytes over either.
-//! Nothing that passes over a link is kept or logged.
+//! its own to a machine it reaches, unless that machine is switched off, each of which ends as the machine is switched
+//! off, the links the machines it allows make to it, with whether each holds one now and when it last came to, and the
+//! carrying of a connection's bytes over either. Nothing that passes over a link is kept or logged.
 
 use super::noise::{self, PublicKey, read_frame, read_handshake, remote, write_handshake};
 use super::{Machines, files, lock, said, since_epoch};
@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// How long this daemon gives each address of a machine it links to, from dialing to the end of the handshake.
 const LINKED_WITHIN: Duration = Duration::from_secs(10);
@@ -23,6 +23,8 @@ const BETWEEN: usize = 64 * 1024;
 pub(crate) struct Channel {
     stream: TcpStream,
     transport: snow::TransportState,
+    /// For a link this daemon made: what ends it, whoever carries it, as the machine it is to is switched off.
+    cut: Option<oneshot::Receiver<()>>,
 }
 
 /// What the daemon has seen of the links one machine holds to this one since it started.
@@ -85,21 +87,31 @@ enum Failed {
 
 impl Machines {
     /// A link to the machine `name`, which this one reaches, at the first of its addresses that answers, or the answer
-    /// that says why there is none.
+    /// that says why there is none. The link ends, wherever it has got to, once the machine is switched off.
     pub(crate) async fn link(&self, name: &str) -> Result<Channel, MachinesAnswer> {
         let refused = |reason| MachinesAnswer::Refused { reason };
-        let reaches = files::read_reaches(&self.directory).map_err(|error| refused(said(error)))?;
-        let Some(reach) = reaches.into_iter().find(|reach| reach.name == name) else {
-            return Err(refused(format!(
-                "this machine reaches no machine named {name}: pair with it first, with lithium pair"
-            )));
+        let (reach, cut) = {
+            // Held as the switch holds it, so that a link is either refused or among those the switch ends.
+            let _writing = lock(&self.writing);
+            let reaches = files::read_reaches(&self.directory).map_err(|error| refused(said(error)))?;
+            let Some(reach) = reaches.into_iter().find(|reach| reach.name == name) else {
+                return Err(refused(format!(
+                    "this machine reaches no machine named {name}: pair with it first, with lithium pair"
+                )));
+            };
+            if reach.off {
+                return Err(refused(format!(
+                    "{name} is switched off on this machine, so nothing here links to it and no agent here works \
+                     there: the user switches it on from the machines page, or with lithium pair --switch-on"
+                )));
+            }
+            let (ends, cut) = oneshot::channel();
+            let mut held = lock(&self.held);
+            held.retain(|(_, ends)| !ends.is_closed());
+            held.push((reach.key, ends));
+            (reach, cut)
         };
-        if reach.off {
-            return Err(refused(format!(
-                "{name} is switched off on this machine, so nothing here links to it and no agent here works there: \
-                 the user switches it on from the machines page, or with lithium pair --switch-on"
-            )));
-        }
+        let mut cut = Some(cut);
         let own = self.key().map_err(refused)?;
         let mut unanswered = Vec::new();
         for address in reach.addresses {
@@ -120,10 +132,10 @@ impl Machines {
                 })?;
                 read_handshake(&mut handshake, &second).map_err(failed)?;
                 let transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
-                Ok(Channel { stream, transport })
+                Ok((stream, transport))
             };
             match tokio::time::timeout(LINKED_WITHIN, dialed).await {
-                Ok(Ok(channel)) => return Ok(channel),
+                Ok(Ok((stream, transport))) => return Ok(Channel { stream, transport, cut: cut.take() }),
                 Ok(Err(Failed::Refused(reason))) => return Err(refused(reason)),
                 Ok(Err(Failed::Unanswered(reason))) => unanswered.push(reason),
                 Err(_) => unanswered.push(format!("{name} did not answer at {address} within ten seconds")),
@@ -148,7 +160,7 @@ impl Machines {
         }
         write_handshake(&mut stream, &mut handshake).await?;
         let transport = handshake.into_transport_mode().map_err(noise::failed)?;
-        Ok(Some((Channel { stream, transport }, caller)))
+        Ok(Some((Channel { stream, transport, cut: None }, caller)))
     }
 
     /// How the links of the machine allowed as `name`, whose key is `key`, stand, as the daemon has seen since it
@@ -189,6 +201,12 @@ impl Machines {
         links.push((caller, carrying));
     }
 
+    /// Ends every link this daemon holds to the machine whose key is `key`, and each it is still making.
+    pub(super) fn cut_links(&self, key: PublicKey) {
+        // Dropped, each ends the link that holds its other half.
+        lock(&self.held).retain(|(to, _)| *to != key);
+    }
+
     /// Ends every link the machine whose key is `key` holds to this one.
     pub(super) fn end_links(&self, key: PublicKey) {
         lock(&self.links).retain(|(caller, link)| {
@@ -202,13 +220,14 @@ impl Machines {
 }
 
 /// Carries a connection over `channel`: what `reader` gives, sealed, to the other machine, and what the other machine
-/// sends, opened, to `writer`, until both ways have ended, or either fails or the other machine falls silent.
+/// sends, opened, to `writer`, until both ways have ended, or either fails or the other machine falls silent, or, for a
+/// link this daemon made, the machine it is to is switched off.
 pub(crate) async fn carry(
     channel: Channel,
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
-    let Channel { stream, transport } = channel;
+    let Channel { stream, transport, cut } = channel;
     // Each way takes it only to seal or open a message, never across a wait.
     let transport = Mutex::new(transport);
     let (mut from, mut to) = stream.into_split();
@@ -244,5 +263,12 @@ pub(crate) async fn carry(
             writer.flush().await?;
         }
     };
-    tokio::try_join!(sending, receiving).map(|_| ())
+    let carried = async { tokio::try_join!(sending, receiving).map(|_| ()) };
+    match cut {
+        Some(cut) => tokio::select! {
+            carried = carried => carried,
+            _ = cut => Ok(()),
+        },
+        None => carried.await,
+    }
 }

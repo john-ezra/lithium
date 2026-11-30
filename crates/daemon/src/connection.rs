@@ -1,4 +1,5 @@
 use crate::daemon::{Daemon, Opened, no_such_thread};
+use crate::delegation::remote;
 use crate::machines::{Answered, carry};
 use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Sent, Thread};
@@ -751,7 +752,8 @@ async fn machines(
     }
     while let Some(line) = lines.next_line().await? {
         let request = decode(&line).map_err(|error| unreadable(lines.number, error))?;
-        match daemon.machines.answer(request).await {
+        let stopping = async |machine: &str| remote::stop_delegated(daemon, machine).await;
+        match daemon.machines.answer(request, stopping).await {
             Answered::Said(answer) => writer.send(&answer).await?,
             Answered::Linked(channel) => {
                 writer.send(&MachinesAnswer::Done).await?;
