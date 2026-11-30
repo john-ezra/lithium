@@ -1,13 +1,15 @@
 //! The machines page, which c in the list shows in its place, as T3 Code's settings show the machines it links with:
 //! this machine, and where its daemon listens for other machines; each machine linked with this one, once, whichever
 //! ways it is linked, with its direction, its addresses, and how its link stands; and the devices on the tailnet signed
-//! in to Tailscale as this machine's user that are linked neither way, which the daemon reads from this machine's
+//! in to Tailscale as this machine's user that this machine does not reach, which the daemon reads from this machine's
 //! Tailscale as the page opens and again on r.
 //!
 //! A link runs one way, as T3 Code's does. Enter on a device links this machine to it, one way, with no code. Enter on
 //! a linked machine opens it, each direction a switch of its own, as T3 Code's details of a machine show what it links
 //! to and what links to it, each link made and forgotten on its own: turning on the way from the other machine to this
-//! one is T3 Code's "Link back…", which asks the other machine to reach this one. Forget there forgets both. Pairing by
+//! one is T3 Code's "Link back…", which asks the other machine to reach this one, and names that machine to the daemon,
+//! which goes on only where the machine that answers has its key. A machine that only reaches this one is come to be
+//! reached from the list of devices, as the daemon keeps no address of it to dial. Forget there forgets both. Pairing by
 //! code stays, for a machine not on the tailnet: p pairs with one by its address and code, or by a pairing link, and a
 //! makes a code for one to pair with this one, shown until it is used, runs out, or the page is left.
 //!
@@ -21,7 +23,9 @@ use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::link::{Answered, Disconnected};
 use crate::machines::{self, ADDRESS_FAULT, direction, is_pairing_link, pairing_link, read_pairing_link};
-use lithium_protocol::machines::{Linked, MachinesAnswer, MachinesRequest, PairingCode, Side, TailnetDevice, Ways};
+use lithium_protocol::machines::{
+    Entry, Linked, MachinesAnswer, MachinesRequest, PairingCode, Side, TailnetDevice, Ways,
+};
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -42,11 +46,35 @@ pub enum Chosen {
 /// around it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
-    /// A machine linked with this one, by the name it is shown by.
-    Linked(String),
-    /// A device on the tailnet linked neither way, by the address the daemon dials it at, its first, which is its own
+    Linked(Named),
+    /// A device on the tailnet this machine does not reach, by the address the daemon dials it at, its first, which is its own
     /// on the tailnet as its name need not be.
     Device(IpAddr),
+}
+
+/// A machine linked with this one, by the name it is reached by and the name it is allowed under, as the daemon told
+/// them: a name is unique only within its list, so the two together are the machine's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Named {
+    reached: Option<String>,
+    allowed: Option<String>,
+}
+
+impl Named {
+    fn of(linked: &Linked) -> Self {
+        Self { reached: linked.reaches.as_ref().map(|reached| reached.name.clone()), allowed: linked.allowed.clone() }
+    }
+
+    /// The machine of `machines` it is now: itself, or, where a way of it has changed, the one with its name in a list
+    /// it had a name in, which no other machine has there.
+    fn now<'a>(&self, machines: &'a [Linked]) -> Option<&'a Linked> {
+        let reached = |linked: &&Linked| {
+            self.reached.is_some() && linked.reaches.as_ref().map(|reached| &reached.name) == self.reached.as_ref()
+        };
+        let allowed = |linked: &&Linked| self.allowed.is_some() && linked.allowed == self.allowed;
+        let exact = machines.iter().find(|linked| Self::of(linked) == *self);
+        exact.or_else(|| machines.iter().find(reached)).or_else(|| machines.iter().find(allowed))
+    }
 }
 
 /// A row of a machine's view.
@@ -112,8 +140,8 @@ pub struct MachinesPage {
     /// as Tailscale may be slow to answer and nothing else on the page waits on it.
     listing: Option<u64>,
     cursor: Option<Row>,
-    /// The machine whose view shows, by the name it is shown by, and the row of the view the cursor is on.
-    opened: Option<(String, Switch)>,
+    /// The machine whose view shows, and the row of the view the cursor is on.
+    opened: Option<(Named, Switch)>,
     /// What the user is asked to type, if anything, and what they have typed.
     asking: Option<(Asking, String)>,
     code: Option<Code>,
@@ -203,19 +231,19 @@ impl MachinesPage {
         if self.code.as_ref().is_some_and(used) {
             self.code = None;
         }
-        if let Some(Row::Device(ip)) = self.cursor
-            && let Some(linked) = machines.iter().find(|linked| reached_at(linked, ip))
-        {
-            self.cursor = Some(Row::Linked(linked.name().to_owned()));
+        let now = match &self.cursor {
+            Some(Row::Device(ip)) => machines.iter().find(|linked| reached_at(linked, *ip)),
+            Some(Row::Linked(named)) => named.now(&machines),
+            None => None,
+        };
+        if let Some(linked) = now {
+            self.cursor = Some(Row::Linked(Named::of(linked)));
         }
+        let opened = self.opened.take();
+        self.opened = opened.and_then(|(named, on)| named.now(&machines).map(|linked| (Named::of(linked), on)));
         self.listening = listening;
         self.keeping_cursor(|page| page.machines = Some(machines));
         (self.listed_since_asked, self.settling) = (true, false);
-        if let Some((name, _)) = &self.opened
-            && self.linked(name).is_none()
-        {
-            self.opened = None;
-        }
         let still = |page: &Self, switch| page.shown().is_some_and(|linked| is_on(linked, switch));
         if let Some((Asking::TurnOff(switch, _), _)) = &self.asking
             && !still(self, *switch)
@@ -338,7 +366,9 @@ impl MachinesPage {
             () if key.matches("p") => self.asking = Some((Asking::Address, String::new())),
             () if key.matches("a") => self.asking = Some((Asking::Allowed, String::new())),
             () if key.matches("enter") => match self.cursor.clone() {
-                Some(Row::Linked(name)) if self.linked(&name).is_some() => self.opened = Some((name, Switch::There)),
+                Some(Row::Linked(named)) if self.machine(&named).is_some() => {
+                    self.opened = Some((named, Switch::There));
+                }
                 Some(Row::Device(address)) => {
                     let device = address.to_string();
                     return Some(self.ask(MachinesRequest::PairTailnet {
@@ -346,6 +376,7 @@ impl MachinesPage {
                         name: None,
                         port: None,
                         ways: Ways::There,
+                        known: None,
                     }));
                 }
                 _ => {}
@@ -358,20 +389,20 @@ impl MachinesPage {
     /// Acts on `key` while a machine's view shows: escape goes back to the list, on the machine, and enter turns the
     /// switch the cursor is on.
     fn view_key(&mut self, key: &KeyEvent) -> Option<Chosen> {
-        let (name, on) = self.opened.clone()?;
+        let (named, on) = self.opened.clone()?;
         let at = SWITCHES.iter().position(|switch| *switch == on).unwrap_or(0);
         match () {
             () if key.matches("escape") => {
                 self.opened = None;
-                self.cursor = Some(Row::Linked(name));
+                self.cursor = Some(Row::Linked(named));
             }
-            () if key.matches("up") => self.opened = Some((name, SWITCHES[at.saturating_sub(1)])),
-            () if key.matches("down") => self.opened = Some((name, SWITCHES[(at + 1).min(SWITCHES.len() - 1)])),
+            () if key.matches("up") => self.opened = Some((named, SWITCHES[at.saturating_sub(1)])),
+            () if key.matches("down") => self.opened = Some((named, SWITCHES[(at + 1).min(SWITCHES.len() - 1)])),
             () if key.kind == KeyEventKind::Repeat => {}
             () if key.matches("r") => return self.list_tailnet(),
             () if self.busy() => {}
             () if key.matches("p") || key.matches("a") => {
-                (self.opened, self.cursor) = (None, Some(Row::Linked(name)));
+                (self.opened, self.cursor) = (None, Some(Row::Linked(named)));
                 let asking = if key.matches("p") { Asking::Address } else { Asking::Allowed };
                 self.asking = Some((asking, String::new()));
             }
@@ -381,11 +412,10 @@ impl MachinesPage {
         None
     }
 
-    /// Turns `switch` of the machine shown: off, once confirmed, by forgetting that way, or on, where it can be from
-    /// here, by pairing over Tailscale.
+    /// Turns `switch` of the machine shown: off, once confirmed, by forgetting that way, or, for the way back, on,
+    /// where it can be from here, by pairing over Tailscale with that machine alone.
     fn turn(&mut self, switch: Switch) -> Option<Chosen> {
         let linked = self.shown()?.clone();
-        let name = linked.name().to_owned();
         let forget = |name: &str, side, both_ways| MachinesRequest::Forget { name: name.to_owned(), side, both_ways };
         let off = match (switch, &linked.reaches, &linked.allowed) {
             (Switch::Forget, Some(reached), _) => Some(forget(&reached.name, Side::Reaches, true)),
@@ -398,35 +428,11 @@ impl MachinesPage {
             self.asking = Some((Asking::TurnOff(switch, off), String::new()));
             return None;
         }
-        let (device, port, ways) = match switch {
-            Switch::There => (self.there_from_here(&linked).ok()?, None, Ways::There),
-            Switch::Back => {
-                let at = self.back_from_here(&linked).ok()?;
-                (at.ip(), Some(at.port()), Ways::Back)
-            }
-            Switch::Forget => return None,
-        };
-        let device = device.to_string();
-        Some(self.ask(MachinesRequest::PairTailnet { device, name: Some(name), port, ways }))
-    }
-
-    /// The address of the device to dial to come to reach `linked`, which only reaches this machine, or why it cannot
-    /// be done from here: it is the device on the tailnet of the name it is allowed under, as the daemon names one that
-    /// paired over Tailscale by the name its Tailscale gives it.
-    fn there_from_here(&self, linked: &Linked) -> Result<IpAddr, String> {
-        let name = linked.name();
-        let by_code = format!("so this is done by code: make one on {name} with a, and pair with it here with p.");
-        match &self.tailnet {
-            None => Err(format!("Asking Tailscale whether {name} is one of your devices there.")),
-            Some(Err(reason)) => {
-                Err(format!("Tailscale here cannot say whether {name} is one of your devices ({reason}), {by_code}"))
-            }
-            Some(Ok(tailnet)) => {
-                let device = tailnet.devices.iter().find(|device| is_device(linked, device));
-                let address = device.and_then(|device| device.addresses.first().copied());
-                address.ok_or(format!("{name} is not one of your devices on Tailscale here, {by_code}"))
-            }
-        }
+        let (Switch::Back, Some(reached)) = (switch, &linked.reaches) else { return None };
+        let at = self.back_from_here(&linked).ok()?;
+        let known = Some(Entry { side: Side::Reaches, name: reached.name.clone() });
+        let (device, name) = (at.ip().to_string(), Some(reached.name.clone()));
+        Some(self.ask(MachinesRequest::PairTailnet { device, name, port: Some(at.port()), ways: Ways::Back, known }))
     }
 
     /// Where to dial `linked`, which this machine reaches, to ask it to reach this one, or why it cannot be asked from
@@ -449,7 +455,8 @@ impl MachinesPage {
                  code here with a for {name} to pair with."
             )),
             Some(Ok(tailnet)) => {
-                let device = tailnet.devices.iter().any(|device| is_device(linked, device));
+                let at = |device: &TailnetDevice| device.addresses.iter().any(|ip| reached_at(linked, *ip));
+                let device = tailnet.devices.iter().any(at);
                 let reached = linked.reaches.iter().flat_map(|reached| reached.addresses.first());
                 let address = reached.copied().next().filter(|_| device);
                 address.ok_or(format!(
@@ -518,30 +525,35 @@ impl MachinesPage {
         Chosen::Ask { request: self.asked, asked }
     }
 
-    /// The machine linked with this one shown by `name`, if there is one.
-    fn linked(&self, name: &str) -> Option<&Linked> {
-        self.machines.as_ref()?.iter().find(|linked| linked.name() == name)
+    /// The machine linked with this one that `named` names, if it is listed.
+    fn machine(&self, named: &Named) -> Option<&Linked> {
+        self.machines.as_ref()?.iter().find(|linked| Named::of(linked) == *named)
     }
 
     /// The machine whose view shows, if one does.
     fn shown(&self) -> Option<&Linked> {
-        self.opened.as_ref().and_then(|(name, _)| self.linked(name))
+        self.opened.as_ref().and_then(|(named, _)| self.machine(named))
     }
 
     /// The rows the cursor can be on in the list, in the order they show.
     fn rows_in_order(&self) -> Vec<Row> {
         let Some(machines) = &self.machines else { return Vec::new() };
-        let linked = machines.iter().map(|linked| Row::Linked(linked.name().to_owned()));
+        let linked = machines.iter().map(|linked| Row::Linked(Named::of(linked)));
         let devices = self.unlinked().filter_map(|device| device.addresses.first().copied().map(Row::Device));
         linked.chain(devices).collect()
     }
 
-    /// The tailnet's devices as the daemon last listed them, if it could, that are linked neither way.
+    /// The tailnet's devices as the daemon last listed them, if it could, but those at an address the daemon says this
+    /// machine reaches a machine at. A device that only reaches this machine is listed, as the daemon keeps no address
+    /// of such a machine to tell which device it is.
     fn unlinked(&self) -> impl Iterator<Item = &TailnetDevice> {
         let machines = self.machines.as_deref().unwrap_or_default();
         let devices = self.tailnet.as_ref().and_then(|listed| listed.as_ref().ok());
         let devices = devices.map_or(&[][..], |tailnet| &tailnet.devices);
-        devices.iter().filter(|device| !machines.iter().any(|linked| is_device(linked, device)))
+        let reached = |device: &TailnetDevice| {
+            machines.iter().any(|linked| device.addresses.iter().any(|ip| reached_at(linked, *ip)))
+        };
+        devices.iter().filter(move |device| !reached(device))
     }
 
     /// The keys that work now, the most important first.
@@ -567,7 +579,7 @@ impl MachinesPage {
             match (&self.opened, self.shown()) {
                 (Some((_, switch)), Some(linked)) => {
                     let can = match switch {
-                        Switch::There => is_on(linked, *switch) || self.there_from_here(linked).is_ok(),
+                        Switch::There => is_on(linked, *switch),
                         Switch::Back => is_on(linked, *switch) || self.back_from_here(linked).is_ok(),
                         Switch::Forget => true,
                     };
@@ -688,7 +700,7 @@ impl MachinesPage {
             .collect();
         let widths = [0, 1].map(|column| named.iter().map(|cells| columns(app, &cells[column])).max().unwrap_or(0));
         for (linked, [name, addresses]) in machines.iter().zip(named) {
-            let chosen = self.cursor.as_ref() == Some(&Row::Linked(linked.name().to_owned()));
+            let chosen = self.cursor.as_ref() == Some(&Row::Linked(Named::of(linked)));
             let mut parts = vec![(pad(app, &name, widths[0]), None), (pad(app, &addresses, widths[1]), muted)];
             parts.extend(linked.reaches.as_ref().map(|reached| {
                 let disconnected = down(&reached.name);
@@ -730,7 +742,7 @@ impl MachinesPage {
             (self.listing.is_some() && self.tailnet.is_some()).then(|| ("asking Tailscale again".to_owned(), muted));
         lines.add(
             None,
-            &[("On your tailnet, not linked".to_owned(), None)].into_iter().chain(again).collect::<Vec<_>>(),
+            &[("On your tailnet, not reached from here".to_owned(), None)].into_iter().chain(again).collect::<Vec<_>>(),
             None,
         );
         match &self.tailnet {
@@ -753,7 +765,7 @@ impl MachinesPage {
                     lines.add(row.as_ref().map(|row| self.cursor.as_ref() == Some(row)), &parts, None);
                 }
                 if devices.is_empty() {
-                    lines.said("None: every other device signed in to Tailscale as this machine's user is linked.", 4);
+                    lines.said("None: this machine reaches every other device signed in to Tailscale as its user.", 4);
                 }
             }
         }
@@ -779,7 +791,7 @@ impl MachinesPage {
                 Switch::There => (
                     "This machine reaches it",
                     "its threads show here, agents here can delegate there".to_owned(),
-                    self.there_from_here(linked).err(),
+                    Some(reach_by_hand(&one_line(app, linked.name()))),
                 ),
                 Switch::Back => {
                     let means = "it shows this machine's threads, its agents can delegate here";
@@ -884,13 +896,14 @@ fn reached_at(linked: &Linked, ip: IpAddr) -> bool {
     linked.reaches.as_ref().is_some_and(|reached| reached.addresses.iter().any(|address| address.ip() == ip))
 }
 
-/// Whether `device` is the machine `linked`: the one this machine reaches at its address, or, for a machine this one
-/// does not reach, the one of the name it is allowed under, as the daemon names one that paired over Tailscale.
-fn is_device(linked: &Linked, device: &TailnetDevice) -> bool {
-    match &linked.reaches {
-        Some(_) => device.addresses.iter().any(|ip| reached_at(linked, *ip)),
-        None => linked.allowed.as_ref() == Some(&device.name),
-    }
+/// Why this machine cannot come to reach `name`, a machine it does not reach, from its view, and where it can: the
+/// daemon keeps no address of a machine it only allows, so which device it is, if any, is not known here.
+fn reach_by_hand(name: &str) -> String {
+    format!(
+        "This machine does not know where {name} is, only that {name} may reach it: if {name} is one of your devices \
+         on Tailscale, link it from the page's list of devices not reached from here; if not, make a code on {name} with a, and \
+         pair with it here with p."
+    )
 }
 
 /// `text` followed by spaces to fill `width` of `app`'s columns.

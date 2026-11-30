@@ -270,6 +270,7 @@ async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_
         name: None,
         port: Some(target_at.port()),
         ways,
+        known: None,
     };
 
     // Another user's device, and a device and a machine of no user Tailscale names, which are not one user's.

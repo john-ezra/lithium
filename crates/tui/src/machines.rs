@@ -158,13 +158,12 @@ fn tailnet_pairing(args: &[&str]) -> Result<MachinesRequest, String> {
         }
     }
     let ways = ways.unwrap_or(Ways::There);
-    match named[..] {
-        [device] => Ok(MachinesRequest::PairTailnet { device: device.to_owned(), name: None, port, ways }),
-        [device, name] => {
-            Ok(MachinesRequest::PairTailnet { device: device.to_owned(), name: Some(name.to_owned()), port, ways })
-        }
-        _ => Err("lithium pair --tailscale takes a device, and the name to know it by, if any".to_owned()),
-    }
+    let (device, name) = match named[..] {
+        [device] => (device, None),
+        [device, name] => (device, Some(name.to_owned())),
+        _ => return Err("lithium pair --tailscale takes a device, and the name to know it by, if any".to_owned()),
+    };
+    Ok(MachinesRequest::PairTailnet { device: device.to_owned(), name, port, ways, known: None })
 }
 
 /// Asks the daemon at `path` `request`, and returns what to print of its answer.

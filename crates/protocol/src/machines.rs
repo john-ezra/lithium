@@ -47,7 +47,9 @@
 //! Tailscale gives it, and asks its Tailscale who is at the far end of that TCP connection, by its source address and
 //! port, and goes on only for such a device of its own user that holds that source address; for any other, or where
 //! its Tailscale cannot say, it closes the connection having sent nothing, and so does one whose handshake has not ended five seconds after it accepted the
-//! connection. A caller that finds the target's key is its own closes the connection before its last message. Once the
+//! connection. A caller that finds the target's key is its own closes the connection before its last message, and a
+//! caller that is to allow the target allows it before that message, so that the target, which may come to reach the
+//! caller as soon as it keeps it, is never refused, and forgets it again where the pairing does not end granted. Once the
 //! handshake ends, the caller sends one transport message: [`ONE_WAY`], or [`BOTH_WAYS`] or [`ONLY_BACK`] followed by
 //! the port, two bytes big-endian and never 0, at which it listens at the address the connection comes from. The target
 //! keeps the caller's key among the machines it allows, but for [`ONLY_BACK`], and, for [`BOTH_WAYS`] and
@@ -132,8 +134,17 @@ pub enum MachinesRequest {
     /// links the `ways` asked. This daemon keeps it as `name`, or as Tailscale names it if `None`, to reach if this
     /// machine is to reach it, and to allow if it is to reach this one, as the device's daemon keeps this machine by the
     /// name its own Tailscale gives it; each keeps a machine it keeps already by the name it has, at the new address.
-    /// Answered with [`MachinesAnswer::Paired`] once both sides keep the pairing.
-    PairTailnet { device: String, name: Option<String>, port: Option<u16>, ways: Ways },
+    /// `known`, where given, is the machine this daemon keeps already to which the pairing adds the ways asked: it goes
+    /// on only where the device answers with that machine's key, and otherwise keeps nothing, and asks the device
+    /// nothing. Answered with [`MachinesAnswer::Paired`] once both sides keep the pairing.
+    PairTailnet {
+        device: String,
+        name: Option<String>,
+        port: Option<u16>,
+        ways: Ways,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known: Option<Entry>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +195,13 @@ pub enum Side {
     Reaches,
     /// The machines allowed to reach this one.
     Allowed,
+}
+
+/// A machine as one of the two lists keeps it: the list, and the name it has there, which no other machine has there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub side: Side,
+    pub name: String,
 }
 
 /// A machine this one reaches, and where.

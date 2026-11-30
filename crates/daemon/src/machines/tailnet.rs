@@ -8,8 +8,8 @@ use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remo
 use super::{Machines, PAIRED_WITHIN, files, lock, named, said};
 use crate::tailscale::{self, Owner};
 use lithium_protocol::machines::{
-    BOTH_WAYS, GRANTED, HANDSHAKE_FRAME, MachinesAnswer, ONE_WAY, ONLY_BACK, REFUSED, TAILNET_PAIRING, TailnetDevice,
-    Ways,
+    BOTH_WAYS, Entry, GRANTED, HANDSHAKE_FRAME, MachinesAnswer, ONE_WAY, ONLY_BACK, REFUSED, TAILNET_PAIRING,
+    TailnetDevice, Ways,
 };
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -34,14 +34,23 @@ impl Machines {
 
     /// Pairs over Tailscale with `device`, named as Tailscale names it or by one of its addresses, at `port`, linking
     /// `ways`: keeping it as `name`, or as Tailscale names it, or, where this machine keeps it already, by the name it
-    /// keeps it by, to reach if this machine is to reach it, and to allow if it is to reach this one.
+    /// keeps it by, to reach if this machine is to reach it, and to allow if it is to reach this one. Where `known`
+    /// says which machine kept already the ways are for, it goes on only with that machine's key.
     pub(super) async fn pair_tailnet(
         &self,
         device: &str,
         name: Option<String>,
         port: u16,
         ways: Ways,
+        known: Option<Entry>,
     ) -> Result<MachinesAnswer, String> {
+        let known = match known {
+            None => None,
+            Some(Entry { side, name }) => match self.key_of(side, &name)? {
+                Some(key) => Some((key, name)),
+                None => return Err(format!("this machine no longer keeps {name} in that list")),
+            },
+        };
         let status = tailscale::status().await.map_err(|why| why.to_string())?;
         let found = status.devices.into_iter().find(|candidate| {
             candidate.name == device || candidate.addresses.iter().any(|address| address.to_string() == device)
@@ -71,20 +80,50 @@ impl Machines {
         };
         let own = self.key()?;
         let address = SocketAddr::new(ip, port);
+        // The allowing this machine does before the other is asked to keep it, to be taken back if the pairing fails.
+        let mut allowed_first = None;
         // Whether this machine can keep the other is known once its key is, and settled before it is asked to keep this.
-        let keepable = |target: &PublicKey| {
+        let hold = |target: &PublicKey| {
+            if let Some((key, known)) = &known
+                && key != target
+            {
+                return Err(format!(
+                    "another machine answers at {address}, not the one this machine knows as {known}: forget {known}, \
+                     and link the machine at {address} afresh"
+                ));
+            }
             let reaches = files::read_reaches(&self.directory).map_err(said)?;
             let allowed = files::read_allowed(&self.directory).map_err(said)?;
-            unkept(&reaches, &allowed, &name, target, ways.there(), ways.back())
-                .map_or(Ok(()), |why| Err(why.to_owned()))
+            if let Some(why) = unkept(&reaches, &allowed, &name, target, ways.there(), ways.back()) {
+                return Err(why.to_owned());
+            }
+            if ways.back() && !allowed.iter().any(|kept| kept.key == *target) {
+                if self.keep(&name, *target, None, true).map_err(said)?.is_none() {
+                    return Err("this machine came to allow another machine by that name as it paired".to_owned());
+                }
+                allowed_first = Some(*target);
+            }
+            Ok(())
         };
         let asked = match back {
             None => vec![ONE_WAY],
             Some(port) => [&[if ways.there() { BOTH_WAYS } else { ONLY_BACK }][..], &port.to_be_bytes()].concat(),
         };
-        let target = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, &asked, keepable))
+        let called = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, &asked, hold))
             .await
-            .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
+            .unwrap_or_else(|_| Err(format!("the daemon at {address} did not finish pairing within ten seconds")));
+        let target = match (called, allowed_first) {
+            (Ok(target), _) => target,
+            (Err(why), None) => return Err(why),
+            (Err(why), Some(key)) => {
+                return Err(match self.forget_key(key, false, true) {
+                    Ok(()) => why,
+                    Err(error) => {
+                        format!("{why}, and this machine still allows it, as it could not forget it: {error}")
+                    }
+                });
+            }
+        };
         let reach = ways.there().then_some(address);
         let kept = self.keep(&name, target, reach, ways.back()).map_err(|error| {
             format!("the other machine keeps this one, and this machine could not keep it: {error}")
@@ -224,12 +263,12 @@ fn unkept(
 
 /// Pairs over Tailscale with the daemon at `address`, as the machine whose key is `own`, asking it `asked`, the
 /// pairing's one transport message, and returns the far machine's key once it keeps this one. The far machine is
-/// asked to keep this one only once `keepable` says this one can keep it.
+/// asked to keep this one only once `hold`, given its key, has done what this one does first, as allowing it.
 async fn call(
     address: SocketAddr,
     own: &PrivateKey,
     asked: &[u8],
-    keepable: impl FnOnce(&PublicKey) -> Result<(), String>,
+    hold: impl FnOnce(&PublicKey) -> Result<(), String>,
 ) -> Result<PublicKey, String> {
     let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
     let mut stream = TcpStream::connect(address).await.map_err(|error| format!("cannot reach {address}: {error}"))?;
@@ -250,7 +289,7 @@ async fn call(
     if target == own.public() {
         return Err(format!("the daemon at {address} is this machine's own"));
     }
-    keepable(&target)?;
+    hold(&target)?;
     write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
     let mut transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
     noise::write_transport(&mut stream, &mut transport, asked).await.map_err(failed)?;

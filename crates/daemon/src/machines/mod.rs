@@ -111,8 +111,8 @@ impl Machines {
                 return self.link(&name).await.map_or_else(Answered::Said, Answered::Linked);
             }
             MachinesRequest::Tailnet => self.tailnet().await,
-            MachinesRequest::PairTailnet { device, name, port, ways } => {
-                self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT), ways).await
+            MachinesRequest::PairTailnet { device, name, port, ways, known } => {
+                self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT), ways, known).await
             }
         };
         Answered::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
@@ -181,15 +181,35 @@ impl Machines {
     /// Forgets the machine kept as `name` in the list `side`, and, `both_ways`, the machine of the same key in the
     /// other list too.
     fn forget(&self, name: &str, side: Side, both_ways: bool) -> Result<MachinesAnswer, String> {
-        let _writing = lock(&self.writing);
-        let mut reaches = files::read_reaches(&self.directory).map_err(said)?;
-        let mut allowed = files::read_allowed(&self.directory).map_err(said)?;
-        let key = match side {
-            Side::Reaches => reaches.iter().find(|reach| reach.name == name).map(|reach| reach.key),
-            Side::Allowed => allowed.iter().find(|allowed| allowed.name == name).map(|allowed| allowed.key),
+        let Some(key) = self.key_of(side, name)? else {
+            return Err("this machine has no machine by that name in that list".to_owned());
         };
-        let Some(key) = key else { return Err("this machine has no machine by that name in that list".to_owned()) };
-        let (from_reaches, from_allowed) = (side == Side::Reaches || both_ways, side == Side::Allowed || both_ways);
+        self.forget_key(key, side == Side::Reaches || both_ways, side == Side::Allowed || both_ways).map_err(said)?;
+        Ok(MachinesAnswer::Done)
+    }
+
+    /// The key of the machine kept as `name` in the list `side`, if one is.
+    fn key_of(&self, side: Side, name: &str) -> Result<Option<PublicKey>, String> {
+        Ok(match side {
+            Side::Reaches => files::read_reaches(&self.directory)
+                .map_err(said)?
+                .into_iter()
+                .find(|reach| reach.name == name)
+                .map(|reach| reach.key),
+            Side::Allowed => files::read_allowed(&self.directory)
+                .map_err(said)?
+                .into_iter()
+                .find(|allowed| allowed.name == name)
+                .map(|allowed| allowed.key),
+        })
+    }
+
+    /// Forgets the machine whose key is `key` from the machines this one reaches, if `from_reaches`, and from those it
+    /// allows, if `from_allowed`, ending every link it holds to this one once it is no longer allowed.
+    fn forget_key(&self, key: PublicKey, from_reaches: bool, from_allowed: bool) -> io::Result<()> {
+        let _writing = lock(&self.writing);
+        let mut reaches = files::read_reaches(&self.directory)?;
+        let mut allowed = files::read_allowed(&self.directory)?;
         let (reached, was_allowed) = (reaches.len(), allowed.len());
         if from_reaches {
             reaches.retain(|reach| reach.key != key);
@@ -198,14 +218,14 @@ impl Machines {
             allowed.retain(|allowed| allowed.key != key);
         }
         if reaches.len() < reached {
-            files::write_reaches(&self.directory, reaches).map_err(said)?;
+            files::write_reaches(&self.directory, reaches)?;
         }
         if allowed.len() < was_allowed {
-            files::write_allowed(&self.directory, allowed).map_err(said)?;
+            files::write_allowed(&self.directory, allowed)?;
             self.end_links(key);
         }
         self.changed.send_replace(());
-        Ok(MachinesAnswer::Done)
+        Ok(())
     }
 
     /// This machine's key, made the first time it is needed.
