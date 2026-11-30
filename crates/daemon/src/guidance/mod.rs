@@ -108,8 +108,8 @@ const ORCHESTRATION: [&str; 2] = [
      - Another machine: `environment_links` lists linked ones. Pass its `environmentId` to \
      `orchestrator_capabilities`, to `delegate_task` as `target.environmentId`, and with that machine's `threadId` to \
      `thread_read`.\n\
-     - Unlinked (\"delegate this to my vps\"): say the user pairs it with `lithium pair`, never ask for a pairing code \
-     in chat.\n\
+     - Unlinked (\"delegate this to my vps\"): say the user pairs it with `lithium pair` and turns on Agents here \
+     work there on the machines page, never ask for a pairing code in chat.\n\
      - Asked only to schedule: `schedule_task` without running its prompt.\n\
      - Lithium tools may load late. Try the name once before you call it absent.",
 ];

@@ -580,14 +580,26 @@ async fn a_result_says_its_child_ran_another_model_only_where_the_providers_list
     assert!(mismatched.starts_with("Requested model another") && mismatched.contains(RUNS_ON), "{mismatched}");
 }
 
-/// Serves a daemon at `path` and one at `far`, which the first reaches as "Mac mini", and returns the first's Claude,
-/// to stop, a client of the far daemon, and a project the far daemon has.
+/// Serves a daemon at `path` and one at `far`, which the first reaches as "Mac mini", with its agent link on, and
+/// returns the first's Claude, to stop, a client of the far daemon, and a project the far daemon has.
 async fn reaching(path: &SocketPath, far: &SocketPath) -> (Claude, Client, Project) {
     reaching_at(path, far, "127.0.0.1:0".parse().unwrap()).await
 }
 
 /// Serves the two daemons as [`reaching`] does, the far one listening for other machines at `listen`.
 async fn reaching_at(path: &SocketPath, far: &SocketPath, listen: SocketAddr) -> (Claude, Client, Project) {
+    let reached = paired_with(path, far, listen).await;
+    assert_eq!(Client::ask_machines(&path.0, &agent_link(true)).await, MachinesAnswer::Done);
+    reached
+}
+
+/// The agent link to "Mac mini" turned on, or off.
+fn agent_link(on: bool) -> MachinesRequest {
+    MachinesRequest::SetAgentLink { name: "Mac mini".to_owned(), on }
+}
+
+/// Serves the two daemons as [`reaching_at`] does, the first having paired with the far one and done nothing more.
+async fn paired_with(path: &SocketPath, far: &SocketPath, listen: SocketAddr) -> (Claude, Client, Project) {
     let claude = start_daemon(path);
     client::start_daemon_listening(far, agents(far, Duration::from_millis(5)).0, listen);
     let allow = MachinesRequest::Allow { name: "Framework".to_owned() };
@@ -603,6 +615,31 @@ async fn reaching_at(path: &SocketPath, far: &SocketPath, listen: SocketAddr) ->
     there.send(ClientMessage::AddProject { folder: temp_folder() }).await;
     let Some(DaemonMessage::Project { project }) = there.message().await else { panic!("no project there") };
     (claude, there, project)
+}
+
+/// An agent is offered a machine this one reaches, and may delegate there, only while the machine's agent link is on:
+/// a machine just paired is neither, as T3 Code's newly saved environment has no peer link, until the user turns it on.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_works_only_on_a_machine_whose_agent_link_is_on() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let (_claude, _there, project) = paired_with(&path, &far, "127.0.0.1:0".parse().unwrap()).await;
+    let (_client, _thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let target = json!({"environmentId": "Mac mini", "projectId": project.id.0, "agent": "test"});
+    let task = json!({"task": "Say hello.", "target": target});
+    let call = json!({"name": "environment_links", "arguments": {}});
+    let listed = |answer: Value| {
+        let links = answer["result"]["structuredContent"]["links"].as_array().cloned().unwrap_or_default();
+        links.iter().map(|link| link["environmentId"].as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>()
+    };
+
+    let unlinked = (listed(bridge.ask("tools/call", call.clone()).await), bridge.delegate(task.clone()).await);
+    assert_eq!(Client::ask_machines(&path.0, &agent_link(true)).await, MachinesAnswer::Done);
+    let linked = (listed(bridge.ask("tools/call", call).await), bridge.delegate(task).await);
+
+    assert_eq!((unlinked.0, &unlinked.1["isError"]), (Vec::<String>::new(), &json!(true)), "{}", unlinked.1);
+    assert_eq!((linked.0, &linked.1["isError"]), (vec!["Mac mini".to_owned()], &json!(false)), "{}", linked.1);
 }
 
 /// Switching a machine off tells it to stop the task an agent delegated there whose turn runs, which ends

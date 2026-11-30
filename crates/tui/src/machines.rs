@@ -20,6 +20,7 @@ lithium pair --allow <name>
        lithium pair --list
        lithium pair --forget (--reaches | --allowed) <name>
        lithium pair (--switch-off | --switch-on) <name>
+       lithium pair (--agents-on | --agents-off) <name>
        lithium pair --revoke <number>
        lithium pair --reachable-by (nobody | code | tailscale)";
 
@@ -44,8 +45,12 @@ used, by its number, with the time it has left, then how this machine can be rea
 and --forget forgets one way: --reaches, so this machine no longer reaches it, or --allowed, so it can no longer reach
 this one. --switch-off keeps a machine this one reaches, by its name, and links nothing to it: each task delegated
 there from this machine is told to stop, and it says how many, its threads are not shown, and no agent here works
-there, until --switch-on, with nothing paired anew. --revoke takes back the code of that number, so that no machine
-can pair with it. An interface already open shows each change at once.";
+there, until --switch-on, with nothing paired anew. --agents-on turns on the agent link of a machine this one
+reaches, by its name, which lets this machine's agents work there: delegate tasks there, read its threads, and ask
+what runs there. A machine this one comes to reach has it off. --agents-off turns it off, so that agents here start
+no more work there, and a task delegated there already runs to its end. --list says which agent links are on.
+--revoke takes back the code of that number, so that no machine can pair with it. An interface already open shows
+each change at once.";
 
 /// What a pairing link begins with.
 const LINK_SCHEME: &str = "lithium://";
@@ -107,6 +112,13 @@ pub fn done(request: &MachinesRequest) -> Option<String> {
             })
         }
         MachinesRequest::Revoke { code } => Some(format!("Revoked code {code}: no machine can pair with it.")),
+        MachinesRequest::SetAgentLink { name, on: true } => {
+            Some(format!("Agents here may work on {} now.", printable_line(name)))
+        }
+        MachinesRequest::SetAgentLink { name, on: false } => Some(format!(
+            "Agents here may no longer start work on {}: a task delegated there already runs to its end.",
+            printable_line(name)
+        )),
         _ => None,
     }
 }
@@ -181,6 +193,8 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
         ["--reachable-by", by] => Ok(MachinesRequest::SetReachability { by: reachable_by(by)? }),
         ["--switch-off", switched] => Ok(MachinesRequest::Switch { name: switched.to_owned(), on: false }),
         ["--switch-on", switched] => Ok(MachinesRequest::Switch { name: switched.to_owned(), on: true }),
+        ["--agents-on", linked] => Ok(MachinesRequest::SetAgentLink { name: linked.to_owned(), on: true }),
+        ["--agents-off", linked] => Ok(MachinesRequest::SetAgentLink { name: linked.to_owned(), on: false }),
         ["--revoke", number] => {
             let code = number.parse().map_err(|_| "lithium pair --revoke takes a code's number, as --list shows it")?;
             Ok(MachinesRequest::Revoke { code })
@@ -199,7 +213,8 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
         }
         _ => Err("lithium pair takes --allow and a name, a name, an address, and a code, a name and a pairing link, \
                   --tailscale, --list, --forget with --reaches or --allowed and a name, --switch-off or --switch-on \
-                  and a name, --revoke and a code's number, or --reachable-by and nobody, code, or tailscale"
+                  and a name, --agents-on or --agents-off and a name, --revoke and a code's number, or --reachable-by \
+                  and nobody, code, or tailscale"
             .to_owned()),
     }
 }
@@ -338,6 +353,9 @@ fn listed(machines: &[Linked]) -> String {
             }
             if linked.is_off() {
                 direction += ", switched off";
+            }
+            if let Some(reached) = &linked.reaches {
+                direction += if reached.agent_link { ", agent link on" } else { ", agent link off" };
             }
             // As T3 Code's list of its sessions says of each client, in its words.
             if let Some(allowed) = &linked.allowed {

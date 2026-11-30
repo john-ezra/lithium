@@ -25,7 +25,16 @@
 //! agent, until it is switched on again, when it links as before with nothing paired anew. Switching it off first
 //! tells that machine to stop each task this daemon's agents delegated there that has yet to end, which is a request
 //! that machine carries out, and then ends every link this daemon holds to it, so that this daemon holds no link to it
-//! once it is off. Of a machine it allows, the daemon says whether it holds a link to this one now, and when it last
+//! once it is off.
+//!
+//! Reaching a machine lets this machine's interface show and run its threads. Whether this machine's agents may work
+//! there too is apart, the machine's agent link, one way, from this machine to that one, which the daemon keeps with
+//! the pairing and [`MachinesRequest::SetAgentLink`] turns on or off. A machine this one comes to reach starts with
+//! it off, so that no agent here works on a machine the user has not let it. Off, the daemon offers the machine to no
+//! agent of its own, and refuses each that names it, but follows a task delegated there before to its end. A machine
+//! switched off has no link made to it for anything, whatever its agent link says.
+//!
+//! Of a machine it allows, the daemon says whether it holds a link to this one now, and when it last
 //! came to, which it keeps with the pairing, on this machine alone. And it lists the codes it made that no machine has
 //! used, each by a number [`MachinesRequest::Revoke`] takes, so that a code not yet used can be taken back.
 //!
@@ -90,7 +99,7 @@ use std::net::{IpAddr, SocketAddr};
 
 /// The version of the machines protocol's messages. Any change a peer of the previous version would misread raises
 /// it.
-pub const MACHINES_VERSION: u32 = 5;
+pub const MACHINES_VERSION: u32 = 6;
 
 /// The line a client sends first to speak the machines protocol, and the line the daemon answers it with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +180,11 @@ pub enum MachinesRequest {
     /// [`MachinesRequest::Link`] to it is refused. Answered with [`MachinesAnswer::Switched`], within seconds, whether
     /// or not the machine answers.
     Switch { name: String, on: bool },
+    /// Turns the agent link to the machine `name`, which this one reaches, on or off, from now on and on every later
+    /// start of the daemon. Off, this machine's agents are not offered it, and a delegation, a read of a thread there,
+    /// or a question of what runs there, from any of them, is refused; a task already delegated there goes on and is
+    /// followed to its end. Answered with [`MachinesAnswer::Done`].
+    SetAgentLink { name: String, on: bool },
     /// Revokes the code numbered `code`, which no machine can pair with from then on. Answered with
     /// [`MachinesAnswer::Done`], or with [`MachinesAnswer::Refused`] where the daemon holds no such code, as one used,
     /// revoked, or run out.
@@ -271,6 +285,14 @@ pub struct Reached {
     /// Whether it is switched off: kept, and linked to by nothing of this machine's until it is switched on again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
+    /// Whether this machine's agents may work there, its agent link. A daemon that says nothing of it lets every
+    /// agent of its own work on every machine it reaches, as one did before agent links were kept.
+    #[serde(default = "agents_may")]
+    pub agent_link: bool,
+}
+
+fn agents_may() -> bool {
+    true
 }
 
 /// A machine allowed to reach this one, and how its links to this one stand.

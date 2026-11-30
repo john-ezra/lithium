@@ -154,7 +154,7 @@ fn neither_daemon_logs_a_code_or_a_key_as_they_pair() {
 
 /// A machine this one reaches as `name` at `address`, allowed under `allowed`, if it reaches this one too.
 fn reaching(name: &str, address: SocketAddr, allowed: Option<&str>) -> Linked {
-    let reaches = Some(Reached { name: name.to_owned(), addresses: vec![address], off: false });
+    let reaches = Some(Reached { name: name.to_owned(), addresses: vec![address], off: false, agent_link: false });
     Linked { reaches, allowed: allowed.map(only_allowed) }
 }
 

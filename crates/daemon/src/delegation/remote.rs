@@ -6,6 +6,11 @@
 //! its own. A link that drops, or a daemon of either machine that restarts, is followed again, backing off from two
 //! seconds to five minutes; a machine that no longer reaches or allows this one, or a thread deleted there, fails the
 //! task. A machine being switched off has each task delegated there told to stop first, as [`tell_to_stop`] says.
+//!
+//! An agent works on another machine only where this machine's agent link to it is on, and [`reach`], the one way an
+//! agent's call comes to a machine, refuses it otherwise. A task delegated there before the link went off is not the
+//! agent's call but this daemon's own work, so following it and stopping it reach the machine all the same, as T3
+//! Code follows a task to its end once its linked environments are switched off.
 
 use super::{Asked, Refusal, inline, kept, result, title};
 use crate::connection::{Lines, Writer};
@@ -59,8 +64,29 @@ impl Unreached {
     }
 }
 
-/// A connection to the daemon of the machine this one pairs with as `machine`, once each has said hello.
+/// A connection, for an agent of this machine, to the daemon of the machine this one reaches as `machine`, once each
+/// has said hello; refused where this machine's agent link to it is off.
 pub(crate) async fn reach(machines: &Machines, machine: &str) -> Result<Far, Unreached> {
+    match machines.agent_link(machine) {
+        Ok(Some(false)) => return Err(Unreached { reason: not_linked(machine), lasting: true }),
+        Ok(_) => {}
+        Err(reason) => return Err(Unreached { reason, lasting: false }),
+    }
+    connect(machines, machine).await
+}
+
+/// What an agent is told of `machine`, whose agent link is off, in T3 Code's words for an environment not linked.
+fn not_linked(machine: &str) -> String {
+    format!(
+        "This machine is not linked to {machine} for its agents, so no agent here works there: the user turns on \
+         Agents here work there in its view on the machines page. environment_links lists the machines agents \
+         here may work on."
+    )
+}
+
+/// A connection to the daemon of the machine this one reaches as `machine`, once each has said hello, whatever its
+/// agent link says.
+async fn connect(machines: &Machines, machine: &str) -> Result<Far, Unreached> {
     let unlinked = |none: NoLink| Unreached { reason: none.for_agent(), lasting: none.lasting() };
     let channel = machines.link(machine).await.map_err(unlinked)?;
     let (here, far) = tokio::io::duplex(BETWEEN);
@@ -146,17 +172,17 @@ impl Far {
     }
 }
 
-/// A connection that follows the thread `thread` there, with the thread as the far daemon has it, or why there is
-/// none: `Ok(None)` for a thread the far daemon no longer has.
-async fn opened(machines: &Machines, machine: &str, thread: ThreadId) -> Result<Option<(Far, Snapshot)>, Unreached> {
-    let mut far = reach(machines, machine).await?;
+/// `far`, a connection to `machine`, following the thread `thread` there, with the thread as the far daemon has it, or
+/// why there is none: `Ok(None)` for a thread the far daemon no longer has.
+async fn opened(mut far: Far, machine: &str, thread: ThreadId) -> Result<Option<(Far, Snapshot)>, Unreached> {
     let dropped = |_| Unreached { reason: format!("the link to {machine} dropped"), lasting: false };
     Ok(far.open(thread).await.map_err(dropped)?.map(|snapshot| (far, snapshot)))
 }
 
 /// The thread `thread` of the machine `machine`, as its daemon has it now, for an agent to read.
 pub(crate) async fn read(machines: &Machines, machine: &str, thread: ThreadId) -> Result<Snapshot, Refusal> {
-    match opened(machines, machine, thread).await {
+    let far = reach(machines, machine).await.map_err(Unreached::refusal)?;
+    match opened(far, machine, thread).await {
         Ok(Some((_, snapshot))) => Ok(snapshot),
         Ok(None) => Err(Refusal::new("thread_not_found", format!("{machine} has no thread {}.", thread.0))),
         Err(unreached) => Err(unreached.refusal()),
@@ -373,7 +399,10 @@ pub(crate) async fn follow(
         let requested = held.selection.and_then(|selection| selection.model).map(|model| model.id);
         let following = match live.take() {
             Some(live) => Ok(Some(live)),
-            None => opened(&machines, &machine, held.child).await,
+            None => match connect(&machines, &machine).await {
+                Ok(far) => opened(far, &machine, held.child).await,
+                Err(unreached) => Err(unreached),
+            },
         };
         match following {
             Ok(Some((far, snapshot))) => {
@@ -462,7 +491,7 @@ pub(crate) fn cancel(machines: Arc<Machines>, parent: Arc<Thread>, task: &Task, 
 
 /// Stops the thread `thread` of `machine` as the user's stop does, once its daemon has taken the stop.
 async fn stop(machines: &Machines, machine: &str, thread: ThreadId) -> Result<(), String> {
-    let mut far = reach(machines, machine).await.map_err(|unreached| unreached.reason)?;
+    let mut far = connect(machines, machine).await.map_err(|unreached| unreached.reason)?;
     far.send(&ClientMessage::Stop { thread }).await.map_err(|error| error.to_string())?;
     // Answered after the stop, which the far daemon carries out as it reads it.
     far.open(thread).await.map(|_| ()).map_err(|error| error.to_string())

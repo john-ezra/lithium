@@ -76,7 +76,7 @@ pub struct Changed {
 impl Machines {
     /// This machine, and the machines it pairs with, `paired`, as its daemon lists them.
     pub fn new(paired: impl IntoIterator<Item = Reached>) -> Self {
-        let here = Reached { name: THIS_MACHINE.to_owned(), addresses: Vec::new(), off: false };
+        let here = Reached { name: THIS_MACHINE.to_owned(), addresses: Vec::new(), off: false, agent_link: false };
         let mut machines = Self { named: Rc::new([(Machine::HERE, here)]), next: 1 };
         machines.pair_with(paired);
         machines
@@ -88,28 +88,27 @@ impl Machines {
         Self::new([])
     }
 
-    /// Takes the machines this one pairs with to be `paired` now, as its daemon lists them: a machine listed as it was
-    /// stays the machine it was, any other is a machine of its own, and one no longer listed as it was is no longer
-    /// paired with. Says what changed.
+    /// Takes the machines this one pairs with to be `paired` now, as its daemon lists them: a machine listed by the
+    /// name and at the addresses it was stays the machine it was, whatever else of it changed, as its agent link, any
+    /// other is a machine of its own, and one no longer listed so is no longer paired with. Says what changed.
     pub fn pair_with(&mut self, paired: impl IntoIterator<Item = Reached>) -> Changed {
-        let paired: Vec<Reached> = paired.into_iter().collect();
-        let (kept, went): (Vec<_>, Vec<_>) = self
-            .named
-            .iter()
-            .cloned()
-            .partition(|(machine, reached)| *machine == Machine::HERE || paired.contains(reached));
-        let mut named = kept;
-        let mut came = Vec::new();
-        for reached in paired {
-            if !named.iter().any(|(machine, held)| *machine != Machine::HERE && *held == reached) {
-                let machine = Machine(self.next);
-                self.next += 1;
-                came.push((machine, reached.name.clone()));
-                named.push((machine, reached));
+        let mut paired: Vec<Reached> = paired.into_iter().collect();
+        let same = |held: &Reached, reached: &Reached| held.name == reached.name && held.addresses == reached.addresses;
+        let (mut named, mut came, mut went) = (Vec::new(), Vec::new(), Vec::new());
+        for (machine, held) in self.named.iter().cloned() {
+            match paired.iter().position(|reached| same(&held, reached)) {
+                _ if machine == Machine::HERE => named.push((machine, held)),
+                Some(at) => named.push((machine, paired.remove(at))),
+                None => went.push((machine, held.name)),
             }
         }
+        for reached in paired {
+            let machine = Machine(self.next);
+            self.next += 1;
+            came.push((machine, reached.name.clone()));
+            named.push((machine, reached));
+        }
         self.named = named.into();
-        let went = went.into_iter().map(|(machine, reached)| (machine, reached.name)).collect();
         Changed { came, went }
     }
 

@@ -9,7 +9,10 @@
 //!
 //! A key is X25519's, in lowercase hexadecimal: `key` holds this machine's private key, made once, and each list the
 //! other machines' public keys. A machine this one reaches that is switched off has `"off":true` after its key, and one
-//! switched on has no such member, as a file written before a machine could be switched off has none. A machine this
+//! switched on has no such member, as a file written before a machine could be switched off has none. Each machine this
+//! one reaches has `"agent_link":true` or `"agent_link":false` last, whether this machine's agents may work there, and
+//! one without it, as in a file written before the agent link was kept, is read as on, so that agents keep what they
+//! could do there; a machine that comes to be reached is kept with it off. A machine this
 //! one allows has `"last_connected":<seconds since the Unix epoch>` after its access once it has held a link to this
 //! one, the time it last came to hold one where it held none, and no such member before, as a file written before
 //! the time was kept has none; it goes with the machine's entry, and so with the pairing. Only full control is
@@ -42,6 +45,21 @@ pub(super) struct Reach {
     /// Whether it is switched off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
+    /// Whether this machine's agents may work there.
+    #[serde(default = "kept_before")]
+    pub agent_link: bool,
+}
+
+impl Reach {
+    /// A machine this one comes to reach, as `name`, at `address`, switched on, and with no agent link.
+    pub fn new(name: String, address: SocketAddr, key: PublicKey) -> Self {
+        Self { name, addresses: vec![address], key, off: false, agent_link: false }
+    }
+}
+
+/// The agent link of a machine kept before it was: on.
+fn kept_before() -> bool {
+    true
 }
 
 /// A machine allowed to reach this one.

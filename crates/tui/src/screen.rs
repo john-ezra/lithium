@@ -7298,7 +7298,9 @@ mod tests {
         app.proxy().send(On { machine: a, said: list("/Users/a/app", "Port the app") }).unwrap();
         app.proxy().send(On { machine: b, said: list("/Users/b/web", "Fix the site") }).unwrap();
         let reached = |addresses| {
-            let reaches = Some(lithium_protocol::machines::Reached { name: "B".to_owned(), addresses, off: false });
+            let reached =
+                lithium_protocol::machines::Reached { name: "B".to_owned(), addresses, off: false, agent_link: true };
+            let reaches = Some(reached);
             DaemonMessage::Machines { machines: vec![Linked { reaches, allowed: None }], codes: Vec::new() }
         };
         app.proxy().send(reached(Vec::new())).unwrap();

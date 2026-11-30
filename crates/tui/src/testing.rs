@@ -179,6 +179,7 @@ pub(crate) fn among(
         name: (*name).to_owned(),
         addresses: Vec::new(),
         off: false,
+        agent_link: true,
     }));
     let sent = Rc::new(RefCell::new(Vec::new()));
     let app = built(width, height, start, Drafts::none(), machines.clone(), on(&machines), {

@@ -2,10 +2,10 @@
 //! describes: the codes this daemon makes, kept in memory alone, listed while they are good and unused, and revoked on
 //! request, the listeners at which other machines pair with them and link to this one, the pairing this daemon makes
 //! with another's code, the pairing over Tailscale, as [`tailnet`] says, the two lists, kept in `machines` in the state
-//! directory, as [`files`] says, with whether each machine reached is switched off and when each machine allowed last
-//! connected, the links, as [`link`] says, with how many each other machine holds to it now, the switching of a
-//! machine off, which leaves this daemon no link to it, and how other machines can reach this one, which has the
-//! daemon listen or not, as [`reachable`] says.
+//! directory, as [`files`] says, with whether each machine reached is switched off and whether this machine's agents
+//! may work there, and when each machine allowed last connected, the links, as [`link`] says, with how many each other
+//! machine holds to it now, the switching of a machine off, which leaves this daemon no link to it, and how other
+//! machines can reach this one, which has the daemon listen or not, as [`reachable`] says.
 
 mod files;
 mod link;
@@ -197,6 +197,7 @@ impl Machines {
                 Ok(None) => Err(NOT_REACHED.to_owned()),
                 Err(why) => Err(why),
             },
+            MachinesRequest::SetAgentLink { name, on } => self.set_agent_link(&name, on).map(|()| MachinesAnswer::Done),
             MachinesRequest::Revoke { code } => self.revoke(code),
         };
         Answered::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
@@ -263,6 +264,28 @@ impl Machines {
         Ok(())
     }
 
+    /// Turns the agent link to the machine reached as `name` on or off, and tells of it whether or not that changed
+    /// anything, so that whoever asked hears how it stands. A task delegated there before is left to go on.
+    fn set_agent_link(&self, name: &str, on: bool) -> Result<(), String> {
+        let _writing = lock(&self.writing);
+        let mut reaches = files::read_reaches(&self.directory).map_err(said)?;
+        let Some(reach) = reaches.iter_mut().find(|reach| reach.name == name) else {
+            return Err(NOT_REACHED.to_owned());
+        };
+        if reach.agent_link != on {
+            reach.agent_link = on;
+            files::write_reaches(&self.directory, reaches).map_err(said)?;
+        }
+        self.changed.send_replace(());
+        Ok(())
+    }
+
+    /// Whether this machine's agents may work on the machine reached as `name`, or `None` where none is reached so.
+    pub(crate) fn agent_link(&self, name: &str) -> Result<Option<bool>, String> {
+        let reaches = files::read_reaches(&self.directory).map_err(said)?;
+        Ok(reaches.into_iter().find(|reach| reach.name == name).map(|reach| reach.agent_link))
+    }
+
     async fn pair(&self, name: String, address: SocketAddr, code: &PairingCode) -> Result<MachinesAnswer, String> {
         named(&name)?;
         if address.port() == 0 {
@@ -283,7 +306,7 @@ impl Machines {
             return Err("this machine came to reach another machine by that name as it paired".to_owned());
         }
         reaches.retain(|reach| reach.key != target);
-        reaches.push(Reach { name, addresses: vec![address], key: target, off: false });
+        reaches.push(Reach::new(name, address, target));
         files::write_reaches(&self.directory, reaches).map_err(|error| {
             format!("the other machine allows this one, and this machine could not keep it: {error}")
         })?;
@@ -302,7 +325,8 @@ impl Machines {
             .into_iter()
             .map(|reach| {
                 let also = allowed.iter().position(|allowed| allowed.key == reach.key).map(|at| allowed.remove(at));
-                let reached = Reached { name: reach.name, addresses: reach.addresses, off: reach.off };
+                let Reach { name, addresses, off, agent_link, .. } = reach;
+                let reached = Reached { name, addresses, off, agent_link };
                 Linked { reaches: Some(reached), allowed: also.map(stands) }
             })
             .collect();

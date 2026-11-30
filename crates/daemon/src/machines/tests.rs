@@ -95,7 +95,7 @@ fn only_allowed(name: &str) -> machines::Allowed {
 /// Machines this one reaches, at one address each, and machines that only reach it.
 fn machines(reaches: &[(&str, SocketAddr)], allowed: &[&str]) -> Vec<Linked> {
     let reached = reaches.iter().map(|(name, address)| Linked {
-        reaches: Some(Reached { name: (*name).to_owned(), addresses: vec![*address], off: false }),
+        reaches: Some(Reached { name: (*name).to_owned(), addresses: vec![*address], off: false, agent_link: false }),
         allowed: None,
     });
     reached.chain(allowed.iter().map(|name| Linked { reaches: None, allowed: Some(only_allowed(name)) })).collect()
@@ -119,6 +119,22 @@ async fn a_code_pairs_two_daemons_and_each_lists_the_other_as_kept() {
     let again = |daemon: &Daemon| Machines::new(daemon.machines.directory.clone());
     assert_eq!(listed(said_of(&again(&target), MachinesRequest::List).await), machines(&[], &["Framework"]));
     assert_eq!(listed(said_of(&again(&caller), MachinesRequest::List).await), machines(&[("Mac mini", address)], &[]));
+}
+
+/// A machine reached before agent links were kept keeps what agents here could do there: its entry, written with no
+/// agent link, reads as on.
+#[tokio::test]
+async fn a_machine_reached_before_agent_links_were_kept_reads_as_linked_for_agents() {
+    let daemon = Daemon::new();
+    let key = "07".repeat(32);
+    let before = format!(
+        r#"{{"format":"lithium-reaches","version":1,"machines":[{{"name":"Mac mini","addresses":["192.0.2.7:7300"],"key":"{key}"}}]}}"#
+    );
+    std::fs::write(daemon.machines.directory.join(files::REACHES), before).unwrap();
+
+    let agent_links: Vec<bool> =
+        daemon.list().await.into_iter().map(|linked| linked.reaches.unwrap().agent_link).collect();
+    assert_eq!(agent_links, [true]);
 }
 
 #[tokio::test]

@@ -14,7 +14,10 @@
 //! reached from the list of devices, as the daemon keeps no address of it to dial. A machine this one reaches has a
 //! third switch, Switched on, T3 Code's switch of a saved environment: off, which is asked first, as the tasks
 //! delegated there are told to stop, the machine stays kept and nothing here links to it, until it is switched on
-//! again, which asks nothing. Under the way from the other
+//! again, which asks nothing. It has a fourth, Agents here work there, its agent link, T3 Code's peer link: what
+//! lets this machine's agents delegate there, apart from reaching it, which shows its threads here. A machine comes to
+//! be reached with it off. Turning it on asks nothing, and off, which is asked first, stops agents here starting more
+//! work there and leaves a task delegated there to run to its end. Under the way from the other
 //! machine to this one, where it is on, the view says whether that machine is connected now, or when it last was, as
 //! T3 Code says of each client that reaches it. Forget there forgets both. Pairing by code stays, for a machine not on
 //! the tailnet: p pairs with one by its address and code, or by a pairing link, and a makes a code for one to pair
@@ -115,14 +118,16 @@ enum Switch {
     Back,
     /// Whether it is switched on, for a machine this one reaches.
     On,
+    /// Whether this machine's agents may work there, its agent link, for a machine this one reaches.
+    Agents,
     Forget,
 }
 
 /// The rows of the view of `linked`, in the order they show: a machine that only reaches this one has no switch to
-/// switch it off by, as turning its one way off is the same act.
+/// switch it off by, as turning its one way off is the same act, and no agent link, which runs from this machine.
 fn switches(linked: &Linked) -> Vec<Switch> {
-    let on = linked.reaches.is_some().then_some(Switch::On);
-    [Switch::There, Switch::Back].into_iter().chain(on).chain([Switch::Forget]).collect()
+    let reached = linked.reaches.is_some().then_some([Switch::On, Switch::Agents]);
+    [Switch::There, Switch::Back].into_iter().chain(reached.into_iter().flatten()).chain([Switch::Forget]).collect()
 }
 
 /// How this machine can be reached, each value in the order the choice of it lists them.
@@ -315,7 +320,10 @@ impl MachinesPage {
         }
         let as_asked = |named: &Named| {
             let now = machines.iter().find(|linked| Named::of(linked) == *named);
-            now.is_some_and(|now| now.is_off() == self.machine(named).is_some_and(Linked::is_off))
+            let unchanged = |(now, before): (&Linked, &Linked)| {
+                switches(now).into_iter().all(|switch| is_on(now, switch) == is_on(before, switch))
+            };
+            now.zip(self.machine(named)).is_some_and(unchanged)
         };
         if let (Some((Asking::TurnOff(..), _)), Some(named)) = (&self.asking, &asked_of)
             && !as_asked(named)
@@ -412,6 +420,8 @@ impl MachinesPage {
             MachinesRequest::Pair { .. } | MachinesRequest::PairTailnet { .. } => "link",
             MachinesRequest::Switch { on: true, .. } => "switch it on",
             MachinesRequest::Switch { on: false, .. } => "switch it off",
+            MachinesRequest::SetAgentLink { on: true, .. } => "let agents here work there",
+            MachinesRequest::SetAgentLink { on: false, .. } => "stop agents here working there",
             MachinesRequest::Revoke { .. } => "revoke the code",
             _ => "forget it",
         };
@@ -593,14 +603,19 @@ impl MachinesPage {
 
     /// Turns `switch` of the machine shown: off, once confirmed, by forgetting that way, or by switching the machine
     /// off, which tells the tasks delegated there to stop; or on, at once, the machine switched off, and the way back,
-    /// where it can be from here, by pairing over Tailscale with that machine alone.
+    /// where it can be from here, by pairing over Tailscale with that machine alone, and the agent link.
     fn turn(&mut self, switch: Switch) -> Option<Chosen> {
         let linked = self.shown()?.clone();
         let forget = |name: &str, side, both_ways| MachinesRequest::Forget { name: name.to_owned(), side, both_ways };
         let switched = |name: &str, on| MachinesRequest::Switch { name: name.to_owned(), on };
+        let agents = |name: &str, on| MachinesRequest::SetAgentLink { name: name.to_owned(), on };
         let off = match (switch, &linked.reaches, linked.allowed_as()) {
             (Switch::On, Some(reached), _) if reached.off => return Some(self.ask(switched(&reached.name, true))),
             (Switch::On, Some(reached), _) => Some(switched(&reached.name, false)),
+            (Switch::Agents, Some(reached), _) if !reached.agent_link => {
+                return Some(self.ask(agents(&reached.name, true)));
+            }
+            (Switch::Agents, Some(reached), _) => Some(agents(&reached.name, false)),
             (Switch::Forget, Some(reached), allowed) => Some(forget(&reached.name, Side::Reaches, allowed.is_some())),
             (Switch::Forget, None, Some(allowed)) => Some(forget(allowed, Side::Allowed, false)),
             (Switch::There, Some(reached), _) => Some(forget(&reached.name, Side::Reaches, false)),
@@ -767,7 +782,7 @@ impl MachinesPage {
                 let turns = match switch {
                     Switch::Forget => "forget",
                     Switch::On => "switch off",
-                    Switch::There | Switch::Back => "turn off",
+                    Switch::There | Switch::Back | Switch::Agents => "turn off",
                 };
                 return vec![Hint::own("ctrl+y", turns), Hint::own("any other key", "keeps it")];
             }
@@ -802,7 +817,7 @@ impl MachinesPage {
                     let can = match switch {
                         Switch::There => is_on(linked, *switch),
                         Switch::Back => is_on(linked, *switch) || self.back_from_here(linked).is_ok(),
-                        Switch::On | Switch::Forget => true,
+                        Switch::On | Switch::Agents | Switch::Forget => true,
                     };
                     let does = match switch {
                         Switch::Forget => "forget",
@@ -859,6 +874,9 @@ impl MachinesPage {
                             "Stop reaching {name}? Its threads no longer show here, and agents here stop working there."
                         )
                     }
+                    Switch::Agents => format!(
+                        "Stop agents here starting work on {name}? A task delegated there already runs to its end."
+                    ),
                     Switch::Back => {
                         format!(
                             "Revoke {name}? It can then no longer reach this machine, and its agents stop working here."
@@ -1092,11 +1110,11 @@ impl MachinesPage {
             let (title, means, under) = match switch {
                 Switch::There => (
                     "This machine reaches it",
-                    "its threads show here, agents here can delegate there".to_owned(),
+                    "its threads show here, and run there from here".to_owned(),
                     Vec::from_iter((!is_on(linked, switch)).then(|| reach_by_hand(&one_line(app, linked.name())))),
                 ),
                 Switch::Back => {
-                    let means = "it shows this machine's threads, its agents can delegate here";
+                    let means = "it shows this machine's threads, and its agents may work here";
                     let named_apart = linked.allowed_as().filter(|allowed| *allowed != linked.name());
                     let means = named_apart
                         .map_or(means.to_owned(), |allowed| format!("as {}: {means}", one_line(app, allowed)));
@@ -1113,6 +1131,13 @@ impl MachinesPage {
                         false => "kept, but not linked: no threads shown, no agent works there",
                     };
                     ("Switched on", means.to_owned(), Vec::new())
+                }
+                Switch::Agents => {
+                    let means = match is_on(linked, switch) {
+                        true => "agents here may delegate there, and read its threads",
+                        false => "no agent here starts work there; tasks there run to their end",
+                    };
+                    ("Agents here work there", means.to_owned(), Vec::new())
                 }
                 Switch::Forget => ("Forget", "forgets every way it is linked".to_owned(), Vec::new()),
             };
@@ -1263,6 +1288,7 @@ fn is_on(linked: &Linked, switch: Switch) -> bool {
         Switch::There => linked.reaches.is_some(),
         Switch::Back => linked.allowed.is_some(),
         Switch::On => linked.reaches.is_some() && !linked.is_off(),
+        Switch::Agents => linked.reaches.as_ref().is_some_and(|reached| reached.agent_link),
         Switch::Forget => true,
     }
 }
@@ -1301,12 +1327,12 @@ mod tests {
     }
 
     /// Each machine's row says the ways the daemon says it is linked, and a machine's view says the same of each way,
-    /// and changes as the daemon's word does, with no key pressed: a direction shown as off is off.
+    /// and of its agent link, and changes as the daemon's word does, with no key pressed: a switch shown as off is off.
     #[test]
     fn each_machine_shows_the_directions_the_daemon_holds_and_follows_their_change() {
         let reaching = |name: &str| {
             let addresses = vec!["192.0.2.7:7300".parse().unwrap()];
-            Some(Reached { name: name.to_owned(), addresses, off: false })
+            Some(Reached { name: name.to_owned(), addresses, off: false, agent_link: false })
         };
         let allowed = |name: &str| Some(Allowed { name: name.to_owned(), connected: false, last_connected: None });
         let listed = |machines| DaemonMessage::Machines { machines, codes: Vec::new() };
@@ -1326,7 +1352,7 @@ mod tests {
         }
         app.press("enter");
         let opened = settled(&app);
-        machines[2].reaches = reaching("hs420");
+        machines[2].reaches = reaching("hs420").map(|reached| Reached { agent_link: true, ..reached });
         app.proxy().send(listed(machines)).unwrap();
         let changed = settled(&app);
 
@@ -1334,13 +1360,20 @@ mod tests {
         for (name, way) in ways {
             assert!(line(&page, name).trim_end().ends_with(way), "{name} is not {way}:\n{page}");
         }
+        let on = |frame: &str, switch| {
+            let shown = frame.lines().find(|shown| shown.contains(switch))?;
+            shown.split(switch).nth(1)?.split_whitespace().next().map(str::to_owned)
+        };
         let switches = |frame: &str| {
-            let on = |switch| line(frame, switch).split(switch).nth(1)?.split_whitespace().next().map(str::to_owned);
-            (on("This machine reaches it"), on("It reaches this machine"))
+            (
+                on(frame, "This machine reaches it"),
+                on(frame, "It reaches this machine"),
+                on(frame, "Agents here work there"),
+            )
         };
         let (yes, no) = (Some("Yes".to_owned()), Some("No".to_owned()));
-        assert_eq!(switches(&opened), (no, yes.clone()), "{opened}");
-        assert_eq!(switches(&changed), (yes.clone(), yes), "{changed}");
+        assert_eq!(switches(&opened), (no, yes.clone(), None), "{opened}");
+        assert_eq!(switches(&changed), (yes.clone(), yes.clone(), yes), "{changed}");
     }
 
     /// The row says how this machine can be reached only while the daemon that said it is there: once it is lost the
