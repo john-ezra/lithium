@@ -1,6 +1,6 @@
 use crate::account::{Account, Following};
 use crate::agent::{
-    self, Agent, CANNOT_REWIND, EndedFuture, Ending, FromUser, NotRewound, Opening, Start, Turn, TurnFailed,
+    self, Agent, CANNOT_REWIND, EndedFuture, Ending, FromUser, NotRewound, Opening, Opens, Start, Turn, TurnFailed,
 };
 use crate::checkpoint::Checkpoints;
 use crate::delegation;
@@ -145,9 +145,9 @@ impl Thread {
                 "The daemon stopped during this turn, so it ended here.".to_owned(),
             )));
         }
-        let handed = record.next_waiting().filter(|message| Some(message.id) == handed);
-        if let Some((turn, _)) = handed
-            .and_then(|message| Turn::begin(record.clone(), store.clone(), account.clone(), &Opening::Message(message)))
+        if record.next_waiting().is_some_and(|message| Some(message.id) == handed)
+            && let Ok(Some((turn, ..))) =
+                Turn::begin(record.clone(), store.clone(), account.clone(), Opens::NextMessage)
         {
             turn.finish(Ending::Failed(TurnFailed(HANDED_BEFORE_STOPPING.to_owned())));
         }
@@ -815,7 +815,7 @@ async fn answer(
     // makeable, as it would be again before the next turn.
     let mut checkpointed = None;
     loop {
-        let opening = tokio::select! {
+        let opens = tokio::select! {
             // A rewind comes before any turn, which would otherwise be rewound with the rest; and what the agent has
             // started already before a message it has yet to be given, which would reach it only in the middle of
             // that turn.
@@ -827,25 +827,38 @@ async fn answer(
                 continue;
             }
             woke = agent::wake(agent.as_mut()), if listening => match woke {
-                Some(why) => Opening::Woke(why),
+                Some(why) => Opens::Woke(why),
                 None => {
                     listening = false;
                     continue;
                 }
             },
-            message = waiting(&record, &mut waits) => match message {
-                Some(message) => Opening::Message(message),
+            waits = waiting(&record, &mut waits) => match waits {
+                Some(()) => Opens::NextMessage,
                 None => return,
             },
         };
-        if let Some(checkpoints) = &checkpoints
-            && checkpointed != Some(record.turns())
+        let turns = record.turns();
+        let made = match &checkpoints {
+            Some(checkpoints) if checkpointed != Some(turns) => {
+                checkpoints.before_turn(Path::new(&folder), turns).await.then_some(checkpoints)
+            }
+            _ => None,
+        };
+        // The message is chosen only now, as the turn begins, so that what the user did to those that wait while the
+        // checkpoint was made holds: one stopped is not answered, and one edited is given as edited.
+        let (mut turn, interrupted, opening) = match Turn::begin(record.clone(), store.clone(), account.clone(), opens)
         {
-            checkpoints.before_turn(Path::new(&folder), record.turns()).await;
-        }
-        let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), account.clone(), &opening)
-        else {
-            return;
+            Ok(Some(begun)) => begun,
+            Ok(None) => {
+                // The turn that does begin starts from the folder as it is then, not as it was before the user,
+                // with the message held, changed it.
+                if let Some(checkpoints) = made {
+                    checkpoints.unused(Path::new(&folder), turns).await;
+                }
+                continue;
+            }
+            Err(Closed) => return,
         };
         // A turn the agent started is its own already, and runs whether or not the file can be written or its folder
         // is there.
@@ -926,12 +939,11 @@ async fn rewind(
 const NO_CHECKPOINT: &str =
     "The daemon has no checkpoint of the folder from before this message, so its files cannot be reverted.";
 
-/// The message answered next, once one waits that is not held and the agent may be given messages, or `None` once the
-/// thread is gone.
-async fn waiting(record: &Record, waits: &mut mpsc::UnboundedReceiver<()>) -> Option<WaitingMessage> {
+/// Returns once a message waits that the agent may be given, or with `None` once the thread is gone.
+async fn waiting(record: &Record, waits: &mut mpsc::UnboundedReceiver<()>) -> Option<()> {
     loop {
-        if let Some(message) = record.first_to_answer() {
-            return Some(message);
+        if record.awaits_answer() {
+            return Some(());
         }
         // Outside the task's budget, so that an agent whose wake spends all of it each time, reading without pause,
         // cannot hold off a message that has been sent: Tokio's channels wait while no budget is left.
@@ -1063,6 +1075,20 @@ struct State {
 /// A thread's first message, its text and the files attached to it, as the user sent it.
 pub(crate) type FirstMessage = (String, Vec<Attachment>);
 
+/// A turn the record has just made the one running.
+pub(crate) struct BegunTurn {
+    /// The item that opened it.
+    pub(crate) item: ItemId,
+    pub(crate) opening: Opening,
+    /// What the user does for its agent to act on.
+    pub(crate) from_user: mpsc::UnboundedReceiver<FromUser>,
+    /// Fires as the user interrupts it.
+    pub(crate) interrupted: oneshot::Receiver<()>,
+}
+
+/// The thread's file takes nothing more, as once the store has closed, so no turn begins.
+pub(crate) struct Closed;
+
 /// A running turn, as the record hands it what the user does. What the record takes in, it hands over under the same
 /// lock, so the agent hears in the record's order, and hears nothing the record refused.
 struct Running {
@@ -1134,28 +1160,32 @@ impl Record {
         Self::publish_locked(&mut self.lock(), event)
     }
 
-    /// Starts the turn `opening` opens, if the file can still be told, and returns the item that opened it, what the
-    /// user does for the agent to act on, and the moment the user interrupts the turn. A turn the agent started opens
+    /// Starts the turn `opens` asks for, and returns what opened it and its item, what the user does for the agent to
+    /// act on, and the moment the user interrupts the turn; unless the file can no longer be told. The message a turn
+    /// answers is the one that waits next for the agent as this is called, as it reads then, chosen under the lock
+    /// that makes the turn the one running, so that nothing the user does to the messages that wait falls between the
+    /// choosing and the turn: `Ok(None)` says none waits that the agent may be given. A turn the agent started opens
     /// in the conversation at once; a message's, once the agent takes the message up.
-    pub(crate) fn begin_turn(
-        &self,
-        opening: &Opening,
-    ) -> Option<(ItemId, mpsc::UnboundedReceiver<FromUser>, oneshot::Receiver<()>)> {
+    pub(crate) fn begin_turn(&self, opens: Opens) -> Result<Option<BegunTurn>, Closed> {
         let mut state = self.lock();
-        let (item, pending) = match opening {
-            Opening::Message(_) if state.journal.closed() => return None,
-            Opening::Message(message) => (message.id, Some(message.id)),
-            Opening::Woke(text) => {
+        let (item, opening) = match opens {
+            Opens::NextMessage if state.journal.closed() => return Err(Closed),
+            Opens::NextMessage => match Self::next_to_answer(&state) {
+                Some(message) => (message.id, Opening::Message(message.clone())),
+                None => return Ok(None),
+            },
+            Opens::Woke(text) => {
                 let item = state.next_id();
-                if !Self::publish_locked(&mut state, ThreadEvent::Woke { item, text: text.clone() }) {
-                    return None;
+                if !Self::publish_locked(&mut state, ThreadEvent::Woke { item, text }) {
+                    return Err(Closed);
                 }
-                (item, None)
+                (item, Opening::Woke)
             }
         };
+        let pending = matches!(opening, Opening::Message(_)).then_some(item);
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
         state.turn = Some(Running { to_agent, interrupt: Some(interrupt), pending });
-        Some((item, from_user, interrupted))
+        Ok(Some(BegunTurn { item, opening, from_user, interrupted }))
     }
 
     /// Opens the running turn in the conversation, if the agent has yet to take up the message it answers, which no
@@ -1885,9 +1915,13 @@ impl Record {
     }
 
     /// The message answered next, if one waits that is not held and the messages are not kept from the agent.
-    fn first_to_answer(&self) -> Option<WaitingMessage> {
-        let state = self.lock();
-        state.thread.next_waiting().filter(|_| !state.naming).cloned()
+    fn next_to_answer(state: &State) -> Option<&WaitingMessage> {
+        state.thread.next_waiting().filter(|_| !state.naming)
+    }
+
+    /// Whether a message waits that the agent may be given now.
+    fn awaits_answer(&self) -> bool {
+        Self::next_to_answer(&self.lock()).is_some()
     }
 
     fn subscribe(&self) -> Option<(Snapshot, broadcast::Receiver<ThreadEvent>)> {
