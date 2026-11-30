@@ -45,7 +45,7 @@ mod writer;
 use drafts::Drafts;
 use interface::Interface;
 use link::{Link, Links, Reach};
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, Reached};
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
 use lithium_protocol::{
     Home, ProjectId, ThreadId, ThreadSummary, local_socket_path, log_panics_by_place_only, refuse_unread_settings,
 };
@@ -69,9 +69,9 @@ to it, or, with no project, the list, to add one or to start without one. The th
 knows as <name>, or else on the agent a new thread in the project starts on: the project's own default, the agent last
 used, or the daemon's first agent. Given <folder>, shows the oldest thread of the project of <folder>, or, where it has none or <name> is
 given, a new thread in it, the daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, ctrl+t lists every project the
-daemon has, with its threads, and those of every machine this one pairs with, to open another, start one, or add,
+daemon has, with its threads, and those of every other member of this machine's group, to open another, start one, or add,
 rename, or remove a project. With --on, the thread shown first, and the project of <folder>, are on <machine>, a
-machine this one pairs with, reached through this machine's daemon, and <folder> is a folder there, named by its
+member of this machine's group, by the name this machine knows it by, reached through this machine's daemon, and <folder> is a folder there, named by its
 absolute path.";
 
 /// Every way `lithium` is run, then what each does.
@@ -200,7 +200,7 @@ impl Request {
             match arg.to_str() {
                 Some("-h" | "--help") => return Ok(None),
                 Some("--on") => {
-                    let name = args.next().ok_or("--on needs the name of a machine this one pairs with")?;
+                    let name = args.next().ok_or("--on needs the name of a member of this machine's group")?;
                     on = Some(name.into_string().map_err(|_| "the machine's name is not UTF-8")?);
                 }
                 Some("--agent") => {
@@ -254,7 +254,9 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     };
     let machines = Machines::new(runtime.block_on(paired(&path))?);
     let started_on = match &on {
-        Some(name) => machines.named(name).ok_or_else(|| format!("this machine no longer pairs with {name}"))?,
+        Some(name) => machines
+            .named(name)
+            .ok_or_else(|| format!("{name} is not a member of this machine's group that it links to"))?,
         None => Machine::HERE,
     };
     let start = match request {
@@ -292,11 +294,12 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-/// The machines the daemon at `path` reaches that are switched on, in the order it lists them.
-async fn paired(path: &Path) -> io::Result<Vec<Reached>> {
+/// The names of the other members of the group of the daemon at `path` that the interface links to, in the order it
+/// lists them.
+async fn paired(path: &Path) -> io::Result<Vec<String>> {
     let mut link = Link::connect_for_machines(path).await?;
     match link.ask(&MachinesRequest::List).await? {
-        MachinesAnswer::Machines { machines, .. } => Ok(machine::linked_to(&machines).collect()),
+        MachinesAnswer::Machines { members, .. } => Ok(machine::linked_to(&members).collect()),
         _ => Err(io::Error::other("the daemon answered with what was not asked")),
     }
 }

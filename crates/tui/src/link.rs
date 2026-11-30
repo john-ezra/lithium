@@ -1,7 +1,7 @@
 //! The interface's link to its daemon: a connection, and once the app runs, a new connection each time one drops. A
 //! link may be to another machine's daemon, which the interface's own daemon links it to, over the same connection.
-//! The interface holds a link to each machine, in [`Links`], which gains one as a machine is paired with and ends one
-//! as a machine is forgotten, and the app is told what comes over each, and what becomes of it, as the bare message
+//! The interface holds a link to each machine, in [`Links`], which gains one as a machine joins the group and ends one
+//! as a machine is removed or switched off, and the app is told what comes over each, and what becomes of it, as the bare message
 //! for this machine's and inside [`On`] for another's.
 
 use crate::machine::Machine;
@@ -63,7 +63,7 @@ pub struct Disconnected {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reconnected;
 
-/// What the daemon of the paired machine `machine` said, or what became of the link to it, `said`, which for this
+/// What the daemon of the member `machine` said, or what became of the link to it, `said`, which for this
 /// machine's daemon the app is told bare.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct On<M> {
@@ -71,12 +71,12 @@ pub struct On<M> {
     pub said: M,
 }
 
-/// What the screen has the links do as the machines this one pairs with change, and what it asks this machine's
+/// What the screen has the links do as the members of this machine's group change, and what it asks this machine's
 /// daemon of them, beside the messages it hands each machine's daemon.
 pub trait Reach {
-    /// Links to the daemon of `machine`, newly paired with under `name`, as a dropped link is brought back.
+    /// Links to the daemon of `machine`, newly a member known as `name`, as a dropped link is brought back.
     fn link(&mut self, machine: Machine, name: &str);
-    /// Ends the link to the daemon of `machine`, no longer paired with, of which the app is told nothing more.
+    /// Ends the link to the daemon of `machine`, no longer linked to, of which the app is told nothing more.
     fn unlink(&mut self, machine: Machine);
     /// Asks this machine's daemon `asked`, on a connection of its own, the app being told its answer as [`Answered`],
     /// numbered `request`.

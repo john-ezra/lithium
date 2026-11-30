@@ -47,7 +47,7 @@ use crate::search::{self, Search};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
-use lithium_protocol::machines::{Linked, UnusedCode};
+use lithium_protocol::machines::{Member, UnusedCode};
 use lithium_protocol::{
     Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, NewWorktree, Organize,
     Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId,
@@ -61,6 +61,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::net::SocketAddr;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -1456,8 +1457,8 @@ impl Screen {
             DaemonMessage::Reachability { .. } => {}
             // Asked only by another machine's daemon, as it delegates a task.
             DaemonMessage::Repositories { .. } => {}
-            DaemonMessage::Machines { machines, codes } if machine == Machine::HERE => {
-                self.machines_listed(app, machines, codes);
+            DaemonMessage::Machines { members, dialed_at, codes } if machine == Machine::HERE => {
+                self.machines_listed(app, members, dialed_at, codes);
             }
             // Of the pairings of another machine's daemon, which this one has no say in.
             DaemonMessage::Machines { .. } => {}
@@ -2694,13 +2695,14 @@ impl Screen {
         }
     }
 
-    /// Takes the machines this one is linked with, `linked`, and its codes yet to be used, `codes`, as the daemon lists
-    /// them now: each machine newly reached, or switched on, is linked to as one whose link has dropped is, and each no
-    /// longer reached, or switched off, is forgotten. A machine whose daemon refused this one's link is linked to
-    /// again, as the change may be its linking back to this one.
-    fn machines_listed(&mut self, app: &App, linked: &[Linked], codes: &[UnusedCode]) {
+    /// Takes the other members of the group, `members`, where the group dials this machine, `dialed_at`, and its codes
+    /// yet to be used, `codes`, as the daemon lists them now: each member newly added, switched on, or dialable is
+    /// linked to as one whose link has dropped is, and each removed, switched off, or no longer dialable is let go of.
+    /// A machine whose daemon refused this one's link is linked to again, as the change may be its learning that this
+    /// one is a member.
+    fn machines_listed(&mut self, app: &App, members: &[Member], dialed_at: &[SocketAddr], codes: &[UnusedCode]) {
         let mut machines = self.machines.clone();
-        let Changed { came, went } = machines.pair_with(machine::linked_to(linked));
+        let Changed { came, went } = machines.pair_with(machine::linked_to(members));
         for (machine, _) in went {
             self.forget_machine(app, machine, &machines);
         }
@@ -2713,7 +2715,7 @@ impl Screen {
         for (machine, name) in came.into_iter().chain(refused) {
             self.reach.link(machine, &name);
         }
-        self.machines_page.listed(linked.to_vec(), codes.to_vec());
+        self.machines_page.listed(members.to_vec(), dialed_at.to_vec(), codes.to_vec());
         self.redraw(app);
     }
 
@@ -7282,11 +7284,11 @@ mod tests {
         assert!(!sent.borrow()[asked..].iter().any(acted), "{:?}", &sent.borrow()[asked..]);
     }
 
-    /// With A and B paired and a thread of each listed, under the same number, forgetting A while the interface runs
+    /// With A and B members and a thread of each listed, under the same number, removing A while the interface runs
     /// leaves B the machine it was: A's rows go and B's stay, and a key on B's thread or its project, and a message in
-    /// B's thread once open, go to B's daemon. B listed at another address then is another machine, and its rows go.
+    /// B's thread once open, go to B's daemon. B listed at another address then is still the machine it was.
     #[test]
-    fn a_machine_forgotten_leaves_each_other_machine_acted_on_at_its_own_daemon() {
+    fn a_machine_removed_leaves_each_other_machine_acted_on_at_its_own_daemon() {
         let (app, machines, sent) = among(100, 24, Start::Thread(Box::new(earlier())), &["A", "B"], |_| Machine::HERE);
         let (a, b) = (machines.named("A").unwrap(), machines.named("B").unwrap());
         let list = |folder: &str, title: &str| {
@@ -7297,13 +7299,19 @@ mod tests {
         };
         app.proxy().send(On { machine: a, said: list("/Users/a/app", "Port the app") }).unwrap();
         app.proxy().send(On { machine: b, said: list("/Users/b/web", "Fix the site") }).unwrap();
-        let reached = |addresses| {
-            let reached =
-                lithium_protocol::machines::Reached { name: "B".to_owned(), addresses, off: false, agent_link: true };
-            let reaches = Some(reached);
-            DaemonMessage::Machines { machines: vec![Linked { reaches, allowed: None }], codes: Vec::new() }
+        let reached = |address: &str| {
+            let addresses = vec![address.parse().unwrap()];
+            let b = Member {
+                name: "B".to_owned(),
+                addresses,
+                off: false,
+                agent_link: true,
+                connected: true,
+                last_connected: None,
+            };
+            DaemonMessage::Machines { members: vec![b], dialed_at: Vec::new(), codes: Vec::new() }
         };
-        app.proxy().send(reached(Vec::new())).unwrap();
+        app.proxy().send(reached("192.0.2.8:7300")).unwrap();
         app.press("ctrl+t");
         let left = settled(&app);
         choose(&app, "Fix the site");
@@ -7322,7 +7330,7 @@ mod tests {
         app.type_text("Hello");
         app.press("enter");
         let (on, last) = sent.borrow().last().cloned().unwrap();
-        app.proxy().send(reached(vec!["192.0.2.8:7300".parse().unwrap()])).unwrap();
+        app.proxy().send(reached("192.0.2.9:7300")).unwrap();
         app.press("ctrl+t");
         let moved = settled(&app);
 
@@ -7331,6 +7339,6 @@ mod tests {
         let project = project_of("/Users/b/web");
         assert_eq!(renamed, Some((b, ClientMessage::RenameProject { project, title: "web two".to_owned() })));
         assert_eq!((on, unnamed(&[last])), (b, vec![message(THREAD, "Hello")]));
-        assert!(!moved.contains("Fix the site"), "{moved}");
+        assert!(moved.contains("Fix the site"), "{moved}");
     }
 }

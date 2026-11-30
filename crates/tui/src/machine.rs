@@ -1,22 +1,21 @@
 //! The machines whose threads the interface shows together, as T3 Code's sidebar shows every linked environment's:
-//! this one, whose daemon it connects to, and each machine this one pairs with, whose daemon it reaches through this
+//! this one, whose daemon it connects to, and each other member of its group, whose daemon it reaches through this
 //! one's. A thread's or a project's number names it only within one daemon's state, so the interface names each by
 //! its machine as well.
 //!
-//! The machines this one pairs with change while the interface runs, as the user pairs with one or forgets one,
-//! here or elsewhere, or switches one off, which the interface then links to no more than to one forgotten, as T3
-//! Code shows nothing of an environment switched off, so a machine is known by a number the interface gives it as it
-//! first learns of it, which no other machine is given while the interface runs, not by its place among the others:
-//! what is held of a machine forgotten names it alone, and nothing of it can be taken for another machine's, one
-//! paired later under the same name included.
+//! The members of the group change while the interface runs, as the user adds one or removes one, on this machine or
+//! on another member, or switches one off, which the interface then links to no more than to one removed, as T3 Code
+//! shows nothing of an environment switched off, so a machine is known by a number the interface gives it as it first
+//! learns of it, which no other machine is given while the interface runs, not by its place among the others: what is
+//! held of a machine removed names it alone, and nothing of it can be taken for another machine's.
 //!
-//! A machine stays the one it was only while the daemon lists it under the same name at the same addresses. The
-//! daemon tells a machine apart by its key, but lists no key to its clients, as `lithium pair --list` shows none, so
-//! the name and the addresses are all of what it records that a client sees. And the daemon lists only its latest
-//! lists, so a machine forgotten and another paired under its name may be heard of as one change: a machine of the
-//! same name at other addresses is taken for a machine of its own, whose link starts anew.
+//! A machine stays the one it was while the daemon lists it under the same name. The daemon tells a member apart by
+//! its key, but lists no key to its clients, as `lithium pair --list` shows none; the name is the daemon's own for the
+//! member, which no other member has there and which it never changes, while where the group dials a member changes as
+//! the member listens elsewhere. The daemon tells its clients of each change to the group as it makes it, so a
+//! member removed and another added under its name are heard of as two changes, the second a machine of its own.
 
-use lithium_protocol::machines::{Linked, Reached};
+use lithium_protocol::machines::Member;
 use lithium_protocol::{ProjectId, ThreadId};
 use std::rc::Rc;
 
@@ -46,39 +45,38 @@ impl<Id> At<Id> {
 pub type ThreadAt = At<ThreadId>;
 pub type ProjectAt = At<ProjectId>;
 
-/// The machines the interface links to, of `linked`, those the daemon lists: each this machine reaches that is
-/// switched on.
-pub fn linked_to(linked: &[Linked]) -> impl Iterator<Item = Reached> {
-    linked.iter().filter_map(|linked| linked.reaches.clone()).filter(|reached| !reached.off)
+/// The names of the machines the interface links to, of `members`, those the daemon lists: each that is switched on
+/// and can be dialed.
+pub fn linked_to(members: &[Member]) -> impl Iterator<Item = String> {
+    members.iter().filter(|member| !member.off && member.can_be_dialed()).map(|member| member.name.clone())
 }
 
-/// What the interface calls the machine it runs on, beside the names it gave the machines it pairs with.
+/// What the interface calls the machine it runs on, beside the names the daemon gives the other members.
 pub const THIS_MACHINE: &str = "this machine";
 
-/// The machines the interface links to: this one, and each it pairs with now, as the daemon lists it, by the name it
-/// was paired under, which the daemon keeps one machine to, and where it is reached.
+/// The machines the interface links to: this one, and each other member it links to now, by the name the daemon knows
+/// it by.
 #[derive(Clone, Debug)]
 pub struct Machines {
-    named: Rc<[(Machine, Reached)]>,
+    named: Rc<[(Machine, String)]>,
     /// The number the next machine learned of is given.
     next: u32,
 }
 
-/// What a change to the machines this one pairs with did to [`Machines`].
+/// What a change to the machines the interface links to did to [`Machines`].
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Changed {
-    /// The machines newly paired with, each with the name it was paired under.
+    /// The machines newly linked to, each with its name.
     pub came: Vec<(Machine, String)>,
-    /// The machines no longer paired with, each with the name it was paired under.
+    /// The machines no longer linked to, each with its name.
     pub went: Vec<(Machine, String)>,
 }
 
 impl Machines {
-    /// This machine, and the machines it pairs with, `paired`, as its daemon lists them.
-    pub fn new(paired: impl IntoIterator<Item = Reached>) -> Self {
-        let here = Reached { name: THIS_MACHINE.to_owned(), addresses: Vec::new(), off: false, agent_link: false };
-        let mut machines = Self { named: Rc::new([(Machine::HERE, here)]), next: 1 };
-        machines.pair_with(paired);
+    /// This machine, and the other members it links to, by the names in `linked`.
+    pub fn new(linked: impl IntoIterator<Item = String>) -> Self {
+        let mut machines = Self { named: Rc::new([(Machine::HERE, THIS_MACHINE.to_owned())]), next: 1 };
+        machines.pair_with(linked);
         machines
     }
 
@@ -88,25 +86,24 @@ impl Machines {
         Self::new([])
     }
 
-    /// Takes the machines this one pairs with to be `paired` now, as its daemon lists them: a machine listed by the
-    /// name and at the addresses it was stays the machine it was, whatever else of it changed, as its agent link, any
-    /// other is a machine of its own, and one no longer listed so is no longer paired with. Says what changed.
-    pub fn pair_with(&mut self, paired: impl IntoIterator<Item = Reached>) -> Changed {
-        let mut paired: Vec<Reached> = paired.into_iter().collect();
-        let same = |held: &Reached, reached: &Reached| held.name == reached.name && held.addresses == reached.addresses;
+    /// Takes the other members the interface links to to be those named `linked` now: a machine listed under the name
+    /// it was stays the machine it was, any other is a machine of its own, and one no longer listed is no longer
+    /// linked to. Says what changed.
+    pub fn pair_with(&mut self, linked: impl IntoIterator<Item = String>) -> Changed {
+        let mut linked: Vec<String> = linked.into_iter().collect();
         let (mut named, mut came, mut went) = (Vec::new(), Vec::new(), Vec::new());
         for (machine, held) in self.named.iter().cloned() {
-            match paired.iter().position(|reached| same(&held, reached)) {
+            match linked.iter().position(|name| *name == held) {
                 _ if machine == Machine::HERE => named.push((machine, held)),
-                Some(at) => named.push((machine, paired.remove(at))),
-                None => went.push((machine, held.name)),
+                Some(at) => named.push((machine, linked.remove(at))),
+                None => went.push((machine, held)),
             }
         }
-        for reached in paired {
+        for name in linked {
             let machine = Machine(self.next);
             self.next += 1;
-            came.push((machine, reached.name.clone()));
-            named.push((machine, reached));
+            came.push((machine, name.clone()));
+            named.push((machine, name));
         }
         self.named = named.into();
         Changed { came, went }
@@ -123,18 +120,17 @@ impl Machines {
         self.named.iter().any(|(held, _)| *held == machine)
     }
 
-    /// The machine paired under `name`, if this one pairs with one so named.
+    /// The other member named `name`, if the interface links to one so named.
     pub fn named(&self, name: &str) -> Option<Machine> {
-        self.named.iter().skip(1).find(|(_, paired)| paired.name == name).map(|(machine, _)| *machine)
+        self.named.iter().skip(1).find(|(_, held)| held == name).map(|(machine, _)| *machine)
     }
 
-    /// The name of `machine`: the one it was paired under, or [`THIS_MACHINE`], or nothing for one no longer paired
-    /// with.
+    /// The name of `machine`: the daemon's for it, or [`THIS_MACHINE`], or nothing for one no longer linked to.
     pub fn name(&self, machine: Machine) -> &str {
-        self.named.iter().find(|(held, _)| *held == machine).map_or("", |(_, reached)| &reached.name)
+        self.named.iter().find(|(held, _)| *held == machine).map_or("", |(_, name)| name)
     }
 
-    /// The name `machine` was paired under, if it is another than this one.
+    /// The name of `machine`, if it is another than this one.
     pub fn paired_name(&self, machine: Machine) -> Option<&str> {
         (machine != Machine::HERE).then(|| self.name(machine))
     }
