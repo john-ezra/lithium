@@ -1,7 +1,7 @@
 //! The environment the user's login shell sets up, which a service manager gives no service of its own: a daemon it
-//! starts has neither the `PATH` by which a terminal finds the user's tools, as a tool manager such as mise puts them
-//! there, nor the settings the user exports for Lithium. So the service's daemon asks the user's shell for them, as
-//! T3 Code's server does, and takes them before it starts anything.
+//! starts lacks the `PATH` by which a terminal finds the user's tools, as a tool manager such as mise puts them there.
+//! So the service's daemon asks the user's shell for it, as T3 Code's server does, and takes it before it starts
+//! anything. Lithium's own settings are not asked for: the service holds them, as T3 Code's holds its home.
 
 use crate::terminal::login_shell;
 use std::ffi::OsString;
@@ -15,10 +15,9 @@ use std::time::{Duration, Instant};
 
 /// What the daemon takes from the login shell: the `PATH` its programs are found by, and mise's record of what mise
 /// added to it, which must go with it, or a wrapper that runs a tool through `mise x` can find itself again for ever,
-/// as T3 Code found; Lithium's own settings; and what the socket's place follows where `LITHIUM_SOCKET` is unset, so
-/// that the daemon and an interface in a terminal meet at the one socket.
-const TAKEN: [&str; 7] =
-    ["PATH", "__MISE_DIFF", "LITHIUM_HOME", "LITHIUM_SOCKET", "LITHIUM_LISTEN", "XDG_RUNTIME_DIR", "TMPDIR"];
+/// as T3 Code found; and what the socket's place follows where the service sets no `LITHIUM_SOCKET`, so that the
+/// daemon and an interface in a terminal meet at the one socket.
+const TAKEN: [&str; 4] = ["PATH", "__MISE_DIFF", "XDG_RUNTIME_DIR", "TMPDIR"];
 
 /// What the shell is asked to print before each value and after the last, so that whatever its start-up files print
 /// is told from what is asked.

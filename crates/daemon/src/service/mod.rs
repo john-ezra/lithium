@@ -1,7 +1,11 @@
 //! The daemon as a service of the user's login session, which `lithiumd service` installs, restarts, and removes:
 //! a systemd user unit on Linux and a launchd agent on macOS, as T3 Code installs its own server. The service starts
-//! the daemon at login, starts it again when it fails, and runs it as `lithiumd --login`, so that it takes what the
-//! user's login shell sets up, as [`take_login_environment`] says.
+//! the daemon at login, starts it again when it fails, and runs it as `lithiumd --login`, so that it takes the `PATH`
+//! the user's login shell sets up, as [`take_login_environment`] says.
+//!
+//! The service holds Lithium's settings, as T3 Code's holds its home: each of [`SETTINGS`] set where `install` runs is
+//! written into it, and nothing else gives them to the service's daemon. So the service has the one source for them,
+//! and an interface started where `install` ran agrees with it.
 //!
 //! The service runs the program by the path it was reached by, links and all, so that one reached through a link
 //! that an upgrade moves, as mise's own for a version, runs the new version once the service restarts.
@@ -36,9 +40,16 @@ usage: lithiumd service install
        lithiumd service restart
        lithiumd service uninstall
 
-install writes the service that runs this lithiumd from login on, and starts it, or starts it again where it runs;
-restart starts it again, as after an upgrade; uninstall stops it and removes it. The service is named lithiumd, or as
-LITHIUM_SERVICE says.";
+install writes the service that runs this lithiumd from login on, with each of LITHIUM_LISTEN, LITHIUM_HOME, and
+LITHIUM_SOCKET that is set where it runs, and starts it, or starts it again where it runs; restart starts it again, as
+after an upgrade; uninstall stops it and removes it. The service is named lithiumd, or as LITHIUM_SERVICE says.";
+
+/// The settings the service is given, as `install` finds them in its own environment.
+const SETTINGS: [&str; 3] = ["LITHIUM_LISTEN", "LITHIUM_HOME", "LITHIUM_SOCKET"];
+
+/// Those of [`SETTINGS`] that are paths, which the service is given named from the root: it runs in the user's home,
+/// not where `install` ran.
+const PATHS: [&str; 2] = ["LITHIUM_HOME", "LITHIUM_SOCKET"];
 
 /// Carries out `lithiumd service` as the arguments after it say.
 pub fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
@@ -94,15 +105,16 @@ fn service() -> Result<Service, String> {
 impl Service {
     fn install(&self) -> Result<String, String> {
         let program = started_as().map_err(|error| format!("cannot name this program to the service: {error}"))?;
-        let written = self.manager.written(&self.home, &self.name, &program)?;
+        let settings = settings()?;
+        let written = self.manager.written(&self.home, &self.name, &program, &settings)?;
         write(&self.file, &written).map_err(|error| format!("cannot write {}: {error}", self.file.display()))?;
         self.manager.start(&self.name, &self.file)?;
         Ok(format!(
-            "The service {} runs {} from every login on, and runs now. It takes PATH, LITHIUM_LISTEN, LITHIUM_HOME, \
-             and LITHIUM_SOCKET from your login shell. Its log: {}",
+            "The service {} runs {} from every login on, and runs now. Its log: {}\n{}",
             self.name,
             program.display(),
-            self.manager.log(&self.home, &self.name)
+            self.manager.log(&self.home, &self.name),
+            given(&settings)
         ))
     }
 
@@ -129,6 +141,56 @@ impl Service {
             }
             Err(error) => Err(format!("cannot tell whether {} is there: {error}", self.file.display())),
         }
+    }
+}
+
+/// Each of [`SETTINGS`] set in this program's environment, with its value, a relative path made absolute against the
+/// folder this runs in, as T3 Code resolves its home, so that it names what it names here.
+fn settings() -> Result<Vec<(&'static str, String)>, String> {
+    let mut settings = Vec::new();
+    for variable in SETTINGS {
+        let Some(value) = std::env::var_os(variable).filter(|value| !value.is_empty()) else { continue };
+        let value = if PATHS.contains(&variable) {
+            std::path::absolute(&value)
+                .map_err(|error| format!("cannot name {variable} from the root: {error}"))?
+                .into_os_string()
+        } else {
+            value
+        };
+        let value = value.into_string().map_err(|_| format!("{variable} is not UTF-8, so no service can hold it"))?;
+        if value.contains(char::is_control) {
+            return Err(format!("{variable} holds a control character, which no service can hold"));
+        }
+        settings.push((variable, value));
+    }
+    Ok(settings)
+}
+
+/// What `install` says the service runs with, so that a setting dropped by leaving it out is seen.
+fn given(settings: &[(&str, String)]) -> String {
+    let given = if settings.is_empty() {
+        "none of LITHIUM_LISTEN, LITHIUM_HOME, and LITHIUM_SOCKET".to_owned()
+    } else {
+        let given = settings.iter().map(|(variable, value)| format!("{variable}={}", shell_quoted(value)));
+        given.collect::<Vec<_>>().join(" ")
+    };
+    let unreached = if settings.iter().any(|(variable, _)| *variable == "LITHIUM_LISTEN") {
+        ""
+    } else {
+        " Without LITHIUM_LISTEN, no other machine can reach it."
+    };
+    format!(
+        "It runs with {given}. Each install sets these anew, from its own environment only: to change one, run it \
+         again with every one the service should have.{unreached}"
+    )
+}
+
+/// `value` as a shell reads it back, quoted where it must be.
+fn shell_quoted(value: &str) -> String {
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/._-:,@%+=".contains(&byte)) {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
     }
 }
 

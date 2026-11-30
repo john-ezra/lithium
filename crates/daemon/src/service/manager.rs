@@ -14,9 +14,9 @@ pub(super) enum Manager {
 }
 
 /// The first line of what is written, for whoever reads it.
-const WRITTEN_BY: &str = "Written by `lithiumd service install`. The daemon takes PATH, LITHIUM_LISTEN, LITHIUM_HOME, \
-                          and LITHIUM_SOCKET from your login shell: change them there, then run `lithiumd service \
-                          restart`.";
+const WRITTEN_BY: &str = "Written by `lithiumd service install`, with each of LITHIUM_LISTEN, LITHIUM_HOME, and \
+                          LITHIUM_SOCKET that was set where it ran: to change them, run it again with every one the \
+                          service should have. The daemon takes PATH from your login shell.";
 
 impl Manager {
     pub(super) fn of_this_system() -> Self {
@@ -45,8 +45,15 @@ impl Manager {
         }
     }
 
-    /// What the service `name`, which runs `program` as `lithiumd --login`, is written as.
-    pub(super) fn written(self, home: &Path, name: &str, program: &Path) -> Result<String, String> {
+    /// What the service `name`, which runs `program` as `lithiumd --login` with the environment variables
+    /// `settings`, is written as.
+    pub(super) fn written(
+        self,
+        home: &Path,
+        name: &str,
+        program: &Path,
+        settings: &[(&str, String)],
+    ) -> Result<String, String> {
         let utf8 = |path: &Path| {
             path.to_str()
                 .map(str::to_owned)
@@ -61,9 +68,11 @@ impl Manager {
                         "systemd cannot run {program:?}, whose path holds a quote, a backslash, or a control character"
                     ));
                 }
-                // systemd expands its specifiers, which begin with %, in the executable's path too.
-                let program = program.replace('%', "%%");
-                let program = if program.contains(char::is_whitespace) { format!("\"{program}\"") } else { program };
+                let program = systemd_quoted(&program);
+                let environment: String = settings
+                    .iter()
+                    .map(|(variable, value)| format!("Environment={variable}={}\n", systemd_quoted(value)))
+                    .collect();
                 Ok(format!(
                     "# {WRITTEN_BY}\n\
                      [Unit]\n\
@@ -74,6 +83,7 @@ impl Manager {
                      [Service]\n\
                      Type=simple\n\
                      WorkingDirectory=%h\n\
+                     {environment}\
                      ExecStart={program} {LOGIN}\n\
                      KillMode=mixed\n\
                      OOMPolicy=continue\n\
@@ -87,6 +97,17 @@ impl Manager {
             Self::Launchd => {
                 let (log, home) = (utf8(&log_file(home, name))?, utf8(home)?);
                 let (name, program, home, log) = (escaped(name), escaped(&program), escaped(&home), escaped(&log));
+                let environment = if settings.is_empty() {
+                    String::new()
+                } else {
+                    let variables: String = settings
+                        .iter()
+                        .map(|(variable, value)| {
+                            format!("    <key>{variable}</key>\n    <string>{}</string>\n", escaped(value))
+                        })
+                        .collect();
+                    format!("  <key>EnvironmentVariables</key>\n  <dict>\n{variables}  </dict>\n")
+                };
                 Ok(format!(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
                      <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -101,6 +122,7 @@ impl Manager {
                      \x20   <string>{program}</string>\n\
                      \x20   <string>{LOGIN}</string>\n\
                      \x20 </array>\n\
+                     {environment}\
                      \x20 <key>WorkingDirectory</key>\n\
                      \x20 <string>{home}</string>\n\
                      \x20 <key>RunAtLoad</key>\n\
@@ -213,6 +235,18 @@ fn domain() -> String {
 /// The launchd agent `name`, in the user's domain.
 fn target(name: &str) -> String {
     format!("{}/{name}", domain())
+}
+
+/// `value` as systemd reads it back from a unit's file, in an assignment or as a program: its specifiers, which begin
+/// with %, written as text, and the whole quoted, as T3 Code quotes it, where a space would part it or a quote or a
+/// backslash be read as one.
+fn systemd_quoted(value: &str) -> String {
+    let value = value.replace('%', "%%");
+    if value.contains(|character: char| character.is_whitespace() || matches!(character, '"' | '\'' | '\\')) {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        value
+    }
 }
 
 /// `text`, as a plist's string holds it.
