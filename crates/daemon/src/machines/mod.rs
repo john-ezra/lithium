@@ -15,7 +15,7 @@ mod tailnet;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use link::{Channel, carry};
+pub(crate) use link::{Channel, NoLink, carry};
 pub(crate) use reachable::stored_reachability;
 
 use crate::tailscale;
@@ -177,7 +177,7 @@ impl Machines {
             MachinesRequest::List => self.list(),
             MachinesRequest::Forget { name, side, both_ways } => self.forget(&name, side, both_ways),
             MachinesRequest::Link { name } => {
-                return self.link(&name).await.map_or_else(Answered::Said, Answered::Linked);
+                return self.link(&name).await.map_or_else(|none| Answered::Said(none.for_user()), Answered::Linked);
             }
             MachinesRequest::Tailnet => self.tailnet().await,
             MachinesRequest::PairTailnet { device, name, port, ways, known } => {

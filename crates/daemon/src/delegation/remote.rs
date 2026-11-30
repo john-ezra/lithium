@@ -10,10 +10,9 @@
 use super::{Asked, Refusal, inline, kept, result, title};
 use crate::connection::{Lines, Writer};
 use crate::daemon::Daemon;
-use crate::machines::{Machines, carry};
+use crate::machines::{Machines, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{Begun, Thread};
-use lithium_protocol::machines::MachinesAnswer;
 use lithium_protocol::{
     ClientMessage, DaemonMessage, Hello, ModelList, Options, Organize, Project, ProjectId, ProjectRepository,
     Selection, SendId, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, decode,
@@ -48,6 +47,7 @@ pub(crate) struct Far {
 /// Why another machine's daemon gave no connection: for a while, as a machine asleep, or `lasting`, as one that
 /// this machine no longer reaches, that no longer allows it, or whose daemon speaks another protocol.
 pub(crate) struct Unreached {
+    /// In words an agent may read, which name the machine and say nothing of where it is.
     pub reason: String,
     pub lasting: bool,
 }
@@ -61,12 +61,8 @@ impl Unreached {
 
 /// A connection to the daemon of the machine this one pairs with as `machine`, once each has said hello.
 pub(crate) async fn reach(machines: &Machines, machine: &str) -> Result<Far, Unreached> {
-    let channel = match machines.link(machine).await {
-        Ok(channel) => channel,
-        Err(MachinesAnswer::Unreachable { reason }) => return Err(Unreached { reason, lasting: false }),
-        Err(MachinesAnswer::Refused { reason }) => return Err(Unreached { reason, lasting: true }),
-        Err(_) => return Err(Unreached { reason: format!("{machine} gave no link"), lasting: true }),
-    };
+    let unlinked = |none: NoLink| Unreached { reason: none.for_agent(), lasting: none.lasting() };
+    let channel = machines.link(machine).await.map_err(unlinked)?;
     let (here, far) = tokio::io::duplex(BETWEEN);
     let (reader, writer) = tokio::io::split(here);
     // Ends once the connection is dropped, or the link fails, which ends the connection.

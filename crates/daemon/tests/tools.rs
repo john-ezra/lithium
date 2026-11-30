@@ -7,7 +7,7 @@ mod client;
 mod repository;
 
 use client::{Client, HUNG, Run, SocketPath, temp_folder};
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, ReachableBy, Side};
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
     Attachment, ClientMessage, DaemonMessage, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, Project,
@@ -16,6 +16,7 @@ use lithium_protocol::{
 use lithiumd::{Agents, Antigravity, Bridge, Claude, Codex, REPLY, TestAgent};
 use repository::{folder_beside, git, repository, text};
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -582,8 +583,13 @@ async fn a_result_says_its_child_ran_another_model_only_where_the_providers_list
 /// Serves a daemon at `path` and one at `far`, which the first reaches as "Mac mini", and returns the first's Claude,
 /// to stop, a client of the far daemon, and a project the far daemon has.
 async fn reaching(path: &SocketPath, far: &SocketPath) -> (Claude, Client, Project) {
+    reaching_at(path, far, "127.0.0.1:0".parse().unwrap()).await
+}
+
+/// Serves the two daemons as [`reaching`] does, the far one listening for other machines at `listen`.
+async fn reaching_at(path: &SocketPath, far: &SocketPath, listen: SocketAddr) -> (Claude, Client, Project) {
     let claude = start_daemon(path);
-    client::start_daemon_listening(far, agents(far, Duration::from_millis(5)).0, "127.0.0.1:0".parse().unwrap());
+    client::start_daemon_listening(far, agents(far, Duration::from_millis(5)).0, listen);
     let allow = MachinesRequest::Allow { name: "Framework".to_owned() };
     let (code, address) =
         until("listened for other machines", async || match Client::ask_machines(&far.0, &allow).await {
@@ -666,6 +672,59 @@ async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_th
     assert_eq!(first, Some((ItemKind::UserMessage, "Say hello.")));
     let here = Client::join(&path.0).await.list().await;
     assert!(here.iter().all(|listed| listed.id == thread.id), "a thread of the task is kept here");
+}
+
+/// A paired machine's address, which the user gave Lithium to reach it, is in nothing an agent reads, since that goes
+/// on to its provider: not in what cancelling a task there saves, nor in what each tool that names the machine answers,
+/// while the machine does not answer, and not in what a task followed there fails with, nor in the wake that tells of
+/// it, once the machine answers and no longer allows this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_machines_address_is_in_nothing_an_agent_reads() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let (_claude, _there, project) = reaching_at(&path, &far, address).await;
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let target = json!({"environmentId": "Mac mini", "projectId": project.id.0, "agent": "claude"});
+    // Titled, since a wake names a task by its title, and its agent here would hold a turn told to.
+    let task = json!({"task": HOLD, "title": "Work there", "target": target});
+    for _ in 0..2 {
+        let running = bridge.delegate(task.clone()).await;
+        assert_eq!(running["isError"], false, "{running}");
+    }
+    let reached_by = |by| MachinesRequest::SetReachability { by };
+    let call = |name: &str, arguments: Value| json!({"name": name, "arguments": arguments});
+    let ended = |task| move |thread: &Thread| thread.task(task).is_some_and(|task| task.ended.is_some());
+
+    Client::ask_machines(&far.0, &reached_by(ReachableBy::Nobody)).await;
+    let mut read = vec![bridge.ask("tools/call", call("task_cancel", json!({"taskId": 1}))).await.to_string()];
+    client.follow_until(&mut thread, ended(1)).await;
+    read.push(bridge.ask("tools/call", call("task_status", json!({"taskId": 1}))).await.to_string());
+    let refused = bridge.delegate(task).await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    read.push(refused.to_string());
+    for (name, arguments) in [
+        ("environment_links", json!({})),
+        ("orchestrator_capabilities", json!({"environmentId": "Mac mini"})),
+        ("thread_read", json!({"environmentId": "Mac mini", "threadId": 2})),
+    ] {
+        read.push(bridge.ask("tools/call", call(name, arguments)).await.to_string());
+    }
+    let forget = MachinesRequest::Forget { name: "Framework".to_owned(), side: Side::Allowed, both_ways: false };
+    assert_eq!(Client::ask_machines(&far.0, &forget).await, MachinesAnswer::Done);
+    Client::ask_machines(&far.0, &reached_by(ReachableBy::Code)).await;
+    interrupt(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;
+
+    let results = thread.tasks.iter().map(|task| format!("{:?}", task.ended.as_ref().unwrap().result));
+    // The wake among them.
+    let conversation = thread.items.iter().map(|item| item.text.clone());
+    read.extend(results.chain(conversation));
+    let (ip, port) = (address.ip().to_string(), address.port().to_string());
+    let placed: Vec<&String> = read.iter().filter(|text| text.contains(&ip) || text.contains(&port)).collect();
+    assert!(placed.is_empty(), "an agent read where Mac mini is, {address}: {placed:#?}");
+    assert_eq!(thread.task(2).unwrap().ended.as_ref().unwrap().status, TaskStatus::Failed);
 }
 
 /// A message to a child whose task has ended, from the user and then from its parent through `thread_send`, is each

@@ -7,6 +7,7 @@ use super::noise::{self, PublicKey, read_frame, read_handshake, remote, write_ha
 use super::{Machines, files, lock, said, since_epoch};
 use lithium_protocol::machines::{Allowed, HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, MachinesAnswer, QUIET_FOR, SILENT_FOR};
 use std::io;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
@@ -79,28 +80,104 @@ impl Drop for Held {
     }
 }
 
-/// Why an address gave no link: it did not answer, so the next may, or it refused this machine.
-enum Failed {
-    Unanswered(String),
-    Refused(String),
+/// Why a machine gave no link. It keeps what went wrong apart from where it was tried, since the two have different
+/// readers: the user, who gave Lithium the machine's addresses, is told both, and an agent, whose every word goes on to
+/// its provider, is told what went wrong by the machine's name alone. Nothing else reads the addresses out of it.
+pub(crate) struct NoLink(Why);
+
+enum Why {
+    /// This machine makes none, for a reason whose words say nothing of where a machine is.
+    Unmade(String),
+    /// The machine `name` gave none at the addresses `tried`: one that refused this machine, alone, or each that did
+    /// not answer.
+    Tried { name: String, tried: Vec<(SocketAddr, Fault)> },
+}
+
+/// What went wrong at one address of a machine.
+enum Fault {
+    /// Nothing there took the connection.
+    Unreached(io::Error),
+    /// The handshake failed.
+    Failed(io::Error),
+    /// What answered there closed the handshake, as a machine does that does not allow this one.
+    NotAllowed,
+    /// It took longer than [`LINKED_WITHIN`].
+    Silent,
+}
+
+impl NoLink {
+    /// Whether asking again gives none either, until the user changes something: this machine makes none, or that
+    /// one refused it. A machine that only did not answer may answer later.
+    pub(crate) fn lasting(&self) -> bool {
+        match &self.0 {
+            Why::Unmade(_) => true,
+            Why::Tried { tried, .. } => tried.iter().any(|(_, fault)| matches!(fault, Fault::NotAllowed)),
+        }
+    }
+
+    /// What the user is told: what went wrong, and where.
+    pub(super) fn for_user(&self) -> MachinesAnswer {
+        let reason = self.says(true);
+        if self.lasting() { MachinesAnswer::Refused { reason } } else { MachinesAnswer::Unreachable { reason } }
+    }
+
+    /// What an agent is told: what went wrong, with nothing of where the machine is.
+    pub(crate) fn for_agent(&self) -> String {
+        self.says(false)
+    }
+
+    /// What went wrong, saying where only if `placed`.
+    fn says(&self, placed: bool) -> String {
+        match &self.0 {
+            Why::Unmade(why) => why.clone(),
+            Why::Tried { name, tried } => {
+                let mut said: Vec<String> =
+                    tried.iter().map(|(address, fault)| fault.says(name, placed.then_some(*address))).collect();
+                if !placed {
+                    // Without their addresses, two that failed alike say the same.
+                    said.dedup();
+                }
+                said.join("; ")
+            }
+        }
+    }
+}
+
+impl Fault {
+    /// What went wrong linking with the machine `name`, and at which address where `at` gives it.
+    fn says(&self, name: &str, at: Option<SocketAddr>) -> String {
+        let place = at.map(|address| format!(" at {address}"));
+        let at = place.as_deref().unwrap_or_default();
+        match self {
+            Self::Unreached(error) => format!("{name} cannot be reached{at}: {error}"),
+            Self::Failed(error) => format!("linking with {name} failed: {error}"),
+            Self::NotAllowed => {
+                let at = place.as_deref().unwrap_or(" in its place");
+                format!(
+                    "{name} does not allow this machine, or another machine answers{at}: pair again, with lithium pair"
+                )
+            }
+            Self::Silent => format!("{name} did not answer{at} within ten seconds"),
+        }
+    }
 }
 
 impl Machines {
-    /// A link to the machine `name`, which this one reaches, at the first of its addresses that answers, or the answer
-    /// that says why there is none. The link ends, wherever it has got to, once the machine is switched off.
-    pub(crate) async fn link(&self, name: &str) -> Result<Channel, MachinesAnswer> {
-        let refused = |reason| MachinesAnswer::Refused { reason };
+    /// A link to the machine `name`, which this one reaches, at the first of its addresses that answers, or why there
+    /// is none. The link ends, wherever it has got to, once the machine is switched off.
+    pub(crate) async fn link(&self, name: &str) -> Result<Channel, NoLink> {
+        let unmade = |why| NoLink(Why::Unmade(why));
         let (reach, cut) = {
             // Held as the switch holds it, so that a link is either refused or among those the switch ends.
             let _writing = lock(&self.writing);
-            let reaches = files::read_reaches(&self.directory).map_err(|error| refused(said(error)))?;
+            let reaches = files::read_reaches(&self.directory).map_err(|error| unmade(said(error)))?;
             let Some(reach) = reaches.into_iter().find(|reach| reach.name == name) else {
-                return Err(refused(format!(
+                return Err(unmade(format!(
                     "this machine reaches no machine named {name}: pair with it first, with lithium pair"
                 )));
             };
             if reach.off {
-                return Err(refused(format!(
+                return Err(unmade(format!(
                     "{name} is switched off on this machine, so nothing here links to it and no agent here works \
                      there: the user switches it on from the machines page, or with lithium pair --switch-on"
                 )));
@@ -112,36 +189,31 @@ impl Machines {
             (reach, cut)
         };
         let mut cut = Some(cut);
-        let own = self.key().map_err(refused)?;
-        let mut unanswered = Vec::new();
+        let own = self.key().map_err(unmade)?;
+        let none = |tried| NoLink(Why::Tried { name: name.to_owned(), tried });
+        let mut tried = Vec::new();
         for address in reach.addresses {
             let dialed = async {
-                let mut stream = TcpStream::connect(address)
-                    .await
-                    .map_err(|error| Failed::Unanswered(format!("{name} cannot be reached at {address}: {error}")))?;
-                let failed = |error: io::Error| Failed::Unanswered(format!("linking with {name} failed: {error}"));
-                let mut handshake = noise::link_handshake(&own, Some(&reach.key)).map_err(failed)?;
-                stream.write_all(&[LINK]).await.map_err(failed)?;
-                write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
+                let mut stream = TcpStream::connect(address).await.map_err(Fault::Unreached)?;
+                let mut handshake = noise::link_handshake(&own, Some(&reach.key)).map_err(Fault::Failed)?;
+                stream.write_all(&[LINK]).await.map_err(Fault::Failed)?;
+                write_handshake(&mut stream, &mut handshake).await.map_err(Fault::Failed)?;
                 let second = read_frame(&mut stream, HANDSHAKE_FRAME).await.map_err(|error| match error.kind() {
-                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => Failed::Refused(format!(
-                        "{name} does not allow this machine, or another machine answers at {address}: pair again, \
-                         with lithium pair"
-                    )),
-                    _ => failed(error),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => Fault::NotAllowed,
+                    _ => Fault::Failed(error),
                 })?;
-                read_handshake(&mut handshake, &second).map_err(failed)?;
-                let transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
+                read_handshake(&mut handshake, &second).map_err(Fault::Failed)?;
+                let transport = handshake.into_transport_mode().map_err(|error| Fault::Failed(noise::failed(error)))?;
                 Ok((stream, transport))
             };
             match tokio::time::timeout(LINKED_WITHIN, dialed).await {
                 Ok(Ok((stream, transport))) => return Ok(Channel { stream, transport, cut: cut.take() }),
-                Ok(Err(Failed::Refused(reason))) => return Err(refused(reason)),
-                Ok(Err(Failed::Unanswered(reason))) => unanswered.push(reason),
-                Err(_) => unanswered.push(format!("{name} did not answer at {address} within ten seconds")),
+                Ok(Err(Fault::NotAllowed)) => return Err(none(vec![(address, Fault::NotAllowed)])),
+                Ok(Err(fault)) => tried.push((address, fault)),
+                Err(_) => tried.push((address, Fault::Silent)),
             }
         }
-        Err(MachinesAnswer::Unreachable { reason: unanswered.join("; ") })
+        Err(none(tried))
     }
 
     /// Answers the link another machine opens with `stream`, whose first byte has been read: the link once its
