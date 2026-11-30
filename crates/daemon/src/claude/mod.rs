@@ -311,12 +311,14 @@ impl Claude {
         self.groups.kill_all();
     }
 
-    /// The [`adapter`] this program starts, found as each is started, run by the `node` on `PATH`, driving the
-    /// `claude` on `PATH`, whose login it reuses.
+    /// The [`adapter`] this program starts, run by the `node` on `PATH`, driving the `claude` on `PATH`, whose login
+    /// it reuses. The adapter is found once, here, since a program whose file has since been replaced, as a build
+    /// replaces it, can no longer say where it is.
     pub fn installed() -> Self {
-        let node = || {
+        let adapter = adapter().map_err(|error| error.kind());
+        let node = move || {
             let mut node = Command::new("node");
-            node.arg(adapter()?);
+            node.arg(adapter.clone()?);
             Ok(node)
         };
         Self { program: Program::OnPath, ..Self::spawning(node, std::env::vars_os(), None) }
