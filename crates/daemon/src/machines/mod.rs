@@ -3,9 +3,9 @@
 //! request, the listeners at which other machines pair with them and link to this one, the pairing this daemon makes
 //! with another's code, the pairing over Tailscale, as [`tailnet`] says, the two lists, kept in `machines` in the state
 //! directory, as [`files`] says, with whether each machine reached is switched off, the links, as [`link`] says, with
-//! what the daemon has seen of those other machines hold to it, the switching of a machine off, which leaves nothing
-//! of this daemon's running there or linked there, and how other machines can reach this one, which has the daemon
-//! listen or not, as [`reachable`] says.
+//! what the daemon has seen of those other machines hold to it, the switching of a machine off, which leaves this
+//! daemon no link to it, and how other machines can reach this one, which has the daemon listen or not, as
+//! [`reachable`] says.
 
 mod files;
 mod link;
@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{RwLock, RwLockReadGuard, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 /// What a request that names a machine this one does not reach is refused with.
@@ -70,9 +70,9 @@ pub(crate) struct Machines {
     /// The links this daemon holds to the machines it reaches, and those it is making, by the key of the machine each
     /// is to: what ends each once dropped, whoever carries it.
     held: Mutex<Vec<(PublicKey, oneshot::Sender<()>)>>,
-    /// Held, shared, by each task being started on another machine until it is recorded, and whole while a machine is
-    /// switched off, so that the tasks stopped then are every task this daemon delegated there.
-    delegating: RwLock<()>,
+    /// The machines being switched off now, by the names they are reached by, from before the tasks delegated to each
+    /// are told to stop until it is off.
+    going_off: Mutex<Vec<String>>,
     /// What the daemon has seen, since it started, of the links each machine holds to this one, kept nowhere else.
     seen: Mutex<Vec<link::Seen>>,
     /// The machines allowed in memory alone, each while a pairing that asks it to reach this one waits on its answer,
@@ -91,6 +91,28 @@ pub(crate) struct Machines {
 pub(crate) enum Answered {
     Said(MachinesAnswer),
     Linked(Channel),
+}
+
+/// A machine being switched off, which [`Machines::going_off`] says of it for as long as this lasts.
+struct GoingOff<'a> {
+    machines: &'a Machines,
+    name: &'a str,
+}
+
+impl<'a> GoingOff<'a> {
+    fn begin(machines: &'a Machines, name: &'a str) -> Self {
+        lock(&machines.going_off).push(name.to_owned());
+        Self { machines, name }
+    }
+}
+
+impl Drop for GoingOff<'_> {
+    fn drop(&mut self) {
+        let mut going_off = lock(&self.machines.going_off);
+        if let Some(at) = going_off.iter().position(|going| going == self.name) {
+            going_off.remove(at);
+        }
+    }
 }
 
 struct Code {
@@ -112,7 +134,7 @@ impl Machines {
             listening: Mutex::default(),
             links: Mutex::default(),
             held: Mutex::default(),
-            delegating: RwLock::default(),
+            going_off: Mutex::default(),
             seen: Mutex::default(),
             awaited: Mutex::default(),
             awaits: AtomicU64::default(),
@@ -135,20 +157,19 @@ impl Machines {
         }
     }
 
-    /// What a task being started on another machine holds until it is recorded, as [`Self::answer`] says of a machine
-    /// switched off.
-    pub(crate) async fn delegating(&self) -> RwLockReadGuard<'_, ()> {
-        self.delegating.read().await
+    /// Whether the machine reached as `name` is being switched off now: the tasks delegated to it are being told to
+    /// stop, and it is not yet off.
+    pub(crate) fn going_off(&self, name: &str) -> bool {
+        lock(&self.going_off).iter().any(|going| going == name)
     }
 
-    /// Carries out `request` from a local client. A machine is switched off only once `stopping` has stopped the tasks
-    /// delegated to the machine it is given, by its name, and said how many that machine took the stop of and how many
-    /// it did not; no task is started on any machine meanwhile, so none is left running there that this daemon knows
-    /// of.
+    /// Carries out `request` from a local client. Before a machine is switched off, `telling` tells it to stop the
+    /// tasks delegated to it, given its name, and says how many it took the stop of and how many it did not, within a
+    /// time it bounds.
     pub(crate) async fn answer(
         &self,
         request: MachinesRequest,
-        stopping: impl AsyncFnOnce(&str) -> (u32, u32),
+        telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> Answered {
         let answer = match request {
             MachinesRequest::Allow { name } => self.allow(name),
@@ -165,19 +186,17 @@ impl Machines {
             MachinesRequest::Reachability => Ok(self.reachability_answer()),
             MachinesRequest::SetReachability { by } => self.set_reachability(by).await,
             MachinesRequest::Switch { name, on: true } => {
-                self.switch(&name, true).map(|()| MachinesAnswer::Switched { stopped: 0, unstopped: 0 })
+                self.switch(&name, true).map(|()| MachinesAnswer::Switched { told: 0, not_told: 0 })
             }
-            MachinesRequest::Switch { name, on: false } => {
-                let _none_started = self.delegating.write().await;
-                match self.key_of(Side::Reaches, &name) {
-                    Ok(Some(_)) => {
-                        let (stopped, unstopped) = stopping(&name).await;
-                        self.switch(&name, false).map(|()| MachinesAnswer::Switched { stopped, unstopped })
-                    }
-                    Ok(None) => Err(NOT_REACHED.to_owned()),
-                    Err(why) => Err(why),
+            MachinesRequest::Switch { name, on: false } => match self.key_of(Side::Reaches, &name) {
+                Ok(Some(_)) => {
+                    let _going = GoingOff::begin(self, &name);
+                    let (told, not_told) = telling(&name).await;
+                    self.switch(&name, false).map(|()| MachinesAnswer::Switched { told, not_told })
                 }
-            }
+                Ok(None) => Err(NOT_REACHED.to_owned()),
+                Err(why) => Err(why),
+            },
             MachinesRequest::Revoke { code } => self.revoke(code),
         };
         Answered::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))

@@ -752,8 +752,8 @@ async fn machines(
     }
     while let Some(line) = lines.next_line().await? {
         let request = decode(&line).map_err(|error| unreadable(lines.number, error))?;
-        let stopping = async |machine: &str| remote::stop_delegated(daemon, machine).await;
-        match daemon.machines.answer(request, stopping).await {
+        let telling = async |machine: &str| remote::tell_to_stop(daemon, machine).await;
+        match daemon.machines.answer(request, telling).await {
             Answered::Said(answer) => writer.send(&answer).await?,
             Answered::Linked(channel) => {
                 writer.send(&MachinesAnswer::Done).await?;

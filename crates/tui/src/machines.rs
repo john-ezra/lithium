@@ -42,10 +42,10 @@ it, unless this one is given <name>, or by the name it knows it by already. --li
 linked with, and which ways, then each code not yet used, by its number, with the time it has left, then how this
 machine can be reached and where its daemon listens, and --forget forgets one way: --reaches, so this machine no
 longer reaches it, or --allowed, so it can no longer reach this one. --switch-off keeps a machine this one reaches,
-by its name, and links nothing to it: each task delegated there from this machine is stopped, and it says how many,
-its threads are not shown, and no agent here works there, until --switch-on, with nothing paired anew. --revoke takes
-back the code of that number, so that no machine can pair with it. An interface already open shows each change at
-once.";
+by its name, and links nothing to it: each task delegated there from this machine is told to stop, and it says how
+many, its threads are not shown, and no agent here works there, until --switch-on, with nothing paired anew. --revoke
+takes back the code of that number, so that no machine can pair with it. An interface already open shows each change
+at once.";
 
 /// What a pairing link begins with.
 const LINK_SCHEME: &str = "lithium://";
@@ -111,25 +111,25 @@ pub fn done(request: &MachinesRequest) -> Option<String> {
     }
 }
 
-/// What came of switching the machine `name` on, or off, which stopped `stopped` tasks delegated there and could not
-/// tell the machine to stop `unstopped` more.
-pub fn switched(name: &str, on: bool, stopped: u32, unstopped: u32) -> String {
+/// What came of switching the machine `name` on, or off, which told it to stop `told` tasks delegated there and could
+/// not tell it to stop `not_told` more.
+pub fn switched(name: &str, on: bool, told: u32, not_told: u32) -> String {
     let name = printable_line(name);
     if on {
         return format!("Switched on {name}: this machine links to it again.");
     }
     let tasks = |count: u32| if count == 1 { "1 task".to_owned() } else { format!("{count} tasks") };
-    let were = if stopped == 1 { "was" } else { "were" };
-    let came = match (stopped, unstopped) {
+    let were = if told == 1 { "was" } else { "were" };
+    let came = match (told, not_told) {
         (0, 0) => "it is kept, its threads are not shown, and no agent here works there".to_owned(),
-        (_, 0) => format!("{} delegated there {were} stopped", tasks(stopped)),
+        (_, 0) => format!("{} delegated there {were} told to stop", tasks(told)),
         (0, _) => {
-            format!("{} delegated there could not be told to stop, and may still be running there", tasks(unstopped))
+            format!("{} delegated there could not be told to stop, and may still be running there", tasks(not_told))
         }
         _ => format!(
-            "{} delegated there {were} stopped, and {unstopped} could not be told to stop and may still be running \
-             there",
-            tasks(stopped)
+            "{} delegated there {were} told to stop, and {not_told} could not be told to stop and may still be \
+             running there",
+            tasks(told)
         ),
     };
     format!("Switched off {name}: {came}.")
@@ -291,8 +291,8 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
             Ok(said)
         }
         (request, MachinesAnswer::Done) if let Some(said) = done(&request) => Ok(said),
-        (MachinesRequest::Switch { name, on }, MachinesAnswer::Switched { stopped, unstopped }) => {
-            Ok(switched(&name, on, stopped, unstopped))
+        (MachinesRequest::Switch { name, on }, MachinesAnswer::Switched { told, not_told }) => {
+            Ok(switched(&name, on, told, not_told))
         }
         (MachinesRequest::PairTailnet { ways, .. }, MachinesAnswer::Paired { name, address }) => {
             Ok(paired(ways, &name, address))

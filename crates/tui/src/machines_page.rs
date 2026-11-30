@@ -12,9 +12,9 @@
 //! one is T3 Code's "Link back…", which asks the other machine to reach this one, and names that machine to the daemon,
 //! which goes on only where the machine that answers has its key. A machine that only reaches this one is come to be
 //! reached from the list of devices, as the daemon keeps no address of it to dial. A machine this one reaches has a
-//! third switch, Switched on, T3 Code's switch of a saved environment: off, which is asked first, as it stops the
-//! tasks delegated there, the machine stays kept and nothing here links to it, until it is switched on again, which
-//! asks nothing. Under the way from the other
+//! third switch, Switched on, T3 Code's switch of a saved environment: off, which is asked first, as the tasks
+//! delegated there are told to stop, the machine stays kept and nothing here links to it, until it is switched on
+//! again, which asks nothing. Under the way from the other
 //! machine to this one, where it is on, the view says whether that machine is connected now, or when it last was, as
 //! T3 Code says of each client that reaches it. Forget there forgets both. Pairing by code stays, for a machine not on
 //! the tailnet: p pairs with one by its address and code, or by a pairing link, and a makes a code for one to pair
@@ -422,9 +422,9 @@ impl MachinesPage {
                 self.code = Some(Code { id, code });
                 None
             }
-            (MachinesRequest::Switch { name, on }, Ok(MachinesAnswer::Switched { stopped, unstopped })) => {
+            (MachinesRequest::Switch { name, on }, Ok(MachinesAnswer::Switched { told, not_told })) => {
                 self.settling = !self.listed_since_asked;
-                Some((machines::switched(&name, on, stopped, unstopped), false))
+                Some((machines::switched(&name, on, told, not_told), false))
             }
             (asked, Ok(MachinesAnswer::Done)) => {
                 self.settling = changed && !self.listed_since_asked;
@@ -590,8 +590,8 @@ impl MachinesPage {
     }
 
     /// Turns `switch` of the machine shown: off, once confirmed, by forgetting that way, or by switching the machine
-    /// off, which stops the tasks delegated there; or on, at once, the machine switched off, and the way back, where
-    /// it can be from here, by pairing over Tailscale with that machine alone.
+    /// off, which tells the tasks delegated there to stop; or on, at once, the machine switched off, and the way back,
+    /// where it can be from here, by pairing over Tailscale with that machine alone.
     fn turn(&mut self, switch: Switch) -> Option<Chosen> {
         let linked = self.shown()?.clone();
         let forget = |name: &str, side, both_ways| MachinesRequest::Forget { name: name.to_owned(), side, both_ways };
@@ -849,8 +849,8 @@ impl MachinesPage {
                 let name = one_line(app, self.shown().map_or("", Linked::name));
                 return Some(match switch {
                     Switch::On => format!(
-                        "Switch off {name}? Tasks delegated there from this machine are stopped, and its threads no \
-                         longer show here."
+                        "Switch off {name}? Tasks delegated there from this machine are told to stop, and its \
+                         threads no longer show here."
                     ),
                     Switch::There => {
                         format!(
