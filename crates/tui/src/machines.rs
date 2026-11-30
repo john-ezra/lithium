@@ -39,13 +39,13 @@ given one of them, by its name or its address, it links this machine to it with 
 given, so that this machine reaches it; with --both-ways it also links that machine back, so that it reaches this one
 too, and with --back-only it links that machine back alone. Each machine knows the other as its own Tailscale names
 it, unless this one is given <name>, or by the name it knows it by already. --list shows each machine this one is
-linked with, and which ways, then each code not yet used, by its number, with the time it has left, then how this
-machine can be reached and where its daemon listens, and --forget forgets one way: --reaches, so this machine no
-longer reaches it, or --allowed, so it can no longer reach this one. --switch-off keeps a machine this one reaches,
-by its name, and links nothing to it: each task delegated there from this machine is told to stop, and it says how
-many, its threads are not shown, and no agent here works there, until --switch-on, with nothing paired anew. --revoke
-takes back the code of that number, so that no machine can pair with it. An interface already open shows each change
-at once.";
+linked with, and which ways, with when one that may reach this machine last connected to it, then each code not yet
+used, by its number, with the time it has left, then how this machine can be reached and where its daemon listens,
+and --forget forgets one way: --reaches, so this machine no longer reaches it, or --allowed, so it can no longer reach
+this one. --switch-off keeps a machine this one reaches, by its name, and links nothing to it: each task delegated
+there from this machine is told to stop, and it says how many, its threads are not shown, and no agent here works
+there, until --switch-on, with nothing paired anew. --revoke takes back the code of that number, so that no machine
+can pair with it. An interface already open shows each change at once.";
 
 /// What a pairing link begins with.
 const LINK_SCHEME: &str = "lithium://";
@@ -144,6 +144,13 @@ pub fn lasting(seconds: u64) -> String {
         () if minutes > 0 => format!("{minutes}m {}s", seconds % 60),
         () => format!("{seconds}s"),
     }
+}
+
+/// The time `at`, in seconds since the Unix epoch, by this machine's clock, to the minute, as the schedules say a time.
+pub fn clock(at: u64) -> String {
+    let at = i64::try_from(at).ok().and_then(|at| jiff::Timestamp::from_second(at).ok());
+    let at = at.unwrap_or(jiff::Timestamp::UNIX_EPOCH).to_zoned_datetime(jiff::tz::TimeZone::system());
+    at.strftime("%Y-%m-%d %H:%M").to_string()
 }
 
 /// Which ways `linked` is linked with this machine, in a few words.
@@ -331,6 +338,11 @@ fn listed(machines: &[Linked]) -> String {
             }
             if linked.is_off() {
                 direction += ", switched off";
+            }
+            // As T3 Code's list of its sessions says of each client, in its words.
+            if let Some(allowed) = &linked.allowed {
+                let last = allowed.last_connected.map_or_else(|| "never".to_owned(), clock);
+                direction += &format!(", last connected {last}");
             }
             [printable_line(linked.name()), addresses.collect::<Vec<_>>().join(", "), direction]
         })

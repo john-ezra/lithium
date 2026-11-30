@@ -212,6 +212,40 @@ async fn a_machine_forgotten_loses_its_link_and_is_refused_another() {
     assert!(matches!(answer, MachinesAnswer::Refused { .. }), "{answer:?}");
 }
 
+/// How the daemon says the links of the one machine it allows stand.
+fn allowed(daemon: &Daemon) -> Allowed {
+    match daemon.ask(&MachinesRequest::List) {
+        MachinesAnswer::Machines { machines, .. } => machines.into_iter().find_map(|linked| linked.allowed).unwrap(),
+        other => panic!("no list: {other:?}"),
+    }
+}
+
+/// When a machine last connected is kept with its pairing: a daemon started again still tells it, of a machine that
+/// has not connected since, and a machine forgotten and paired again has never connected.
+#[tokio::test]
+async fn when_a_machine_last_connected_is_told_by_a_daemon_started_again_and_goes_with_its_pairing() {
+    let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
+    let (target, caller) = paired(&target_path, &caller_path);
+
+    let link = Client::join_on(&caller_path.0, "Mac mini").await;
+    let connected = allowed(&target);
+    drop(link);
+    target.stop();
+    let target = Daemon::start(&target_path, "127.0.0.1:0");
+    let started_again = allowed(&target);
+    let forget = |name: &str, side| MachinesRequest::Forget { name: name.to_owned(), side, both_ways: false };
+    assert_eq!(target.ask(&forget("Framework", Side::Allowed)), MachinesAnswer::Done);
+    assert_eq!(caller.ask(&forget("Mac mini", Side::Reaches)), MachinesAnswer::Done);
+    let (code, address) = code_for(&target, "Framework");
+    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
+    assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
+    let paired_again = allowed(&target);
+
+    assert!(connected.connected && connected.last_connected.is_some(), "{connected:?}");
+    assert_eq!(started_again, Allowed { connected: false, ..connected });
+    assert_eq!(paired_again, only_allowed("Framework"));
+}
+
 /// A machine switched off stays kept and is linked to by nothing of this machine's, its daemon started again
 /// included, until it is switched on, when it links with nothing paired anew.
 #[tokio::test]

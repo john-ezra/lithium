@@ -1,7 +1,8 @@
 //! Links, as the protocol crate's `machines` documentation describes them: the link this daemon makes for a client of
 //! its own to a machine it reaches, unless that machine is switched off, each of which ends as the machine is switched
-//! off, the links the machines it allows make to it, with whether each holds one now and when it last came to, and the
-//! carrying of a connection's bytes over either. Nothing that passes over a link is kept or logged.
+//! off, the links the machines it allows make to it, with whether each holds one now and when it last came to, which
+//! is kept with its pairing, and the carrying of a connection's bytes over either. Nothing that passes over a link is
+//! kept or logged.
 
 use super::noise::{self, PublicKey, read_frame, read_handshake, remote, write_handshake};
 use super::{Machines, files, lock, said, since_epoch};
@@ -28,13 +29,11 @@ pub(crate) struct Channel {
     cut: Option<oneshot::Receiver<()>>,
 }
 
-/// What the daemon has seen of the links one machine holds to this one since it started.
+/// A machine that holds a link to this one now.
 pub(super) struct Seen {
     key: PublicKey,
-    /// How many it holds now.
+    /// How many it holds.
     links: usize,
-    /// When it last came to hold one where it held none, as T3 Code keeps when a client last connected.
-    last_connected: SystemTime,
 }
 
 /// A link another machine holds to this one, counted among those it holds for as long as this lasts.
@@ -44,21 +43,26 @@ struct Held {
 }
 
 impl Held {
-    /// Counts a link the machine whose key is `key` has come to hold, and tells of it if it held none.
+    /// Counts a link the machine whose key is `key` has come to hold, and, if it held none, keeps the time and tells
+    /// of it. The link is held whether or not the time could be kept.
     fn begin(machines: Arc<Machines>, key: PublicKey) -> Self {
         let first = {
             let mut seen = lock(&machines.seen);
-            let at = seen.iter().position(|seen| seen.key == key).unwrap_or_else(|| {
-                seen.push(Seen { key, links: 0, last_connected: SystemTime::UNIX_EPOCH });
-                seen.len() - 1
-            });
-            seen[at].links += 1;
-            if seen[at].links == 1 {
-                seen[at].last_connected = SystemTime::now();
+            match seen.iter_mut().find(|seen| seen.key == key) {
+                Some(seen) => {
+                    seen.links += 1;
+                    false
+                }
+                None => {
+                    seen.push(Seen { key, links: 1 });
+                    true
+                }
             }
-            seen[at].links == 1
         };
         if first {
+            if let Err(error) = machines.connected(key) {
+                eprintln!("lithiumd: cannot keep when another machine last connected: {error}");
+            }
             machines.changed.send_replace(());
         }
         Self { machines, key }
@@ -69,10 +73,12 @@ impl Drop for Held {
     fn drop(&mut self) {
         let last = {
             let mut seen = lock(&self.machines.seen);
-            seen.iter_mut().find(|seen| seen.key == self.key).is_some_and(|seen| {
-                seen.links -= 1;
-                seen.links == 0
-            })
+            let machines = seen.len();
+            seen.retain_mut(|seen| {
+                seen.links -= usize::from(seen.key == self.key);
+                seen.links > 0
+            });
+            seen.len() < machines
         };
         if last {
             self.machines.changed.send_replace(());
@@ -235,13 +241,22 @@ impl Machines {
         Ok(Some((Channel { stream, transport, cut: None }, caller)))
     }
 
-    /// How the links of the machine allowed as `name`, whose key is `key`, stand, as the daemon has seen since it
-    /// started.
-    pub(super) fn stands(&self, name: String, key: PublicKey) -> Allowed {
-        let seen = lock(&self.seen);
-        let seen = seen.iter().find(|seen| seen.key == key);
-        let last_connected = seen.map(|seen| since_epoch(seen.last_connected));
-        Allowed { name, connected: seen.is_some_and(|seen| seen.links > 0), last_connected }
+    /// Keeps now, with the pairing of the machine whose key is `key`, as when it last connected, as T3 Code writes it
+    /// to a client's session each time the client comes to be connected. A machine with no pairing kept, as one
+    /// awaited has none yet, has no time kept.
+    fn connected(&self, key: PublicKey) -> io::Result<()> {
+        let _writing = lock(&self.writing);
+        let mut allowed = files::read_allowed(&self.directory)?;
+        let Some(pairing) = allowed.iter_mut().find(|allowed| allowed.key == key) else { return Ok(()) };
+        pairing.last_connected = Some(since_epoch(SystemTime::now()));
+        files::write_allowed(&self.directory, allowed)
+    }
+
+    /// How the links of `allowed`, a machine this one allows, stand: whether it holds one now, and when it last came
+    /// to, as its pairing keeps.
+    pub(super) fn stands(&self, allowed: files::Allowed) -> Allowed {
+        let connected = lock(&self.seen).iter().any(|seen| seen.key == allowed.key);
+        Allowed { name: allowed.name, connected, last_connected: allowed.last_connected }
     }
 
     /// Hands `serve` the connection the link `channel` from the machine whose key is `caller` carries, and carries it
