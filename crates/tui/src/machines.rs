@@ -4,7 +4,7 @@
 
 use crate::fit::printable_line;
 use crate::link::Link;
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, PairingCode, Side, TailnetDevice};
+use lithium_protocol::machines::{Linked, MachinesAnswer, MachinesRequest, PairingCode, Side, TailnetDevice, Ways};
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -13,7 +13,7 @@ pub const SYNOPSIS: &str = "       \
 lithium pair --allow <name>
        lithium pair <name> <ip:port> <code>
        lithium pair <name> <pairing link>
-       lithium pair --tailscale [<device> [<name>] [--one-way] [--port <port>]]
+       lithium pair --tailscale [<device> [<name>] [--both-ways | --back-only] [--port <port>]]
        lithium pair --list
        lithium pair --forget (--reaches | --allowed) <name>";
 
@@ -24,10 +24,12 @@ it for each address the daemon listens at, which holds the address and the code.
 pairs with the daemon at <ip:port> with the code, or at the address of the pairing link with its code, and knows
 that machine as <name>. A daemon listens for other machines at the addresses LITHIUM_LISTEN names when it starts.
 --tailscale lists the devices on the tailnet signed in to Tailscale as this machine's user, contacting none of them;
-given one of them, by its name or its address, it pairs with it with no code, both ways, or with --one-way so that
-only this machine reaches it, at port 7300 or the --port given. Each machine knows the other as its own Tailscale
-names it, unless this one is given <name>, or by the name it knows it by already. --list shows the machines this one
-reaches and those it allows, and --forget forgets one. An interface already open shows each change at once.";
+given one of them, by its name or its address, it links this machine to it with no code, at port 7300 or the --port
+given, so that this machine reaches it; with --both-ways it also links that machine back, so that it reaches this one
+too, and with --back-only it links that machine back alone. Each machine knows the other as its own Tailscale names
+it, unless this one is given <name>, or by the name it knows it by already. --list shows each machine this one is
+linked with, and which ways, and --forget forgets one way: --reaches, so this machine no longer reaches it, or
+--allowed, so it can no longer reach this one. An interface already open shows each change at once.";
 
 /// What a pairing link begins with.
 const LINK_SCHEME: &str = "lithium://";
@@ -58,16 +60,17 @@ pub fn read_pairing_link(typed: &str) -> Result<(SocketAddr, PairingCode), Strin
     Ok((address, PairingCode::read(code)?))
 }
 
-/// What is said once the daemon has paired over Tailscale, `both_ways` or not, keeping the device as `name`, reached at
+/// What is said once the daemon has paired over Tailscale, linking `ways`, keeping the device as `name`, dialed at
 /// `address`.
-pub fn paired(both_ways: bool, name: &str, address: SocketAddr) -> String {
+pub fn paired(ways: Ways, name: &str, address: SocketAddr) -> String {
     let name = printable_line(name);
-    match both_ways {
-        true => format!(
-            "Paired both ways: this machine reaches {name} at {address}, and {name} reaches this machine at its \
+    match ways {
+        Ways::There => format!("Linked: this machine reaches {name} at {address}."),
+        Ways::Back => format!("Linked back: {name} reaches this machine at its Tailscale address."),
+        Ways::Both => format!(
+            "Linked both ways: this machine reaches {name} at {address}, and {name} reaches this machine at its \
              Tailscale address."
         ),
-        false => format!("Paired: this machine reaches {name} at {address}."),
     }
 }
 
@@ -77,8 +80,26 @@ pub fn done(request: &MachinesRequest) -> Option<String> {
         MachinesRequest::Pair { name, address, .. } => {
             Some(format!("Paired: this machine reaches {} at {address}.", printable_line(name)))
         }
-        MachinesRequest::Forget { name, .. } => Some(format!("Forgot {}.", printable_line(name))),
+        MachinesRequest::Forget { name, side, both_ways } => {
+            let name = printable_line(name);
+            Some(match (side, both_ways) {
+                (_, true) => {
+                    format!("Forgot {name}: this machine no longer reaches it, and it can no longer reach this one.")
+                }
+                (Side::Reaches, false) => format!("This machine no longer reaches {name}."),
+                (Side::Allowed, false) => format!("{name} can no longer reach this machine."),
+            })
+        }
         _ => None,
+    }
+}
+
+/// Which ways `linked` is linked with this machine, in a few words.
+pub fn direction(linked: &Linked) -> &'static str {
+    match (&linked.reaches, &linked.allowed) {
+        (Some(_), Some(_)) => "both ways",
+        (Some(_), None) => "this → it",
+        (None, _) => "it → this",
     }
 }
 
@@ -93,10 +114,10 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
         ["--allow", allowed] => Ok(MachinesRequest::Allow { name: allowed.to_owned() }),
         ["--list"] => Ok(MachinesRequest::List),
         ["--forget", "--reaches", forgotten] => {
-            Ok(MachinesRequest::Forget { name: forgotten.to_owned(), side: Side::Reaches })
+            Ok(MachinesRequest::Forget { name: forgotten.to_owned(), side: Side::Reaches, both_ways: false })
         }
         ["--forget", "--allowed", forgotten] => {
-            Ok(MachinesRequest::Forget { name: forgotten.to_owned(), side: Side::Allowed })
+            Ok(MachinesRequest::Forget { name: forgotten.to_owned(), side: Side::Allowed, both_ways: false })
         }
         ["--tailscale"] => Ok(MachinesRequest::Tailnet),
         ["--tailscale", ref rest @ ..] => tailnet_pairing(rest),
@@ -118,11 +139,16 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
 
 /// Reads the arguments after `--tailscale` that name a device to pair with.
 fn tailnet_pairing(args: &[&str]) -> Result<MachinesRequest, String> {
-    let (mut named, mut port, mut both_ways) = (Vec::new(), None, true);
+    let (mut named, mut port, mut ways) = (Vec::new(), None, None);
     let mut args = args.iter();
     while let Some(&arg) = args.next() {
+        let mut take = |taken| match ways.replace(taken) {
+            Some(_) => Err("lithium pair --tailscale takes one of --both-ways and --back-only".to_owned()),
+            None => Ok(()),
+        };
         match arg {
-            "--one-way" => both_ways = false,
+            "--both-ways" => take(Ways::Both)?,
+            "--back-only" => take(Ways::Back)?,
             "--port" => {
                 let given = args.next().ok_or("--port needs a port")?;
                 port = Some(given.parse().ok().filter(|port| *port != 0).ok_or("a port is a number from 1 to 65535")?);
@@ -131,13 +157,13 @@ fn tailnet_pairing(args: &[&str]) -> Result<MachinesRequest, String> {
             _ => named.push(arg),
         }
     }
-    match named[..] {
-        [device] => Ok(MachinesRequest::PairTailnet { device: device.to_owned(), name: None, port, both_ways }),
-        [device, name] => {
-            Ok(MachinesRequest::PairTailnet { device: device.to_owned(), name: Some(name.to_owned()), port, both_ways })
-        }
-        _ => Err("lithium pair --tailscale takes a device, and the name to know it by, if any".to_owned()),
-    }
+    let ways = ways.unwrap_or(Ways::There);
+    let (device, name) = match named[..] {
+        [device] => (device, None),
+        [device, name] => (device, Some(name.to_owned())),
+        _ => return Err("lithium pair --tailscale takes a device, and the name to know it by, if any".to_owned()),
+    };
+    Ok(MachinesRequest::PairTailnet { device: device.to_owned(), name, port, ways, known: None })
 }
 
 /// Asks the daemon at `path` `request`, and returns what to print of its answer.
@@ -172,27 +198,47 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
             Ok(said)
         }
         (request, MachinesAnswer::Done) if let Some(said) = done(&request) => Ok(said),
-        (MachinesRequest::PairTailnet { both_ways, .. }, MachinesAnswer::Paired { name, address }) => {
-            Ok(paired(both_ways, &name, address))
+        (MachinesRequest::PairTailnet { ways, .. }, MachinesAnswer::Paired { name, address }) => {
+            Ok(paired(ways, &name, address))
         }
-        (MachinesRequest::Tailnet, MachinesAnswer::Tailnet { devices }) => Ok(tailnet_listed(&devices)),
-        (MachinesRequest::List, MachinesAnswer::Machines { reaches, allowed }) => {
-            let mut listed = "This machine reaches:".to_owned();
-            for reached in &reaches {
-                let addresses: Vec<_> = reached.addresses.iter().map(SocketAddr::to_string).collect();
-                listed += &format!("\n    {}  {}", printable_line(&reached.name), addresses.join(", "));
-            }
-            listed += if reaches.is_empty() { "\n    no machine\nIt allows:" } else { "\nIt allows:" };
-            for name in &allowed {
-                listed += &format!("\n    {}", printable_line(name));
-            }
-            if allowed.is_empty() {
-                listed += "\n    no machine";
-            }
-            Ok(listed)
-        }
+        (MachinesRequest::Tailnet, MachinesAnswer::Tailnet { devices, .. }) => Ok(tailnet_listed(&devices)),
+        (MachinesRequest::List, MachinesAnswer::Machines { machines, listening }) => Ok(listed(&machines, &listening)),
         _ => Err("the daemon answered with what was not asked".to_owned()),
     }
+}
+
+/// What `--list` prints of `machines`, one to a line, in columns, and of where the daemon listens, `listening`.
+fn listed(machines: &[Linked], listening: &[SocketAddr]) -> String {
+    let rows: Vec<[String; 3]> = machines
+        .iter()
+        .map(|linked| {
+            let addresses = linked.reaches.iter().flat_map(|reached| reached.addresses.iter().map(ToString::to_string));
+            let mut direction = direction(linked).to_owned();
+            // The name `--forget --allowed` takes, where it is not the one shown.
+            if let (Some(reached), Some(allowed)) = (&linked.reaches, &linked.allowed)
+                && reached.name != *allowed
+            {
+                direction += &format!(", reaching this one as {}", printable_line(allowed));
+            }
+            [printable_line(linked.name()), addresses.collect::<Vec<_>>().join(", "), direction]
+        })
+        .collect();
+    let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0);
+    let (names, addresses) = (width(0), width(1));
+    let mut listed = "This machine is linked with:".to_owned();
+    for row in &rows {
+        let line = format!("    {:names$}  {:addresses$}  {}", row[0], row[1], row[2]);
+        listed += &format!("\n{}", line.trim_end());
+    }
+    if rows.is_empty() {
+        listed += "\n    no machine";
+    }
+    let addresses: Vec<_> = listening.iter().map(SocketAddr::to_string).collect();
+    listed += &match &addresses[..] {
+        [] => "\nIt listens for other machines nowhere, so none can reach it.".to_owned(),
+        addresses => format!("\nIt listens for other machines at {}.", addresses.join(", ")),
+    };
+    listed
 }
 
 /// What `--tailscale` prints of `devices`: one to a line, in columns.
@@ -219,7 +265,7 @@ fn tailnet_listed(devices: &[TailnetDevice]) -> String {
     if devices.is_empty() {
         listed += "\n    no device";
     } else {
-        listed += "\nlithium pair --tailscale <device> pairs with one, both ways.";
+        listed += "\nlithium pair --tailscale <device> links this machine to one, and --both-ways links it back too.";
     }
     listed
 }
@@ -258,7 +304,7 @@ mod tests {
         assert_eq!(request_of(&["--list"]), Ok(MachinesRequest::List));
         assert_eq!(
             request_of(&["--forget", "--allowed", "Framework"]),
-            Ok(MachinesRequest::Forget { name: "Framework".to_owned(), side: Side::Allowed })
+            Ok(MachinesRequest::Forget { name: "Framework".to_owned(), side: Side::Allowed, both_ways: false })
         );
         for wrong in [
             &["Mac mini", "the-mac.local:7300", &written][..],

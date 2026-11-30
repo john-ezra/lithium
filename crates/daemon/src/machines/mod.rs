@@ -15,13 +15,14 @@ pub(crate) use link::{Channel, carry};
 use crate::tailscale;
 use files::{Access, Allowed, Reach};
 use lithium_protocol::machines::{
-    GRANTED, HANDSHAKE_FRAME, LINK, MachinesAnswer, MachinesRequest, PAIRING, PairingCode, REFUSED, Reached,
+    GRANTED, HANDSHAKE_FRAME, LINK, Linked, MachinesAnswer, MachinesRequest, PAIRING, PairingCode, REFUSED, Reached,
     SHARED_PORT, Side, TAILNET_PAIRING, name_fault,
 };
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -55,7 +56,13 @@ pub(crate) struct Machines {
     listening: Mutex<Vec<SocketAddr>>,
     /// The links the machines allowed hold to this one, by the key of the machine that holds each.
     links: Mutex<Vec<(PublicKey, AbortHandle)>>,
-    /// Told each time a list is written, so that a client following the list shows the machines as they are.
+    /// The machines allowed in memory alone, each while a pairing that asks it to reach this one waits on its answer,
+    /// by that pairing's number, as [`tailnet`] says.
+    awaited: Mutex<Vec<(u64, PublicKey)>>,
+    /// The number of the last pairing to await a machine.
+    awaits: AtomicU64,
+    /// Told each time a list is written, and each time the daemon comes to listen somewhere, so that a client
+    /// following the list shows the machines as they are.
     changed: watch::Sender<()>,
 }
 
@@ -81,19 +88,22 @@ impl Machines {
             writing: Mutex::default(),
             listening: Mutex::default(),
             links: Mutex::default(),
+            awaited: Mutex::default(),
+            awaits: AtomicU64::default(),
             changed: watch::channel(()).0,
         }
     }
 
-    /// What tells of each change to either list, from now on.
+    /// What tells of each change to either list, or to where the daemon listens, from now on.
     pub(crate) fn follow(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
 
-    /// Both lists, as [`MachinesRequest::List`] answers them, or why they cannot be read.
-    pub(crate) fn lists(&self) -> Result<(Vec<Reached>, Vec<String>), String> {
+    /// Each machine this one is linked with, and where the daemon listens, as [`MachinesRequest::List`] answers them,
+    /// or why the lists cannot be read.
+    pub(crate) fn lists(&self) -> Result<(Vec<Linked>, Vec<SocketAddr>), String> {
         match self.list()? {
-            MachinesAnswer::Machines { reaches, allowed } => Ok((reaches, allowed)),
+            MachinesAnswer::Machines { machines, listening } => Ok((machines, listening)),
             _ => unreachable!("a list answers with the lists"),
         }
     }
@@ -104,13 +114,13 @@ impl Machines {
             MachinesRequest::Allow { name } => self.allow(name),
             MachinesRequest::Pair { name, address, code } => self.pair(name, address, &code).await,
             MachinesRequest::List => self.list(),
-            MachinesRequest::Forget { name, side } => self.forget(&name, side),
+            MachinesRequest::Forget { name, side, both_ways } => self.forget(&name, side, both_ways),
             MachinesRequest::Link { name } => {
                 return self.link(&name).await.map_or_else(Answered::Said, Answered::Linked);
             }
             MachinesRequest::Tailnet => self.tailnet().await,
-            MachinesRequest::PairTailnet { device, name, port, both_ways } => {
-                self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT), both_ways).await
+            MachinesRequest::PairTailnet { device, name, port, ways, known } => {
+                self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT), ways, known).await
             }
         };
         Answered::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
@@ -159,40 +169,71 @@ impl Machines {
         Ok(MachinesAnswer::Done)
     }
 
+    /// Each machine of either list once, by its key: those reached, in their order, each with the name it is allowed
+    /// under if it is, and then those only allowed.
     fn list(&self) -> Result<MachinesAnswer, String> {
         let reaches = files::read_reaches(&self.directory).map_err(said)?;
-        let allowed = files::read_allowed(&self.directory).map_err(said)?;
-        Ok(MachinesAnswer::Machines {
-            reaches: reaches
+        let mut allowed = files::read_allowed(&self.directory).map_err(said)?;
+        let mut machines: Vec<Linked> = reaches
+            .into_iter()
+            .map(|reach| {
+                let also = allowed.iter().position(|allowed| allowed.key == reach.key).map(|at| allowed.remove(at));
+                let reached = Reached { name: reach.name, addresses: reach.addresses };
+                Linked { reaches: Some(reached), allowed: also.map(|allowed| allowed.name) }
+            })
+            .collect();
+        machines.extend(allowed.into_iter().map(|allowed| Linked { reaches: None, allowed: Some(allowed.name) }));
+        Ok(MachinesAnswer::Machines { machines, listening: lock(&self.listening).clone() })
+    }
+
+    /// Forgets the machine kept as `name` in the list `side`, and, `both_ways`, the machine of the same key in the
+    /// other list too.
+    fn forget(&self, name: &str, side: Side, both_ways: bool) -> Result<MachinesAnswer, String> {
+        let Some(key) = self.key_of(side, name)? else {
+            return Err("this machine has no machine by that name in that list".to_owned());
+        };
+        self.forget_key(key, side == Side::Reaches || both_ways, side == Side::Allowed || both_ways).map_err(said)?;
+        Ok(MachinesAnswer::Done)
+    }
+
+    /// The key of the machine kept as `name` in the list `side`, if one is.
+    fn key_of(&self, side: Side, name: &str) -> Result<Option<PublicKey>, String> {
+        Ok(match side {
+            Side::Reaches => files::read_reaches(&self.directory)
+                .map_err(said)?
                 .into_iter()
-                .map(|reach| Reached { name: reach.name, addresses: reach.addresses })
-                .collect(),
-            allowed: allowed.into_iter().map(|allowed| allowed.name).collect(),
+                .find(|reach| reach.name == name)
+                .map(|reach| reach.key),
+            Side::Allowed => files::read_allowed(&self.directory)
+                .map_err(said)?
+                .into_iter()
+                .find(|allowed| allowed.name == name)
+                .map(|allowed| allowed.key),
         })
     }
 
-    fn forget(&self, name: &str, side: Side) -> Result<MachinesAnswer, String> {
+    /// Forgets the machine whose key is `key` from the machines this one reaches, if `from_reaches`, and from those it
+    /// allows, if `from_allowed`, ending every link it holds to this one once it is no longer allowed.
+    fn forget_key(&self, key: PublicKey, from_reaches: bool, from_allowed: bool) -> io::Result<()> {
         let _writing = lock(&self.writing);
-        let forgot = match side {
-            Side::Reaches => {
-                let mut reaches = files::read_reaches(&self.directory).map_err(said)?;
-                let before = reaches.len();
-                reaches.retain(|reach| reach.name != name);
-                (reaches.len() < before).then(|| files::write_reaches(&self.directory, reaches))
-            }
-            Side::Allowed => {
-                let mut allowed = files::read_allowed(&self.directory).map_err(said)?;
-                let forgotten = allowed.iter().find(|allowed| allowed.name == name).map(|allowed| allowed.key);
-                allowed.retain(|allowed| allowed.name != name);
-                forgotten.map(|key| files::write_allowed(&self.directory, allowed).map(|()| self.end_links(key)))
-            }
-        };
-        match forgot {
-            Some(written) => {
-                written.map(|()| self.changed.send_replace(())).map(|()| MachinesAnswer::Done).map_err(said)
-            }
-            None => Err("this machine has no machine by that name in that list".to_owned()),
+        let mut reaches = files::read_reaches(&self.directory)?;
+        let mut allowed = files::read_allowed(&self.directory)?;
+        let (reached, was_allowed) = (reaches.len(), allowed.len());
+        if from_reaches {
+            reaches.retain(|reach| reach.key != key);
         }
+        if from_allowed {
+            allowed.retain(|allowed| allowed.key != key);
+        }
+        if reaches.len() < reached {
+            files::write_reaches(&self.directory, reaches)?;
+        }
+        if allowed.len() < was_allowed {
+            files::write_allowed(&self.directory, allowed)?;
+            self.end_links(key);
+        }
+        self.changed.send_replace(());
+        Ok(())
     }
 
     /// This machine's key, made the first time it is needed.
@@ -223,6 +264,7 @@ impl Machines {
         };
         let (listener, bound) = listener;
         lock(&self.listening).push(bound);
+        self.changed.send_replace(());
         eprintln!("lithiumd: listening for other machines at {bound}");
         loop {
             match listener.accept().await {
