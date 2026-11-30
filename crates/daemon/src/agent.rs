@@ -352,10 +352,11 @@ impl Turn {
     /// Records that the agent is about to give the message the turn answers to a program of its own, which it may do
     /// only once this returns: a daemon that stops before the agent takes the message up then never gives it again,
     /// and says that it does not know whether the agent took it. The error says why the message must not be given,
-    /// as when the thread's file cannot be written. For a turn that answers no message, or one already taken up, it
-    /// records nothing. From then on the thread runs on what the message was sent to run on.
+    /// as when the user has interrupted the turn or the thread's file cannot be written. For a turn that answers no
+    /// message, or one already taken up, it records nothing. From then on the thread runs on what the message was
+    /// sent to run on.
     pub fn handing_over(&mut self) -> Result<(), TurnFailed> {
-        self.record.hand_over(self.chose.as_ref()).map_err(|reason| unsaved(&reason))
+        self.record.hand_over(self.chose.as_ref())
     }
 
     /// The agent has taken up the message the turn answers, as its program says: the turn opens in the conversation,

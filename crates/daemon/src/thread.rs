@@ -59,6 +59,9 @@ pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(5);
 const HANDED_BEFORE_STOPPING: &str = "The daemon stopped after handing this message to the agent, so it does not know whether the agent took it, and \
      has not sent it again.";
 
+/// Why a turn the user interrupted ended, in words for the user.
+const INTERRUPTED: &str = "You interrupted this turn.";
+
 /// Why the conversation is not rewound while a turn runs, as T3 Code says it.
 const INTERRUPT_FIRST: &str = "Interrupt the current turn before reverting checkpoints.";
 
@@ -838,15 +841,19 @@ async fn answer(
                 None => return,
             },
         };
-        if let Some(checkpoints) = &checkpoints
-            && checkpointed != Some(record.turns())
-        {
-            checkpoints.before_turn(Path::new(&folder), record.turns()).await;
-        }
+        // Read before the turn begins, since one the agent started counts from then.
+        let turns = record.turns();
+        // The turn begins before its checkpoint is made, as in T3 Code, so that a stop or a change of the message while
+        // the checkpoint is made meets a running turn, and not a message chosen before it.
         let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), account.clone(), &opening)
         else {
             return;
         };
+        if let Some(checkpoints) = &checkpoints
+            && checkpointed != Some(turns)
+        {
+            checkpoints.before_turn(Path::new(&folder), turns).await;
+        }
         // A turn the agent started is its own already, and runs whether or not the file can be written or its folder
         // is there.
         let ending = match (opening.start(), record.refusal(&folder)) {
@@ -961,7 +968,7 @@ async fn run(running: impl Future<Output = Result<(), TurnFailed>>, mut interrup
                 // have looked for the signal, in the same poll, before it was.
                 let interrupted = deadline.is_some() || interrupted.try_recv().is_ok();
                 return match (interrupted, outcome) {
-                    (true, _) => Ending::Interrupted("You interrupted this turn.".to_owned()),
+                    (true, _) => Ending::Interrupted(INTERRUPTED.to_owned()),
                     (false, Ok(())) => Ending::Completed,
                     (false, Err(failed)) => Ending::Failed(failed),
                 };
@@ -1179,15 +1186,19 @@ impl Record {
     }
 
     /// Records that the message the running turn answers is being handed to the agent, if the turn has yet to take it
-    /// up and the agent has not been handed it already, or else says why the file does not have that; and that the
-    /// thread runs on `selection`, what the message was sent to run on, if its agent takes such a choice.
-    pub(crate) fn hand_over(&self, selection: Option<&Selection>) -> Result<(), String> {
+    /// up and the agent has not been handed it already, or else says why it is not to be handed: the user has
+    /// interrupted the turn, or the file does not have the handing. Then records that the thread runs on `selection`,
+    /// what the message was sent to run on, if its agent takes such a choice.
+    pub(crate) fn hand_over(&self, selection: Option<&Selection>) -> Result<(), TurnFailed> {
         let mut state = self.lock();
         let Some(message) = state.turn.as_ref().and_then(|turn| turn.pending) else {
             return Ok(());
         };
         if !Self::handed(&state) {
-            state.journal.hand_over(message)?;
+            if Self::interrupted(&state) {
+                return Err(TurnFailed(INTERRUPTED.to_owned()));
+            }
+            state.journal.hand_over(message).map_err(|reason| agent::unsaved(&reason))?;
             state.handed = Some(message);
         }
         if let Some(selection) = selection
@@ -1459,7 +1470,8 @@ impl Record {
     }
 
     /// How the running turn ends, with why in words for the user, if its message may not be given to the agent, unless
-    /// the agent was handed it already, as before a turn the agent woke for: interrupted, for a message withdrawn, or
+    /// the agent was handed it already, as before a turn the agent woke for: interrupted, for a message withdrawn or
+    /// a turn the user interrupted since it began, as T3 Code starts no provider turn for a run stopped meanwhile; or
     /// failed, for the thread's `folder` not being there. An agent that never hands a message to a program of its own
     /// says nothing first.
     fn refusal(&self, folder: &str) -> Option<Ending> {
@@ -1471,6 +1483,9 @@ impl Record {
         if message.is_some_and(|message| state.withdrawn.is_some_and(|last| message.0 <= last.0)) {
             let why = "The task this thread works on was stopped, so this message was not sent to the agent.";
             return Some(Ending::Interrupted(why.to_owned()));
+        }
+        if Self::interrupted(&state) {
+            return Some(Ending::Interrupted(INTERRUPTED.to_owned()));
         }
         drop(state);
         (!Path::new(folder).is_dir()).then(|| {

@@ -5,8 +5,8 @@ mod client;
 mod repository;
 
 use client::{Client, SocketPath, start_daemon};
-use lithium_protocol::{ClientMessage, DaemonMessage, Diff, ItemId, NewWorktree, SendId, Thread};
-use lithiumd::{Agent, Agents, NotRewound, RewindFuture, Start, Turn, TurnFuture};
+use lithium_protocol::{ClientMessage, DaemonMessage, Diff, ItemId, ItemKind, NewWorktree, SendId, Thread};
+use lithiumd::{Agent, Agents, Git, NotRewound, RewindFuture, Start, Turn, TurnFuture};
 use repository::{git, repository, text};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -199,4 +199,111 @@ async fn a_thread_deleted_takes_its_checkpoints_and_leaves_another_threads() {
     let left = checkpoints();
     assert!(!left.contains(deleted_refs.as_str()), "the deleted thread's checkpoints are still there: {left}");
     assert_eq!(left, format!("{kept_refs}0\n{kept_refs}1"), "another thread's checkpoints went with it");
+}
+
+/// A `git` for a test's daemon whose next checkpoint, once [`Self::arm`]ed, stops in the middle of staging the folder
+/// until the test lets it go on, so that the test acts while the checkpoint is being made without waiting on a clock.
+/// It holds Git in a filter of the test's own settings, which Git runs on the file `mine.txt` as it stages it; and
+/// only while Git stages into an index of the daemon's own, as a checkpoint does and nothing else here.
+struct HeldCheckpoint {
+    folder: PathBuf,
+    /// The pipe the filter waits on, held open so that what is written to it stays until the filter reads it.
+    release: std::fs::File,
+}
+
+impl HeldCheckpoint {
+    fn beside(path: &SocketPath) -> Self {
+        let folder = repository::folder_beside(path, "held");
+        for pipe in ["entered", "release"] {
+            assert!(repository::known("mkfifo").arg(folder.join(pipe)).status().unwrap().success());
+        }
+        let release = std::fs::File::options().read(true).write(true).open(folder.join("release")).unwrap();
+        let at = text(&folder);
+        let filter = format!(
+            "if [ -n \"$GIT_INDEX_FILE\" ] && rmdir '{at}/armed' 2>/dev/null; then\n  echo > '{at}/entered'\n  \
+             read released < '{at}/release'\nfi\nexec cat\n"
+        );
+        std::fs::write(folder.join("filter.sh"), filter).unwrap();
+        std::fs::write(folder.join("attributes"), "mine.txt filter=held\n").unwrap();
+        let settings =
+            format!("[core]\n\tattributesFile = {at}/attributes\n[filter \"held\"]\n\tclean = sh '{at}/filter.sh'\n");
+        std::fs::write(folder.join("settings"), settings).unwrap();
+        Self { folder, release }
+    }
+
+    fn git(&self) -> Git {
+        Git::with_settings(self.folder.join("settings")).with_limit(client::HUNG)
+    }
+
+    /// Has the next checkpoint wait, which only one does.
+    fn arm(&self) {
+        std::fs::create_dir(self.folder.join("armed")).unwrap();
+    }
+
+    /// Returns once the checkpoint is being made and waits.
+    async fn entered(&self) {
+        let (entered, (read, reading)) = (self.folder.join("entered"), tokio::sync::oneshot::channel());
+        // On a thread of its own, which is left behind should no checkpoint ever be made.
+        std::thread::spawn(move || read.send(std::fs::read(entered)));
+        let waited = tokio::time::timeout(client::HUNG, reading).await;
+        waited.expect("no checkpoint was made before the turn").unwrap().unwrap();
+    }
+
+    /// Lets the checkpoint that waits go on.
+    fn release(&self) {
+        use std::io::Write;
+        (&self.release).write_all(b"\n").unwrap();
+    }
+}
+
+/// Stopped while the checkpoint its turn starts from is being made, a message's turn ends interrupted, and its agent
+/// is never given the message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_stopped_as_its_checkpoint_is_made_is_never_given_to_its_agent() {
+    let path = SocketPath::new();
+    let held = HeldCheckpoint::beside(&path);
+    let agents = Agents::new().register("writer", |folder, _| -> Box<dyn Agent> {
+        Box::new(Writer { folder: folder.to_owned(), rewound: Arc::default(), refuses: false })
+    });
+    client::start_daemon_with(&path, agents, held.git());
+    let project = repository(&path, "project");
+    let mut client = Client::join(&path.0).await;
+    let start = ClientMessage::Start {
+        agent: Some("writer".to_owned()),
+        folder: text(&project).to_owned(),
+        worktree: Some(NewWorktree { branch: None }),
+        first: None,
+        send_id: SendId::new().unwrap(),
+    };
+    client.send(start).await;
+    let mut thread = loop {
+        if let Some(DaemonMessage::Opened { thread }) = client.message().await {
+            break thread;
+        }
+    };
+    let folder = PathBuf::from(&thread.folder);
+    std::fs::write(folder.join("mine.txt"), "the user's").unwrap();
+
+    held.arm();
+    let (text, send_id) = ("first".to_owned(), SendId::new().unwrap());
+    let send =
+        ClientMessage::Send { thread: thread.id, text, send_id, selection: None, steer: None, attachments: vec![] };
+    client.send(send).await;
+    held.entered().await;
+    client.send(ClientMessage::Stop { thread: thread.id }).await;
+    // The daemon takes what a client sends in order, so it has stopped the thread once it answers this, a rewind to
+    // before a message the thread never had, which it refuses.
+    client.send(ClientMessage::Rewind { thread: thread.id, message: ItemId(u64::MAX), files: false }).await;
+    loop {
+        match client.message().await.expect("the daemon answers") {
+            DaemonMessage::NotRewound { .. } => break,
+            DaemonMessage::Event { thread: id, event } if id == thread.id => thread.apply(&event),
+            other => panic!("expected the rewind refused, got {other:?}"),
+        }
+    }
+    held.release();
+    client.follow_until(&mut thread, |thread| !thread.turns.is_empty() && thread.running_turn.is_none()).await;
+
+    assert!(thread.items.iter().any(|item| item.kind == ItemKind::Interruption), "{:#?}", thread.items);
+    assert!(!folder.join("first.txt").exists(), "the agent was given the message after the stop");
 }
