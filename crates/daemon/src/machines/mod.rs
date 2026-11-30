@@ -1,16 +1,21 @@
-//! Pairing this machine with others, and linking to them, as the protocol crate's `machines` documentation
-//! describes: the codes this daemon makes, kept in memory alone, listed while they are good and unused, and revoked on
-//! request, the listeners at which other machines pair with them and link to this one, the pairing this daemon makes
-//! with another's code, the pairing over Tailscale, as [`tailnet`] says, the two lists, kept in `machines` in the state
-//! directory, as [`files`] says, with whether each machine reached is switched off and whether this machine's agents
-//! may work there, and when each machine allowed last connected, the links, as [`link`] says, with how many each other
-//! machine holds to it now, the switching of a machine off, which leaves this daemon no link to it, and how other
-//! machines can reach this one, which has the daemon listen or not, as [`reachable`] says.
+//! The group of machines this one belongs to, as the protocol crate's `machines` documentation describes it: the codes
+//! this daemon makes, kept in memory alone, listed while they are good and unused, and revoked on request; the
+//! listeners at which other machines pair with this one, link to it, and exchange rosters with it; the pairing this
+//! daemon makes with another's code, and the pairing over Tailscale, as [`tailnet`] says, each of which makes the other
+//! machine a member; the roster, kept in `machines` in the state directory, as [`files`] says, whose one rule
+//! [`roster`] holds, and which changes here alone and only as [`Machines::rewrite`] changes it, which ends every link
+//! to and from a machine that leaves the group, tells the clients following the list, and exchanges with each member
+//! not yet given the change; the exchanges, as [`exchange`] says; the links, as [`link`] says, with whether one stands
+//! now between each member and this machine; the switching of a member off, which leaves this daemon no link to it;
+//! and how other machines can reach this one, which has the daemon listen or not, and from which this machine's own
+//! entry takes where the group dials it, as [`reachable`] says.
 
+mod exchange;
 mod files;
 mod link;
 mod noise;
 mod reachable;
+mod roster;
 mod tailnet;
 #[cfg(test)]
 mod tests;
@@ -19,12 +24,13 @@ pub(crate) use link::{Channel, NoLink, carry};
 pub(crate) use reachable::stored_reachability;
 
 use crate::tailscale;
-use files::{Access, Allowed, Reach};
+use exchange::{Exchanges, Grouped};
 use lithium_protocol::machines::{
-    GRANTED, HANDSHAKE_FRAME, LINK, Linked, MachinesAnswer, MachinesRequest, PAIRING, PairingCode, REFUSED, Reached,
-    SHARED_PORT, Side, TAILNET_PAIRING, UnusedCode, name_fault,
+    GRANTED, GROUP, HANDSHAKE_FRAME, LINK, MachinesAnswer, MachinesRequest, Member, PAIRING, PairingCode, REFUSED,
+    SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
+use roster::{Naming, Roster, TAKEN};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -36,13 +42,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-/// What a request that names a machine this one does not reach is refused with.
-const NOT_REACHED: &str = "this machine reaches no machine by that name";
+/// What a request that names no member is refused with.
+const NOT_A_MEMBER: &str = "this machine's group has no machine by that name";
 
 /// How long a code is good for once it is made.
 const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
-/// How long a connection another machine opens has to finish its handshake, whether it pairs or links.
+/// How long a connection another machine opens has to finish its handshake, whatever its kind.
 const HANDSHAKE_WITHIN: Duration = Duration::from_secs(5);
 
 /// How long this daemon gives a pairing it makes, from dialing to the answer.
@@ -52,7 +58,7 @@ const PAIRED_WITHIN: Duration = Duration::from_secs(10);
 /// to bring up.
 const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
 
-/// The machines this daemon reaches and allows, and the codes it has made.
+/// This machine's group, the codes it has made, and its links.
 pub(crate) struct Machines {
     directory: PathBuf,
     lifetime: Duration,
@@ -61,30 +67,27 @@ pub(crate) struct Machines {
     codes: Mutex<Vec<Code>>,
     /// The number of the last code made.
     coded: AtomicU64,
-    /// Held while the key is made, and while a list is read and written again.
+    /// Held while the key is made, and while the roster is read and written again.
     writing: Mutex<()>,
     /// The addresses the daemon listens at now.
     listening: Mutex<Vec<SocketAddr>>,
-    /// The links the machines allowed hold to this one, by the key of the machine that holds each.
+    /// The links members hold to this one, by the key of the member that holds each.
     links: Mutex<Vec<(PublicKey, JoinHandle<()>)>>,
-    /// The links this daemon holds to the machines it reaches, and those it is making, by the key of the machine each
-    /// is to: what ends each once dropped, whoever carries it.
+    /// The links this daemon holds to members, and those it is making, by the key of the member each is to: what ends
+    /// each once dropped, whoever carries it.
     held: Mutex<Vec<(PublicKey, oneshot::Sender<()>)>>,
-    /// The machines being switched off now, by the names they are reached by, from before the tasks delegated to each
-    /// are told to stop until it is off.
+    /// The members being switched off now, by their names, from before the tasks delegated to each are told to stop
+    /// until it is off.
     going_off: Mutex<Vec<String>>,
-    /// Each machine that holds a link to this one now, with how many, kept nowhere else.
+    /// Each member a link stands with now, either way, with how many, kept nowhere else.
     seen: Mutex<Vec<link::Seen>>,
-    /// The machines allowed in memory alone, each while a pairing that asks it to reach this one waits on its answer,
-    /// by that pairing's number, as [`tailnet`] says.
-    awaited: Mutex<Vec<(u64, PublicKey)>>,
-    /// The number of the last pairing to await a machine.
-    awaits: AtomicU64,
-    /// Told each time a list is written, a code is made, used, or revoked, and a machine comes to hold a link to this
-    /// one or to hold none, so that a client following the list shows the machines and the codes as they are.
+    /// Told each time the roster changes, a code is made, used, or revoked, and a link comes to stand with a member
+    /// where none stood or the last that stood ends, so that a client following the list shows the group and the codes
+    /// as they are.
     changed: watch::Sender<()>,
     /// How other machines can reach this one.
     reachable: reachable::Setting,
+    exchanges: Exchanges,
 }
 
 /// What came of a client's request: an answer, or, for a link, the link made.
@@ -93,7 +96,29 @@ pub(crate) enum Answered {
     Linked(Channel),
 }
 
-/// A machine being switched off, which [`Machines::going_off`] says of it for as long as this lasts.
+/// What a change to the roster came to.
+struct Rewritten<T> {
+    /// What the change gave.
+    value: T,
+    /// The roster after it.
+    roster: Roster,
+    /// The number of the roster present after it.
+    present: u64,
+    /// Whether it changed anything kept.
+    changed: bool,
+}
+
+/// What a connection another machine opened came to, once its handshake ended.
+enum Heard {
+    /// A link from a member, with its key.
+    Link(Channel, PublicKey),
+    /// A connection between members.
+    Group(Grouped),
+    /// A pairing, which ends with its handshake, or a connection refused.
+    Nothing,
+}
+
+/// A member being switched off, which [`Machines::going_off`] says of it for as long as this lasts.
 struct GoingOff<'a> {
     machines: &'a Machines,
     name: &'a str,
@@ -136,38 +161,47 @@ impl Machines {
             held: Mutex::default(),
             going_off: Mutex::default(),
             seen: Mutex::default(),
-            awaited: Mutex::default(),
-            awaits: AtomicU64::default(),
             changed: watch::channel(()).0,
             reachable: reachable::Setting::default(),
+            exchanges: Exchanges::default(),
         }
     }
 
-    /// What tells of each change to what [`Self::lists`] gives from now on.
+    /// What tells of each change to what [`Self::told`] gives from now on.
     pub(crate) fn follow(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
 
-    /// Each machine this one is linked with, and each code yet to be used, as [`MachinesRequest::List`] answers them,
-    /// or why the lists cannot be read.
-    pub(crate) fn lists(&self) -> Result<(Vec<Linked>, Vec<UnusedCode>), String> {
+    /// The group, as the daemon tells its local clients of it, and as [`MachinesRequest::List`] answers it: each
+    /// member, where the group dials this machine, and each code yet to be used; or why the roster cannot be read.
+    pub(crate) fn told(&self) -> Result<lithium_protocol::DaemonMessage, String> {
         match self.list()? {
-            MachinesAnswer::Machines { machines, codes } => Ok((machines, codes)),
-            _ => unreachable!("a list answers with the lists"),
+            MachinesAnswer::Machines { members, dialed_at, codes } => {
+                Ok(lithium_protocol::DaemonMessage::Machines { members, dialed_at, codes })
+            }
+            _ => unreachable!("a list answers with the group"),
         }
     }
 
-    /// Whether the machine reached as `name` is being switched off now: the tasks delegated to it are being told to
-    /// stop, and it is not yet off.
+    /// Each other member of the group, as [`Self::told`] lists them.
+    pub(crate) fn members(&self) -> Result<Vec<Member>, String> {
+        match self.list()? {
+            MachinesAnswer::Machines { members, .. } => Ok(members),
+            _ => unreachable!("a list answers with the group"),
+        }
+    }
+
+    /// Whether the member `name` is being switched off now: the tasks delegated to it are being told to stop, and it
+    /// is not yet off.
     pub(crate) fn going_off(&self, name: &str) -> bool {
         lock(&self.going_off).iter().any(|going| going == name)
     }
 
-    /// Carries out `request` from a local client. Before a machine is switched off, `telling` tells it to stop the
+    /// Carries out `request` from a local client. Before a member is switched off, `telling` tells it to stop the
     /// tasks delegated to it, given its name, and says how many it took the stop of and how many it did not, within a
     /// time it bounds.
     pub(crate) async fn answer(
-        &self,
+        self: &Arc<Self>,
         request: MachinesRequest,
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> Answered {
@@ -175,28 +209,34 @@ impl Machines {
             MachinesRequest::Allow { name } => self.allow(name),
             MachinesRequest::Pair { name, address, code } => self.pair(name, address, &code).await,
             MachinesRequest::List => self.list(),
-            MachinesRequest::Forget { name, side, both_ways } => self.forget(&name, side, both_ways),
+            MachinesRequest::Forget { name } => self.forget(&name),
             MachinesRequest::Link { name } => {
                 return self.link(&name).await.map_or_else(|none| Answered::Said(none.for_user()), Answered::Linked);
             }
             MachinesRequest::Tailnet => self.tailnet().await,
-            MachinesRequest::PairTailnet { device, name, port, ways, known } => {
-                self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT), ways, known).await
+            MachinesRequest::Refresh => {
+                self.exchange_with_all(true);
+                self.tailnet().await
+            }
+            MachinesRequest::PairTailnet { device, name, port } => {
+                self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT)).await
             }
             MachinesRequest::Reachability => Ok(self.reachability_answer()),
             MachinesRequest::SetReachability { by } => self.set_reachability(by).await,
             MachinesRequest::Switch { name, on: true } => {
                 self.switch(&name, true).map(|()| MachinesAnswer::Switched { told: 0, not_told: 0 })
             }
-            MachinesRequest::Switch { name, on: false } => match self.key_of(Side::Reaches, &name) {
-                Ok(Some(_)) => {
-                    let _going = GoingOff::begin(self, &name);
-                    let (told, not_told) = telling(&name).await;
-                    self.switch(&name, false).map(|()| MachinesAnswer::Switched { told, not_told })
+            MachinesRequest::Switch { name, on: false } => {
+                match self.roster().map(|roster| roster.member(&name).is_some()) {
+                    Ok(true) => {
+                        let _going = GoingOff::begin(self, &name);
+                        let (told, not_told) = telling(&name).await;
+                        self.switch(&name, false).map(|()| MachinesAnswer::Switched { told, not_told })
+                    }
+                    Ok(false) => Err(NOT_A_MEMBER.to_owned()),
+                    Err(why) => Err(why),
                 }
-                Ok(None) => Err(NOT_REACHED.to_owned()),
-                Err(why) => Err(why),
-            },
+            }
             MachinesRequest::SetAgentLink { name, on } => self.set_agent_link(&name, on).map(|()| MachinesAnswer::Done),
             MachinesRequest::Revoke { code } => self.revoke(code),
         };
@@ -205,10 +245,8 @@ impl Machines {
 
     fn allow(&self, name: String) -> Result<MachinesAnswer, String> {
         named(&name)?;
-        if files::read_allowed(&self.directory).map_err(said)?.iter().any(|allowed| allowed.name == name) {
-            return Err("this machine already allows a machine by that name: forget that one first, with lithium \
-                        pair --forget --allowed"
-                .to_owned());
+        if self.roster()?.member(&name).is_some() {
+            return Err(TAKEN.to_owned());
         }
         self.key()?;
         let code = noise::new_code().map_err(said)?;
@@ -244,46 +282,33 @@ impl Machines {
         Ok(MachinesAnswer::Done)
     }
 
-    /// Switches the machine reached as `name` on or off, ending, as it goes off, every link this daemon holds to it,
-    /// and tells of it whether or not that changed anything, so that whoever asked hears how it stands.
+    /// Switches the member `name` on or off, ending, as it goes off, every link this daemon holds to it, and tells of
+    /// it whether or not that changed anything, so that whoever asked hears how it stands.
     fn switch(&self, name: &str, on: bool) -> Result<(), String> {
-        let _writing = lock(&self.writing);
-        let mut reaches = files::read_reaches(&self.directory).map_err(said)?;
-        let Some(reach) = reaches.iter_mut().find(|reach| reach.name == name) else {
-            return Err(NOT_REACHED.to_owned());
-        };
-        let key = reach.key;
-        if reach.off == on {
-            reach.off = !on;
-            files::write_reaches(&self.directory, reaches).map_err(said)?;
-        }
+        let key = self.change(|roster| {
+            let (key, local) = roster.member_mut(name).ok_or(NOT_A_MEMBER)?;
+            local.off = !on;
+            Ok(key)
+        })?;
         if !on {
             self.cut_links(key);
         }
-        self.changed.send_replace(());
         Ok(())
     }
 
-    /// Turns the agent link to the machine reached as `name` on or off, and tells of it whether or not that changed
-    /// anything, so that whoever asked hears how it stands. A task delegated there before is left to go on.
+    /// Turns the agent link to the member `name` on or off, and tells of it whether or not that changed anything, so
+    /// that whoever asked hears how it stands. A task delegated there before is left to go on.
     fn set_agent_link(&self, name: &str, on: bool) -> Result<(), String> {
-        let _writing = lock(&self.writing);
-        let mut reaches = files::read_reaches(&self.directory).map_err(said)?;
-        let Some(reach) = reaches.iter_mut().find(|reach| reach.name == name) else {
-            return Err(NOT_REACHED.to_owned());
-        };
-        if reach.agent_link != on {
-            reach.agent_link = on;
-            files::write_reaches(&self.directory, reaches).map_err(said)?;
-        }
-        self.changed.send_replace(());
-        Ok(())
+        self.change(|roster| {
+            let (_, local) = roster.member_mut(name).ok_or(NOT_A_MEMBER)?;
+            local.agent_link = on;
+            Ok(())
+        })
     }
 
-    /// Whether this machine's agents may work on the machine reached as `name`, or `None` where none is reached so.
+    /// Whether this machine's agents may work on the member `name`, or `None` where no member is named so.
     pub(crate) fn agent_link(&self, name: &str) -> Result<Option<bool>, String> {
-        let reaches = files::read_reaches(&self.directory).map_err(said)?;
-        Ok(reaches.into_iter().find(|reach| reach.name == name).map(|reach| reach.agent_link))
+        Ok(self.roster()?.member(name).map(|(_, local)| local.agent_link))
     }
 
     async fn pair(&self, name: String, address: SocketAddr, code: &PairingCode) -> Result<MachinesAnswer, String> {
@@ -291,97 +316,54 @@ impl Machines {
         if address.port() == 0 {
             return Err("an address needs a port other than 0".to_owned());
         }
-        if files::read_reaches(&self.directory).map_err(said)?.iter().any(|reach| reach.name == name) {
-            return Err("this machine already reaches a machine by that name: forget that one first, with lithium \
-                        pair --forget --reaches"
-                .to_owned());
+        if self.roster()?.member(&name).is_some() {
+            return Err(TAKEN.to_owned());
         }
         let own = self.key()?;
         let target = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, &pre_shared_key(code)))
             .await
             .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
-        let _writing = lock(&self.writing);
-        let mut reaches = files::read_reaches(&self.directory).map_err(said)?;
-        if reaches.iter().any(|reach| reach.name == name) {
-            return Err("this machine came to reach another machine by that name as it paired".to_owned());
-        }
-        reaches.retain(|reach| reach.key != target);
-        reaches.push(Reach::new(name, address, target));
-        files::write_reaches(&self.directory, reaches).map_err(|error| {
-            format!("the other machine allows this one, and this machine could not keep it: {error}")
+        self.change(|roster| {
+            roster.join(target, Naming::Typed(name), Some(address)).map_err(|_| {
+                "the other machine keeps this one, and this machine came to have another machine by that name as it \
+                 paired"
+                    .to_owned()
+            })
         })?;
-        self.changed.send_replace(());
         Ok(MachinesAnswer::Done)
     }
 
-    /// Each machine of either list once, by its key: those reached, in their order, each with the name it is allowed
-    /// under if it is, and then those only allowed, each machine allowed with how its links to this one stand; and the
-    /// codes yet to be used.
+    /// The group as it stands: each member, with whether a link stands with it now, where the group dials this
+    /// machine, and the codes yet to be used.
     fn list(&self) -> Result<MachinesAnswer, String> {
-        let reaches = files::read_reaches(&self.directory).map_err(said)?;
-        let mut allowed = files::read_allowed(&self.directory).map_err(said)?;
-        let stands = |allowed: Allowed| self.stands(allowed);
-        let mut machines: Vec<Linked> = reaches
-            .into_iter()
-            .map(|reach| {
-                let also = allowed.iter().position(|allowed| allowed.key == reach.key).map(|at| allowed.remove(at));
-                let Reach { name, addresses, off, agent_link, .. } = reach;
-                let reached = Reached { name, addresses, off, agent_link };
-                Linked { reaches: Some(reached), allowed: also.map(stands) }
+        let roster = self.roster()?;
+        let members = roster
+            .members()
+            .map(|(entry, local)| Member {
+                name: local.name.clone(),
+                addresses: entry.addresses.clone(),
+                off: local.off,
+                agent_link: local.agent_link,
+                connected: self.standing(&entry.key),
+                last_connected: local.last_connected,
             })
             .collect();
-        machines.extend(allowed.into_iter().map(|allowed| Linked { reaches: None, allowed: Some(stands(allowed)) }));
-        Ok(MachinesAnswer::Machines { machines, codes: self.unused() })
+        let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
+        let here = own.and_then(|own| roster.of(&own)).filter(|kept| !kept.entry.removed);
+        let dialed_at = here.map_or_else(Vec::new, |kept| kept.entry.addresses.clone());
+        Ok(MachinesAnswer::Machines { members, dialed_at, codes: self.unused() })
     }
 
-    /// Forgets the machine kept as `name` in the list `side`, and, `both_ways`, the machine of the same key in the
-    /// other list too.
-    fn forget(&self, name: &str, side: Side, both_ways: bool) -> Result<MachinesAnswer, String> {
-        let Some(key) = self.key_of(side, name)? else {
-            return Err("this machine has no machine by that name in that list".to_owned());
-        };
-        self.forget_key(key, side == Side::Reaches || both_ways, side == Side::Allowed || both_ways).map_err(said)?;
+    /// Removes the member `name` from the group, and tells it so, once, where it can be dialed and is switched on.
+    fn forget(&self, name: &str) -> Result<MachinesAnswer, String> {
+        let (key, told_at) = self.change(|roster| {
+            let (entry, local) = roster.member(name).ok_or(NOT_A_MEMBER)?;
+            let (key, told_at) = (entry.key, if local.off { Vec::new() } else { entry.addresses.clone() });
+            roster.remove(key);
+            Ok((key, told_at))
+        })?;
+        self.tell_removed(key, told_at);
         Ok(MachinesAnswer::Done)
-    }
-
-    /// The key of the machine kept as `name` in the list `side`, if one is.
-    fn key_of(&self, side: Side, name: &str) -> Result<Option<PublicKey>, String> {
-        Ok(match side {
-            Side::Reaches => files::read_reaches(&self.directory)
-                .map_err(said)?
-                .into_iter()
-                .find(|reach| reach.name == name)
-                .map(|reach| reach.key),
-            Side::Allowed => files::read_allowed(&self.directory)
-                .map_err(said)?
-                .into_iter()
-                .find(|allowed| allowed.name == name)
-                .map(|allowed| allowed.key),
-        })
-    }
-
-    /// Forgets the machine whose key is `key` from the machines this one reaches, if `from_reaches`, and from those it
-    /// allows, if `from_allowed`, ending every link it holds to this one once it is no longer allowed.
-    fn forget_key(&self, key: PublicKey, from_reaches: bool, from_allowed: bool) -> io::Result<()> {
-        let _writing = lock(&self.writing);
-        let mut reaches = files::read_reaches(&self.directory)?;
-        let mut allowed = files::read_allowed(&self.directory)?;
-        let (reached, was_allowed) = (reaches.len(), allowed.len());
-        if from_reaches {
-            reaches.retain(|reach| reach.key != key);
-        }
-        if from_allowed {
-            allowed.retain(|allowed| allowed.key != key);
-        }
-        if reaches.len() < reached {
-            files::write_reaches(&self.directory, reaches)?;
-        }
-        if allowed.len() < was_allowed {
-            files::write_allowed(&self.directory, allowed)?;
-            self.end_links(key);
-        }
-        self.changed.send_replace(());
-        Ok(())
     }
 
     /// This machine's key, made the first time it is needed.
@@ -395,10 +377,60 @@ impl Machines {
         Ok(key)
     }
 
+    /// The roster as it is kept.
+    fn roster(&self) -> Result<Roster, String> {
+        files::read_group(&self.directory).map(Roster::new).map_err(said)
+    }
+
+    /// Changes the roster by `change`, the one way it changes: with this machine's own entry taking where it listens,
+    /// as [`reachable`] says, kept where anything changed, and the clients following the list told, every link to and
+    /// from a machine that is no longer a member ended, and, where an entry changed, an exchange asked for with each
+    /// member yet to be given the roster now present. Where `change` refuses, or the roster cannot be kept, nothing
+    /// changes.
+    fn rewrite<T>(&self, change: impl FnOnce(&mut Roster) -> Result<T, String>) -> Result<Rewritten<T>, String> {
+        let (rewritten, gone, revised) = {
+            let _writing = lock(&self.writing);
+            let before = self.roster()?;
+            let mut roster = before.clone();
+            let value = change(&mut roster)?;
+            self.take_where_listening(&mut roster)?;
+            let changed = roster != before;
+            if changed {
+                files::write_group(&self.directory, roster.kept()).map_err(said)?;
+            }
+            let revised = !roster.holds_exactly(&before.entries());
+            let present = if revised { self.exchanges.revise() } else { self.exchanges.present() };
+            let members = roster.member_keys();
+            let gone: Vec<PublicKey> = before.member_keys().into_iter().filter(|key| !members.contains(key)).collect();
+            (Rewritten { value, roster, present, changed }, gone, revised)
+        };
+        for key in gone {
+            self.cut_links(key);
+            self.end_links(key);
+        }
+        if rewritten.changed {
+            self.changed.send_replace(());
+        }
+        if revised {
+            self.exchange_with_all(false);
+        }
+        Ok(rewritten)
+    }
+
+    /// Changes the roster as [`Self::rewrite`] does, for a client's request, which tells the clients following the
+    /// list whether or not it changed anything, so that whoever asked hears how it stands.
+    fn change<T>(&self, change: impl FnOnce(&mut Roster) -> Result<T, String>) -> Result<T, String> {
+        let rewritten = self.rewrite(change)?;
+        if !rewritten.changed {
+            self.changed.send_replace(());
+        }
+        Ok(rewritten.value)
+    }
+
     /// Listens for other machines at `place`, as `first`, the first try at it, left it, until `stop` ends, trying again
     /// while it cannot be listened at, and answers each connection, handing `serve` the connection each link carries,
-    /// to serve as a client's. Every connection it accepted and has yet to hand on is ended, whatever stage its
-    /// handshake is at, before it returns.
+    /// to serve as a client's. Every connection it accepted and has yet to hand on is ended, whatever stage it is at,
+    /// before it returns.
     async fn listen(
         self: Arc<Self>,
         place: Listen,
@@ -443,10 +475,10 @@ impl Machines {
                         let (machines, serve) = (self.clone(), serve.clone());
                         accepted.spawn(async move {
                             // A connection that has not finished its handshake in time is dropped, which closes it.
-                            if let Ok(Ok(Some((channel, caller)))) =
-                                tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await
-                            {
-                                machines.serve_link(channel, caller, &serve);
+                            match tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await {
+                                Ok(Ok(Heard::Link(channel, caller))) => machines.serve_link(channel, caller, &serve),
+                                Ok(Ok(Heard::Group(grouped))) => machines.serve_group(grouped).await,
+                                _ => {}
                             }
                         });
                     }
@@ -461,15 +493,17 @@ impl Machines {
         }
     }
 
-    /// Hears a machine that pairs or links with this one: the link, and the key of the machine that holds it, once
-    /// its handshake ends.
-    async fn hear(&self, mut stream: TcpStream) -> io::Result<Option<(Channel, PublicKey)>> {
-        match stream.read_u8().await? {
-            PAIRING => self.paired(stream).await.map(|()| None),
-            TAILNET_PAIRING if self.pairs_over_tailnet() => self.paired_over_tailnet(stream).await.map(|()| None),
-            LINK => self.linked(stream).await,
-            _ => Ok(None),
-        }
+    /// Hears a machine that pairs with this one, links to it, or exchanges with it, until its handshake ends.
+    async fn hear(&self, mut stream: TcpStream) -> io::Result<Heard> {
+        Ok(match stream.read_u8().await? {
+            PAIRING => self.paired(stream).await.map(|()| Heard::Nothing)?,
+            TAILNET_PAIRING if self.pairs_over_tailnet() => {
+                self.paired_over_tailnet(stream).await.map(|()| Heard::Nothing)?
+            }
+            LINK => self.linked(stream).await?.map_or(Heard::Nothing, |(channel, caller)| Heard::Link(channel, caller)),
+            GROUP => self.grouped(stream).await?.map_or(Heard::Nothing, Heard::Group),
+            _ => Heard::Nothing,
+        })
     }
 
     /// Hears a machine that pairs with one of the codes made here, and grants it if it proves one. One that proves
@@ -506,9 +540,9 @@ impl Machines {
         Ok(None)
     }
 
-    /// Uses the code whose pre-shared key is `psk`, allowing `caller` under the name the code was made for, and says
-    /// whether it was allowed: not if the code was used meanwhile, the name taken by another machine, or the list
-    /// could not be written.
+    /// Uses the code whose pre-shared key is `psk`, making `caller` a member under the name the code was made for, or
+    /// that name numbered where a member has come to have it meanwhile, or by the name it has where it is a member
+    /// already, and says whether it is one: not if the code was used meanwhile, or the roster could not be kept.
     fn grant(&self, psk: &[u8; 32], caller: PublicKey) -> bool {
         let code = {
             let mut codes = lock(&self.codes);
@@ -519,18 +553,9 @@ impl Machines {
         if expires <= SystemTime::now() {
             return false;
         }
-        let _writing = lock(&self.writing);
-        let kept = files::read_allowed(&self.directory).and_then(|mut allowed| {
-            if allowed.iter().any(|allowed| allowed.name == name && allowed.key != caller) {
-                return Ok(false);
-            }
-            allowed.retain(|allowed| allowed.key != caller && allowed.name != name);
-            allowed.push(Allowed { name, key: caller, access: Access::FullControl, last_connected: None });
-            files::write_allowed(&self.directory, allowed).map(|()| true)
-        });
-        // The code is used whatever came of it.
-        self.changed.send_replace(());
-        kept.unwrap_or_else(|error| {
+        // The code is used whatever came of it, which the change tells.
+        let kept = self.change(|roster| roster.join(caller, Naming::Found(name), None).map_err(str::to_owned));
+        kept.map(|_| true).unwrap_or_else(|error| {
             eprintln!("lithiumd: cannot keep the pairing another machine made: {error}");
             false
         })
@@ -538,7 +563,7 @@ impl Machines {
 }
 
 /// Pairs with the daemon at `address`, as the machine whose key is `own`, proving `psk`, and returns the far
-/// machine's key once it has allowed this one.
+/// machine's key once it keeps this one as a member.
 async fn call(address: SocketAddr, own: &PrivateKey, psk: &[u8; 32]) -> Result<PublicKey, String> {
     let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
     let mut stream = TcpStream::connect(address).await.map_err(|error| format!("cannot reach {address}: {error}"))?;
@@ -563,8 +588,7 @@ async fn call(address: SocketAddr, own: &PrivateKey, psk: &[u8; 32]) -> Result<P
     match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.map_err(failed)?[..] {
         [GRANTED] => Ok(target),
         [REFUSED] => Err(format!(
-            "the daemon at {address} refused the pairing: it allows another machine by the name its code was made \
-             for, or could not keep the pairing"
+            "the daemon at {address} refused the pairing: it could not keep this machine as a member of its group"
         )),
         _ => Err(failed(io::Error::new(io::ErrorKind::InvalidData, "its answer is not a pairing's"))),
     }

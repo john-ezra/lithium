@@ -1,10 +1,10 @@
 //! Delegation to another machine, as T3 Code's remote delegation: the task's child is an ordinary thread of the daemon
-//! of a machine this one pairs with, started there through a link as the interface starts one, on that machine's own
+//! of another member of this machine's group, started there through a link as the interface starts one, on that machine's own
 //! agents, in its project of the parent's repository, given the task's text and what it runs on and nothing else. The
 //! parent keeps the task as it keeps any, naming the machine and the thread there, and this daemon follows that thread
 //! over a link until it settles, then ends the task with what it came to, so that the parent is woken as for a child of
 //! its own. A link that drops, or a daemon of either machine that restarts, is followed again, backing off from two
-//! seconds to five minutes; a machine that no longer reaches or allows this one, or a thread deleted there, fails the
+//! seconds to five minutes; a machine removed from the group, here or by any member, or a thread deleted there, fails the
 //! task. A machine being switched off has each task delegated there told to stop first, as [`tell_to_stop`] says.
 //!
 //! An agent works on another machine only where this machine's agent link to it is on, and [`reach`], the one way an
@@ -50,7 +50,7 @@ pub(crate) struct Far {
 }
 
 /// Why another machine's daemon gave no connection: for a while, as a machine asleep, or `lasting`, as one that
-/// this machine no longer reaches, that no longer allows it, or whose daemon speaks another protocol.
+/// removed from the group, or whose daemon speaks another protocol.
 pub(crate) struct Unreached {
     /// In words an agent may read, which name the machine and say nothing of where it is.
     pub reason: String,
@@ -64,9 +64,9 @@ impl Unreached {
     }
 }
 
-/// A connection, for an agent of this machine, to the daemon of the machine this one reaches as `machine`, once each
+/// A connection, for an agent of this machine, to the daemon of the member this one knows as `machine`, once each
 /// has said hello; refused where this machine's agent link to it is off.
-pub(crate) async fn reach(machines: &Machines, machine: &str) -> Result<Far, Unreached> {
+pub(crate) async fn reach(machines: &Arc<Machines>, machine: &str) -> Result<Far, Unreached> {
     match machines.agent_link(machine) {
         Ok(Some(false)) => return Err(Unreached { reason: not_linked(machine), lasting: true }),
         Ok(_) => {}
@@ -84,9 +84,9 @@ fn not_linked(machine: &str) -> String {
     )
 }
 
-/// A connection to the daemon of the machine this one reaches as `machine`, once each has said hello, whatever its
+/// A connection to the daemon of the member this one knows as `machine`, once each has said hello, whatever its
 /// agent link says.
-async fn connect(machines: &Machines, machine: &str) -> Result<Far, Unreached> {
+async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<Far, Unreached> {
     let unlinked = |none: NoLink| Unreached { reason: none.for_agent(), lasting: none.lasting() };
     let channel = machines.link(machine).await.map_err(unlinked)?;
     let (here, far) = tokio::io::duplex(BETWEEN);
@@ -180,7 +180,7 @@ async fn opened(mut far: Far, machine: &str, thread: ThreadId) -> Result<Option<
 }
 
 /// The thread `thread` of the machine `machine`, as its daemon has it now, for an agent to read.
-pub(crate) async fn read(machines: &Machines, machine: &str, thread: ThreadId) -> Result<Snapshot, Refusal> {
+pub(crate) async fn read(machines: &Arc<Machines>, machine: &str, thread: ThreadId) -> Result<Snapshot, Refusal> {
     let far = reach(machines, machine).await.map_err(Unreached::refusal)?;
     match opened(far, machine, thread).await {
         Ok(Some((_, snapshot))) => Ok(snapshot),
@@ -490,7 +490,7 @@ pub(crate) fn cancel(machines: Arc<Machines>, parent: Arc<Thread>, task: &Task, 
 }
 
 /// Stops the thread `thread` of `machine` as the user's stop does, once its daemon has taken the stop.
-async fn stop(machines: &Machines, machine: &str, thread: ThreadId) -> Result<(), String> {
+async fn stop(machines: &Arc<Machines>, machine: &str, thread: ThreadId) -> Result<(), String> {
     let mut far = connect(machines, machine).await.map_err(|unreached| unreached.reason)?;
     far.send(&ClientMessage::Stop { thread }).await.map_err(|error| error.to_string())?;
     // Answered after the stop, which the far daemon carries out as it reads it.

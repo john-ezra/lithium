@@ -881,15 +881,16 @@ pub enum DaemonMessage {
         request: u64,
         projects: Vec<ProjectRepository>,
     },
-    /// Each machine the daemon is linked with, as [`machines::MachinesAnswer::Machines`] lists them, for a connection
-    /// of this machine's own that follows the list: after the [`DaemonMessage::List`] that answers it, and again
-    /// whenever a link is made, forgotten, or switched, by whichever client, or by another machine pairing with this
-    /// one, whenever a machine allowed comes to hold a link to this one or to hold none, and whenever a code is made,
-    /// used, or revoked. A code that runs out is told of by nothing: `codes` says when each does. Where the daemon
-    /// listens is told in [`DaemonMessage::Reachability`] alone. A connection that came over a link from another
-    /// machine is sent none.
+    /// This machine's group, as [`machines::MachinesAnswer::Machines`] tells it, for a connection of this machine's own
+    /// that follows the list: after the [`DaemonMessage::List`] that answers it, and again whenever a member comes or
+    /// goes, or changes, by whichever client, by another machine pairing with this one, or by an exchange with another
+    /// member, whenever a link between a member and this machine comes to stand where none stood or ends the last that
+    /// did, and whenever a code is made, used, or revoked. A code that runs out is told of by nothing: `codes` says when
+    /// each does. Where the daemon listens is told in [`DaemonMessage::Reachability`] alone. A connection that came over
+    /// a link from another machine is sent none.
     Machines {
-        machines: Vec<machines::Linked>,
+        members: Vec<machines::Member>,
+        dialed_at: Vec<std::net::SocketAddr>,
         codes: Vec<machines::UnusedCode>,
     },
 }

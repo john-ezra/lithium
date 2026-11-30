@@ -7,7 +7,7 @@ mod client;
 mod repository;
 
 use client::{Client, HUNG, Run, SocketPath, temp_folder};
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, ReachableBy, Side};
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, ReachableBy};
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
     Attachment, ClientMessage, DaemonMessage, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, Project,
@@ -748,7 +748,7 @@ async fn a_paired_machines_address_is_in_nothing_an_agent_reads() {
     ] {
         read.push(bridge.ask("tools/call", call(name, arguments)).await.to_string());
     }
-    let forget = MachinesRequest::Forget { name: "Framework".to_owned(), side: Side::Allowed, both_ways: false };
+    let forget = MachinesRequest::Forget { name: "Framework".to_owned() };
     assert_eq!(Client::ask_machines(&far.0, &forget).await, MachinesAnswer::Done);
     Client::ask_machines(&far.0, &reached_by(ReachableBy::Code)).await;
     interrupt(&mut client, &mut thread).await;

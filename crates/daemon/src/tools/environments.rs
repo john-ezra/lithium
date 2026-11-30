@@ -1,5 +1,5 @@
-//! `environment_links`: the machines this one reaches whose agent link is on, which an agent can delegate a task to,
-//! and whether each answers now, as T3 Code's `t3_environment_links` lists its peer links alone.
+//! `environment_links`: the members of this machine's group whose agent link is on, which an agent can delegate a task
+//! to, and whether each answers now, as T3 Code's `t3_environment_links` lists its peer links alone.
 
 use super::Caller;
 use super::mcp::{Access, Calling, Failure, Tool};
@@ -20,17 +20,14 @@ pub(super) const TOOL: Tool = Tool {
 };
 
 /// What to do when the machine the user means is not listed.
-const NOT_LISTED: &str = "Not listed: not linked for agents here yet. The user pairs a machine with `lithium pair`, and \
-                          turns on Agents here work there in its view on the machines page.";
+const NOT_LISTED: &str = "Not listed: not linked for agents here yet. The user adds a machine to the group with `lithium \
+                          pair`, and turns on Agents here work there in its view on the machines page.";
 
 fn call(caller: Caller, _arguments: Map<String, Value>) -> Calling {
     Box::pin(async move {
         let machines = caller.daemon.machines.clone();
-        let reaches: Vec<_> = match machines.lists() {
-            Ok((machines, _)) => machines
-                .into_iter()
-                .filter_map(|machine| machine.reaches.filter(|reached| reached.agent_link))
-                .collect(),
+        let reaches: Vec<_> = match machines.members() {
+            Ok(members) => members.into_iter().filter(|member| member.agent_link).collect(),
             Err(reason) => return Err(Failure { code: "orchestration_error", message: reason }),
         };
         // Each asked at once, so that a machine away holds up no other.

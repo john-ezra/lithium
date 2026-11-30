@@ -1,7 +1,7 @@
 //! The Noise protocol as the link format uses it, through `snow`: a machine's keys, the pre-shared key a code gives,
-//! and frames.
+//! the handshakes, and frames.
 
-use lithium_protocol::machines::{CODE_LABEL, LINK, PROLOGUE, PairingCode, TAILNET_PAIRING};
+use lithium_protocol::machines::{CODE_LABEL, PROLOGUE, PairingCode, TAILNET_PAIRING};
 use snow::params::{DHChoice, HashChoice};
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 use std::fmt;
@@ -11,8 +11,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// The pairing handshake.
 const PAIRING_PATTERN: &str = "Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s";
 
-/// The link handshake.
-const LINK_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+/// The handshake of a link, and of a connection between members.
+const KNOWN_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 
 /// The handshake of a pairing over Tailscale.
 const TAILNET_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
@@ -31,7 +31,7 @@ impl fmt::Debug for PrivateKey {
 }
 
 /// A machine's X25519 public key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PublicKey(pub(super) [u8; 32]);
 
 impl PrivateKey {
@@ -92,11 +92,16 @@ pub(super) fn handshake(
     if initiator { builder.build_initiator() } else { builder.build_responder() }.map_err(failed)
 }
 
-/// A link handshake, as the machine whose key is `own`: the caller's, to the machine whose key is `target`, or, with
-/// none, the target's.
-pub(super) fn link_handshake(own: &PrivateKey, target: Option<&PublicKey>) -> io::Result<snow::HandshakeState> {
-    let prologue = prologue(LINK);
-    let builder = snow::Builder::new(LINK_PATTERN.parse().expect("the link pattern parses"))
+/// The handshake of a connection whose first byte is `first`, a link or one between members, in which each side
+/// proves the key the other holds of it, as the machine whose key is `own`: the caller's, to the machine whose key is
+/// `target`, or, with none, the target's.
+pub(super) fn known_handshake(
+    first: u8,
+    own: &PrivateKey,
+    target: Option<&PublicKey>,
+) -> io::Result<snow::HandshakeState> {
+    let prologue = prologue(first);
+    let builder = snow::Builder::new(KNOWN_PATTERN.parse().expect("the link pattern parses"))
         .local_private_key(&own.0)
         .and_then(|builder| builder.prologue(&prologue));
     match target {

@@ -12,31 +12,43 @@
 //! reads and [`MachinesRequest::SetReachability`] sets, and which every local client following the list hears of as it
 //! changes, with where the daemon listens, as [`crate::DaemonMessage::Reachability`].
 //!
-//! A link runs one way: one machine reaches another, which allows it to. Pairing by code links the machine that pairs,
-//! the caller, to the other, the target: the caller reaches the target, and not the reverse. Pairing over Tailscale
-//! links whichever [`Ways`] the client asks for: the caller to the target, the target back to the caller, or both, each
-//! its own link. Each side names the other itself, so no name travels between them.
+//! # The group
 //!
-//! A daemon keeps the machines it reaches and those it allows in two lists, and knows a machine in both, possibly by two
-//! names, for one by its key. So it tells its clients of each machine once, as a [`Linked`], with each way it is linked.
+//! The machines running Lithium that the user has brought together are one group, and every member reaches every
+//! other and allows every other to reach it: membership runs both ways, so nothing between two members has a direction
+//! but the agent link below. A machine comes into the group by pairing with any member, by code or over Tailscale,
+//! after which the two exchange what each knows of the group, so that each side's whole group learns of the other's and
+//! two groups joined are one. Every member then comes to reach and allow it with no pairing of its own, on the word of
+//! the member that added it. [`MachinesRequest::Forget`] removes a member from the group for every member, each of
+//! which ends every link to and from it as it hears; the machine removed, once told, keeps a group of itself alone.
+//! How the members settle on one group, the link format below says.
 //!
-//! A machine this one reaches is switched on until [`MachinesRequest::Switch`] switches it off, which the daemon keeps
-//! with the pairing: it stays kept, under its name, and the daemon links nothing to it, for an interface or for an
-//! agent, until it is switched on again, when it links as before with nothing paired anew. Switching it off first
-//! tells that machine to stop each task this daemon's agents delegated there that has yet to end, which is a request
-//! that machine carries out, and then ends every link this daemon holds to it, so that this daemon holds no link to it
-//! once it is off.
+//! Each daemon knows a member by its key, and names it itself: a name it gave a member it keeps for as long as that
+//! machine is a member, with no rename, and every request, and every record kept on this machine, names the member by
+//! it. A daemon that learns of a member from another takes the name that member's entry gives it, which is the name
+//! the daemon that wrote the entry knows it by, or, where it names another member so already, that name followed by a
+//! space and the lowest number from 2 up that names none. A name the user typed is refused where another member has
+//! it here.
 //!
-//! Reaching a machine lets this machine's interface show and run its threads. Whether this machine's agents may work
-//! there too is apart, the machine's agent link, one way, from this machine to that one, which the daemon keeps with
-//! the pairing and [`MachinesRequest::SetAgentLink`] turns on or off. A machine this one comes to reach starts with
-//! it off, so that no agent here works on a machine the user has not let it. Off, the daemon offers the machine to no
-//! agent of its own, and refuses each that names it, but follows a task delegated there before to its end. A machine
-//! switched off has no link made to it for anything, whatever its agent link says.
+//! What else this daemon holds of a member is its own and told to no other machine: whether it is switched off, its
+//! agent link, and when it last connected. A member is switched on until [`MachinesRequest::Switch`] switches it off:
+//! it stays a member, under its name, and this daemon links nothing to it, for an interface or for an agent, and dials
+//! it for nothing, until it is switched on again, when it links as before with nothing paired anew. Switching it off
+//! first tells that machine to stop each task this daemon's agents delegated there that has yet to end, which is a
+//! request that machine carries out, and then ends every link this daemon holds to it.
 //!
-//! Of a machine it allows, the daemon says whether it holds a link to this one now, and when it last
-//! came to, which it keeps with the pairing, on this machine alone. And it lists the codes it made that no machine has
-//! used, each by a number [`MachinesRequest::Revoke`] takes, so that a code not yet used can be taken back.
+//! Reaching a member lets this machine's interface show and run its threads. Whether this machine's agents may work
+//! there too is apart, the member's agent link, one way, from this machine to that one, which
+//! [`MachinesRequest::SetAgentLink`] turns on or off. A machine that comes to be a member starts with it off, so that no
+//! agent here works on a machine the user has not let it. Off, the daemon offers the member to no agent of its own, and
+//! refuses each that names it, but follows a task delegated there before to its end. A member switched off has no link
+//! made to it for anything, whatever its agent link says.
+//!
+//! Of each member the daemon says whether a link stands now between the two, either way, and when one last came to
+//! stand where none stood, which it keeps with the member, on this machine alone; and where the group dials it, if
+//! anywhere: a member the group knows no address of, as one that listens nowhere, cannot be dialed, though it can
+//! still dial the others. And it lists the codes it made that no machine has used, each by a number
+//! [`MachinesRequest::Revoke`] takes, so that a code not yet used can be taken back.
 //!
 //! # The pairing code
 //!
@@ -50,17 +62,19 @@
 //! # The link format
 //!
 //! What one daemon sends another over TCP. The caller's first byte gives the format's version, in its high four
-//! bits, and the kind of connection, in its low four: [`PAIRING`], [`TAILNET_PAIRING`], or [`LINK`]. The Noise prologue is the ASCII bytes
-//! of [`PROLOGUE`] followed by that byte, so that a handshake made for another version or kind fails. After the byte
-//! every message is a frame: a two-byte big-endian length, then that many bytes, one Noise message, of at most
-//! [`HANDSHAKE_FRAME`] bytes while the handshake lasts.
+//! bits, and the kind of connection, in its low four: [`PAIRING`], [`TAILNET_PAIRING`], [`LINK`], or [`GROUP`]. The
+//! Noise prologue is the ASCII bytes of [`PROLOGUE`] followed by that byte, so that a handshake made for another version
+//! or kind fails. After the byte every message is a frame: a two-byte big-endian length, then that many bytes, one
+//! Noise message, of at most [`HANDSHAKE_FRAME`] bytes while the handshake lasts. A daemon closes a connection of a
+//! kind it does not know having sent nothing.
 //!
 //! A pairing is `Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s`, with the pre-shared key the code gives and every handshake
 //! payload empty. A target that cannot read the caller's first message with a code it holds, as for a wrong, used,
 //! or expired code, closes the connection having sent nothing, and so does one whose handshake has not ended five
 //! seconds after it accepted the connection. A caller that finds the target's key is its own closes the connection
 //! before its last message. Once the handshake ends, the target sends one transport message, [`GRANTED`] once it
-//! keeps the caller's key, or [`REFUSED`], and closes the connection.
+//! keeps the caller as a member, or [`REFUSED`], and closes the connection. The caller then keeps the target as a
+//! member, at the address it dialed.
 //!
 //! A pairing over Tailscale is `Noise_XX_25519_ChaChaPoly_BLAKE2s`, every handshake payload empty, and proves nothing
 //! of itself: Tailscale on each machine is the proof. The caller dials an address its own Tailscale gives a device
@@ -68,30 +82,61 @@
 //! the first byte and nothing more, goes on only for a connection that came in at one of the addresses its own
 //! Tailscale gives it, and asks its Tailscale who is at the far end of that TCP connection, by its source address and
 //! port, and goes on only for such a device of its own user that holds that source address; for any other, or where
-//! its Tailscale cannot say, it closes the connection having sent nothing, and so does one whose handshake has not ended five seconds after it accepted the
-//! connection. A caller that finds the target's key is its own closes the connection before its last message, and a
-//! caller that is to allow the target allows it before that message, in memory alone and while the pairing lasts, so
-//! that the target, which may come to reach the caller as soon as it keeps it, is never refused, and keeps it only once
-//! the pairing ends granted. Once the handshake ends, the caller sends one transport message: [`ONE_WAY`], or [`BOTH_WAYS`] or [`ONLY_BACK`] followed by
-//! the port, two bytes big-endian and never 0, at which it listens at the address the connection comes from. The target
-//! keeps the caller's key among the machines it allows, but for [`ONLY_BACK`], and, for [`BOTH_WAYS`] and
-//! [`ONLY_BACK`], among those it reaches, at that address and port, under the name its own Tailscale gives the caller's
-//! device, or, in a list that keeps the caller already, by the name it has there, at the new address, and answers with
-//! one transport message, [`GRANTED`] once it keeps them, or [`REFUSED`] where another machine has that name in a list
-//! that does not keep the caller already, or the lists could not be written, and closes the connection. A target of
-//! machines version 2, which knows no [`ONLY_BACK`], closes the connection having answered nothing.
+//! its Tailscale cannot say, it closes the connection having sent nothing, and so does one whose handshake has not
+//! ended five seconds after it accepted the connection. A caller that finds the target's key is its own closes the
+//! connection before its last message. Once the handshake ends, the caller sends one transport message, [`JOIN`], or,
+//! of an earlier Lithium, one of [`JOIN_AT`]. The target keeps the caller as a member, under the name its own
+//! Tailscale gives the caller's device, or by the name it has already, with no address, or, for [`JOIN_AT`], at the
+//! address the connection comes from and the port that follows; and answers with one transport message, [`GRANTED`]
+//! once it keeps it, or [`REFUSED`] where it could not, and closes the connection. The caller then keeps the target as
+//! a member, at the address it dialed.
 //!
 //! A link is `Noise_IK_25519_ChaChaPoly_BLAKE2s`, every handshake payload empty: the caller knows the target's key
-//! from pairing, and sends its own in the first message, so that the target learns which of the machines it allows is
-//! calling, if any, before it answers. A target that cannot read the first message, or finds the caller's key not
-//! among those it allows, closes the connection having sent nothing, and so does one whose handshake has not ended
-//! five seconds after it accepted the connection. Once the handshake ends, each side's transport messages carry, in
-//! order, the bytes of the connection the link carries, at most [`LINK_PAYLOAD`] in one: the caller's are what its
-//! client wrote, beginning with the line after its [`MachinesRequest::Link`], and the target's what its daemon wrote,
-//! beginning with its `Hello`. A side that has sent nothing for [`QUIET_FOR`] sends a transport message carrying no
-//! bytes, and one that has heard nothing for [`SILENT_FOR`] takes the link as lost and closes it. A side whose
-//! connection ends closes the link once it has sent what came before the end, and a side whose link closes ends its
-//! connection once it has passed on what came before.
+//! from the group, and sends its own in the first message, so that the target learns which of its members is calling,
+//! if any, before it answers. A target that cannot read the first message, or finds the caller's key not among its
+//! members, closes the connection having sent nothing, and so does one whose handshake has not ended five seconds
+//! after it accepted the connection. Once the handshake ends, each side's transport messages carry, in order, the bytes
+//! of the connection the link carries, at most [`LINK_PAYLOAD`] in one: the caller's are what its client wrote,
+//! beginning with the line after its [`MachinesRequest::Link`], and the target's what its daemon wrote, beginning with
+//! its `Hello`. A side that has sent nothing for [`QUIET_FOR`] sends a transport message carrying no bytes, and one that
+//! has heard nothing for [`SILENT_FOR`] takes the link as lost and closes it. A side whose connection ends closes the
+//! link once it has sent what came before the end, and a side whose link closes ends its connection once it has
+//! passed on what came before.
+//!
+//! # Between members
+//!
+//! A connection between members, under [`GROUP`], is made as a link is, `Noise_IK_25519_ChaChaPoly_BLAKE2s` with every
+//! handshake payload empty, and goes on, as a link does, only for a caller that is a member of the target's group, or,
+//! here alone, one the target holds as removed. Once the handshake ends, the caller sends requests, each one transport
+//! message holding one JSON object, and the target answers each, in order, with one transport message holding one
+//! JSON object, until the caller closes the connection, which it does after its last answer. A side that waits
+//! [`ANSWERED_WITHIN`] for the other's next message closes the connection. A request whose `type` the target does not
+//! know it answers with `{"type":"unknown"}`, so that a request added later is refused by an earlier daemon with
+//! nothing changed.
+//!
+//! Each daemon keeps a roster of the group: an entry for each machine it has known as a member, itself among them, by
+//! key, which every member holds alike once they have exchanged. An entry is
+//! `{"key":"<64 hex digits>","name":"Mac mini","addresses":["192.0.2.7:7300"],"version":3}`, with `"removed":true` once
+//! the machine is removed: its key, the name the daemon that wrote the entry knows it by, the addresses it can be dialed
+//! at, none where it cannot, and a version. A daemon that changes an entry writes it with a version one above the one it
+//! holds for that key, which is above every version it has seen for it. Of two entries for one key the greater stands:
+//! the one of the higher version, and between two of one version, a removed one, then the one whose addresses are the
+//! greater, compared in order as lists, an empty list the least, then the one whose name is, by its bytes, so that every
+//! member settles on the same entry whatever order it heard them in. A removed machine's entry is kept, with no
+//! address, so that a member that had not heard brings nothing back, and a machine removed comes back only by an entry
+//! newer still, which pairing with it anew writes.
+//!
+//! A machine writes its own entry's addresses: those its daemon listens at for other machines, where it listens at
+//! particular addresses, and none while nobody can reach it; while it listens only at every address of the machine,
+//! where the group dials it is left as it stands. A member that pairs with a machine writes the address it dialed it
+//! at, which corrects the one the group holds.
+//!
+//! The one request yet is `{"type":"roster","members":[<entry>,...]}`, the caller's roster whole. The target takes the
+//! greater of each entry and its own, answers `{"type":"roster","members":[<entry>,...]}` with its roster as it then
+//! stands, and the caller takes the greater of each of those. A target that holds the caller as removed takes nothing
+//! from it, and answers with the caller's own entry alone, from which the caller learns that it was removed. A daemon
+//! that learns it was removed, either way, ends every link to and from the others and keeps a group of itself alone,
+//! with no entry, so that only a pairing makes it a member again.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -99,7 +144,7 @@ use std::net::{IpAddr, SocketAddr};
 
 /// The version of the machines protocol's messages. Any change a peer of the previous version would misread raises
 /// it.
-pub const MACHINES_VERSION: u32 = 6;
+pub const MACHINES_VERSION: u32 = 7;
 
 /// The line a client sends first to speak the machines protocol, and the line the daemon answers it with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,61 +174,55 @@ pub enum Opening {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesRequest {
-    /// Makes a pairing code, good once and for five minutes, for one machine, which this daemon will know as `name`
-    /// and allow to reach it. Answered with [`MachinesAnswer::Code`].
+    /// Makes a pairing code, good once and for five minutes, for one machine, which this daemon will make a member of
+    /// its group and know as `name`. Answered with [`MachinesAnswer::Code`], or with [`MachinesAnswer::Refused`] where a
+    /// member has that name.
     Allow { name: String },
-    /// Pairs with the machine at `address` with the code it made, and keeps it as `name`, to reach at that address.
-    /// Answered with [`MachinesAnswer::Done`] once both sides keep the pairing.
+    /// Pairs with the machine at `address` with the code it made, making it a member of this machine's group, known
+    /// as `name` and dialed at that address. Answered with [`MachinesAnswer::Done`] once both sides keep it.
     Pair { name: String, address: SocketAddr, code: PairingCode },
-    /// Each machine this one is linked with, and each code it made that is yet to be used. Answered with
-    /// [`MachinesAnswer::Machines`].
+    /// This machine's group, and each code it made that is yet to be used. Answered with [`MachinesAnswer::Machines`].
     List,
-    /// Forgets the machine `name` in the list `side`, and, `both_ways`, in the other list too, where the daemon finds it
-    /// by its key, ending every link a machine forgotten from the machines allowed holds to this one. Answered with
-    /// [`MachinesAnswer::Done`].
-    Forget { name: String, side: Side, both_ways: bool },
-    /// Links this connection to the daemon of the machine `name`, which this one reaches. Answered with
-    /// [`MachinesAnswer::Done`] once linked, after which the connection carries, both ways and unchanged, what the
-    /// far daemon's connection does, which begins, as every connection does, with that daemon's `Hello`; or with
-    /// [`MachinesAnswer::Unreachable`] or [`MachinesAnswer::Refused`].
+    /// Removes the member `name` from the group, for every member: this daemon ends every link to and from it, tells
+    /// the other members, and tells the machine itself, where it can be dialed and is switched on. Answered with
+    /// [`MachinesAnswer::Done`] once this daemon has let go of it.
+    Forget { name: String },
+    /// Links this connection to the daemon of the member `name`. Answered with [`MachinesAnswer::Done`] once linked,
+    /// after which the connection carries, both ways and unchanged, what the far daemon's connection does, which
+    /// begins, as every connection does, with that daemon's `Hello`; or with [`MachinesAnswer::Unreachable`] or
+    /// [`MachinesAnswer::Refused`].
     Link { name: String },
     /// The devices on the tailnet signed in as the same Tailscale user as this machine, as this machine's Tailscale
     /// lists them, contacting none of them. Answered with [`MachinesAnswer::Tailnet`], or with
     /// [`MachinesAnswer::Refused`] where Tailscale cannot be asked, as where it is not installed, not running, or
     /// signed out.
     Tailnet,
+    /// What the machines page asks as it opens and as it is refreshed: the devices, as [`MachinesRequest::Tailnet`]
+    /// asks, and, begun at once and answered by nothing, an exchange of rosters with every member that can be dialed
+    /// and is switched on, one attempt each, whatever it changes told as every change is.
+    Refresh,
     /// Pairs over Tailscale with no code with `device`, one of the devices [`MachinesRequest::Tailnet`] lists, by the
     /// name Tailscale gives it or by one of its addresses, dialing it at `port`, or at [`SHARED_PORT`] if `None`, and
-    /// links the `ways` asked. This daemon keeps it as `name`, or as Tailscale names it if `None`, to reach if this
-    /// machine is to reach it, and to allow if it is to reach this one, as the device's daemon keeps this machine by the
-    /// name its own Tailscale gives it; each keeps a machine it keeps already by the name it has, at the new address.
-    /// `known`, where given, is the machine this daemon keeps already to which the pairing adds the ways asked: it goes
-    /// on only where the device answers with that machine's key, and otherwise keeps nothing, and asks the device
-    /// nothing. Answered with [`MachinesAnswer::Paired`] once both sides keep the pairing.
-    PairTailnet {
-        device: String,
-        name: Option<String>,
-        port: Option<u16>,
-        ways: Ways,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        known: Option<Entry>,
-    },
+    /// makes it a member of this machine's group, known as `name`, or as Tailscale names it if `None`, as the device's
+    /// daemon keeps this machine by the name its own Tailscale gives it. Each keeps a member it keeps already by the name
+    /// it has, at the new address. Answered with [`MachinesAnswer::Paired`] once both sides keep it.
+    PairTailnet { device: String, name: Option<String>, port: Option<u16> },
     /// How this machine can be reached. Answered with [`MachinesAnswer::Reachability`].
     Reachability,
     /// Sets how this machine can be reached to `by`, from now on and on every later start of the daemon, starting or
     /// stopping its listening at once. Answered with [`MachinesAnswer::Reachability`] once it is in force, or with
     /// [`MachinesAnswer::Refused`], changing nothing, where it cannot be kept or the daemon has nowhere to listen.
     SetReachability { by: ReachableBy },
-    /// Switches the machine `name`, which this one reaches, on or off, from now on and on every later start of the
-    /// daemon. Off, it stays kept, the machine is told to stop each task delegated there from this machine that has
-    /// yet to end, each of which ends here as cancelled, every link this daemon holds to it ends, and a
-    /// [`MachinesRequest::Link`] to it is refused. Answered with [`MachinesAnswer::Switched`], within seconds, whether
-    /// or not the machine answers.
+    /// Switches the member `name` on or off, here alone, from now on and on every later start of the daemon. Off, it
+    /// stays a member, the machine is told to stop each task delegated there from this machine that has yet to end,
+    /// each of which ends here as cancelled, every link this daemon holds to it ends, and a [`MachinesRequest::Link`]
+    /// to it is refused. Answered with [`MachinesAnswer::Switched`], within seconds, whether or not the machine
+    /// answers.
     Switch { name: String, on: bool },
-    /// Turns the agent link to the machine `name`, which this one reaches, on or off, from now on and on every later
-    /// start of the daemon. Off, this machine's agents are not offered it, and a delegation, a read of a thread there,
-    /// or a question of what runs there, from any of them, is refused; a task already delegated there goes on and is
-    /// followed to its end. Answered with [`MachinesAnswer::Done`].
+    /// Turns the agent link to the member `name` on or off, from now on and on every later start of the daemon. Off,
+    /// this machine's agents are not offered it, and a delegation, a read of a thread there, or a question of what
+    /// runs there, from any of them, is refused; a task already delegated there goes on and is followed to its end.
+    /// Answered with [`MachinesAnswer::Done`].
     SetAgentLink { name: String, on: bool },
     /// Revokes the code numbered `code`, which no machine can pair with from then on. Answered with
     /// [`MachinesAnswer::Done`], or with [`MachinesAnswer::Refused`] where the daemon holds no such code, as one used,
@@ -210,22 +249,22 @@ pub enum MachinesAnswer {
         told: u32,
         not_told: u32,
     },
-    /// Each machine this one is linked with, the machines it reaches first, in the order it keeps them, and then
-    /// those that only reach it, and each code it made that is good still and yet to be used, in the order they were
-    /// made. Where the daemon listens is [`MachinesAnswer::Reachability`]'s to say.
+    /// This machine's group: each other member, in the order this daemon came to know them, the addresses at which
+    /// the group dials this machine, none where it cannot or this machine is a group of itself alone, and each code it
+    /// made that is good still and yet to be used, in the order they were made. Where the daemon listens is
+    /// [`MachinesAnswer::Reachability`]'s to say.
     Machines {
-        machines: Vec<Linked>,
+        members: Vec<Member>,
+        dialed_at: Vec<SocketAddr>,
         codes: Vec<UnusedCode>,
     },
-    /// The devices a [`MachinesRequest::Tailnet`] asked for, in the order of their names, and this machine's own
-    /// addresses on the tailnet, as its Tailscale gives them, which [`reached_back_at`] crosses with where the daemon
-    /// listens.
+    /// The devices a [`MachinesRequest::Tailnet`] or a [`MachinesRequest::Refresh`] asked for, in the order of their
+    /// names.
     Tailnet {
         devices: Vec<TailnetDevice>,
-        own: Vec<IpAddr>,
     },
     /// The pairing a [`MachinesRequest::PairTailnet`] made: the name this daemon keeps the device by, and the address
-    /// it dialed it at, at which it reaches it if it does.
+    /// it dialed it at.
     Paired {
         name: String,
         address: SocketAddr,
@@ -247,64 +286,45 @@ pub enum MachinesAnswer {
     },
 }
 
-/// One of the two lists of machines a daemon keeps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Side {
-    /// The machines this one reaches.
-    Reaches,
-    /// The machines allowed to reach this one.
-    Allowed,
-}
-
 /// Which other machines can reach this one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReachableBy {
-    /// None: the daemon listens nowhere, and a link another machine held to it ends.
+    /// None: the daemon listens nowhere, a link another machine held to it ends, and the group cannot dial it.
     Nobody,
-    /// A machine that pairs with a code, and one this machine allows, which links to it. A pairing over Tailscale with
+    /// A machine that pairs with a code, and the members of its group, which link to it. A pairing over Tailscale with
     /// no code is closed, having been sent nothing.
     Code,
     /// As [`ReachableBy::Code`], and also a device of this machine's own Tailscale user, which pairs with no code.
     Tailscale,
 }
 
-/// A machine as one of the two lists keeps it: the list, and the name it has there, which no other machine has there.
+/// A member of this machine's group, as this daemon holds it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Entry {
-    pub side: Side,
+pub struct Member {
+    /// The name this daemon knows it by, which no other member has here.
     pub name: String,
-}
-
-/// A machine this one reaches, and where.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Reached {
-    pub name: String,
+    /// The addresses the group dials it at, none where it cannot be dialed.
     pub addresses: Vec<SocketAddr>,
-    /// Whether it is switched off: kept, and linked to by nothing of this machine's until it is switched on again.
+    /// Whether it is switched off here: a member still, and linked to by nothing of this machine's until it is
+    /// switched on again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
-    /// Whether this machine's agents may work there, its agent link. A daemon that says nothing of it lets every
-    /// agent of its own work on every machine it reaches, as one did before agent links were kept.
-    #[serde(default = "agents_may")]
+    /// Whether this machine's agents may work there, its agent link.
     pub agent_link: bool,
-}
-
-fn agents_may() -> bool {
-    true
-}
-
-/// A machine allowed to reach this one, and how its links to this one stand.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Allowed {
-    pub name: String,
-    /// Whether it holds a link to this one now.
+    /// Whether a link stands now between it and this machine, either way.
     pub connected: bool,
-    /// When it last came to hold a link to this one where it held none, in seconds since the Unix epoch, if it ever
-    /// has since it was paired, as the daemon keeps with the pairing.
+    /// When a link last came to stand between the two where none stood, in seconds since the Unix epoch, if one has
+    /// since it came to be a member here, as the daemon keeps with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_connected: Option<u64>,
+}
+
+impl Member {
+    /// Whether the group knows anywhere to dial it.
+    pub fn can_be_dialed(&self) -> bool {
+        !self.addresses.is_empty()
+    }
 }
 
 /// A code the daemon made for one machine to pair with this one, which none has used yet.
@@ -318,59 +338,6 @@ pub struct UnusedCode {
     pub expires: u64,
 }
 
-/// A machine this one is linked with, which the daemon knows for one by its key, and each way it is linked: never
-/// neither.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Linked {
-    /// The name this machine reaches it by, and where, if this machine reaches it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reaches: Option<Reached>,
-    /// The name this machine allows it to reach this one under, and how its links stand, if it may.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed: Option<Allowed>,
-}
-
-impl Linked {
-    /// The name it is shown by: the one it is reached by, or else the one it is allowed under.
-    pub fn name(&self) -> &str {
-        self.reaches.as_ref().map(|reached| reached.name.as_str()).or(self.allowed_as()).unwrap_or_default()
-    }
-
-    /// The name it is allowed to reach this machine under, if it may.
-    pub fn allowed_as(&self) -> Option<&str> {
-        self.allowed.as_ref().map(|allowed| allowed.name.as_str())
-    }
-
-    /// Whether this machine reaches it and it is switched off.
-    pub fn is_off(&self) -> bool {
-        self.reaches.as_ref().is_some_and(|reached| reached.off)
-    }
-}
-
-/// Which ways a pairing over Tailscale links two machines: the caller is the machine that pairs, the target the other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Ways {
-    /// The caller reaches the target.
-    There,
-    /// The target reaches the caller.
-    Back,
-    /// Both.
-    Both,
-}
-
-impl Ways {
-    /// Whether the caller comes to reach the target.
-    pub fn there(self) -> bool {
-        matches!(self, Self::There | Self::Both)
-    }
-
-    /// Whether the target comes to reach the caller.
-    pub fn back(self) -> bool {
-        matches!(self, Self::Back | Self::Both)
-    }
-}
-
 /// A device on the tailnet signed in as the same Tailscale user as this machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailnetDevice {
@@ -380,8 +347,8 @@ pub struct TailnetDevice {
     pub addresses: Vec<IpAddr>,
     /// Whether Tailscale says it is online.
     pub online: bool,
-    /// The name of the machine this one reaches at one of those addresses, if it reaches one.
-    pub reached: Option<String>,
+    /// The name of the member the group dials at one of those addresses, if there is one.
+    pub member: Option<String>,
 }
 
 /// Why `name` cannot name a machine, if it cannot: it must hold at least one character and at most 64, none of them
@@ -415,26 +382,20 @@ pub const LINK: u8 = 0x12;
 /// The first byte of a pairing over Tailscale: format version 1, kind 3.
 pub const TAILNET_PAIRING: u8 = 0x13;
 
-/// What a caller pairing over Tailscale sends for a pairing one way.
-pub const ONE_WAY: u8 = 0;
+/// The first byte of a connection between two members of a group: format version 1, kind 4.
+pub const GROUP: u8 = 0x14;
 
-/// What a caller pairing over Tailscale sends, before its port, for a pairing both ways.
-pub const BOTH_WAYS: u8 = 1;
+/// What a caller pairing over Tailscale sends once the handshake ends: that the two are to be one group.
+pub const JOIN: u8 = 0;
 
-/// What a caller pairing over Tailscale sends, before its port, for a pairing that links only the target to it.
-pub const ONLY_BACK: u8 = 2;
+/// What a caller pairing over Tailscale of an earlier Lithium may send in place of [`JOIN`], each followed by the port
+/// at which it listens at the address the connection comes from: once to be reached both ways, and once to be reached
+/// alone, as it asked then. A target takes either as [`JOIN`] with that address.
+pub const JOIN_AT: [u8; 2] = [1, 2];
 
 /// The port at which every install listens at its Tailscale address unless told another, and which pairing over
 /// Tailscale dials unless given another.
 pub const SHARED_PORT: u16 = 7300;
-
-/// The port at which a daemon listening at `listening` listens at its IPv4 address among `own`, its addresses on the
-/// tailnet, or at every address: where another machine, which a pairing over Tailscale dials over IPv4, reaches it back
-/// at the address it was dialed from. `None` where it listens at neither, so that it cannot be linked back to.
-pub fn reached_back_at(own: &[IpAddr], listening: &[SocketAddr]) -> Option<u16> {
-    let reached = |ip: IpAddr| ip.is_unspecified() || ip.is_ipv4() && own.contains(&ip);
-    listening.iter().find(|bound| reached(bound.ip())).map(SocketAddr::port)
-}
 
 /// The most bytes of the connection one transport message of a link carries, which with its tag fills the largest
 /// frame.
@@ -445,6 +406,9 @@ pub const QUIET_FOR: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How long a side of a link waits to hear anything before it takes the link as lost.
 pub const SILENT_FOR: std::time::Duration = std::time::Duration::from_secs(75);
+
+/// How long a side of a connection between members waits for the other's next message.
+pub const ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The most bytes a handshake frame may hold, on both ends.
 pub const HANDSHAKE_FRAME: usize = 256;

@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::Store;
 use crate::store::tests::TestDirectory;
-use lithium_protocol::machines::{self, ReachableBy};
+use lithium_protocol::machines::{Member, ReachableBy};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tokio::io::AsyncReadExt;
@@ -55,7 +55,7 @@ impl Daemon {
         self.ask(MachinesRequest::Pair { name: name.to_owned(), address, code: code.clone() }).await
     }
 
-    async fn list(&self) -> Vec<Linked> {
+    async fn list(&self) -> Vec<Member> {
         listed(self.ask(MachinesRequest::List).await)
     }
 }
@@ -68,37 +68,25 @@ impl Drop for Daemon {
     }
 }
 
-async fn said_of(machines: &Machines, request: MachinesRequest) -> MachinesAnswer {
+async fn said_of(machines: &Arc<Machines>, request: MachinesRequest) -> MachinesAnswer {
     match machines.answer(request, async |_: &str| (0, 0)).await {
         Answered::Said(answer) => answer,
         Answered::Linked(_) => panic!("linked where an answer was due"),
     }
 }
 
-/// The machines `answer` lists, each allowed as one that has held no link, so that a list is told from another by
-/// what is linked alone.
-fn listed(answer: MachinesAnswer) -> Vec<Linked> {
+/// The members `answer` lists.
+fn listed(answer: MachinesAnswer) -> Vec<Member> {
     match answer {
-        MachinesAnswer::Machines { machines, .. } => {
-            let unlinked = |allowed: machines::Allowed| only_allowed(&allowed.name);
-            machines.into_iter().map(|linked| Linked { allowed: linked.allowed.map(unlinked), ..linked }).collect()
-        }
+        MachinesAnswer::Machines { members, .. } => members,
         other => panic!("no list: {other:?}"),
     }
 }
 
-/// A machine allowed as `name` that has held no link to this one.
-fn only_allowed(name: &str) -> machines::Allowed {
-    machines::Allowed { name: name.to_owned(), connected: false, last_connected: None }
-}
-
-/// Machines this one reaches, at one address each, and machines that only reach it.
-fn machines(reaches: &[(&str, SocketAddr)], allowed: &[&str]) -> Vec<Linked> {
-    let reached = reaches.iter().map(|(name, address)| Linked {
-        reaches: Some(Reached { name: (*name).to_owned(), addresses: vec![*address], off: false, agent_link: false }),
-        allowed: None,
-    });
-    reached.chain(allowed.iter().map(|name| Linked { reaches: None, allowed: Some(only_allowed(name)) })).collect()
+/// A member named `name`, dialed at `addresses`, switched on, with no agent link, never connected.
+fn member(name: &str, addresses: &[SocketAddr]) -> Member {
+    let addresses = addresses.to_vec();
+    Member { name: name.to_owned(), addresses, off: false, agent_link: false, connected: false, last_connected: None }
 }
 
 /// A target that made a code for "Framework", listening, and a caller that paired with it as "Mac mini".
@@ -111,30 +99,49 @@ async fn paired() -> (Daemon, Daemon, SocketAddr) {
 }
 
 #[tokio::test]
-async fn a_code_pairs_two_daemons_and_each_lists_the_other_as_kept() {
+async fn a_code_makes_two_daemons_one_group_and_each_lists_the_other_as_kept() {
     let (target, caller, address) = paired().await;
 
-    assert_eq!(target.list().await, machines(&[], &["Framework"]));
-    assert_eq!(caller.list().await, machines(&[("Mac mini", address)], &[]));
-    let again = |daemon: &Daemon| Machines::new(daemon.machines.directory.clone());
-    assert_eq!(listed(said_of(&again(&target), MachinesRequest::List).await), machines(&[], &["Framework"]));
-    assert_eq!(listed(said_of(&again(&caller), MachinesRequest::List).await), machines(&[("Mac mini", address)], &[]));
+    assert_eq!(target.list().await, [member("Framework", &[])]);
+    assert_eq!(caller.list().await, [member("Mac mini", &[address])]);
+    let again = |daemon: &Daemon| Arc::new(Machines::new(daemon.machines.directory.clone()));
+    assert_eq!(listed(said_of(&again(&target), MachinesRequest::List).await), [member("Framework", &[])]);
+    assert_eq!(listed(said_of(&again(&caller), MachinesRequest::List).await), [member("Mac mini", &[address])]);
 }
 
-/// A machine reached before agent links were kept keeps what agents here could do there: its entry, written with no
-/// agent link, reads as on.
+/// The two lists an earlier Lithium kept become the roster with nothing done by the user: every machine in either a
+/// member, under the name this daemon had for it, the one it was reached by where it had both, with its switch, its
+/// agent link, read as on where the list predates it, and when it last connected kept, and a machine only allowed a
+/// member that cannot be dialed. The lists are left as they were.
 #[tokio::test]
-async fn a_machine_reached_before_agent_links_were_kept_reads_as_linked_for_agents() {
+async fn the_lists_of_an_earlier_lithium_become_the_group_with_names_switches_and_agent_links_kept() {
     let daemon = Daemon::new();
-    let key = "07".repeat(32);
-    let before = format!(
-        r#"{{"format":"lithium-reaches","version":1,"machines":[{{"name":"Mac mini","addresses":["192.0.2.7:7300"],"key":"{key}"}}]}}"#
+    let directory = &daemon.machines.directory;
+    let (mini, desk, laptop) = ("07".repeat(32), "08".repeat(32), "09".repeat(32));
+    let reaches = format!(
+        r#"{{"format":"lithium-reaches","version":1,"machines":[{{"name":"Mac mini","addresses":["192.0.2.7:7300"],"key":"{mini}","off":true,"agent_link":false}},{{"name":"hs420","addresses":["192.0.2.8:7300"],"key":"{desk}"}}]}}"#
     );
-    std::fs::write(daemon.machines.directory.join(files::REACHES), before).unwrap();
+    let allowed = format!(
+        r#"{{"format":"lithium-allowed","version":1,"machines":[{{"name":"Desk","key":"{desk}","access":"full_control","last_connected":1764540000}},{{"name":"Framework","key":"{laptop}","access":"full_control"}}]}}"#
+    );
+    std::fs::write(directory.join(files::REACHES), &reaches).unwrap();
+    std::fs::write(directory.join(files::ALLOWED), &allowed).unwrap();
 
-    let agent_links: Vec<bool> =
-        daemon.list().await.into_iter().map(|linked| linked.reaches.unwrap().agent_link).collect();
-    assert_eq!(agent_links, [true]);
+    let members = daemon.list().await;
+    assert_eq!(
+        said_of(&daemon.machines, MachinesRequest::SetAgentLink { name: "hs420".to_owned(), on: false }).await,
+        MachinesAnswer::Done
+    );
+    let kept = daemon.list().await;
+
+    let at = |address: &str| address.parse::<SocketAddr>().unwrap();
+    let mini = Member { off: true, ..member("Mac mini", &[at("192.0.2.7:7300")]) };
+    let desk =
+        Member { agent_link: true, last_connected: Some(1_764_540_000), ..member("hs420", &[at("192.0.2.8:7300")]) };
+    assert_eq!(members, [mini.clone(), desk.clone(), member("Framework", &[])]);
+    assert_eq!(kept, [mini, Member { agent_link: false, ..desk }, member("Framework", &[])]);
+    let read = |name| std::fs::read_to_string(directory.join(name)).unwrap();
+    assert_eq!((read(files::REACHES), read(files::ALLOWED)), (reaches, allowed));
 }
 
 #[tokio::test]
@@ -158,22 +165,22 @@ async fn a_wrong_a_used_and_an_expired_code_each_pair_nothing() {
     for refusal in refusals {
         assert!(matches!(refusal, MachinesAnswer::Refused { .. }), "{refusal:?}");
     }
-    assert_eq!(other.list().await, machines(&[("Framework", address)], &[]));
-    assert_eq!(target.list().await, machines(&[], &["Framework", "Desktop"]));
-    assert_eq!(expiring.list().await, machines(&[], &[]));
+    assert_eq!(other.list().await, [member("Framework", &[address])]);
+    assert_eq!(target.list().await, [member("Framework", &[]), member("Desktop", &[])]);
+    assert_eq!(expiring.list().await, []);
 }
 
 #[tokio::test]
-async fn forgetting_a_machine_takes_it_off_its_list() {
+async fn removing_a_machine_takes_it_out_of_the_group() {
     let (target, caller, _) = paired().await;
-    let forget = |name: &str, side| MachinesRequest::Forget { name: name.to_owned(), side, both_ways: false };
+    let forget = |name: &str| MachinesRequest::Forget { name: name.to_owned() };
 
-    assert_eq!(caller.ask(forget("Mac mini", Side::Reaches)).await, MachinesAnswer::Done);
-    assert_eq!(target.ask(forget("Framework", Side::Allowed)).await, MachinesAnswer::Done);
+    assert_eq!(caller.ask(forget("Mac mini")).await, MachinesAnswer::Done);
+    assert_eq!(target.ask(forget("Framework")).await, MachinesAnswer::Done);
 
-    assert_eq!(caller.list().await, machines(&[], &[]));
-    assert_eq!(target.list().await, machines(&[], &[]));
-    assert!(matches!(target.ask(forget("Framework", Side::Allowed)).await, MachinesAnswer::Refused { .. }));
+    assert_eq!(caller.list().await, []);
+    assert_eq!(target.list().await, []);
+    assert!(matches!(target.ask(forget("Framework")).await, MachinesAnswer::Refused { .. }));
 }
 
 #[tokio::test]
@@ -181,10 +188,10 @@ async fn the_machines_files_are_the_users_alone() {
     let (target, caller, _) = paired().await;
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
 
-    for (daemon, list) in [(&target, files::ALLOWED), (&caller, files::REACHES)] {
+    for daemon in [&target, &caller] {
         let directory = daemon.directory.state().join("machines");
         assert_eq!(mode(&directory), 0o700);
-        assert_eq!((mode(&directory.join(files::KEY)), mode(&directory.join(list))), (0o600, 0o600));
+        assert_eq!((mode(&directory.join(files::KEY)), mode(&directory.join(files::GROUP))), (0o600, 0o600));
     }
 }
 
@@ -218,5 +225,5 @@ async fn set_to_be_reached_by_nobody_a_machine_ends_every_connection_it_accepted
     }
     let _ = write_handshake(&mut pairing, &mut handshake).await;
     assert!(read_frame(&mut pairing, HANDSHAKE_FRAME).await.is_err());
-    assert_eq!(target.list().await, machines(&[], &[]));
+    assert_eq!(target.list().await, []);
 }

@@ -1,13 +1,11 @@
-//! Two daemons, each a process of its own, pairing over loopback through their own sockets, as `lithium pair` asks,
-//! and a client of one reaching the other's threads over a link, as `lithium --on` does. Pairing over Tailscale asks a
+//! Daemons, each a process of its own, pairing over loopback through their own sockets, as `lithium pair` asks, into
+//! one group, and a client of one reaching another's threads over a link, as `lithium --on` does. Pairing over Tailscale asks a
 //! stand-in for `tailscale` on each daemon's `PATH`, which answers for loopback as the test writes.
 
 mod client;
 
 use client::{Client, SocketPath, temp_folder};
-use lithium_protocol::machines::{
-    Allowed, Linked, MachinesAnswer, MachinesHello, MachinesRequest, PairingCode, ReachableBy, Reached, Side, Ways,
-};
+use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, ReachableBy};
 use lithium_protocol::{ItemKind, Writer, decode, encode};
 use lithiumd::REPLY;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -74,16 +72,23 @@ impl<'a> Daemon<'a> {
         decode(&lines.next().unwrap().unwrap()).unwrap()
     }
 
-    /// Each machine the daemon is linked with, as `lithium pair --list` asks, each allowed as one that has held no
-    /// link, so that a list is told from another by what is linked alone.
-    fn linked(&self) -> Vec<Linked> {
+    /// Each member of the daemon's group but its own machine, as `lithium pair --list` asks.
+    fn listed(&self) -> Vec<Member> {
         match self.ask(&MachinesRequest::List) {
-            MachinesAnswer::Machines { machines, .. } => {
-                let unlinked = |allowed: Allowed| only_allowed(&allowed.name);
-                machines.into_iter().map(|linked| Linked { allowed: linked.allowed.map(unlinked), ..linked }).collect()
-            }
+            MachinesAnswer::Machines { members, .. } => members,
             other => panic!("no list: {other:?}"),
         }
+    }
+
+    /// The members [`Self::listed`] says, each as one that has held no link, so that a list is told from another by
+    /// what is kept alone.
+    fn members(&self) -> Vec<Member> {
+        self.listed().into_iter().map(|listed| member(&listed.name, &listed.addresses)).collect()
+    }
+
+    /// The member the daemon knows as `name`, as it is listed.
+    fn member(&self, name: &str) -> Member {
+        self.listed().into_iter().find(|listed| listed.name == name).unwrap()
     }
 
     /// Stops the daemon as a signal does, and returns what it wrote to its log.
@@ -140,8 +145,8 @@ fn neither_daemon_logs_a_code_or_a_key_as_they_pair() {
     };
     assert!(matches!(pair("Elsewhere", &wrong), MachinesAnswer::Refused { .. }));
     assert_eq!(pair("Mac mini", &code), MachinesAnswer::Done);
-    assert_eq!(caller.linked(), [reaching("Mac mini", address, None)]);
-    assert_eq!(target.linked(), [reached_by("Framework")]);
+    assert_eq!(caller.members(), [member("Mac mini", &[address])]);
+    assert_eq!(target.members(), [member("Framework", &[])]);
     let logs = [target.stop(), caller.stop()].join("\n");
 
     let plain = String::from_utf8(encode(&code)).unwrap().trim().trim_matches('"').to_owned();
@@ -152,23 +157,25 @@ fn neither_daemon_logs_a_code_or_a_key_as_they_pair() {
     }
 }
 
-/// A machine this one reaches as `name` at `address`, allowed under `allowed`, if it reaches this one too.
-fn reaching(name: &str, address: SocketAddr, allowed: Option<&str>) -> Linked {
-    let reaches = Some(Reached { name: name.to_owned(), addresses: vec![address], off: false, agent_link: false });
-    Linked { reaches, allowed: allowed.map(only_allowed) }
+/// A member known as `name`, dialed at `addresses`, switched on, with no agent link, that has held no link with this
+/// machine.
+fn member(name: &str, addresses: &[SocketAddr]) -> Member {
+    let addresses = addresses.to_vec();
+    Member { name: name.to_owned(), addresses, off: false, agent_link: false, connected: false, last_connected: None }
 }
 
-/// A machine that reaches this one, allowed under `name`, and is not reached by it.
-fn reached_by(name: &str) -> Linked {
-    Linked { reaches: None, allowed: Some(only_allowed(name)) }
+/// Waits for `holds` to, asking again until it does or a minute has gone, since what one member changes reaches the
+/// others as they exchange, after the request that changed it is answered.
+fn until(what: &str, holds: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !holds() {
+        assert!(began.elapsed() < Duration::from_secs(60), "never {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
-/// A machine allowed as `name` that has held no link to this one.
-fn only_allowed(name: &str) -> Allowed {
-    Allowed { name: name.to_owned(), connected: false, last_connected: None }
-}
-
-/// A target listening on loopback and a caller that reaches it as "Mac mini", the target allowing it as "Framework".
+/// A target listening on loopback and a caller that is not, paired into one group, the caller knowing the target as
+/// "Mac mini" and the target the caller as "Framework".
 fn paired<'a>(target_path: &'a SocketPath, caller_path: &'a SocketPath) -> (Daemon<'a>, Daemon<'a>) {
     let (target, caller) = (Daemon::start(target_path, "127.0.0.1:0"), Daemon::start(caller_path, ""));
     let (code, address) = code_for(&target, "Framework");
@@ -204,46 +211,37 @@ async fn a_machine_forgotten_loses_its_link_and_is_refused_another() {
     let (target, _caller) = paired(&target_path, &caller_path);
     let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
 
-    let forget = MachinesRequest::Forget { name: "Framework".to_owned(), side: Side::Allowed, both_ways: false };
-    assert_eq!(target.ask(&forget), MachinesAnswer::Done);
+    assert_eq!(target.ask(&MachinesRequest::Forget { name: "Framework".to_owned() }), MachinesAnswer::Done);
 
     assert_eq!(linked.line().await, None);
     let (_, answer) = Client::link(&caller_path.0, "Mac mini").await;
     assert!(matches!(answer, MachinesAnswer::Refused { .. }), "{answer:?}");
 }
 
-/// How the daemon says the links of the one machine it allows stand.
-fn allowed(daemon: &Daemon) -> Allowed {
-    match daemon.ask(&MachinesRequest::List) {
-        MachinesAnswer::Machines { machines, .. } => machines.into_iter().find_map(|linked| linked.allowed).unwrap(),
-        other => panic!("no list: {other:?}"),
-    }
-}
-
-/// When a machine last connected is kept with its pairing: a daemon started again still tells it, of a machine that
-/// has not connected since, and a machine forgotten and paired again has never connected.
+/// When a member last connected is kept with what this daemon holds of it: a daemon started again still tells it, of a
+/// member that has not connected since, and a machine removed and paired again has never connected.
 #[tokio::test]
 async fn when_a_machine_last_connected_is_told_by_a_daemon_started_again_and_goes_with_its_pairing() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
     let (target, caller) = paired(&target_path, &caller_path);
 
     let link = Client::join_on(&caller_path.0, "Mac mini").await;
-    let connected = allowed(&target);
+    let connected = target.member("Framework");
     drop(link);
     target.stop();
     let target = Daemon::start(&target_path, "127.0.0.1:0");
-    let started_again = allowed(&target);
-    let forget = |name: &str, side| MachinesRequest::Forget { name: name.to_owned(), side, both_ways: false };
-    assert_eq!(target.ask(&forget("Framework", Side::Allowed)), MachinesAnswer::Done);
-    assert_eq!(caller.ask(&forget("Mac mini", Side::Reaches)), MachinesAnswer::Done);
+    let started_again = target.member("Framework");
+    let forget = |name: &str| MachinesRequest::Forget { name: name.to_owned() };
+    assert_eq!(target.ask(&forget("Framework")), MachinesAnswer::Done);
+    assert_eq!(caller.ask(&forget("Mac mini")), MachinesAnswer::Done);
     let (code, address) = code_for(&target, "Framework");
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
     assert_eq!(caller.ask(&pair), MachinesAnswer::Done);
-    let paired_again = allowed(&target);
+    let paired_again = target.member("Framework");
 
     assert!(connected.connected && connected.last_connected.is_some(), "{connected:?}");
-    assert_eq!(started_again, Allowed { connected: false, ..connected });
-    assert_eq!(paired_again, only_allowed("Framework"));
+    assert_eq!(started_again, Member { connected: false, ..connected });
+    assert_eq!(paired_again, member("Framework", &[]));
 }
 
 /// A machine switched off stays kept and is linked to by nothing of this machine's, its daemon started again
@@ -258,12 +256,12 @@ async fn a_machine_switched_off_is_kept_and_not_linked_to_though_its_daemon_star
     assert_eq!(switch(&caller, false), switched);
     caller.stop();
     let caller = Daemon::start(&caller_path, "");
-    let kept = caller.linked();
+    let kept = caller.listed();
     let (_, off) = Client::link(&caller_path.0, "Mac mini").await;
     assert_eq!(switch(&caller, true), switched);
     let (_, on) = Client::link(&caller_path.0, "Mac mini").await;
 
-    assert_eq!(kept.iter().map(|linked| (linked.name(), linked.is_off())).collect::<Vec<_>>(), [("Mac mini", true)]);
+    assert_eq!(kept.iter().map(|kept| (kept.name.as_str(), kept.off)).collect::<Vec<_>>(), [("Mac mini", true)]);
     assert!(matches!(off, MachinesAnswer::Refused { .. }), "{off:?}");
     assert_eq!(on, MachinesAnswer::Done);
 }
@@ -287,7 +285,7 @@ fn a_code_revoked_pairs_no_machine_and_another_code_still_does() {
 
     assert!(matches!(with_revoked, MachinesAnswer::Refused { .. }), "{with_revoked:?}");
     assert_eq!(with_good, MachinesAnswer::Done);
-    assert_eq!(target.linked(), [reached_by("Elsewhere")]);
+    assert_eq!(target.members(), [member("Elsewhere", &[])]);
 }
 
 /// A stand-in for this machine's `tailscale`, in a folder beside the socket at `path`, saying that this machine is
@@ -340,52 +338,37 @@ fn listening(daemon: &Daemon) -> SocketAddr {
     code_for(daemon, "nobody").1
 }
 
-/// A machine is linked to another with no code only on the word of the other's own Tailscale that the connection
-/// comes from a device of its own user: from another user's, or where Tailscale names no user, the pairing is refused
-/// and neither machine keeps anything; from its own user's, each keeps the other, by the name its own Tailscale gives
-/// it, only the ways asked, and links.
+/// A machine pairs with another with no code only on the word of the other's own Tailscale that the connection comes
+/// from a device of its own user: from another user's, or where Tailscale names no user, the pairing is refused and
+/// neither machine keeps anything; from its own user's, the two are one group, each knowing the other by the name its
+/// own Tailscale gives it and dialing it where it listens, and each links to the other.
 #[tokio::test]
-async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_ones_own_links_the_ways_asked() {
+async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_ones_own_makes_one_group() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
     let target_tailscale = tailscale(&target_path, "framework", Some(1), &[("mac-mini", 1, false)]);
     let caller_tailscale = tailscale(&caller_path, "mac-mini", Some(1), &[("framework", 1, false)]);
     let target = Daemon::start_asking(&target_path, "127.0.0.1:0", Some(&target_tailscale));
     let caller = Daemon::start_asking(&caller_path, "127.0.0.1:0", Some(&caller_tailscale));
     let (target_at, caller_at) = (listening(&target), listening(&caller));
-    let pair = |ways| MachinesRequest::PairTailnet {
-        device: "framework".to_owned(),
-        name: None,
-        port: Some(target_at.port()),
-        ways,
-        known: None,
-    };
+    let pair =
+        MachinesRequest::PairTailnet { device: "framework".to_owned(), name: None, port: Some(target_at.port()) };
 
     // Another user's device, and a device and a machine of no user Tailscale names, which are not one user's.
     for (own, user) in [(Some(1), Some(2)), (None, None)] {
         tailscale(&target_path, "framework", own, &[("mac-mini", 1, false)]);
         whois(&target_tailscale, "mac-mini", user);
-        let refused = caller.ask(&pair(Ways::Both));
+        let refused = caller.ask(&pair);
 
         assert!(matches!(refused, MachinesAnswer::Refused { .. }), "{own:?} took {user:?}: {refused:?}");
-        assert_eq!((caller.linked(), target.linked()), (Vec::new(), Vec::new()), "{own:?} took {user:?}");
+        assert_eq!((caller.members(), target.members()), (Vec::new(), Vec::new()), "{own:?} took {user:?}");
     }
 
     tailscale(&target_path, "framework", Some(1), &[("mac-mini", 1, false)]);
     whois(&target_tailscale, "mac-mini", Some(1));
-    let paired = MachinesAnswer::Paired { name: "framework".to_owned(), address: target_at };
-    assert_eq!(caller.ask(&pair(Ways::There)), paired);
-    assert_eq!(caller.linked(), [reaching("framework", target_at, None)]);
-    assert_eq!(target.linked(), [reached_by("mac-mini")]);
-    let forget = |name: &str, side| MachinesRequest::Forget { name: name.to_owned(), side, both_ways: true };
-    assert_eq!(caller.ask(&forget("framework", Side::Reaches)), MachinesAnswer::Done);
-    assert_eq!(target.ask(&forget("mac-mini", Side::Allowed)), MachinesAnswer::Done);
-    assert_eq!(caller.ask(&pair(Ways::Back)), paired);
-    assert_eq!(caller.linked(), [reached_by("framework")]);
-    assert_eq!(target.linked(), [reaching("mac-mini", caller_at, None)]);
-    assert_eq!(caller.ask(&pair(Ways::There)), paired);
+    assert_eq!(caller.ask(&pair), MachinesAnswer::Paired { name: "framework".to_owned(), address: target_at });
 
-    assert_eq!(caller.linked(), [reaching("framework", target_at, Some("framework"))]);
-    assert_eq!(target.linked(), [reaching("mac-mini", caller_at, Some("mac-mini"))]);
+    assert_eq!(caller.members(), [member("framework", &[target_at])]);
+    until("learned where the caller listens", || target.members() == [member("mac-mini", &[caller_at])]);
     for (from, to) in [(&caller_path, "framework"), (&target_path, "mac-mini")] {
         let (_, linked) = Client::link(&from.0, to).await;
         assert_eq!(linked, MachinesAnswer::Done, "no link to {to}");
@@ -411,15 +394,9 @@ async fn a_machine_set_to_be_reached_by_nobody_is_reached_by_none_though_started
 
     let code_only = MachinesAnswer::Reachability { by: ReachableBy::Code, listening: vec![address] };
     assert_eq!(set(&target, ReachableBy::Code), code_only);
-    let pair = MachinesRequest::PairTailnet {
-        device: "framework".to_owned(),
-        name: None,
-        port: Some(address.port()),
-        ways: Ways::There,
-        known: None,
-    };
+    let pair = MachinesRequest::PairTailnet { device: "framework".to_owned(), name: None, port: Some(address.port()) };
     assert!(matches!(caller.ask(&pair), MachinesAnswer::Refused { .. }));
-    let nothing = MachinesAnswer::Machines { machines: Vec::new(), codes: Vec::new() };
+    let nothing = MachinesAnswer::Machines { members: Vec::new(), dialed_at: Vec::new(), codes: Vec::new() };
     assert_eq!((caller.ask(&MachinesRequest::List), target.ask(&MachinesRequest::List)), (nothing.clone(), nothing));
     let (code, _) = code_for(&target, "Framework");
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };
@@ -436,4 +413,36 @@ async fn a_machine_set_to_be_reached_by_nobody_is_reached_by_none_though_started
     let target = Daemon::start_asking(&target_path, &listen, Some(&target_tailscale));
     assert_eq!(target.ask(&MachinesRequest::Reachability), nowhere);
     assert!(TcpStream::connect(address).is_err());
+}
+
+/// Three machines, one paired with a second and a third then paired with that second, are one group: each lists the
+/// other two, by the names the machine that paired each gave it, at where each listens, and links to each.
+#[tokio::test]
+async fn a_machine_added_on_one_member_is_listed_by_every_member_and_each_links_to_each() {
+    let paths = [SocketPath::new(), SocketPath::new(), SocketPath::new()];
+    let [a, b, c] = paths.each_ref().map(|path| Daemon::start(path, "127.0.0.1:0"));
+    let (code, a_at) = code_for(&a, "B");
+    assert_eq!(b.ask(&MachinesRequest::Pair { name: "A".to_owned(), address: a_at, code }), MachinesAnswer::Done);
+    let (code, b_at) = code_for(&b, "C");
+    assert_eq!(c.ask(&MachinesRequest::Pair { name: "B".to_owned(), address: b_at, code }), MachinesAnswer::Done);
+    let c_at = listening(&c);
+
+    for (daemon, others) in
+        [(&a, [("B", b_at), ("C", c_at)]), (&b, [("A", a_at), ("C", c_at)]), (&c, [("B", b_at), ("A", a_at)])]
+    {
+        let mut wanted = others.map(|(name, at)| member(name, &[at])).to_vec();
+        wanted.sort_by(|one, other| one.name.cmp(&other.name));
+        let sorted = || {
+            let mut members = daemon.members();
+            members.sort_by(|one, other| one.name.cmp(&other.name));
+            members
+        };
+        until("listed every other member where it listens", || sorted() == wanted);
+    }
+    for (from, others) in [(&paths[0], ["B", "C"]), (&paths[1], ["A", "C"]), (&paths[2], ["A", "B"])] {
+        for to in others {
+            let (_, linked) = Client::link(&from.0, to).await;
+            assert_eq!(linked, MachinesAnswer::Done, "no link to {to}");
+        }
+    }
 }

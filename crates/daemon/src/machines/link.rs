@@ -1,22 +1,26 @@
 //! Links, as the protocol crate's `machines` documentation describes them: the link this daemon makes for a client of
-//! its own to a machine it reaches, unless that machine is switched off, each of which ends as the machine is switched
-//! off, the links the machines it allows make to it, with whether each holds one now and when it last came to, which
-//! is kept with its pairing, and the carrying of a connection's bytes over either. Nothing that passes over a link is
-//! kept or logged.
+//! its own to a member, unless that member is switched off here or cannot be dialed, each of which ends as the member
+//! is switched off or removed, the links members make to this one, whether a link stands now between each member and
+//! this machine, either way, and when one last came to, which is kept with the member, and the carrying of a
+//! connection's bytes over either. Each link that comes to stand is a time to exchange rosters with its member, where
+//! this daemon has yet to give it its present roster. Nothing that passes over a link is kept or logged.
 
-use super::noise::{self, PublicKey, read_frame, read_handshake, remote, write_handshake};
-use super::{Machines, files, lock, said, since_epoch};
-use lithium_protocol::machines::{Allowed, HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, MachinesAnswer, QUIET_FOR, SILENT_FOR};
+use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
+use super::roster::Roster;
+use super::{Machines, files, lock, since_epoch};
+use lithium_protocol::machines::{HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, MachinesAnswer, QUIET_FOR, SILENT_FOR};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
-/// How long this daemon gives each address of a machine it links to, from dialing to the end of the handshake.
-const LINKED_WITHIN: Duration = Duration::from_secs(10);
+/// How long this daemon gives each address of a machine it links to, or exchanges with, from dialing to the end of the
+/// handshake.
+pub(super) const LINKED_WITHIN: Duration = Duration::from_secs(10);
 
 /// How many bytes of a link's connection may wait between the link and the daemon serving it.
 const BETWEEN: usize = 64 * 1024;
@@ -27,24 +31,27 @@ pub(crate) struct Channel {
     transport: snow::TransportState,
     /// For a link this daemon made: what ends it, whoever carries it, as the machine it is to is switched off.
     cut: Option<oneshot::Receiver<()>>,
+    /// For a link this daemon made: the link counted as standing, for as long as it is carried.
+    standing: Option<Standing>,
 }
 
-/// A machine that holds a link to this one now.
+/// A member a link stands with now, either way.
 pub(super) struct Seen {
     key: PublicKey,
-    /// How many it holds.
+    /// How many stand.
     links: usize,
 }
 
-/// A link another machine holds to this one, counted among those it holds for as long as this lasts.
-struct Held {
+/// A link between a member and this machine, either way, counted among those that stand for as long as this lasts.
+pub(super) struct Standing {
     machines: Arc<Machines>,
     key: PublicKey,
 }
 
-impl Held {
-    /// Counts a link the machine whose key is `key` has come to hold, and, if it held none, keeps the time and tells
-    /// of it. The link is held whether or not the time could be kept.
+impl Standing {
+    /// Counts a link come to stand with the member whose key is `key`, and, where none stood, keeps the time and tells
+    /// of it; and exchanges rosters with that member where it has yet to be given this daemon's present one. The link
+    /// stands whether or not the time could be kept.
     fn begin(machines: Arc<Machines>, key: PublicKey) -> Self {
         let first = {
             let mut seen = lock(&machines.seen);
@@ -65,11 +72,12 @@ impl Held {
             }
             machines.changed.send_replace(());
         }
+        machines.exchange_if_due(&key);
         Self { machines, key }
     }
 }
 
-impl Drop for Held {
+impl Drop for Standing {
     fn drop(&mut self) {
         let last = {
             let mut seen = lock(&self.machines.seen);
@@ -100,7 +108,7 @@ enum Why {
 }
 
 /// What went wrong at one address of a machine.
-enum Fault {
+pub(super) enum Fault {
     /// Nothing there took the connection.
     Unreached(io::Error),
     /// The handshake failed.
@@ -160,7 +168,8 @@ impl Fault {
             Self::NotAllowed => {
                 let at = place.as_deref().unwrap_or(" in its place");
                 format!(
-                    "{name} does not allow this machine, or another machine answers{at}: pair again, with lithium pair"
+                    "{name} does not hold this machine as a member of its group, or another machine answers{at}: pair \
+                     again, with lithium pair"
                 )
             }
             Self::Silent => format!("{name} did not answer{at} within ten seconds"),
@@ -169,51 +178,46 @@ impl Fault {
 }
 
 impl Machines {
-    /// A link to the machine `name`, which this one reaches, at the first of its addresses that answers, or why there
-    /// is none. The link ends, wherever it has got to, once the machine is switched off.
-    pub(crate) async fn link(&self, name: &str) -> Result<Channel, NoLink> {
+    /// A link to the member `name`, at the first of its addresses that answers, or why there is none. The link ends,
+    /// wherever it has got to, once the member is switched off or removed.
+    pub(crate) async fn link(self: &Arc<Self>, name: &str) -> Result<Channel, NoLink> {
         let unmade = |why| NoLink(Why::Unmade(why));
-        let (reach, cut) = {
+        let (key, addresses, cut) = {
             // Held as the switch holds it, so that a link is either refused or among those the switch ends.
             let _writing = lock(&self.writing);
-            let reaches = files::read_reaches(&self.directory).map_err(|error| unmade(said(error)))?;
-            let Some(reach) = reaches.into_iter().find(|reach| reach.name == name) else {
+            let roster = self.roster().map_err(unmade)?;
+            let Some((entry, local)) = roster.member(name) else {
                 return Err(unmade(format!(
-                    "this machine reaches no machine named {name}: pair with it first, with lithium pair"
+                    "this machine's group has no machine named {name}: pair with it first, with lithium pair"
                 )));
             };
-            if reach.off {
+            if local.off {
                 return Err(unmade(format!(
                     "{name} is switched off on this machine, so nothing here links to it and no agent here works \
                      there: the user switches it on from the machines page, or with lithium pair --switch-on"
                 )));
             }
+            if entry.addresses.is_empty() {
+                return Err(unmade(format!(
+                    "{name} cannot be dialed: the group knows nowhere it listens for other machines. It can still \
+                     link to this machine, and can be dialed once it is set to be reached"
+                )));
+            }
             let (ends, cut) = oneshot::channel();
             let mut held = lock(&self.held);
             held.retain(|(_, ends)| !ends.is_closed());
-            held.push((reach.key, ends));
-            (reach, cut)
+            held.push((entry.key, ends));
+            (entry.key, entry.addresses.clone(), cut)
         };
-        let mut cut = Some(cut);
         let own = self.key().map_err(unmade)?;
         let none = |tried| NoLink(Why::Tried { name: name.to_owned(), tried });
         let mut tried = Vec::new();
-        for address in reach.addresses {
-            let dialed = async {
-                let mut stream = TcpStream::connect(address).await.map_err(Fault::Unreached)?;
-                let mut handshake = noise::link_handshake(&own, Some(&reach.key)).map_err(Fault::Failed)?;
-                stream.write_all(&[LINK]).await.map_err(Fault::Failed)?;
-                write_handshake(&mut stream, &mut handshake).await.map_err(Fault::Failed)?;
-                let second = read_frame(&mut stream, HANDSHAKE_FRAME).await.map_err(|error| match error.kind() {
-                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => Fault::NotAllowed,
-                    _ => Fault::Failed(error),
-                })?;
-                read_handshake(&mut handshake, &second).map_err(Fault::Failed)?;
-                let transport = handshake.into_transport_mode().map_err(|error| Fault::Failed(noise::failed(error)))?;
-                Ok((stream, transport))
-            };
-            match tokio::time::timeout(LINKED_WITHIN, dialed).await {
-                Ok(Ok((stream, transport))) => return Ok(Channel { stream, transport, cut: cut.take() }),
+        for address in addresses {
+            match tokio::time::timeout(LINKED_WITHIN, dial(LINK, address, &own, &key)).await {
+                Ok(Ok((stream, transport))) => {
+                    let standing = Some(Standing::begin(self.clone(), key));
+                    return Ok(Channel { stream, transport, cut: Some(cut), standing });
+                }
                 Ok(Err(Fault::NotAllowed)) => return Err(none(vec![(address, Fault::NotAllowed)])),
                 Ok(Err(fault)) => tried.push((address, fault)),
                 Err(_) => tried.push((address, Fault::Silent)),
@@ -223,44 +227,51 @@ impl Machines {
     }
 
     /// Answers the link another machine opens with `stream`, whose first byte has been read: the link once its
-    /// handshake proves a key this machine allows, with that key, or none, having sent nothing.
-    pub(super) async fn linked(&self, mut stream: TcpStream) -> io::Result<Option<(Channel, PublicKey)>> {
+    /// handshake proves the key of a member, with that key, or none, having sent nothing.
+    pub(super) async fn linked(&self, stream: TcpStream) -> io::Result<Option<(Channel, PublicKey)>> {
+        let accepted = self.accept(LINK, stream, |roster, caller| roster.is_member(caller)).await?;
+        Ok(accepted
+            .map(|(stream, transport, caller)| (Channel { stream, transport, cut: None, standing: None }, caller)))
+    }
+
+    /// Answers a connection whose first byte, `first`, has been read, and whose handshake proves the caller's key, as a
+    /// link's does: the connection once its handshake ends, with the caller's key, where `takes`, given the roster,
+    /// takes that key, or none, having sent nothing.
+    pub(super) async fn accept(
+        &self,
+        first: u8,
+        mut stream: TcpStream,
+        takes: impl FnOnce(&Roster, &PublicKey) -> bool,
+    ) -> io::Result<Option<(TcpStream, snow::TransportState, PublicKey)>> {
         let Some(own) = files::read_key(&self.directory)? else { return Ok(None) };
-        let mut handshake = noise::link_handshake(&own, None)?;
-        let first = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
-        if read_handshake(&mut handshake, &first).is_err() {
+        let mut handshake = noise::known_handshake(first, &own, None)?;
+        let frame = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
+        if read_handshake(&mut handshake, &frame).is_err() {
             return Ok(None);
         }
         let caller = remote(&handshake)?;
-        let awaited = lock(&self.awaited).iter().any(|(_, key)| *key == caller);
-        if !awaited && !files::read_allowed(&self.directory)?.iter().any(|allowed| allowed.key == caller) {
+        if !takes(&self.roster().map_err(io::Error::other)?, &caller) {
             return Ok(None);
         }
         write_handshake(&mut stream, &mut handshake).await?;
         let transport = handshake.into_transport_mode().map_err(noise::failed)?;
-        Ok(Some((Channel { stream, transport, cut: None }, caller)))
+        Ok(Some((stream, transport, caller)))
     }
 
-    /// Keeps now, with the pairing of the machine whose key is `key`, as when it last connected, as T3 Code writes it
-    /// to a client's session each time the client comes to be connected. A machine with no pairing kept, as one
-    /// awaited has none yet, has no time kept.
-    fn connected(&self, key: PublicKey) -> io::Result<()> {
-        let _writing = lock(&self.writing);
-        let mut allowed = files::read_allowed(&self.directory)?;
-        let Some(pairing) = allowed.iter_mut().find(|allowed| allowed.key == key) else { return Ok(()) };
-        pairing.last_connected = Some(since_epoch(SystemTime::now()));
-        files::write_allowed(&self.directory, allowed)
+    /// Keeps now, with the member whose key is `key`, as when it last connected, as T3 Code writes it to a client's
+    /// session each time the client comes to be connected. A machine no longer a member has nothing kept.
+    fn connected(&self, key: PublicKey) -> Result<(), String> {
+        self.rewrite(|roster| {
+            if let Some(local) = roster.local_mut(&key) {
+                local.last_connected = Some(since_epoch(SystemTime::now()));
+            }
+            Ok(())
+        })
+        .map(|_| ())
     }
 
-    /// How the links of `allowed`, a machine this one allows, stand: whether it holds one now, and when it last came
-    /// to, as its pairing keeps.
-    pub(super) fn stands(&self, allowed: files::Allowed) -> Allowed {
-        let connected = lock(&self.seen).iter().any(|seen| seen.key == allowed.key);
-        Allowed { name: allowed.name, connected, last_connected: allowed.last_connected }
-    }
-
-    /// Hands `serve` the connection the link `channel` from the machine whose key is `caller` carries, and carries it
-    /// until either end closes or that machine is forgotten.
+    /// Hands `serve` the connection the link `channel` from the member whose key is `caller` carries, and carries it
+    /// until either end closes or that machine is removed.
     pub(super) fn serve_link(
         self: &Arc<Self>,
         channel: Channel,
@@ -272,10 +283,10 @@ impl Machines {
             return;
         }
         let (reader, writer) = tokio::io::split(here);
-        let held = Held::begin(self.clone(), caller);
+        let standing = Standing::begin(self.clone(), caller);
         let carrying = tokio::spawn(async move {
             // Dropped as the carrying ends, however it does.
-            let _held = held;
+            let _standing = standing;
             match carry(channel, reader, writer).await {
                 Err(error) if !matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => {
                     eprintln!("lithiumd: a link from another machine failed: {error}");
@@ -286,6 +297,11 @@ impl Machines {
         let mut links = lock(&self.links);
         links.retain(|(_, link)| !link.is_finished());
         links.push((caller, carrying));
+    }
+
+    /// Whether a link stands now between the member whose key is `key` and this machine, either way.
+    pub(super) fn standing(&self, key: &PublicKey) -> bool {
+        lock(&self.seen).iter().any(|seen| seen.key == *key)
     }
 
     /// Ends every link this daemon holds to the machine whose key is `key`, and each it is still making.
@@ -306,15 +322,39 @@ impl Machines {
     }
 }
 
+/// Dials `address` and makes the handshake of a connection whose first byte is `first`, a link or one between members,
+/// with the machine whose key is `target`, as the machine whose key is `own`: the connection once the handshake ends,
+/// or what went wrong. What answers and closes the handshake has not taken this machine, as a machine of whose group it
+/// is not a member does, and one of an earlier Lithium that knows no such connection.
+pub(super) async fn dial(
+    first: u8,
+    address: SocketAddr,
+    own: &PrivateKey,
+    target: &PublicKey,
+) -> Result<(TcpStream, snow::TransportState), Fault> {
+    let mut stream = TcpStream::connect(address).await.map_err(Fault::Unreached)?;
+    let mut handshake = noise::known_handshake(first, own, Some(target)).map_err(Fault::Failed)?;
+    stream.write_all(&[first]).await.map_err(Fault::Failed)?;
+    write_handshake(&mut stream, &mut handshake).await.map_err(Fault::Failed)?;
+    let second = read_frame(&mut stream, HANDSHAKE_FRAME).await.map_err(|error| match error.kind() {
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => Fault::NotAllowed,
+        _ => Fault::Failed(error),
+    })?;
+    read_handshake(&mut handshake, &second).map_err(Fault::Failed)?;
+    let transport = handshake.into_transport_mode().map_err(|error| Fault::Failed(noise::failed(error)))?;
+    Ok((stream, transport))
+}
+
 /// Carries a connection over `channel`: what `reader` gives, sealed, to the other machine, and what the other machine
 /// sends, opened, to `writer`, until both ways have ended, or either fails or the other machine falls silent, or, for a
-/// link this daemon made, the machine it is to is switched off.
+/// link this daemon made, the machine it is to is switched off or removed.
 pub(crate) async fn carry(
     channel: Channel,
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
-    let Channel { stream, transport, cut } = channel;
+    let Channel { stream, transport, cut, standing } = channel;
+    let _standing = standing;
     // Each way takes it only to seal or open a message, never across a wait.
     let transport = Mutex::new(transport);
     let (mut from, mut to) = stream.into_split();

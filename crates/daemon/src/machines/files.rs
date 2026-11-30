@@ -1,26 +1,31 @@
-//! The four files of `machines` in the state directory, each one line of JSON:
+//! The files of `machines` in the state directory, each one line of JSON:
 //!
 //! ```text
 //! key              {"format":"lithium-key","version":1,"private":"<64 hex digits>"}
-//! reaches.json     {"format":"lithium-reaches","version":1,"machines":[{"name":"Mac mini","addresses":["192.0.2.7:7300"],"key":"<64 hex digits>"}]}
-//! allowed.json     {"format":"lithium-allowed","version":1,"machines":[{"name":"Framework","key":"<64 hex digits>","access":"full_control"}]}
+//! group.json       {"format":"lithium-group","version":1,"members":[{"key":"<64 hex digits>","name":"Mac mini","addresses":["192.0.2.7:7300"],"version":3,"here":{"name":"Mac mini","agent_link":true,"last_connected":1764540000}}]}
 //! reachable.json   {"format":"lithium-reachable","version":1,"by":"code"}
 //! ```
 //!
-//! A key is X25519's, in lowercase hexadecimal: `key` holds this machine's private key, made once, and each list the
-//! other machines' public keys. A machine this one reaches that is switched off has `"off":true` after its key, and one
-//! switched on has no such member, as a file written before a machine could be switched off has none. Each machine this
-//! one reaches has `"agent_link":true` or `"agent_link":false` last, whether this machine's agents may work there, and
-//! one without it, as in a file written before the agent link was kept, is read as on, so that agents keep what they
-//! could do there; a machine that comes to be reached is kept with it off. A machine this
-//! one allows has `"last_connected":<seconds since the Unix epoch>` after its access once it has held a link to this
-//! one, the time it last came to hold one where it held none, and no such member before, as a file written before
-//! the time was kept has none; it goes with the machine's entry, and so with the pairing. Only full control is
-//! granted yet; the level is kept so that the format need not change once others are. `reachable.json`
-//! holds how other machines can reach this one, `nobody`, `code`, or `tailscale`, once the user has set it, and is not
-//! there before. A file of another format or version is not read, and is left as it is.
+//! A key is X25519's, in lowercase hexadecimal: `key` holds this machine's private key, made once, and the roster the
+//! other machines' public keys. `group.json` is the roster, as [`super::roster`] says, in the order this daemon came
+//! to know each machine: each entry as the protocol crate's `machines` documentation writes it, and, under `"here"`,
+//! of each member but this machine, what is this daemon's own: the name it knows the member by, `"off":true` where it
+//! is switched off and nothing where it is on, `"agent_link"`, `true` or `false`, and, once a link has stood between
+//! the two, `"last_connected"`, in seconds since the Unix epoch, when one last came to stand where none stood. A removed
+//! machine's entry has `"removed":true` and no `"here"`, and so has this machine's own none. `reachable.json` holds how
+//! other machines can reach this one, `nobody`, `code`, or `tailscale`, once the user has set it, and is not there
+//! before. A file of another format or version is not read, and is left as it is.
+//!
+//! A daemon of a Lithium before the group kept two lists in place of the roster, and the first daemon of this one
+//! that finds no `group.json` reads them, as [`read_before`] says, and leaves them as they are, unread from then on:
+//!
+//! ```text
+//! reaches.json     {"format":"lithium-reaches","version":1,"machines":[{"name":"Mac mini","addresses":["192.0.2.7:7300"],"key":"<64 hex digits>","agent_link":true}]}
+//! allowed.json     {"format":"lithium-allowed","version":1,"machines":[{"name":"Framework","key":"<64 hex digits>","access":"full_control","last_connected":1764540000}]}
+//! ```
 
 use super::noise::{PrivateKey, PublicKey};
+use super::roster::{Kept, Local};
 use lithium_protocol::machines::ReachableBy;
 use lithium_protocol::{decode, encode};
 use serde::de::DeserializeOwned;
@@ -30,55 +35,12 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 pub(super) const KEY: &str = "key";
+pub(super) const GROUP: &str = "group.json";
+pub(super) const REACHABLE: &str = "reachable.json";
 pub(super) const REACHES: &str = "reaches.json";
 pub(super) const ALLOWED: &str = "allowed.json";
-pub(super) const REACHABLE: &str = "reachable.json";
 
 const VERSION: u32 = 1;
-
-/// A machine this one reaches.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Reach {
-    pub name: String,
-    pub addresses: Vec<SocketAddr>,
-    pub key: PublicKey,
-    /// Whether it is switched off.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub off: bool,
-    /// Whether this machine's agents may work there.
-    #[serde(default = "kept_before")]
-    pub agent_link: bool,
-}
-
-impl Reach {
-    /// A machine this one comes to reach, as `name`, at `address`, switched on, and with no agent link.
-    pub fn new(name: String, address: SocketAddr, key: PublicKey) -> Self {
-        Self { name, addresses: vec![address], key, off: false, agent_link: false }
-    }
-}
-
-/// The agent link of a machine kept before it was: on.
-fn kept_before() -> bool {
-    true
-}
-
-/// A machine allowed to reach this one.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Allowed {
-    pub name: String,
-    pub key: PublicKey,
-    pub access: Access,
-    /// When it last came to hold a link to this machine where it held none, in seconds since the Unix epoch, if it
-    /// ever has.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_connected: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Access {
-    FullControl,
-}
 
 #[derive(Serialize, Deserialize)]
 struct Identity {
@@ -94,10 +56,10 @@ struct KeyFile {
 }
 
 #[derive(Serialize, Deserialize)]
-struct ListFile<T> {
+struct GroupFile {
     format: String,
     version: u32,
-    machines: Vec<T>,
+    members: Vec<Kept>,
 }
 
 /// What the file `name`, whose format is `format`, holds, read from `directory`; `None` if it is not there.
@@ -128,22 +90,17 @@ pub(super) fn write_key(directory: &Path, key: &PrivateKey) -> io::Result<()> {
     crate::store::replace(&directory.join(KEY), &encode(&file))
 }
 
-pub(super) fn read_reaches(directory: &Path) -> io::Result<Vec<Reach>> {
-    Ok(read::<ListFile<Reach>>(directory, REACHES, "lithium-reaches")?.map_or_else(Vec::new, |file| file.machines))
+/// The roster kept, or, where none is yet, what the lists of an earlier Lithium make of it.
+pub(super) fn read_group(directory: &Path) -> io::Result<Vec<Kept>> {
+    match read::<GroupFile>(directory, GROUP, "lithium-group")? {
+        Some(file) => Ok(file.members),
+        None => read_before(directory),
+    }
 }
 
-pub(super) fn write_reaches(directory: &Path, machines: Vec<Reach>) -> io::Result<()> {
-    let file = ListFile { format: "lithium-reaches".to_owned(), version: VERSION, machines };
-    crate::store::replace(&directory.join(REACHES), &encode(&file))
-}
-
-pub(super) fn read_allowed(directory: &Path) -> io::Result<Vec<Allowed>> {
-    Ok(read::<ListFile<Allowed>>(directory, ALLOWED, "lithium-allowed")?.map_or_else(Vec::new, |file| file.machines))
-}
-
-pub(super) fn write_allowed(directory: &Path, machines: Vec<Allowed>) -> io::Result<()> {
-    let file = ListFile { format: "lithium-allowed".to_owned(), version: VERSION, machines };
-    crate::store::replace(&directory.join(ALLOWED), &encode(&file))
+pub(super) fn write_group(directory: &Path, members: &[Kept]) -> io::Result<()> {
+    let file = GroupFile { format: "lithium-group".to_owned(), version: VERSION, members: members.to_vec() };
+    crate::store::replace(&directory.join(GROUP), &encode(&file))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -160,6 +117,62 @@ pub(super) fn read_reachable(directory: &Path) -> io::Result<Option<ReachableBy>
 pub(super) fn write_reachable(directory: &Path, by: ReachableBy) -> io::Result<()> {
     let file = ReachableFile { format: "lithium-reachable".to_owned(), version: VERSION, by };
     crate::store::replace(&directory.join(REACHABLE), &encode(&file))
+}
+
+/// A machine an earlier Lithium reached.
+#[derive(Deserialize)]
+struct Reached {
+    name: String,
+    addresses: Vec<SocketAddr>,
+    key: PublicKey,
+    #[serde(default)]
+    off: bool,
+    /// Absent where it was kept before agent links were, which reads as on, so that agents keep what they could do.
+    #[serde(default = "kept_before")]
+    agent_link: bool,
+}
+
+fn kept_before() -> bool {
+    true
+}
+
+/// A machine an earlier Lithium allowed to reach it.
+#[derive(Deserialize)]
+struct Allowed {
+    name: String,
+    key: PublicKey,
+    #[serde(default)]
+    last_connected: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ListFile<T> {
+    machines: Vec<T>,
+}
+
+/// The roster the two lists of an earlier Lithium make: each machine in either a member, those reached first, in
+/// their order, and then those only allowed, in theirs, each under the name this daemon had for it, the one it reached
+/// it by where it had both, at the addresses it reached it at, or none, its switch and its agent link as they were,
+/// one only allowed switched on and with no agent link, as it had none, and when it last connected as allowed kept it.
+/// Each entry is of version 1 and names the machine as this daemon does. A name two machines had, one in each list, is
+/// taken by the one reached, and the other is named as a member learned of is. Neither list is changed.
+fn read_before(directory: &Path) -> io::Result<Vec<Kept>> {
+    let reached =
+        read::<ListFile<Reached>>(directory, REACHES, "lithium-reaches")?.map_or_else(Vec::new, |file| file.machines);
+    let mut allowed =
+        read::<ListFile<Allowed>>(directory, ALLOWED, "lithium-allowed")?.map_or_else(Vec::new, |file| file.machines);
+    let mut roster = super::roster::Roster::default();
+    for reached in reached {
+        let also = allowed.iter().position(|allowed| allowed.key == reached.key).map(|at| allowed.remove(at));
+        let last_connected = also.and_then(|allowed| allowed.last_connected);
+        let local = Local { name: reached.name, off: reached.off, agent_link: reached.agent_link, last_connected };
+        roster.keep_before(reached.key, reached.addresses, local);
+    }
+    for allowed in allowed {
+        let local = Local { name: allowed.name, off: false, agent_link: false, last_connected: allowed.last_connected };
+        roster.keep_before(allowed.key, Vec::new(), local);
+    }
+    Ok(roster.into_kept())
 }
 
 fn hex(bytes: &[u8; 32]) -> String {

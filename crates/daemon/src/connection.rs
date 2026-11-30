@@ -149,11 +149,11 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         writer.send(&daemon.new_threads()).await?;
                         writer.send(&DaemonMessage::Writer { writer: daemon.writing(), writers: daemon.writers() }).await?;
                         writer.send(&DaemonMessage::Scratch { folder: daemon.scratch_folder().await }).await?;
-                        // Another machine's client has no say in this machine's pairings.
+                        // Another machine's client has no say in this machine's group.
                         if !linked {
                             let changes = daemon.machines.follow();
-                            if let Ok((machines, codes)) = daemon.machines.lists() {
-                                writer.send(&DaemonMessage::Machines { machines, codes }).await?;
+                            if let Ok(told) = daemon.machines.told() {
+                                writer.send(&told).await?;
                             }
                             followed.spawn(follow_machines(daemon.clone(), changes, outbox.clone()));
                             let changes = daemon.machines.follow_reachability();
@@ -936,9 +936,8 @@ async fn follow_list(
     }
 }
 
-/// Sends the machines the daemon is linked with, and its codes yet to be used, to `outbox` at each change that
-/// `changes` tells of, until the connection ends. Lists that cannot be read are not sent, and the next change sends
-/// them.
+/// Sends this machine's group, and its codes yet to be used, to `outbox` at each change that `changes` tells of, until
+/// the connection ends. A roster that cannot be read is not sent, and the next change sends it.
 async fn follow_machines(
     daemon: Arc<Daemon>,
     mut changes: watch::Receiver<()>,
@@ -946,8 +945,8 @@ async fn follow_machines(
 ) -> Option<ThreadId> {
     loop {
         changes.changed().await.ok()?;
-        if let Ok((machines, codes)) = daemon.machines.lists()
-            && outbox.send(DaemonMessage::Machines { machines, codes }).await.is_err()
+        if let Ok(told) = daemon.machines.told()
+            && outbox.send(told).await.is_err()
         {
             return None;
         }
