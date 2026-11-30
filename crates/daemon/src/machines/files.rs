@@ -8,10 +8,11 @@
 //! ```
 //!
 //! A key is X25519's, in lowercase hexadecimal: `key` holds this machine's private key, made once, and each list the
-//! other machines' public keys. Only full control is granted yet; the level is kept so that the format need not
-//! change once others are. `reachable.json` holds how other machines can reach this one, `nobody`, `code`, or
-//! `tailscale`, once the user has set it, and is not there before. A file of another format or version is not read,
-//! and is left as it is.
+//! other machines' public keys. A machine this one reaches that is switched off has `"off":true` after its key, and one
+//! switched on has no such member, as a file written before a machine could be switched off has none. Only full
+//! control is granted yet; the level is kept so that the format need not change once others are. `reachable.json`
+//! holds how other machines can reach this one, `nobody`, `code`, or `tailscale`, once the user has set it, and is not
+//! there before. A file of another format or version is not read, and is left as it is.
 
 use super::noise::{PrivateKey, PublicKey};
 use lithium_protocol::machines::ReachableBy;
@@ -35,6 +36,9 @@ pub(super) struct Reach {
     pub name: String,
     pub addresses: Vec<SocketAddr>,
     pub key: PublicKey,
+    /// Whether it is switched off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
 }
 
 /// A machine allowed to reach this one.

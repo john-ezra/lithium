@@ -35,7 +35,7 @@ use crate::keys_line::KeysLine;
 use crate::limits::{self, Form, Said};
 use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
 use crate::list::{Chosen, Here, List, branch_shown, organizing, standing_word, state_word};
-use crate::machine::{At, Changed, Machine, Machines, ProjectAt, ThreadAt};
+use crate::machine::{self, At, Changed, Machine, Machines, ProjectAt, ThreadAt};
 use crate::machines_page::{self, MachinesPage};
 use crate::menu::{self, Keyed, Menu};
 use crate::notify::{Notifications, Watched};
@@ -47,7 +47,7 @@ use crate::search::{self, Search};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
-use lithium_protocol::machines::Linked;
+use lithium_protocol::machines::{Linked, UnusedCode};
 use lithium_protocol::{
     Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, NewWorktree, Organize,
     Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId,
@@ -241,7 +241,6 @@ pub fn build(
         writer,
         writer_on: Machine::HERE,
         machines_page,
-        counting_down: false,
         home,
         machines,
         on,
@@ -307,6 +306,19 @@ pub fn build(
                     screen.draw_over(cx.app());
                 } else {
                     screen.age(cx.app());
+                }
+            }
+        }
+    });
+
+    // The machines page says how long each code has left and each machine has been connected, as T3 Code counts them.
+    app.set_interval(COUNTS_EVERY, {
+        let screen = Rc::downgrade(&screen);
+        move |cx| {
+            if let Some(screen) = screen.upgrade() {
+                let mut screen = screen.borrow_mut();
+                if screen.over == Some(Over::Machines) {
+                    screen.draw_over(cx.app());
                 }
             }
         }
@@ -387,16 +399,7 @@ pub fn build(
     });
     app.on_message({
         let screen = screen.clone();
-        move |cx, answered: &Answered| {
-            let counts = {
-                let mut held = screen.borrow_mut();
-                let shows = held.machines_answered(cx.app(), answered.clone());
-                shows && !std::mem::replace(&mut held.counting_down, shows)
-            };
-            if counts {
-                count_down(Rc::downgrade(&screen), cx.app());
-            }
-        }
+        move |cx, answered: &Answered| screen.borrow_mut().machines_answered(cx.app(), answered.clone())
     });
     app.on_resize({
         let screen = screen.clone();
@@ -490,22 +493,6 @@ fn after_pause(
             }
         });
     }
-}
-
-/// Has the machines page say each second how long the code it shows has left, as T3 Code counts it down, until it
-/// shows none.
-fn count_down(screen: Weak<RefCell<Screen>>, app: &App) {
-    app.set_timeout(Duration::from_secs(1), move |cx| {
-        let Some(held) = screen.upgrade() else { return };
-        let counting = {
-            let mut held = held.borrow_mut();
-            held.counting_down = held.code_aged(cx.app());
-            held.counting_down
-        };
-        if counting {
-            count_down(screen, cx.app());
-        }
-    });
 }
 
 /// What the clipboard gave when ctrl+v read it for an image.
@@ -896,8 +883,6 @@ struct Screen {
     /// The machine whose writer the writer view shows.
     writer_on: Machine,
     machines_page: MachinesPage,
-    /// Whether the machines page is told each second that time has passed, as it is while it shows a code.
-    counting_down: bool,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     machines: Machines,
@@ -1165,6 +1150,9 @@ type SessionSaid = (String, Vec<Span<'static>>);
 
 /// How often the session row says again how long ago the limits were heard, and how long until they reset.
 const AGES_EVERY: Duration = Duration::from_secs(30);
+
+/// How often the machines page, while it shows, says again the times it counts.
+const COUNTS_EVERY: Duration = Duration::from_secs(1);
 
 /// How often the keybindings file is looked at for a change, which T3 Code's server watches for.
 const KEYS_EVERY: Duration = Duration::from_secs(1);
@@ -1468,7 +1456,9 @@ impl Screen {
             DaemonMessage::Reachability { .. } => {}
             // Asked only by another machine's daemon, as it delegates a task.
             DaemonMessage::Repositories { .. } => {}
-            DaemonMessage::Machines { machines } if machine == Machine::HERE => self.machines_listed(app, machines),
+            DaemonMessage::Machines { machines, codes } if machine == Machine::HERE => {
+                self.machines_listed(app, machines, codes);
+            }
             // Of the pairings of another machine's daemon, which this one has no say in.
             DaemonMessage::Machines { .. } => {}
         }
@@ -2696,30 +2686,21 @@ impl Screen {
         }
     }
 
-    /// Hands the machines page what this machine's daemon answered it, and says whether the page shows a code.
-    fn machines_answered(&mut self, app: &App, answered: Answered) -> bool {
-        let shows = self.machines_page.answered(app, answered, (self.now)());
+    /// Hands the machines page what this machine's daemon answered it.
+    fn machines_answered(&mut self, app: &App, answered: Answered) {
+        self.machines_page.answered(app, answered);
         if self.over == Some(Over::Machines) {
             self.draw_over(app);
         }
-        shows
     }
 
-    /// Has the machines page take it that time has passed, and says whether it still shows a code.
-    fn code_aged(&mut self, app: &App) -> bool {
-        let shows = self.machines_page.tick((self.now)());
-        if self.over == Some(Over::Machines) {
-            self.draw_over(app);
-        }
-        shows
-    }
-
-    /// Takes the machines this one is linked with, `linked`, as the daemon lists them now: each newly reached is linked to as one whose link has dropped is, and each no longer reached is
-    /// forgotten. A machine whose daemon refused this one's link is linked to again, as the change may be its linking
-    /// back to this one.
-    fn machines_listed(&mut self, app: &App, linked: &[Linked]) {
+    /// Takes the machines this one is linked with, `linked`, and its codes yet to be used, `codes`, as the daemon lists
+    /// them now: each machine newly reached, or switched on, is linked to as one whose link has dropped is, and each no
+    /// longer reached, or switched off, is forgotten. A machine whose daemon refused this one's link is linked to
+    /// again, as the change may be its linking back to this one.
+    fn machines_listed(&mut self, app: &App, linked: &[Linked], codes: &[UnusedCode]) {
         let mut machines = self.machines.clone();
-        let Changed { came, went } = machines.pair_with(linked.iter().filter_map(|linked| linked.reaches.clone()));
+        let Changed { came, went } = machines.pair_with(machine::linked_to(linked));
         for (machine, _) in went {
             self.forget_machine(app, machine, &machines);
         }
@@ -2732,7 +2713,7 @@ impl Screen {
         for (machine, name) in came.into_iter().chain(refused) {
             self.reach.link(machine, &name);
         }
-        self.machines_page.listed(linked.to_vec());
+        self.machines_page.listed(linked.to_vec(), codes.to_vec());
         self.redraw(app);
     }
 
@@ -7317,8 +7298,8 @@ mod tests {
         app.proxy().send(On { machine: a, said: list("/Users/a/app", "Port the app") }).unwrap();
         app.proxy().send(On { machine: b, said: list("/Users/b/web", "Fix the site") }).unwrap();
         let reached = |addresses| {
-            let reaches = Some(lithium_protocol::machines::Reached { name: "B".to_owned(), addresses });
-            DaemonMessage::Machines { machines: vec![Linked { reaches, allowed: None }] }
+            let reaches = Some(lithium_protocol::machines::Reached { name: "B".to_owned(), addresses, off: false });
+            DaemonMessage::Machines { machines: vec![Linked { reaches, allowed: None }], codes: Vec::new() }
         };
         app.proxy().send(reached(Vec::new())).unwrap();
         app.press("ctrl+t");

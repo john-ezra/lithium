@@ -1,8 +1,10 @@
 //! Pairing this machine with others, and linking to them, as the protocol crate's `machines` documentation
-//! describes: the codes this daemon makes, kept in memory alone, the listeners at which other machines pair with them
-//! and link to this one, the pairing this daemon makes with another's code, the pairing over Tailscale, as [`tailnet`]
-//! says, the two lists, kept in `machines` in the state directory, as [`files`] says, the links, as [`link`] says, and
-//! how other machines can reach this one, which has the daemon listen or not, as [`reachable`] says.
+//! describes: the codes this daemon makes, kept in memory alone, listed while they are good and unused, and revoked on
+//! request, the listeners at which other machines pair with them and link to this one, the pairing this daemon makes
+//! with another's code, the pairing over Tailscale, as [`tailnet`] says, the two lists, kept in `machines` in the state
+//! directory, as [`files`] says, with whether each machine reached is switched off, the links, as [`link`] says, with
+//! what the daemon has seen of those other machines hold to it, and how other machines can reach this one, which has
+//! the daemon listen or not, as [`reachable`] says.
 
 mod files;
 mod link;
@@ -19,15 +21,15 @@ use crate::tailscale;
 use files::{Access, Allowed, Reach};
 use lithium_protocol::machines::{
     GRANTED, HANDSHAKE_FRAME, LINK, Linked, MachinesAnswer, MachinesRequest, PAIRING, PairingCode, REFUSED, Reached,
-    SHARED_PORT, Side, TAILNET_PAIRING, name_fault,
+    SHARED_PORT, Side, TAILNET_PAIRING, UnusedCode, name_fault,
 };
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -53,18 +55,23 @@ pub(crate) struct Machines {
     /// The codes made and not yet used, each good until its time by the wall clock, which goes on while the machine
     /// sleeps.
     codes: Mutex<Vec<Code>>,
+    /// The number of the last code made.
+    coded: AtomicU64,
     /// Held while the key is made, and while a list is read and written again.
     writing: Mutex<()>,
     /// The addresses the daemon listens at now.
     listening: Mutex<Vec<SocketAddr>>,
     /// The links the machines allowed hold to this one, by the key of the machine that holds each.
     links: Mutex<Vec<(PublicKey, JoinHandle<()>)>>,
+    /// What the daemon has seen, since it started, of the links each machine holds to this one, kept nowhere else.
+    seen: Mutex<Vec<link::Seen>>,
     /// The machines allowed in memory alone, each while a pairing that asks it to reach this one waits on its answer,
     /// by that pairing's number, as [`tailnet`] says.
     awaited: Mutex<Vec<(u64, PublicKey)>>,
     /// The number of the last pairing to await a machine.
     awaits: AtomicU64,
-    /// Told each time a list is written, so that a client following the list shows the machines as they are.
+    /// Told each time a list is written, a code is made, used, or revoked, and a machine comes to hold a link to this
+    /// one or to hold none, so that a client following the list shows the machines and the codes as they are.
     changed: watch::Sender<()>,
     /// How other machines can reach this one.
     reachable: reachable::Setting,
@@ -77,6 +84,7 @@ pub(crate) enum Answered {
 }
 
 struct Code {
+    id: u64,
     psk: [u8; 32],
     name: String,
     expires: SystemTime,
@@ -89,9 +97,11 @@ impl Machines {
             directory,
             lifetime: CODE_LIFETIME,
             codes: Mutex::default(),
+            coded: AtomicU64::default(),
             writing: Mutex::default(),
             listening: Mutex::default(),
             links: Mutex::default(),
+            seen: Mutex::default(),
             awaited: Mutex::default(),
             awaits: AtomicU64::default(),
             changed: watch::channel(()).0,
@@ -99,15 +109,16 @@ impl Machines {
         }
     }
 
-    /// What tells of each change to either list from now on.
+    /// What tells of each change to what [`Self::lists`] gives from now on.
     pub(crate) fn follow(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
 
-    /// Each machine this one is linked with, as [`MachinesRequest::List`] answers them, or why the lists cannot be read.
-    pub(crate) fn lists(&self) -> Result<Vec<Linked>, String> {
+    /// Each machine this one is linked with, and each code yet to be used, as [`MachinesRequest::List`] answers them,
+    /// or why the lists cannot be read.
+    pub(crate) fn lists(&self) -> Result<(Vec<Linked>, Vec<UnusedCode>), String> {
         match self.list()? {
-            MachinesAnswer::Machines { machines } => Ok(machines),
+            MachinesAnswer::Machines { machines, codes } => Ok((machines, codes)),
             _ => unreachable!("a list answers with the lists"),
         }
     }
@@ -128,6 +139,8 @@ impl Machines {
             }
             MachinesRequest::Reachability => Ok(self.reachability_answer()),
             MachinesRequest::SetReachability { by } => self.set_reachability(by).await,
+            MachinesRequest::Switch { name, on } => self.switch(&name, on),
+            MachinesRequest::Revoke { code } => self.revoke(code),
         };
         Answered::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
     }
@@ -142,9 +155,51 @@ impl Machines {
         self.key()?;
         let code = noise::new_code().map_err(said)?;
         let expires = SystemTime::now() + self.lifetime;
-        lock(&self.codes).push(Code { psk: pre_shared_key(&code), name, expires });
+        let id = self.coded.fetch_add(1, Ordering::Relaxed) + 1;
+        lock(&self.codes).push(Code { id, psk: pre_shared_key(&code), name, expires });
+        self.changed.send_replace(());
         let listening = lock(&self.listening).clone();
-        Ok(MachinesAnswer::Code { code, seconds: self.lifetime.as_secs(), listening })
+        Ok(MachinesAnswer::Code { id, code, seconds: self.lifetime.as_secs(), listening })
+    }
+
+    /// The codes made that are good still and yet to be used, letting go of those run out.
+    fn unused(&self) -> Vec<UnusedCode> {
+        let mut codes = lock(&self.codes);
+        let now = SystemTime::now();
+        codes.retain(|code| code.expires > now);
+        let unused =
+            |code: &Code| UnusedCode { id: code.id, name: code.name.clone(), expires: since_epoch(code.expires) };
+        codes.iter().map(unused).collect()
+    }
+
+    /// Revokes the code numbered `id`: a pairing that opened with it and has yet to end is refused, as one whose code
+    /// was used meanwhile is.
+    fn revoke(&self, id: u64) -> Result<MachinesAnswer, String> {
+        let revoked = {
+            let mut codes = lock(&self.codes);
+            codes.iter().position(|code| code.id == id).map(|at| codes.remove(at))
+        };
+        if revoked.is_none() {
+            return Err("this machine holds no such code: it was used or revoked, or it ran out".to_owned());
+        }
+        self.changed.send_replace(());
+        Ok(MachinesAnswer::Done)
+    }
+
+    /// Switches the machine reached as `name` on or off, and tells of it whether or not that changed anything, so that
+    /// whoever asked hears how it stands.
+    fn switch(&self, name: &str, on: bool) -> Result<MachinesAnswer, String> {
+        let _writing = lock(&self.writing);
+        let mut reaches = files::read_reaches(&self.directory).map_err(said)?;
+        let Some(reach) = reaches.iter_mut().find(|reach| reach.name == name) else {
+            return Err("this machine reaches no machine by that name".to_owned());
+        };
+        if reach.off == on {
+            reach.off = !on;
+            files::write_reaches(&self.directory, reaches).map_err(said)?;
+        }
+        self.changed.send_replace(());
+        Ok(MachinesAnswer::Done)
     }
 
     async fn pair(&self, name: String, address: SocketAddr, code: &PairingCode) -> Result<MachinesAnswer, String> {
@@ -167,7 +222,7 @@ impl Machines {
             return Err("this machine came to reach another machine by that name as it paired".to_owned());
         }
         reaches.retain(|reach| reach.key != target);
-        reaches.push(Reach { name, addresses: vec![address], key: target });
+        reaches.push(Reach { name, addresses: vec![address], key: target, off: false });
         files::write_reaches(&self.directory, reaches).map_err(|error| {
             format!("the other machine allows this one, and this machine could not keep it: {error}")
         })?;
@@ -176,20 +231,22 @@ impl Machines {
     }
 
     /// Each machine of either list once, by its key: those reached, in their order, each with the name it is allowed
-    /// under if it is, and then those only allowed.
+    /// under if it is, and then those only allowed, each machine allowed with how its links to this one stand; and the
+    /// codes yet to be used.
     fn list(&self) -> Result<MachinesAnswer, String> {
         let reaches = files::read_reaches(&self.directory).map_err(said)?;
         let mut allowed = files::read_allowed(&self.directory).map_err(said)?;
+        let stands = |allowed: Allowed| self.stands(allowed.name, allowed.key);
         let mut machines: Vec<Linked> = reaches
             .into_iter()
             .map(|reach| {
                 let also = allowed.iter().position(|allowed| allowed.key == reach.key).map(|at| allowed.remove(at));
-                let reached = Reached { name: reach.name, addresses: reach.addresses };
-                Linked { reaches: Some(reached), allowed: also.map(|allowed| allowed.name) }
+                let reached = Reached { name: reach.name, addresses: reach.addresses, off: reach.off };
+                Linked { reaches: Some(reached), allowed: also.map(stands) }
             })
             .collect();
-        machines.extend(allowed.into_iter().map(|allowed| Linked { reaches: None, allowed: Some(allowed.name) }));
-        Ok(MachinesAnswer::Machines { machines })
+        machines.extend(allowed.into_iter().map(|allowed| Linked { reaches: None, allowed: Some(stands(allowed)) }));
+        Ok(MachinesAnswer::Machines { machines, codes: self.unused() })
     }
 
     /// Forgets the machine kept as `name` in the list `side`, and, `both_ways`, the machine of the same key in the
@@ -386,9 +443,8 @@ impl Machines {
             allowed.push(Allowed { name, key: caller, access: Access::FullControl });
             files::write_allowed(&self.directory, allowed).map(|()| true)
         });
-        if matches!(kept, Ok(true)) {
-            self.changed.send_replace(());
-        }
+        // The code is used whatever came of it.
+        self.changed.send_replace(());
         kept.unwrap_or_else(|error| {
             eprintln!("lithiumd: cannot keep the pairing another machine made: {error}");
             false
@@ -435,6 +491,11 @@ fn named(name: &str) -> Result<(), String> {
 
 fn said(error: io::Error) -> String {
     error.to_string()
+}
+
+/// `time` in seconds since the Unix epoch, as the protocol says a time.
+fn since_epoch(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

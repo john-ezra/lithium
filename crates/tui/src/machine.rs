@@ -4,10 +4,11 @@
 //! its machine as well.
 //!
 //! The machines this one pairs with change while the interface runs, as the user pairs with one or forgets one,
-//! here or elsewhere, so a machine is known by a number the interface gives it as it first learns of it, which no
-//! other machine is given while the interface runs, not by its place among the others: what is held of a machine
-//! forgotten names it alone, and nothing of it can be taken for another machine's, one paired later under the same
-//! name included.
+//! here or elsewhere, or switches one off, which the interface then links to no more than to one forgotten, as T3
+//! Code shows nothing of an environment switched off, so a machine is known by a number the interface gives it as it
+//! first learns of it, which no other machine is given while the interface runs, not by its place among the others:
+//! what is held of a machine forgotten names it alone, and nothing of it can be taken for another machine's, one
+//! paired later under the same name included.
 //!
 //! A machine stays the one it was only while the daemon lists it under the same name at the same addresses. The
 //! daemon tells a machine apart by its key, but lists no key to its clients, as `lithium pair --list` shows none, so
@@ -15,7 +16,7 @@
 //! lists, so a machine forgotten and another paired under its name may be heard of as one change: a machine of the
 //! same name at other addresses is taken for a machine of its own, whose link starts anew.
 
-use lithium_protocol::machines::Reached;
+use lithium_protocol::machines::{Linked, Reached};
 use lithium_protocol::{ProjectId, ThreadId};
 use std::rc::Rc;
 
@@ -45,6 +46,12 @@ impl<Id> At<Id> {
 pub type ThreadAt = At<ThreadId>;
 pub type ProjectAt = At<ProjectId>;
 
+/// The machines the interface links to, of `linked`, those the daemon lists: each this machine reaches that is
+/// switched on.
+pub fn linked_to(linked: &[Linked]) -> impl Iterator<Item = Reached> {
+    linked.iter().filter_map(|linked| linked.reaches.clone()).filter(|reached| !reached.off)
+}
+
 /// What the interface calls the machine it runs on, beside the names it gave the machines it pairs with.
 pub const THIS_MACHINE: &str = "this machine";
 
@@ -69,7 +76,7 @@ pub struct Changed {
 impl Machines {
     /// This machine, and the machines it pairs with, `paired`, as its daemon lists them.
     pub fn new(paired: impl IntoIterator<Item = Reached>) -> Self {
-        let here = Reached { name: THIS_MACHINE.to_owned(), addresses: Vec::new() };
+        let here = Reached { name: THIS_MACHINE.to_owned(), addresses: Vec::new(), off: false };
         let mut machines = Self { named: Rc::new([(Machine::HERE, here)]), next: 1 };
         machines.pair_with(paired);
         machines

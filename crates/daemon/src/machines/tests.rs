@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::Store;
 use crate::store::tests::TestDirectory;
-use lithium_protocol::machines::ReachableBy;
+use lithium_protocol::machines::{self, ReachableBy};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tokio::io::AsyncReadExt;
@@ -75,20 +75,30 @@ async fn said_of(machines: &Machines, request: MachinesRequest) -> MachinesAnswe
     }
 }
 
+/// The machines `answer` lists, each allowed as one that has held no link, so that a list is told from another by
+/// what is linked alone.
 fn listed(answer: MachinesAnswer) -> Vec<Linked> {
     match answer {
-        MachinesAnswer::Machines { machines, .. } => machines,
+        MachinesAnswer::Machines { machines, .. } => {
+            let unlinked = |allowed: machines::Allowed| only_allowed(&allowed.name);
+            machines.into_iter().map(|linked| Linked { allowed: linked.allowed.map(unlinked), ..linked }).collect()
+        }
         other => panic!("no list: {other:?}"),
     }
+}
+
+/// A machine allowed as `name` that has held no link to this one.
+fn only_allowed(name: &str) -> machines::Allowed {
+    machines::Allowed { name: name.to_owned(), connected: false, last_connected: None }
 }
 
 /// Machines this one reaches, at one address each, and machines that only reach it.
 fn machines(reaches: &[(&str, SocketAddr)], allowed: &[&str]) -> Vec<Linked> {
     let reached = reaches.iter().map(|(name, address)| Linked {
-        reaches: Some(Reached { name: (*name).to_owned(), addresses: vec![*address] }),
+        reaches: Some(Reached { name: (*name).to_owned(), addresses: vec![*address], off: false }),
         allowed: None,
     });
-    reached.chain(allowed.iter().map(|name| Linked { reaches: None, allowed: Some((*name).to_owned()) })).collect()
+    reached.chain(allowed.iter().map(|name| Linked { reaches: None, allowed: Some(only_allowed(name)) })).collect()
 }
 
 /// A target that made a code for "Framework", listening, and a caller that paired with it as "Mac mini".

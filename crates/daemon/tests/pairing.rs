@@ -6,7 +6,7 @@ mod client;
 
 use client::{Client, SocketPath, temp_folder};
 use lithium_protocol::machines::{
-    Linked, MachinesAnswer, MachinesHello, MachinesRequest, PairingCode, ReachableBy, Reached, Side, Ways,
+    Allowed, Linked, MachinesAnswer, MachinesHello, MachinesRequest, PairingCode, ReachableBy, Reached, Side, Ways,
 };
 use lithium_protocol::{ItemKind, Writer, decode, encode};
 use lithiumd::REPLY;
@@ -74,10 +74,14 @@ impl<'a> Daemon<'a> {
         decode(&lines.next().unwrap().unwrap()).unwrap()
     }
 
-    /// Each machine the daemon is linked with, as `lithium pair --list` asks.
+    /// Each machine the daemon is linked with, as `lithium pair --list` asks, each allowed as one that has held no
+    /// link, so that a list is told from another by what is linked alone.
     fn linked(&self) -> Vec<Linked> {
         match self.ask(&MachinesRequest::List) {
-            MachinesAnswer::Machines { machines, .. } => machines,
+            MachinesAnswer::Machines { machines, .. } => {
+                let unlinked = |allowed: Allowed| only_allowed(&allowed.name);
+                machines.into_iter().map(|linked| Linked { allowed: linked.allowed.map(unlinked), ..linked }).collect()
+            }
             other => panic!("no list: {other:?}"),
         }
     }
@@ -150,13 +154,18 @@ fn neither_daemon_logs_a_code_or_a_key_as_they_pair() {
 
 /// A machine this one reaches as `name` at `address`, allowed under `allowed`, if it reaches this one too.
 fn reaching(name: &str, address: SocketAddr, allowed: Option<&str>) -> Linked {
-    let reaches = Some(Reached { name: name.to_owned(), addresses: vec![address] });
-    Linked { reaches, allowed: allowed.map(str::to_owned) }
+    let reaches = Some(Reached { name: name.to_owned(), addresses: vec![address], off: false });
+    Linked { reaches, allowed: allowed.map(only_allowed) }
 }
 
 /// A machine that reaches this one, allowed under `name`, and is not reached by it.
 fn reached_by(name: &str) -> Linked {
-    Linked { reaches: None, allowed: Some(name.to_owned()) }
+    Linked { reaches: None, allowed: Some(only_allowed(name)) }
+}
+
+/// A machine allowed as `name` that has held no link to this one.
+fn only_allowed(name: &str) -> Allowed {
+    Allowed { name: name.to_owned(), connected: false, last_connected: None }
 }
 
 /// A target listening on loopback and a caller that reaches it as "Mac mini", the target allowing it as "Framework".
@@ -201,6 +210,49 @@ async fn a_machine_forgotten_loses_its_link_and_is_refused_another() {
     assert_eq!(linked.line().await, None);
     let (_, answer) = Client::link(&caller_path.0, "Mac mini").await;
     assert!(matches!(answer, MachinesAnswer::Refused { .. }), "{answer:?}");
+}
+
+/// A machine switched off stays kept and is linked to by nothing of this machine's, its daemon started again
+/// included, until it is switched on, when it links with nothing paired anew.
+#[tokio::test]
+async fn a_machine_switched_off_is_kept_and_not_linked_to_though_its_daemon_starts_again_until_it_is_switched_on() {
+    let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
+    let (_target, caller) = paired(&target_path, &caller_path);
+    let switch = |caller: &Daemon, on| caller.ask(&MachinesRequest::Switch { name: "Mac mini".to_owned(), on });
+
+    assert_eq!(switch(&caller, false), MachinesAnswer::Done);
+    caller.stop();
+    let caller = Daemon::start(&caller_path, "");
+    let kept = caller.linked();
+    let (_, off) = Client::link(&caller_path.0, "Mac mini").await;
+    assert_eq!(switch(&caller, true), MachinesAnswer::Done);
+    let (_, on) = Client::link(&caller_path.0, "Mac mini").await;
+
+    assert_eq!(kept.iter().map(|linked| (linked.name(), linked.is_off())).collect::<Vec<_>>(), [("Mac mini", true)]);
+    assert!(matches!(off, MachinesAnswer::Refused { .. }), "{off:?}");
+    assert_eq!(on, MachinesAnswer::Done);
+}
+
+/// A code revoked pairs no machine, and leaves another code of the same daemon good.
+#[test]
+fn a_code_revoked_pairs_no_machine_and_another_code_still_does() {
+    let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
+    let (target, caller) = (Daemon::start(&target_path, "127.0.0.1:0"), Daemon::start(&caller_path, ""));
+    let address = listening(&target);
+    let code_for = |name: &str| match target.ask(&MachinesRequest::Allow { name: name.to_owned() }) {
+        MachinesAnswer::Code { id, code, .. } => (id, code),
+        other => panic!("no code: {other:?}"),
+    };
+    let ((revoked, taken_back), (_, good)) = (code_for("Framework"), code_for("Elsewhere"));
+    let pair = |code| caller.ask(&MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code });
+
+    assert_eq!(target.ask(&MachinesRequest::Revoke { code: revoked }), MachinesAnswer::Done);
+    let with_revoked = pair(taken_back);
+    let with_good = pair(good);
+
+    assert!(matches!(with_revoked, MachinesAnswer::Refused { .. }), "{with_revoked:?}");
+    assert_eq!(with_good, MachinesAnswer::Done);
+    assert_eq!(target.linked(), [reached_by("Elsewhere")]);
 }
 
 /// A stand-in for this machine's `tailscale`, in a folder beside the socket at `path`, saying that this machine is
@@ -332,7 +384,7 @@ async fn a_machine_set_to_be_reached_by_nobody_is_reached_by_none_though_started
         known: None,
     };
     assert!(matches!(caller.ask(&pair), MachinesAnswer::Refused { .. }));
-    let nothing = MachinesAnswer::Machines { machines: Vec::new() };
+    let nothing = MachinesAnswer::Machines { machines: Vec::new(), codes: Vec::new() };
     assert_eq!((caller.ask(&MachinesRequest::List), target.ask(&MachinesRequest::List)), (nothing.clone(), nothing));
     let (code, _) = code_for(&target, "Framework");
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, code };

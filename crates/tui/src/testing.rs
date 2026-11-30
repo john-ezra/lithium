@@ -175,7 +175,11 @@ pub(crate) fn among(
     paired: &[&str],
     on: impl FnOnce(&Machines) -> Machine,
 ) -> (TestApp, Machines, SentTo) {
-    let machines = Machines::new(paired.iter().map(|name| Reached { name: (*name).to_owned(), addresses: Vec::new() }));
+    let machines = Machines::new(paired.iter().map(|name| Reached {
+        name: (*name).to_owned(),
+        addresses: Vec::new(),
+        off: false,
+    }));
     let sent = Rc::new(RefCell::new(Vec::new()));
     let app = built(width, height, start, Drafts::none(), machines.clone(), on(&machines), {
         let sent = sent.clone();

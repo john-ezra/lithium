@@ -20,6 +20,13 @@
 //! A daemon keeps the machines it reaches and those it allows in two lists, and knows a machine in both, possibly by two
 //! names, for one by its key. So it tells its clients of each machine once, as a [`Linked`], with each way it is linked.
 //!
+//! A machine this one reaches is switched on until [`MachinesRequest::Switch`] switches it off, which the daemon keeps
+//! with the pairing: it stays kept, under its name, and the daemon links nothing to it, for an interface or for an
+//! agent, until it is switched on again, when it links as before with nothing paired anew. Of a machine it allows, the
+//! daemon says whether it holds a link to this one now, and when it last came to, as it has seen since it started and
+//! keeps in memory alone. And it lists the codes it made that no machine has used, each by a number
+//! [`MachinesRequest::Revoke`] takes, so that a code not yet used can be taken back.
+//!
 //! # The pairing code
 //!
 //! 16 random bytes, written as 26 characters of Crockford's base32 alphabet, `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, the
@@ -81,7 +88,7 @@ use std::net::{IpAddr, SocketAddr};
 
 /// The version of the machines protocol's messages. Any change a peer of the previous version would misread raises
 /// it.
-pub const MACHINES_VERSION: u32 = 4;
+pub const MACHINES_VERSION: u32 = 5;
 
 /// The line a client sends first to speak the machines protocol, and the line the daemon answers it with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +124,8 @@ pub enum MachinesRequest {
     /// Pairs with the machine at `address` with the code it made, and keeps it as `name`, to reach at that address.
     /// Answered with [`MachinesAnswer::Done`] once both sides keep the pairing.
     Pair { name: String, address: SocketAddr, code: PairingCode },
-    /// Each machine this one is linked with. Answered with [`MachinesAnswer::Machines`].
+    /// Each machine this one is linked with, and each code it made that is yet to be used. Answered with
+    /// [`MachinesAnswer::Machines`].
     List,
     /// Forgets the machine `name` in the list `side`, and, `both_ways`, in the other list too, where the daemon finds it
     /// by its key, ending every link a machine forgotten from the machines allowed holds to this one. Answered with
@@ -155,21 +163,33 @@ pub enum MachinesRequest {
     /// stopping its listening at once. Answered with [`MachinesAnswer::Reachability`] once it is in force, or with
     /// [`MachinesAnswer::Refused`], changing nothing, where it cannot be kept or the daemon has nowhere to listen.
     SetReachability { by: ReachableBy },
+    /// Switches the machine `name`, which this one reaches, on or off, from now on and on every later start of the
+    /// daemon. Off, it stays kept, and a [`MachinesRequest::Link`] to it is refused. Answered with
+    /// [`MachinesAnswer::Done`].
+    Switch { name: String, on: bool },
+    /// Revokes the code numbered `code`, which no machine can pair with from then on. Answered with
+    /// [`MachinesAnswer::Done`], or with [`MachinesAnswer::Refused`] where the daemon holds no such code, as one used,
+    /// revoked, or run out.
+    Revoke { code: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesAnswer {
-    /// The code an [`MachinesRequest::Allow`] made, good for `seconds`, and the addresses the daemon listens at now.
+    /// The code an [`MachinesRequest::Allow`] made, good for `seconds`, the number the daemon lists it by, and the
+    /// addresses the daemon listens at now.
     Code {
+        id: u64,
         code: PairingCode,
         seconds: u64,
         listening: Vec<SocketAddr>,
     },
     /// Each machine this one is linked with, the machines it reaches first, in the order it keeps them, and then
-    /// those that only reach it. Where the daemon listens is [`MachinesAnswer::Reachability`]'s to say.
+    /// those that only reach it, and each code it made that is good still and yet to be used, in the order they were
+    /// made. Where the daemon listens is [`MachinesAnswer::Reachability`]'s to say.
     Machines {
         machines: Vec<Linked>,
+        codes: Vec<UnusedCode>,
     },
     /// The devices a [`MachinesRequest::Tailnet`] asked for, in the order of their names, and this machine's own
     /// addresses on the tailnet, as its Tailscale gives them, which [`reached_back_at`] crosses with where the daemon
@@ -236,6 +256,33 @@ pub struct Entry {
 pub struct Reached {
     pub name: String,
     pub addresses: Vec<SocketAddr>,
+    /// Whether it is switched off: kept, and linked to by nothing of this machine's until it is switched on again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+}
+
+/// A machine allowed to reach this one, and what the daemon has seen of its links to this one since it started, which
+/// it keeps in memory alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Allowed {
+    pub name: String,
+    /// Whether it holds a link to this one now.
+    pub connected: bool,
+    /// When it last came to hold a link to this one where it held none, in seconds since the Unix epoch, if it has
+    /// since the daemon started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_connected: Option<u64>,
+}
+
+/// A code the daemon made for one machine to pair with this one, which none has used yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnusedCode {
+    /// The number [`MachinesRequest::Revoke`] takes, which no other code of this daemon has while it runs.
+    pub id: u64,
+    /// The name this machine will know the machine that uses it by.
+    pub name: String,
+    /// When it runs out, in seconds since the Unix epoch.
+    pub expires: u64,
 }
 
 /// A machine this one is linked with, which the daemon knows for one by its key, and each way it is linked: never
@@ -245,15 +292,25 @@ pub struct Linked {
     /// The name this machine reaches it by, and where, if this machine reaches it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaches: Option<Reached>,
-    /// The name this machine allows it to reach this one under, if it may.
+    /// The name this machine allows it to reach this one under, and how its links stand, if it may.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed: Option<String>,
+    pub allowed: Option<Allowed>,
 }
 
 impl Linked {
     /// The name it is shown by: the one it is reached by, or else the one it is allowed under.
     pub fn name(&self) -> &str {
-        self.reaches.as_ref().map(|reached| reached.name.as_str()).or(self.allowed.as_deref()).unwrap_or_default()
+        self.reaches.as_ref().map(|reached| reached.name.as_str()).or(self.allowed_as()).unwrap_or_default()
+    }
+
+    /// The name it is allowed to reach this machine under, if it may.
+    pub fn allowed_as(&self) -> Option<&str> {
+        self.allowed.as_ref().map(|allowed| allowed.name.as_str())
+    }
+
+    /// Whether this machine reaches it and it is switched off.
+    pub fn is_off(&self) -> bool {
+        self.reaches.as_ref().is_some_and(|reached| reached.off)
     }
 }
 

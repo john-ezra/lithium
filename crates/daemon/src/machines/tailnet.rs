@@ -219,7 +219,7 @@ impl Machines {
                     reach.addresses = vec![address];
                     reached_as = Some(reach.name.clone());
                 }
-                None => reaches.push(Reach { name: name.to_owned(), addresses: vec![address], key }),
+                None => reaches.push(Reach { name: name.to_owned(), addresses: vec![address], key, off: false }),
             }
             files::write_reaches(&self.directory, reaches)?;
         }

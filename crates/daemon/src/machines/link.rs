@@ -1,13 +1,14 @@
 //! Links, as the protocol crate's `machines` documentation describes them: the link this daemon makes for a client of
-//! its own to a machine it reaches, the links the machines it allows make to it, and the carrying of a connection's
-//! bytes over either. Nothing that passes over a link is kept or logged.
+//! its own to a machine it reaches, unless that machine is switched off, the links the machines it allows make to it,
+//! with whether each holds one now and when it last came to, and the carrying of a connection's bytes over either.
+//! Nothing that passes over a link is kept or logged.
 
 use super::noise::{self, PublicKey, read_frame, read_handshake, remote, write_handshake};
-use super::{Machines, files, lock, said};
-use lithium_protocol::machines::{HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, MachinesAnswer, QUIET_FOR, SILENT_FOR};
+use super::{Machines, files, lock, said, since_epoch};
+use lithium_protocol::machines::{Allowed, HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, MachinesAnswer, QUIET_FOR, SILENT_FOR};
 use std::io;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -22,6 +23,58 @@ const BETWEEN: usize = 64 * 1024;
 pub(crate) struct Channel {
     stream: TcpStream,
     transport: snow::TransportState,
+}
+
+/// What the daemon has seen of the links one machine holds to this one since it started.
+pub(super) struct Seen {
+    key: PublicKey,
+    /// How many it holds now.
+    links: usize,
+    /// When it last came to hold one where it held none, as T3 Code keeps when a client last connected.
+    last_connected: SystemTime,
+}
+
+/// A link another machine holds to this one, counted among those it holds for as long as this lasts.
+struct Held {
+    machines: Arc<Machines>,
+    key: PublicKey,
+}
+
+impl Held {
+    /// Counts a link the machine whose key is `key` has come to hold, and tells of it if it held none.
+    fn begin(machines: Arc<Machines>, key: PublicKey) -> Self {
+        let first = {
+            let mut seen = lock(&machines.seen);
+            let at = seen.iter().position(|seen| seen.key == key).unwrap_or_else(|| {
+                seen.push(Seen { key, links: 0, last_connected: SystemTime::UNIX_EPOCH });
+                seen.len() - 1
+            });
+            seen[at].links += 1;
+            if seen[at].links == 1 {
+                seen[at].last_connected = SystemTime::now();
+            }
+            seen[at].links == 1
+        };
+        if first {
+            machines.changed.send_replace(());
+        }
+        Self { machines, key }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let last = {
+            let mut seen = lock(&self.machines.seen);
+            seen.iter_mut().find(|seen| seen.key == self.key).is_some_and(|seen| {
+                seen.links -= 1;
+                seen.links == 0
+            })
+        };
+        if last {
+            self.machines.changed.send_replace(());
+        }
+    }
 }
 
 /// Why an address gave no link: it did not answer, so the next may, or it refused this machine.
@@ -41,6 +94,12 @@ impl Machines {
                 "this machine reaches no machine named {name}: pair with it first, with lithium pair"
             )));
         };
+        if reach.off {
+            return Err(refused(format!(
+                "{name} is switched off on this machine, so nothing here links to it and no agent here works there: \
+                 the user switches it on from the machines page, or with lithium pair --switch-on"
+            )));
+        }
         let own = self.key().map_err(refused)?;
         let mut unanswered = Vec::new();
         for address in reach.addresses {
@@ -92,15 +151,32 @@ impl Machines {
         Ok(Some((Channel { stream, transport }, caller)))
     }
 
+    /// How the links of the machine allowed as `name`, whose key is `key`, stand, as the daemon has seen since it
+    /// started.
+    pub(super) fn stands(&self, name: String, key: PublicKey) -> Allowed {
+        let seen = lock(&self.seen);
+        let seen = seen.iter().find(|seen| seen.key == key);
+        let last_connected = seen.map(|seen| since_epoch(seen.last_connected));
+        Allowed { name, connected: seen.is_some_and(|seen| seen.links > 0), last_connected }
+    }
+
     /// Hands `serve` the connection the link `channel` from the machine whose key is `caller` carries, and carries it
     /// until either end closes or that machine is forgotten.
-    pub(super) fn serve_link(&self, channel: Channel, caller: PublicKey, serve: &mpsc::UnboundedSender<DuplexStream>) {
+    pub(super) fn serve_link(
+        self: &Arc<Self>,
+        channel: Channel,
+        caller: PublicKey,
+        serve: &mpsc::UnboundedSender<DuplexStream>,
+    ) {
         let (here, served) = tokio::io::duplex(BETWEEN);
         if serve.send(served).is_err() {
             return;
         }
         let (reader, writer) = tokio::io::split(here);
+        let held = Held::begin(self.clone(), caller);
         let carrying = tokio::spawn(async move {
+            // Dropped as the carrying ends, however it does.
+            let _held = held;
             match carry(channel, reader, writer).await {
                 Err(error) if !matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => {
                     eprintln!("lithiumd: a link from another machine failed: {error}");

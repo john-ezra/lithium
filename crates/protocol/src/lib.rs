@@ -202,7 +202,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 60;
+pub const PROTOCOL_VERSION: u32 = 61;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -883,11 +883,14 @@ pub enum DaemonMessage {
     },
     /// Each machine the daemon is linked with, as [`machines::MachinesAnswer::Machines`] lists them, for a connection
     /// of this machine's own that follows the list: after the [`DaemonMessage::List`] that answers it, and again
-    /// whenever a link is made or forgotten, by whichever client, or by another machine pairing with this one. Where
-    /// the daemon listens is told in [`DaemonMessage::Reachability`] alone. A connection that came over a link from
-    /// another machine is sent none.
+    /// whenever a link is made, forgotten, or switched, by whichever client, or by another machine pairing with this
+    /// one, whenever a machine allowed comes to hold a link to this one or to hold none, and whenever a code is made,
+    /// used, or revoked. A code that runs out is told of by nothing: `codes` says when each does. Where the daemon
+    /// listens is told in [`DaemonMessage::Reachability`] alone. A connection that came over a link from another
+    /// machine is sent none.
     Machines {
         machines: Vec<machines::Linked>,
+        codes: Vec<machines::UnusedCode>,
     },
 }
 
