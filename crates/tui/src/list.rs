@@ -1,10 +1,11 @@
 //! The list of the daemon's projects, each with its threads under it: where each stands, what it is about, its
 //! branch, and its agent. A project is added from here by typing its folder's path, renamed, removed, and given its
-//! own defaults for new threads, as T3 Code's sidebar of a folder for each project has them. A thread is renamed,
-//! pinned, settled, and archived from here, as T3 Code's menu of a thread has them: within each project the pinned
-//! threads come first, then the active, and then the settled, under a row that opens to show them, as T3 Code's
-//! sidebar has its sections; and the archived threads show apart, in a list of their own, from which they are
-//! unarchived or deleted.
+//! own defaults for new threads, as T3 Code's sidebar of a folder for each project has them; where more than one
+//! machine can take a project, the list asks which first, as T3 Code's palette does. A thread is renamed, pinned,
+//! settled, and archived from here, as T3 Code's menu of a thread has them: within each project the pinned threads
+//! come first, then the active, and then the settled, under a row that opens to show them, as T3 Code's sidebar has
+//! its sections; and the archived threads show apart, in a list of their own, from which they are unarchived or
+//! deleted.
 //!
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
@@ -16,6 +17,7 @@
 //! value, made as it is asked for and dropped as it ends, however it ends, so that nothing of one acts for another, or
 //! for none.
 
+use crate::chooser::{Drawn, draw_choices};
 use crate::conversation::ARM_AFTER;
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
@@ -102,8 +104,10 @@ enum Spot {
     Settled(Key),
 }
 
-/// What the list asks the user to type, in the row under its question.
+/// What the list asks the user, at its foot: to choose, or to type in the row under its question.
 enum Asking {
+    /// Which machine to add a project on, the cursor on this one, or on the first where this one is not among them.
+    Machine(Machine),
     /// The path of a folder to add as a project of the machine.
     Folder(Machine),
     /// A new name for the project or the thread.
@@ -134,8 +138,10 @@ pub struct List {
     deleting: HashMap<ThreadAt, Deletion>,
     /// The projects whose removal the daemon has yet to answer, each as the list named it when it was confirmed.
     removing: HashMap<ProjectAt, String>,
-    /// What the user is asked to type, if anything, which `input` takes while it shows, in `typing`, after `prompt`.
+    /// What the user is asked, if anything: to choose a machine, among `choices`, or to type, which `input` takes while
+    /// it shows, in `typing`, after `prompt`.
     asking: Option<Asking>,
+    choices: View,
     typing: View,
     prompt: Text,
     input: Input,
@@ -354,7 +360,8 @@ use Named::{Command as Run, Own};
 
 /// The keys the list's keys line names, the most important first, but for those on a thread in the list, which depend
 /// on the thread, as [`List::keys_now`] says: on a project; with no project; on the row of a project's settled threads,
-/// shut and open; in the archived threads, on a thread and elsewhere; and while it asks for a folder or a name.
+/// shut and open; in the archived threads, on a thread and elsewhere; and while it asks for a machine, a folder, or a
+/// name.
 const PROJECT_KEYS: &[Named] = &[
     Own("enter", "new thread"),
     Own("esc", "back"),
@@ -418,6 +425,7 @@ const THREAD_KEYS: &[Named] = &[
 const ARCHIVED_KEYS: &[Named] =
     &[Run(Command::Unarchive), Run(Command::Delete), Own("esc", "back"), Own("↑↓", "choose"), Own("ctrl+c", "quit")];
 const ARCHIVE_KEYS: &[Named] = &[Own("esc", "back"), Own("↑↓", "choose"), Own("ctrl+c", "quit")];
+const MACHINE_KEYS: &[Named] = &[Own("enter", "choose"), Own("esc", "cancel"), Own("↑↓", "move")];
 const ADD_KEYS: &[Named] = &[Own("enter", "add"), Own("esc", "cancel")];
 const RENAME_KEYS: &[Named] = &[Own("enter", "rename"), Own("esc", "cancel")];
 
@@ -547,8 +555,9 @@ impl List {
         let prompt = Text::new(app, "").fg(theme.muted).shrink(0.0).wrap(WrapMode::None);
         let input = Input::new(app);
         let typing = View::new(app).padding_x(1).child(&prompt).child(&input).visible(false);
+        let choices = View::new(app).column().shrink(0.0).visible(false);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-        let foot = View::new(app).column().shrink(0.0).child(&notice).child(&typing).child(&keys);
+        let foot = View::new(app).column().shrink(0.0).child(&notice).child(&choices).child(&typing).child(&keys);
         // As wide as its room, which the screen gives it.
         let view = View::new(app).column().shrink(0.0).child(&bar).child(&rows).child(&foot);
         view.visible(false);
@@ -567,6 +576,7 @@ impl List {
             deleting: HashMap::new(),
             removing: HashMap::new(),
             asking: None,
+            choices,
             typing,
             prompt,
             input,
@@ -608,6 +618,8 @@ impl List {
         self.bar.padding_edge(Edge::Left, left);
         self.notice.padding_edge(Edge::Left, left);
         self.typing.padding_edge(Edge::Left, left);
+        // Each choice begins with a column of its own, as the keys do.
+        self.choices.padding_edge(Edge::Left, left - 1);
         // Each line of the keys begins with a column of its own.
         self.keys.padding_edge(Edge::Left, left - 1);
     }
@@ -904,6 +916,7 @@ impl List {
         self.asking = None;
         self.covered = false;
         self.typing.visible(false);
+        self.choices.visible(false);
     }
 
     /// Takes it that the palette covers the list, until [`List::shown_again`]: beside the palette the list draws as
@@ -917,7 +930,7 @@ impl List {
     pub fn shown_again(&mut self) {
         self.covered = false;
         // What is typed shows again before it is drawn, so that it can take the keyboard back.
-        self.typing.visible(self.asking.is_some());
+        self.typing.visible(self.types());
         if let Some(confirming) = &mut self.confirming {
             confirming.showing = None;
         }
@@ -1123,7 +1136,12 @@ impl List {
     /// Whether `key` goes on to what the user is asked to type, rather than to the list, which takes only enter and
     /// escape then.
     pub fn passes(&self, key: &KeyEvent) -> bool {
-        self.asking.is_some() && self.confirming.is_none() && !key.matches("enter") && !key.matches("escape")
+        self.types() && self.confirming.is_none() && !key.matches("enter") && !key.matches("escape")
+    }
+
+    /// Whether the list asks the user to type something, rather than to choose.
+    fn types(&self) -> bool {
+        matches!(self.asking, Some(Asking::Folder(_) | Asking::Name(_)))
     }
 
     /// Acts on `key`, and says what the user chose by it, if anything. `here` is where the page the screen shows is,
@@ -1134,7 +1152,7 @@ impl List {
             return self.confirm(key);
         }
         if let Some(asking) = self.asking.take() {
-            return self.typed(app, key, asking, here);
+            return self.answered(app, key, asking, here);
         }
         self.said = None;
         let page = isize::try_from(self.drawn).unwrap_or(1).max(1);
@@ -1259,15 +1277,12 @@ impl List {
                 }
                 None
             }
+            // As T3 Code asks which machine wherever more than one can take a project, and else goes on with the one.
             (Command::AddProject, _) => {
-                let machine = match chosen {
-                    Some(Spot::Thread(thread)) => Some(thread.machine),
-                    Some(Spot::Project(key) | Spot::Settled(key)) => {
-                        self.acts_on(key, here.machine).map(|(project, _)| project.machine)
-                    }
-                    None => None,
-                };
-                self.ask(Asking::Folder(machine.unwrap_or(here.machine)), ADD_FROM);
+                match self.can_add_on()[..] {
+                    [only] => self.ask(Asking::Folder(only), ADD_FROM),
+                    _ => self.asking = Some(Asking::Machine(Machine::HERE)),
+                }
                 None
             }
             (Command::Notify, _) => Some(Chosen::Notify),
@@ -1356,9 +1371,47 @@ impl List {
         None
     }
 
-    /// Acts on `key`, enter or escape, while the list asks for what `asking` is: escape stops asking, and enter
-    /// takes what was typed, or says why not and asks again.
-    fn typed(&mut self, app: &App, key: &KeyEvent, asking: Asking, here: &Here) -> Option<Chosen> {
+    /// The machines a project can be added on, as T3 Code offers them: those whose links are up, this one first and
+    /// then the others by name, leaving out any that is down, as T3 Code leaves out one that is not connected. Where
+    /// none is up, this one alone, as before any machine was paired, so that what is typed is refused as unsent.
+    fn can_add_on(&self) -> Vec<Machine> {
+        let mut up: Vec<Machine> = self.machines.all().filter(|machine| !self.down.contains_key(machine)).collect();
+        up.sort_by_cached_key(|machine| (*machine != Machine::HERE, self.machines.name(*machine).to_lowercase()));
+        if up.is_empty() {
+            up.push(Machine::HERE);
+        }
+        up
+    }
+
+    /// The machines [`Self::can_add_on`] gives, and the place among them of the one under the cursor of the question
+    /// that asks which, `at`, or of the first, where `at` is no longer among them.
+    fn machine_choices(&self, at: Machine) -> (Vec<Machine>, usize) {
+        let machines = self.can_add_on();
+        let place = machines.iter().position(|machine| *machine == at).unwrap_or(0);
+        (machines, place)
+    }
+
+    /// Acts on `key`, but escape, while the list asks which machine to add a project on, the cursor on `at`: up and
+    /// down move it, and enter asks for the folder on the machine under it.
+    fn choose_machine(&mut self, key: &KeyEvent, at: Machine) -> Option<Chosen> {
+        let (machines, place) = self.machine_choices(at);
+        let by = match () {
+            () if key.matches("enter") => {
+                self.ask(Asking::Folder(machines[place]), ADD_FROM);
+                return None;
+            }
+            () if key.matches("up") => -1,
+            () if key.matches("down") => 1,
+            () => 0,
+        };
+        let place = place.saturating_add_signed(by).min(machines.len() - 1);
+        self.asking = Some(Asking::Machine(machines[place]));
+        None
+    }
+
+    /// Acts on `key` while the list asks what `asking` is: escape stops asking; a question of which machine takes
+    /// every other key; and enter takes what was typed, or says why not and asks again.
+    fn answered(&mut self, app: &App, key: &KeyEvent, asking: Asking, here: &Here) -> Option<Chosen> {
         self.said = None;
         if key.matches("escape") {
             self.typing.visible(false);
@@ -1368,6 +1421,7 @@ impl List {
         let typed = self.input.value();
         let (typed, title) = (typed.trim(), typed.trim().to_owned());
         let chosen = match asking {
+            Asking::Machine(at) => return self.choose_machine(key, at),
             Asking::Folder(machine) => {
                 self.folder_from(machine, typed, here).map(|folder| Some(Chosen::Add { machine, folder }))
             }
@@ -1492,19 +1546,21 @@ impl List {
 
     /// The rows the list has for its rows, its notice and its keys: all its room's but its head's, which is the bar,
     /// or in the column the margins, the heading and the row under it, with one above the foot while it has the
-    /// keyboard, and but those of what is typed, a row, or two in a narrow list.
+    /// keyboard, and but those of what is asked: what is typed, a row, or two in a narrow list, or the question of
+    /// which machine, a row and one for each machine.
     fn rows_left(&self) -> usize {
         let head = match (self.column, self.keyboard) {
             (false, _) => 1,
             (true, false) => 4,
             (true, true) => 5,
         };
-        let typing = match self.asking {
+        let asked = match self.asking {
+            Some(Asking::Machine(_)) => 1 + self.can_add_on().len(),
             Some(_) if self.narrow() => 2,
             Some(_) => 1,
             None => 0,
         };
-        usize::from(self.room.height()).saturating_sub(head + typing)
+        usize::from(self.room.height()).saturating_sub(head + asked)
     }
 
     /// `keys`, those of a confirmation, the most important first, as the list names them at its foot: on one row,
@@ -1672,6 +1728,7 @@ impl List {
         self.status.set_text(status);
         self.title.fg(heading).set_text(title);
         let prompt = match self.asking {
+            Some(Asking::Machine(_)) | None => None,
             Some(Asking::Folder(machine)) => Some(match self.machines.paired_name(machine) {
                 Some(name) => format!("Add project on {} ", one_line(app, name)),
                 None => "Add project ".to_owned(),
@@ -1682,7 +1739,6 @@ impl List {
                 Some(format!("Rename{on} to "))
             }
             Some(Asking::Name(Target::Thread(_))) => Some("Rename to ".to_owned()),
-            None => None,
         };
         // In a narrow list what is typed has the row under the question to itself.
         if narrow {
@@ -1694,6 +1750,7 @@ impl List {
         }
         self.prompt.set_text(prompt.as_deref().map(|prompt| cut_end(app, prompt, inside)).unwrap_or_default());
         self.typing.visible(prompt.is_some());
+        self.draw_machines(app);
         let room = self.fits(app, keys);
         self.rows.clear();
         self.drawn = 0;
@@ -1863,11 +1920,32 @@ impl List {
         }
     }
 
+    /// Draws the question of which machine to add a project on, while the list asks it, as the chooser draws its
+    /// choices, under the words the folder's prompt then begins with; and else nothing.
+    fn draw_machines(&self, app: &App) {
+        let Some(Asking::Machine(at)) = self.asking else {
+            self.choices.visible(false);
+            return;
+        };
+        let (machines, place) = self.machine_choices(at);
+        let named = machines.iter().enumerate().map(|(row, machine)| {
+            let name = self
+                .machines
+                .paired_name(*machine)
+                .map_or_else(|| "This machine".to_owned(), |name| one_line(app, name));
+            Drawn::Choice { name, description: String::new(), chosen: false, on_cursor: row == place }
+        });
+        let lines: Vec<Drawn> = std::iter::once(Drawn::Heading("Add project on".to_owned())).chain(named).collect();
+        draw_choices(app, &self.choices, &lines, 0, lines.len(), self.inside(), &self.theme);
+        self.choices.visible(true);
+    }
+
     /// The keys that work in the list as it stands, but for a confirmation's, the most important first, `here` being
     /// where the page behind it is. On a thread they name what each would do to it, pinning or unpinning, settling or
     /// un-settling, and archiving only where the thread does not run, as T3 Code's menu of a thread does.
     fn keys_now(&self, app: &App, here: &Here) -> Vec<Hint> {
         let named = match (&self.asking, self.cursor) {
+            (Some(Asking::Machine(_)), _) => MACHINE_KEYS,
             (Some(Asking::Folder(_)), _) => ADD_KEYS,
             (Some(Asking::Name(_)), _) => RENAME_KEYS,
             (None, Some(Spot::Thread(_))) if self.archive => ARCHIVED_KEYS,

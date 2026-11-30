@@ -6977,6 +6977,31 @@ mod tests {
         assert_eq!(sent.borrow().last(), Some(&(mini, renamed)));
     }
 
+    /// A adds a project on the machine the user chooses, though that machine has no project and so no row to take
+    /// it from, and the folder goes to that machine's daemon alone.
+    #[test]
+    fn a_project_is_added_on_the_machine_chosen_though_it_has_no_row_in_the_list() {
+        let start = Start::Projects { agent: Some("test".to_owned()) };
+        let (app, machines, sent) = among(100, 24, start, &["Framework"], |_| Machine::HERE);
+        let framework = machines.named("Framework").unwrap();
+        let empty = || {
+            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+            let (projects, threads) = (Vec::new(), Vec::new());
+            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+        };
+        app.proxy().send(empty()).unwrap();
+        app.proxy().send(On { machine: framework, said: empty() }).unwrap();
+        app.press("a");
+        choose(&app, "Framework");
+        app.press("enter");
+        app.type_text("work/app");
+        app.press("enter");
+
+        let added: Vec<_> =
+            sent.take().into_iter().filter(|(_, sent)| matches!(sent, ClientMessage::AddProject { .. })).collect();
+        assert_eq!(added, [(framework, ClientMessage::AddProject { folder: "~/work/app".to_owned() })]);
+    }
+
     /// Ctrl+L on a thread of another machine shows nothing of this machine's Linear connection and issues while that
     /// machine's are read, and no key acts on them there: x disconnects nothing, and l links nothing.
     #[test]
