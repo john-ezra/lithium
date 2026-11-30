@@ -58,6 +58,12 @@ impl<'a> Group<'a> {
         *self.members.iter().find(|(at, _)| at.machine == machine).unwrap_or(&self.members[0])
     }
 
+    /// Whether its projects are on more than one machine, so that nothing but a thread's own row says which machine
+    /// the thread is on.
+    pub fn spans_machines(&self) -> bool {
+        self.members.iter().any(|(at, _)| at.machine != self.members[0].0.machine)
+    }
+
     /// When any of its projects was last at work, as [`Project::activity`] says of one.
     fn activity(&self) -> Option<u64> {
         self.members.iter().filter_map(|(_, project)| project.activity()).max()

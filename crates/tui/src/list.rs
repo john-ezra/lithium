@@ -274,7 +274,8 @@ const ADD_FROM: &str = "~/";
 /// A row of the list: a group of projects, above their threads, a thread, or the row of a group's settled threads.
 enum Row<'a> {
     Project(Group<'a>),
-    Thread(Machine, &'a ThreadSummary),
+    /// A thread of the machine, and whether its group [spans machines](Group::spans_machines).
+    Thread(Machine, &'a ThreadSummary, bool),
     /// The group's settled threads, `count` of them, which show under it while it is `open`.
     Settled {
         group: Key,
@@ -287,7 +288,7 @@ impl Row<'_> {
     fn spot(&self) -> Spot {
         match self {
             Row::Project(group) => Spot::Project(group.key),
-            Row::Thread(machine, thread) => Spot::Thread(At::new(*machine, thread.id)),
+            Row::Thread(machine, thread, _) => Spot::Thread(At::new(*machine, thread.id)),
             Row::Settled { group, .. } => Spot::Settled(*group),
         }
     }
@@ -1675,7 +1676,12 @@ impl List {
                 Some(name) => format!("Add project on {} ", one_line(app, name)),
                 None => "Add project ".to_owned(),
             }),
-            Some(Asking::Name(_)) => Some("Rename to ".to_owned()),
+            // Which machine's it is, where its row is of other projects besides, as its removal and defaults say.
+            Some(Asking::Name(Target::Project(id))) => {
+                let on = self.project_named(app, id).map(|(_, on)| on).unwrap_or_default();
+                Some(format!("Rename{on} to "))
+            }
+            Some(Asking::Name(Target::Thread(_))) => Some("Rename to ".to_owned()),
             None => None,
         };
         // In a narrow list what is typed has the row under the question to itself.
@@ -1771,7 +1777,7 @@ impl List {
                     let shelf = cut_end(app, &shelf, across);
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
-                Row::Thread(machine, thread) => {
+                Row::Thread(machine, thread, among) => {
                     let at = At::new(*machine, thread.id);
                     let stands = self.row_stands(*machine, thread);
                     let (word, color) = stands.word(theme);
@@ -1781,6 +1787,14 @@ impl List {
                     };
                     let mut room = across.saturating_sub(state_columns);
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
+                    // As T3 Code's row names the machine it is on. Among another machine's threads under one group
+                    // nothing else tells it from them, so there the title gives way to the name, in a list of any
+                    // width; anywhere else the name comes last, and gives way first.
+                    let machine_name = self.machines.paired_name(*machine).map(|name| one_line(app, name));
+                    let apart = machine_name.as_ref().filter(|_| *among);
+                    let apart = apart.map(|name| cut_end(app, name, room.saturating_sub(TITLE_LEAST + 2)));
+                    let apart = apart.filter(|name| !name.is_empty());
+                    room -= apart.as_ref().map_or(0, |name| 2 + columns(app, name));
                     // Each shows whole beside the least of the title, which in a narrow list is all of it, or not at
                     // all, and the agent only where the branch does, which it gives way to.
                     let least = if narrow { columns(app, &title).max(TITLE_LEAST) } else { TITLE_LEAST };
@@ -1813,9 +1827,7 @@ impl List {
                     // A narrow list's row says how its thread stands, and leaves where it runs to the page's bar.
                     let shows_branch = branch.is_empty() || (!narrow && shows(&branch));
                     let shows_agent = !narrow && shows_branch && shows(&agent_name);
-                    // As T3 Code's row names the machine it is on, last, so that it gives way first.
-                    let machine_name = self.machines.paired_name(*machine).map(|name| one_line(app, name));
-                    let machine_name = machine_name.filter(|name| shows_agent && shows(name));
+                    let machine_name = apart.or_else(|| machine_name.filter(|name| shows_agent && shows(name)));
                     let title: Span<'static> = match title.as_str() {
                         "" => cut_end(app, "new thread", room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),
@@ -2109,10 +2121,10 @@ fn rows<'a>(
     for (at, thread) in threads.iter().filter(shown).filter(|(_, thread)| thread.place.archived.is_some() == archive) {
         under.entry(At::new(at.machine, thread.project)).or_default().push((at.machine, thread));
     }
-    let thread_row = |(machine, thread)| Row::Thread(machine, thread);
     let mut rows = Vec::with_capacity(projects.len() + threads.len());
     for group in group::groups(projects, scratch) {
-        let key = group.key;
+        let (key, among) = (group.key, group.spans_machines());
+        let thread_row = |(machine, thread)| Row::Thread(machine, thread, among);
         let own = group.members().iter().filter_map(|(at, _)| under.remove(at));
         let mut threads: Vec<(Machine, &ThreadSummary)> = own.flatten().collect();
         if archive {
