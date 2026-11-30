@@ -22,8 +22,8 @@ pair pairs with the daemon at <ip:port> with the code, and knows that machine as
 machines at the addresses LITHIUM_LISTEN names when it starts. --tailscale lists the devices on the tailnet signed in
 to Tailscale as this machine's user, contacting none of them; given one of them, by its name or its address, it pairs
 with it with no code, both ways, or with --one-way so that only this machine reaches it, at port 7300 or the --port
-given. Each machine knows the other as its own Tailscale names it, unless this one is given <name>. --list shows the
-machines this one reaches and those it allows, and --forget forgets one.";
+given. Each machine knows the other as its own Tailscale names it, unless this one is given <name>, or by the name it
+knows it by already. --list shows the machines this one reaches and those it allows, and --forget forgets one.";
 
 /// Reads the arguments after `pair`.
 pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesRequest, String> {

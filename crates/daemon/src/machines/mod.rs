@@ -20,7 +20,7 @@ use lithium_protocol::machines::{
 };
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -380,8 +380,9 @@ impl Listen {
             Self::At(address) => address,
             Self::Tailscale { port } => {
                 let status = tailscale::status().await.map_err(|why| cannot(&why))?;
-                let address = status.addresses.first().ok_or_else(|| cannot(&tailscale::Unavailable::NoAddress))?;
-                SocketAddr::new(*address, port)
+                // Its IPv4 address, as T3 Code takes only those.
+                let address = status.addresses.into_iter().find(IpAddr::is_ipv4);
+                SocketAddr::new(address.ok_or_else(|| cannot(&tailscale::Unavailable::NoAddress))?, port)
             }
         };
         let listener = TcpListener::bind(address).await.map_err(|error| cannot(&error))?;

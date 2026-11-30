@@ -192,37 +192,47 @@ async fn a_machine_forgotten_loses_its_link_and_is_refused_another() {
 }
 
 /// A stand-in for this machine's `tailscale`, in a folder beside the socket at `path`, saying that this machine is
-/// `own`, signed in as user 1, that its tailnet holds `peers`, each a name, a user, and whether it is tagged, and
-/// that whoever connects is as [`whois`] last wrote. Every device's address is loopback's, where the daemons listen.
-fn tailscale(path: &SocketPath, own: &str, peers: &[(&str, i64, bool)]) -> PathBuf {
+/// `own`, signed in as `user`, if any, that its tailnet holds `peers`, each a name, a user, and whether it is tagged,
+/// and, asked who is at a TCP connection from loopback, as [`whois`] last wrote. Every device's address is loopback's,
+/// where the daemons listen.
+fn tailscale(path: &SocketPath, own: &str, user: Option<i64>, peers: &[(&str, i64, bool)]) -> PathBuf {
     let folder = path.0.parent().unwrap().join("tailscale");
     std::fs::create_dir_all(&folder).unwrap();
-    let device = |name: &str, user: i64, tagged: bool| {
+    let device = |name: &str, user: Option<i64>, tagged: bool| {
         let tags = if tagged { serde_json::json!(["tag:server"]) } else { serde_json::Value::Null };
-        serde_json::json!({
-            "DNSName": format!("{name}.example-tailnet.ts.net."), "HostName": name, "UserID": user,
+        let mut device = serde_json::json!({
+            "DNSName": format!("{name}.example-tailnet.ts.net."), "HostName": name,
             "TailscaleIPs": ["127.0.0.1", "fd7a:115c:a1e0::1"], "Online": true, "Tags": tags,
-        })
+        });
+        if let Some(user) = user {
+            device["UserID"] = user.into();
+        }
+        device
     };
-    let peers: serde_json::Map<_, _> =
-        peers.iter().map(|(name, user, tagged)| (format!("nodekey:{name}"), device(name, *user, *tagged))).collect();
-    let status = serde_json::json!({ "BackendState": "Running", "Self": device(own, 1, false), "Peer": peers });
+    let peers: serde_json::Map<_, _> = peers
+        .iter()
+        .map(|(name, user, tagged)| (format!("nodekey:{name}"), device(name, Some(*user), *tagged)))
+        .collect();
+    let status = serde_json::json!({ "BackendState": "Running", "Self": device(own, user, false), "Peer": peers });
     std::fs::write(folder.join("status.json"), status.to_string()).unwrap();
     std::fs::write(folder.join("whois.json"), "").unwrap();
-    let script = "#!/bin/sh\ncase $1 in\nstatus) cat \"$(dirname \"$0\")/status.json\" ;;\n\
-                  whois) [ -s \"$(dirname \"$0\")/whois.json\" ] || { echo 'peer not found' >&2; exit 1; }\n\
-                  cat \"$(dirname \"$0\")/whois.json\" ;;\n*) exit 1 ;;\nesac\n";
+    let script = "#!/bin/sh\nhere=$(dirname \"$0\")\ncase $* in\nstatus\\ --json) cat \"$here/status.json\" ;;\n\
+                  'whois --proto tcp --json 127.0.0.1:'[0-9]*) [ -s \"$here/whois.json\" ] && cat \"$here/whois.json\" \\\n\
+                  || { echo 'peer not found' >&2; exit 1; } ;;\n*) echo 'peer not found' >&2; exit 1 ;;\nesac\n";
     std::fs::write(folder.join("tailscale"), script).unwrap();
     std::fs::set_permissions(folder.join("tailscale"), std::fs::Permissions::from_mode(0o755)).unwrap();
     folder
 }
 
-/// Has the stand-in in `folder` say that whoever connects is the device `name`, signed in as `user`.
-fn whois(folder: &Path, name: &str, user: i64) {
-    let node = serde_json::json!({
-        "Node": { "Name": format!("{name}.example-tailnet.ts.net."), "User": user, "Addresses": ["127.0.0.1/32"] },
-        "UserProfile": { "ID": user },
+/// Has the stand-in in `folder` say that whoever connects is the device `name`, signed in as `user`, if any.
+fn whois(folder: &Path, name: &str, user: Option<i64>) {
+    let mut node = serde_json::json!({
+        "Node": { "Name": format!("{name}.example-tailnet.ts.net."), "Addresses": ["127.0.0.1/32"] },
     });
+    if let Some(user) = user {
+        node["Node"]["User"] = user.into();
+        node["UserProfile"] = serde_json::json!({ "ID": user });
+    }
     std::fs::write(folder.join("whois.json"), node.to_string()).unwrap();
 }
 
@@ -232,13 +242,14 @@ fn listening(daemon: &Daemon) -> SocketAddr {
 }
 
 /// A machine is linked to another with no code only on the word of the other's own Tailscale that the connection
-/// comes from a device of its own user: from another user's, the pairing is refused and neither machine keeps
-/// anything; from its own user's, each keeps the other both ways, by the name its own Tailscale gives it, and links.
+/// comes from a device of its own user: from another user's, or where Tailscale names no user, the pairing is refused
+/// and neither machine keeps anything; from its own user's, each keeps the other both ways, by the name its own
+/// Tailscale gives it, and links.
 #[tokio::test]
 async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_ones_own_goes_both_ways() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
-    let target_tailscale = tailscale(&target_path, "framework", &[("mac-mini", 1, false)]);
-    let caller_tailscale = tailscale(&caller_path, "mac-mini", &[("framework", 1, false)]);
+    let target_tailscale = tailscale(&target_path, "framework", Some(1), &[("mac-mini", 1, false)]);
+    let caller_tailscale = tailscale(&caller_path, "mac-mini", Some(1), &[("framework", 1, false)]);
     let target = Daemon::start_asking(&target_path, "127.0.0.1:0", Some(&target_tailscale));
     let caller = Daemon::start_asking(&caller_path, "127.0.0.1:0", Some(&caller_tailscale));
     let (target_at, caller_at) = (listening(&target), listening(&caller));
@@ -250,13 +261,19 @@ async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_
     };
     let nothing = MachinesAnswer::Machines { reaches: Vec::new(), allowed: Vec::new() };
 
-    whois(&target_tailscale, "mac-mini", 2);
-    let refused = caller.ask(&pair);
+    // Another user's device, and a device and a machine of no user Tailscale names, which are not one user's.
+    for (own, user) in [(Some(1), Some(2)), (None, None)] {
+        tailscale(&target_path, "framework", own, &[("mac-mini", 1, false)]);
+        whois(&target_tailscale, "mac-mini", user);
+        let refused = caller.ask(&pair);
 
-    assert!(matches!(refused, MachinesAnswer::Refused { .. }), "{refused:?}");
-    assert_eq!((caller.ask(&MachinesRequest::List), target.ask(&MachinesRequest::List)), (nothing.clone(), nothing));
+        assert!(matches!(refused, MachinesAnswer::Refused { .. }), "{own:?} took {user:?}: {refused:?}");
+        let lists = (caller.ask(&MachinesRequest::List), target.ask(&MachinesRequest::List));
+        assert_eq!(lists, (nothing.clone(), nothing.clone()), "{own:?} took {user:?}");
+    }
 
-    whois(&target_tailscale, "mac-mini", 1);
+    tailscale(&target_path, "framework", Some(1), &[("mac-mini", 1, false)]);
+    whois(&target_tailscale, "mac-mini", Some(1));
     let paired = caller.ask(&pair);
 
     assert_eq!(paired, MachinesAnswer::Paired { name: "framework".to_owned(), address: target_at });

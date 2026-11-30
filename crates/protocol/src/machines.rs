@@ -39,16 +39,18 @@
 //! A pairing over Tailscale is `Noise_XX_25519_ChaChaPoly_BLAKE2s`, every handshake payload empty, and proves nothing
 //! of itself: Tailscale on each machine is the proof. The caller dials an address its own Tailscale gives a device
 //! signed in as the same Tailscale user as the caller's machine, neither tagged nor shared in. The target, having read
-//! the first byte and nothing more, asks its own Tailscale who is at the connection's source address and port, and goes
-//! on only for such a device of its own user; for any other, or where its Tailscale cannot say, it closes the
-//! connection having sent nothing, and so does one whose handshake has not ended five seconds after it accepted the
+//! the first byte and nothing more, goes on only for a connection that came in at one of the addresses its own
+//! Tailscale gives it, and asks its Tailscale who is at the far end of that TCP connection, by its source address and
+//! port, and goes on only for such a device of its own user that holds that source address; for any other, or where
+//! its Tailscale cannot say, it closes the connection having sent nothing, and so does one whose handshake has not ended five seconds after it accepted the
 //! connection. A caller that finds the target's key is its own closes the connection before its last message. Once the
 //! handshake ends, the caller sends one transport message: [`ONE_WAY`], or [`BOTH_WAYS`] followed by the port, two
 //! bytes big-endian and never 0, at which it listens at the address the connection comes from. The target keeps the
 //! caller's key among the machines it allows, and, both ways, among those it reaches, at that address and port, under
-//! the name its own Tailscale gives the caller's device, and answers with one transport message, [`GRANTED`] once it
-//! keeps them, or [`REFUSED`] where another machine has that name in either list, or the lists could not be written,
-//! and closes the connection.
+//! the name its own Tailscale gives the caller's device, or, in a list that keeps the caller already, by the name it
+//! has there, at the new address, and answers with one transport message, [`GRANTED`] once it keeps them, or
+//! [`REFUSED`] where another machine has that name in a list that does not keep the caller already, or the lists could
+//! not be written, and closes the connection.
 //!
 //! A link is `Noise_IK_25519_ChaChaPoly_BLAKE2s`, every handshake payload empty: the caller knows the target's key
 //! from pairing, and sends its own in the first message, so that the target learns which of the machines it allows is
@@ -122,7 +124,8 @@ pub enum MachinesRequest {
     /// Pairs over Tailscale with no code with `device`, one of the devices [`MachinesRequest::Tailnet`] lists, by the
     /// name Tailscale gives it or by one of its addresses, dialing it at `port`, or at [`SHARED_PORT`] if `None`. This
     /// daemon keeps it as `name`, or as Tailscale names it if `None`, to reach, and, `both_ways`, to allow, as the
-    /// device's daemon keeps this machine by the name its own Tailscale gives it. Answered with
+    /// device's daemon keeps this machine by the name its own Tailscale gives it; each keeps a machine it keeps already
+    /// by the name it has, at the new address. Answered with
     /// [`MachinesAnswer::Paired`] once both sides keep the pairing.
     PairTailnet { device: String, name: Option<String>, port: Option<u16>, both_ways: bool },
 }
