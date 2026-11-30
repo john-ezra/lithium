@@ -20,6 +20,7 @@ use crate::agent::{
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
+use crate::guidance::{Guidance, Tools};
 use crate::tools::{self, Bridge, Issued};
 use ask::{Allowed, Asked, Question};
 use commands::GoalCommand;
@@ -27,12 +28,13 @@ use lithium_protocol::DecodeError;
 use lithium_protocol::{Answer, ItemId, ItemKind, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
 use options::{EFFORT, SERVICE_TIER, model_options};
 use protocol::{
-    About, AccountReadParams, AccountResponse, ApprovalsReviewer, AskForApproval, Asking, ClientInfo, ClientRequest,
-    CollaborationMode, CollaborationSettings, Granular, INVALID_PARAMS, Incoming, InitializeCapabilities,
-    InitializeParams, InitializeResponse, METHOD_NOT_FOUND, ModeKind, ModelListParams, ModelListResponse, Notification,
-    PROTOCOL_ERRORS, Place, RequestId, RpcError, SCHEMA_OF, SandboxPolicy, SkillsListParams, SkillsListResponse,
-    Telling, ThreadResponse, ThreadResumeParams, ThreadRevertParams, ThreadStartParams, TurnInterruptParams,
-    TurnStartParams, TurnStartResponse, TurnSteerParams, Unread, UserInput,
+    About, AccountReadParams, AccountResponse, AdditionalContextEntry, AdditionalContextKind, ApprovalsReviewer,
+    AskForApproval, Asking, ClientInfo, ClientRequest, CollaborationMode, CollaborationSettings, Granular,
+    INVALID_PARAMS, Incoming, InitializeCapabilities, InitializeParams, InitializeResponse, METHOD_NOT_FOUND, ModeKind,
+    ModelListParams, ModelListResponse, Notification, PROTOCOL_ERRORS, Place, RequestId, RpcError, SCHEMA_OF,
+    SandboxPolicy, SkillsListParams, SkillsListResponse, Telling, ThreadResponse, ThreadResumeParams,
+    ThreadRevertParams, ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, TurnSteerParams,
+    Unread, UserInput,
 };
 use protocol::{GoalClearResponse, GoalResponse, GoalStatus, ThreadGoalSetParams, ThreadParams};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -297,6 +299,8 @@ struct Server {
     version: Option<String>,
     /// The model Codex said the conversation runs on as it loaded it, if it said.
     model: Option<String>,
+    /// Whether the daemon's tools are attached to the conversation.
+    tools: bool,
     /// The id the next request is sent as.
     next: i64,
     /// Where the conversation's goal stands, as Codex last said, or `None` while it has none.
@@ -350,6 +354,10 @@ impl Server {
             mode: if plan { ModeKind::Plan } else { ModeKind::Default },
             settings: CollaborationSettings { model, reasoning_effort: effort.clone() },
         });
+        let runs_on = model.as_deref().or(self.model.as_deref());
+        let tools = if self.tools { Tools::Attached } else { Tools::Absent };
+        let guidance = Guidance { harness: "Codex", model: runs_on, effort: effort.as_deref(), tools };
+        let additional_context = additional_context(&guidance);
         let params = TurnStartParams {
             thread_id: self.conversation.clone(),
             input,
@@ -360,6 +368,7 @@ impl Server {
             effort,
             service_tier,
             collaboration_mode,
+            additional_context,
         };
         let id = self.next_id();
         let owed = self.adapter.ask(&protocol::request(id, ClientRequest::TurnStart(params)));
@@ -580,7 +589,8 @@ impl Codex {
             })?;
         let settings = translate::settings(&loaded);
         let model = loaded.model.clone();
-        Ok((Server { adapter, conversation: loaded.thread.id, version, model, next: 3, goal: None }, settings))
+        let tools = bridged.is_some();
+        Ok((Server { adapter, conversation: loaded.thread.id, version, model, tools, next: 3, goal: None }, settings))
     }
 }
 
@@ -600,6 +610,19 @@ fn config(tools: &tools::Server) -> protocol::Config {
         ("mcp_servers.lithium".to_owned(), all),
         ("mcp_servers.lithium-direct".to_owned(), direct),
     ])
+}
+
+/// What a turn tells Codex beside the user's input, as T3 Code tells it: `guidance`, its sections under numbered keys,
+/// since Codex gives the entries in the order of their keys, and then where it runs. It goes with every turn, and not
+/// as instructions to the developer, which the text of a collaboration mode from Codex's catalogue of models would
+/// override. Codex 0.171 and later keep it in the conversation's history as they compact it.
+fn additional_context(guidance: &Guidance) -> BTreeMap<String, AdditionalContextEntry> {
+    let sections = guidance.orchestration().into_iter().enumerate();
+    let sections = sections.map(|(at, section)| (format!("lithium_orchestration_{:02}", at + 1), section.to_owned()));
+    let entries = sections.chain([("lithium_runtime".to_owned(), guidance.runtime())]);
+    entries
+        .map(|(key, value)| (key, AdditionalContextEntry { kind: AdditionalContextKind::Application, value }))
+        .collect()
 }
 
 /// A message handed to an app-server to start a turn with.
@@ -1741,5 +1764,17 @@ mod tests {
         let expected =
             format!("Codex would not start in this thread's folder, {}, which is not there.", gone.display());
         assert_eq!(why, expected);
+    }
+
+    /// Codex cuts short, unsaid, an entry of a turn's context of more than 4,000 bytes, counted in UTF-8, so every entry
+    /// a turn sends stays within that.
+    #[test]
+    fn every_entry_of_a_turns_context_is_short_enough_for_codex_to_take_whole() {
+        let guidance =
+            Guidance { harness: "Codex", model: Some("gpt-6.2-sol"), effort: Some("xhigh"), tools: Tools::Attached };
+
+        for (key, entry) in additional_context(&guidance) {
+            assert!(entry.value.len() <= 4_000, "{key} is {} bytes", entry.value.len());
+        }
     }
 }

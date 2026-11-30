@@ -18,6 +18,7 @@ use crate::agent::{
 use crate::attachments;
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
+use crate::guidance::{Guidance, Tools};
 use crate::tools::{Bridge, Issued, Server};
 use lithium_protocol::{
     Answer, CommandList, Context, ItemId, ItemKind, ModelList, RuntimeMode, Selection, Takes, ThreadId,
@@ -715,11 +716,23 @@ impl ClaudeAgent {
     /// The options for the SDK's `query()`, which the adapter passes on untouched, to run on `on`, with the daemon's
     /// tools as the tool server `tools`, if Claude is offered them.
     fn options(&self, on: &On, tools: Option<&Server>) -> Value {
+        let setup = self.claude.launching.now();
+        // Claude Code holds a tool server's tools back until Claude loads them by its ToolSearch.
+        let held_back = if tools.is_some() { Tools::Deferred } else { Tools::Absent };
+        // The model and effort can change within the session, after these options are sent, so Claude is told of
+        // neither, as T3 Code tells it.
+        let guidance = Guidance { harness: "Claude Code", model: None, effort: None, tools: held_back }.text();
+        // The user's own text comes last, as T3 Code puts it.
+        let appended = match launch::appended(&setup.arguments) {
+            Some(text) => format!("{guidance}\n\n{text}"),
+            None => guidance,
+        };
         let mut options = json!({
             "cwd": self.folder,
             "includePartialMessages": true,
-            // As `claude` itself behaves in the folder: its own prompt, and the user's, project's and local settings.
-            "systemPrompt": {"type": "preset", "preset": "claude_code"},
+            // As `claude` itself behaves in the folder: its own prompt, with Lithium's guidance added, and the user's,
+            // project's and local settings.
+            "systemPrompt": {"type": "preset", "preset": "claude_code", "append": appended},
             "settingSources": ["user", "project", "local"],
             // Claude Code asks, through the adapter's permission callback, before whatever its settings and its mode do
             // not allow, and puts its questions to the user there too.
@@ -750,7 +763,6 @@ impl ClaudeAgent {
         if let Some(message) = &self.resume_at {
             options["resumeSessionAt"] = json!(message);
         }
-        let setup = self.claude.launching.now();
         if let Some(environment) = &self.claude.environment {
             let mut environment = environment.clone();
             let home = environment.get("HOME").and_then(Value::as_str).map(PathBuf::from);
@@ -1285,6 +1297,7 @@ const NO_CURSOR: &str = "no message of Claude's was recorded for the turn before
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accounts::Setup;
 
     /// A Claude whose adapters print the environment they are started in as their output, from a daemon whose
     /// environment holds `PATH`, a variable no one reads, and a switch of the SDK's.
@@ -1330,6 +1343,23 @@ mod tests {
 
         let set: Vec<_> = DEBUGGING.iter().filter(|&&option| options.get(option).is_some()).collect();
         assert!(set.is_empty(), "set {set:?}");
+    }
+
+    /// The text the user's own `--append-system-prompt` adds to Claude's prompt still reaches Claude beside Lithium's
+    /// guidance, and last, as T3 Code puts it.
+    #[test]
+    fn the_users_own_appended_prompt_comes_after_lithiums_guidance() {
+        let told = |arguments: &[&str]| {
+            let arguments = arguments.iter().map(|&word| word.to_owned()).collect();
+            let claude = printing_its_environment().on(Launching::of(Setup { arguments, ..Setup::default() }));
+            let options = claude.agent(Path::new("/"), None).options(&On::default(), None);
+            options["systemPrompt"]["append"].as_str().unwrap().to_owned()
+        };
+        let lithiums = told(&[]);
+
+        let appended = told(&["--append-system-prompt", "Answer in French."]);
+
+        assert!(appended.starts_with(&lithiums) && appended.ends_with("Answer in French."), "{appended}");
     }
 
     /// Each message's id spends every bit a UUID of version 8 leaves its maker on the thread and the item, so the

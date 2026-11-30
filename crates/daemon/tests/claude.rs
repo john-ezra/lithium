@@ -98,6 +98,20 @@ fn options(session: Option<&str>) -> Value {
     options
 }
 
+/// `options` as an adapter was given them, for comparing with [`options`]: without the guidance Lithium adds to
+/// Claude's prompt, whose words are the daemon's and not these tests' to hold.
+fn unguided(mut options: Value) -> Value {
+    let prompt = options["systemPrompt"].as_object_mut().unwrap();
+    prompt.remove("append").expect("Claude's prompt has Lithium's guidance added");
+    options
+}
+
+/// The options each [`STAND_IN`] process recorded in `launches` was given, as [`unguided`] gives them.
+fn launched(launches: &Path) -> Vec<Value> {
+    let lines = std::fs::read_to_string(launches).unwrap();
+    lines.lines().map(|line| unguided(serde_json::from_str(line).unwrap())).collect()
+}
+
 /// `options` as the daemon sends them to an adapter process, which hand `claude` the daemon's whole environment:
 /// in these tests, `PATH` alone.
 fn spawned(mut options: Value) -> Value {
@@ -361,7 +375,7 @@ async fn play(
 ) {
     let (last, earlier) = turns.split_last().expect("a recorded process answers at least one message");
     let mut lines = BufReader::new(input).lines();
-    let mut launch = vec![next(&mut lines).await];
+    let mut launch = vec![unguided(next(&mut lines).await)];
     let sent_before =
         given.lock().unwrap().iter().flatten().filter_map(|line| line["uuid"].as_str()).next_back().map(str::to_owned);
     let (mut uuid, mut before) = (sent_before.unwrap_or_default(), String::new());
@@ -876,9 +890,7 @@ async fn an_adapter_that_does_not_stop_when_interrupted_is_ended_and_the_next_me
     let sent = std::fs::read_to_string(sent_beside(&launches)).unwrap();
     let sent: Vec<Value> = sent.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(without_ids(&sent), [user("First"), user("Second")], "not each message was sent once");
-    let options_given = std::fs::read_to_string(&launches).unwrap();
-    let options_given: Vec<Value> = options_given.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+    assert_eq!(launched(&launches), [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
 /// Rewound to before its second message, a thread's next message goes to a new adapter that resumes the session at
@@ -1215,7 +1227,7 @@ async fn through_processes(first: &str, prompts: &[&str]) -> (Thread, Vec<Value>
         .iter()
         .map(|message| message["message"]["content"].as_str().unwrap().to_owned())
         .collect();
-    (thread, read(launches), sent)
+    (thread, launched(&launches), sent)
 }
 
 /// Where [`STAND_IN`] processes that record their options in `launches` record each message they are sent.
@@ -1298,9 +1310,7 @@ async fn an_adapter_that_exits_between_turns_is_replaced_though_its_pipes_are_he
     );
     let sent = std::fs::read_to_string(sent_beside(&launches)).unwrap();
     assert_eq!(sent.lines().count(), 2, "not each message was sent once");
-    let options_given: Vec<Value> =
-        std::fs::read_to_string(&launches).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(options_given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+    assert_eq!(launched(&launches), [spawned(options(None)), spawned(options(Some("session-1")))]);
 }
 
 /// Lithium never sends a message to Claude twice. An adapter that takes a message and stops before anything came
@@ -2470,9 +2480,7 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_claude_session() {
     });
     second.stop();
 
-    let given: Vec<Value> =
-        std::fs::read_to_string(&launches).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(given, [spawned(options(None)), spawned(options(Some("session-1")))]);
+    assert_eq!(launched(&launches), [spawned(options(None)), spawned(options(Some("session-1")))]);
     assert_eq!(reopened, before, "what the agent keeps reached the thread clients see");
     assert_eq!(conversation(&after)[2..], [(UserMessage, "Second", false), (AssistantText, "Partial reply", false)]);
     let file = std::fs::read_to_string(path.state().join("threads").join(format!("{}.jsonl", before.id.0))).unwrap();
