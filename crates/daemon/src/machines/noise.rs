@@ -1,7 +1,7 @@
 //! The Noise protocol as the link format uses it, through `snow`: a machine's keys, the pre-shared key a code gives,
 //! and frames.
 
-use lithium_protocol::machines::{CODE_LABEL, LINK, PROLOGUE, PairingCode};
+use lithium_protocol::machines::{CODE_LABEL, LINK, PROLOGUE, PairingCode, TAILNET_PAIRING};
 use snow::params::{DHChoice, HashChoice};
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 use std::fmt;
@@ -13,6 +13,9 @@ const PAIRING_PATTERN: &str = "Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s";
 
 /// The link handshake.
 const LINK_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+
+/// The handshake of a pairing over Tailscale.
+const TAILNET_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 
 /// The tag every transport message carries.
 const TAG: usize = 16;
@@ -101,6 +104,16 @@ pub(super) fn link_handshake(own: &PrivateKey, target: Option<&PublicKey>) -> io
         None => builder.and_then(snow::Builder::build_responder),
     }
     .map_err(failed)
+}
+
+/// A handshake of a pairing over Tailscale, as the machine whose key is `own`, as the caller if `initiator`.
+pub(super) fn tailnet_handshake(own: &PrivateKey, initiator: bool) -> io::Result<snow::HandshakeState> {
+    let prologue = prologue(TAILNET_PAIRING);
+    let builder = snow::Builder::new(TAILNET_PATTERN.parse().expect("the pattern of a pairing over Tailscale parses"))
+        .local_private_key(&own.0)
+        .and_then(|builder| builder.prologue(&prologue))
+        .map_err(failed)?;
+    if initiator { builder.build_initiator() } else { builder.build_responder() }.map_err(failed)
 }
 
 /// The far side's key, once the handshake has it.

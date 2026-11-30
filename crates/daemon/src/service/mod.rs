@@ -5,7 +5,9 @@
 //!
 //! The service holds Lithium's settings, as T3 Code's holds its home: each of [`SETTINGS`] set where `install` runs is
 //! written into it, and nothing else gives them to the service's daemon. So the service has the one source for them,
-//! and an interface started where `install` ran agrees with it.
+//! and an interface started where `install` ran agrees with it. Where `LITHIUM_LISTEN` is not set and Tailscale is
+//! installed, the service is given `LITHIUM_LISTEN=tailscale`, so that an installed daemon listens on the tailnet with
+//! nothing set, while a daemon started by hand with nothing set listens nowhere.
 //!
 //! The service runs the program by the path it was reached by, links and all, so that one reached through a link
 //! that an upgrade moves, as mise's own for a version, runs the new version once the service restarts.
@@ -21,6 +23,7 @@ mod manager;
 
 pub use login::take_login_environment;
 
+use lithium_protocol::machines::SHARED_PORT;
 use manager::Manager;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
@@ -41,8 +44,9 @@ usage: lithiumd service install
        lithiumd service uninstall
 
 install writes the service that runs this lithiumd from login on, with each of LITHIUM_LISTEN, LITHIUM_HOME, and
-LITHIUM_SOCKET that is set where it runs, and starts it, or starts it again where it runs; restart starts it again, as
-after an upgrade; uninstall stops it and removes it. The service is named lithiumd, or as LITHIUM_SERVICE says.";
+LITHIUM_SOCKET that is set where it runs, and LITHIUM_LISTEN=tailscale where that is not set and Tailscale is installed,
+and starts it, or starts it again where it runs; restart starts it again, as after an upgrade; uninstall stops it and
+removes it. The service is named lithiumd, or as LITHIUM_SERVICE says.";
 
 /// The settings the service is given, as `install` finds them in its own environment.
 const SETTINGS: [&str; 3] = ["LITHIUM_LISTEN", "LITHIUM_HOME", "LITHIUM_SOCKET"];
@@ -107,7 +111,12 @@ impl Service {
         let program = started_as().map_err(|error| format!("cannot name this program to the service: {error}"))?;
         // Read as the daemon reads it, so that no service is written whose daemon would refuse to start.
         crate::machines::listen_addresses()?;
-        let settings = settings()?;
+        let mut settings = settings()?;
+        // Set and empty, it says to listen nowhere.
+        let on_tailnet = std::env::var_os("LITHIUM_LISTEN").is_none() && crate::tailscale::installed();
+        if on_tailnet {
+            settings.insert(0, ("LITHIUM_LISTEN", crate::machines::TAILSCALE.to_owned()));
+        }
         let written = self.manager.written(&self.home, &self.name, &program, &settings)?;
         self.manager.linger()?;
         write(&self.file, &written).map_err(|error| format!("cannot write {}: {error}", self.file.display()))?;
@@ -117,7 +126,7 @@ impl Service {
             self.name,
             program.display(),
             self.manager.log(&self.home, &self.name),
-            given(&settings)
+            given(&settings, on_tailnet)
         ))
     }
 
@@ -169,18 +178,25 @@ fn settings() -> Result<Vec<(&'static str, String)>, String> {
     Ok(settings)
 }
 
-/// What `install` says the service runs with, so that a setting dropped by leaving it out is seen.
-fn given(settings: &[(&str, String)]) -> String {
+/// What `install` says the service runs with, so that a setting dropped by leaving it out is seen, and, if it gave the
+/// service `LITHIUM_LISTEN` itself, `on_tailnet`, that it did.
+fn given(settings: &[(&str, String)], on_tailnet: bool) -> String {
     let given = if settings.is_empty() {
         "none of LITHIUM_LISTEN, LITHIUM_HOME, and LITHIUM_SOCKET".to_owned()
     } else {
         let given = settings.iter().map(|(variable, value)| format!("{variable}={}", shell_quoted(value)));
         given.collect::<Vec<_>>().join(" ")
     };
-    let unreached = if settings.iter().any(|(variable, _)| *variable == "LITHIUM_LISTEN") {
-        ""
+    let unreached = if on_tailnet {
+        format!(
+            " LITHIUM_LISTEN=tailscale is given it since Tailscale is installed here and LITHIUM_LISTEN is not set: it \
+             listens for other machines at this machine's Tailscale address, port {SHARED_PORT}. To have it listen \
+             elsewhere, install it with LITHIUM_LISTEN set, or set empty for nowhere."
+        )
+    } else if settings.iter().any(|(variable, _)| *variable == "LITHIUM_LISTEN") {
+        String::new()
     } else {
-        " Without LITHIUM_LISTEN, no other machine can reach it."
+        " Without LITHIUM_LISTEN, no other machine can reach it.".to_owned()
     };
     format!(
         "It runs with {given}. Each install sets these anew, from its own environment only: to change one, run it \

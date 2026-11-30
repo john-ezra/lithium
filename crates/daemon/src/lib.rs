@@ -40,6 +40,7 @@ mod settle;
 mod socket;
 mod store;
 mod sync;
+mod tailscale;
 mod terminal;
 mod test_agent;
 mod thread;
@@ -60,7 +61,7 @@ pub use codex::{Codex, CodexAgent};
 pub use daemon::Agents;
 pub use git::Git;
 pub use git::SETTINGS as GIT_SETTINGS;
-pub use machines::listen_addresses;
+pub use machines::{Listen, listen_addresses};
 pub use service::{COMMAND as SERVICE_COMMAND, LOGIN, command as service, take_login_environment};
 pub use socket::LocalSocket;
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread};
@@ -72,14 +73,13 @@ pub use writer::{Write, WriteFuture, Writing, claude as claude_writer, codex as 
 use daemon::Daemon;
 use std::convert::Infallible;
 use std::io;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Serves every thread in `store` whose agent is among `agents`, and every thread clients start on them, to each
 /// client that connects to `socket`, until the future is dropped, which closes the socket. It learns where each
 /// thread's folder stands, and makes worktrees, with `git`, and opens a thread's terminal with `terminals`. Other
-/// machines pair with it, and link to it, at each address in `listen`, at which it listens for as long, a port of 0
+/// machines pair with it, and link to it, at each place in `listen`, at which it listens for as long, a port of 0
 /// being one the system picks, and each link a machine it allows makes is served as a client is. The error is the
 /// failure to list the stored threads. Must be polled inside a multi-threaded Tokio runtime.
 pub async fn serve(
@@ -88,7 +88,7 @@ pub async fn serve(
     agents: Agents,
     git: Git,
     terminals: Terminals,
-    listen: Vec<SocketAddr>,
+    listen: Vec<Listen>,
 ) -> io::Result<Infallible> {
     let daemon = Arc::new(Daemon::open(store, agents, git, terminals)?);
     // Dropped with the future, which stops the scheduled tasks from running.
@@ -98,8 +98,8 @@ pub async fn serve(
     let mut listening = tokio::task::JoinSet::new();
     // Held here, so that waiting for a link never ends for want of a listener.
     let (linked, mut links) = tokio::sync::mpsc::unbounded_channel();
-    for address in listen {
-        listening.spawn(daemon.machines.clone().listen(address, linked.clone()));
+    for place in listen {
+        listening.spawn(daemon.machines.clone().listen(place, linked.clone()));
     }
     let mut watching = tokio::task::JoinSet::new();
     watching.spawn(watch::run(daemon.clone()));

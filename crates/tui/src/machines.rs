@@ -4,7 +4,7 @@
 
 use crate::fit::printable_line;
 use crate::link::Link;
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, PairingCode, Side};
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, PairingCode, Side, TailnetDevice};
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -13,6 +13,7 @@ pub const SYNOPSIS: &str = "       \
 lithium pair --allow <name>
        lithium pair <name> <ip:port> <code>
        lithium pair <name> <pairing link>
+       lithium pair --tailscale [<device> [<name>] [--one-way] [--port <port>]]
        lithium pair --list
        lithium pair --forget (--reaches | --allowed) <name>";
 
@@ -22,8 +23,11 @@ this machine knows that one as <name> from then on, and allows it to reach this 
 it for each address the daemon listens at, which holds the address and the code. On the other machine, lithium pair
 pairs with the daemon at <ip:port> with the code, or at the address of the pairing link with its code, and knows
 that machine as <name>. A daemon listens for other machines at the addresses LITHIUM_LISTEN names when it starts.
---list shows the machines this one reaches and those it allows, and --forget forgets one. An interface already open
-shows each change at once.";
+--tailscale lists the devices on the tailnet signed in to Tailscale as this machine's user, contacting none of them;
+given one of them, by its name or its address, it pairs with it with no code, both ways, or with --one-way so that
+only this machine reaches it, at port 7300 or the --port given. Each machine knows the other as its own Tailscale
+names it, unless this one is given <name>, or by the name it knows it by already. --list shows the machines this one
+reaches and those it allows, and --forget forgets one. An interface already open shows each change at once.";
 
 /// What a pairing link begins with.
 const LINK_SCHEME: &str = "lithium://";
@@ -81,6 +85,8 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
         ["--forget", "--allowed", forgotten] => {
             Ok(MachinesRequest::Forget { name: forgotten.to_owned(), side: Side::Allowed })
         }
+        ["--tailscale"] => Ok(MachinesRequest::Tailnet),
+        ["--tailscale", ref rest @ ..] => tailnet_pairing(rest),
         [reached, address, code] if !reached.starts_with('-') => {
             // The argument is not shown: a code given where the address goes would be printed.
             let address: SocketAddr = address.parse().map_err(|_| ADDRESS_FAULT.to_owned())?;
@@ -92,8 +98,32 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
             Ok(MachinesRequest::Pair { name: reached.to_owned(), address, code })
         }
         _ => Err("lithium pair takes --allow and a name, a name, an address, and a code, a name and a pairing link, \
-                  --list, or --forget with --reaches or --allowed and a name"
+                  --tailscale, --list, or --forget with --reaches or --allowed and a name"
             .to_owned()),
+    }
+}
+
+/// Reads the arguments after `--tailscale` that name a device to pair with.
+fn tailnet_pairing(args: &[&str]) -> Result<MachinesRequest, String> {
+    let (mut named, mut port, mut both_ways) = (Vec::new(), None, true);
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        match arg {
+            "--one-way" => both_ways = false,
+            "--port" => {
+                let given = args.next().ok_or("--port needs a port")?;
+                port = Some(given.parse().ok().filter(|port| *port != 0).ok_or("a port is a number from 1 to 65535")?);
+            }
+            flag if flag.starts_with('-') => return Err(format!("lithium pair --tailscale takes no {flag}")),
+            _ => named.push(arg),
+        }
+    }
+    match named[..] {
+        [device] => Ok(MachinesRequest::PairTailnet { device: device.to_owned(), name: None, port, both_ways }),
+        [device, name] => {
+            Ok(MachinesRequest::PairTailnet { device: device.to_owned(), name: Some(name.to_owned()), port, both_ways })
+        }
+        _ => Err("lithium pair --tailscale takes a device, and the name to know it by, if any".to_owned()),
     }
 }
 
@@ -129,6 +159,17 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
             Ok(said)
         }
         (request, MachinesAnswer::Done) if let Some(said) = done(&request) => Ok(said),
+        (MachinesRequest::PairTailnet { both_ways, .. }, MachinesAnswer::Paired { name, address }) => {
+            let name = printable_line(&name);
+            Ok(match both_ways {
+                true => format!(
+                    "Paired both ways: this machine reaches {name} at {address}, and {name} reaches this machine at its \
+                     Tailscale address."
+                ),
+                false => format!("Paired: this machine reaches {name} at {address}."),
+            })
+        }
+        (MachinesRequest::Tailnet, MachinesAnswer::Tailnet { devices }) => Ok(tailnet_listed(&devices)),
         (MachinesRequest::List, MachinesAnswer::Machines { reaches, allowed }) => {
             let mut listed = "This machine reaches:".to_owned();
             for reached in &reaches {
@@ -146,6 +187,35 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
         }
         _ => Err("the daemon answered with what was not asked".to_owned()),
     }
+}
+
+/// What `--tailscale` prints of `devices`: one to a line, in columns.
+fn tailnet_listed(devices: &[TailnetDevice]) -> String {
+    let rows: Vec<[String; 3]> = devices
+        .iter()
+        .map(|device| {
+            let addresses: Vec<_> = device.addresses.iter().map(ToString::to_string).collect();
+            let online = if device.online { "online" } else { "offline" };
+            [printable_line(&device.name), addresses.join(", "), online.to_owned()]
+        })
+        .collect();
+    let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0);
+    let (names, addresses) = (width(0), width(1));
+    let mut listed =
+        "The devices on the tailnet signed in to Tailscale as this machine's user, as Tailscale here lists them:"
+            .to_owned();
+    for (row, device) in rows.iter().zip(devices) {
+        let reached = device.reached.as_ref().map(|name| format!("paired, as {}", printable_line(name)));
+        let line =
+            format!("    {:names$}  {:addresses$}  {:7}  {}", row[0], row[1], row[2], reached.unwrap_or_default());
+        listed += &format!("\n{}", line.trim_end());
+    }
+    if devices.is_empty() {
+        listed += "\n    no device";
+    } else {
+        listed += "\nlithium pair --tailscale <device> pairs with one, both ways.";
+    }
+    listed
 }
 
 #[cfg(test)]
