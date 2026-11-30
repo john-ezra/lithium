@@ -13,6 +13,7 @@ use lithium_protocol::machines::{
 };
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::Ordering;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -80,8 +81,8 @@ impl Machines {
         };
         let own = self.key()?;
         let address = SocketAddr::new(ip, port);
-        // The allowing this machine does before the other is asked to keep it, to be taken back if the pairing fails.
-        let mut allowed_first = None;
+        // The other, to be reached by, is allowed in memory before it is asked, and kept only once it has granted.
+        let mut awaited = None;
         // Whether this machine can keep the other is known once its key is, and settled before it is asked to keep this.
         let hold = |target: &PublicKey| {
             if let Some((key, known)) = &known
@@ -98,10 +99,7 @@ impl Machines {
                 return Err(why.to_owned());
             }
             if ways.back() && !allowed.iter().any(|kept| kept.key == *target) {
-                if self.keep(&name, *target, None, true).map_err(said)?.is_none() {
-                    return Err("this machine came to allow another machine by that name as it paired".to_owned());
-                }
-                allowed_first = Some(*target);
+                awaited = Some(self.await_machine(*target));
             }
             Ok(())
         };
@@ -109,29 +107,25 @@ impl Machines {
             None => vec![ONE_WAY],
             Some(port) => [&[if ways.there() { BOTH_WAYS } else { ONLY_BACK }][..], &port.to_be_bytes()].concat(),
         };
-        let called = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, &asked, hold))
+        let target = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, &asked, hold))
             .await
-            .unwrap_or_else(|_| Err(format!("the daemon at {address} did not finish pairing within ten seconds")));
-        let target = match (called, allowed_first) {
-            (Ok(target), _) => target,
-            (Err(why), None) => return Err(why),
-            (Err(why), Some(key)) => {
-                return Err(match self.forget_key(key, false, true) {
-                    Ok(()) => why,
-                    Err(error) => {
-                        format!("{why}, and this machine still allows it, as it could not forget it: {error}")
-                    }
-                });
-            }
-        };
+            .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
         let reach = ways.there().then_some(address);
         let kept = self.keep(&name, target, reach, ways.back()).map_err(|error| {
             format!("the other machine keeps this one, and this machine could not keep it: {error}")
         })?;
+        drop(awaited);
         let Some(name) = kept else {
             return Err("this machine came to keep another machine by that name as it paired".to_owned());
         };
         Ok(MachinesAnswer::Paired { name, address })
+    }
+
+    /// Allows the machine whose key is `key` in memory alone, until what this returns goes.
+    fn await_machine(&self, key: PublicKey) -> Awaited<'_> {
+        let number = self.awaits.fetch_add(1, Ordering::Relaxed);
+        lock(&self.awaited).push((number, key));
+        Awaited { machines: self, number, key }
     }
 
     /// The port at which this daemon listens at its IPv4 address among `addresses`, its own on the tailnet, or at
@@ -230,6 +224,31 @@ impl Machines {
         self.changed.send_replace(());
         let kept = if reach.is_some() { reached_as } else { allowed_as };
         Ok(Some(kept.unwrap_or_else(|| name.to_owned())))
+    }
+}
+
+/// A machine this one allows in memory alone, while the pairing that asks it to reach this one waits on its answer, so
+/// that its daemon, which may come to reach this one as soon as it keeps it, is never refused, and so that nothing of a
+/// pairing that does not end granted is kept, nor told to a client, even where the daemon stops meanwhile. Once it
+/// goes, every link that machine holds to this one ends, unless this one allows it by then, or awaits it for another
+/// pairing.
+struct Awaited<'a> {
+    machines: &'a Machines,
+    number: u64,
+    key: PublicKey,
+}
+
+impl Drop for Awaited<'_> {
+    fn drop(&mut self) {
+        let still = {
+            let mut awaited = lock(&self.machines.awaited);
+            awaited.retain(|(number, _)| *number != self.number);
+            awaited.iter().any(|(_, key)| *key == self.key)
+        };
+        let allowed = files::read_allowed(&self.machines.directory).unwrap_or_default();
+        if !still && !allowed.iter().any(|allowed| allowed.key == self.key) {
+            self.machines.end_links(self.key);
+        }
     }
 }
 

@@ -48,9 +48,9 @@
 //! port, and goes on only for such a device of its own user that holds that source address; for any other, or where
 //! its Tailscale cannot say, it closes the connection having sent nothing, and so does one whose handshake has not ended five seconds after it accepted the
 //! connection. A caller that finds the target's key is its own closes the connection before its last message, and a
-//! caller that is to allow the target allows it before that message, so that the target, which may come to reach the
-//! caller as soon as it keeps it, is never refused, and forgets it again where the pairing does not end granted. Once the
-//! handshake ends, the caller sends one transport message: [`ONE_WAY`], or [`BOTH_WAYS`] or [`ONLY_BACK`] followed by
+//! caller that is to allow the target allows it before that message, in memory alone and while the pairing lasts, so
+//! that the target, which may come to reach the caller as soon as it keeps it, is never refused, and keeps it only once
+//! the pairing ends granted. Once the handshake ends, the caller sends one transport message: [`ONE_WAY`], or [`BOTH_WAYS`] or [`ONLY_BACK`] followed by
 //! the port, two bytes big-endian and never 0, at which it listens at the address the connection comes from. The target
 //! keeps the caller's key among the machines it allows, but for [`ONLY_BACK`], and, for [`BOTH_WAYS`] and
 //! [`ONLY_BACK`], among those it reaches, at that address and port, under the name its own Tailscale gives the caller's

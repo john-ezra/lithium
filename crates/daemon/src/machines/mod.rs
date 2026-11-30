@@ -22,6 +22,7 @@ use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, r
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -55,6 +56,11 @@ pub(crate) struct Machines {
     listening: Mutex<Vec<SocketAddr>>,
     /// The links the machines allowed hold to this one, by the key of the machine that holds each.
     links: Mutex<Vec<(PublicKey, AbortHandle)>>,
+    /// The machines allowed in memory alone, each while a pairing that asks it to reach this one waits on its answer,
+    /// by that pairing's number, as [`tailnet`] says.
+    awaited: Mutex<Vec<(u64, PublicKey)>>,
+    /// The number of the last pairing to await a machine.
+    awaits: AtomicU64,
     /// Told each time a list is written, and each time the daemon comes to listen somewhere, so that a client
     /// following the list shows the machines as they are.
     changed: watch::Sender<()>,
@@ -82,6 +88,8 @@ impl Machines {
             writing: Mutex::default(),
             listening: Mutex::default(),
             links: Mutex::default(),
+            awaited: Mutex::default(),
+            awaits: AtomicU64::default(),
             changed: watch::channel(()).0,
         }
     }

@@ -65,15 +65,26 @@ impl Named {
         Self { reached: linked.reaches.as_ref().map(|reached| reached.name.clone()), allowed: linked.allowed.clone() }
     }
 
-    /// The machine of `machines` it is now: itself, or, where a way of it has changed, the one with its name in a list
-    /// it had a name in, which no other machine has there.
-    fn now<'a>(&self, machines: &'a [Linked]) -> Option<&'a Linked> {
-        let reached = |linked: &&Linked| {
-            self.reached.is_some() && linked.reaches.as_ref().map(|reached| &reached.name) == self.reached.as_ref()
+    /// The machine of `machines` it is now, where that is sure, `before` being the machines as they were: itself, or,
+    /// where a way of it has changed, the one with its name in a list it had a name in, unless that one has a name
+    /// another machine had before, in which case a name may have gone from one machine to another.
+    fn now<'a>(&self, before: &[Linked], machines: &'a [Linked]) -> Option<&'a Linked> {
+        if let Some(exact) = machines.iter().find(|linked| Self::of(linked) == *self) {
+            return Some(exact);
+        }
+        let shares = |linked: &&Linked| {
+            let now = Self::of(linked);
+            now.reached.is_some() && now.reached == self.reached || now.allowed.is_some() && now.allowed == self.allowed
         };
-        let allowed = |linked: &&Linked| self.allowed.is_some() && linked.allowed == self.allowed;
-        let exact = machines.iter().find(|linked| Self::of(linked) == *self);
-        exact.or_else(|| machines.iter().find(reached)).or_else(|| machines.iter().find(allowed))
+        let candidate = machines.iter().find(shares)?;
+        let now = Self::of(candidate);
+        let others = before.iter().map(Self::of).filter(|was| was != self);
+        let sure = |name: &Option<String>, was: &Option<String>, of: fn(&Self) -> &Option<String>| {
+            name.is_none() || name == was || was.is_none() && !others.clone().any(|other| of(&other) == name)
+        };
+        let sure = sure(&now.reached, &self.reached, |named| &named.reached)
+            && sure(&now.allowed, &self.allowed, |named| &named.allowed);
+        sure.then_some(candidate)
     }
 }
 
@@ -225,31 +236,37 @@ impl MachinesPage {
     /// Takes the machines linked with this one and where the daemon listens, as the daemon now has them, keeping the
     /// cursor on its machine where that is still listed, and on a device just linked, which is listed as a machine
     /// now. The code shown goes once a machine is allowed under the name it was made for, as it has then been used. A
-    /// machine's view closes once it is no longer linked, and a question about a switch goes once it is off.
+    /// machine's view closes once it is not sure to be listed still, and a question about a machine goes, said to have,
+    /// once that machine changes at all, so that what is confirmed is always asked of the machine as it shows.
     pub fn listed(&mut self, machines: Vec<Linked>, listening: Vec<SocketAddr>) {
         let used = |code: &Code| machines.iter().any(|linked| linked.allowed.as_ref() == Some(&code.name));
         if self.code.as_ref().is_some_and(used) {
             self.code = None;
         }
+        let before = self.machines.as_deref().unwrap_or_default();
         let now = match &self.cursor {
             Some(Row::Device(ip)) => machines.iter().find(|linked| reached_at(linked, *ip)),
-            Some(Row::Linked(named)) => named.now(&machines),
+            Some(Row::Linked(named)) => named.now(before, &machines),
             None => None,
         };
-        if let Some(linked) = now {
-            self.cursor = Some(Row::Linked(Named::of(linked)));
-        }
+        let cursor = now.map(|linked| Row::Linked(Named::of(linked)));
         let opened = self.opened.take();
-        self.opened = opened.and_then(|(named, on)| named.now(&machines).map(|linked| (Named::of(linked), on)));
+        let asked_of = opened.as_ref().map(|(named, _)| named.clone());
+        self.opened = opened.and_then(|(named, on)| named.now(before, &machines).map(|linked| (Named::of(linked), on)));
+        if let Some(cursor) = cursor {
+            self.cursor = Some(cursor);
+        }
+        if let (Some((Asking::TurnOff(..), _)), Some(named)) = (&self.asking, &asked_of)
+            && !machines.iter().any(|linked| Named::of(linked) == *named)
+        {
+            self.asking = None;
+            let name = named.reached.as_ref().or(named.allowed.as_ref()).cloned().unwrap_or_default();
+            self.said =
+                Some((format!("{name} changed meanwhile, so nothing was done: ask again of what shows now."), true));
+        }
         self.listening = listening;
         self.keeping_cursor(|page| page.machines = Some(machines));
         (self.listed_since_asked, self.settling) = (true, false);
-        let still = |page: &Self, switch| page.shown().is_some_and(|linked| is_on(linked, switch));
-        if let Some((Asking::TurnOff(switch, _), _)) = &self.asking
-            && !still(self, *switch)
-        {
-            self.asking = None;
-        }
     }
 
     /// Changes the rows by `change`, keeping the cursor on what it was on where that is still listed, or else at its
@@ -418,8 +435,8 @@ impl MachinesPage {
         let linked = self.shown()?.clone();
         let forget = |name: &str, side, both_ways| MachinesRequest::Forget { name: name.to_owned(), side, both_ways };
         let off = match (switch, &linked.reaches, &linked.allowed) {
-            (Switch::Forget, Some(reached), _) => Some(forget(&reached.name, Side::Reaches, true)),
-            (Switch::Forget, None, Some(allowed)) => Some(forget(allowed, Side::Allowed, true)),
+            (Switch::Forget, Some(reached), allowed) => Some(forget(&reached.name, Side::Reaches, allowed.is_some())),
+            (Switch::Forget, None, Some(allowed)) => Some(forget(allowed, Side::Allowed, false)),
             (Switch::There, Some(reached), _) => Some(forget(&reached.name, Side::Reaches, false)),
             (Switch::Back, _, Some(allowed)) => Some(forget(allowed, Side::Allowed, false)),
             _ => None,
@@ -626,7 +643,13 @@ impl MachinesPage {
                         )
                     }
                     Switch::Forget => {
-                        format!("Forget {name}? This machine stops reaching it, and it can no longer reach this one.")
+                        match self.shown().map(|linked| (linked.reaches.is_some(), linked.allowed.is_some())) {
+                            Some((true, true)) => format!(
+                                "Forget {name}? This machine stops reaching it, and it can no longer reach this one."
+                            ),
+                            Some((true, false)) => format!("Forget {name}? This machine stops reaching it."),
+                            _ => format!("Forget {name}? It can no longer reach this machine."),
+                        }
                     }
                 });
             }
@@ -800,7 +823,7 @@ impl MachinesPage {
                         .map_or(means.to_owned(), |allowed| format!("as {}: {means}", one_line(app, allowed)));
                     ("It reaches this machine", means, self.back_from_here(linked).err())
                 }
-                Switch::Forget => ("Forget", "forgets it both ways".to_owned(), None),
+                Switch::Forget => ("Forget", "forgets every way it is linked".to_owned(), None),
             };
             let mut parts = vec![(pad(app, title, 24), None)];
             if switch != Switch::Forget {
