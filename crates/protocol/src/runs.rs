@@ -7,7 +7,7 @@
 //! thread's items, not its [`Thread::turns`], so such a message is told as opening a run of its own, which ends where
 //! the turn does.
 
-use crate::{Head, Item, ItemId, ItemKind, ItemState, Task, Thread};
+use crate::{Head, Item, ItemId, ItemKind, ItemState, Task, Thread, ThreadState};
 use serde_json::{Value, json};
 
 /// Where a run stands, in T3 Code's words for it.
@@ -16,7 +16,8 @@ pub enum RunStatus {
     /// Its message waits for the turns before it.
     Queued,
     Running,
-    /// It runs, and waits for the user to answer a permission request or reply to questions.
+    /// It runs, and waits for the user to answer a permission request or reply to questions; of a thread, as
+    /// [`Thread::status`] tells it, also that its tasks hold it.
     Waiting,
     Completed,
     Failed,
@@ -95,13 +96,16 @@ impl Thread {
     }
 
     /// Where the thread stands, as T3 Code's thread tools say: as its run that runs, or else its first run queued,
-    /// or else its last run, or `None`, idle, before any.
+    /// or else its last run if it failed, or else waiting while a task of its has yet to end, as T3 Code's background
+    /// work holds a thread, or else its last run, or `None`, idle, before any.
     pub fn status(&self) -> Option<RunStatus> {
         let runs = self.runs();
         let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
         let queued = || runs.iter().find(|run| run.status == RunStatus::Queued);
-        let latest = || runs.iter().rfind(|run| run.status != RunStatus::Queued);
-        active.or_else(queued).or_else(latest).map(|run| run.status)
+        let latest = runs.iter().rfind(|run| run.status != RunStatus::Queued).map(|run| run.status);
+        let held = || (self.tasks_running() > 0).then_some(RunStatus::Waiting);
+        let failed = || latest.filter(|status| *status == RunStatus::Failed);
+        active.or_else(queued).map(|run| run.status).or_else(failed).or_else(held).or(latest)
     }
 
     /// How many permission requests and questions wait for the user's answer.
@@ -126,6 +130,7 @@ impl Thread {
             "projectId": self.project.0,
             "title": self.title(),
             "status": self.status().map_or("idle", RunStatus::name),
+            "blockedOnThreadWait": self.running_turn.is_some() && self.state() == ThreadState::Waiting,
             "providerInstanceId": self.agent,
             "model": model.or(self.settings.model.as_deref()),
             "runtimeMode": selection.map(|selection| selection.mode),

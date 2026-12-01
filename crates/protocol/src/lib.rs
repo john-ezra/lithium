@@ -1071,15 +1071,20 @@ impl Place {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadState {
-    /// No turn runs or waits, and the last turn did not fail.
+    /// No turn runs or waits, none of its tasks has yet to end, and the last turn did not fail.
     Idle,
     /// A turn runs, or a message waits for one, or a watched pull request holds the thread, as
     /// [`PullRequestWatch::holds`] says.
     Working,
     /// The running turn waits for the user to answer a permission request or reply to a question.
     Asking,
-    /// No turn runs or waits, and the last turn failed.
+    /// No turn runs or waits, and the last turn failed, whether or not a task has yet to end.
     Failed,
+    /// The thread waits on other agents, as T3 Code's thread does while its background work holds its completion or
+    /// its run is blocked on a thread wait: no turn runs or waits and a task of its, delegated or its agent's
+    /// subagent, has yet to end; or the running turn does nothing but wait on another thread, as
+    /// [`Item::waits_on_a_thread`] says.
+    Waiting,
 }
 
 /// The most characters of its first message's opening line a thread's title holds, beyond which it is cut and ends in
@@ -2198,6 +2203,48 @@ pub struct Item {
 }
 
 impl Item {
+    /// The daemon's own tool the item calls, if it is a call of one, by the name its provider gives the call, as T3
+    /// Code tells one of its own: Claude's `mcp__lithium__<tool>`, Codex's `lithium/<tool>`, and Antigravity's `Run
+    /// mcp_lithium_<tool>`, or its `MCP Tool <tool>` through `call_mcp_tool`, whose input names the server and the
+    /// tool.
+    pub fn daemon_tool(&self) -> Option<&str> {
+        if self.kind != ItemKind::ToolCall {
+            return None;
+        }
+        let text = self.text.trim().trim_end_matches('?');
+        let first = text.split_whitespace().next().unwrap_or_default();
+        let proxied = |tool: &&str| {
+            self.tool_input().is_some_and(|input| input["ServerName"] == "lithium" && input["ToolName"] == *tool)
+        };
+        let tool = (first.strip_prefix("mcp__lithium__"))
+            .or_else(|| first.strip_prefix("lithium/"))
+            .or_else(|| text.strip_prefix("Run mcp_lithium_"))
+            .or_else(|| text.strip_prefix("MCP Tool ").filter(proxied));
+        tool.filter(|tool| !tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    }
+
+    /// Whether the item is a call that waits on another thread, of the daemon's `thread_wait`, or of its
+    /// `delegate_task` in the wait mode, as T3 Code's `deriveBlockedOnThreadWait` tells one. An input too long to be
+    /// held in the conversation is not read, and its call is not taken for a wait.
+    pub fn waits_on_a_thread(&self) -> bool {
+        match self.daemon_tool() {
+            Some("thread_wait") => true,
+            // Through Antigravity's `call_mcp_tool`, the call's own arguments are its input's `Arguments`.
+            Some("delegate_task") => self.tool_input().is_some_and(|input| {
+                input.get("Arguments").unwrap_or(&input).get("mode").is_some_and(|mode| mode == "wait")
+            }),
+            _ => false,
+        }
+    }
+
+    /// The input of a tool call, as the JSON its provider gave, where the conversation holds it whole.
+    fn tool_input(&self) -> Option<serde_json::Value> {
+        match &self.input {
+            Some(Input::Tool { input: Attachment::Inline { text, .. } }) => serde_json::from_str(text).ok(),
+            _ => None,
+        }
+    }
+
     /// The item `id` of `kind`, holding `text` and nothing else, which starts at `at` as `state` says: open, or
     /// complete as it joins the conversation, when it ends as it starts.
     fn new(id: ItemId, kind: ItemKind, text: String, state: ItemState, at: Option<u64>) -> Self {
@@ -2753,27 +2800,39 @@ impl Thread {
         }
     }
 
-    /// Where the thread stands. A request or a question is open only while its turn runs, so only that turn's items
-    /// are looked at, and the state costs no more to tell in a long thread than in a short one. A watched pull request
-    /// that holds the thread has it working between turns, as T3 Code counts such a watch as the thread's work.
+    /// Where the thread stands, in the order T3 Code tells it. A request, a question, or a call is open only while its
+    /// turn runs, so only that turn's items are looked at, and the state costs no more to tell in a long thread than
+    /// in a short one. A watched pull request that holds the thread has it working between turns, as T3 Code counts
+    /// such a watch as the thread's work. A failure outranks the tasks that hold a thread, as T3 Code's thread tools
+    /// rank them.
     pub fn state(&self) -> ThreadState {
         let Some(turn) = self.running_turn else {
             let held = || self.pull_requests.iter().any(|link| link.watch.as_ref().is_some_and(|watch| watch.holds()));
             return match self.items.last() {
                 _ if self.next_waiting().is_some() || held() => ThreadState::Working,
                 Some(last) if last.kind == ItemKind::Failure => ThreadState::Failed,
+                _ if self.tasks_running() > 0 => ThreadState::Waiting,
                 _ => ThreadState::Idle,
             };
         };
-        let open = |item: &Item| item.kind.asks_the_user() && item.state == ItemState::Open;
-        match self.items.iter().rev().take_while(|item| item.id != turn).any(open) {
-            true => ThreadState::Asking,
-            false => ThreadState::Working,
+        // As T3 Code's deriveBlockedOnThreadWait: blocked while every open call waits on a thread, and one does.
+        let (mut waits, mut works) = (false, false);
+        let open =
+            self.items.iter().rev().take_while(|item| item.id != turn).filter(|item| item.state == ItemState::Open);
+        for item in open {
+            match item.kind {
+                kind if kind.asks_the_user() => return ThreadState::Asking,
+                ItemKind::ToolCall if item.waits_on_a_thread() => waits = true,
+                ItemKind::ToolCall | ItemKind::Compaction => works = true,
+                _ => {}
+            }
         }
+        if waits && !works { ThreadState::Waiting } else { ThreadState::Working }
     }
 
-    /// Whether the thread has finished since the user last saw it: no turn runs or waits, and its last turn, which
-    /// completed or failed rather than being interrupted, ended after the last the user has seen.
+    /// Whether the thread has finished since the user last saw it: no turn runs or waits, no task holds it unless its
+    /// last turn failed, and that turn, which completed or failed rather than being interrupted, ended after the last
+    /// the user has seen.
     pub fn unseen(&self) -> bool {
         let interrupted = self.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
         let settled = matches!(self.state(), ThreadState::Idle | ThreadState::Failed);
