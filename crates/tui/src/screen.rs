@@ -1660,7 +1660,7 @@ impl Screen {
         if let Pressed::Runs(_) = self.command_key(app, key, commands) {
             return true;
         }
-        if let Some(parent) = self.subagent_parent()
+        if let Some(parent) = self.subagent_parent().filter(|_| !choosing)
             && key.matches("enter")
         {
             self.open(app, parent);
