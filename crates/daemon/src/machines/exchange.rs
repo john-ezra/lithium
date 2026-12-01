@@ -1,7 +1,9 @@
 //! Exchanging rosters with the other members of the group, over a connection of their own, as the protocol crate's
 //! `machines` documentation describes it under "Between members": the requests one member sends another and their
 //! answers, the asking of a member, which this daemon's exchanges and its questions of agent links share, its side as
-//! the caller of an exchange, and its side as the target of every request.
+//! the caller of an exchange, and its side as the target of every request. A question of agent links goes to a member
+//! that has yet to be given the present roster only after it, over the same connection, as an exchange gives it, so
+//! that the member holds every machine the question names, and every one this daemon lists.
 //!
 //! When this daemon exchanges is fixed by events alone, and never by a timer, as polling would dial machines that have
 //! nothing new. It exchanges with each member that is switched on here and can be dialed: with every one as the daemon
@@ -121,6 +123,11 @@ impl Exchanges {
     fn give(&self, key: PublicKey, present: u64) {
         lock(&self.given).insert(key, present);
     }
+
+    /// Whether the member whose key is `key` has been given the present roster.
+    fn has_present(&self, key: &PublicKey) -> bool {
+        lock(&self.given).get(key) == Some(&self.present())
+    }
 }
 
 impl Machines {
@@ -178,57 +185,69 @@ impl Machines {
         }
     }
 
-    /// Exchanges rosters with the machine `due` names: tells it the group, as [`Roster::told_to`] says, and takes the
-    /// roster it answers with.
+    /// Exchanges rosters with the machine `due` names.
     async fn exchange(self: Arc<Self>, Due { key, addresses }: Due) {
-        let Ok(roster) = self.roster() else { return };
-        match self.ask(&key, addresses, &Request::Roster { members: roster.told_to(&key) }).await {
-            Ok(Answer::Roster { members }) => {
-                if let Err(error) = self.take(key, members) {
-                    eprintln!("lithiumd: cannot keep what another member of the group answered: {error}");
-                }
+        let given = match self.connect(&key, addresses).await {
+            Ok(mut connection) => {
+                let given = self.give_roster(&key, &mut connection).await;
+                connection.close().await;
+                given
             }
-            Ok(_) | Err(Unasked::Unanswered | Unasked::NotTaken) => {}
-            Err(Unasked::Failed(error)) => {
-                eprintln!("lithiumd: an exchange with another member of the group failed: {error}");
-            }
+            Err(unasked) => Err(unasked),
+        };
+        if let Err(Unasked::Failed(error)) = given {
+            eprintln!("lithiumd: an exchange with another member of the group failed: {error}");
         }
     }
 
     /// Asks the member whose key is `key` `request`, over a connection between members made at the first of
-    /// `addresses` that takes it, one attempt each, and closes the connection once answered: its answer, or why there
-    /// is none, within [`LINKED_WITHIN`] for each address and [`ANSWERED_WITHIN`] for the answer.
+    /// `addresses` that takes it, and closes the connection once answered: its answer, or why there is none. Where the
+    /// member has yet to be given the present roster, it is given it first, over the same connection, so that it holds
+    /// every member this daemon names in what it asks, and answers of each.
     pub(super) async fn ask(
         &self,
         key: &PublicKey,
         addresses: Vec<SocketAddr>,
         request: &Request,
     ) -> Result<Answer, Unasked> {
+        let mut connection = self.connect(key, addresses).await?;
+        let given = match self.exchanges.has_present(key) {
+            true => Ok(()),
+            false => self.give_roster(key, &mut connection).await,
+        };
+        let answered = match given {
+            Ok(()) => connection.ask(request).await,
+            Err(unasked) => Err(unasked),
+        };
+        connection.close().await;
+        answered
+    }
+
+    /// A connection between members to the one whose key is `key`, made at the first of `addresses` that takes it, one
+    /// attempt each, within [`LINKED_WITHIN`] for each, or why there is none.
+    async fn connect(&self, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Connection, Unasked> {
         let own = self.key().map_err(|error| Unasked::Failed(io::Error::other(error)))?;
-        let mut made = None;
         for address in addresses {
             match tokio::time::timeout(LINKED_WITHIN, dial(GROUP, address, &own, key)).await {
-                Ok(Ok(connection)) => {
-                    made = Some(connection);
-                    break;
-                }
+                Ok(Ok((stream, transport))) => return Ok(Connection { stream, transport }),
                 // The next address is the same machine.
                 Ok(Err(Fault::NotAllowed)) => return Err(Unasked::NotTaken),
                 Ok(Err(_)) | Err(_) => {}
             }
         }
-        let Some((mut stream, mut transport)) = made else { return Err(Unasked::Unanswered) };
-        let asked = async {
-            send(&mut stream, &mut transport, request).await?;
-            heard::<Answer>(&mut stream, &mut transport).await
-        };
-        let answered = match tokio::time::timeout(ANSWERED_WITHIN, asked).await {
-            Ok(Ok(Some(answer))) => Ok(answer),
-            Ok(Ok(None)) | Err(_) => Err(Unasked::Unanswered),
-            Ok(Err(error)) => Err(Unasked::Failed(error)),
-        };
-        let _ = stream.shutdown().await;
-        answered
+        Err(Unasked::Unanswered)
+    }
+
+    /// Tells the member whose key is `key`, over `connection`, the group, as [`Roster::told_to`] says, and takes the
+    /// roster it answers with.
+    async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<(), Unasked> {
+        let roster = self.roster().map_err(|error| Unasked::Failed(io::Error::other(error)))?;
+        if let Answer::Roster { members } = connection.ask(&Request::Roster { members: roster.told_to(key) }).await?
+            && let Err(error) = self.take(*key, members)
+        {
+            eprintln!("lithiumd: cannot keep what another member of the group answered: {error}");
+        }
+        Ok(())
     }
 
     /// Takes `members`, the roster the member whose key is `key` answered with, holding that member as given the
@@ -305,6 +324,31 @@ impl Machines {
             self.exchanges.give(caller, taken.present);
         }
         Ok(taken.roster.entries())
+    }
+}
+
+/// A connection this daemon made to another member, whose handshake has ended.
+struct Connection {
+    stream: TcpStream,
+    transport: snow::TransportState,
+}
+
+impl Connection {
+    /// The member's answer to `request`, within [`ANSWERED_WITHIN`], or why there is none.
+    async fn ask(&mut self, request: &Request) -> Result<Answer, Unasked> {
+        let asked = async {
+            send(&mut self.stream, &mut self.transport, request).await?;
+            heard::<Answer>(&mut self.stream, &mut self.transport).await
+        };
+        match tokio::time::timeout(ANSWERED_WITHIN, asked).await {
+            Ok(Ok(Some(answer))) => Ok(answer),
+            Ok(Ok(None)) | Err(_) => Err(Unasked::Unanswered),
+            Ok(Err(error)) => Err(Unasked::Failed(error)),
+        }
+    }
+
+    async fn close(mut self) {
+        let _ = self.stream.shutdown().await;
     }
 }
 

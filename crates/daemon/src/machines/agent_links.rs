@@ -3,11 +3,12 @@
 //! over a connection between members, as T3 Code's settings ask each environment for its own links over the client's
 //! connection to it, and sets one only by asking the member that keeps it, which carries it out as it does its own
 //! clients' request. It asks one member for each request a client makes, as the machines page makes one for each
-//! member as it opens, on its refresh, and as it sets one, and at no other time: a member's links are said as that
-//! member answered, or as not known, and why.
+//! member as it opens, on its refresh, as a member comes or goes, and as it sets one, and at no other time: a member's
+//! links are said as that member answered, or as not known, and why.
 //!
-//! Keys cross between members, and each daemon names them for its own clients, leaving out a machine it does not hold
-//! as a member, as one the other has learned of first.
+//! A member is asked only once it has been given this daemon's present roster, on the same connection where it had
+//! not been, so that it holds every member this daemon lists and names in what it asks. Keys cross between members,
+//! and each daemon names them for its own clients, leaving out a machine it does not hold as a member.
 
 use super::exchange::{Answer, KeptLink, Request, Unasked};
 use super::noise::PublicKey;
@@ -56,10 +57,9 @@ impl Machines {
             && !links.iter().any(|link| link.to == to_key)
         {
             let (from, to) = (from.unwrap_or("this machine"), to.unwrap_or("this machine"));
-            return Err(format!(
-                "{from} does not hold {to} as a member of its group yet, so it set nothing: it learns of the group as \
-                 the two exchange, which refreshing the machines page asks for"
-            ));
+            // Given the present roster first, it holds every member this daemon does, but one the two now hold as
+            // removed.
+            return Err(format!("{from} does not hold {to} as a member of its group, so it set nothing"));
         }
         self.row(from, links)
     }

@@ -167,7 +167,8 @@
 //! that key on or off, as a request of its own clients does, telling its clients and keeping it, and changes nothing
 //! where it holds no member of that key, which the answer then lacks. Keys cross, never names, as each daemon names the
 //! members itself. A target answers either only to a member of its group, and closes the connection to a machine it
-//! holds as removed.
+//! holds as removed. A caller that has yet to give the target its roster as it now stands sends the roster request
+//! first, on the same connection, so that the target holds every member the caller does before it answers.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
