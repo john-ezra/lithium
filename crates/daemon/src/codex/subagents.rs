@@ -12,7 +12,8 @@
 //! As T3 Code, Codex leaves unread what a subagent of the thread's own comes to once the turn that asked it has
 //! completed, so that subagent's end is told the thread's agent where no turn of the thread's runs then. The user's
 //! interrupt of the thread's turn interrupts every subagent's turn that runs under it, which Codex goes on with
-//! otherwise, and a turn of a subagent's that starts after a turn it descends from was stopped is interrupted too.
+//! otherwise, and a turn of a subagent's that starts after a turn it descends from was stopped, the user's counting
+//! from the interrupt, is interrupted too, whenever Codex says the subagent is one.
 
 use super::protocol::{
     About, ActivityKind, AgentState, AgentStatus, CollabTool, ItemNotification, MessagePhase, Notification, RequestId,
@@ -36,6 +37,9 @@ pub(super) struct Natives {
     /// The turns that started in conversations Codex is yet to say are a subagent's, by conversation, oldest first.
     early: VecDeque<(String, String)>,
     turns: Turns,
+    /// The turns of subagents' to interrupt, each with its conversation, as they run under a stopped turn, until the
+    /// app-server is asked to.
+    late: Vec<(String, String)>,
 }
 
 /// What the app-server's turns have come to, as T3 Code keeps it.
@@ -54,14 +58,6 @@ impl Turns {
             self.stopped.insert(turn.clone());
         }
     }
-}
-
-/// What a notification of a subagent's conversation comes to.
-pub(super) enum Heard {
-    /// Codex no longer waits on the requests it names.
-    Resolved(Vec<RequestId>),
-    /// The turn it names started after a turn the subagent descends from was stopped, and is to be interrupted.
-    Late(String),
 }
 
 /// A subagent that started.
@@ -88,7 +84,7 @@ struct Native {
 
 impl Natives {
     pub(super) fn new(told: Option<Subagents>) -> Self {
-        Self { told, agents: HashMap::new(), early: VecDeque::new(), turns: Turns::default() }
+        Self { told, agents: HashMap::new(), early: VecDeque::new(), turns: Turns::default(), late: Vec::new() }
     }
 
     /// Whether `conversation` is a subagent's.
@@ -113,33 +109,52 @@ impl Natives {
         }
     }
 
-    /// Hears `notification`, of the conversation `about` names, which is not the thread's own.
-    pub(super) fn hear(&mut self, about: &About, notification: Notification) -> Heard {
-        let Some(conversation) = about.conversation.as_deref() else { return Heard::Resolved(Vec::new()) };
+    /// Hears `notification`, of the conversation `about` names, which is not the thread's own, returning Codex's ids
+    /// for the requests it says Codex no longer waits on.
+    pub(super) fn hear(&mut self, about: &About, notification: Notification) -> Vec<RequestId> {
+        let Some(conversation) = about.conversation.as_deref() else { return Vec::new() };
         if let Notification::TurnCompleted(completed) = &notification {
             self.turns.ended(about.turn.as_ref(), completed.turn.status);
         }
         if self.told.is_none() || self.lifecycle(Some(conversation), about.turn.as_deref(), &notification) {
-            return Heard::Resolved(Vec::new());
+            return Vec::new();
         }
         let (Notification::TurnStarted, Some(turn)) = (&notification, &about.turn) else {
-            let Some(native) = self.agents.get_mut(conversation) else { return Heard::Resolved(Vec::new()) };
-            return Heard::Resolved(native.hear(about.turn.as_deref(), notification, &self.turns));
+            let Some(native) = self.agents.get_mut(conversation) else { return Vec::new() };
+            return native.hear(about.turn.as_deref(), notification, &self.turns);
         };
-        if !self.agents.contains_key(conversation) {
+        if self.agents.contains_key(conversation) {
+            self.begin(conversation, turn.clone());
+        } else {
             if self.early.len() == EARLY_TURNS {
                 self.early.pop_front();
             }
             self.early.push_back((conversation.to_owned(), turn.clone()));
-            return Heard::Resolved(Vec::new());
         }
-        self.begin(conversation, turn.clone())
+        Vec::new()
+    }
+
+    /// The user stopped the thread's own turn `turn`, which counts as stopped from now on, before Codex says it
+    /// ended, and every subagent's turn that runs under it is to be interrupted with it, as T3 Code's stop does.
+    pub(super) fn stop(&mut self, turn: &str) {
+        self.turns.stopped.insert(turn.to_owned());
+        let under = self.agents.iter().filter_map(|(conversation, native)| {
+            let running = native.running_turn()?;
+            self.descends(conversation, |asked_in| asked_in == turn).then(|| (conversation.clone(), running.to_owned()))
+        });
+        let under: Vec<_> = under.collect();
+        self.late.extend(under);
+    }
+
+    /// The turns of subagents' to interrupt now, each with its conversation, as [`Self::late`] holds them.
+    pub(super) fn late(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.late)
     }
 
     /// A turn of the subagent's whose conversation is `conversation` began, which Codex named `turn`: it runs it, or,
-    /// where it comes after a turn it descends from was stopped, it is interrupted, ending the subagent if it has yet
-    /// to end, as its turn does.
-    fn begin(&mut self, conversation: &str, turn: String) -> Heard {
+    /// where it comes after a turn it descends from was stopped, it is to be interrupted, ending the subagent if it has
+    /// yet to end, as its turn does.
+    fn begin(&mut self, conversation: &str, turn: String) {
         let parent = |native: &Native| match &native.within {
             None => self.turns.own.clone(),
             Some(within) => self.agents.get(within).and_then(Native::running_turn).map(str::to_owned),
@@ -150,24 +165,14 @@ impl Natives {
             native.asked_in = Some(parent);
         }
         let late = self.after_stopped(conversation);
-        let Some(native) = self.agents.get_mut(conversation) else { return Heard::Resolved(Vec::new()) };
+        let Some(native) = self.agents.get_mut(conversation) else { return };
         if late {
             let result = native.replied.clone();
             native.end(TaskStatus::Interrupted, result, &self.turns);
-            return Heard::Late(turn);
+            self.late.push((conversation.to_owned(), turn));
+            return;
         }
         native.begin(turn);
-        Heard::Resolved(Vec::new())
-    }
-
-    /// The turns of subagents' that run now and descend from the thread's own turn `turn`, each with its
-    /// conversation, which T3 Code interrupts with that turn.
-    pub(super) fn running_under(&self, turn: &str) -> Vec<(String, String)> {
-        let running = self.agents.iter().filter_map(|(conversation, native)| {
-            let running = native.running_turn()?;
-            self.descends(conversation, |asked_in| asked_in == turn).then(|| (conversation.clone(), running.to_owned()))
-        });
-        running.collect()
     }
 
     /// Whether a turn the subagent whose conversation is `conversation` descends from ended without completing.
@@ -269,7 +274,7 @@ impl Natives {
             Some(within) => self.agents.get(within).map(|parent| parent.told.start(started)),
         };
         let Some(told) = told else { return };
-        let mut native = Native {
+        let native = Native {
             told,
             within: within.map(str::to_owned),
             asked_in: turn.map(str::to_owned),
@@ -280,11 +285,12 @@ impl Natives {
             ended: false,
             replied: String::new(),
         };
-        for (_, turn) in self.early.iter().filter(|(early, _)| early == conversation) {
-            native.begin(turn.clone());
-        }
-        self.early.retain(|(early, _)| early != conversation);
         self.agents.insert(conversation.to_owned(), native);
+        let (early, others) = std::mem::take(&mut self.early).into_iter().partition(|(early, _)| early == conversation);
+        self.early = others;
+        for (_, turn) in early {
+            self.begin(conversation, turn);
+        }
     }
 }
 

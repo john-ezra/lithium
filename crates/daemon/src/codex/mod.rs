@@ -48,7 +48,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use subagents::{Heard, Natives};
+use subagents::Natives;
 use tokio::process::Command;
 use translate::{Step, Translator};
 
@@ -414,18 +414,33 @@ impl Server {
         RequestId::Number(id)
     }
 
-    /// Hears `notification`, of the conversation `about` names, which is not the thread's own, interrupting a turn of
-    /// a subagent's that comes too late, as [`Natives::hear`] says, and returns Codex's ids for the requests it says
-    /// Codex no longer waits on.
+    /// Interrupts the thread's own turn `turn`, and every subagent's turn that runs under it, as T3 Code's stop does,
+    /// since Codex goes on with them; returns the id of the request that interrupts the thread's.
+    fn stop(&mut self, turn: String) -> RequestId {
+        let interrupt = self.interrupt(self.conversation.clone(), turn.clone());
+        self.natives.stop(&turn);
+        self.interrupt_late();
+        interrupt
+    }
+
+    /// Hears `notification`, of the thread's own conversation, as [`Natives::hear_own`] does.
+    fn hear_own(&mut self, about: &About, notification: &Notification) {
+        self.natives.hear_own(about, notification);
+        self.interrupt_late();
+    }
+
+    /// Hears `notification`, of the conversation `about` names, which is not the thread's own, as [`Natives::hear`]
+    /// does, and returns Codex's ids for the requests it says Codex no longer waits on.
     fn hear_of_subagent(&mut self, about: &About, notification: Notification) -> Vec<RequestId> {
-        match self.natives.hear(about, notification) {
-            Heard::Resolved(resolved) => resolved,
-            Heard::Late(turn) => {
-                if let Some(conversation) = about.conversation.clone() {
-                    self.interrupt(conversation, turn);
-                }
-                Vec::new()
-            }
+        let resolved = self.natives.hear(about, notification);
+        self.interrupt_late();
+        resolved
+    }
+
+    /// Interrupts the subagents' turns that run under a stopped turn, as [`Natives::late`] gives them.
+    fn interrupt_late(&mut self) {
+        for (conversation, turn) in self.natives.late() {
+            self.interrupt(conversation, turn);
         }
     }
 }
@@ -1067,7 +1082,7 @@ impl Following<'_> {
             Incoming::Notification { kind: Telling::TurnStarted, message }
                 if self.named_by_start && self.translator.is_none() && ours(&message.about) =>
             {
-                self.server.natives.hear_own(&message.about, &Notification::TurnStarted);
+                self.server.hear_own(&message.about, &Notification::TurnStarted);
                 let turn = message.about.turn?;
                 self.continuing = None;
                 self.name(turn, conversation);
@@ -1178,7 +1193,7 @@ impl Following<'_> {
                 return Some(self.unfollowable());
             }
         };
-        self.server.natives.hear_own(&message.about, &notification);
+        self.server.hear_own(&message.about, &notification);
         let steps = self.translator.as_mut()?.read(notification);
         for step in steps {
             if let Some(outcome) = self.take(step).await {
@@ -1299,13 +1314,7 @@ impl Following<'_> {
                     return Some(Ending { well: self.continuing.is_some(), outcome: Ok(()) });
                 };
                 self.interrupted = true;
-                // As T3 Code stops them with it, since Codex goes on with them.
-                let under = self.server.natives.running_under(&turn);
-                let conversation = self.server.conversation.clone();
-                self.interrupt = Some(self.server.interrupt(conversation, turn));
-                for (conversation, turn) in under {
-                    self.server.interrupt(conversation, turn);
-                }
+                self.interrupt = Some(self.server.stop(turn));
                 for (id, (_, asked)) in self.asked.drain() {
                     self.server.adapter.send(&protocol::answer(&id, &asked.result(&Answer::Deny)));
                 }
@@ -1539,7 +1548,7 @@ impl Agent for CodexAgent {
                         message,
                     }) => {
                         if let Ok(notification) = kind.read(&message) {
-                            server.natives.hear_own(&message.about, &notification);
+                            server.hear_own(&message.about, &notification);
                         }
                     }
                     Ok(Incoming::Notification {

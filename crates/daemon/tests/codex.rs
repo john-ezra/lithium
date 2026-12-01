@@ -2229,12 +2229,17 @@ async fn a_subagent_that_finishes_after_its_parents_turn_wakes_the_parent_with_i
     let given = Arc::new(Mutex::new(Vec::new()));
     start_daemon(&path, scripted(recording.processes, given.clone()));
 
-    let thread = tokio::time::timeout(Duration::from_secs(20), converse(&path.0, &[&prompt])).await.unwrap();
-    // The recording's next turn answers the wake, running the subagent again.
-    let woken = tokio::time::timeout(Duration::from_secs(20), subagents(&path, thread.id, 2)).await;
-    assert!(woken.is_ok(), "the thread's agent was not woken");
-    let given = given.lock().unwrap();
-    let wake = given[0].iter().filter(|line| line["method"] == "turn/start").nth(1).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), converse(&path.0, &[&prompt])).await.unwrap();
+    let wake = async {
+        loop {
+            let started = given.lock().unwrap()[0].iter().filter(|line| line["method"] == "turn/start").nth(1).cloned();
+            match started {
+                Some(wake) => return wake,
+                None => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    let wake = tokio::time::timeout(Duration::from_secs(20), wake).await.expect("the thread's agent was not woken");
     let text = wake["params"]["input"][0]["text"].as_str().unwrap();
     assert!(text.lines().any(|line| line == "initial subagent response"), "{text}");
 }
