@@ -1,12 +1,13 @@
-//! The Linear issues of the teams the user's projects are bound to, which ctrl+l shows in the thread's place, grouped
-//! by team, as T3 Code's issues page lists them, with what its settings say of the connection: the personal API key,
-//! taken here and shown only as dots while it is typed, and the teams the project shown reads its issues from.
+//! The Linear issues of the teams the user's projects are bound to, which ctrl+l shows as a dialog, grouped by team, as
+//! T3 Code's issues page lists them, with what its settings say of the connection: the personal API key, taken here and
+//! shown only as dots while it is typed, and the teams the project shown reads its issues from.
 //!
 //! An issue chosen is linked to the thread shown, or unlinked, as T3 Code's "Link to this thread" does, and a new
 //! thread can be started from it, in the project bound to its team, with the issue in its box.
 
 use crate::actions::Line;
 use crate::click::{Clicked, Clicks, Pointed};
+use crate::dialog;
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -94,19 +95,11 @@ pub struct Issues {
 impl Issues {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
-        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
-        let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
-        let bar = View::new(app)
-            .row()
-            .justify(Justify::SpaceBetween)
-            .padding_x(1)
-            .bg(theme.highlight_bg)
-            .child(&title)
-            .child(&status);
-        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let title = Text::new(app, "").wrap(WrapMode::None);
+        let status = Text::new(app, "").wrap(WrapMode::None);
+        let rows = View::new(app).column().overflow(Overflow::Hidden);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-        let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&keys);
-        view.visible(false);
+        let view = dialog::content(app, &title, Some(&status), &rows, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
@@ -465,7 +458,8 @@ impl Issues {
                 let room = inside.saturating_sub(columns(app, &lead) + columns(app, &end) + 2);
                 let text = format!("{lead}{}", cut_end(app, &one_line(app, &issue.title), room));
                 let color = if issue.closed { theme.muted } else { theme.foreground };
-                lines.push(Line::text(text, color).ending(Some(&end), theme.muted).marked(at));
+                let line = Line::text(text, color).ending(Some(&end), theme.muted);
+                lines.push(line.marked(at).chosen(at == self.cursor));
                 at += 1;
             }
             lines.push(Line::blank());
@@ -518,7 +512,7 @@ impl Issues {
             let mark = if at == cursor { "›" } else { " " };
             let check = if bound.iter().any(|held| held.eq_ignore_ascii_case(&team.key)) { "[x]" } else { "[ ]" };
             let text = format!("   {mark} {check} {} ({})", one_line(app, &team.name), team.key);
-            lines.push(Line::text(cut_end(app, &text, inside), theme.foreground).marked(at));
+            lines.push(Line::text(cut_end(app, &text, inside), theme.foreground).marked(at).chosen(at == cursor));
         }
         (lines, Some(chosen))
     }

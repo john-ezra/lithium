@@ -1,9 +1,10 @@
-//! The user's accounts with the providers, which ctrl+d shows in the page's place, as T3 Code's provider settings and
-//! its usage limits show them: each provider's accounts, each with its limits, the names of the environment variables
-//! its program is started with, its launch arguments, and how it signs in, which the view's keys change. The value of a
-//! variable and an API key are typed in as dots and never drawn: the view says only that one is set.
+//! The user's accounts with the providers, which ctrl+d shows as a dialog, as T3 Code's provider settings and its usage
+//! limits show them: each provider's accounts, each with its limits, the names of the environment variables its program
+//! is started with, its launch arguments, and how it signs in, which the view's keys change. The value of a variable
+//! and an API key are typed in as dots and never drawn: the view says only that one is set.
 
 use crate::click::{Clicked, Clicks, Pointed};
+use crate::dialog;
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -121,15 +122,13 @@ pub struct Accounts {
 impl Accounts {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks, now: Box<dyn Fn() -> u64>) -> Self {
         let theme = app.theme();
-        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
-        let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
-        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let title = Text::new(app, "").wrap(WrapMode::None);
+        let rows = View::new(app).column().overflow(Overflow::Hidden);
         let notice = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
         let prompt = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-        let view =
-            View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&prompt).child(&keys);
-        view.visible(false);
+        let body = View::new(app).column().child(&rows).child(&notice).child(&prompt);
+        let view = dialog::content(app, &title, None, &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         let (accounts, cursor, asking) = (Vec::new(), Row::Account(0), None);
@@ -381,6 +380,9 @@ impl Accounts {
         let mut provider = None;
         for (at, account) in self.accounts.iter().enumerate() {
             if provider != Some(&account.provider) {
+                if provider.is_some() {
+                    lines.push((None, View::new(app).height(1)));
+                }
                 provider = Some(&account.provider);
                 let heading = cut_end(app, provider_name(&account.provider), inside);
                 lines.push((None, View::new(app).row().padding_x(1).child(&Text::new(app, heading).bold())));
@@ -447,7 +449,7 @@ impl Accounts {
         let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         let chosen = row == self.cursor;
         if chosen {
-            view.bg(self.theme.surface);
+            view.bg(self.theme.highlight_bg);
         }
         view.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
         view

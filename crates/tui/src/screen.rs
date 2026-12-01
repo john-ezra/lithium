@@ -24,6 +24,7 @@ use crate::chooser::{self, Chooser, Choosing, Chose};
 use crate::click::{Click, Clicked, Clicks, Pointed};
 use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled};
 use crate::details::{self, Details};
+use crate::dialog::Layer;
 use crate::drafts::Drafts;
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
@@ -108,7 +109,7 @@ pub fn build(
 ) {
     let theme = app.theme();
     let (width, height) = app.size();
-    // The page's, which each view that shows over the page shares, the list's, and the details'.
+    // The page's, which the changes and the terminal share, the list's, and the details'.
     let (room, threads, beside) = (Room::new(width, height), Room::new(width, height), Room::new(0, height));
     // Each is cut to fit, so that the bar is a row.
     let title = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
@@ -179,27 +180,35 @@ pub fn build(
     let named = || KeysLine::new(&keys, &clicks);
     let changes = Changes::new(app, &room, named(), &clicks);
     let terminal = TerminalPage::new(app, &room, &clicks);
-    let chooser = Chooser::new(app, &room, named(), &clicks);
-    let agents = Agents::new(app, &room, named(), &clicks);
-    let actions = Actions::new(app, &room, named(), &clicks);
-    let accounts = Accounts::new(app, &room, named(), &clicks, {
+    // Every other view shows over the page as a dialog, in the dialogs' own room.
+    let popup = Layer::new(app, &clicks);
+    let dialog = popup.room();
+    let chooser = Chooser::new(app, dialog, named(), &clicks);
+    let agents = Agents::new(app, dialog, named(), &clicks);
+    let actions = Actions::new(app, dialog, named(), &clicks);
+    let accounts = Accounts::new(app, dialog, named(), &clicks, {
         let now = now.clone();
         Box::new(move || now())
     });
-    let rewind = Rewind::new(app, &room, named(), &clicks);
-    let search = Search::new(app, &room, named(), &clicks, home.clone());
-    let issues = Issues::new(app, &room, named(), &clicks);
-    let schedules = Schedules::new(app, &room, named(), &clicks);
-    let writer = WriterPage::new(app, &room, named(), &clicks);
-    let machines_page = MachinesPage::new(app, &room, named(), &clicks);
+    let rewind = Rewind::new(app, dialog, named(), &clicks);
+    let search = Search::new(app, dialog, named(), &clicks, home.clone());
+    let issues = Issues::new(app, dialog, named(), &clicks);
+    let schedules = Schedules::new(app, dialog, named(), &clicks);
+    let writer = WriterPage::new(app, dialog, named(), &clicks);
+    let machines_page = MachinesPage::new(app, dialog, named(), &clicks);
     let page_keys = named();
     page_keys.clicked_in(&keys_named);
     let details = Details::new(app, &beside);
     let main = View::new(app).column().grow(1.0);
-    main.add(&page).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view).add(&actions.view);
-    main.add(&rewind.view).add(&search.view).add(&issues.view).add(&accounts.view).add(&schedules.view);
-    main.add(&writer.view).add(&machines_page.view);
+    main.add(&page).add(&changes.view).add(&terminal.view);
+    for view in [&chooser.view, &agents.view, &actions.view, &rewind.view, &search.view, &issues.view] {
+        popup.add(view);
+    }
+    for view in [&accounts.view, &schedules.view, &writer.view, &machines_page.view] {
+        popup.add(view);
+    }
     app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
+    app.root().add(&popup.view);
     let mut following = HashSet::new();
     let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
@@ -221,6 +230,7 @@ pub fn build(
         shown,
         nowhere,
         over: None,
+        under: None,
         followed: HashMap::new(),
         following,
         submitted: HashMap::new(),
@@ -291,6 +301,7 @@ pub fn build(
         body,
         page,
         main,
+        popup,
         room,
         threads,
         beside,
@@ -599,6 +610,11 @@ enum Over {
 }
 
 impl Over {
+    /// Whether it shows as a dialog over the page, which stays where it was behind it, rather than in its place.
+    fn pops_up(self) -> bool {
+        !matches!(self, Self::List | Self::Changes | Self::Terminal)
+    }
+
     /// Whether it is about the thread shown, and so goes when the thread does.
     fn is_about_the_thread(self) -> bool {
         match self {
@@ -869,8 +885,11 @@ struct Screen {
     /// Whether the list shows with no page behind it, as at a start with no project to start a thread in, until the
     /// user opens or starts a thread from it.
     nowhere: bool,
-    /// What shows in the page's place, if anything does.
+    /// What shows in the page's place or over it as a dialog, if anything does, which has the keyboard.
     over: Option<Over>,
+    /// What a dialog was opened over, which stays in sight under it: the list, the changes, or the terminal. None
+    /// while no dialog shows, or one shows over the page.
+    under: Option<Over>,
     /// Every other thread the screen follows, as its daemon last told it.
     followed: HashMap<ThreadAt, Thread>,
     /// The threads the connections follow, the shown thread or those in `followed`, which their daemons have opened on
@@ -918,8 +937,8 @@ struct Screen {
     /// The machine whose Linear connection and issues the issues view holds: the page's when it last showed.
     issues_on: Machine,
     search: Search,
-    /// The view the search shows in place of, which stays as it was, unseen, for escape to give back, and what had the
-    /// keyboard in it.
+    /// The view the search shows over, which stays as it was, in sight under it or unseen in the panel it took, for
+    /// escape to give back, and what had the keyboard in it.
     searched_from: Option<(Over, Option<AnyWidget>)>,
     /// Where the keys view was opened, while it shows.
     keys_from: Option<KeysFrom>,
@@ -999,9 +1018,11 @@ struct Screen {
     body: View,
     /// Everything that shows the thread, which the list takes the place of, or shows beside.
     page: View,
-    /// What shows beside the threads column: the page, or the view over it.
+    /// What shows beside the threads column: the page, or the view in its place.
     main: View,
-    /// The room of the page, and of each view over it.
+    /// What shows over the whole screen, the page behind it: the views that are dialogs.
+    popup: Layer,
+    /// The room of the page, and of each view in its place.
     room: Room,
     /// The list's room: the threads column, or else the whole terminal.
     threads: Room,
@@ -1577,7 +1598,9 @@ impl Screen {
             return true;
         }
         if let Some(over) = self.over {
-            return self.over_key(app, over, key);
+            // Tab moves the keyboard to the next widget on screen, which under a dialog may be one it dims.
+            let leaves = over.pops_up() && (key.matches("tab") || key.matches("shift+tab"));
+            return self.over_key(app, over, key) || leaves;
         }
         let menu = (!self.find.is_open()).then(|| self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0));
         if let Some(keyed) = menu.flatten() {
@@ -1753,12 +1776,12 @@ impl Screen {
         Some(Pointed::Marked)
     }
 
-    /// Acts on `key` in the view `over`, which shows in the page's place, and says whether it did, as each view does
-    /// every key but the app's own, ctrl+c, and the terminal those its shell takes. The key of the command that shows a
-    /// view is handed to it as such, for it to give the page back by, as it does by escape; in what has changed, the
-    /// keys of the list and the terminal show those in its place; in the terminal, the key that closes it asks whether
-    /// to, and the question then has every key; and in the list, the keys that hide and show a column do, whatever the
-    /// list asks.
+    /// Acts on `key` in the view `over`, which shows in the page's place or over it, and says whether it did, as each
+    /// view does every key but the app's own, ctrl+c, and the terminal those its shell takes. The key of the command
+    /// that shows a view is handed to it as such, for it to give the page back by, as it does by escape; in what has
+    /// changed, the keys of the list and the terminal show those in its place; in the terminal, the key that closes it
+    /// asks whether to, and the question then has every key; and in the list, the keys that hide and show a column do,
+    /// whatever the list asks.
     fn over_key(&mut self, app: &App, over: Over, key: &KeyEvent) -> bool {
         if over == Over::Terminal
             && let Some(closes) = self.terminal.answer(key)
@@ -2434,6 +2457,8 @@ impl Screen {
         let named = self.named.row(app, hints, width.saturating_sub(margins - 2));
         self.keys_named.set_text(self.named.lit(named, &self.theme));
         let others = self.list.asking_besides(self.shown_id());
+        // Under a dialog, the key reaches no page.
+        let threads_key = threads_key.filter(|_| !self.over.is_some_and(Over::pops_up));
         let threads_key = threads_key.map(|key| format!(" · {key}")).unwrap_or_default();
         let says = match others {
             0 => Vec::new(),
@@ -2811,14 +2836,16 @@ impl Screen {
 
     /// Shares the terminal's columns out as [`frame::share`] decides, among the threads, which show beside the page
     /// wherever a page is behind them, what shows beside them, and the details, which show beside the page while no
-    /// view is over it, each only if the user has its column showing, and gives each its room. The list is the
-    /// threads column where that has columns, and else the whole screen while it has the keyboard.
+    /// view is in its place, each only if the user has its column showing, and gives each its room. The list is the
+    /// threads column where that has columns, and else the whole screen while it has the keyboard. A dialog leaves
+    /// what it shows over as it was, and is fitted to the whole terminal.
     fn frame(&mut self, app: &App) {
         let (width, height) = app.size();
-        let listing = self.over == Some(Over::List);
+        let beneath = self.beneath();
+        let listing = beneath == Some(Over::List);
         let wants = frame::Wants {
             threads: !self.nowhere && self.interface.shows(Column::Threads),
-            details: !self.nowhere && (self.over.is_none() || listing) && self.interface.shows(Column::Details),
+            details: !self.nowhere && (beneath.is_none() || listing) && self.interface.shows(Column::Details),
             listing,
         };
         self.columns = frame::share(width, wants);
@@ -2830,7 +2857,18 @@ impl Screen {
         self.list.set_column(beside);
         self.list.view.width(self.threads.width()).visible(beside || listing);
         self.main.visible(beside || !listing);
-        self.page.visible(matches!(self.over, None | Some(Over::List)));
+        self.page.visible(beneath.is_none() || listing);
+        self.popup.fit(width, height);
+        self.popup.view.visible(self.over.is_some_and(Over::pops_up));
+    }
+
+    /// What shows under a dialog, or else what has the keyboard: the page, as none, or the view in its place, or the
+    /// list.
+    fn beneath(&self) -> Option<Over> {
+        match self.over {
+            Some(over) if over.pops_up() => self.under,
+            over => over,
+        }
     }
 
     /// Hides `column` if the user has it showing, and shows it if not, which is kept, and shares the terminal's
@@ -2855,14 +2893,18 @@ impl Screen {
         self.draw(app);
     }
 
-    /// Whether the page is on screen: with nothing over it, or beside the list while that has the keyboard.
+    /// Whether the page is on screen: with nothing in its place, under a dialog or not, or beside the list.
     fn page_shows(&self) -> bool {
-        self.over.is_none() || (self.over == Some(Over::List) && self.columns.threads > 0)
+        match self.beneath() {
+            None => true,
+            Some(Over::List) => self.columns.threads > 0,
+            Some(_) => false,
+        }
     }
 
     /// Draws the threads as they stand, if they show: beside the page, or in its place.
     fn draw_threads(&mut self, app: &App) {
-        if self.columns.threads == 0 && self.over != Some(Over::List) {
+        if self.columns.threads == 0 && self.beneath() != Some(Over::List) {
             return;
         }
         let (folder, agent, project) = self.here();
@@ -2870,14 +2912,27 @@ impl Screen {
         self.list.draw(app, &here);
     }
 
-    /// Shows `over` in the page's place, or in the place of the view that shows there. The list takes the keyboard,
+    /// Shows `over` in the page's place or over it, in the place of the view that shows. The list takes the keyboard,
     /// and the page's place only where the threads have no column beside it.
     fn cover(&mut self, app: &App, over: Over) {
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, false);
         }
-        if let Some(shown) = self.over.replace(over) {
-            self.hide(shown);
+        match self.over.replace(over) {
+            // A dialog shows over what it was opened from, the list without the keyboard.
+            Some(shown) if over.pops_up() && !shown.pops_up() => {
+                if shown == Over::List {
+                    self.list.hide();
+                }
+                self.under = Some(shown);
+            }
+            Some(shown) => self.hide(shown),
+            None => {}
+        }
+        if !over.pops_up()
+            && let Some(under) = self.under.take().filter(|under| *under != over)
+        {
+            self.hide(under);
         }
         app.blur();
         if over == Over::List {
@@ -2887,9 +2942,12 @@ impl Screen {
         }
         self.frame(app);
         self.draw_threads(app);
+        // The page beside the threads or behind a dialog no longer names its keys.
+        if over == Over::List || over.pops_up() {
+            self.refresh(app);
+        }
         match over {
-            // The page beside the threads no longer names its keys.
-            Over::List => self.refresh(app),
+            Over::List => {}
             Over::Changes => {
                 self.changes.view.visible(true);
                 self.draw_over(app);
@@ -3074,10 +3132,9 @@ impl Screen {
         true
     }
 
-    /// Shows the chooser in the page's place, if the agent of the thread shown takes the user's choice of what it runs
-    /// on, the thread is not starting, and the daemon can be asked: the models of the thread's agent, or, for a thread
-    /// that has not started, of every agent that takes the choice, as T3 Code offers every provider until a thread
-    /// starts.
+    /// Shows the chooser over the page, if the agent of the thread shown takes the user's choice of what it runs on,
+    /// the thread is not starting, and the daemon can be asked: the models of the thread's agent, or, for a thread that
+    /// has not started, of every agent that takes the choice, as T3 Code offers every provider until a thread starts.
     fn show_chooser(&mut self, app: &App) {
         let chooses = self.reachable() && !self.starting();
         let (Some(selection), Some(agent)) = (self.selection().filter(|_| chooses), self.shown_agent()) else { return };
@@ -3095,8 +3152,8 @@ impl Screen {
         self.cover_with_chooser(app, Choosing::Thread { agents, agent, selection, reported });
     }
 
-    /// Shows the chooser in the list's place, on what the new threads of the project `id` start on, if its daemon can
-    /// be told.
+    /// Shows the chooser over the list, on what the new threads of the project `id` start on, if its daemon can be
+    /// told.
     fn show_defaults(&mut self, app: &App, id: ProjectAt) {
         let Some(project) = self.list.on(id.machine).project(id.id).filter(|_| self.up(id.machine)) else { return };
         let defaults = project.defaults.clone();
@@ -3128,7 +3185,7 @@ impl Screen {
         }
     }
 
-    /// Shows the Git actions of the folder of the thread shown in the page's place, asking the daemon where the folder
+    /// Shows the Git actions of the folder of the thread shown over the page, asking the daemon where the folder
     /// stands, if a thread the daemon has shows and the daemon can be asked.
     fn show_actions(&mut self, app: &App) {
         if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
@@ -3682,6 +3739,11 @@ impl Screen {
             self.over = None;
             self.hide(over);
         }
+        // What a dialog that went showed over goes with it, as do the changes or the terminal of the thread shown.
+        if let Some(under) = self.under.filter(|under| self.over.is_none() || under.is_about_the_thread()) {
+            self.under = None;
+            self.hide(under);
+        }
         let was = std::mem::replace(&mut self.shown, shown);
         // A command a daemon offers in a folder is its own, though another's has a folder of the same path.
         if machine != self.on {
@@ -3700,8 +3762,8 @@ impl Screen {
         was
     }
 
-    /// Hides `over`, which no longer shows in the page's place. A terminal goes on in the daemon, which is told the
-    /// interface no longer follows it.
+    /// Hides `over`, which no longer shows. A terminal goes on in the daemon, which is told the interface no longer
+    /// follows it.
     fn hide(&mut self, over: Over) {
         match over {
             Over::List => self.list.hide(),
@@ -3723,9 +3785,12 @@ impl Screen {
             Over::Search | Over::Keys => {
                 self.search.hide();
                 self.keys_from = None;
-                // What the search showed in place of goes with it, where escape did not give it back.
-                if let Some((under, _)) = self.searched_from.take() {
-                    self.hide(under);
+                // A dialog the search showed in place of goes with it, where escape did not give it back; what shows
+                // under it stays for what comes next.
+                if let Some((from, _)) = self.searched_from.take()
+                    && Some(from) != self.under
+                {
+                    self.hide(from);
                 }
             }
             Over::Accounts => self.accounts.hide(),
@@ -3734,12 +3799,20 @@ impl Screen {
         }
     }
 
-    /// Draws the view that shows in the page's place, if one does, as it stands.
+    /// Draws the views in the page's place and over it, as they stand: what a dialog shows over, then what has the
+    /// keyboard.
     fn draw_over(&mut self, app: &App) {
+        for view in [self.under, self.over].into_iter().flatten() {
+            self.draw_view(app, view);
+        }
+    }
+
+    /// Draws `view`, in the page's place or over it, as it stands.
+    fn draw_view(&mut self, app: &App, view: Over) {
         let down = self.disconnected.get(&self.on).map(down_word);
-        match self.over {
-            Some(Over::List) => self.draw_threads(app),
-            Some(Over::Changes) => {
+        match view {
+            Over::List => self.draw_threads(app),
+            Over::Changes => {
                 let bindings = self.keys.borrow();
                 let works = |command| self.works(app, command);
                 let threads = bindings.hint(Command::Threads, keys::entry_of(Command::Threads).hint, works);
@@ -3747,7 +3820,7 @@ impl Screen {
                 drop(bindings);
                 self.changes.draw(app, down, self.reachable(), (threads, terminal));
             }
-            Some(Over::Terminal) => {
+            Over::Terminal => {
                 // Only while the daemon can be told, so that a new room it was not told is asked for once it can be.
                 if self.reachable()
                     && let Some(resize) = self.terminal.resized()
@@ -3756,26 +3829,26 @@ impl Screen {
                 }
                 self.draw_terminal(app);
             }
-            Some(Over::Chooser) => self.chooser.draw(app),
-            Some(Over::Rewind) => self.rewind.draw(app),
-            Some(Over::Accounts) => self.accounts.draw(app),
-            Some(Over::Writer) => self.writer.draw(app),
-            Some(Over::Machines) => {
+            Over::Chooser => self.chooser.draw(app),
+            Over::Rewind => self.rewind.draw(app),
+            Over::Accounts => self.accounts.draw(app),
+            Over::Writer => self.writer.draw(app),
+            Over::Machines => {
                 let (machines, disconnected) = (&self.machines, &self.disconnected);
                 let down = |name: &str| machines.named(name).and_then(|machine| disconnected.get(&machine));
                 self.machines_page.draw(app, (self.now)(), down);
             }
-            Some(Over::Agents) => {
+            Over::Agents => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.draw(app, &title, agents);
             }
-            Some(Over::Search) => self.search.draw(app, &self.list.on(self.on), down),
-            Some(Over::Keys) => {
+            Over::Search => self.search.draw(app, &self.list.on(self.on), down),
+            Over::Keys => {
                 // Listed anew, so that a key the keybindings file has just rebound is named as it is bound now.
                 self.search.list_keys(self.keys_listed());
                 self.search.draw(app, &self.list.on(self.on), down);
             }
-            Some(Over::Actions) => {
+            Over::Actions => {
                 if let Shown::Thread(conversation) = &self.shown {
                     let conversation = conversation.borrow();
                     let thread = conversation.thread();
@@ -3784,17 +3857,16 @@ impl Screen {
                     self.actions.draw(app, &thread.title(), &folder, down, reachable);
                 }
             }
-            Some(Over::Issues) => {
+            Over::Issues => {
                 let (thread, linked, project) = self.issues_here();
                 let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
                 let reachable = self.reachable();
                 self.issues.draw(app, &issues::Here { thread, linked: &linked, project }, down, reachable);
             }
-            Some(Over::Schedules) => {
+            Over::Schedules => {
                 let projects = self.list.on(self.schedules_on).projects();
                 self.schedules.draw(app, &projects, (self.now)().saturating_mul(1_000), down);
             }
-            None => {}
         }
     }
 
@@ -3820,6 +3892,9 @@ impl Screen {
         if let Some(over) = self.over.take() {
             self.hide(over);
         }
+        if let Some(under) = self.under.take() {
+            self.hide(under);
+        }
         self.frame(app);
         self.draw_threads(app);
         if let Shown::Thread(conversation) = &self.shown {
@@ -3840,7 +3915,7 @@ impl Screen {
     /// it shows stays so until it is shown again or another turn ends.
     fn visit(&mut self) {
         let Shown::Thread(conversation) = &self.shown else { return };
-        let covered = self.over == Some(Over::List) && self.columns.threads == 0;
+        let covered = self.beneath() == Some(Over::List) && self.columns.threads == 0;
         if !self.focused || covered || !self.reachable() {
             return;
         }
@@ -4015,7 +4090,7 @@ impl Screen {
     /// Takes what the daemon `said` of what changed in a thread's folder for the request numbered `request`, which
     /// shows if it answers the latest.
     fn answered(&mut self, app: &App, request: u64, said: Result<&lithium_protocol::Diff, &String>) {
-        if self.changes.answered(app, request, said.map_err(String::as_str)) && self.over == Some(Over::Changes) {
+        if self.changes.answered(app, request, said.map_err(String::as_str)) && self.beneath() == Some(Over::Changes) {
             self.draw_over(app);
         }
     }
@@ -4767,9 +4842,10 @@ impl Screen {
         self.redraw(app);
     }
 
-    /// Shows `which` of the palette and the keys view in place of the page or of the view that shows there, which
-    /// escape goes back to. A view stays as it is under it, as T3 Code's palette leaves what it covers in place. Where
-    /// the other of the two shows, it goes first, so that this one shows over what that one covered.
+    /// Shows `which` of the palette and the keys view over the page or the view that shows, which escape goes back
+    /// to. A view stays as it is under it, as T3 Code's palette leaves what it covers in place: the page, the list,
+    /// the changes, and the terminal in sight, and a dialog, in the panel the two take, unseen. Where the other of the
+    /// two shows, it goes first, so that this one shows over what that one covered.
     fn show_search(&mut self, app: &App, which: Over) {
         if matches!(self.over, Some(Over::Search | Over::Keys)) {
             self.leave_search(app);
@@ -4781,7 +4857,11 @@ impl Screen {
         };
         let focused = app.focused();
         if let Some(over) = self.over.take() {
-            self.view_of(over).visible(false);
+            if over.pops_up() {
+                self.view_of(over).visible(false);
+            } else {
+                self.under = Some(over);
+            }
             if over == Over::List {
                 self.list.covered();
             }
@@ -4948,6 +5028,9 @@ impl Screen {
         let Some((over, focused)) = self.searched_from.take() else { return self.reveal(app) };
         self.hide(Over::Search);
         self.over = Some(over);
+        if !over.pops_up() {
+            self.under = None;
+        }
         self.view_of(over).visible(true);
         self.frame(app);
         match over {
@@ -5158,7 +5241,7 @@ impl Screen {
 
     /// Draws the threads, the page, and whatever shows in its place, each in the room it has.
     fn draw(&mut self, app: &App) {
-        if self.over != Some(Over::List) {
+        if self.beneath() != Some(Over::List) {
             self.draw_threads(app);
         }
         self.draw_over(app);
@@ -7384,8 +7467,9 @@ mod tests {
         }
     }
 
-    /// A turn that ends while the list covers the thread is unseen there, done in its row, until the thread shows
-    /// again, when the daemon is told it was seen; and a thread marked unread as it shows stays so on showing again.
+    /// A turn that ends while the list covers the thread, a dialog over the list or not, is unseen there, done in
+    /// its row, until the thread shows again, when the daemon is told it was seen; and a thread marked unread as it
+    /// shows stays so on showing again.
     #[test]
     fn a_turn_that_ends_unseen_shows_done_until_its_thread_shows_and_one_marked_unread_stays_so() {
         let (app, sent) = listing(80, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
@@ -7394,10 +7478,13 @@ mod tests {
             app.proxy().send(message).unwrap();
         }
         app.press("ctrl+t");
+        app.press("ctrl+k");
         app.proxy().send(event(ThreadEvent::TurnCompleted { at: None })).unwrap();
         let unseen = summary(1, PROJECT, "Earlier question", ThreadState::Idle);
         let unseen = lithium_protocol::ThreadSummary { unseen: true, ..unseen };
         app.proxy().send(listed(unseen)).unwrap();
+        settled(&app);
+        app.press("escape");
         let covered = settled(&app);
         let while_covered = sent.borrow().clone();
         app.press("escape");
@@ -7742,5 +7829,23 @@ mod tests {
             unnamed(&sent.borrow()),
             vec![ClientMessage::Reply { thread: THREAD, item: ItemId(3), question: 0, reply }]
         );
+    }
+
+    /// What a dialog dims stays in sight, but a click on it only puts the dialog away: a click on a choice of the
+    /// question behind it does not reply, which the agent would act on.
+    #[test]
+    fn a_click_on_what_a_dialog_dims_puts_the_dialog_away_and_replies_to_nothing() {
+        let (app, sent) = questioned(120, 30, vec![library()]);
+        let frame = settled(&app);
+        let row = frame.lines().position(|line| line.contains("Luxon")).unwrap() as u16;
+        sent.borrow_mut().clear();
+        app.press("ctrl+k");
+        let dialog = settled(&app);
+        app.click(110, row);
+        let after = settled(&app);
+
+        assert!(dialog.contains("Search commands"), "{dialog}");
+        assert_eq!(unnamed(&sent.borrow()), Vec::new(), "a click through the dialog replied");
+        assert!(!after.contains("Search commands") && after.contains("Luxon"), "{after}");
     }
 }

@@ -1,11 +1,12 @@
-//! The chooser, which ctrl+p shows in place of the thread: the models the thread's agent lists, or, for a thread yet
-//! to start, every agent's, the options its provider offers beside the model chosen, the four permission modes, and
-//! Plan, which overrides the mode while it is on, as T3 Code's composer offers them. Choosing changes what the
-//! interface holds for the thread and goes back to it; the choice goes to the daemon with the next message. The same
-//! chooser, from a project's row in the list, sets what the project's new threads start on, and the mode new threads
-//! start in where a project names none, as T3 Code's settings for new threads do, each choice sent as it is made.
+//! The chooser, which ctrl+p shows as a dialog: the models the thread's agent lists, or, for a thread yet to start,
+//! every agent's, the options its provider offers beside the model chosen, the four permission modes, and Plan, which
+//! overrides the mode while it is on, as T3 Code's composer offers them. Choosing changes what the interface holds for
+//! the thread and goes back to it; the choice goes to the daemon with the next message. The same chooser, from a
+//! project's row in the list, sets what the project's new threads start on, and the mode new threads start in where a
+//! project names none, as T3 Code's settings for new threads do, each choice sent as it is made.
 
 use crate::click::{Clicked, Clicks, Pointed};
+use crate::dialog;
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -143,12 +144,10 @@ impl Chooser {
     /// A chooser, hidden.
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
-        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
-        let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
-        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let title = Text::new(app, "").wrap(WrapMode::None);
+        let rows = View::new(app).column().overflow(Overflow::Hidden);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-        let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&keys);
-        view.visible(false);
+        let view = dialog::content(app, &title, None, &rows, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
@@ -445,6 +444,7 @@ impl Chooser {
 }
 
 /// A line of a list of choices, as [`draw_choices`] draws it.
+#[derive(Clone)]
 pub(crate) enum Drawn {
     Heading(String),
     Said(String),
@@ -452,8 +452,8 @@ pub(crate) enum Drawn {
 }
 
 /// Draws `room` of `lines` into `rows`, within `inside` columns, those `window` gives, which keep the line under the
-/// cursor in view, with what is said directly above it. A click on a choice acts with the mark on it, which `window`
-/// has as its number among the choices.
+/// cursor in view, with what is said directly above it, and a row apart from the section before. A click on a choice
+/// acts with the mark on it, which `window` has as its number among the choices.
 pub(crate) fn draw_choices(
     app: &App,
     rows: &View,
@@ -463,6 +463,11 @@ pub(crate) fn draw_choices(
     inside: usize,
     theme: &Theme,
 ) {
+    let apart = |(at, line): (usize, &Drawn)| {
+        let heading = at > 0 && matches!(line, Drawn::Heading(_));
+        heading.then(|| Drawn::Said(String::new())).into_iter().chain([line.clone()])
+    };
+    let lines: Vec<Drawn> = lines.iter().enumerate().flat_map(apart).collect();
     let choice = |line: &Drawn| matches!(line, Drawn::Choice { .. });
     let mark = lines.iter().position(|line| matches!(line, Drawn::Choice { on_cursor: true, .. })).map(|at| {
         // What is said directly above the choice, its section's headings among it, comes into view with it.
@@ -489,7 +494,7 @@ pub(crate) fn draw_choices(
             }
             Drawn::Choice { name, description, chosen, on_cursor } => {
                 if *on_cursor {
-                    view.bg(theme.surface);
+                    view.bg(theme.highlight_bg);
                 }
                 let marks = format!("{}{}", if *on_cursor { "› " } else { "  " }, if *chosen { "● " } else { "  " });
                 let beside = inside.saturating_sub(MARKS + widest + 2);

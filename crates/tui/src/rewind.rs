@@ -1,12 +1,13 @@
-//! T3 Code's "Edit from here", which ctrl+e shows in the thread's place while no turn runs: the user's messages that
-//! opened its turns, the newest chosen, and T3 Code's question of what rewinding to before the one chosen does. Ctrl+Y
-//! rewinds the conversation and keeps the files, T3 Code's "Revert and keep changes", and ctrl+w, for a thread in a
-//! worktree the daemon made, as T3 Code offers it only there, reverts the files too; each acts, and is named, once the
-//! question has shown, its message chosen and unchanged, for [`ARM_AFTER`], as the list's question to delete does, and
-//! acts only while the keys line has room to name it, which leaves ctrl+w off first.
+//! T3 Code's "Edit from here", which ctrl+e shows as a dialog while no turn runs: the user's messages that opened its
+//! turns, the newest chosen, and T3 Code's question of what rewinding to before the one chosen does. Ctrl+Y rewinds the
+//! conversation and keeps the files, T3 Code's "Revert and keep changes", and ctrl+w, for a thread in a worktree the
+//! daemon made, as T3 Code offers it only there, reverts the files too; each acts, and is named, once the question has
+//! shown, its message chosen and unchanged, for [`ARM_AFTER`], as the list's question to delete does, and acts only
+//! while the keys line has room to name it, which leaves ctrl+w off first.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::ARM_AFTER;
+use crate::dialog;
 use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -69,13 +70,11 @@ pub struct Rewind {
 impl Rewind {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
-        let title = Text::new(app, TITLE).fg(theme.highlight_fg).bold().wrap(WrapMode::None);
-        let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
-        let said = Text::new(app, "").padding_x(1).wrap(WrapMode::None);
-        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).padding_edge(Edge::Top, 1);
+        let title = Text::new(app, TITLE).wrap(WrapMode::None);
+        let said = Text::new(app, "").fg(theme.muted).padding_x(1).wrap(WrapMode::None);
+        let rows = View::new(app).column().overflow(Overflow::Hidden).padding_edge(Edge::Top, 1);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-        let view = View::new(app).column().grow(1.0).child(&bar).child(&said).child(&rows).child(&keys);
-        view.visible(false);
+        let view = dialog::content(app, &title, None, &View::new(app).column().child(&said).child(&rows), &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         let armed = Rc::default();
@@ -157,27 +156,33 @@ impl Rewind {
         Some(Pointed::Marked)
     }
 
-    /// Draws the question as it stands, its keys acting once it has shown so for [`ARM_AFTER`].
+    /// Draws the question as it stands, its keys acting once its message chosen has been in sight for
+    /// [`ARM_AFTER`]: while the terminal is too short to draw it, or the wheel has moved it out of view, they do not
+    /// act at all.
     pub fn draw(&mut self, app: &App) {
         let (width, height) = self.room.size();
-        let showing = self.messages.get(self.cursor).map(|(message, _)| (*message, (width, height)));
-        if showing != self.showing {
-            self.showing = showing;
-            self.arm(app);
-        }
         let inside = usize::from(width).saturating_sub(2);
         let said = wrapped(app, SAID, inside);
+        let room = usize::from(height).saturating_sub(3 + said.len());
+        let shown = self.window.show_with(self.messages.len(), room, self.cursor);
+        let message = self.messages.get(self.cursor).filter(|_| shown.contains(&self.cursor));
+        let showing = message.map(|(message, _)| (*message, (width, height)));
+        if showing != self.showing {
+            self.showing = showing;
+            match showing {
+                Some(_) => self.arm(app),
+                None => self.armed = Rc::default(),
+            }
+        }
         self.said.set_text(said.join("\n")).height(u16::try_from(said.len()).unwrap_or(u16::MAX));
         self.keys.set_text(self.keys_line(app));
         self.rows.clear();
-        let room = usize::from(height).saturating_sub(3 + said.len());
-        let shown = self.window.show_with(self.messages.len(), room, self.cursor);
         for (at, (_, text)) in self.messages.iter().enumerate().skip(shown.start).take(shown.len()) {
             let chosen = at == self.cursor;
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             self.window.row(&view, at);
             if chosen {
-                view.bg(self.theme.surface);
+                view.bg(self.theme.highlight_bg);
             }
             let line = format!("{}{}", if chosen { "› " } else { "  " }, one_line(app, text));
             view.add(&Text::new(app, cut_end(app, &line, inside)).wrap(WrapMode::None));
@@ -188,7 +193,7 @@ impl Rewind {
     /// Takes it that the question shows again, having been covered, so that its keys act only once it has shown for
     /// [`ARM_AFTER`] again, as on any showing.
     pub fn shown_again(&mut self) {
-        self.showing = None;
+        (self.armed, self.showing) = (Rc::default(), None);
     }
 
     /// The keys the view names, the ones that rewind only once they act.
