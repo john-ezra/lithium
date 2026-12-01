@@ -188,7 +188,8 @@ pub(crate) fn among(
     (app, machines, sent)
 }
 
-/// The screen the program builds of `machines`, as these tests take it to be, handing to `sent` what it sends.
+/// The screen the program builds of `machines`, as these tests take it to be, handing to `sent` what it sends but its
+/// requests of each machine's repositories, which it keeps for [`repositories_asked`].
 fn built(
     width: u16,
     height: u16,
@@ -214,8 +215,12 @@ fn built(
         || NOW.get(),
         move |machine, message| {
             let taken = LINK_TAKES.get();
-            if taken {
-                sent(machine, message);
+            match message {
+                ClientMessage::Repositories { request } if taken => {
+                    REPOSITORIES_ASKED.with_borrow_mut(|all| all.push((machine, request)));
+                }
+                message if taken => sent(machine, message),
+                _ => {}
             }
             taken
         },
@@ -244,6 +249,12 @@ pub(crate) fn machines_asked() -> Vec<(u64, MachinesRequest)> {
     ASKED.with_borrow_mut(std::mem::take)
 }
 
+/// The requests the screens of this test's thread have made of each machine's daemon for its projects' repositories
+/// since this was last asked, each by its machine and its number, in order.
+pub(crate) fn repositories_asked() -> Vec<(Machine, u64)> {
+    REPOSITORIES_ASKED.with_borrow_mut(std::mem::take)
+}
+
 thread_local! {
     /// Whether the screens of this test's thread are handed a connection that takes what they send, as one that has
     /// not ended does.
@@ -256,6 +267,9 @@ thread_local! {
     static TOLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// What the screens of this test's thread have asked this machine's daemon, as [`machines_asked`] gives it.
     static ASKED: RefCell<Vec<(u64, MachinesRequest)>> = const { RefCell::new(Vec::new()) };
+    /// What the screens of this test's thread have asked of each machine's repositories, as [`repositories_asked`]
+    /// gives it.
+    static REPOSITORIES_ASKED: RefCell<Vec<(Machine, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A terminal that shows desktop notifications, whose bell and notifications this test's thread records.

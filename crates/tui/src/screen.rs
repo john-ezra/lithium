@@ -1385,6 +1385,7 @@ impl Screen {
                 self.accounts_listed(app, machine, accounts);
                 let shown = self.shown_id();
                 self.list.replace(machine, projects.clone(), threads.clone(), shown);
+                (self.send)(machine, self.list.ask_repositories(machine));
                 self.list_changed(app);
             }
             DaemonMessage::Scratch { folder } => {
@@ -1394,6 +1395,7 @@ impl Screen {
             }
             DaemonMessage::ProjectListed { project } => {
                 self.list.update_project(machine, project.clone());
+                (self.send)(machine, self.list.ask_repositories(machine));
                 self.list_changed(app);
             }
             DaemonMessage::ProjectUnlisted { project } => {
@@ -1578,8 +1580,10 @@ impl Screen {
             }
             // Of another machine's daemon, which this one has no say in.
             DaemonMessage::Reachability { .. } => {}
-            // Asked only by another machine's daemon, as it delegates a task.
-            DaemonMessage::Repositories { .. } => {}
+            DaemonMessage::Repositories { request, projects } => {
+                self.list.repositories(machine, *request, projects.clone());
+                self.list_changed(app);
+            }
             DaemonMessage::Machines { members, dialed_at, codes } if machine == Machine::HERE => {
                 self.machines_listed(app, members, dialed_at, codes);
             }
@@ -5329,8 +5333,8 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::Bytes;
     use lithium_protocol::{
-        Answer, FileEntry, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Question, Reply, Setting,
-        Settings, Takes, ThreadEvent, ThreadState, Used, Window,
+        Answer, FileEntry, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, ProjectRepository,
+        Question, Reply, Setting, Settings, Takes, ThreadEvent, ThreadState, ThreadSummary, Used, Window,
     };
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
@@ -7690,6 +7694,51 @@ mod tests {
         assert_eq!(removed, Some((Machine::HERE, ClientMessage::RemoveProject { project })));
         let renamed = ClientMessage::RenameProject { project, title: "No project of mine".to_owned() };
         assert_eq!(sent.borrow().last(), Some(&(mini, renamed)));
+    }
+
+    /// The projects of one repository on two machines show as one group, holding the threads of both, each naming its
+    /// machine; a project whose daemon names no repository for it stays a group of its own, though it is titled alike.
+    #[test]
+    fn the_projects_of_one_repository_on_two_machines_show_as_one_group_and_one_without_a_remote_stays_apart() {
+        let (app, machines, _) = among(100, 24, Start::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
+        let mini = machines.named("mini").unwrap();
+        let list = |threads: Vec<ThreadSummary>| {
+            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+            let projects = projects_of(&threads);
+            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+        };
+        let here = vec![
+            summary(1, "/home/someone/lithium", "Fix the list", ThreadState::Idle),
+            summary(2, "/home/someone/notes", "Write it down", ThreadState::Idle),
+        ];
+        let far = vec![
+            summary(1, "/Users/someone/lithium", "Port the app", ThreadState::Idle),
+            summary(2, "/Users/someone/notes", "Read it back", ThreadState::Idle),
+        ];
+        app.proxy().send(list(here)).unwrap();
+        app.proxy().send(On { machine: mini, said: list(far) }).unwrap();
+        let repository = |folder: &str, repository: Option<&str>| ProjectRepository {
+            project: project_of(folder),
+            repository: repository.map(str::to_owned),
+        };
+        app.press("ctrl+t");
+        for (machine, request) in repositories_asked() {
+            let home = if machine == mini { "/Users/someone" } else { "/home/someone" };
+            let projects = vec![
+                repository(&format!("{home}/lithium"), Some("github.com/someone/lithium")),
+                repository(&format!("{home}/notes"), None),
+            ];
+            app.proxy().send(On { machine, said: DaemonMessage::Repositories { request, projects } }).unwrap();
+        }
+        let grouped = settled(&app);
+
+        let rows = rows(&grouped);
+        let titled = |title: &str| rows.iter().filter(|row| row.starts_with(title)).count();
+        assert_eq!((titled("lithium"), titled("notes")), (1, 2), "{grouped}");
+        let lithium = rows.iter().position(|row| row.starts_with("lithium")).unwrap();
+        let under: Vec<&String> = rows[lithium + 1..].iter().take_while(|row| !row.starts_with("notes")).collect();
+        assert!(under.iter().any(|row| row.contains("Fix the list") && !row.ends_with("mini")), "{grouped}");
+        assert!(under.iter().any(|row| row.contains("Port the app") && row.ends_with("mini")), "{grouped}");
     }
 
     /// A adds a project on the machine the user chooses, though that machine has no project and so no row to take

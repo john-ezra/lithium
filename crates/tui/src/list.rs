@@ -3,9 +3,10 @@
 //! own defaults for new threads, as T3 Code's sidebar of a folder for each project has them; where more than one
 //! machine can take a project, the list asks which first, as T3 Code's palette does. A thread is renamed, pinned,
 //! settled, and archived from here, as T3 Code's menu of a thread has them. The list is laid out as T3 Code's sidebar
-//! that groups threads by project: the pinned threads first, above every project; then each project that has active
-//! threads, in a folder of them; then the settled threads, under a row that opens to show them. The archived threads
-//! show apart, in a list of their own, from which they are unarchived or deleted.
+//! that groups threads by project: the pinned threads first, above every project; then each group of projects that
+//! has active threads, the projects of one repository on every machine being one group, in a folder of them; then the
+//! settled threads, under a row that opens to show them. The archived threads show apart, in a list of their own, from
+//! which they are unarchived or deleted.
 //!
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
@@ -27,15 +28,15 @@ use crate::conversation::ARM_AFTER;
 use crate::dialog::{self, Layer};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
-use crate::group::{self, Group, Key};
+use crate::group::{self, Group, Grouping, Key};
 use crate::keys::{Command, Hint, Keys, Place, Pressed, entry_of};
 use crate::keys_line::{self, KeysLine};
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
 use crate::window::Window;
 use lithium_protocol::{
-    ClientMessage, Head, Listed, Organize, Project, ProjectId, PullRequestBadge, PullRequestStanding, Removable,
-    Retitled, SendId, ThreadId, ThreadState, ThreadSummary, Uncommitted,
+    ClientMessage, Head, Listed, Organize, Project, ProjectId, ProjectRepository, PullRequestBadge,
+    PullRequestStanding, Removable, Retitled, SendId, ThreadId, ThreadState, ThreadSummary, Uncommitted,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -172,9 +173,8 @@ pub struct List {
     pub named: KeysLine,
     projects: HashMap<ProjectAt, Project>,
     threads: HashMap<ThreadAt, ThreadSummary>,
-    /// The scratch folder of each machine whose daemon offers threads without a project, whose project is the one
-    /// that has it, as T3 Code knows its own.
-    scratch: HashMap<Machine, String>,
+    /// What the daemons said that the projects' groups are keyed by.
+    grouping: Grouping,
     /// The machines whose daemons have listed their threads on the connection the link to each is on. A number held
     /// from an earlier connection may name another conversation on a daemon that came back on other state, so none
     /// is deleted by it.
@@ -662,7 +662,7 @@ impl List {
             keys_margin,
             projects: HashMap::new(),
             threads: HashMap::new(),
-            scratch: HashMap::new(),
+            grouping: Grouping::default(),
             listed: HashSet::new(),
             cursor: None,
             behind: false,
@@ -765,7 +765,7 @@ impl List {
         self.threads.retain(|at, _| at.machine != machine);
         self.deleting.retain(|at, _| at.machine != machine);
         self.removing.retain(|at, _| at.machine != machine);
-        self.scratch.remove(&machine);
+        self.grouping.forget(machine);
         self.listed.remove(&machine);
         self.down.remove(&machine);
         let of_it = |target: Target| match target {
@@ -909,12 +909,12 @@ impl List {
 
     /// The key of the group the project `id` shows in, if the list holds it.
     fn key_of(&self, id: ProjectAt) -> Option<Key> {
-        self.projects.get(&id).map(|project| group::key_of(&self.scratch, id, project))
+        self.projects.get(&id).map(|project| self.grouping.key_of(id, project))
     }
 
     /// The group of `key`, while any project is of it.
     fn group(&self, key: Key) -> Option<Group<'_>> {
-        group::groups(&self.projects, &self.scratch).into_iter().find(|group| group.key == key)
+        group::groups(&self.projects, &self.grouping).into_iter().find(|group| group.key == key)
     }
 
     /// The project a key pressed on the row of the group of `key` acts on, as [`Group::acts_on`] chooses it,
@@ -1158,10 +1158,30 @@ impl List {
 
     /// Takes it that `machine`'s daemon keeps its threads without a project in `folder`, or offers none.
     pub fn scratch(&mut self, machine: Machine, folder: Option<String>) {
-        match folder {
-            Some(folder) => self.scratch.insert(machine, folder),
-            None => self.scratch.remove(&machine),
+        self.grouping.scratch(machine, folder);
+    }
+
+    /// What asks `machine`'s daemon for the repository of each of its projects, which its projects' groups are keyed
+    /// by, as they are listed or one of them changes.
+    pub fn ask_repositories(&mut self, machine: Machine) -> ClientMessage {
+        self.requests += 1;
+        self.grouping.asking(machine, self.requests);
+        ClientMessage::Repositories { request: self.requests }
+    }
+
+    /// Takes `projects`, the repository of each project of `machine`, as the request `request` asked, if it is the
+    /// last asked of it. The row of a group chosen stays chosen as the group of its first project, whatever that
+    /// project now shows in.
+    pub fn repositories(&mut self, machine: Machine, request: u64, projects: Vec<ProjectRepository>) {
+        let chosen = match self.cursor {
+            Some(Spot::Project(key)) => self.group(key).map(|group| group.members()[0].0),
+            _ => None,
         };
+        if self.grouping.answered(machine, request, projects)
+            && let Some(chosen) = chosen
+        {
+            self.cursor = self.key_of(chosen).map(Spot::Project);
+        }
     }
 
     /// Whether `thread` is one without a project.
@@ -1189,7 +1209,7 @@ impl List {
     /// counts the rows its thread jumps reach.
     pub fn nth_thread(&self, row: u8, here: Option<ThreadAt>) -> Option<ThreadAt> {
         let here = self.row_shown(here);
-        let rows = rows(&self.projects, &self.threads, &self.scratch, false, self.settled_open, here, self.drafting);
+        let rows = rows(&self.projects, &self.threads, &self.grouping, false, self.settled_open, here, self.drafting);
         let mut threads = rows.iter().filter_map(|row| match row.spot() {
             Spot::Thread(thread) => Some(thread),
             _ => None,
@@ -1200,7 +1220,7 @@ impl List {
     /// The rows the list shows, as [`rows`] gives them.
     fn rows(&self) -> Vec<Row<'_>> {
         let here = self.row_shown(self.here);
-        rows(&self.projects, &self.threads, &self.scratch, self.archive, self.settled_open, here, self.drafting)
+        rows(&self.projects, &self.threads, &self.grouping, self.archive, self.settled_open, here, self.drafting)
     }
 
     /// The row `here`, the thread the screen shows, is in, if the list has it.
@@ -1949,7 +1969,7 @@ impl List {
         self.rows.clear();
         let open = self.row_shown(self.here);
         let rows =
-            rows(&self.projects, &self.threads, &self.scratch, self.archive, self.settled_open, open, self.drafting);
+            rows(&self.projects, &self.threads, &self.grouping, self.archive, self.settled_open, open, self.drafting);
         let empty = match () {
             () if self.archive && rows.is_empty() => Some(&NO_ARCHIVED[..]),
             () if self.projects.is_empty() && !self.archive && here.alone => Some(&NO_PROJECT_OR_ALONE[..]),
@@ -2458,7 +2478,7 @@ pub(crate) fn runs(state: ThreadState) -> bool {
 
 /// The rows of a list of `projects` and their `threads`, laid out as T3 Code's sidebar that groups threads by project:
 /// the pinned threads first, the most recently pinned first; then each group of projects, as [`group::groups`] has
-/// them where `scratch` holds each machine's scratch folder, that has active threads, or holds `drafting`, the
+/// them by what `grouping` holds, that has active threads, or holds `drafting`, the
 /// project of the new thread the screen shows, above its active threads, newest first; and then the row of the settled
 /// threads, if there are any, under which they show, the most recently settled first, while they are `open`, and
 /// under which `here`, the thread the screen shows, shows alone while they are not, as T3 Code's shut shelf keeps the
@@ -2470,7 +2490,7 @@ pub(crate) fn runs(state: ThreadState) -> bool {
 fn rows<'a>(
     projects: &'a HashMap<ProjectAt, Project>,
     threads: &'a HashMap<ThreadAt, ThreadSummary>,
-    scratch: &HashMap<Machine, String>,
+    grouping: &Grouping,
     archive: bool,
     open: bool,
     here: Option<ThreadAt>,
@@ -2486,7 +2506,7 @@ fn rows<'a>(
     }
     let mut folders = Vec::with_capacity(projects.len() + threads.len());
     let (mut pinned, mut settled) = (Vec::new(), Vec::new());
-    for group in group::groups(projects, scratch) {
+    for group in group::groups(projects, grouping) {
         let (among, title) = (group.spans_machines(), group.title());
         let in_folder = |(machine, thread)| Row::Thread { machine, thread, among, project: None };
         let own = group.members().iter().filter_map(|(at, _)| under.remove(at));
