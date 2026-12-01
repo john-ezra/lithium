@@ -1,9 +1,10 @@
-//! The daemon's scheduled tasks, which t shows from the list in the page's place, as T3 Code's settings list them:
-//! each with its title, when it runs and when next, how its last run went, and its prompt, or why that run failed.
-//! The user adds a task, runs one now, pauses or resumes one, and deletes one, which asks to be confirmed first.
+//! The daemon's scheduled tasks, which t shows from the list as a dialog, as T3 Code's settings list them: each with
+//! its title, when it runs and when next, how its last run went, and its prompt, or why that run failed. The user adds
+//! a task, runs one now, pauses or resumes one, and deletes one, which asks to be confirmed first.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::ARM_AFTER;
+use crate::dialog;
 use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -174,20 +175,13 @@ const WHEN_FORMAT: &str = "%Y-%m-%d %H:%M";
 impl Schedules {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
-        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
-        let zone_text = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
-        let bar = View::new(app)
-            .row()
-            .justify(Justify::SpaceBetween)
-            .padding_x(1)
-            .bg(theme.highlight_bg)
-            .child(&title)
-            .child(&zone_text);
-        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let title = Text::new(app, "").wrap(WrapMode::None);
+        let zone_text = Text::new(app, "").wrap(WrapMode::None);
+        let rows = View::new(app).column().overflow(Overflow::Hidden);
         let notice = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
         let input = || Input::new(app).grow(1.0);
         let (prompt, name, time, when, every) = (input(), input(), input(), input(), input());
-        let form = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).visible(false);
+        let form = View::new(app).column().overflow(Overflow::Hidden).visible(false);
         let day_texts: Vec<Text> =
             WEEKDAYS.iter().map(|day| Text::new(app, format!(" {day} ")).wrap(WrapMode::None)).collect();
         let form_rows = Window::new(clicks);
@@ -220,8 +214,8 @@ impl Schedules {
         let hint = Text::new(app, "").fg(theme.muted).padding_x(1).wrap(WrapMode::None);
         form.add(&hint);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-        let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&form).child(&notice).child(&keys);
-        view.visible(false);
+        let body = View::new(app).column().child(&rows).child(&form).child(&notice);
+        let view = dialog::content(app, &title, Some(&zone_text), &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
@@ -669,8 +663,8 @@ impl Schedules {
             let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             let below = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             if chosen {
-                line.bg(theme.surface);
-                below.bg(theme.surface);
+                line.bg(theme.highlight_bg);
+                below.bg(theme.highlight_bg);
             }
             let rest = inside.saturating_sub(2 + STATE_COLUMNS);
             let when_room = rest.saturating_sub(2).min(columns(app, &when));
@@ -728,7 +722,7 @@ impl Schedules {
         let on_days = form.field == Field::Days;
         for (day, text) in self.day_texts.iter().enumerate() {
             text.fg(if form.days[day] { theme.foreground } else { theme.muted });
-            text.bg(if on_days && day == form.day { theme.surface } else { theme.background });
+            text.bg(if on_days && day == form.day { theme.highlight_bg } else { theme.background });
         }
         let hint = match form.field {
             Field::Name => "Optional: the prompt's first line if left empty.",

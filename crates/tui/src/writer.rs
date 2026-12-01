@@ -1,4 +1,4 @@
-//! The writer, which w in the list shows in its place: who writes the text Lithium has written for the user, a new
+//! The writer, which w in the list shows as a dialog: who writes the text Lithium has written for the user, a new
 //! thread's title, a new worktree's branch's name, a commit's message, and a pull request's title and description, as
 //! T3 Code's one setting of its text generation model offers it: the providers that can write, the models the one
 //! chosen lists, and the options its provider offers beside the model chosen. Each choice goes to the daemon as it is
@@ -6,6 +6,7 @@
 
 use crate::chooser::{Drawn, draw_choices};
 use crate::click::{Clicked, Clicks, Pointed};
+use crate::dialog;
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -79,12 +80,10 @@ impl WriterPage {
     /// A writer, hidden.
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
-        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
-        let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
-        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let title = Text::new(app, "").wrap(WrapMode::None);
+        let rows = View::new(app).column().overflow(Overflow::Hidden);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-        let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&keys);
-        view.visible(false);
+        let view = dialog::content(app, &title, None, &rows, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         let (writer, writers, models, cursor) = (None, Vec::new(), HashMap::new(), None);

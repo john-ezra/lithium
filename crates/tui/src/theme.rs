@@ -22,6 +22,10 @@ const BORDER: f32 = 0.24;
 const CHOSEN: f32 = 0.22;
 const SELECTED: f32 = 0.38;
 
+/// What dims the screen behind a dialog: black, through which a little over half of each cell's color shows, on a
+/// terminal of any color.
+pub const SCRIM: Color = Color::rgba(0, 0, 0, 115);
+
 /// The column the page's words begin in, and how many it leaves empty at its right: every row of it begins where
 /// what a message says does, behind its line, and ends where the conversation does, before its scrollbar.
 pub const LEFT: u16 = 4;

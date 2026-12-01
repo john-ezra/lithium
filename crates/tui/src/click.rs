@@ -82,6 +82,15 @@ impl Clicks {
         });
     }
 
+    /// Says that a click on `widget` that is not on `held`, which it holds, does `click`: a click around what it holds.
+    pub fn around(&self, widget: &impl Widget, held: &impl Widget, click: Click) {
+        let held = held.downgrade();
+        self.within(widget, move |_, x, y| {
+            let on_held = held.upgrade().is_some_and(|held| holds(&held.rect(), x, y));
+            (!on_held).then(|| click.clone())
+        });
+    }
+
     /// A number for a set of rows, which no other set has.
     pub fn rows(&self) -> u64 {
         self.rows.set(self.rows.get() + 1);

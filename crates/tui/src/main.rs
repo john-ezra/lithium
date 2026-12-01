@@ -9,6 +9,7 @@ mod chooser;
 mod click;
 mod conversation;
 mod details;
+mod dialog;
 mod drafts;
 mod find;
 mod fit;

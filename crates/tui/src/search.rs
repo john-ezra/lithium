@@ -2,10 +2,10 @@
 //! work where it was opened first, then the rest of the commands by where they work, as T3 Code's settings list its
 //! keybindings in groups under a search; what is typed narrows it, and it only shows, so enter runs nothing.
 //!
-//! The command palette, which ctrl+k shows in place of whatever shows, as T3 Code's does. With nothing typed it lists
-//! under "Actions" every command that works where it was opened, with its key, and then, as "Recent Threads", the
-//! threads started last but the thread shown. What is typed matches the commands and the projects here, and is sent
-//! to the daemon once typing pauses, which finds the threads whose title, branch, or project match and those whose
+//! The command palette, which ctrl+k shows as a dialog over whatever shows, as T3 Code's does. With nothing typed it
+//! lists under "Actions" every command that works where it was opened, with its key, and then, as "Recent Threads", the
+//! threads started last but the thread shown. What is typed matches the commands and the projects here, and is sent to
+//! the daemon once typing pauses, which finds the threads whose title, branch, or project match and those whose
 //! messages do. The groups rank as T3 Code ranks them: each by the best match in it, "Actions", "Threads", and
 //! "Projects" in that order where they match alike, the others cut to their best few beside threads that match, the
 //! thread shown last among the threads, and "In messages" last of all, each with the message where it matched. Typed
@@ -13,6 +13,7 @@
 //! thread, or opens the thread chosen, at its match where a message matched, which find then looks for.
 
 use crate::click::{Clicked, Clicks, Pointed};
+use crate::dialog;
 use crate::fit::{columns, cut_end, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
@@ -208,23 +209,15 @@ impl Search {
     /// A palette not shown, hidden, which shows folders in `home`, the home directory, from a `~`.
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks, home: Option<String>) -> Self {
         let theme = app.theme();
-        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
-        let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
-        let bar = View::new(app)
-            .row()
-            .justify(Justify::SpaceBetween)
-            .padding_x(1)
-            .bg(theme.highlight_bg)
-            .child(&title)
-            .child(&status);
+        let title = Text::new(app, "").wrap(WrapMode::None);
+        let status = Text::new(app, "").wrap(WrapMode::None);
         let input = Input::new(app).placeholder(PALETTE_ASKS).grow(1.0);
         let typing = View::new(app).row().padding_x(1).child(&input);
-        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let rows = View::new(app).column().overflow(Overflow::Hidden);
         let notice = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-        let view =
-            View::new(app).column().grow(1.0).child(&bar).child(&typing).child(&rows).child(&notice).child(&keys);
-        view.visible(false);
+        let body = View::new(app).column().child(&typing).child(&rows).child(&notice);
+        let view = dialog::content(app, &title, Some(&status), &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
@@ -555,7 +548,9 @@ impl Search {
         self.rows.clear();
         let mut lines: Vec<(View, bool, Option<ChoiceKey>)> = Vec::new();
         for (heading, choices) in sections.iter().filter(|(_, choices)| !choices.is_empty()) {
-            let heading = Text::new(app, cut_end(app, heading, inside)).fg(theme.muted).padding_x(1);
+            // Each section a row apart from what is above it, the first from the row typed in.
+            lines.push((View::new(app).height(1), false, None));
+            let heading = Text::new(app, cut_end(app, heading, inside)).bold().padding_x(1);
             lines.push((View::new(app).row().child(&heading.wrap(WrapMode::None)), false, None));
             for choice in choices {
                 let key = self.choice_key(choice);
@@ -620,7 +615,7 @@ impl Search {
         let line = || {
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             if chosen {
-                view.bg(theme.surface);
+                view.bg(theme.highlight_bg);
             }
             view
         };
@@ -681,7 +676,7 @@ impl Search {
         let name_room = if beside.is_empty() { room } else { room.saturating_sub(2 + columns(app, &beside)) };
         let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         if chosen {
-            line.bg(self.theme.surface);
+            line.bg(self.theme.highlight_bg);
         }
         line.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
         line.add(&Text::new(app, cut_end(app, &one_line(app, name), name_room)).grow(1.0).wrap(WrapMode::None));
@@ -700,7 +695,7 @@ impl Search {
         let column = widest.unwrap_or(0).min(KEY_MOST).min(room / 2);
         let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         if chosen {
-            line.bg(self.theme.surface);
+            line.bg(self.theme.highlight_bg);
         }
         line.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
         let key = match &listed.key {

@@ -8,6 +8,7 @@
 //! where it was not stopped.
 
 use crate::click::{Clicked, Clicks, Pointed};
+use crate::dialog;
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -229,14 +230,12 @@ const KEYS: &[Hint] = &[
 impl Agents {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
-        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
-        let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
-        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let title = Text::new(app, "").wrap(WrapMode::None);
+        let rows = View::new(app).column().overflow(Overflow::Hidden);
         let note = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None);
         note.visible(false);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-        let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&note).child(&keys);
-        view.visible(false);
+        let view = dialog::content(app, &title, None, &View::new(app).column().child(&rows).child(&note), &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
@@ -393,7 +392,7 @@ impl Agents {
             self.window.row(&view, at);
             let chosen = at == self.cursor;
             if chosen {
-                view.bg(self.theme.surface);
+                view.bg(self.theme.highlight_bg);
             }
             let mark = Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None);
             view.add(&mark);

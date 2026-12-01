@@ -1,15 +1,16 @@
-//! The Git actions of a thread's folder, which ctrl+g shows in the thread's place, as T3 Code's Git control has them:
-//! where the folder stands, the one action that fits it best, on enter, and the commit, the push, and the pull request
-//! each on a key of its own, with why it cannot be run where it cannot. A commit is reviewed first, in a form of its
-//! own: the files it is to hold, any of which can be left out, and its message, which the user's provider writes
-//! where it is left empty. An action that would push the repository's default branch asks first whether to go on there
-//! or on a new branch.
+//! The Git actions of a thread's folder, which ctrl+g shows as a dialog, as T3 Code's Git control has them: where the
+//! folder stands, the one action that fits it best, on enter, and the commit, the push, and the pull request each on a
+//! key of its own, with why it cannot be run where it cannot. A commit is reviewed first, in a form of its own: the
+//! files it is to hold, any of which can be left out, and its message, which the user's provider writes where it is
+//! left empty. An action that would push the repository's default branch asks first whether to go on there or on a new
+//! branch.
 //!
 //! The daemon runs each action, and tells the view each step as it begins and what the action came to, which the view
 //! shows until another is run or the view is closed. What the daemon sends is from outside, so each path and each
 //! reason is made one line before it shows.
 
 use crate::click::{Clicked, Clicks, Pointed};
+use crate::dialog;
 use crate::fit::{columns, cut_end, cut_start, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -119,16 +120,9 @@ pub struct Actions {
 impl Actions {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
-        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
-        let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
-        let bar = View::new(app)
-            .row()
-            .justify(Justify::SpaceBetween)
-            .padding_x(1)
-            .bg(theme.highlight_bg)
-            .child(&title)
-            .child(&status);
-        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let title = Text::new(app, "").wrap(WrapMode::None);
+        let status = Text::new(app, "").wrap(WrapMode::None);
+        let rows = View::new(app).column().overflow(Overflow::Hidden);
         let message =
             Textarea::new(app).bind("shift+enter", EditorAction::Newline).bind("alt+enter", EditorAction::Newline);
         message.placeholder("Leave empty to auto-generate");
@@ -141,8 +135,8 @@ impl Actions {
             .child(&message);
         message_box.visible(false);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-        let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&message_box).child(&keys);
-        view.visible(false);
+        let body = View::new(app).column().child(&rows).child(&message_box);
+        let view = dialog::content(app, &title, Some(&status), &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
@@ -672,7 +666,7 @@ fn files_lines(
         let path = cut_start(app, &one_line(app, &file.path), path_room);
         let color = if excluded(&file.path) { theme.muted } else { theme.foreground };
         let line = Line::text(format!("{lead}{path}"), color).ending(Some(&counts), theme.muted);
-        lines.push(if form.is_some() { line.marked(at) } else { line });
+        lines.push(if form.is_some() { line.marked(at).chosen(cursor == Some(at)) } else { line });
     }
     lines
 }
@@ -808,13 +802,14 @@ fn feature_branch_unavailable(pending: &Pending, status: Option<&GitStatus>) -> 
     })
 }
 
-/// A row of the view: text on its left, in a color, and on its right something quieter, if anything; and what a
-/// click on it does, if anything.
+/// A row of the view: text on its left, in a color, and on its right something quieter, if anything; what a click
+/// on it does, if anything; and whether it is the row chosen.
 pub(crate) struct Line {
     text: String,
     color: Color,
     end: Option<(String, Color)>,
     does: Option<Does>,
+    chosen: bool,
 }
 
 /// What a click on a line does.
@@ -827,7 +822,7 @@ enum Does {
 
 impl Line {
     pub(crate) fn text(text: impl Into<String>, color: Color) -> Self {
-        Self { text: text.into(), color, end: None, does: None }
+        Self { text: text.into(), color, end: None, does: None, chosen: false }
     }
 
     pub(crate) fn blank() -> Self {
@@ -844,7 +839,7 @@ impl Line {
         let text = format!(" {key:<7}{label}");
         let room = inside.saturating_sub(columns(app, &text) + 2);
         let said = (!said.is_empty()).then(|| cut_end(app, said, room));
-        Self { text, color, end: said.map(|said| (said, color)), does: None }
+        Self { text, color, end: said.map(|said| (said, color)), does: None, chosen: false }
     }
 
     pub(crate) fn ending(mut self, end: Option<&str>, color: Color) -> Self {
@@ -864,9 +859,18 @@ impl Line {
         self
     }
 
+    /// The line, the row chosen if `chosen`.
+    pub(crate) fn chosen(mut self, chosen: bool) -> Self {
+        self.chosen = chosen;
+        self
+    }
+
     /// The widget that shows the line, a click on which does what the line says, as `window` is told.
     pub(crate) fn show(self, app: &App, window: &Window<usize>) -> View {
         let view = View::new(app).row().justify(Justify::SpaceBetween).overflow(Overflow::Hidden);
+        if self.chosen {
+            view.bg(app.theme().highlight_bg);
+        }
         view.add(&Text::new(app, self.text).fg(self.color).wrap(WrapMode::None));
         if let Some((end, color)) = self.end {
             view.add(&Text::new(app, format!("{end} ")).fg(color).shrink(0.0).wrap(WrapMode::None));

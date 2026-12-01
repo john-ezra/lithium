@@ -1,4 +1,4 @@
-//! The machines page, which c in the list shows in its place, as T3 Code's settings show the machines it links with:
+//! The machines page, which c in the list shows as a dialog, as T3 Code's settings show the machines it links with:
 //! this machine, how other machines can reach it, which enter there chooses among three, where its daemon listens for
 //! them and where the group dials it, and each code it made that no machine has used yet, with the time it has left,
 //! which enter there revokes, as T3 Code lists its pairing links not yet used; each other machine of its group that
@@ -51,6 +51,7 @@
 //! members' agent links.
 
 use crate::click::{Clicked, Clicks, Pointed};
+use crate::dialog;
 use crate::fit::{columns, cut_end, one_line, printable_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -283,15 +284,13 @@ impl MachinesPage {
     /// A machines page, hidden, which knows nothing of the machines until the daemon tells it.
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
-        let title = Text::new(app, "Machines").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
-        let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
-        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let title = Text::new(app, "Machines").wrap(WrapMode::None);
+        let rows = View::new(app).column().overflow(Overflow::Hidden);
         let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let prompt = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-        let view =
-            View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&prompt).child(&keys);
-        view.visible(false);
+        let body = View::new(app).column().child(&rows).child(&notice).child(&prompt);
+        let view = dialog::content(app, &title, None, &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
@@ -1656,7 +1655,7 @@ impl Lines<'_> {
         let mut room = self.inside;
         if let Some(cursor) = cursor {
             if matches!(cursor, Cursor::On | Cursor::Beside) {
-                view.bg(self.theme.surface);
+                view.bg(self.theme.highlight_bg);
             }
             let mark = if cursor == Cursor::On { "  › " } else { "    " };
             view.add(&Text::new(app, mark).shrink(0.0).wrap(WrapMode::None));
@@ -1678,7 +1677,7 @@ impl Lines<'_> {
             room = room.saturating_sub(columns(app, &part));
             let text = shown(part, *color);
             if marked.contains(&at) {
-                text.fg(self.theme.highlight_fg).bg(self.theme.highlight_bg);
+                text.fg(self.theme.highlight_fg).bg(self.theme.selection_bg);
             }
             if let Some((_, mark)) = clicks.iter().find(|(parts, _)| parts.contains(&at)) {
                 self.parts.push((mark.clone(), text.clone()));
