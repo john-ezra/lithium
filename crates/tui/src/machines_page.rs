@@ -1037,7 +1037,9 @@ impl MachinesPage {
                     Some(Row::Code(_)) => keys.push(Hint::own("enter", "revoke")),
                     Some(Row::Member(_)) => keys.push(Hint::own("enter", "open")),
                     Some(Row::Machines) => {
-                        keys.push(Hint::own("enter", "link from here"));
+                        if !self.unlinked(&self.boxed()).is_empty() {
+                            keys.push(Hint::own("enter", "link from here"));
+                        }
                         keys.push(Hint::own("←→", "machine"));
                     }
                     Some(Row::Arrow(from, to)) => {
