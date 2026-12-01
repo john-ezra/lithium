@@ -3,7 +3,7 @@
 //! over a connection between members, as T3 Code's settings ask each environment for its own links over the client's
 //! connection to it, and sets one only by asking the member that keeps it, which carries it out as it does its own
 //! clients' request. It asks one member for each request a client makes, as the machines page makes one for each
-//! member as it opens, on its refresh, as a member comes or goes, and as it sets one, and at no other time: a member's
+//! member as it opens, on its refresh, as a member comes or goes or comes to be askable, and as it sets one, and at no other time: a member's
 //! links are said as that member answered, or as not known, and why.
 //!
 //! A member is asked only once it has been given this daemon's present roster, on the same connection where it had

@@ -25,12 +25,13 @@
 //! stops agents of that machine starting more work there and leaves a task delegated there to run to its end. This
 //! machine's row is what its daemon tells of its members. Every other row is what that member said when this machine's
 //! daemon last asked it, which the page has it do for each member apart, so that each row shows as its member answers
-//! and one slow to answer holds up no other: as the page opens, on r, and as a member comes or goes while the page is
-//! open, every member, and as a switch of a row is turned, when the row becomes what the member answered. A row has
-//! one request out at most, whose answer alone it takes: a turn of one of its switches takes the place of a read, and
-//! no read is made of it while a turn is out, as the turn's answer is the row as it then stands. A member that did not
-//! answer, cannot be dialed, is switched off here, or runs an earlier Lithium has its row said not to be known, and
-//! why, with no switch to turn, as T3 Code says of an environment whose links it cannot read.
+//! and one slow to answer holds up no other: as the page opens, on r, and, every member, as one comes or goes, or comes
+//! to be askable or stops being so, while the page is open, and as a switch of a row is turned, when the row becomes
+//! what the member answered. A row has one request out at most, whose answer alone it takes: a turn of one of its
+//! switches takes the place of a read, and no read is made of it while a turn is out, as the turn's answer is the row
+//! as it then stands. A member that did not answer, cannot be dialed, is switched off here, or runs an earlier Lithium
+//! has its row said not to be known, and why, with no switch to turn, as T3 Code says of an environment whose links it
+//! cannot read.
 //!
 //! Each goes to this machine's daemon, which alone pairs and keeps the group, and knows a machine by its key, and
 //! which tells the interface of every change, by whichever client or member, as
@@ -316,9 +317,10 @@ impl MachinesPage {
     /// which is listed as a member now. The code shown goes once the daemon no longer lists it, as it has then been
     /// used or revoked. A member's view closes once it is no longer listed, and a question about a member goes, said to
     /// have, once anything of it the view switches changes, so that what is confirmed is always asked of the member as
-    /// it shows. Where a member comes or goes while the page is open, every member is asked for its agent links again,
-    /// as the page asks as it opens, since a row may hold a link to the one that came, and a name that went may come
-    /// to name another machine: which this says.
+    /// it shows. Where a member comes or goes while the page is open, or comes to be askable or stops being so, switched
+    /// on here and dialable, every member is asked for its agent links again, as the page asks as it opens, since a
+    /// row may hold a link to the one that came, a name that went may come to name another machine, and a row not
+    /// known for want of being askable can now be known: which this says.
     pub fn listed(
         &mut self,
         members: Vec<Member>,
@@ -343,14 +345,20 @@ impl MachinesPage {
             }
         }
         self.opened.take_if(|(name, _)| listed(name).is_none());
-        let named = |members: &[Member]| members.iter().map(|member| member.name.clone()).collect::<Vec<_>>();
-        let came_or_went = self.members.as_deref().map(named) != Some(named(&members));
+        // Who is a member, and whether the daemon can ask each, as switched on here and dialable.
+        let askable = |members: &[Member]| {
+            members
+                .iter()
+                .map(|member| (member.name.clone(), !member.off && member.can_be_dialed()))
+                .collect::<Vec<_>>()
+        };
+        let changed = self.members.as_deref().map(askable) != Some(askable(&members));
         self.keeping_cursor(|page| {
             (page.members, page.dialed_at, page.codes, page.lost) = (Some(members), dialed_at, codes, false);
         });
         self.still_asked();
         (self.listed_since_asked, self.settling) = (true, false);
-        let asks = if came_or_went { self.ask_agent_links() } else { Vec::new() };
+        let asks = if changed { self.ask_agent_links() } else { Vec::new() };
         (!asks.is_empty()).then_some(Chosen::Ask(asks))
     }
 
