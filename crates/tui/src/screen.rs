@@ -3915,7 +3915,7 @@ impl Screen {
     /// it shows stays so until it is shown again or another turn ends.
     fn visit(&mut self) {
         let Shown::Thread(conversation) = &self.shown else { return };
-        let covered = self.over == Some(Over::List) && self.columns.threads == 0;
+        let covered = self.beneath() == Some(Over::List) && self.columns.threads == 0;
         if !self.focused || covered || !self.reachable() {
             return;
         }
@@ -7467,8 +7467,9 @@ mod tests {
         }
     }
 
-    /// A turn that ends while the list covers the thread is unseen there, done in its row, until the thread shows
-    /// again, when the daemon is told it was seen; and a thread marked unread as it shows stays so on showing again.
+    /// A turn that ends while the list covers the thread, a dialog over the list or not, is unseen there, done in
+    /// its row, until the thread shows again, when the daemon is told it was seen; and a thread marked unread as it
+    /// shows stays so on showing again.
     #[test]
     fn a_turn_that_ends_unseen_shows_done_until_its_thread_shows_and_one_marked_unread_stays_so() {
         let (app, sent) = listing(80, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
@@ -7477,10 +7478,13 @@ mod tests {
             app.proxy().send(message).unwrap();
         }
         app.press("ctrl+t");
+        app.press("ctrl+k");
         app.proxy().send(event(ThreadEvent::TurnCompleted { at: None })).unwrap();
         let unseen = summary(1, PROJECT, "Earlier question", ThreadState::Idle);
         let unseen = lithium_protocol::ThreadSummary { unseen: true, ..unseen };
         app.proxy().send(listed(unseen)).unwrap();
+        settled(&app);
+        app.press("escape");
         let covered = settled(&app);
         let while_covered = sent.borrow().clone();
         app.press("escape");

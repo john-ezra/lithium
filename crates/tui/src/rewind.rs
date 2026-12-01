@@ -156,14 +156,16 @@ impl Rewind {
         Some(Pointed::Marked)
     }
 
-    /// Draws the question as it stands, its keys acting once it has shown so for [`ARM_AFTER`], with its message
-    /// in sight: on a terminal too short to draw the message chosen, they do not act at all.
+    /// Draws the question as it stands, its keys acting once its message chosen has been in sight for
+    /// [`ARM_AFTER`]: while the terminal is too short to draw it, or the wheel has moved it out of view, they do not
+    /// act at all.
     pub fn draw(&mut self, app: &App) {
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let said = wrapped(app, SAID, inside);
         let room = usize::from(height).saturating_sub(3 + said.len());
-        let message = self.messages.get(self.cursor).filter(|_| room > 0);
+        let shown = self.window.show_with(self.messages.len(), room, self.cursor);
+        let message = self.messages.get(self.cursor).filter(|_| shown.contains(&self.cursor));
         let showing = message.map(|(message, _)| (*message, (width, height)));
         if showing != self.showing {
             self.showing = showing;
@@ -175,7 +177,6 @@ impl Rewind {
         self.said.set_text(said.join("\n")).height(u16::try_from(said.len()).unwrap_or(u16::MAX));
         self.keys.set_text(self.keys_line(app));
         self.rows.clear();
-        let shown = self.window.show_with(self.messages.len(), room, self.cursor);
         for (at, (_, text)) in self.messages.iter().enumerate().skip(shown.start).take(shown.len()) {
             let chosen = at == self.cursor;
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
