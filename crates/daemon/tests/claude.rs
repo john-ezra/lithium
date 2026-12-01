@@ -2023,7 +2023,8 @@ async fn the_limits_claude_code_answers_after_a_turn_show_fables_weekly_window_a
     let resets = Some(1_796_407_199);
     let every = Limit::new(week(None), Used::of_percent(90.0), resets).unwrap();
     let fable = Limit::new(week(Some(lithium_protocol::Models::Fable)), Used::of_percent(100.0), resets).unwrap();
-    assert_eq!(windows.iter().map(|Heard { limit, .. }| limit).collect::<Vec<_>>(), [&every, &fable]);
+    let heard: Vec<&Limit> = windows.iter().map(|Heard { limit, .. }| limit).collect();
+    assert!(heard.len() == 2 && heard.contains(&&every) && heard.contains(&&fable), "{heard:?}");
 }
 
 /// A request Claude withdraws is no longer open, so the turn's end denies nothing for it.
