@@ -3,12 +3,12 @@
 //! wait, each a run queued. What the daemon's tools and `lithium thread` say of a thread is read from here, so that
 //! both say the same.
 //!
-//! A message the user sends into a running turn joins that turn as a message of its own, and runs are told from the
-//! thread's items, not its [`Thread::turns`], so such a message is told as opening a run of its own, which ends where
-//! the turn does.
+//! A message the user sends into a running turn joins that turn's run and opens none of its own, as T3 Code tells a
+//! steer as part of the run it was sent into, so runs begin only at [`Thread::turns`].
 
 use crate::{Head, Item, ItemId, ItemKind, ItemState, Task, Thread};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 /// Where a run stands, in T3 Code's words for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,9 +56,9 @@ pub struct Run {
 impl Thread {
     /// The thread's runs, in the order they began, then those queued, in the order they wait.
     pub fn runs(&self) -> Vec<Run> {
-        let opens = |item: &Item| matches!(item.kind, ItemKind::UserMessage | ItemKind::Wake);
+        let opened: HashSet<ItemId> = self.turns.iter().copied().collect();
         let starts: Vec<usize> =
-            self.items.iter().enumerate().filter(|(_, item)| opens(item)).map(|(at, _)| at).collect();
+            self.items.iter().enumerate().filter(|(_, item)| opened.contains(&item.id)).map(|(at, _)| at).collect();
         let mut runs: Vec<Run> = starts
             .iter()
             .enumerate()
@@ -187,5 +187,48 @@ pub fn item_status(item: &Item) -> &'static str {
         ItemState::Open => "running",
         ItemState::Complete => "completed",
         ItemState::Failed => "failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ThreadEvent, ThreadId};
+
+    fn waits(item: u64, text: &str) -> ThreadEvent {
+        ThreadEvent::MessageWaiting {
+            item: ItemId(item),
+            text: text.to_owned(),
+            send_id: None,
+            selection: None,
+            attachments: Vec::new(),
+            held: false,
+            unattended: false,
+        }
+    }
+
+    fn standing(thread: &Thread) -> Vec<(u64, RunStatus)> {
+        thread.runs().iter().map(|run| (run.id.0, run.status)).collect()
+    }
+
+    /// A message the user sends into a running turn is answered by that turn, so it is told as part of its run, which
+    /// runs until the turn ends; one that waits for a turn of its own is a run of its own.
+    #[test]
+    fn a_message_steered_into_a_running_turn_is_part_of_its_run() {
+        let mut thread = Thread::new(ThreadId(1), "test", "/");
+        let events = [
+            waits(0, "Count to sixty"),
+            ThreadEvent::TurnStarted { message: ItemId(0), at: None },
+            waits(1, "Is this done?"),
+            ThreadEvent::Steered { message: ItemId(1), at: None },
+            waits(2, "Then this"),
+        ];
+        for event in &events {
+            thread.apply(event);
+        }
+        assert_eq!(standing(&thread), [(0, RunStatus::Running), (2, RunStatus::Queued)]);
+        assert_eq!(thread.runs()[0].items, 0..2);
+        thread.apply(&ThreadEvent::TurnCompleted { at: None });
+        assert_eq!(standing(&thread), [(0, RunStatus::Completed), (2, RunStatus::Queued)]);
     }
 }
