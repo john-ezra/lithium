@@ -6,6 +6,7 @@ mod browse;
 mod catch_up;
 mod changes;
 mod chooser;
+mod click;
 mod conversation;
 mod details;
 mod drafts;

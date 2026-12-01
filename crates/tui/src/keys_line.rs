@@ -1,11 +1,15 @@
 //! A view's keys line. A view says once which keys work in it now, as [`Hint`]s, the most useful first; its line
 //! names as many as fit on one row, and last the key that shows the rest: the keys view, which lists every hint the
-//! line was given, so that the two cannot say different things.
+//! line was given, so that the two cannot say different things. A click on a key the line names presses it, so every
+//! key a view names is within reach of the mouse too.
 
+use crate::click::{Click, Clicks};
 use crate::fit::{columns, cut_end};
 use crate::keys::{Command, Hint, Keys, entry_of};
-use opentui::prelude::App;
+use opentui::input::KeyEvent;
+use opentui::prelude::{App, Widget};
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 /// What a view names of its keys: the hints it was last given, whole, and the bindings that name the key that shows
@@ -14,11 +18,28 @@ use std::rc::Rc;
 pub struct KeysLine {
     bindings: Rc<RefCell<Keys>>,
     named: Rc<RefCell<Vec<Hint>>>,
+    /// The lines it last gave to show, for a click on a key one names.
+    shown: Rc<RefCell<Vec<Line>>>,
+}
+
+/// A line of keys as it shows: how many columns it takes, and the columns in it of each key a click presses.
+struct Line {
+    columns: usize,
+    keys: Vec<(Range<usize>, KeyEvent)>,
+}
+
+/// Where a view shows the lines its keys line gives it.
+#[derive(Clone, Copy)]
+pub enum Shown {
+    /// In a text that holds them and nothing else, a line to a row.
+    Text,
+    /// As the title at the right of a box's lower border, a column of the border between it and the corner.
+    LowerBorder,
 }
 
 impl KeysLine {
     pub fn new(bindings: &Rc<RefCell<Keys>>) -> Self {
-        Self { bindings: bindings.clone(), named: Rc::default() }
+        Self { bindings: bindings.clone(), named: Rc::default(), shown: Rc::default() }
     }
 
     /// Takes `hints` as the keys that work in the view now, and gives the row that names them in `room` columns, as
@@ -31,21 +52,36 @@ impl KeysLine {
                 self.bindings.borrow().hint(Command::Keys, entry_of(Command::Keys).hint, shows)
             }
         };
-        let row = row(app, &hints, more.as_ref(), room);
-        self.take(hints);
+        let named = fitting(app, &hints, more.as_ref(), room);
+        let row = joined(&named);
+        self.show(app, &[(&row, named)]);
+        *self.named.borrow_mut() = hints;
         row
     }
 
     /// Takes `hints` as the keys that answer what the view asks, and gives the row that names them in `room` columns,
     /// as [`row`] does, and no key besides: a question names its own keys alone.
     pub fn asked(&self, app: &App, hints: Vec<Hint>, room: usize) -> String {
-        let row = row(app, &hints, None, room);
-        self.take(hints);
+        let named = fitting(app, &hints, None, room);
+        let row = joined(&named);
+        self.show(app, &[(&row, named)]);
+        *self.named.borrow_mut() = hints;
         row
     }
 
-    /// Takes `hints` as the keys that work in the view now, which the view names in rows of its own.
+    /// Takes `hints` as the keys that answer what the view asks, and gives the lines that name them, whole, in
+    /// `room` columns, as [`lines`] does.
+    pub fn asked_in_lines(&self, app: &App, hints: &[Hint], room: usize) -> Vec<String> {
+        let broken = broken(app, hints, room, usize::MAX);
+        let lines: Vec<String> = broken.iter().map(|named| cut(app, named, room)).collect();
+        self.show(app, &lines.iter().zip(broken).collect::<Vec<_>>());
+        *self.named.borrow_mut() = hints.to_vec();
+        lines
+    }
+
+    /// Takes `hints` as the keys that work in the view now, which the view names in rows of its own, or in none.
     pub fn take(&self, hints: Vec<Hint>) {
+        self.shown.borrow_mut().clear();
         *self.named.borrow_mut() = hints;
     }
 
@@ -53,44 +89,105 @@ impl KeysLine {
     pub fn all(&self) -> Vec<Hint> {
         self.named.borrow().clone()
     }
+
+    /// Has a click on a key named in what it gives to show press that key, `widget` being what shows it, as `shown`
+    /// says, which `clicks` is told.
+    pub fn clicked_in(&self, clicks: &Clicks, widget: &impl Widget, shown: Shown) {
+        let lines = self.shown.clone();
+        clicks.within(widget, move |rect, x, y| {
+            let lines = lines.borrow();
+            let (left, top) = (rect.screen_x as usize, rect.screen_y as usize);
+            let (right, bottom) = (left + rect.width as usize, top + rect.height as usize);
+            let (x, y) = (usize::from(x), usize::from(y));
+            let (line, from) = match shown {
+                Shown::Text => (lines.get(y.checked_sub(top)?)?, left),
+                Shown::LowerBorder if y + 1 == bottom => {
+                    let line = lines.first()?;
+                    (line, right.checked_sub(2 + line.columns)?)
+                }
+                Shown::LowerBorder => return None,
+            };
+            let column = x.checked_sub(from)?;
+            let (_, key) = line.keys.iter().find(|(columns, _)| columns.contains(&column))?;
+            Some(Click::Key(*key))
+        });
+    }
+
+    /// Takes `lines` as what shows, each with the hints it names in order, after a column and with ` · ` between.
+    fn show(&self, app: &App, lines: &[(&String, Vec<&Hint>)]) {
+        let line = |(text, named): &(&String, Vec<&Hint>)| {
+            let (mut keys, mut from, wide) = (Vec::new(), 1, columns(app, text));
+            for hint in named {
+                // A hint cut to fit ends where its line does.
+                let to = (from + columns(app, &hint.to_string())).min(wide);
+                keys.extend(hint.pressed().map(|key| (from..to, key)));
+                from = to + 3;
+            }
+            Line { columns: wide, keys }
+        };
+        *self.shown.borrow_mut() = lines.iter().map(line).collect();
+    }
 }
 
-/// `hints`, the most useful first, joined in one row of at most `room` of `app`'s columns, `more` after them, which
-/// is the last to give way: where they do not all fit, those that yield go first, the last of them first, and then
-/// the rest from the least useful end.
-pub fn row(app: &App, hints: &[Hint], more: Option<&Hint>, room: usize) -> String {
+/// `named` as one line names them: after a column, with ` · ` between, and a column after.
+fn joined(named: &[&Hint]) -> String {
+    let named: Vec<String> = named.iter().map(|hint| hint.to_string()).collect();
+    if named.is_empty() { String::new() } else { format!(" {} ", named.join(" · ")) }
+}
+
+/// `named` as one of several lines names them: after a column, with ` · ` between, cut to `room` columns less one.
+fn cut(app: &App, named: &[&Hint], room: usize) -> String {
+    let named: Vec<String> = named.iter().map(|hint| hint.to_string()).collect();
+    format!(" {}", cut_end(app, &named.join(" · "), room.saturating_sub(2)))
+}
+
+/// The hints of `hints`, the most useful first, that one row of at most `room` of `app`'s columns names, `more`
+/// after them, which is the last to give way: where they do not all fit, those that yield go first, the last of them
+/// first, and then the rest from the least useful end.
+fn fitting<'a>(app: &App, hints: &'a [Hint], more: Option<&'a Hint>, room: usize) -> Vec<&'a Hint> {
     let mut kept: Vec<&Hint> = hints.iter().collect();
     loop {
-        let named: Vec<String> = kept.iter().copied().chain(more).map(Hint::to_string).collect();
-        let row = if named.is_empty() { String::new() } else { format!(" {} ", named.join(" · ")) };
-        if columns(app, &row) <= room {
-            return row;
+        let named: Vec<&Hint> = kept.iter().copied().chain(more).collect();
+        if columns(app, &joined(&named)) <= room {
+            return named;
         }
         match kept.iter().rposition(|hint| hint.yields) {
             Some(last) => kept.remove(last),
-            None if kept.is_empty() => return String::new(),
+            None if kept.is_empty() => return Vec::new(),
             None => kept.remove(kept.len() - 1),
         };
     }
+}
+
+/// The hints of `hints`, the most useful first, that each of at most `rows` lines of `room` of `app`'s columns
+/// names, each hint whole on its line: those the lines have no room for are dropped from the least useful end.
+fn broken<'a>(app: &App, hints: &'a [Hint], room: usize, rows: usize) -> Vec<Vec<&'a Hint>> {
+    let mut lines: Vec<Vec<&Hint>> = Vec::new();
+    for hint in hints {
+        if let Some(last) = lines.last_mut() {
+            last.push(hint);
+            if columns(app, &cut(app, last, usize::MAX)) < room {
+                continue;
+            }
+            last.pop();
+        }
+        if lines.len() == rows {
+            break;
+        }
+        lines.push(vec![hint]);
+    }
+    lines
+}
+
+/// `hints`, the most useful first, joined in one row of at most `room` of `app`'s columns, `more` after them, as
+/// [`fitting`] chooses them.
+pub fn row(app: &App, hints: &[Hint], more: Option<&Hint>, room: usize) -> String {
+    joined(&fitting(app, hints, more, room))
 }
 
 /// `hints`, the most useful first, in lines of at most `room` of `app`'s columns, each hint whole on its line and
 /// set off as [`row`] sets them off, in at most `rows` lines, as a question names the keys that answer it: those the
 /// lines have no room for are dropped from the least useful end, and a hint too long for a line alone is cut to it.
 pub fn lines(app: &App, hints: &[Hint], room: usize, rows: usize) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for hint in hints {
-        if let Some(last) = lines.last_mut() {
-            let longer = format!("{last} · {hint}");
-            if columns(app, &longer) < room {
-                *last = longer;
-                continue;
-            }
-        }
-        if lines.len() == rows {
-            break;
-        }
-        lines.push(format!(" {}", cut_end(app, &hint.to_string(), room.saturating_sub(2))));
-    }
-    lines
+    broken(app, hints, room, rows).iter().map(|named| cut(app, named, room)).collect()
 }

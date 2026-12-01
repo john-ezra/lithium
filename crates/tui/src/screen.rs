@@ -21,6 +21,7 @@ use crate::attach::{self, Pasted};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
 use crate::chooser::{self, Chooser, Choosing, Chose};
+use crate::click::{Click, Clicks};
 use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled};
 use crate::details::{self, Details};
 use crate::drafts::Drafts;
@@ -31,7 +32,7 @@ use crate::group::NO_PROJECT;
 use crate::interface::Interface;
 use crate::issues::{self, Issues};
 use crate::keys::{self, Command, Hint, Keys, Place, Pressed};
-use crate::keys_line::KeysLine;
+use crate::keys_line::{KeysLine, Shown as KeysShown};
 use crate::limits::{self, Form, Said};
 use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
 use crate::list::{Chosen, Here, List, branch_shown, organizing, standing_word, state_word};
@@ -53,7 +54,7 @@ use lithium_protocol::{
     Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId,
     Task, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
 };
-use opentui::input::{KeyEvent, KeyEventKind};
+use opentui::input::{Event, KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -158,7 +159,8 @@ pub fn build(
         .child(&message_box);
     let now = Rc::new(now);
     let keys = Rc::new(RefCell::new(keys));
-    let mut list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), {
+    let clicks = Clicks::default();
+    let mut list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
         let now = now.clone();
         move || now()
     });
@@ -180,6 +182,7 @@ pub fn build(
     let writer = WriterPage::new(app, &room, named());
     let machines_page = MachinesPage::new(app, &room, named());
     let page_keys = named();
+    page_keys.clicked_in(&clicks, &message_box, KeysShown::LowerBorder);
     let details = Details::new(app, &beside);
     let main = View::new(app).column().grow(1.0);
     main.add(&page).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view).add(&actions.view);
@@ -283,6 +286,7 @@ pub fn build(
         history_at: 0,
         stepping: None,
         focused: true,
+        pressed: None,
         notifications,
         keys,
         named: page_keys,
@@ -434,6 +438,29 @@ pub fn build(
             }
         }
     });
+    // Reached by each mouse event once the widgets under the pointer have had it, unless one took it for itself, as
+    // the terminal and a conversation that scrolls do.
+    app.on_mouse({
+        let (screen, drawing) = (screen.clone(), Rc::new(Cell::new(false)));
+        move |cx, event| {
+            let then = screen.borrow_mut().mouse(cx.app(), event, clicks.under(event));
+            match then {
+                // Pressed once the mouse event is done with, as a key that comes from the terminal is.
+                Some(Then::Press(key)) => cx.app().defer(move |cx| cx.app().dispatch(Event::Key(key))),
+                // Drawn once, with the next frame: rows drawn now would not be under the pointer until a frame showed
+                // them, and the wheel's turns before then would go past them.
+                Some(Then::DrawThreads) if !drawing.replace(true) => {
+                    let (screen, drawing) = (screen.clone(), drawing.clone());
+                    cx.app().animate(move |cx, _| {
+                        drawing.set(false);
+                        screen.borrow_mut().draw_threads(cx.app());
+                        false
+                    });
+                }
+                Some(Then::DrawThreads) | None => {}
+            }
+        }
+    });
     // Before the message box takes the paste as text: one that names files, or is long, attaches them instead.
     message.on_paste({
         let screen = screen.clone();
@@ -494,6 +521,14 @@ fn after_pause(
             }
         });
     }
+}
+
+/// What is left to do once a mouse event the screen acted on is done with.
+enum Then {
+    /// Press the key.
+    Press(KeyEvent),
+    /// Draw the threads where the wheel has left them.
+    DrawThreads,
 }
 
 /// What the clipboard gave when ctrl+v read it for an image.
@@ -960,6 +995,8 @@ struct Screen {
     stepping: Option<usize>,
     /// Whether the terminal has the user's focus, as it says, which it is taken to until it says otherwise.
     focused: bool,
+    /// What a click does where the left button went down, if anything, while the button is down.
+    pressed: Option<Option<Click>>,
     notifications: Notifications,
     /// The keys that run the commands, as the table binds them, and the keybindings file over it.
     keys: Rc<RefCell<Keys>>,
@@ -1558,6 +1595,54 @@ impl Screen {
                     (self.send)(self.on, message);
                 }
                 true
+            }
+        }
+    }
+
+    /// Acts on what the mouse did, `on` being what a click where the pointer is does, as the view that drew it says,
+    /// and says what is left to do for it, if anything is. A click is the left button pressed and let go on the
+    /// same thing with no text selected between, so that selecting text to copy it stays what it was. A click on a
+    /// key that a keys line names presses the key. A click on a row of the threads does what enter does there,
+    /// whether the threads have the keyboard or not, as T3 Code's sidebar opens a thread whatever has the focus. A
+    /// click on the page takes the keyboard back from the threads beside it, as the key that hides them does, so that
+    /// a click in the message box finds it with the keyboard. The wheel over the threads moves their rows; over a
+    /// conversation or the message box it is theirs already.
+    fn mouse(&mut self, app: &App, event: &MouseEvent, on: Option<Click>) -> Option<Then> {
+        let threads = match self.columns.threads {
+            0 => self.over == Some(Over::List),
+            columns => event.x < columns,
+        };
+        let by = match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.pressed = Some(on);
+                return None;
+            }
+            MouseEventKind::Up(MouseButton::Left) => 0,
+            MouseEventKind::ScrollUp => -1,
+            MouseEventKind::ScrollDown => 1,
+            _ => return None,
+        };
+        if by != 0 {
+            return threads.then(|| {
+                self.list.scroll(by);
+                Then::DrawThreads
+            });
+        }
+        if self.pressed.take() != Some(on.clone()) || app.selected_text().is_some() {
+            return None;
+        }
+        let page = !threads && event.x < self.columns.threads + self.columns.page;
+        if page && self.over == Some(Over::List) && self.works(app, Command::Threads) {
+            self.run(app, Command::Threads);
+        }
+        match on? {
+            Click::Key(key) => Some(Then::Press(key)),
+            // Only the threads say so yet. A thread that is starting leaves by no key, and so by no click.
+            Click::Row(row) => {
+                if threads && !self.starting() && self.list.point(row) {
+                    self.list_key(app, &KeyEvent::new(KeyCode::Enter, Modifiers::NONE));
+                }
+                None
             }
         }
     }
