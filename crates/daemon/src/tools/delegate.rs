@@ -203,7 +203,8 @@ fn cancel(caller: Caller, arguments: Map<String, Value>) -> Calling {
         text(&arguments, "clientRequestId", REQUEST_LIMIT)?;
         let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
         let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
-        let Some(task) = parent.task(id) else {
+        // A subagent its provider runs is no task the thread delegated, as T3 Code's cancel finds none.
+        let Some(task) = parent.task(id).filter(|task| !task.is_native()) else {
             return Err(Failure { code: "task_not_found", message: format!("This thread delegated no task {id}.") });
         };
         match task.machine {

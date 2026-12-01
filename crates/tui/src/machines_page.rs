@@ -54,7 +54,7 @@ use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{columns, cut_end, one_line, printable_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::{KeysLine, Shown};
+use crate::keys_line::KeysLine;
 use crate::link::{Answered, Disconnected};
 use crate::machines::{
     self, ADDRESS_FAULT, LETS_NO_MACHINE_IN, THIS_MACHINE, can_reach, clock, is_pairing_link, lasting, not_known,
@@ -292,7 +292,7 @@ impl MachinesPage {
         let view =
             View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&prompt).child(&keys);
         view.visible(false);
-        named.clicked_in(&keys, Shown::Text);
+        named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
             view,

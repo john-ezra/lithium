@@ -244,6 +244,15 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         }
                         continue;
                     }
+                    ClientMessage::StopSubagent { thread: id, task } => {
+                        let (stopping, outbox) = (daemon.stop_subagent(id, task), outbox.clone());
+                        reading.spawn(async move {
+                            if let Err(reason) = stopping.await {
+                                let _ = outbox.send(DaemonMessage::NotStopped { thread: id, task, reason }).await;
+                            }
+                        });
+                        continue;
+                    }
                     ClientMessage::Resume { thread: id } => {
                         if let Some(thread) = daemon.thread(id) {
                             thread.resume();

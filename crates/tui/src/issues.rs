@@ -11,7 +11,7 @@ use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys::key_named;
-use crate::keys_line::{KeysLine, Shown};
+use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_protocol::{
     IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues, ThreadId,
@@ -107,7 +107,7 @@ impl Issues {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&keys);
         view.visible(false);
-        named.clicked_in(&keys, Shown::Text);
+        named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
             view,

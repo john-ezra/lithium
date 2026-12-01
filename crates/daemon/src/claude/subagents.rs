@@ -9,7 +9,7 @@
 //! between turns, in the order the daemon reads them, each once.
 
 use super::translate::{SUBAGENT_TOOL, Step as Translated, Translator, lenient};
-use crate::subagents::{Started, Step, Subagent, Subagents};
+use crate::subagents::{Started, Step, Stops, Subagent, Subagents};
 use lithium_protocol::{ItemKind, TaskStatus};
 use serde::Deserialize;
 use serde_json::Value;
@@ -30,6 +30,8 @@ const INHERIT: &str = "inherit";
 pub(super) struct Natives {
     /// Where they are told of, for an adapter that runs a thread's session; none for one that only answers a question.
     told: Option<Subagents>,
+    /// Where the daemon asks the adapter's session to stop one.
+    stops: Stops,
     /// The calls that start a subagent, by the call's id, until Claude Code says it started.
     launches: HashMap<String, Launch>,
     /// The subagents that started, by Claude Code's id for each.
@@ -58,22 +60,25 @@ struct Native {
     translator: Translator,
     /// The model it was asked to run on, which a subagent it starts runs on unless that one asks for another.
     model: Option<String>,
-    /// Whether it runs in the background, so that only Claude Code's word of how it ended ends it.
+    /// Whether only Claude Code's word of how it ended ends it, as for one that runs in the background.
     background: bool,
     /// Whether it is a forked skill, whose messages come only after Claude Code says how it ended, and whose last
     /// reply is its report.
     forked: bool,
     /// How Claude Code said it ended, for one in the foreground, until its call has its result.
     said: Option<(TaskStatus, String)>,
+    /// Whether the user asked for it to be stopped since it last started.
+    stopping: bool,
     ended: bool,
     /// The text of its last reply.
     replied: String,
 }
 
 impl Natives {
-    pub(super) fn new(told: Option<Subagents>) -> Self {
+    /// The subagents of a session that tells `told` of them, if it runs a thread's, and that `stops` asks to stop one.
+    pub(super) fn new(told: Option<Subagents>, stops: Stops) -> Self {
         let (launches, started, calls) = (HashMap::new(), HashMap::new(), HashMap::new());
-        Self { told, launches, started, calls, early: Vec::new(), forks: Vec::new() }
+        Self { told, stops, launches, started, calls, early: Vec::new(), forks: Vec::new() }
     }
 
     /// Hears `line`, which the adapter wrote.
@@ -156,7 +161,7 @@ impl Natives {
             if let (true, Some(call), Some(prompt)) = (native.ended, resumed, heard.prompt) {
                 native.told.resume(call, prompt);
                 // Its message's call is answered at once, so only Claude Code's word ends it.
-                (native.ended, native.background, native.said) = (false, true, None);
+                (native.ended, native.background, native.said, native.stopping) = (false, true, None, false);
             }
             return;
         }
@@ -171,7 +176,8 @@ impl Natives {
         let prompt = heard.prompt.unwrap_or_default();
         let title = heard.description.unwrap_or_default();
         let request = call.clone().unwrap_or_else(|| task.clone());
-        let started = Started { call: request, native: task.clone(), title, prompt, model: model.clone() };
+        let stops = Some(self.stops.clone());
+        let started = Started { call: request, native: task.clone(), title, prompt, model: model.clone(), stops };
         let native = Native {
             told: told.start(started),
             translator: Translator::default(),
@@ -179,6 +185,7 @@ impl Natives {
             background: background || heard.is_backgrounded == Some(true),
             forked: forked.is_some(),
             said: None,
+            stopping: false,
             ended: false,
             replied: String::new(),
         };
@@ -232,6 +239,13 @@ impl Natives {
         }
     }
 
+    /// Notes that the user asked for the subagent Claude Code calls `task` to be stopped.
+    pub(super) fn stopping(&mut self, task: &str) {
+        if let Some(native) = self.started.get_mut(task) {
+            native.stopping = true;
+        }
+    }
+
     /// Hears the result of the call `call`, which failed if `failed`, holding `content`: where the call started a
     /// subagent in the foreground, it ends the subagent with its report, as T3 Code ends it, but for one that only
     /// `acknowledges` the start of a subagent in the background, which ends as Claude Code says.
@@ -249,6 +263,11 @@ impl Natives {
             }
             return;
         }
+        // One the user asked to stop ends as Claude Code says it did, as T3 Code settles it, its call failing first.
+        if failed && native.stopping {
+            native.background = true;
+            return;
+        }
         let said = native.said.take();
         let status = match (failed, &said) {
             (true, _) => TaskStatus::Failed,
@@ -264,7 +283,8 @@ impl Natives {
     }
 
     /// Hears that Claude Code says the subagent `task` ended as `status`, as `summary` sums it up, which ends one in
-    /// the background, and one in the foreground once its call has its result.
+    /// the background, and one in the foreground once its call has its result, or at once where it stopped as the user
+    /// asked.
     fn notified(&mut self, task: &str, status: TaskStatus, summary: String) {
         let Some(native) = self.started.get_mut(task).filter(|native| !native.ended) else { return };
         match (native.forked, native.background) {
@@ -273,6 +293,8 @@ impl Natives {
                 self.forks.push(task.to_owned());
             }
             (false, true) => native.end(status, summary),
+            // Stopped as the user asked, as T3 Code settles it, without waiting for its call's result.
+            (false, false) if native.stopping && status == TaskStatus::Cancelled => native.end(status, summary),
             (false, false) => native.said = Some((status, summary)),
         }
     }

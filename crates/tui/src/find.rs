@@ -6,6 +6,7 @@
 
 use crate::fit::columns;
 use crate::frame::Room;
+use crate::theme::{LEFT, RIGHT};
 use lithium_protocol::folded;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -117,8 +118,14 @@ impl FindLine {
         let says = Text::new(app, "Find ").fg(theme.muted).shrink(0.0).wrap(WrapMode::None);
         let input = Input::new(app).placeholder("Find in thread").max_length(QUERY_MOST).grow(1.0);
         let count = Text::new(app, "").fg(theme.muted).shrink(0.0).wrap(WrapMode::None);
-        let view =
-            View::new(app).row().padding_x(1).overflow(Overflow::Hidden).child(&says).child(&input).child(&count);
+        let view = View::new(app)
+            .row()
+            .padding_edge(Edge::Left, LEFT)
+            .padding_edge(Edge::Right, RIGHT)
+            .overflow(Overflow::Hidden)
+            .child(&says)
+            .child(&input)
+            .child(&count);
         view.visible(false);
         Self { view, input, count, open: false, theme, room: room.clone() }
     }
@@ -175,7 +182,7 @@ impl FindLine {
 
     /// Shows the line in `rows` rows, none hiding it, with its count where the row has room for it.
     pub fn lay_out(&self, app: &App, rows: u16) {
-        let room = usize::from(self.room.width()).saturating_sub(2);
+        let room = usize::from(self.room.width().saturating_sub(LEFT + RIGHT));
         let count = self.count.text();
         // The input keeps a column at least.
         self.count.visible(columns(app, "Find ") + columns(app, &count) < room);

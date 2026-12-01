@@ -7,7 +7,8 @@ use crate::click::{Click, Clicks};
 use crate::fit::{columns, cut_end};
 use crate::keys::{Command, Hint, Keys, entry_of};
 use opentui::input::KeyEvent;
-use opentui::prelude::{App, Widget};
+use opentui::prelude::{App, Theme, Widget};
+use opentui::style::{Span, Stylize};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -29,9 +30,8 @@ pub struct Named {
     lines: Rc<RefCell<Vec<Line>>>,
 }
 
-/// A line that names keys, as it shows: how many columns it takes, and the columns in it of each key a click presses.
+/// A line that names keys, as it shows: the columns in it of each key a click presses.
 pub struct Line {
-    columns: usize,
     keys: Vec<(Range<usize>, KeyEvent)>,
 }
 
@@ -50,7 +50,7 @@ impl Line {
             keys.extend(key.map(|key| (from..to, key)));
             from = to + 3;
         }
-        Self { columns: wide, keys }
+        Self { keys }
     }
 
     /// The line that names `hints` in order from the column `from`, as [`Line::of`] makes it.
@@ -71,37 +71,20 @@ impl Named {
         *self.lines.borrow_mut() = lines;
     }
 
-    /// Has a click on a key named in the lines that show press that key, `widget` being what shows them, as `shown`
-    /// says.
-    pub fn clicked_in(&self, widget: &impl Widget, shown: Shown) {
+    /// Has a click on a key named in the lines that show press that key, `widget` being the text that shows them and
+    /// nothing else, a line to a row.
+    pub fn clicked_in(&self, widget: &impl Widget) {
         let lines = self.lines.clone();
         self.clicks.within(widget, move |rect, x, y| {
             let lines = lines.borrow();
             let (left, top) = (rect.screen_x as usize, rect.screen_y as usize);
-            let (right, bottom) = (left + rect.width as usize, top + rect.height as usize);
             let (x, y) = (usize::from(x), usize::from(y));
-            let (line, from) = match shown {
-                Shown::Text => (lines.get(y.checked_sub(top)?)?, left),
-                Shown::LowerBorder if y + 1 == bottom => {
-                    let line = lines.first()?;
-                    (line, right.checked_sub(2 + line.columns)?)
-                }
-                Shown::LowerBorder => return None,
-            };
-            let column = x.checked_sub(from)?;
+            let line = lines.get(y.checked_sub(top)?)?;
+            let column = x.checked_sub(left)?;
             let (_, key) = line.keys.iter().find(|(columns, _)| columns.contains(&column))?;
             Some(Click::Key(*key))
         });
     }
-}
-
-/// Where a view shows the lines its keys line gives it.
-#[derive(Clone, Copy)]
-pub enum Shown {
-    /// In a text that holds them and nothing else, a line to a row.
-    Text,
-    /// As the title at the right of a box's lower border, a column of the border between it and the corner.
-    LowerBorder,
 }
 
 impl KeysLine {
@@ -161,15 +144,34 @@ impl KeysLine {
         *self.named.borrow_mut() = hints;
     }
 
+    /// `row`, a row this line gave, with each key it names in the theme's text color and what the key does left in
+    /// the color of the text it is set in, which a view has muted: the keys are what the eye looks for.
+    pub fn lit(&self, row: String, theme: &Theme) -> Vec<Span<'static>> {
+        let named = self.named.borrow();
+        let shows = |command| command == Command::Keys;
+        let more = self.bindings.borrow().hint(Command::Keys, entry_of(Command::Keys).hint, shows);
+        let (mut spans, mut rest) = (Vec::new(), row.as_str());
+        for hint in named.iter().chain(&more) {
+            // Each key in turn, where the row names it whole; a hint the row had no room for is not in it.
+            let Some(at) = rest.find(&format!("{hint}")) else { continue };
+            let (before, from) = rest.split_at(at);
+            let (key, after) = from.split_at(hint.key.len());
+            spans.extend([Span::from(before.to_owned()), key.to_owned().fg(theme.foreground)]);
+            rest = after;
+        }
+        spans.push(rest.to_owned().into());
+        spans
+    }
+
     /// Every key the view last named, whether its row had room for it or not.
     pub fn all(&self) -> Vec<Hint> {
         self.named.borrow().clone()
     }
 
-    /// Has a click on a key named in what it gives to show press that key, `widget` being what shows it, as `shown`
-    /// says.
-    pub fn clicked_in(&self, widget: &impl Widget, shown: Shown) {
-        self.shown.clicked_in(widget, shown);
+    /// Has a click on a key named in what it gives to show press that key, `widget` being the text that shows it and
+    /// nothing else, a line to a row.
+    pub fn clicked_in(&self, widget: &impl Widget) {
+        self.shown.clicked_in(widget);
     }
 
     /// Takes `lines` as what shows, each with the hints it names in order, after a column and with ` · ` between.

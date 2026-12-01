@@ -3169,3 +3169,69 @@ async fn a_forked_skill_runs_as_a_subagent_that_ends_with_its_last_reply() {
         assert!(read, "the skill's own call is not in its child: {:?}", conversation(child));
     }
 }
+
+/// A subagent in the foreground that the user stops ends stopped as soon as Claude Code says it stopped, as T3 Code
+/// settles it, whether the failed result of the call that started it comes first or only after the stop has had its
+/// answer, which then changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreground_subagent_the_user_stops_ends_stopped_once_claude_code_says_so() {
+    let stopped = json!({"type": "system", "subtype": "task_notification", "task_id": "task-a", "status": "stopped",
+        "summary": "Count slowly", "tool_use_id": "toolu_a", "output_file": ""});
+    let failed = said(
+        "user",
+        None,
+        json!([{"type": "tool_result", "tool_use_id": "toolu_a", "is_error": true,
+        "content": "[Request interrupted by user for tool use]"}]),
+    );
+    let ended = named(json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done"}));
+    let answered = json!({"type": "call_result", "id": 1, "result": null});
+    // What Claude Code writes as the stop is asked for, and, as the turn is interrupted, after.
+    let orderings = [
+        (vec![answered.clone(), failed.clone(), stopped.clone()], vec![ended.clone()]),
+        (vec![answered.clone(), stopped.clone()], vec![failed.clone(), ended.clone()]),
+    ];
+    for (on_stop, later) in orderings {
+        let started = vec![
+            begins(),
+            said(
+                "assistant",
+                None,
+                json!([{"type": "tool_use", "id": "toolu_a", "name": "Agent",
+                "input": {"description": "Count slowly", "prompt": "Count to sixty"}}]),
+            ),
+            json!({"type": "system", "subtype": "task_started", "task_id": "task-a", "tool_use_id": "toolu_a",
+                "description": "Count slowly", "prompt": "Count to sixty", "task_type": "local_agent"}),
+        ];
+        let lines = |lines: Vec<Value>| lines.into_iter().map(|line| line.to_string()).collect::<Vec<_>>();
+        let path = SocketPath::new();
+        start_daemon(&path, scripted(vec![vec![lines(started), lines(on_stop), lines(later)]], Arc::default()));
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+        let (text, send_id) = ("Count".to_owned(), SendId::new().unwrap());
+        let (steer, attachments, selection) = (None, Vec::new(), None);
+        client.send(ClientMessage::Send { thread: thread.id, text, send_id, selection, steer, attachments }).await;
+        client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
+
+        client.send(ClientMessage::StopSubagent { thread: thread.id, task: thread.tasks[0].id }).await;
+        let stopping = async {
+            loop {
+                match client.message().await {
+                    Some(DaemonMessage::Event { event, .. }) => {
+                        thread.apply(&event);
+                        if thread.tasks[0].ended.is_some() {
+                            return Ok(());
+                        }
+                    }
+                    Some(DaemonMessage::NotStopped { reason, .. }) => return Err(reason),
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        let stopped = tokio::time::timeout(Duration::from_secs(5), stopping).await.expect("the stop had no answer");
+        let turn = thread.running_turn.expect("the turn runs on");
+        client.send(ClientMessage::Interrupt { thread: thread.id, turn }).await;
+        client.settle(&mut thread).await;
+
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(ending(&thread.tasks[0]).0, TaskStatus::Cancelled);
+    }
+}

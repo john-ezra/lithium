@@ -269,6 +269,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Open { thread });
     round_trip(&ClientMessage::Interrupt { thread, turn: item });
     round_trip(&ClientMessage::Stop { thread });
+    round_trip(&ClientMessage::StopSubagent { thread, task: 2 });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Allow });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::Deny });
     round_trip(&ClientMessage::Answer { thread, item, answer: Answer::AllowForSession });
@@ -506,6 +507,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::Rewind { thread, message: item, files: false });
     round_trip(&ClientMessage::Rewind { thread, message: item, files: true });
     round_trip(&DaemonMessage::NotRewound { thread, message: item, reason: text.clone() });
+    round_trip(&DaemonMessage::NotStopped { thread, task: 2, reason: text.clone() });
     round_trip(&DaemonMessage::Deleted { thread, not_removed: None });
     round_trip(&DaemonMessage::Deleted { thread, not_removed: Some(text.clone()) });
     round_trip(&ClientMessage::Worktree { thread });

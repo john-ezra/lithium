@@ -215,6 +215,8 @@ impl Natives {
                             title: String::new(),
                             prompt: prompt.clone().unwrap_or_default(),
                             model: model.clone().filter(|model| !model.trim().is_empty()),
+                            // As T3 Code offers no stop for Codex's subagents.
+                            stops: None,
                         };
                         self.start(within, turn, conversation, started);
                     }
@@ -236,6 +238,7 @@ impl Natives {
                     title: agent_path.clone(),
                     prompt: String::new(),
                     model: model.clone().filter(|model| !model.trim().is_empty()),
+                    stops: None,
                 };
                 self.start(within, turn, agent_thread_id, started);
             }

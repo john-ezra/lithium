@@ -32,7 +32,7 @@ use crate::group::NO_PROJECT;
 use crate::interface::Interface;
 use crate::issues::{self, Issues};
 use crate::keys::{self, Command, Hint, Keys, Place, Pressed};
-use crate::keys_line::{KeysLine, Shown as KeysShown};
+use crate::keys_line::KeysLine;
 use crate::limits::{self, Form, Said};
 use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
 use crate::list::{Chosen, Here, List, branch_shown, organizing, standing_word, state_word};
@@ -46,6 +46,7 @@ use crate::rewind::{self, Rewind};
 use crate::schedules::{self, Schedules};
 use crate::search::{self, Search};
 use crate::terminal::{BarKeys, TerminalPage, Typed};
+use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
@@ -110,23 +111,19 @@ pub fn build(
     // The page's, which each view that shows over the page shares, the list's, and the details'.
     let (room, threads, beside) = (Room::new(width, height), Room::new(width, height), Room::new(0, height));
     // Each is cut to fit, so that the bar is a row.
-    let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
-    let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
-    let bar = View::new(app)
-        .row()
-        .justify(Justify::SpaceBetween)
-        .padding_x(1)
-        .bg(theme.highlight_bg)
-        .child(&title)
-        .child(&status);
+    let title = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+    let status = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+    let margins = |row: View| row.padding_edge(Edge::Left, LEFT).padding_edge(Edge::Right, RIGHT);
+    let bar = margins(View::new(app).row().justify(Justify::SpaceBetween)).child(&title).child(&status);
     // Quieter than the bar above it, but for a window near its limit. The model and the mode grow, so that the limits
     // stay at the row's end when nothing is before them.
     let settings = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None).grow(1.0);
     let limits = Text::new(app, "").wrap(WrapMode::None);
-    let session =
-        View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&settings).child(&limits).visible(false);
+    let session = margins(View::new(app).row().justify(Justify::SpaceBetween)).child(&settings).child(&limits);
+    session.visible(false);
     // Broken into the rows given it before it is shown.
-    let refusal = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
+    let refusal = Text::new(app, "").fg(theme.error).wrap(WrapMode::None);
+    let refusal_row = margins(View::new(app)).child(&refusal).visible(false);
     let message = Textarea::new(app)
         .bind("enter", EditorAction::Submit)
         .bind("shift+enter", EditorAction::Newline)
@@ -142,15 +139,19 @@ pub fn build(
         .child(&subagent_lead)
         .child(&Text::new(app, RUNS_ALONE).fg(theme.muted).wrap(WrapMode::None))
         .visible(false);
-    let message_box = View::new(app)
-        .border(BorderStyle::Rounded)
-        .border_color(theme.border)
-        .bottom_title_alignment(Alignment::Right)
-        .padding_x(1)
-        .child(&tray)
-        .child(&message)
-        .child(&subagent_bar);
-    let others = Text::new(app, "").fg(theme.warning).padding_x(2).wrap(WrapMode::None).visible(false);
+    // Raised from the page, with the line of the user's own words down its left side, and under it the page's keys.
+    let message_box =
+        theme::block(app, theme.accent, theme.input_bg).padding_y(1).child(&tray).child(&message).child(&subagent_bar);
+    // Its row begins and ends a column outside the page's words, for the space that leads the keys and the one that
+    // ends them.
+    let keys_named = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+    let keys_row = View::new(app).padding_edge(Edge::Left, LEFT - 1).padding_edge(Edge::Right, RIGHT - 1);
+    let composer = View::new(app)
+        .column()
+        .child(&View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&message_box))
+        .child(&keys_row.child(&keys_named));
+    let others = Text::new(app, "").fg(theme.warning).wrap(WrapMode::None);
+    let others_row = margins(View::new(app)).child(&others).visible(false);
     let clicks = Clicks::default();
     let choice = Choice::new(app, &room, &message);
     let find = FindLine::new(app, &room);
@@ -161,13 +162,13 @@ pub fn build(
         .grow(1.0)
         .child(&bar)
         .child(&session)
-        .child(&refusal)
+        .child(&refusal_row)
         .child(&body)
-        .child(&others)
+        .child(&others_row)
         .child(&choice.view)
         .child(&find.view)
         .child(&menu.view)
-        .child(&message_box);
+        .child(&composer);
     let now = Rc::new(now);
     let keys = Rc::new(RefCell::new(keys));
     let mut list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
@@ -192,7 +193,7 @@ pub fn build(
     let writer = WriterPage::new(app, &room, named(), &clicks);
     let machines_page = MachinesPage::new(app, &room, named(), &clicks);
     let page_keys = named();
-    page_keys.clicked_in(&message_box, KeysShown::LowerBorder);
+    page_keys.clicked_in(&keys_named);
     let details = Details::new(app, &beside);
     let main = View::new(app).column().grow(1.0);
     main.add(&page).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view).add(&actions.view);
@@ -271,13 +272,16 @@ pub fn build(
         details,
         detailed: Cell::new(false),
         now: Box::new(move || now()),
+        composer,
         message_box,
+        keys_named,
         subagent_bar,
         subagent_lead,
         message: message.clone(),
         attached: Vec::new(),
         tray,
         others,
+        others_row,
         choice,
         find,
         find_typed: 0,
@@ -293,6 +297,7 @@ pub fn build(
         columns: Columns::default(),
         interface,
         refusal,
+        refusal_row,
         visited: None,
         history: Vec::new(),
         history_at: 0,
@@ -959,8 +964,11 @@ struct Screen {
     detailed: Cell<bool>,
     /// The time, in seconds since the Unix epoch.
     now: Box<dyn Fn() -> u64>,
-    /// Whose lower border names the keys that work now, but for those that answer a request.
+    /// The message box and, under it, the row that names the keys that work now, but for those that answer a
+    /// request.
+    composer: View,
     message_box: View,
+    keys_named: Text,
     message: Textarea,
     /// The files attached to the message in the box shown, in the order attached.
     attached: Vec<Upload>,
@@ -970,8 +978,10 @@ struct Screen {
     /// on and where it stands, the lead, and that it runs on its own.
     subagent_bar: View,
     subagent_lead: Text,
-    /// Above the message box, while other threads ask the user's permission: how many, and the key to see them.
+    /// Above the message box, while other threads ask the user's permission: how many, and the key to see them, and
+    /// the row that holds it.
     others: Text,
+    others_row: View,
     /// Above the message box of a new thread, whether it is to start in a new worktree.
     choice: Choice,
     /// Above the message box of a thread, the line find is typed in, while it is open.
@@ -1002,6 +1012,7 @@ struct Screen {
     /// Under the bar, what the page says of the daemon: why the link to it is down, or that it does not yet follow
     /// the thread shown; and the page's notes of what is in its box.
     refusal: Text,
+    refusal_row: View,
     /// The last turn of the thread shown to end as the user had it on screen, once one has.
     visited: Option<ItemId>,
     /// The threads shown, in the order they were, which back and forward step through, as T3 Code's step through
@@ -1168,26 +1179,28 @@ fn ran(thread: &Thread) -> &'static str {
     }
 }
 
-/// The thread's `title`, the title of its `project`, its `branch`, and its `agent`, for a bar with `room` columns for
-/// them, as many as fit in that order of importance: the agent gives way first; then the project is cut, down to the
+/// The thread's `title`, and after it the title of its `project`, its `branch`, and its `agent`, each led by what
+/// parts it from the one before, for a bar with `room` columns for them, as many as fit in that order of importance: the agent gives way first; then the project is cut, down to the
 /// least of it, before the branch gives way, whole; then the project is cut again; and on a bar too narrow for the
 /// least of it, with the separator and some of the title beside it, the title is all there is, if there is room for
 /// the least of it.
-fn bar(app: &App, title: &str, project: &str, branch: &str, agent: &str, room: usize) -> String {
-    let whole = [title, project, branch, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
-    let whole = whole.join(" · ");
-    if columns(app, &whole) <= room {
-        return whole;
+fn bar(app: &App, title: &str, project: &str, branch: &str, agent: &str, room: usize) -> (String, String) {
+    let rest = [project, branch, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+    let after =
+        |title: &str, rest: String| if title.is_empty() || rest.is_empty() { rest } else { format!(" · {rest}") };
+    let rest = after(title, rest);
+    if columns(app, title) + columns(app, &rest) <= room {
+        return (title.to_owned(), rest);
     }
     let beside_branch = room.checked_sub(3 + columns(app, branch)).filter(|_| !branch.is_empty());
-    if let Some(shown) = beside_branch.and_then(|room| with_project(app, title, project, room)) {
-        return format!("{shown} · {branch}");
+    if let Some((title, project)) = beside_branch.and_then(|room| with_project(app, title, project, room)) {
+        return (title, format!(" · {project} · {branch}"));
     }
-    if let Some(shown) = with_project(app, title, project, room) {
-        return shown;
+    if let Some((title, project)) = with_project(app, title, project, room) {
+        return (title, format!(" · {project}"));
     }
     let whole = columns(app, title) <= room;
-    if whole || room >= TITLE_LEAST { cut_end(app, title, room) } else { String::new() }
+    (if whole || room >= TITLE_LEAST { cut_end(app, title, room) } else { String::new() }, String::new())
 }
 
 /// What the bar says of a pull request its thread shows: its number, how it stands, once it has been read, and that
@@ -1198,13 +1211,12 @@ fn pull_request_named(link: &PullRequestLink, theme: &Theme) -> String {
     format!("PR #{}{stands}{watched}", link.number)
 }
 
-/// `title` and `project` in `room` columns: whole if they fit, and else the project takes up to half, whole if it
+/// `title` and `project` for `room` columns, with what parts them between: whole if they fit, and else the project takes up to half, whole if it
 /// fits there and else cut, and the title the rest, cut too; or nothing if that leaves too little of the project to
 /// tell it by, or no room beside it for the separator and the least of the title.
-fn with_project(app: &App, title: &str, project: &str, room: usize) -> Option<String> {
-    let whole = format!("{title} · {project}");
-    if columns(app, &whole) <= room {
-        return Some(whole);
+fn with_project(app: &App, title: &str, project: &str, room: usize) -> Option<(String, String)> {
+    if columns(app, title) + 3 + columns(app, project) <= room {
+        return Some((title.to_owned(), project.to_owned()));
     }
     let length = columns(app, project);
     let kept = length.min(room / 2);
@@ -1212,7 +1224,7 @@ fn with_project(app: &App, title: &str, project: &str, room: usize) -> Option<St
         return None;
     }
     let project = cut_end(app, project, kept);
-    Some(format!("{} · {project}", cut_end(app, title, room.saturating_sub(3 + columns(app, &project)))))
+    Some((cut_end(app, title, room.saturating_sub(3 + columns(app, &project))), project))
 }
 
 /// The columns between what the session row says on its left and its right.
@@ -1464,6 +1476,9 @@ impl Screen {
             DaemonMessage::Gone { thread } => self.gone(app, At::new(machine, *thread)),
             DaemonMessage::NotRewound { thread, message, reason } => {
                 self.rewound(app, At::new(machine, *thread), *message, Some(reason));
+            }
+            DaemonMessage::NotStopped { thread, task, reason } => {
+                self.not_stopped(app, At::new(machine, *thread), *task, reason)
             }
             DaemonMessage::NotKept { thread, send_id, reason } => {
                 self.not_kept(app, At::new(machine, *thread), *send_id, reason);
@@ -2270,6 +2285,14 @@ impl Screen {
             }
             Shown::New(_) => (false, false),
         };
+        // In the color the list gives where the thread stands, and a link that is down in a warning's.
+        let status_color = match (&self.shown, self.disconnected.contains_key(&self.on)) {
+            (_, true) => self.theme.warning,
+            (Shown::Thread(conversation), false) if !self.rewinding_shown() => {
+                state_word(conversation.borrow().thread().state(), &self.theme).1
+            }
+            _ => self.theme.muted,
+        };
         let status = match self.disconnected.get(&self.on) {
             Some(disconnected) => down_word(disconnected).to_owned(),
             None if terminal => format!("{state} · terminal open"),
@@ -2280,20 +2303,20 @@ impl Screen {
             true => format!("on {} · {status}", one_line(app, self.machines.name(self.on))),
             false => status,
         };
-        // The bar's margins.
-        let status = cut_end(app, &status, width.saturating_sub(2));
+        let margins = usize::from(LEFT + RIGHT);
+        let status = cut_end(app, &status, width.saturating_sub(margins));
         let agent = self.offered(self.on).map_or(agent.as_str(), |offered| offered.name_of(&agent));
         let (title, agent) = (one_line(app, &title), one_line(app, agent));
         let title = if title.is_empty() { "new thread" } else { &title };
         // As T3 Code's header names a thread's project by its title, and its folder nowhere.
         let project = one_line(app, &project.unwrap_or_default());
         // The bar's margins, and a gap before the status.
-        let room = width.saturating_sub(4 + columns(app, &status));
-        let title = bar(app, title, &project, &branch, &agent, room);
+        let room = width.saturating_sub(margins + 2 + columns(app, &status));
+        let (title, rest) = bar(app, title, &project, &branch, &agent, room);
         // An empty title would still take a column of the bar, which the status may need.
-        self.title.visible(!title.is_empty());
-        self.title.set_text(title);
-        self.status.set_text(status);
+        self.title.visible(!title.is_empty() || !rest.is_empty());
+        self.title.set_text(vec![title.fg(self.theme.foreground).bold(), rest.into()]);
+        self.status.fg(status_color).set_text(status);
         self.detailed.set(self.say_details(app));
         let session = !self.detailed.get() && self.say_session(app, width);
         let about = self.about_daemon(app);
@@ -2405,8 +2428,9 @@ impl Screen {
             let room = width.saturating_sub(5 + columns(app, RUNS_ALONE));
             self.subagent_lead.set_text(cut_end(app, &lead, room));
         }
-        // The border's two corners, and a stretch of it on each side of the title.
-        self.message_box.bottom_title(self.named.row(app, hints, width.saturating_sub(4)));
+        // The row's margins, less the column its words begin with.
+        let named = self.named.row(app, hints, width.saturating_sub(margins - 2));
+        self.keys_named.set_text(self.named.lit(named, &self.theme));
         let others = self.list.asking_besides(self.shown_id());
         let threads_key = threads_key.map(|key| format!(" · {key}")).unwrap_or_default();
         let says = match others {
@@ -2416,7 +2440,7 @@ impl Screen {
                 vec![format!("{others} other threads are asking{threads_key}"), format!("{others} others are asking")]
             }
         };
-        let said = says.into_iter().find(|said| columns(app, said) <= width.saturating_sub(4));
+        let said = says.into_iter().find(|said| columns(app, said) <= width.saturating_sub(margins));
         let notice = said.is_some();
         self.others.set_text(said.unwrap_or_default());
         self.lay_out(app, about.as_deref(), notice, session);
@@ -2470,7 +2494,7 @@ impl Screen {
             Shown::New(_) => limits::Said { fuller: Vec::new(), kept: Vec::new() },
         };
         // The row's margins.
-        let (left, right) = session(app, &model, &mode, &said, width.saturating_sub(2));
+        let (left, right) = session(app, &model, &mode, &said, width.saturating_sub(usize::from(LEFT + RIGHT)));
         Some((left, right.map(|form| form.0.clone()).unwrap_or_default()))
     }
 
@@ -2597,14 +2621,13 @@ impl Screen {
     fn lay_out(&self, app: &App, about: Option<&str>, notice: bool, session: bool) {
         let (width, height) = self.room.size();
         // The refusal's margins.
-        let room = usize::from(width).saturating_sub(2);
+        let room = usize::from(width).saturating_sub(usize::from(LEFT + RIGHT));
         let refusal = about.map(|about| (about, wrapped(app, about, room)));
         let conversation = match &self.shown {
             Shown::Thread(conversation) => Some(conversation),
             Shown::New(_) => None,
         };
-        // The message box's border and the space on each side of what it holds.
-        let inside = width.saturating_sub(4);
+        let inside = width.saturating_sub(BLOCK_SIDES);
         // Cut to one line of the box, so that an empty box, which is measured by it, wants one.
         let words = conversation.is_some_and(|conversation| conversation.borrow().takes_words());
         let placeholder = if words { WORDS_PLACEHOLDER } else { PLACEHOLDER };
@@ -2634,12 +2657,13 @@ impl Screen {
         self.bar.height(given.bar).visible(given.bar > 0);
         self.session.height(given.session).visible(given.session > 0);
         let refusal = refusal.map(|(refusal, _)| wrapped_within(app, refusal, room, usize::from(given.refusal)));
-        self.refusal.set_text(refusal.unwrap_or_default().join("\n")).height(given.refusal).visible(given.refusal > 0);
+        self.refusal.set_text(refusal.unwrap_or_default().join("\n"));
+        self.refusal_row.height(given.refusal).visible(given.refusal > 0);
         self.body.height(given.conversation + given.gap + given.line + given.glance + given.keys);
         if let Some(conversation) = conversation {
             conversation.borrow_mut().fit(app, given);
         }
-        self.others.height(given.notice).visible(given.notice > 0);
+        self.others_row.height(given.notice).visible(given.notice > 0);
         self.choice.lay_out(app, if conversation.is_none() { given.choice } else { 0 });
         self.find.lay_out(app, if conversation.is_some() { given.choice } else { 0 });
         self.menu_rows.set(given.menu);
@@ -2651,7 +2675,8 @@ impl Screen {
         self.tray.set_text(cut_end(app, &labels.join(" "), usize::from(inside))).visible(tray > 0);
         self.message.height(given.message - tray).visible(!subagent);
         self.subagent_bar.visible(subagent);
-        self.message_box.height(given.message + 2).visible(given.message > 0);
+        self.message_box.height(given.message + 2);
+        self.composer.visible(given.message > 0);
         // A widget hidden loses the keyboard, which the message box has whenever the page has it but while the branch
         // of a worktree is typed, or find is open, or the page is a subagent's child, which takes no message.
         let naming = self.choice.has_keyboard();
@@ -3277,6 +3302,17 @@ impl Screen {
         true
     }
 
+    /// Says why the subagent of the task `task` of the thread `id` was not stopped, `reason`, as the daemon says: in
+    /// the agents' view, if it shows that thread's, and else on the thread's page.
+    fn not_stopped(&mut self, app: &App, id: ThreadAt, task: u32, reason: &str) {
+        if self.over == Some(Over::Agents) && self.shown_id() == Some(id) {
+            self.agents.not_stopped(task, reason);
+            self.draw_over(app);
+        } else {
+            self.tell(id, &agents::not_stopped(reason));
+        }
+    }
+
     /// Takes it that the thread `id` was rewound to before `message`, as the daemon says, or not, for `refused`: the
     /// prompt of a rewind asked here goes back to the thread's box below what it holds, as T3 Code puts it back, or
     /// the page says why not.
@@ -3359,6 +3395,17 @@ impl Screen {
             Some(agents::Chosen::Open(thread)) => self.open(app, thread),
             Some(agents::Chosen::Stop(thread)) if self.up(thread.machine) => {
                 (self.send)(thread.machine, ClientMessage::Stop { thread: thread.id });
+                self.draw_over(app);
+            }
+            Some(agents::Chosen::StopSubagent(task)) => {
+                let sent = self.shown_id().is_some_and(|thread| {
+                    self.up(thread.machine)
+                        && (self.send)(thread.machine, ClientMessage::StopSubagent { thread: thread.id, task })
+                });
+                if !sent {
+                    self.agents.not_stopped(task, "The daemon cannot be reached.");
+                }
+                self.draw_over(app);
             }
             Some(agents::Chosen::Back) => self.reveal(app),
             _ => self.draw_over(app),
@@ -3482,7 +3529,7 @@ impl Screen {
             let summary = self.list.summary(At::new(self.on, from.thread))?;
             let (title, runs_on) = (summary.title.clone(), summary.agent.clone());
             let thread = Some(At::new(self.on, from.thread));
-            Some(Agent { thread, task: None, state: "parent", stops: false, title, runs_on })
+            Some(Agent { thread, task: None, state: "parent", stops: false, subagent: false, title, runs_on })
         });
         let tasks = thread.tasks.iter().rev().map(|task| {
             let at = self.child_of(task);
@@ -3498,8 +3545,8 @@ impl Screen {
             if let Some(machine) = &task.machine {
                 runs_on = format!("{runs_on} · on {machine}");
             }
-            let stops = runs && !task.is_native();
-            Agent { thread: at, task: Some(task.id), state, stops, title: task.title.clone(), runs_on }
+            let (stops, subagent) = (runs, task.is_native());
+            Agent { thread: at, task: Some(task.id), state, stops, subagent, title: task.title.clone(), runs_on }
         });
         Some((thread.title().into_owned(), parent.into_iter().chain(tasks).collect()))
     }
@@ -5165,7 +5212,7 @@ mod tests {
     fn a_threads_draft_is_in_its_box_after_the_interface_quits_and_starts_again_until_it_is_sent() {
         let directory = TestDirectory::new("drafts");
         let open = || starting_with(80, 20, Start::Thread(Box::new(earlier())), Drafts::in_state(&directory.0));
-        let typed = |app: &TestApp| settled(app).lines().any(|line| line.contains("│ Half a thought"));
+        let typed = |app: &TestApp| boxed(&settled(app)).contains("Half a thought");
         let (first, _) = open();
         first.type_text("Half a thought");
         first.press("ctrl+c");
@@ -5297,12 +5344,12 @@ mod tests {
             held: false,
             unattended: false,
         });
-        for width in [6, 10, 30, 52, 80] {
+        for width in [10, 30, 52, 80] {
             let (app, _) = showing(width, 10, thread.clone());
             app.proxy().send(dropped()).unwrap();
             let frame = settled(&app);
 
-            let status = cut_end(&app, "reconnecting", usize::from(width) - 2);
+            let status = cut_end(&app, "reconnecting", usize::from(width - LEFT - RIGHT));
             let bar = frame.lines().next().unwrap().trim_end();
             let before = bar.strip_suffix(status.as_str()).unwrap_or_else(|| panic!("{width}: {bar:?}\n{frame}"));
             assert!(before.ends_with(' '), "{width}: the state was run into: {bar:?}");
@@ -5331,12 +5378,10 @@ mod tests {
 
         assert!(sent.borrow().is_empty(), "sent {:?} while the link was down", sent.borrow());
         assert!(rows(&frame)[0].ends_with("· test reconnecting"), "{frame}");
-        let said = [
-            "No link to the daemon: the daemon closed the connection. Reconnecting; until",
-            "then nothing is sent, and what you type stays in the box.",
-        ];
-        assert_eq!(rows(&frame)[2..4], said, "{frame}");
-        assert!(frame.contains("│ Are you there?"), "the message left the box:\n{frame}");
+        let said = "No link to the daemon: the daemon closed the connection. Reconnecting; until then nothing is sent, \
+                    and what you type stays in the box.";
+        assert_eq!(under_bar(&frame), said, "{frame}");
+        assert!(boxed(&frame).contains("Are you there?"), "the message left the box:\n{frame}");
         assert_eq!(rows(&list)[0], "reconnecting", "{list}");
     }
 
@@ -5521,9 +5566,9 @@ mod tests {
         let armed = settled(&app);
         app.press("ctrl+y");
 
-        assert!(caught_up.contains("┃ ? Which library?\n"), "{caught_up}");
-        assert!(armed.contains("┃ › In your own words · Neither"), "{armed}");
-        assert!(caught_up.contains("│ Neither"), "the words typed left the box:\n{caught_up}");
+        assert_eq!(panel(&caught_up)[0], "? Which library?", "{caught_up}");
+        assert_eq!(panel(&armed)[3], "› In your own words · Neither", "{armed}");
+        assert!(boxed(&caught_up).contains("Neither"), "the words typed left the box:\n{caught_up}");
         let open = ClientMessage::Open { thread: THREAD };
         assert_eq!(sent_at_once, [reply.clone(), ClientMessage::List, open.clone()]);
         assert_eq!(unnamed(&sent.borrow()), [reply.clone(), ClientMessage::List, open, reply]);
@@ -5550,7 +5595,7 @@ mod tests {
 
         assert!(!caught_up.contains("no longer has"), "the copy held was let go:\n{caught_up}");
         assert!(in_order(&caught_up, &["Answered: Which features?", "  Dark mode", "? 2 of 2 · Which library?"]));
-        assert!(armed.contains("┃ › date-fns · Small and modular"), "{armed}");
+        assert_eq!(panel(&armed)[1], "› date-fns · Small and modular", "{armed}");
         assert_eq!(sent_at_once, 2, "a key acted the moment the thread was caught up");
         let reply = ClientMessage::Reply { thread: THREAD, item: ItemId(3), question: 1, reply: Reply::Chose(vec![0]) };
         assert_eq!(sent.borrow().last(), Some(&reply));
@@ -5593,7 +5638,7 @@ mod tests {
 
         assert_eq!(sent_catching_up, [ClientMessage::List, ClientMessage::Open { thread: THREAD }]);
         assert_eq!(rows(&catching_up)[2], "Catching up with the daemon; nothing is sent until then.", "{catching_up}");
-        assert!(catching_up.contains("│ Too soon"), "{catching_up}");
+        assert!(boxed(&catching_up).contains("Too soon"), "{catching_up}");
         assert_eq!(sent_at_once, 2, "an answer key acted the moment the thread was caught up");
         let allow = ClientMessage::Answer { thread: THREAD, item: ItemId(4), answer: Answer::Allow };
         let send = message_into(THREAD, "Too soon", ItemId(2));
@@ -5629,11 +5674,8 @@ mod tests {
         let session = |row: &&str| row.trim().starts_with("limits:");
         let rows: Vec<&str> =
             frame.lines().skip(1).skip_while(session).take_while(|row| !row.trim().is_empty()).collect();
-        let rows: Vec<String> = rows
-            .iter()
-            .take_while(|row| !row.contains('┃') && !row.contains('╭'))
-            .map(|row| row.trim().to_owned())
-            .collect();
+        let rows: Vec<String> =
+            rows.iter().take_while(|row| !row.contains('┃')).map(|row| row.trim().to_owned()).collect();
         rows.join(" ").replace("/ ", "/")
     }
 
@@ -5685,7 +5727,7 @@ mod tests {
              in the box."
         );
         assert_eq!(under_bar(&let_go), said, "{let_go}");
-        assert!(!let_go.contains("│ Typed for the earlier thread"), "{let_go}");
+        assert!(!boxed(&let_go).contains("Typed for the earlier thread"), "{let_go}");
         assert!(!let_go.contains("Earlier answer") && !let_go.contains("Another store's"), "{let_go}");
         let open = ClientMessage::Open { thread: THREAD };
         assert_eq!(sent_then, [ClientMessage::List, open, start(Some("test"), PROJECT)]);
@@ -5702,7 +5744,7 @@ mod tests {
 
         assert_eq!(rows(&other)[0], "Another store's question · test idle", "{other}");
         assert!(other.contains("Its answer") && !other.contains("Earlier answer"), "{other}");
-        assert!(!other.contains("│ Typed for"), "what was typed for the thread let go went to another:\n{other}");
+        assert!(!boxed(&other).contains("Typed for"), "what was typed for the thread let go went to another:\n{other}");
         let (open, look) = (ClientMessage::Open { thread: THREAD }, ClientMessage::Look { thread: THREAD });
         assert_eq!(
             besides_visits(&sent.borrow()),
@@ -5790,8 +5832,8 @@ mod tests {
         let said = "Kept: what you had typed for the thread “Write the notes”, in ~/project, which the daemon no longer \
                     has (this daemon has no thread 4). ctrl+r puts it in the box.";
         assert_eq!(under_bar(&frame), said, "{frame}");
-        assert!(!frame.contains("│ Typed for the notes") && frame.contains("│ Typed here"), "{frame}");
-        assert!(in_order(&taken, &["│ Typed for the notes", "│ Typed here"]), "{taken}");
+        assert!(!boxed(&frame).contains("Typed for the notes") && boxed(&frame).contains("Typed here"), "{frame}");
+        assert!(in_order(&boxed(&taken), &["Typed for the notes", "Typed here"]), "{taken}");
         assert_eq!(sent.borrow().iter().filter(|sent| matches!(sent, ClientMessage::Send { .. })).count(), 0);
     }
 
@@ -5811,12 +5853,12 @@ mod tests {
         app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
         let caught_up = settled(&app);
 
-        assert!(!down.contains("Not taken") && down.contains("│ Typed after"), "{down}");
+        assert!(!down.contains("Not taken") && boxed(&down).contains("Typed after"), "{down}");
         assert_eq!(
             unnamed(&sent.borrow()),
             [ClientMessage::List, ClientMessage::Open { thread: THREAD }, message(THREAD, "Not taken")]
         );
-        assert!(!caught_up.contains("│ Not taken"), "{caught_up}");
+        assert!(!boxed(&caught_up).contains("Not taken"), "{caught_up}");
     }
 
     /// A message written to a connection that dropped before the daemon showed it took it is taken if the thread,
@@ -5862,7 +5904,7 @@ mod tests {
         assert_eq!(sent_after_anothers, [again(send_id)], "another's message of the same text passed for it");
         assert_eq!(sent_after_unnamed, [again(unnamed_id)], "an unnamed message of the same text passed for it");
         for frame in [&taken, &anothers, &unnamed_one] {
-            assert!(!frame.contains("│ Asked as it dropped"), "the message is back in the box:\n{frame}");
+            assert!(!boxed(frame).contains("Asked as it dropped"), "the message is back in the box:\n{frame}");
         }
     }
 
@@ -5884,7 +5926,7 @@ mod tests {
         app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
         let ended = settled(&app);
 
-        assert!(told.contains("│ Not kept"), "{told}");
+        assert!(boxed(&told).contains("Not kept"), "{told}");
         let said = "Not taken, as the daemon could not keep it: File too large (os error 27). It is in the box.";
         assert!(rows(&told).join(" ").contains(said), "{told}");
         assert_eq!(unnamed(&sent.borrow()[1..]), [ClientMessage::List, ClientMessage::Open { thread: THREAD }]);
@@ -5913,7 +5955,7 @@ mod tests {
         let sent = sent.borrow();
         assert_eq!(unnamed(&sent[1..2]), [message(ThreadId(7), "Hello")]);
         assert_eq!(sent[2..], [ClientMessage::List, ClientMessage::Open { thread: ThreadId(7) }, sent[1].clone()]);
-        assert!(!frame.contains("│ Hello"), "the first message is back in the box:\n{frame}");
+        assert!(!boxed(&frame).contains("Hello"), "the first message is back in the box:\n{frame}");
     }
 
     /// The daemon's whole thread, as a client that fell behind is sent it, settles what was handed to the daemon as
@@ -5950,7 +5992,7 @@ mod tests {
 
         assert_eq!(caught_up.matches("Asked before falling behind").count(), 1, "{caught_up}");
         assert!(caught_up.contains("Its answer"), "{caught_up}");
-        assert!(!ended.contains("│ Asked before"), "a message the snapshot settled was given back:\n{ended}");
+        assert!(!boxed(&ended).contains("Asked before"), "a message the snapshot settled was given back:\n{ended}");
     }
 
     /// A link that will not come back can never show whether the daemon took what it was last handed, so that goes
@@ -5965,7 +6007,7 @@ mod tests {
         app.proxy().send(Disconnected { reason, retrying: false }).unwrap();
         let frame = settled(&app);
 
-        assert!(frame.contains("│ Asked as it dropped"), "{frame}");
+        assert!(boxed(&frame).contains("Asked as it dropped"), "{frame}");
         assert!(rows(&frame).join(" ").contains("may or may not have it"), "{frame}");
     }
 
@@ -5994,7 +6036,7 @@ mod tests {
 
             assert!(under_bar(&elsewhere).contains(kept), "{next}:\n{elsewhere}");
             assert!(keys(&elsewhere).contains("ctrl+r kept"), "{next}:\n{elsewhere}");
-            assert!(taken.contains("│ Typed for the earlier thread"), "{next}:\n{taken}");
+            assert!(boxed(&taken).contains("Typed for the earlier thread"), "{next}:\n{taken}");
             assert!(!taken.contains("Kept:"), "{next}:\n{taken}");
             let said = "In the box: what you had typed for the thread “Earlier question”, in ~/project, which the \
                         daemon no longer has (this daemon has no thread 1).";
@@ -6030,7 +6072,7 @@ mod tests {
         let said = rows(&taken).join(" ");
         assert!(said.contains("In the box: what you had typed for the thread “Earlier question”"), "{taken}");
         assert!(said.contains("In the box: what you had typed for the thread “Write the notes”"), "{taken}");
-        assert!(in_order(&taken, &["│ Typed for the notes", "│ Typed for the earlier thread"]), "{taken}");
+        assert!(in_order(&boxed(&taken), &["Typed for the notes", "Typed for the earlier thread"]), "{taken}");
     }
 
     /// What was typed on a new thread's page, which no thread keeps, is kept by the screen once the user goes
@@ -6131,7 +6173,7 @@ mod tests {
 
         for frame in [&down, &back] {
             assert!(rows(frame)[0].ends_with("starting") || rows(frame)[0].ends_with("reconnecting"), "{frame}");
-            assert!(!frame.contains("│ Hello") && !frame.contains("Cannot start"), "{frame}");
+            assert!(!boxed(frame).contains("Hello") && !frame.contains("Cannot start"), "{frame}");
         }
         assert_eq!(rows(&back)[0], "new thread · test starting", "{back}");
         assert_eq!(rows(&started)[0], "Hello · test working", "{started}");
@@ -6180,8 +6222,7 @@ mod tests {
     /// The row directly above the message box, trimmed.
     fn above_box(frame: &str) -> &str {
         let rows: Vec<&str> = frame.lines().collect();
-        let top = rows.iter().rposition(|row| row.trim_start().starts_with('╭')).unwrap();
-        rows[top - 1].trim()
+        rows[box_top(frame).unwrap() - 1].trim()
     }
 
     /// Ctrl+t from a thread chooses, in the list, the first other thread that asks, and enter opens it once the
@@ -6314,9 +6355,9 @@ mod tests {
         assert!(!away.contains("Answered while away"), "{away}");
         assert_eq!(rows(&back)[0], "Earlier question · project · test working", "{back}");
         assert!(in_order(&back, &["Earlier answer", "While away", "Answered while away"]), "{back}");
-        assert!(back.contains("│ Half a thought") && !back.contains("For the notes"), "{back}");
+        assert!(boxed(&back).contains("Half a thought") && !back.contains("For the notes"), "{back}");
         assert_eq!(rows(&again)[0], "Write the notes · test asking", "{again}");
-        assert!(again.contains("│ For the notes") && !again.contains("Half a thought"), "{again}");
+        assert!(boxed(&again).contains("For the notes") && !again.contains("Half a thought"), "{again}");
     }
 
     /// While another thread asks the user's permission, the thread shown says so above its message box, with the key
@@ -6373,9 +6414,8 @@ mod tests {
 
     /// The row above the message box, which shows the worktree choice while it is made.
     fn choice(frame: &str) -> String {
-        let rows = rows(frame);
-        let above = rows.iter().position(|row| row.starts_with('╭')).unwrap_or_else(|| panic!("no box:\n{frame}"));
-        rows[above - 1].clone()
+        let top = box_top(frame).unwrap_or_else(|| panic!("no box:\n{frame}"));
+        frame.lines().nth(top - 1).unwrap().split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     /// A new thread shows before it starts, with its folder and agent, and starts with the first message sent to it,
@@ -6409,7 +6449,7 @@ mod tests {
         assert_eq!(rows(&new)[0], "new thread · test idle", "{new}");
         assert_eq!(sent_starting, [start(Some("test"), PROJECT)]);
         assert_eq!(rows(&started_asked)[0], "new thread · test starting", "{started_asked}");
-        assert!(!started_asked.contains("│ Hello"), "the first message stayed in the box:\n{started_asked}");
+        assert!(!boxed(&started_asked).contains("Hello"), "the first message stayed in the box:\n{started_asked}");
         assert_eq!(rows(&held)[0], "new thread · test starting", "the page was left as it started:\n{held}");
         assert_eq!(rows(&started_thread)[0], "Hello · test working", "{started_thread}");
         let send = |text: &str| message(ThreadId(7), text);
@@ -6455,7 +6495,7 @@ mod tests {
         app.press("enter");
 
         assert!(refused.contains("Cannot start the thread: this daemon has no agent nope"), "{refused}");
-        assert!(in_order(&refused, &["│ Hello", "│ And then"]), "the first message is lost:\n{refused}");
+        assert!(in_order(&boxed(&refused), &["Hello", "And then"]), "the first message is lost:\n{refused}");
         assert_eq!(rows(&refused)[0], "new thread · nope idle", "{refused}");
         assert_eq!(unnamed(&sent.borrow()), [start(Some("nope"), PROJECT), start(Some("nope"), PROJECT)]);
 
@@ -6471,7 +6511,7 @@ mod tests {
         let gone_shows = gone.contains("What should we work on?");
         assert!(gone_shows, "the list does not show once the start cannot be answered:\n{gone}");
         assert!(rows(&back).join(" ").contains("may or may not have it"), "{back}");
-        assert!(back.contains("│ Hello"), "the first message is lost:\n{back}");
+        assert!(boxed(&back).contains("Hello"), "the first message is lost:\n{back}");
     }
 
     /// Ctrl+g chooses to start the new thread in a new worktree of its folder's repository, on a branch whose name the
@@ -6498,7 +6538,7 @@ mod tests {
         assert_eq!(choice(&chosen), "in a new worktree on branch named by the daemon", "{chosen}");
         assert_eq!(keys(&chosen), "ctrl+t threads · tab message · ctrl+g no worktree · alt+k keys", "{chosen}");
         assert_eq!(choice(&named), "in a new worktree on branch feat/login", "{named}");
-        assert!(typing.contains("│ Hello"), "the message was not typed in its box:\n{typing}");
+        assert!(boxed(&typing).contains("Hello"), "the message was not typed in its box:\n{typing}");
         assert!(keys(&typing).starts_with("ctrl+t threads · enter send · tab branch · ctrl+g no worktree"), "{typing}");
         assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("feat/login"))]);
     }
@@ -6523,7 +6563,7 @@ mod tests {
 
         assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(None)]);
         assert!(!typing.contains("worktree on"), "{typing}");
-        assert!(typing.contains("│ Hello"), "{typing}");
+        assert!(boxed(&typing).contains("Hello"), "{typing}");
         assert_eq!(unnamed(&sent_without.borrow()), [start(Some("test"), PROJECT)]);
     }
 
@@ -6549,7 +6589,7 @@ mod tests {
             refused.contains("Cannot start the thread: the repository has a branch named main already"),
             "{refused}"
         );
-        assert!(refused.contains("│ Hello"), "{refused}");
+        assert!(boxed(&refused).contains("Hello"), "{refused}");
         assert!(!new.contains("worktree on"), "{new}");
         assert!(keys(&new).contains("ctrl+g worktree"), "{new}");
         assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("main"))]);
@@ -6641,11 +6681,11 @@ mod tests {
         app.type_text(" again");
         let gone = away_and_back(&app, Some(ThreadEvent::Steered { message: ItemId(3) }));
 
-        assert!(in_order(&back, &["Queued", "editing", "│ Queued, changed"]), "{back}");
-        assert!(saved.contains("│ draft") && !saved.contains("editing"), "{saved}");
+        assert!(in_order(&back, &["Queued", "editing"]) && boxed(&back).contains("Queued, changed"), "{back}");
+        assert!(boxed(&saved).contains("draft") && !saved.contains("editing"), "{saved}");
         let edited = ClientMessage::EditWaiting { thread: THREAD, item: ItemId(3), text: "Queued, changed".to_owned() };
         assert!(sent.borrow().contains(&edited), "the edit was not saved");
-        assert!(in_order(&gone, &["no longer waits", "│ Queued again", "│ draft"]), "{gone}");
+        assert!(gone.contains("no longer waits") && in_order(&boxed(&gone), &["Queued again", "draft"]), "{gone}");
         assert!(!gone.contains("editing"), "the edit outlived its message:\n{gone}");
     }
 
@@ -6724,9 +6764,12 @@ mod tests {
         app.press("ctrl+c");
 
         assert_eq!(rows(&back)[0], "Earlier question · project · test idle", "{back}");
-        assert!(!back.contains("│ x"), "a key typed in the list reached the message box:\n{back}");
+        assert!(!boxed(&back).contains("x"), "a key typed in the list reached the message box:\n{back}");
         assert_eq!(rows(&new)[0], "new thread · site · test idle", "{new}");
-        assert!(new.contains("│ Message the agent"), "the key that chose the new thread typed in its box:\n{new}");
+        assert!(
+            boxed(&new).contains("Message the agent"),
+            "the key that chose the new thread typed in its box:\n{new}"
+        );
         assert_eq!(unnamed(&sent.borrow()), [start(Some("test"), "/srv/site")]);
         assert!(app.is_quitting(), "ctrl+c in the list did not quit");
     }
@@ -6793,7 +6836,7 @@ mod tests {
                 let reason = ["Background command", "completed", "It printed done."];
                 assert!(in_order(&drawn, &reason), "the reason does not open the turn:\n{drawn}");
             }
-            assert!(in_order(&asking, &["? Bash ls", "ctrl+y allow", "ctrl+n deny", notice, "╭"]), "{asking}");
+            assert!(in_order(&asking, &["? Bash ls", "ctrl+y allow", "ctrl+n deny", notice, PLACEHOLDER]), "{asking}");
         }
     }
 
@@ -6844,7 +6887,7 @@ mod tests {
         app.press("ctrl+n");
 
         assert_eq!(frame.lines().count(), 6, "{frame}");
-        assert!(in_order(&frame, &["? Run cargo", "╭", "╰"]), "{frame}");
+        assert!(in_order(&frame, &["? Run cargo", PLACEHOLDER]), "{frame}");
         assert!(cut_in_panel(&frame), "the request's line is not cut to its rows:\n{frame}");
         assert!(!frame.contains("ctrl+y") && !frame.contains("ctrl+n"), "keys named that cannot act:\n{frame}");
         assert_eq!(sent_short, [], "a key acted that the screen had no room for");
@@ -6912,7 +6955,7 @@ mod tests {
     fn the_session_row_gives_way_by_reset_times_then_other_windows_then_the_model_then_the_mode() {
         let thread = in_session(claude_settings(), two_windows());
 
-        let shown = session_rows(&thread, &[100, 80, 60, 40, 20, 8]);
+        let shown = session_rows(&thread, &[104, 84, 64, 44, 24, 12]);
 
         let (app, _) = showing(100, 10, thread.clone());
         let bar = "Fix the flaky test in the socket module · feat/session-information · claude working";
@@ -6926,7 +6969,7 @@ mod tests {
             "7d 77%",
         ];
         assert_eq!(shown, expected);
-        let narrowest = session_rows(&thread, &[7]).remove(0);
+        let narrowest = session_rows(&thread, &[11]).remove(0);
         assert!(narrowest.starts_with('┃'), "a row with no room for the least of it: {narrowest:?}");
     }
 
@@ -7011,8 +7054,8 @@ mod tests {
                     longer has (this conversation was deleted). ctrl+r puts it in the box.";
         assert_eq!(under_bar(&gone), said, "{gone}");
         assert!(!gone.contains("Earlier answer"), "the deleted conversation still shows:\n{gone}");
-        assert!(!gone.contains("│ Typed for it"), "{gone}");
-        assert!(in_order(&taken, &["│ Sent and not shown", "│ Typed for it"]), "{taken}");
+        assert!(!boxed(&gone).contains("Typed for it"), "{gone}");
+        assert!(in_order(&boxed(&taken), &["Sent and not shown", "Typed for it"]), "{taken}");
         let send = message(THREAD, "Sent and not shown");
         assert_eq!(unnamed(&sent.borrow()), [send, start(Some("test"), PROJECT)]);
     }

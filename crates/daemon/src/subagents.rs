@@ -12,6 +12,10 @@
 //! it as it tells of a delegated task's. A subagent its agent stops telling of before it ends, as when the
 //! provider's program stops, ends failed, and so does one a daemon that stops leaves running, as every turn left
 //! running does.
+//!
+//! The user may stop a subagent that runs, as T3 Code's Stop subagent does, where its provider offers a way to, with
+//! [`Started::stops`]: [`Natives::stop`] asks the provider, and the subagent is stopped once the provider says it
+//! ended, which ends its task as any end does.
 
 use crate::agent::{Agent, Given, OpenItem, Start, Turn, TurnFailed, TurnFuture};
 use crate::daemon::Daemon;
@@ -21,6 +25,7 @@ use lithium_protocol::{ItemId, ItemKind, Options, Selection, SendId, Task, TaskS
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 /// Where what agents say of their subagents goes: to [`run`], or nowhere, as for a thread no daemon serves.
@@ -45,7 +50,41 @@ impl Natives {
             let _ = sender.send(said);
         }
     }
+
+    /// Stops the subagent that runs as the task `task` of the thread `parent`, as T3 Code's Stop subagent does: its
+    /// provider is asked to, and this returns once the provider says it ended, which ends the task, cancelled where it
+    /// stopped. A task that has ended is left as it is. The error says, for the user, why it was not stopped: the
+    /// session that runs it is no longer live, its provider offers no way to stop it, or the provider did not say it
+    /// ended within [`STOP_WITHIN`], as T3 Code waits for it.
+    pub(crate) async fn stop(&self, parent: ThreadId, task: u32) -> Result<(), String> {
+        let (said, stopped) = oneshot::channel();
+        let asked = self.0.as_ref().is_some_and(|sender| sender.send(Said::Stop { parent, task, said }).is_ok());
+        if !asked {
+            return Err(NOT_LIVE.to_owned());
+        }
+        match tokio::time::timeout(STOP_WITHIN, stopped).await {
+            Ok(Ok(stopped)) => stopped,
+            Ok(Err(_)) => Err(NOT_LIVE.to_owned()),
+            Err(_) => Err(NOT_CONFIRMED.to_owned()),
+        }
+    }
 }
+
+/// How long a stop waits for the subagent's provider to say it ended, as T3 Code waits.
+const STOP_WITHIN: Duration = Duration::from_secs(2);
+
+/// Why a subagent is not stopped whose session no longer runs, as T3 Code says it, though its task has yet to end.
+const NOT_LIVE: &str = "The session that ran this subagent is no longer running, so nothing can stop it now.";
+
+/// Why a subagent is not stopped whose provider offers no way to stop it.
+const CANNOT_STOP: &str = "This subagent's provider offers no way to stop it.";
+
+/// Why a subagent may not have stopped whose provider did not say it ended in time, as T3 Code says it.
+const NOT_CONFIRMED: &str = "The subagent's provider did not confirm it stopped.";
+
+/// Where an agent's provider is asked to stop a subagent it runs, named by the provider's own name for it, which goes
+/// to the session that runs it for as long as that session is live.
+pub type Stops = mpsc::UnboundedSender<String>;
 
 /// What an agent says of a subagent, which [`Subagent::key`] names.
 pub(crate) enum Said {
@@ -78,6 +117,13 @@ pub(crate) enum Said {
     Gone {
         key: u64,
     },
+    /// The user asks to stop the subagent that runs as the task `task` of the thread `parent`, as [`Natives::stop`]
+    /// says, which hears from `said` that it ended, or why it was not stopped.
+    Stop {
+        parent: ThreadId,
+        task: u32,
+        said: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 /// Where a subagent's task shows: in a thread, after the item named, or in the child of the subagent the key names,
@@ -99,6 +145,8 @@ pub struct Started {
     pub prompt: String,
     /// The model it was asked to run on, by the provider's id for it, or else the thread's.
     pub model: Option<String>,
+    /// Where its provider is asked to stop it, if the provider offers a way to.
+    pub stops: Option<Stops>,
 }
 
 /// How the agent of a thread tells the daemon of the subagents its provider runs, as a turn of the thread hands it.
@@ -298,8 +346,8 @@ fn ended(turn: &mut Turn, status: TaskStatus, result: String) -> Result<(), Turn
     Ok(())
 }
 
-/// A subagent as [`run`] follows it: the thread whose task it is, the task it runs as now, its child, and where what
-/// it does goes.
+/// A subagent as [`run`] follows it: the thread whose task it is, the task it runs as now, its child, where what it
+/// does goes, and how it is stopped.
 struct Running {
     parent: Arc<Thread>,
     task: u32,
@@ -308,6 +356,11 @@ struct Running {
     /// Whether the child's relay shows what the subagent does now, or is to once its child takes up the message it
     /// was sent: from the subagent's start, or its resumption, until its end.
     showing: bool,
+    /// The provider's own name for it.
+    native: String,
+    stops: Option<Stops>,
+    /// The stops the user asked for that wait for it to end.
+    stopping: Vec<oneshot::Sender<Result<(), String>>>,
 }
 
 impl Running {
@@ -322,6 +375,13 @@ impl Running {
             }
         }
         self.child.latest_item()
+    }
+
+    /// Tells each stop that waits for the subagent's end that it has ended.
+    fn stopped(&mut self) {
+        for said in self.stopping.drain(..) {
+            let _ = said.send(Ok(()));
+        }
     }
 }
 
@@ -367,7 +427,8 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
                 }
             }
             Said::Ended { key, status, result, unread } => {
-                if let Some(Running { parent, task, relaying, showing, .. }) = running.get_mut(&key) {
+                if let Some(subagent) = running.get_mut(&key) {
+                    let Running { parent, task, relaying, showing, .. } = subagent;
                     let kept = delegation::kept(daemon.store(), parent.id(), result.clone()).await;
                     match unread {
                         true => parent.end_unread(*task, status, kept),
@@ -375,13 +436,37 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
                     }
                     let _ = relaying.send(Relayed::End(status, result));
                     *showing = false;
+                    subagent.stopped();
                 }
             }
             // Its relay's turn, if one runs, fails as the relay closes.
             Said::Gone { key } => {
-                if let Some(Running { parent, task, .. }) = running.remove(&key) {
-                    parent.end_task(task, TaskStatus::Failed, delegation::inline(GONE_RESULT.to_owned()));
+                if let Some(mut subagent) = running.remove(&key) {
+                    let failed = delegation::inline(GONE_RESULT.to_owned());
+                    subagent.parent.end_task(subagent.task, TaskStatus::Failed, failed);
+                    subagent.stopped();
                 }
+            }
+            Said::Stop { parent, task, said } => {
+                let subagent =
+                    running.values_mut().find(|running| running.parent.id() == parent && running.task == task);
+                let ended =
+                    daemon.thread(parent).and_then(|parent| parent.task(task)).is_none_or(|task| task.ended.is_some());
+                let answer = match subagent {
+                    _ if ended => Ok(()),
+                    // No session this daemon runs tells of it.
+                    None => Err(NOT_LIVE),
+                    Some(Running { stops: None, .. }) => Err(CANNOT_STOP),
+                    Some(Running { stops: Some(stops), native, stopping, .. }) => match stops.send(native.clone()) {
+                        Ok(()) => {
+                            stopping.push(said);
+                            continue;
+                        }
+                        // Its session has ended, which the agent is about to say.
+                        Err(_) => Err(NOT_LIVE),
+                    },
+                };
+                let _ = said.send(answer.map_err(str::to_owned));
             }
         }
     }
@@ -390,7 +475,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
 /// Records the task of the subagent that `started` in `parent`, showing after the item `after`, and makes its child,
 /// waiting on its prompt; or ends the task failed, saying why, where the child cannot be made.
 async fn start(daemon: &Daemon, parent: Arc<Thread>, after: Option<ItemId>, started: Started) -> Option<Running> {
-    let Started { call, native, title, prompt, model } = started;
+    let Started { call, native, title, prompt, model, stops } = started;
     let (agent, _) = parent.runs_on();
     let held = parent.selection();
     // As T3 Code, the model asked for, or else the thread's, with the options chosen for it.
@@ -417,7 +502,7 @@ async fn start(daemon: &Daemon, parent: Arc<Thread>, after: Option<ItemId>, star
         after,
         ended: None,
         delivered: None,
-        native: Some(native),
+        native: Some(native.clone()),
         progress: None,
     });
     let task = match begun {
@@ -432,7 +517,10 @@ async fn start(daemon: &Daemon, parent: Arc<Thread>, after: Option<ItemId>, star
     let (relaying, relayed) = mpsc::unbounded_channel();
     let relay = Relay { relayed: Some(relayed) };
     match daemon.start_subagent(&parent, &task, prompt, relay).await {
-        Ok(child) => Some(Running { parent, task: task.id, child, relaying, showing: true }),
+        Ok(child) => {
+            let stopping = Vec::new();
+            Some(Running { parent, task: task.id, child, relaying, showing: true, native, stops, stopping })
+        }
         Err(why) => {
             eprintln!("lithiumd: the child thread of a subagent of thread {} was not started", parent.id().0);
             let why = format!("The subagent's child thread could not be started: {why}");

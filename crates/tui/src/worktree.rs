@@ -3,6 +3,7 @@
 
 use crate::fit::columns;
 use crate::frame::Room;
+use crate::theme::{LEFT, RIGHT};
 use lithium_protocol::NewWorktree;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -33,7 +34,13 @@ impl Choice {
             let message = message.clone();
             move |_, _| message.focus()
         });
-        let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden).child(&says).child(&branch);
+        let view = View::new(app)
+            .row()
+            .padding_edge(Edge::Left, LEFT)
+            .padding_edge(Edge::Right, RIGHT)
+            .overflow(Overflow::Hidden)
+            .child(&says)
+            .child(&branch);
         view.visible(false);
         Self { view, says, branch, on: false, room: room.clone() }
     }
@@ -76,7 +83,7 @@ impl Choice {
     /// Shows the row in `rows` rows, none hiding it, saying as much before the branch as leaves the branch its room.
     pub fn lay_out(&self, app: &App, rows: u16) {
         // The row's margins.
-        let room = usize::from(self.room.width()).saturating_sub(2);
+        let room = usize::from(self.room.width().saturating_sub(LEFT + RIGHT));
         let says = SAYS.into_iter().find(|says| columns(app, says) + BRANCH_LEAST <= room).unwrap_or_default();
         // Empty, it would still take a column.
         self.says.set_text(says).visible(!says.is_empty());

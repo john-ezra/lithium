@@ -7,7 +7,7 @@ use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::{KeysLine, Shown};
+use crate::keys_line::KeysLine;
 use crate::limits;
 use crate::window::Window;
 use lithium_protocol::{Account, AccountChange, SignIn};
@@ -130,7 +130,7 @@ impl Accounts {
         let view =
             View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&prompt).child(&keys);
         view.visible(false);
-        named.clicked_in(&keys, Shown::Text);
+        named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         let (accounts, cursor, asking) = (Vec::new(), Row::Account(0), None);
         Self {

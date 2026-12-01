@@ -25,7 +25,7 @@ use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_r
 use crate::frame::Room;
 use crate::group::{self, Group, Key};
 use crate::keys::{Command, Hint, Keys, Place, Pressed, entry_of};
-use crate::keys_line::{self, KeysLine, Shown};
+use crate::keys_line::{self, KeysLine};
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
 use crate::window::Window;
@@ -586,7 +586,7 @@ impl List {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let keys_margin = View::new(app).shrink(0.0).child(&keys);
         let named = KeysLine::new(&bindings, clicks);
-        named.clicked_in(&keys, Shown::Text);
+        named.clicked_in(&keys);
         let foot = View::new(app).column().shrink(0.0).child(&notice).child(&choices).child(&typing).child(&folders);
         let foot = foot.child(&keys_margin);
         // As wide as its room, which the screen gives it.
@@ -650,7 +650,7 @@ impl List {
         self.column = column;
         let (theme, margin, left) = (&self.theme, u16::from(column), self.margin());
         self.view.bg(if column { theme.surface } else { theme.background }).padding_y(margin);
-        self.bar.bg(if column { theme.surface } else { theme.highlight_bg }).padding_edge(Edge::Bottom, margin);
+        self.bar.bg(if column { theme.surface } else { theme.background }).padding_edge(Edge::Bottom, margin);
         self.bar.padding_edge(Edge::Left, left);
         self.notice.padding_edge(Edge::Left, left);
         self.typing.padding_edge(Edge::Left, left);
@@ -1895,12 +1895,9 @@ impl List {
         self.draw_folders(app);
         let theme = &self.theme;
         let (inside, across, narrow) = (self.inside(), self.across(), self.narrow());
-        // The bar's colors, or in the column the heading's, which says by its color that the keyboard is here.
-        let (heading, link, asks, between) = match (self.column, self.keyboard) {
-            (false, _) => (theme.highlight_fg, theme.highlight_fg, theme.highlight_fg, theme.highlight_fg),
-            (true, true) => (theme.accent, theme.error, theme.warning, theme.muted),
-            (true, false) => (theme.foreground, theme.error, theme.warning, theme.muted),
-        };
+        // The heading says by its color, in the column, that the keyboard is here.
+        let heading = if self.column && self.keyboard { theme.accent } else { theme.foreground };
+        let (link, asks, between) = (theme.error, theme.warning, theme.muted);
         let asking = self.asking_besides(None);
         // Another machine's word for its link after the machine's name, so that each says whose link is down.
         let mut down: Vec<(Machine, &str)> = self.down.iter().map(|(machine, down)| (*machine, *down)).collect();
@@ -2004,8 +2001,9 @@ impl List {
             self.window.row(&view, row.spot());
             let chosen = self.keyboard && Some(row.spot()) == self.cursor;
             let is_open = Some(row.spot()) == open;
-            if chosen {
-                view.bg(if self.column { theme.selection_bg } else { theme.surface });
+            // The row chosen is tinted, and the open thread's raised, so that each is seen to be at a glance.
+            if chosen || is_open {
+                view.bg(if chosen { theme.highlight_bg } else { theme.input_bg });
             }
             // The marks keep their columns, however narrow the row, so that the open thread's row and the row chosen
             // are seen to be.
