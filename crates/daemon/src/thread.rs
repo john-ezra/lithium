@@ -1286,6 +1286,10 @@ impl Record {
         let untouched = state.turn.as_ref().is_some_and(|turn| turn.pending.is_some() && turn.interrupt.is_some());
         if untouched {
             state.turn = None;
+            // The turn ends with no event of its own that would say its start is over.
+            if state.thread.starting.is_some() {
+                Self::tell_locked(&mut state, ThreadEvent::Starting { starting: None });
+            }
         }
         untouched
     }
@@ -1657,6 +1661,17 @@ impl Record {
         let mut state = self.lock();
         if state.thread.context != Some(context) {
             Self::tell_locked(&mut state, ThreadEvent::ContextChanged { context });
+        }
+    }
+
+    /// Tells the thread's clients that the agent's provider is starting the running turn as `starting` says, or, with
+    /// none, has started it, if it said otherwise before. It is not recorded in the thread's file, as a provider starts
+    /// only while the daemon runs.
+    pub(crate) fn show_starting(&self, starting: Option<&str>) {
+        let mut state = self.lock();
+        if state.thread.starting.as_deref() != starting {
+            let starting = starting.map(str::to_owned);
+            Self::tell_locked(&mut state, ThreadEvent::Starting { starting });
         }
     }
 

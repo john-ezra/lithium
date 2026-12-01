@@ -93,6 +93,7 @@ pub(crate) fn earlier() -> Thread {
         turn_ends: Default::default(),
         issues: Vec::new(),
         context: None,
+        starting: None,
         renamed: None,
         titled: None,
         titling: false,

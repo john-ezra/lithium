@@ -6,13 +6,17 @@
 // on "ask and withdraw" it asks and then aborts the request, as when the turn is interrupted. As the SDK does, it
 // reads the prompt apart from the query, so a query that ends leaves the prompt being read. It lists MODELS, which
 // hold more than the daemon asks for, as the SDK's do, and takes a model as the SDK does, but for one in the option
-// `refuses`, which it refuses as the SDK rejects what claude refuses, in words that name the account.
+// `refuses`, which it refuses as the SDK rejects what claude refuses, in words that name the account. It starts before
+// it yields anything, as claude does, at once or, with the option `startsAfter`, that many milliseconds later, as a
+// claude held at its start would, and its initialization result names the account, as the SDK's does.
 export function query({ prompt, options }) {
+  const started = new Promise((resolve) => setTimeout(resolve, options.startsAfter ?? 0));
   const messages = prompt[Symbol.asyncIterator]();
   let interrupt;
   const interrupted = () => new Promise((resolve) => (interrupt = resolve));
   let stopping = interrupted();
   const conversation = (async function* () {
+    await started;
     yield { type: "stand_in_options", options };
     let next = messages.next();
     for (;;) {
@@ -42,6 +46,8 @@ export function query({ prompt, options }) {
         setImmediate(() => {
           throw new Error(`the stand-in SDK could not handle ${JSON.stringify(message)}`);
         });
+        // Thrown before the query reads on, which may end it.
+        await new Promise((resolve) => setImmediate(resolve));
       }
       yield { type: "stand_in_echo", message };
     }
@@ -50,6 +56,10 @@ export function query({ prompt, options }) {
   conversation.interrupt = async () => {
     if (options.refusesInterrupts) throw new Error("the stand-in SDK has no query to interrupt");
     interrupt();
+  };
+  conversation.initializationResult = async () => {
+    await started;
+    return { models: MODELS, account: ACCOUNT };
   };
   conversation.supportedModels = async () => MODELS;
   conversation.setModel = async (model) => {

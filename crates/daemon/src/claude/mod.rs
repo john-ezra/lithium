@@ -35,8 +35,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use translate::{Answered, Between, Key, NamelessFailure, Step, Taking, Translator};
 
 /// What Claude is told when the user denies it permission.
@@ -86,6 +88,19 @@ const FLAGS_REFUSED: &str = "Claude Code would not change to the reasoning or th
 /// Why a turn fails that would end what Claude runs in the background, by replacing its program to change its mode.
 const BACKGROUND_BLOCKS: &str = "Claude is still running background agents or commands, and this change of mode would \
                                  end them. Wait for them to finish, then send the message again.";
+
+/// How long Claude Code has to start, from when its adapter is started until the adapter says the SDK has seen it
+/// start, as T3 Code bounds the SDK's `initializationResult()`, which the SDK leaves unbounded: as long as Claude Code
+/// can take on a heavily loaded machine, and short of for ever, as when a prompt only its own machine shows holds it.
+const STARTS_WITHIN: Duration = Duration::from_secs(5 * 60);
+
+/// What a thread says while Claude Code starts, and while its first request has had no answer, in T3 Code's words.
+const LAUNCHING: &str = "Starting Claude";
+const CONNECTING: &str = "Connecting to Claude";
+
+/// Why a turn fails whose Claude Code did not start within [`STARTS_WITHIN`], twice, in T3 Code's words.
+const NOT_STARTED: &str =
+    "Claude timed out while starting up. Retry the turn; if it keeps failing, check Claude and the server logs.";
 
 /// What a thread says, once, where Claude Code was asked to bypass permissions and answered with another mode.
 const NOT_BYPASSING: &str =
@@ -216,6 +231,8 @@ pub struct Claude {
     bridge: Option<Bridge>,
     /// How the account's `claude` is started.
     launching: Launching,
+    /// How long Claude Code has to start, as [`STARTS_WITHIN`] says.
+    starts_within: Duration,
 }
 
 /// Which `claude` the SDK drives.
@@ -245,6 +262,7 @@ impl Claude {
             groups: Groups::default(),
             bridge: None,
             launching: Launching::default(),
+            starts_within: STARTS_WITHIN,
         }
     }
 
@@ -287,6 +305,7 @@ impl Claude {
             groups,
             bridge: None,
             launching: Launching::default(),
+            starts_within: STARTS_WITHIN,
         }
     }
 
@@ -296,6 +315,11 @@ impl Claude {
     /// one [`Self::new`] makes has no process of its own.
     pub fn offering(self, bridge: Bridge) -> Self {
         Self { bridge: Some(bridge), ..self }
+    }
+
+    /// This Claude, giving Claude Code `within` to start, in place of [`STARTS_WITHIN`].
+    pub fn starts_within(self, within: Duration) -> Self {
+        Self { starts_within: within, ..self }
     }
 
     /// This Claude, for an account whose `claude` is started as `launching` says at the time, with the account's
@@ -472,6 +496,54 @@ struct Kept {
     usage: usage::Usage,
     /// Claude Code's ids for the subagents the daemon asks the session to stop, which go to the adapter as it is read.
     stopping: mpsc::UnboundedReceiver<String>,
+    /// How far Claude Code has come in starting, as what the adapter has written that the daemon has read tells.
+    starting: Starting,
+}
+
+/// How far the Claude Code an adapter drives has come in starting, as T3 Code follows the start of Claude's: from
+/// when the adapter is started until the SDK says Claude Code has started, and from Claude Code's first request to
+/// Claude until anything comes of it. Only a new process's first request is part of its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Starting {
+    /// The adapter has written nothing since it was started then: it writes first that the SDK says Claude Code has
+    /// started.
+    Launching { since: Instant },
+    /// Claude Code has started, and has yet to send its first request.
+    Started,
+    /// Claude Code has sent its first request, and has written nothing since.
+    Connecting,
+    /// Claude Code's start is over.
+    Over,
+}
+
+impl Starting {
+    /// How far Claude Code has come once its adapter has written `line`. Whatever the adapter writes says that Claude
+    /// Code has started, which the adapter says first, but for a failure of its own, after which it ends.
+    fn after(self, line: &str) -> Self {
+        match (self, translate::requests(line)) {
+            (Self::Launching { .. } | Self::Started, true) => Self::Connecting,
+            (Self::Launching { .. }, false) => Self::Started,
+            (Self::Connecting, false) => Self::Over,
+            (starting, _) => starting,
+        }
+    }
+
+    /// What a thread says of it while there is something to say, in T3 Code's words.
+    fn words(self) -> Option<&'static str> {
+        match self {
+            Self::Launching { .. } => Some(LAUNCHING),
+            Self::Connecting => Some(CONNECTING),
+            Self::Started | Self::Over => None,
+        }
+    }
+
+    /// Returns once Claude Code has had `within` to start and has not, or, once it has started, never.
+    async fn overdue(self, within: Duration) {
+        match self {
+            Self::Launching { since } => tokio::time::sleep_until(since + within).await,
+            _ => std::future::pending().await,
+        }
+    }
 }
 
 impl Kept {
@@ -492,14 +564,16 @@ impl Kept {
             natives,
             usage: usage::Usage::new(account),
             stopping,
+            starting: Starting::Launching { since: Instant::now() },
         }
     }
 
-    /// Hears `line`, which the adapter wrote, for what it says of Claude's subagents and the account's limits, which
-    /// may come at any time.
+    /// Hears `line`, which the adapter wrote, for what it says of Claude's subagents, the account's limits, and Claude
+    /// Code's start, which may come at any time.
     fn heard(&mut self, line: &str) {
         self.natives.hear(line);
         self.usage.hear(line);
+        self.starting = self.starting.after(line);
     }
 
     /// Asks Claude Code for the limits on the account, as [`usage`] says, if the adapter runs a thread's session.
@@ -655,14 +729,22 @@ impl Kept {
 
     /// The next line: one held, or else the adapter's next, having passed on meanwhile what the user does: an
     /// interrupt, the user's answers to what Claude has asked in the turn `reading` reads, by the item that asks
-    /// each, and a stop of a subagent; or else a message the user sends into the turn.
-    async fn line(&mut self, turn: &mut Turn, reading: &mut Reading) -> Next {
+    /// each, and a stop of a subagent; or else a message the user sends into the turn, or word that Claude Code has
+    /// had `within` to start and has not. The turn shows how far Claude Code has come in starting meanwhile, and
+    /// shows it again, as the line changes it, before anything of the line is reported.
+    async fn line(&mut self, turn: &mut Turn, reading: &mut Reading, within: Duration) -> Next {
+        turn.starting(self.starting.words());
         if let Some(line) = self.held.pop_front() {
             return Next::Line(line);
         }
+        let overdue = self.starting.overdue(within);
+        tokio::pin!(overdue);
         loop {
             let line = tokio::select! {
+                // What the adapter has written is read first, however late, as it may say Claude Code has started.
+                biased;
                 line = self.adapter.line() => line,
+                () = &mut overdue => return Next::NotStarted,
                 Some(task) = self.stopping.recv() => {
                     self.stop_task(task);
                     continue;
@@ -704,6 +786,7 @@ impl Kept {
             return match line {
                 Ok(Some(line)) => {
                     self.heard(&line);
+                    turn.starting(self.starting.words());
                     Next::Line(line)
                 }
                 Ok(None) | Err(_) => Next::Ended,
@@ -740,6 +823,8 @@ enum Next {
     Interrupted,
     /// The user sends the waiting message of this id into the turn.
     Steer(ItemId),
+    /// Claude Code did not start in time.
+    NotStarted,
 }
 
 /// Where a line leaves the turn that read it.
@@ -944,8 +1029,13 @@ impl ClaudeAgent {
         // whose it is.
         let (mut taking, mut begun) = (answering.clone(), None::<Vec<String>>);
         loop {
-            let (lines, ended) = match kept.line(turn, &mut reading).await {
+            let (lines, ended) = match kept.line(turn, &mut reading, self.claude.starts_within).await {
                 Next::Interrupted => return self.ended(kept, reading, turn, Ok(())),
+                Next::NotStarted => {
+                    eprintln!("lithiumd: let go of Claude's adapter, whose Claude Code did not start in time");
+                    say_unread(turn, &reading);
+                    return Err(Unfinished::NotStarted);
+                }
                 Next::Steer(message) => {
                     self.steer(&mut kept, &mut reading, turn, message).await;
                     continue;
@@ -1228,6 +1318,8 @@ enum Unfinished {
     /// Its adapter stopped first: why, as the adapter says, and what Claude Code said of a failure of its own, in a
     /// result that names no message, before the adapter stopped.
     Stopped { why: TurnFailed, nameless: Option<NamelessFailure> },
+    /// Claude Code did not start within the time it has, and its adapter has been let go.
+    NotStarted,
 }
 
 /// How a turn fails when the adapter that had been handed its message stopped before Claude took it up.
@@ -1247,6 +1339,7 @@ impl Unfinished {
     fn reason(self) -> TurnFailed {
         match self {
             Self::Failed(why) | Self::Stopped { why, nameless: None } => why,
+            Self::NotStarted => TurnFailed(NOT_STARTED.to_owned()),
             Self::Stopped { nameless: Some(NamelessFailure { reason, refused: true }), .. } => {
                 TurnFailed(format!("{REFUSED}\n\n{reason}"))
             }
@@ -1258,6 +1351,7 @@ impl Unfinished {
     fn why(self) -> TurnFailed {
         match self {
             Self::Failed(why) | Self::Stopped { why, .. } => why,
+            Self::NotStarted => TurnFailed(NOT_STARTED.to_owned()),
         }
     }
 }
@@ -1284,6 +1378,7 @@ impl Agent for ClaudeAgent {
                 return self.follow(kept, turn, None).await.map_err(Unfinished::why);
             };
             let uuid = message_uuid(turn.thread(), turn.opening());
+            let sent = self.sent;
             let kept = match self.handed.take() {
                 // Claude began a turn of its own before taking the message up, and has the message still, unless its
                 // adapter has stopped since.
@@ -1293,7 +1388,18 @@ impl Agent for ClaudeAgent {
                 },
                 _ => self.deliver(turn, prompt, &uuid).await?,
             };
-            self.follow(kept, turn, Some(uuid)).await.map_err(Unfinished::reason)
+            match self.follow(kept, turn, Some(uuid.clone())).await {
+                // As T3 Code opens Claude once more when it does not start, resuming the same session, if there is
+                // one, so that nothing of the conversation is lost. Claude Code that never started never read the
+                // message, which a new adapter is handed once more.
+                Err(Unfinished::NotStarted) => {
+                    self.sent = sent;
+                    let kept = self.deliver(turn, prompt, &uuid).await?;
+                    self.follow(kept, turn, Some(uuid)).await
+                }
+                followed => followed,
+            }
+            .map_err(Unfinished::reason)
         })
     }
 

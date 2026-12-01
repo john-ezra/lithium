@@ -2689,6 +2689,75 @@ fn a_message_handed_to_claude_as_the_daemon_stopped_is_never_sent_again_and_its_
     assert_eq!(launches, [vec![options(Some("s")), user("Third")]], "the message handed over was sent again");
 }
 
+/// Claude Code held at its start, as by a prompt only its own machine shows, would leave the turn waiting for ever.
+/// As T3 Code does, the daemon gives up on it once it has had its time, and fails the turn, letting its adapter go,
+/// after any more tries in the same session, none of which loses the conversation; the next message starts another
+/// adapter, which resumes the session too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_that_never_starts_fails_the_turn_in_the_same_session_and_the_next_message_starts_another() {
+    let (given, let_go) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0)));
+    let launch = {
+        let (given, let_go) = (given.clone(), let_go.clone());
+        move || {
+            let (daemon_input, input) = tokio::io::duplex(1 << 16);
+            let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
+            let (given, let_go) = (given.clone(), let_go.clone());
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(input).lines();
+                let (options, message) = (next(&mut lines).await, next(&mut lines).await);
+                let uuid = message["uuid"].as_str().unwrap().to_owned();
+                let text = message["message"]["content"].as_str().unwrap().to_owned();
+                given.lock().unwrap().push(without_ids(&[unguided(options), message]));
+                match text.as_str() {
+                    // It answers, having stopped reading, and exits between turns.
+                    "First" => {
+                        drop(lines);
+                        write(&mut output, &reply("One"), &uuid).await;
+                    }
+                    // Its Claude Code never starts, and it is let go once its input closes.
+                    "Second" => {
+                        while sent(&mut lines).await.is_some() {}
+                        *let_go.lock().unwrap() += 1;
+                    }
+                    _ => {
+                        write(&mut output, &[json!({"type": "initialized"}).to_string()], &uuid).await;
+                        write(&mut output, &reply("Four"), &uuid).await;
+                        std::future::pending::<()>().await;
+                    }
+                }
+            });
+            Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
+        }
+    };
+    let path = SocketPath::new();
+    start_daemon(&path, Claude::new(launch, Some(PROGRAM.to_owned())).starts_within(Duration::from_secs(2)));
+
+    let prompts = ["First", "Second", "Third"].map(str::to_owned);
+    let conversing = converse(&path.0, &prompts);
+    let (thread, _) = tokio::time::timeout(Duration::from_secs(30), conversing).await.expect("a turn never ended");
+
+    let mut conversation = conversation(&thread);
+    let failed = conversation.remove(3);
+    assert_eq!(failed.0, Failure, "{failed:?}");
+    assert_eq!(
+        conversation,
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "One", false),
+            (UserMessage, "Second", false),
+            (UserMessage, "Third", false),
+            (AssistantText, "Four", false),
+        ]
+    );
+    let given = given.lock().unwrap().clone();
+    let (first, rest) = given.split_first().unwrap();
+    let (last, tries) = rest.split_last().unwrap();
+    assert_eq!((first, last), (&vec![options(None), user("First")], &vec![options(Some("s")), user("Third")]));
+    let resumed = vec![options(Some("s")), user("Second")];
+    assert!(!tries.is_empty() && tries.iter().all(|tried| *tried == resumed), "a try lost the session: {tries:?}");
+    assert_eq!(*let_go.lock().unwrap(), tries.len(), "an adapter whose Claude Code never started was not let go");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_adapter_that_cannot_start_fails_each_turn_and_the_thread_still_takes_messages() {
     let path = SocketPath::new();
