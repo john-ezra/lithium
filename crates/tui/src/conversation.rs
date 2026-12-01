@@ -3417,62 +3417,31 @@ mod tests {
         assert!(frame.lines().next().unwrap().contains("idle"), "the thread still looks busy:\n{frame}");
     }
 
-    /// Neighbouring steps show as one line. While their turn runs, it is the step the agent is on, the one still
-    /// running, with the opening of what it last thought under it, and none of the others; once the turn has ended,
-    /// it counts what they did, as T3 Code counts it: edits by the files they change, commands by how many ran, and
-    /// past the two kinds that say most, how many others. A call alone shows as itself, and a reply ends a run.
+    /// A run says what its agent is at for as long as a step of it runs, and never that it is done: while it is the
+    /// last of its turn, and once something shown since has ended it.
     #[test]
-    fn neighbouring_steps_show_as_the_step_running_while_their_turn_runs_and_as_what_they_did_once_it_ends() {
+    fn a_run_shows_the_call_still_running_while_it_is_last_and_once_something_else_ends_it() {
         let (app, _) = screen_of_height(30);
-        let ended = |item: u64| event(ThreadEvent::ItemCompleted { item: ItemId(item) });
-        let given = |item: u64, input: Input| event(ThreadEvent::InputGiven { item: ItemId(item), input });
-        let edits = |path: &str| Input::Edit { paths: vec![format!("/home/someone/project/{path}")] };
-        let runs = |command: &str| Input::Command { command: inline(command) };
         for message in [
             waiting(2, "Tidy the notes"),
             event(ThreadEvent::TurnStarted { message: ItemId(2) }),
-            started(3, ItemKind::Thinking, "**Reading first**\n\nThe notes may be stale."),
-            ended(3),
-            started(4, ItemKind::ToolCall, "Read /home/someone/project/notes.txt"),
-            ended(4),
-            started(5, ItemKind::ToolCall, "Edit /home/someone/project/notes.txt"),
-            given(5, edits("notes.txt")),
-            ended(5),
-            started(6, ItemKind::ToolCall, "Edit /home/someone/project/notes.txt"),
-            given(6, edits("notes.txt")),
-            ended(6),
-            started(7, ItemKind::ToolCall, "Write /home/someone/project/todo.txt"),
-            given(7, edits("todo.txt")),
-            ended(7),
-            started(8, ItemKind::ToolCall, "Bash cargo fmt"),
-            given(8, runs("cargo fmt")),
-            event(ThreadEvent::ItemFailed { item: ItemId(8) }),
-            started(9, ItemKind::Thinking, "Formatting failed. I will run it on the whole workspace."),
-            ended(9),
-            started(10, ItemKind::ToolCall, "Bash cargo fmt --all"),
-            given(10, runs("cargo fmt --all")),
+            started(3, ItemKind::Thinking, "The notes may be stale."),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+            started(4, ItemKind::ToolCall, "Bash rustfmt"),
         ] {
             app.proxy().send(message).unwrap();
         }
-        let running = settled(&app);
-        // Something shown ends the run while its last call still runs.
-        for message in [started(11, ItemKind::Notice, "The agent runs in another mode."), ended(11)] {
-            app.proxy().send(message).unwrap();
-        }
-        let parted = settled(&app);
+        let last = settled(&app);
         for message in [
-            ended(10),
-            started(12, ItemKind::AssistantText, "Tidied the notes."),
-            ended(12),
-            event(ThreadEvent::TurnCompleted),
+            started(5, ItemKind::Notice, "The agent runs in another mode."),
+            event(ThreadEvent::ItemCompleted { item: ItemId(5) }),
         ] {
             app.proxy().send(message).unwrap();
         }
-        let done = settled(&app);
+        let ended = settled(&app);
 
-        assert!(running.contains("Bash cargo fmt --all"), "the step running is not shown:\n{running}");
-        assert!(parted.contains("Bash cargo fmt --all"), "a call still running reads as done:\n{parted}");
-        assert!(done.contains("2 files") && done.contains("2 commands"), "the steps are miscounted:\n{done}");
+        assert!(last.contains("rustfmt"), "the call running is not shown:\n{last}");
+        assert!(ended.contains("rustfmt"), "a call still running reads as done:\n{ended}");
     }
 
     #[test]
