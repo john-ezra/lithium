@@ -12,11 +12,12 @@
 //! The service runs the program by the path it was reached by, links and all, so that one reached through a link
 //! that an upgrade moves, as mise's own for a version, runs the new version once the service restarts.
 //!
-//! The daemon ends every process in its threads' terminals as it stops, and one of them may be the command that
-//! stops it. So each command does whatever it changes on disk first, and ends with the one request to the service
-//! manager that stops the daemon, which the manager carries out whether or not the command that asked lives to hear
-//! the answer; or, where that takes two requests, as launchd's taking an agent again does, makes them from a session
-//! of their own, which the daemon's stopping does not reach.
+//! The daemon ends every process in its threads' terminals as it stops, and its agents end every process their
+//! commands started, and one of them may be the command that stops it. So each command does whatever it changes on
+//! disk first, and ends with the one request to the service manager that stops the daemon, which the manager carries
+//! out whether or not the command that asked lives to hear the answer. The one exception is `install` on macOS, whose
+//! agent launchd reads again only by letting it go and taking it again, two requests: it makes them from a session of
+//! its own, which the ending of the daemon's terminals does not reach, though an agent's ending of its command does.
 
 mod login;
 mod manager;

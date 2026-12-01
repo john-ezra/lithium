@@ -187,26 +187,15 @@ impl Manager {
             Self::Systemd => {
                 systemctl("read the units again", &["daemon-reload"])?;
                 systemctl("have the service start at login", &["--quiet", "enable", &unit(name)])?;
-            }
-            // A `launchctl disable` the user made would have launchd refuse the agent.
-            Self::Launchd => _ = quietly(Command::new("launchctl").args(["enable", &target(name)])),
-        }
-        self.restart(name, file)
-    }
-
-    /// Has the service manager start the service `name`, written at `file`, again, or start it where it does not
-    /// run.
-    pub(super) fn restart(self, name: &str, file: &Path) -> Result<(), String> {
-        match self {
-            Self::Systemd => {
-                // A service that failed too often to be started again is started only once that is forgotten.
-                _ = quietly(Command::new("systemctl").args(["--user", "reset-failed", &unit(name)]));
-                systemctl("start the service", &["restart", &unit(name)])
+                self.restart(name, file)
             }
             // launchd reads an agent's file only as it takes the agent, so the agent is let go and taken again, two
             // requests, made from a session of their own: the daemon, as it stops, ends the sessions of its
-            // terminals, where this command may run, and this one it does not reach.
+            // terminals, where this command may run, and this one it does not reach. An agent's command is not so
+            // spared: `claude` ends every process the command started, whatever its session, as it is stopped.
             Self::Launchd => {
+                // A `launchctl disable` the user made would have launchd refuse the agent.
+                _ = quietly(Command::new("launchctl").args(["enable", &target(name)]));
                 let file = file.to_str().ok_or("the agent's path is not UTF-8")?;
                 let mut command = Command::new("/bin/sh");
                 command.args([
@@ -223,6 +212,32 @@ impl Manager {
                         .pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
                 }
                 ran("start the service", &mut command)
+            }
+        }
+    }
+
+    /// Has the service manager start the service `name` again, as it is written at `file`, or start it where it does
+    /// not run.
+    pub(super) fn restart(self, name: &str, file: &Path) -> Result<(), String> {
+        match self {
+            Self::Systemd => {
+                // A service that failed too often to be started again is started only once that is forgotten.
+                _ = quietly(Command::new("systemctl").args(["--user", "reset-failed", &unit(name)]));
+                systemctl("start the service", &["restart", &unit(name)])
+            }
+            Self::Launchd => {
+                let held = quietly(Command::new("launchctl").args(["print", &target(name)]))
+                    .map_err(|error| format!("could not ask launchd for the service: {error}"))?
+                    .success();
+                if held {
+                    // One request, which launchd carries out whether or not the command that made it is ended
+                    // first. It starts the agent as launchd last read it, which is as written, since `install`, the
+                    // one command that writes the file, has launchd take the agent again as it does.
+                    ran("start the service again", Command::new("launchctl").args(["kickstart", "-k", &target(name)]))
+                } else {
+                    let file = file.to_str().ok_or("the agent's path is not UTF-8")?;
+                    ran("start the service", Command::new("launchctl").args(["bootstrap", &domain(), file]))
+                }
             }
         }
     }
