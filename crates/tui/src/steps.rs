@@ -1,11 +1,166 @@
-//! The agent's steps in a thread, its tool calls and its thinking, and the runs they gather into, as T3 Code's
-//! timeline gathers its work log: steps with nothing else shown between them are one run, which the conversation
-//! shows as one line that says what was done, or, while the agent is still at it, as one live line of what the agent
-//! does now. A step alone shows as itself. Everything here is drawn from the thread alone, so a client that opens a
-//! thread late gathers what one that watched it gathers.
+//! The agent's work in a thread, as T3 Code's timeline shows it by default. Its steps, its tool calls and its
+//! thinking, gather into runs: steps with nothing else shown between them are one run, which the conversation shows as
+//! one line that says what was done, or, while the agent is still at it, as one live line of what the agent does now.
+//! A step alone shows as itself. Once a turn has ended, its work folds behind one line under the message that opened
+//! it, so that the turn reads as that message, the line, and the agent's last reply; closed, a fold's work gathers
+//! into no run. Everything here is drawn from the thread and the folds the user opened alone, so a client that opens a
+//! thread late shows what one that watched it shows.
 
-use lithium_protocol::{Input, Item, ItemId, ItemKind, ItemState, Thread};
-use std::collections::HashSet;
+use lithium_protocol::{Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
+use std::collections::{HashMap, HashSet};
+
+/// What the conversation shows of the agent's work: the folds of the turns that ended, and the runs of the steps not
+/// hidden behind a closed fold, each in order.
+pub struct Layout {
+    pub folds: Vec<Fold>,
+    pub runs: Vec<Run>,
+}
+
+/// The layout of `thread`'s work, the folds `opened` by the message each shows under being open.
+pub fn layout(thread: &Thread, opened: &HashSet<ItemId>) -> Layout {
+    let folds = folds(thread);
+    let closed = folds.iter().filter(|fold| !opened.contains(&fold.under));
+    let hidden: HashSet<ItemId> = closed.flat_map(|fold| fold.hides.iter().copied()).collect();
+    Layout { runs: runs(thread, &hidden), folds }
+}
+
+/// The work of an ended turn, or of the part of it after a message the user sent into it, which shows as one line
+/// under the message that opened that part, and which, while the line is closed, hides all of the part but what T3
+/// Code keeps in sight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fold {
+    /// The message the line shows under, by which the fold is known: the item that opened the turn, or the message
+    /// sent into it that the part follows.
+    pub under: ItemId,
+    pub part: Part,
+    /// The items it hides while closed, in order.
+    pub hides: Vec<ItemId>,
+    /// The tasks whose cards it hides while closed.
+    pub cards: Vec<u32>,
+}
+
+/// Which part of its turn a fold holds, and how the turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The turn's own work, up to any message sent into it.
+    Worked,
+    /// The turn's own work, of a turn the user stopped.
+    Stopped,
+    /// The work after a message sent into the turn.
+    Continued,
+}
+
+impl Fold {
+    /// What the fold's line says, in T3 Code's words for a fold it has no time for.
+    pub fn label(&self) -> &'static str {
+        match self.part {
+            Part::Worked => "Worked",
+            Part::Stopped => "You stopped this response",
+            Part::Continued => "Continued",
+        }
+    }
+}
+
+/// The folds of `thread`'s turns, in order, as T3 Code's `deriveTurnFolds` folds them. A turn folds once it has ended,
+/// unless it failed, whose work stays listed so the failure reads in place, or the user stopped it and no newer turn
+/// has started.
+fn folds(thread: &Thread) -> Vec<Fold> {
+    let opens: HashSet<ItemId> = thread.turns.iter().copied().collect();
+    let latest = thread.turns.last().copied();
+    let mut cards: HashMap<ItemId, Vec<&Task>> = HashMap::new();
+    for task in &thread.tasks {
+        if let Some(after) = task.after {
+            cards.entry(after).or_default().push(task);
+        }
+    }
+    let items = &thread.items;
+    let opening = |from: usize| items[from..].iter().position(|item| opens.contains(&item.id)).map(|at| from + at);
+    let mut folds = Vec::new();
+    let mut next = opening(0);
+    while let Some(at) = next {
+        next = opening(at + 1);
+        let (opener, turn) = (items[at].id, &items[at + 1..next.unwrap_or(items.len())]);
+        if Some(opener) != thread.running_turn {
+            folds.extend(turn_folds(opener, turn, latest == Some(opener), &cards));
+        }
+    }
+    folds
+}
+
+/// The folds of the ended turn that `opener` opened, whose items after it are `turn`, if it is the `latest` turn, the
+/// tasks delegated after each item being `cards`. All of the agent's work but its last reply folds, bar what T3 Code
+/// keeps in sight: the latest compaction, the card of a task still running, a question answered, and anything that
+/// still asks; and after the last reply, anything but work done without failing. A message the user sends into the
+/// turn once it has done something parts it, the work after the message folding under a line of its own, which shows
+/// only where it hides something; and no line shows where the turn hides nothing but compaction.
+fn turn_folds(opener: ItemId, turn: &[Item], latest: bool, cards: &HashMap<ItemId, Vec<&Task>>) -> Vec<Fold> {
+    let has = |kind| turn.iter().any(|item: &Item| item.kind == kind);
+    let stopped = has(ItemKind::Interruption);
+    if has(ItemKind::Failure) || (stopped && latest) {
+        return Vec::new();
+    }
+    let reply = turn.iter().rposition(|item| item.kind == ItemKind::AssistantText && shows(item));
+    let compaction = turn.iter().rposition(|item| item.kind == ItemKind::Compaction);
+    let before_reply = |at: usize| reply.is_none_or(|reply| at < reply);
+    let hidden = |at: usize, item: &Item| match item.kind {
+        _ if !is_work(item) || Some(at) == reply => false,
+        _ if item.kind.asks_the_user() && item.state == ItemState::Open => false,
+        _ if item.questions.as_ref().is_some_and(|questions| !questions.replies.is_empty()) => false,
+        ItemKind::Compaction => Some(at) != compaction,
+        _ => before_reply(at) || item.state == ItemState::Complete,
+    };
+    let begun = |under, part| (Fold { under, part, hides: Vec::new(), cards: Vec::new() }, false);
+    // Each part, and whether it hides anything that shows but compaction.
+    let mut parts = vec![begun(opener, if stopped { Part::Stopped } else { Part::Worked })];
+    // Whether the last part holds any work yet, before which a message sent into the turn does not part it.
+    let mut worked = false;
+    for (at, item) in turn.iter().enumerate() {
+        if item.kind == ItemKind::UserMessage {
+            match parts.as_mut_slice() {
+                _ if worked => parts.push(begun(item.id, Part::Continued)),
+                // Messages sent into the turn one after another part it once, after the last of them.
+                [_, .., (last, _)] => last.under = item.id,
+                _ => {}
+            }
+        }
+        let Some((fold, hides_work)) = parts.last_mut() else { continue };
+        if hidden(at, item) {
+            fold.hides.push(item.id);
+            *hides_work |= item.kind != ItemKind::Compaction && shows(item);
+        }
+        for task in cards.get(&item.id).into_iter().flatten() {
+            if task.ended.is_some() && before_reply(at) {
+                fold.cards.push(task.id);
+                *hides_work = true;
+            }
+        }
+        worked = (worked && item.kind != ItemKind::UserMessage) || is_work(item) || cards.contains_key(&item.id);
+    }
+    if !parts.iter().any(|(_, hides_work)| *hides_work) {
+        return Vec::new();
+    }
+    let shown = parts.into_iter().enumerate().filter(|(at, (_, hides_work))| *at == 0 || *hides_work);
+    shown.map(|(_, (fold, _))| fold).collect()
+}
+
+/// Whether `item` is the agent's work, which a fold may hide: anything but a message, and what the turn's own words
+/// say of it, which T3 Code never folds.
+fn is_work(item: &Item) -> bool {
+    !matches!(
+        item.kind,
+        ItemKind::UserMessage | ItemKind::Wake | ItemKind::Notice | ItemKind::Interruption | ItemKind::Failure
+    )
+}
+
+/// Whether `item` shows anything of its own: a reply or thinking once it says something, a reply with an attachment,
+/// and anything else.
+fn shows(item: &Item) -> bool {
+    match item.kind {
+        ItemKind::AssistantText => !item.text.trim().is_empty() || !item.attachments.is_empty(),
+        ItemKind::Thinking => !item.text.trim().is_empty(),
+        _ => true,
+    }
+}
 
 /// Neighbouring steps of a thread, in order, and whether the agent is still at them: they are the steps at the end
 /// of the turn that runs, or one of them still runs in it though something shown since has ended the run, as T3 Code
@@ -42,8 +197,9 @@ enum Place {
 /// The runs of `thread`'s steps, in order. A tool call is a step, unless a request still open about it asks through
 /// it; thinking is a step once it says anything, as T3 Code leaves empty reasoning out. A request that shows through
 /// its call shows nothing of its own, nor does a reply with nothing in it yet; whatever else shows ends a run, as does
-/// the card of a task delegated after it.
-pub fn runs(thread: &Thread) -> Vec<Run> {
+/// the card of a task delegated after it, and anything `hidden` that would show, as T3 Code's work folded away parts
+/// the work on either side of it.
+fn runs(thread: &Thread, hidden: &HashSet<ItemId>) -> Vec<Run> {
     let asked_about: HashSet<ItemId> = thread
         .items
         .iter()
@@ -62,18 +218,16 @@ pub fn runs(thread: &Thread) -> Vec<Run> {
         *open = false;
     };
     for item in &thread.items {
-        let says = !item.text.trim().is_empty();
         let place = match item.kind {
+            _ if !shows(item) => Place::Nothing,
+            ItemKind::ToolCall | ItemKind::Thinking if hidden.contains(&item.id) => Place::Ends,
             ItemKind::ToolCall if asked_about.contains(&item.id) => Place::Ends,
-            ItemKind::ToolCall => Place::Step,
-            ItemKind::Thinking if says => Place::Step,
-            ItemKind::Thinking => Place::Nothing,
+            ItemKind::ToolCall | ItemKind::Thinking => Place::Step,
             ItemKind::PermissionRequest
                 if item.request.as_ref().and_then(|request| request.call).is_some_and(|call| calls.contains(&call)) =>
             {
                 Place::Nothing
             }
-            ItemKind::AssistantText if !says && item.attachments.is_empty() => Place::Nothing,
             _ => Place::Ends,
         };
         if item.kind == ItemKind::ToolCall {
