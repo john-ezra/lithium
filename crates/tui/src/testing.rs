@@ -336,10 +336,40 @@ pub(crate) fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {
     event(ThreadEvent::ItemStarted { item: ItemId(id), kind, text: text.to_owned(), at: None })
 }
 
-/// The keys named in the message box's lower border, which is the last thing on the screen.
+/// The keys named under the message box, which is the last thing on the screen.
 pub(crate) fn keys(frame: &str) -> &str {
-    let border = frame.lines().rfind(|line| !line.trim().is_empty()).unwrap();
-    border.trim_matches(|char| matches!(char, '╰' | '╯' | '─' | ' '))
+    frame.lines().rfind(|line| !line.trim().is_empty()).unwrap().trim()
+}
+
+/// What `row` holds behind the line down its left side, if it has one.
+fn behind_line(row: &str) -> Option<&str> {
+    row.split_once('┃').map(|(_, held)| held.trim())
+}
+
+/// The row of `frame` the message box begins in, the empty one above its text, if the box shows: it is the last
+/// thing on the screen with a line down its left side, and empty rows are its first and its last.
+pub(crate) fn box_top(frame: &str) -> Option<usize> {
+    let rows: Vec<Option<&str>> = frame.lines().map(behind_line).collect();
+    let last = rows.iter().rposition(Option::is_some).filter(|&last| rows[last] == Some(""))?;
+    let text = rows[..last].iter().rev().take_while(|row| row.is_some_and(|held| !held.is_empty())).count();
+    (last - text).checked_sub(1).filter(|&top| rows[top] == Some(""))
+}
+
+/// What the message box holds, as `frame` shows it, its rows each on a line; nothing where no box shows.
+pub(crate) fn boxed(frame: &str) -> String {
+    let Some(top) = box_top(frame) else { return String::new() };
+    let rows = frame.lines().skip(top + 1).map_while(|row| behind_line(row).filter(|held| !held.is_empty()));
+    rows.collect::<Vec<_>>().join("\n")
+}
+
+/// What asks directly above the message box, row by row, without the line down its left side.
+pub(crate) fn panel(frame: &str) -> Vec<String> {
+    let Some(top) = box_top(frame) else { return Vec::new() };
+    let rows: Vec<&str> = frame.lines().take(top).collect();
+    let held = rows.iter().rev().map_while(|row| behind_line(row));
+    let mut panel: Vec<String> = held.map(str::to_owned).collect();
+    panel.reverse();
+    panel
 }
 
 pub(crate) const WRITE: &str = "Write /home/someone/project/notes.txt";

@@ -12,7 +12,7 @@ use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{broken, columns, cut_end, cut_start, one_line, printable, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::{KeysLine, Shown};
+use crate::keys_line::KeysLine;
 use crate::machine::ThreadAt;
 use crate::window::Window;
 use lithium_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Since};
@@ -167,7 +167,7 @@ impl Changes {
             .child(&rows)
             .child(&keys);
         view.visible(false);
-        named.clicked_in(&keys, Shown::Text);
+        named.clicked_in(&keys);
         let (change, listed) = (Window::over(clicks, &view), Window::over(clicks, &files));
         let colors = DiffColors::from_theme(&crate::theme::painted(&theme));
         Self {

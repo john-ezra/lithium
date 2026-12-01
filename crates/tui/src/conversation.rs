@@ -12,8 +12,9 @@ use crate::fit::{
 };
 use crate::frame::Room;
 use crate::keys::{Hint, key_named};
-use crate::keys_line::{self, Line, Named};
+use crate::keys_line::{Line, Named};
 use crate::steps::{self, Fold, Run};
+use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::window::Window;
 use crate::{attach, input, page};
 use lithium_protocol::{
@@ -117,6 +118,8 @@ pub struct Conversation {
     /// What find found, while it looks for something.
     finding: Option<Finding>,
     scroll: ScrollBox,
+    /// Holds the scrolled conversation, and the rows kept clear above and below it.
+    around: View,
     panel: Panel,
     /// The conversation, scrolled, above the panel.
     pub view: View,
@@ -134,12 +137,11 @@ impl Conversation {
         let column = View::new(app).column().gap(1);
         let waiting = View::new(app).column().gap(1).visible(false);
         // Never focused, so that a click in the conversation leaves the keyboard with the message box.
-        let scroll = ScrollBox::new(app).sticky(true).padding_edge(Edge::Left, 1).content_gap(1).focusable(false);
-        // The content's own margin on the right, which sets it off from the scrollbar at the terminal's edge.
-        scroll.content_view().padding_edge(Edge::Right, 1);
+        let scroll = ScrollBox::new(app).sticky(true).padding_edge(Edge::Left, BAR).content_gap(1).focusable(false);
         scroll.add(&column).add(&waiting);
         let panel = Panel::new(app, clicks);
-        let view = View::new(app).column().child(&scroll).child(&panel.view);
+        let around = View::new(app).child(&scroll);
+        let view = View::new(app).column().child(&around).child(&panel.view);
         let conversation = Rc::new_cyclic(|me| {
             RefCell::new(Self {
                 me: me.clone(),
@@ -178,6 +180,7 @@ impl Conversation {
                 editing: None,
                 finding: None,
                 scroll: scroll.clone(),
+                around,
                 panel,
                 view,
                 #[cfg(test)]
@@ -224,15 +227,15 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// The columns inside the panel: the room's width but for the panel's margins and what [`quote`] takes.
+    /// The columns inside the panel: the room's width but for what a block across the page takes.
     fn panel_room(&self) -> usize {
-        usize::from(self.room.width()).saturating_sub(2 + QUOTED)
+        usize::from(self.room.width().saturating_sub(BLOCK_SIDES))
     }
 
-    /// The columns for what the conversation shows: the room's width but for the margin on its left, and on its right
-    /// the scrollbar and the gap before it, kept whether or not the scrollbar shows.
+    /// The columns for what the agent says and does: the room's width but for the margin on its left and what it is
+    /// set in by, and on its right the scrollbar and the gap before it, kept whether or not the scrollbar shows.
     fn conversation_room(&self) -> usize {
-        usize::from(self.room.width()).saturating_sub(3)
+        usize::from(self.room.width()).saturating_sub(3 + usize::from(INDENT))
     }
 
     /// Takes it that the conversation is on screen with the keyboard, or that something covers it or has the keyboard
@@ -287,7 +290,13 @@ impl Conversation {
         }
         let was = self.in_view();
         self.given = rows;
-        self.scroll.height(rows.conversation).visible(rows.conversation > 0);
+        // A row clear above the conversation and below it, wherever it is scrolled to, while it has rows to spare.
+        let clear = u16::from(rows.conversation >= CLEAR_FROM);
+        self.around.padding_y(clear).height(rows.conversation).visible(rows.conversation > 0);
+        self.scroll.height(rows.conversation - 2 * clear);
+        // The content's own margin on the right, which sets it off from the scrollbar at the terminal's edge, and is
+        // as wide as both where no scrollbar shows, so that a message ends in the same column either way.
+        self.scroll.content_view().padding_edge(Edge::Right, if self.scrolls() { 1 } else { 2 });
         self.panel.view.padding_edge(Edge::Top, rows.gap);
         self.seen(app, was);
         self.draw_panel(app);
@@ -422,12 +431,11 @@ impl Conversation {
         for message in &waiting[self.waiting_messages.len()..] {
             let text = Text::new(app, "").fg(muted);
             let label = Text::new(app, "").fg(muted).italic();
-            let column = View::new(app).column().child(&text);
+            let view = said(app, muted).child(&text);
             for attachment in &message.attachments {
-                column.add(&Text::new(app, attachment_text(attachment)).fg(muted));
+                view.add(&Text::new(app, attachment_text(attachment)).fg(muted));
             }
-            column.add(&label);
-            let view = quote(app, muted, &column);
+            view.add(&label);
             self.waiting.add(&view);
             self.waiting_messages.push(WaitingRow { id: message.id, view, text, label, shown: None });
         }
@@ -454,7 +462,7 @@ impl Conversation {
         while let Some(item) = self.thread.items.get(self.drawn) {
             let (id, shown) = (item.id, self.way_to_show(app, item));
             if matches!(item.kind, ItemKind::UserMessage | ItemKind::Wake) {
-                let under = View::new(app).column().visible(false);
+                let under = View::new(app).column().padding_edge(Edge::Left, INDENT).visible(false);
                 self.column.add(&under);
                 self.under.insert(id, under);
             }
@@ -475,7 +483,8 @@ impl Conversation {
         for task in tasks {
             let (heading, result) = (Text::new(app, ""), Text::new(app, "").fg(self.theme.muted));
             let inside = View::new(app).column().child(&heading).child(&result);
-            let view = View::new(app).column().child(&quote(app, self.theme.muted, &inside));
+            let quoted = quote(app, self.theme.muted, &inside);
+            let view = View::new(app).column().padding_edge(Edge::Left, INDENT).child(&quoted);
             self.column.add(&view);
             self.cards.insert(task, Card { view, heading, result });
             self.draw_card(app, task);
@@ -520,7 +529,11 @@ impl Conversation {
         {
             return Shown::Through(call);
         }
-        let column = View::new(app).column();
+        // What the user said is a panel across the conversation, and all else is set in to where its words begin.
+        let column = match item.kind {
+            ItemKind::UserMessage if !self.thread.is_wake(item.id) => said(app, theme.accent),
+            _ => View::new(app).column().padding_edge(Edge::Left, INDENT),
+        };
         let body = match item.kind {
             ItemKind::UserMessage if self.thread.is_wake(item.id) => {
                 let words = Text::new(app, "").fg(theme.muted);
@@ -535,11 +548,12 @@ impl Conversation {
                     column.add(&Text::new(app, "Task from its parent").fg(theme.muted).italic());
                 }
                 let typed = Text::new(app, "");
-                column.add(&quote(app, theme.accent, &typed));
+                column.add(&typed);
                 Body::Plain(typed)
             }
             ItemKind::AssistantText => {
                 let markdown = Markdown::new(app);
+                markdown.colors(said_colors(theme));
                 column.add(&markdown);
                 Body::Markdown(markdown, 0)
             }
@@ -554,7 +568,7 @@ impl Conversation {
                         text: muted,
                         heading: muted,
                         emphasis: muted,
-                        ..MarkdownColors::from_theme(theme)
+                        ..said_colors(theme)
                     });
                     let whole = View::new(app).padding_edge(Edge::Left, GLANCE_INDENT).child(&markdown).visible(false);
                     view.add(&whole);
@@ -842,7 +856,7 @@ impl Conversation {
     fn draw_fold(&self, app: &App, under: ItemId) {
         let (Some(line), theme) = (self.fold_lines.get(&under), &self.theme) else { return };
         let chosen = self.marked == Some(Mark::Fold(under));
-        line.lines.row.bg(if chosen { theme.surface } else { Color::TRANSPARENT });
+        line.lines.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
         let room = line.lines.choose(self.conversation_room(), chosen);
         let mark = if self.opened_folds.contains(&under) { "▾" } else { "▸" };
         line.lines.show(app, room, mark.fg(theme.muted), &line.fold.label(), "", true);
@@ -924,7 +938,7 @@ impl Conversation {
         let (Some(line), theme) = (self.run_lines.get(&head), &self.theme) else { return };
         let steps: Vec<&Item> = line.run.steps.iter().filter_map(|step| self.item_at(*step)).collect();
         let chosen = self.marked == Some(Mark::Run(head));
-        line.lines.row.bg(if chosen { theme.surface } else { Color::TRANSPARENT });
+        line.lines.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
         let room = line.lines.choose(self.conversation_room(), chosen);
         let opened = self.opened_runs.contains(&head);
         line.list.visible(opened);
@@ -933,7 +947,7 @@ impl Conversation {
             let failed = last_call.is_some_and(|call| call.state == ItemState::Failed);
             let mark = if opened { "▾" } else { "▸" };
             let mark = mark.fg(if failed { theme.error } else { theme.muted });
-            line.lines.show(app, room, mark, &steps::summary(&steps), "", false);
+            line.lines.show(app, room, mark, &steps::summary(&steps), "", true);
             line.lines.under.visible(false);
             return;
         }
@@ -1835,7 +1849,7 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: 
     match body {
         Body::Step(Step { lines, thought, .. }) => {
             let chosen = drawing.marked == Some(Mark::Step(item.id));
-            lines.row.bg(if chosen { theme.surface } else { Color::TRANSPARENT });
+            lines.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
             let room = lines.choose(room, chosen);
             let opened = drawing.opened.contains(&item.id);
             if let Some(thought) = thought {
@@ -1849,7 +1863,9 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: 
                     lines.show_whole(app, room, call_mark(item.state, theme), &item.text);
                     lines.unfold(app, room, item, drawing, output);
                 } else {
-                    lines.show(app, room, call_mark(item.state, theme), &item.text, "", false);
+                    // What is done gives way to what the agent says; what runs now is what the user watches.
+                    let done = item.state != ItemState::Open;
+                    lines.show(app, room, call_mark(item.state, theme), &item.text, "", done);
                     lines.under.visible(false);
                 }
                 return;
@@ -2182,10 +2198,11 @@ impl Panel {
         let choices = View::new(app).column().shrink(0.0);
         let keys = Text::new(app, "").fg(theme.muted);
         let named = Named::new(clicks);
-        named.clicked_in(&keys, keys_line::Shown::Text);
+        named.clicked_in(&keys);
         let answers = View::new(app).column().overflow(Overflow::Hidden).child(&choices).child(&keys);
         inside.add(&answers);
-        let view = View::new(app).padding_x(1).child(&quote(app, theme.warning, &inside));
+        let block = theme::block(app, theme.warning, theme.surface).child(&inside);
+        let view = View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&block);
         view.visible(false);
         Self { view, lines, answers, choices, rows: Window::new(clicks), keys, named }
     }
@@ -2675,6 +2692,25 @@ pub struct Editing {
 /// The columns [`quote`] takes beside its child: the line, and a space on each side of the child.
 const QUOTED: usize = 3;
 
+/// The rows the conversation has before it keeps one clear above it and one below.
+const CLEAR_FROM: u16 = 6;
+
+/// The columns what the agent says and does is set in from the conversation's margin, where the line of a message of
+/// the user's own is: as far as that message sets its words in.
+const INDENT: u16 = LEFT - BAR;
+
+/// The colors of what the agent says: OpenTUI's for the theme, but code in the color of what went well, which a
+/// reply is full of, where OpenTUI has one that reads as a warning.
+fn said_colors(theme: &Theme) -> MarkdownColors {
+    MarkdownColors { code: theme.success, ..MarkdownColors::from_theme(theme) }
+}
+
+/// A message of the user's own, which holds what is added to it: a panel across the conversation, with a line in
+/// `color` down its left side.
+fn said(app: &App, color: Color) -> View {
+    theme::block(app, color, app.theme().surface).padding_y(1)
+}
+
 /// `child` set off by a heavy line in `color` down its left side.
 fn quote(app: &App, color: Color, child: &impl Widget) -> View {
     View::new(app).border(BorderStyle::Heavy).border_sides(Sides::LEFT).border_color(color).padding_x(1).child(child)
@@ -2778,12 +2814,10 @@ mod tests {
                 ClientMessage::SendNow { thread: THREAD, item: ItemId(4), turn: ItemId(2) },
             ]
         );
-        assert!(
-            in_order(&editing, &["Queued one", "editing", "Queued two", "waiting", "│ Queued one, changed"]),
-            "{editing}"
-        );
-        assert!(saved.contains("│ draft") && !saved.contains("editing"), "{saved}");
-        assert!(gone.contains("│ draft") && !gone.contains("editing"), "the edit outlived its message:\n{gone}");
+        assert!(in_order(&editing, &["Queued one", "editing", "Queued two", "waiting"]), "{editing}");
+        assert!(boxed(&editing).contains("Queued one, changed"), "{editing}");
+        assert!(boxed(&saved).contains("draft") && !saved.contains("editing"), "{saved}");
+        assert!(boxed(&gone).contains("draft") && !gone.contains("editing"), "the edit outlived its message:\n{gone}");
     }
 
     /// A message sent while a turn runs is part of the thread at once, and below everything that turn still adds,
@@ -2904,7 +2938,7 @@ mod tests {
     /// agent of it shows as which task ended, never as the words given the agent.
     #[test]
     fn a_delegated_task_shows_as_a_card_where_it_started_that_says_how_it_ended_and_its_wake_names_it() {
-        let (app, _) = screen();
+        let (app, _) = screen_of_height(30);
         let task = lithium_protocol::Task {
             id: 1,
             child: lithium_protocol::ThreadId(7),
@@ -2971,24 +3005,12 @@ mod tests {
         app.press("enter");
         app.press("ctrl+y");
 
-        assert!(typed.contains("│ yes, and n"), "the typing did not reach the message box:\n{typed}");
+        assert!(boxed(&typed).contains("yes, and n"), "the typing did not reach the message box:\n{typed}");
         assert_eq!(unnamed(&sent.borrow()), [send("yes, and n"), answer(4, Answer::Allow)]);
 
         let (app, sent) = asked();
         app.press("ctrl+n");
         assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Deny)]);
-    }
-
-    /// The panel above the message box, row by row: whatever is between the conversation and the message box,
-    /// without the line down its left side.
-    fn panel(frame: &str) -> Vec<String> {
-        let rows: Vec<&str> = frame.lines().collect();
-        let Some(top) = rows.iter().rposition(|row| row.trim_start().starts_with('╭')) else { return Vec::new() };
-        let panel = rows[..top].iter().rev().take_while(|row| row.trim_start().starts_with('┃'));
-        let mut panel: Vec<String> =
-            panel.map(|row| row.trim_start().trim_start_matches('┃').trim().to_owned()).collect();
-        panel.reverse();
-        panel
     }
 
     /// The request that asks is pinned above the message box: its line, a glance at the input it would run with, and
@@ -3307,13 +3329,13 @@ mod tests {
 
         assert!(nothing_typed.is_empty(), "own words replied with nothing typed: {nothing_typed:?}");
         assert_eq!(panel(&typed)[3], "› In your own words · Neither, try Temporal", "{typed}");
-        assert!(typed.contains("│ Neither, try Temporal"), "the typing did not reach the message box:\n{typed}");
+        assert!(boxed(&typed).contains("Neither, try Temporal"), "the typing did not reach the message box:\n{typed}");
         assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Wrote("Neither, try Temporal".to_owned()))]);
         assert!(
-            sent_typed.contains("│ Neither, try Temporal"),
+            boxed(&sent_typed).contains("Neither, try Temporal"),
             "the words left before the reply was taken:\n{sent_typed}"
         );
-        assert!(taken.contains("│ Message the agent"), "the message box still holds the words taken:\n{taken}");
+        assert!(boxed(&taken).contains("Message the agent"), "the message box still holds the words taken:\n{taken}");
 
         let (app, _) = questioned(80, 24, vec![library()]);
         app.type_text("Neither");
@@ -3322,7 +3344,10 @@ mod tests {
         app.type_text(", try Temporal");
         app.proxy().send(replied(3, Reply::Wrote("Neither".to_owned()))).unwrap();
         let typed_on = settled(&app);
-        assert!(typed_on.contains("│ Neither, try Temporal"), "words typed since the reply were lost:\n{typed_on}");
+        assert!(
+            boxed(&typed_on).contains("Neither, try Temporal"),
+            "words typed since the reply were lost:\n{typed_on}"
+        );
 
         let (app, sent) = questioned(80, 24, vec![library()]);
         app.type_text("Neither");
@@ -3374,7 +3399,7 @@ mod tests {
         }
 
         assert_eq!(panel(&after)[3], "› In your own words · Neither", "{after}");
-        assert!(after.contains("│ Neither"), "the words left the box before any reply was taken:\n{after}");
+        assert!(boxed(&after).contains("Neither"), "the words left the box before any reply was taken:\n{after}");
         assert_eq!(
             *sent.borrow(),
             [reply(3, 0, Reply::Wrote("Neither".to_owned())), reply(3, 0, Reply::Chose(vec![0]))]
@@ -3486,8 +3511,7 @@ mod tests {
     /// quote's left side, each parted from the next by a space, as they read.
     fn conversation_words(frame: &str) -> String {
         let rows: Vec<&str> = frame.lines().collect();
-        let top = rows.iter().rposition(|row| row.trim_start().starts_with('╭')).expect(frame);
-        let above = &rows[..top - panel(frame).len()];
+        let above = &rows[..box_top(frame).expect(frame) - panel(frame).len()];
         let words = above.iter().flat_map(|row| row.trim_start().trim_start_matches('┃').split_whitespace());
         words.collect::<Vec<_>>().join(" ")
     }
@@ -3570,9 +3594,9 @@ mod tests {
     /// that no key chooses among choices that do not show.
     #[test]
     fn on_a_short_terminal_a_questions_choices_and_keys_show_whole_or_not_at_all() {
-        let (app, _) = questioned(80, 11, vec![features()]);
+        let (app, _) = questioned(80, 12, vec![features()]);
         let whole = settled(&app);
-        app.resize(80, 10);
+        app.resize(80, 11);
         let none = settled(&app);
 
         assert_eq!(panel(&whole).len(), 7, "{whole}");
@@ -3932,12 +3956,12 @@ mod tests {
             (20, "", "? asking"),
             (20, "\x07", "? asking"),
             (20, "\x1b[31m\x1b[0m", "? asking"),
-            (15, "\u{FE0F}x", "? x · asking"),
+            (20, "\u{FE0F}x", "? x · asking"),
             (20, "foo\n", "? foo · asking"),
             (20, "\nfoo", "? foo · asking"),
             (24, "foo\n\nbar", "? foo bar · asking"),
         ] {
-            let (app, _) = showing(width, 20, earlier());
+            let (app, _) = showing(width, 30, earlier());
             for message in [
                 waiting(2, "Run it"),
                 event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
@@ -3955,7 +3979,7 @@ mod tests {
                 assert!(columns(&app, line) <= usize::from(width), "{text:?}: {line:?}");
             }
         }
-        let (app, _) = showing(40, 20, earlier());
+        let (app, _) = showing(40, 30, earlier());
         for message in [
             waiting(2, "Run it"),
             event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
@@ -3975,7 +3999,7 @@ mod tests {
 
     #[test]
     fn an_attachment_shows_under_its_item_as_its_text_or_as_what_the_daemon_kept() {
-        let (app, _) = screen();
+        let (app, _) = screen_of_height(30);
         for message in [
             waiting(4, "Run it"),
             event(ThreadEvent::TurnStarted { message: ItemId(4), at: None }),

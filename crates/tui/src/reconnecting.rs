@@ -6,7 +6,7 @@
 use crate::link::Link;
 use crate::machine::{Machine, Machines};
 use crate::screen::Start;
-use crate::testing::{TestDirectory, lists, rows, settled};
+use crate::testing::{TestDirectory, boxed, lists, rows, settled};
 use lithium_protocol::{
     ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, SendId, Thread, ThreadEvent, ThreadId, decode,
     encode,
@@ -309,10 +309,10 @@ fn the_interface_stays_up_while_its_daemon_restarts_and_catches_up_once_it_is_ba
     assert_eq!(count(&connected, REPLY_STARTS), 1, "{connected}");
     assert!(reconnecting.contains("No link to the daemon"), "{reconnecting}");
     assert!(reconnecting.contains("Reconnecting"), "{reconnecting}");
-    assert!(held.contains("│ Second question"), "what was typed left the box:\n{held}");
+    assert!(boxed(&held).contains("Second question"), "what was typed left the box:\n{held}");
     assert_eq!(count(&caught_up, REPLY_STARTS), 1, "{caught_up}");
     assert!(!caught_up.contains("No link"), "{caught_up}");
-    assert!(caught_up.contains("│ Second question"), "what was typed left the box:\n{caught_up}");
+    assert!(boxed(&caught_up).contains("Second question"), "what was typed left the box:\n{caught_up}");
     assert_eq!(count(&answered, "First question"), 2, "the title and the message:\n{answered}");
     assert_eq!(count(&answered, "Second question"), 1, "{answered}");
 }
@@ -827,7 +827,7 @@ fn a_daemon_of_another_protocol_met_on_reconnecting_is_reported_and_what_is_type
     assert!(said.starts_with("No link to the daemon, and lithium will not reconnect: "), "{lost}");
     assert!(said.contains(&speaks), "{lost}");
     assert_eq!(at_once, 1, "the interface tried more than once");
-    assert!(later.contains("│ Anyone there?"), "{later}");
+    assert!(boxed(&later).contains("Anyone there?"), "{later}");
 }
 
 /// A thread's terminal runs on the daemon, in the thread's folder, so it outlives the interface: an interface that

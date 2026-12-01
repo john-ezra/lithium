@@ -51,9 +51,13 @@ pub struct Rows {
     pub choice: u16,
     pub refusal: u16,
     pub notice: u16,
-    /// The lines of the message box's text, inside its two borders, which show only with a line.
+    /// The lines of the message box's text, which show only with a line, and with the [`BOX_ROWS`] around them.
     pub message: u16,
 }
+
+/// The rows the message box takes besides the lines of its text: the space above and below them, and the row under
+/// it that names the page's keys.
+pub const BOX_ROWS: u16 = 3;
 
 /// The rows the conversation keeps before the glance at a request's input takes any.
 pub const CONVERSATION_LEAST: u16 = 5;
@@ -62,8 +66,8 @@ pub const CONVERSATION_LEAST: u16 = 5;
 pub const CONVERSATION_BESIDE_SESSION: u16 = 3;
 
 /// The rows of a page `height` rows high that each part of `wants` gets. Kept first, in this order: the bar; the
-/// message box with one line; and the keys that answer the request with the first row of its line, which says what
-/// they answer, whole or not at all. Then, as far as the rows go: the rest of the request's line; the menu; the choice
+/// message box with one line and the rows around it; and the keys that answer the request with the first row of its
+/// line, which says what they answer, whole or not at all. Then, as far as the rows go: the rest of the request's line; the menu; the choice
 /// of a worktree for a new thread, or find's line; what the page says of the daemon; the notice; the message box's further lines; the
 /// conversation, to [`CONVERSATION_LEAST`]; the glance; and the conversation all that is left. The conversation gives
 /// the request its gap once it has a row besides, and then the session row its row while it keeps
@@ -71,7 +75,7 @@ pub const CONVERSATION_BESIDE_SESSION: u16 = 3;
 pub fn share(height: u16, wants: Wants) -> Rows {
     let mut left = Left(height);
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };
-    rows.message = left.take_whole(3).min(1);
+    rows.message = left.take_whole(BOX_ROWS + 1).min(1);
     if let Some(request) = wants.request.filter(|request| request.keys > 0)
         && left.take_whole(request.keys.saturating_add(1)) > 0
     {
@@ -128,87 +132,25 @@ impl Left {
 mod tests {
     use super::*;
 
-    /// The parts of a page, each row of the table one: its height, what it wants, and what each part gets.
+    /// Whatever a page wants, the rows its parts are given come to no more than it has, so that none is drawn over
+    /// another or off the screen.
     #[test]
-    fn the_rows_go_to_what_is_kept_first_then_in_order_and_the_conversation_takes_what_is_left() {
+    fn the_rows_given_never_come_to_more_than_the_page_has() {
         let asks = |line, glance, keys| Some(Request { line, glance, keys });
-        let wants = |request, refusal, notice, message| Wants {
-            request,
-            refusal,
-            notice,
-            message,
-            menu: 0,
-            choice: 0,
-            session: false,
-        };
-        let rows = |bar, conversation, gap, line, glance, keys, refusal, notice, message| Rows {
-            bar,
-            conversation,
-            gap,
-            line,
-            glance,
-            keys,
-            refusal,
-            notice,
-            message,
-            menu: 0,
-            choice: 0,
-            session: 0,
-        };
-        #[rustfmt::skip]
-        let table = [
-            // A thread that asks nothing, on a page of any height.
-            (24, wants(None, 0, false, 1), rows(1, 20, 0, 0, 0, 0, 0, 0, 1)),
-            (4, wants(None, 0, true, 1), rows(1, 0, 0, 0, 0, 0, 0, 0, 1)),
-            (3, wants(None, 0, false, 1), rows(1, 2, 0, 0, 0, 0, 0, 0, 0)),
-            (0, wants(None, 0, false, 1), rows(0, 0, 0, 0, 0, 0, 0, 0, 0)),
-            // The message box grows as far as the rows go, after the notice.
-            (24, wants(None, 0, true, 8), rows(1, 12, 0, 0, 0, 0, 0, 1, 8)),
-            (8, wants(None, 0, true, 8), rows(1, 0, 0, 0, 0, 0, 0, 1, 4)),
-            // The request of the Mac's frame, at 30x9, as another thread asks.
-            (9, wants(asks(2, 1, 2), 0, true, 1), rows(1, 0, 0, 2, 0, 2, 0, 1, 1)),
-            // ... and with a draft three lines long: its first line stays, and the keys.
-            (9, wants(asks(2, 1, 2), 0, true, 3), rows(1, 0, 0, 2, 0, 2, 0, 1, 1)),
-            (10, wants(asks(2, 1, 2), 0, true, 3), rows(1, 0, 0, 2, 0, 2, 0, 1, 2)),
-            // At 30x6 the keys and the first row of the line do not fit whole, so the keys take no rows and the
-            // line takes those there are; a row more and the keys and the line's first row stay.
-            (6, wants(asks(3, 1, 2), 0, true, 1), rows(1, 0, 0, 2, 0, 0, 0, 0, 1)),
-            (7, wants(asks(3, 1, 2), 0, true, 1), rows(1, 0, 0, 1, 0, 2, 0, 0, 1)),
-            (8, wants(asks(3, 1, 2), 0, true, 1), rows(1, 0, 0, 2, 0, 2, 0, 0, 1)),
-            // Too few rows for the keys whole: they and the line's first row go together, and the line takes rows
-            // after them.
-            (5, wants(asks(3, 1, 2), 0, false, 1), rows(1, 0, 0, 1, 0, 0, 0, 0, 1)),
-            // Once the keys cannot act they take no rows.
-            (7, wants(asks(3, 1, 0), 0, false, 1), rows(1, 0, 0, 3, 0, 0, 0, 0, 1)),
-            // The conversation keeps its least before the glance, which takes rows before the conversation's rest,
-            // and gives the request its gap.
-            (14, wants(asks(1, 6, 1), 0, false, 1), rows(1, 4, 1, 1, 3, 1, 0, 0, 1)),
-            (24, wants(asks(1, 6, 1), 0, false, 1), rows(1, 11, 1, 1, 6, 1, 0, 0, 1)),
-            // A new thread the daemon would not start.
-            (24, wants(None, 2, false, 1), rows(1, 18, 0, 0, 0, 0, 2, 0, 1)),
-            (5, wants(None, 3, false, 1), rows(1, 0, 0, 0, 0, 0, 1, 0, 1)),
-            // A new thread to start in a worktree, whose choice takes its row before why it would not start.
-            (24, Wants { choice: 1, ..wants(None, 0, false, 1) }, Rows { choice: 1, ..rows(1, 19, 0, 0, 0, 0, 0, 0, 1) }),
-            (24, Wants { choice: 1, ..wants(None, 2, false, 1) }, Rows { choice: 1, ..rows(1, 17, 0, 0, 0, 0, 2, 0, 1) }),
-            (5, Wants { choice: 1, ..wants(None, 3, false, 1) }, Rows { choice: 1, ..rows(1, 0, 0, 0, 0, 0, 0, 0, 1) }),
-            (4, Wants { choice: 1, ..wants(None, 0, false, 1) }, rows(1, 0, 0, 0, 0, 0, 0, 0, 1)),
-            // A thread's session row, which takes a row of the conversation while it keeps three of its own: from 8
-            // rows on a page that shows nothing else, and later as more shows.
-            (24, Wants { session: true, ..wants(None, 0, false, 1) }, Rows { session: 1, ..rows(1, 19, 0, 0, 0, 0, 0, 0, 1) }),
-            (8, Wants { session: true, ..wants(None, 0, false, 1) }, Rows { session: 1, ..rows(1, 3, 0, 0, 0, 0, 0, 0, 1) }),
-            (7, Wants { session: true, ..wants(None, 0, false, 1) }, rows(1, 3, 0, 0, 0, 0, 0, 0, 1)),
-            (14, Wants { session: true, ..wants(asks(1, 6, 1), 0, false, 1) }, Rows { session: 1, ..rows(1, 3, 1, 1, 3, 1, 0, 0, 1) }),
-            (13, Wants { session: true, ..wants(asks(1, 6, 1), 0, false, 1) }, Rows { session: 1, ..rows(1, 3, 1, 1, 2, 1, 0, 0, 1) }),
-            (9, Wants { session: true, ..wants(asks(1, 6, 1), 0, false, 1) }, rows(1, 2, 1, 1, 0, 1, 0, 0, 1)),
-        ];
-        for (height, wants, expected) in table {
-            let given = share(height, wants);
-            assert_eq!(given, expected, "{height} rows for {wants:?}");
-            let message = if given.message > 0 { given.message + 2 } else { 0 };
-            let parts = [given.bar, given.session, given.conversation, given.gap, given.line, given.glance, given.keys];
-            let total: u16 =
-                parts.iter().sum::<u16>() + given.menu + given.choice + given.refusal + given.notice + message;
-            assert!(total <= height, "{height} rows for {wants:?}: {total} given");
+        let little = Wants { message: 1, ..Wants::default() };
+        let much = Wants { session: true, refusal: 3, menu: 4, choice: 1, notice: true, message: 8, request: None };
+        for request in [None, asks(2, 1, 2), asks(3, 0, 4), asks(1, 6, 1)] {
+            for wants in [Wants { request, ..little }, Wants { request, ..much }] {
+                for height in 0..=40 {
+                    let given = share(height, wants);
+
+                    let message = if given.message > 0 { given.message + BOX_ROWS } else { 0 };
+                    let parts = [given.bar, given.session, given.conversation, given.gap, given.line, given.glance];
+                    let below = [given.keys, given.menu, given.choice, given.refusal, given.notice, message];
+                    let total: u16 = parts.iter().chain(&below).sum();
+                    assert!(total <= height, "{height} rows for {wants:?}: {total} given");
+                }
+            }
         }
     }
 

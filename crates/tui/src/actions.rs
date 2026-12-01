@@ -14,7 +14,7 @@ use crate::fit::{columns, cut_end, cut_start, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys::key_named;
-use crate::keys_line::{KeysLine, Shown};
+use crate::keys_line::KeysLine;
 use crate::machine::ThreadAt;
 use crate::window::Window;
 use lithium_protocol::{GitAct, GitAction, GitDone, GitStatus, PullRequestState};
@@ -143,7 +143,7 @@ impl Actions {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&message_box).child(&keys);
         view.visible(false);
-        named.clicked_in(&keys, Shown::Text);
+        named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
             view,

@@ -7,7 +7,7 @@ use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::{KeysLine, Shown};
+use crate::keys_line::KeysLine;
 use crate::machine::ThreadAt;
 use crate::window::Window;
 use opentui::input::KeyEvent;
@@ -95,7 +95,7 @@ impl Agents {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&note).child(&keys);
         view.visible(false);
-        named.clicked_in(&keys, Shown::Text);
+        named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         let (shown, cursor, stopping, not_stopped) = (Vec::new(), 0, None, None);
         Self {
