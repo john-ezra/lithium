@@ -173,7 +173,7 @@ impl StandIn {
             match message["type"].as_str() {
                 // An interrupt that comes once a turn has ended has nothing left to stop.
                 Some("control_request") if subtype_of(&message) == Some("interrupt") => self.done(&message)?,
-                Some("control_request") => self.initialized(&message)?,
+                Some("control_request") => self.answered(&message)?,
                 Some("user") => self.turn(&message)?,
                 _ => return Err(unknown("between turns", &message)),
             }
@@ -211,10 +211,11 @@ impl StandIn {
         }))
     }
 
-    /// Answers the SDK's `initialize`, the one request it makes of its own accord, as done.
-    fn initialized(&mut self, request: &Value) -> Result<(), String> {
+    /// Answers the SDK's `initialize`, the one request it makes of its own accord, and its `get_usage`, which the
+    /// daemon asks for as each turn ends, as done, which tells of no limits.
+    fn answered(&mut self, request: &Value) -> Result<(), String> {
         match subtype_of(request) {
-            Some("initialize") => self.done(request),
+            Some("initialize" | "get_usage") => self.done(request),
             _ => Err(unknown("as a request", request)),
         }
     }
@@ -265,7 +266,7 @@ impl StandIn {
             let Some(line) = self.next()? else { return Ok(()) };
             match line["type"].as_str() {
                 Some("control_response") if line["response"]["request_id"] == request.as_str() => break line,
-                Some("control_request") => self.initialized(&line)?,
+                Some("control_request") => self.answered(&line)?,
                 _ => return Err(unknown("while it waited for permission", &line)),
             }
         };
@@ -340,7 +341,7 @@ impl StandIn {
             let Some(line) = self.next()? else { return Ok(()) };
             match line["type"].as_str() {
                 Some("control_request") if subtype_of(&line) == Some("interrupt") => break self.done(&line)?,
-                Some("control_request") => self.initialized(&line)?,
+                Some("control_request") => self.answered(&line)?,
                 _ => return Err(unknown("while it waited to be interrupted", &line)),
             }
         }

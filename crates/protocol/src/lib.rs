@@ -45,8 +45,8 @@
 //! [`DaemonMessage::GitFailed`]. Each names the request it answers.
 //!
 //! A thread also says what its agent runs on, its [`Settings`], as the agent's provider says, which the thread keeps,
-//! and the user's [`Limits`] on the provider's account, as the provider last said during a turn, which the daemon
-//! keeps only while it runs, for every thread of that agent at once.
+//! and the user's [`Limits`] on the provider's account, as the provider last said during a turn or as asked after one,
+//! which the daemon keeps only while it runs, for every thread of that agent at once.
 //!
 //! A thread whose agent takes the user's choice of what it runs on holds that choice, its [`Selection`]: a model, a
 //! [`RuntimeMode`], whether it plans first, and the [`Options`] chosen beside the model. Each message the user sends
@@ -207,7 +207,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 65;
+pub const PROTOCOL_VERSION: u32 = 66;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2009,8 +2009,8 @@ pub struct Context {
 pub enum Limits {
     /// The agent's provider offers no way to hear of them.
     NoSource,
-    /// The provider has said nothing of them since the daemon started, which asks for none: a provider says them only
-    /// in the turns the user starts.
+    /// The provider has said nothing of them since the daemon started: a provider says them only in the turns the
+    /// user starts, or as it is asked after one.
     NotYetKnown,
     /// Each window of them the provider has spoken of, in the order first heard, each as last heard. A window the
     /// provider has not spoken of is not among them.
@@ -2083,6 +2083,7 @@ pub struct Window {
 pub enum Models {
     Opus,
     Sonnet,
+    Fable,
 }
 
 /// How much of a window is used, as a whole percentage from 0 to 100, which is 100 only once all of it is.
