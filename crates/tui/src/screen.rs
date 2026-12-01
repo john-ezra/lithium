@@ -7709,6 +7709,27 @@ mod tests {
         holding("Review the port");
     }
 
+    /// A thread delegated to on another machine asks there, not on its parent's page, so while it asks the parent's
+    /// page says another thread is asking, as for any thread but those whose requests the page asks itself.
+    #[test]
+    fn a_child_on_another_machine_that_asks_is_told_of_on_its_parents_page() {
+        let (app, machines, _) = among(100, 24, Start::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
+        let mini = machines.named("mini").unwrap();
+        let list = |threads: Vec<ThreadSummary>| {
+            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+            let projects = projects_of(&threads);
+            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+        };
+        let on_mini = vec![RemoteChild { machine: "mini".to_owned(), thread: ThreadId(1) }];
+        let parent = summary(THREAD.0, PROJECT, "Earlier question", ThreadState::Working);
+        app.proxy().send(list(vec![ThreadSummary { remote_children: on_mini, ..parent }])).unwrap();
+        let far = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Asking)];
+        app.proxy().send(On { machine: mini, said: list(far) }).unwrap();
+        let shown = settled(&app);
+
+        assert_eq!(above_box(&shown), "another thread is asking · ctrl+t", "{shown}");
+    }
+
     /// Every machine's "No project" shows as one group, holding each machine's threads, and what is done in it goes
     /// to one machine: a key on a thread to that thread's machine, though another machine's thread there has its
     /// number, and a key on the group's row to the "No project" of the machine of the page shown, though the other

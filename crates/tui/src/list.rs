@@ -324,7 +324,7 @@ enum Row<'a> {
     Project(Group<'a>),
     /// A thread of `machine`, with whether its group [spans machines](Group::spans_machines), and the title of that
     /// group where the thread shows outside its folder, as a pinned or a settled thread does; how deep it shows under
-    /// the thread at the top of its [family](Family); and whether that family is on more than one machine, so that
+    /// the thread at the top of its [family](Family); and whether that family is more than the thread alone, so that
     /// each of its rows names its machine, this one's too.
     Thread {
         machine: Machine,
@@ -332,7 +332,7 @@ enum Row<'a> {
         among: bool,
         project: Option<&'a str>,
         depth: usize,
-        mixed: bool,
+        kin: bool,
     },
     /// The settled threads, `count` of them, which show under it while it is `open`.
     Settled {
@@ -888,14 +888,25 @@ impl List {
         }
     }
 
-    /// How many of the list's families ask the user's permission, the thread at the top or one under it, but for
-    /// `besides` itself, on a machine whose daemon can be reached to answer.
+    /// How many of the list's families have a thread that asks the user's permission, the thread at the top or one
+    /// under it, on a machine whose daemon can be reached to answer, but for `besides` and those under it on its own
+    /// machine, whose requests its page asks itself.
     pub fn asking_besides(&self, besides: Option<ThreadAt>) -> usize {
         let family = self.family();
-        let asks = |at: &&ThreadAt| {
-            Some(**at) != besides && !self.down.contains_key(&at.machine) && self.asks(&family, **at, besides)
+        let on_page = |mut at: ThreadAt| loop {
+            match family.parent(at) {
+                _ if Some(at) == besides => break true,
+                Some(parent) if parent.machine == at.machine => at = parent,
+                _ => break false,
+            }
         };
-        self.threads.keys().filter(|at| family.parent(**at).is_none()).filter(asks).count()
+        let asks = |at: &ThreadAt| {
+            !on_page(*at)
+                && !self.down.contains_key(&at.machine)
+                && self.threads.get(at).is_some_and(|thread| thread.state == ThreadState::Asking)
+        };
+        let tops = self.threads.keys().filter(|at| family.parent(**at).is_none());
+        tops.filter(|top| family.members(**top).iter().any(|(at, _)| asks(at))).count()
     }
 
     /// Which of the threads the list holds show under which.
@@ -2033,7 +2044,7 @@ impl List {
                     let shelf = cut_end(app, &shelf, across);
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
-                Row::Thread { machine, thread, among, project, depth, mixed } => {
+                Row::Thread { machine, thread, among, project, depth, kin } => {
                     let stands = self.row_stands(&family, *machine, thread);
                     let (word, color) = stands.word(theme);
                     let (state, state_columns) = match narrow {
@@ -2063,15 +2074,15 @@ impl List {
                     }
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
                     // As T3 Code's row names the machine it is on. Among another machine's threads under one group
-                    // nothing else tells it from them, nor in a family on more than one machine, where this machine
-                    // is named too, so there the title gives way to the name, in a list of any width; anywhere else
-                    // the name comes last, and gives way first.
-                    let machine_name = match mixed {
+                    // nothing else tells it from them, nor in a family, of a thread and those under it, where this
+                    // machine is named too, so there the title gives way to the name, in a list of any width;
+                    // anywhere else the name comes last, and gives way first.
+                    let machine_name = match kin {
                         true => Some(self.machines.name(*machine)),
                         false => self.machines.paired_name(*machine),
                     };
                     let machine_name = machine_name.map(|name| one_line(app, name));
-                    let apart = machine_name.as_ref().filter(|_| *among || *mixed);
+                    let apart = machine_name.as_ref().filter(|_| *among || *kin);
                     let apart = apart.map(|name| cut_end(app, name, room.saturating_sub(TITLE_LEAST + 2)));
                     let apart = apart.filter(|name| !name.is_empty());
                     room -= apart.as_ref().map_or(0, |name| 2 + columns(app, name));
@@ -2495,14 +2506,14 @@ fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadA
     // top's naming `project`.
     let family_rows = |(machine, thread, among, project): (Machine, &'a ThreadSummary, bool, Option<&'a str>)| {
         let members = family.members(At::new(machine, thread.id));
-        let mixed = members.iter().any(|(at, _)| at.machine != machine);
+        let kin = members.len() > 1;
         members.into_iter().map(move |(at, depth)| Row::Thread {
             machine: at.machine,
             thread: &threads[&at],
             among,
             project: project.filter(|_| depth == 0),
             depth,
-            mixed,
+            kin,
         })
     };
     let mut folders = Vec::with_capacity(projects.len() + threads.len());
