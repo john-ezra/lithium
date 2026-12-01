@@ -65,9 +65,9 @@ pub const CONVERSATION_BESIDE_SESSION: u16 = 3;
 /// message box with one line and the rows around it; and the keys that answer the request with the first row of its
 /// line, which says what they answer, whole or not at all. Then, as far as the rows go: the rest of the request's
 /// line; the choice of a worktree for a new thread; what the page says of the daemon; the notice; the message box's
-/// further lines; the conversation, to [`CONVERSATION_LEAST`]; the glance; and the conversation all that is left. The conversation gives
-/// the request its gap once it has a row besides, and then the session row its row while it keeps
-/// [`CONVERSATION_BESIDE_SESSION`] of its own.
+/// further lines; the conversation, to [`CONVERSATION_LEAST`]; the glance; and the conversation all that is left.
+/// The conversation gives the request its gap once it has a row besides, and then the session row its row while it
+/// keeps [`CONVERSATION_BESIDE_SESSION`] of its own.
 pub fn share(height: u16, wants: Wants) -> Rows {
     let mut left = Left(height);
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };

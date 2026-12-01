@@ -3,7 +3,7 @@
 //! conversation as it reads, its case ignored, in the user's messages and the agent's finished replies; enter steps
 //! to the next match and shift+enter to the one before, round from the last to the first, and escape closes the line.
 //! Each match is marked, the one stepped to more strongly, and the conversation scrolls to bring that one to the
-//! middle of its rows, clear of the popup.
+//! middle of its rows.
 
 use crate::dialog;
 use crate::fit::columns;
