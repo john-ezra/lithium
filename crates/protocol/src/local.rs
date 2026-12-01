@@ -104,6 +104,29 @@ pub fn refuse_unread_settings() -> Result<(), String> {
     }
 }
 
+/// The path this program was started by, as the shell that started it found it, links and all, where that leads to
+/// this program, and else this program's own path. A path with a slash in it was given as it is; a bare name was
+/// found on `PATH`. Once an upgrade moves a link in that path, as mise moves its own for a version, the path leads to
+/// another program and this one's own path is returned instead.
+pub fn started_as() -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |path: &Path| {
+        std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+    };
+    let this = std::env::current_exe()?.canonicalize()?;
+    let given = std::env::args_os().next().map(PathBuf::from).and_then(|given| {
+        if given.as_os_str().as_bytes().contains(&b'/') {
+            std::path::absolute(given).ok()
+        } else {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|folder| folder.join(&given))
+                .find(|path| executable(path))
+        }
+    });
+    Ok(given.filter(|given| given.canonicalize().is_ok_and(|given| given == this)).unwrap_or(this))
+}
+
 /// An account on this machine, by its user id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalUser(pub u32);

@@ -24,10 +24,9 @@ mod manager;
 pub use login::take_login_environment;
 
 use lithium_protocol::machines::{ReachableBy, SHARED_PORT};
+use lithium_protocol::started_as;
 use manager::Manager;
 use std::ffi::OsString;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -269,27 +268,6 @@ fn shell_quoted(value: &str) -> String {
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
     }
-}
-
-/// The path this program was started by, as the shell that started it found it, links and all, where that leads to
-/// this program, and else this program's own path. A path with a slash in it was given as it is; a bare name was
-/// found on `PATH`.
-fn started_as() -> std::io::Result<PathBuf> {
-    let this = std::env::current_exe()?.canonicalize()?;
-    let given = std::env::args_os().next().map(PathBuf::from).and_then(|given| {
-        if given.as_os_str().as_bytes().contains(&b'/') {
-            std::path::absolute(given).ok()
-        } else {
-            std::env::split_paths(&std::env::var_os("PATH")?)
-                .map(|folder| folder.join(&given))
-                .find(|path| executable(path))
-        }
-    });
-    Ok(given.filter(|given| given.canonicalize().is_ok_and(|given| given == this)).unwrap_or(this))
-}
-
-fn executable(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
 }
 
 /// Writes `text` to `file`, making the folders to it, beside it first and then renamed into place, so that the

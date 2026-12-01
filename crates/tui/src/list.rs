@@ -2339,7 +2339,7 @@ fn capitalized(word: &str) -> String {
 }
 
 /// Whether a thread that stands so runs, a turn or a message waiting for one.
-fn runs(state: ThreadState) -> bool {
+pub(crate) fn runs(state: ThreadState) -> bool {
     matches!(state, ThreadState::Working | ThreadState::Asking)
 }
 
