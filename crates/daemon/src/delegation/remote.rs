@@ -294,7 +294,7 @@ pub(crate) async fn delegate(
         Refusal::new("internal_error", format!("{machine} did not take the task's message: {reason}"))
     })?;
 
-    let begun = parent.start_task(asked.request.as_deref(), |task, after| Task {
+    let begun = parent.start_task(asked.request.as_deref(), &asked.calls, |task, after| Task {
         id: task,
         child: id,
         machine: Some(machine.clone()),
@@ -308,7 +308,7 @@ pub(crate) async fn delegate(
         native: None,
         progress: None,
         started: None,
-        by_call: true,
+        call: None,
     });
     let task = match begun {
         Ok(Begun::New(task)) => task,

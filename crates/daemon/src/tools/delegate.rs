@@ -5,7 +5,7 @@ use super::Caller;
 use super::arguments::{interaction_mode, invalid, number, object, one_of, runtime_mode, text, timeout};
 use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
 use crate::delegation::{self, Asked, mode_name, remote, status_name};
-use lithium_protocol::{ItemKind, ItemState, ProjectId, RuntimeMode, Task, ThreadState};
+use lithium_protocol::{Attachment, ItemId, ItemKind, ItemState, ProjectId, RuntimeMode, Task, ThreadState};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
@@ -146,6 +146,7 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> Calling {
             mode: runtime_mode(&arguments)?,
             plan: interaction_mode(&arguments)?,
             request: text(&arguments, "clientRequestId", REQUEST_LIMIT)?,
+            calls: calls_asking(&caller, &arguments).await,
         };
         let machine = text(&target, "environmentId", usize::MAX)?;
         let project = number(&target, "projectId", 0)?.map(|project| ProjectId(project as u64));
@@ -175,6 +176,29 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> Calling {
         };
         read(&caller, task.id, waited.is_some_and(|ended| !ended)).await
     })
+}
+
+/// The tool calls of the calling thread's that run and that no task was delegated by, in order, whose input is
+/// `arguments`: those this call may be, by which its task shows in place of its call, as T3 Code matches a
+/// delegation's row to its child's card.
+async fn calls_asking(caller: &Caller, arguments: &Map<String, Value>) -> Vec<ItemId> {
+    let Some(thread) = caller.daemon.thread(caller.thread) else { return Vec::new() };
+    let mut calls = Vec::new();
+    for (call, input) in thread.unclaimed_calls() {
+        let text = match input {
+            Attachment::Inline { text, .. } => text,
+            Attachment::Stored { sha256, .. } => match caller.daemon.content(sha256).await {
+                Ok(text) => text,
+                Err(_) => continue,
+            },
+            // A tool's input is what its agent wrote, never a file the user attached.
+            Attachment::File { .. } => continue,
+        };
+        if serde_json::from_str::<Map<String, Value>>(&text).is_ok_and(|given| given == *arguments) {
+            calls.push(call);
+        }
+    }
+    calls
 }
 
 /// Waits for `task` as [`delegation::wait`] says, and says whether it ended.

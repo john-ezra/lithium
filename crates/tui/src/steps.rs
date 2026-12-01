@@ -31,16 +31,14 @@ pub fn layout(thread: &Thread, opened: &HashSet<ItemId>) -> Layout {
 /// that is no such call, so that tasks delegated one call after another show together.
 pub type Delegations = HashMap<ItemId, ItemId>;
 
-/// The [`Delegations`] of `thread`: each tool call that delegated a task [by its call](Task::by_call), unless it
-/// failed, as T3 Code leaves out only a delegation's row whose own child has a card, and keeps a failed one.
+/// The [`Delegations`] of `thread`: each task's own [call](Task::call), unless it failed, as T3 Code leaves out only
+/// the row of a delegation whose task is the card's, and keeps a failed one.
 pub fn delegations(thread: &Thread) -> Delegations {
-    let started: HashSet<ItemId> =
-        thread.tasks.iter().filter(|task| task.by_call).filter_map(|task| task.after).collect();
+    let calls: HashSet<ItemId> = thread.tasks.iter().filter_map(|task| task.call).collect();
     let mut delegations = HashMap::new();
     let mut before = None;
     for item in &thread.items {
-        let delegated =
-            item.kind == ItemKind::ToolCall && item.state != ItemState::Failed && started.contains(&item.id);
+        let delegated = item.kind == ItemKind::ToolCall && item.state != ItemState::Failed && calls.contains(&item.id);
         match before {
             Some(before) if delegated => {
                 delegations.insert(item.id, before);

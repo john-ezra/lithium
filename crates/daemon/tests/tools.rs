@@ -34,6 +34,8 @@ const HOLD: &str = "Hold the turn.";
 const EXIT: &str = "Exit after the turn.";
 const STOP: &str = "Stop in the middle of the turn.";
 const STDERR: &str = "Only stderr holds this.";
+const BATCH: &str = "Batch the calls. Hold the turn.";
+const BATCHED: &str = r#"{"task":"Review it.","target":{"agent":"test"}}"#;
 
 /// The model the stand-in for Claude's adapter says every turn runs on, and the name Claude's list gives it.
 const RUNS_ON: &str = "stand-in-model";
@@ -43,7 +45,8 @@ const LISTED_AS: &str = "stand-in";
 /// answers each message with the turn that takes it up, as the adapter passes on what Claude Code says, on the model
 /// and in the mode the turn's first line names. A turn of [`HOLD`] ends only once the daemon writes the adapter
 /// another line, as it does when the user interrupts, and the stand-in exits once a turn of [`EXIT`] ends, or when its
-/// input does, and in the middle of a turn of [`STOP`].
+/// input does, and in the middle of a turn of [`STOP`]. A turn of [`BATCH`] opens with one message of three tool calls,
+/// the middle one delegating as [`BATCHED`] asks and the others searching the web.
 const STAND_IN: &str = r#"
 OPTIONS=$1
 read -r options || exit 0
@@ -53,6 +56,7 @@ while read -r message; do
     uuid=${message#*\"uuid\":\"}
     uuid=${uuid%%\"*}
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"s","model":"stand-in-model","permissionMode":"default","user_message_uuids":["%s"]}\n' "$uuid"
+    case "$message" in *"Batch the calls."*) printf '{"type":"assistant","message":{"id":"b","role":"assistant","content":[{"type":"tool_use","id":"toolu_a","name":"WebSearch","input":{"query":"parsers"}},{"type":"tool_use","id":"toolu_d","name":"mcp__lithium__delegate_task","input":{"task":"Review it.","target":{"agent":"test"}}},{"type":"tool_use","id":"toolu_b","name":"WebSearch","input":{"query":"parsers"}}]},"parent_tool_use_id":null,"session_id":"s"}\n' ;; esac
     case "$message" in *"Hold the turn."*) read -r _ || exit 0 ;; esac
     printf '{"type":"assistant","message":{"id":"m","role":"assistant","content":[{"type":"text","text":"Done."}]},"parent_tool_use_id":null,"session_id":"s"}\n'
     case "$message" in *"Stop in the middle of the turn."*) echo 'Only stderr holds this.' >&2; exit 3 ;; esac
@@ -551,6 +555,32 @@ async fn a_delegated_tasks_result_reaches_the_parents_record_and_wakes_it() {
         child.items.first().map(|item| (item.kind, item.text.as_str())),
         Some((ItemKind::UserMessage, "Say hello."))
     );
+}
+
+/// A task delegated by one of several calls its agent made at once is known by that call, its input being what was
+/// asked, and not by whichever call came first or last, so that only that call's row gives way to the task's card.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_is_known_by_the_call_that_delegated_it_among_calls_made_at_once() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, BATCH).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let given = |thread: &Thread| {
+        let calls = thread.items.iter().filter(|item| item.kind == ItemKind::ToolCall);
+        calls
+            .map(|item| item.input.as_ref().map(|_| item.id))
+            .collect::<Option<Vec<_>>>()
+            .filter(|calls| calls.len() == 3)
+    };
+    client.follow_until(&mut thread, |thread| given(thread).is_some()).await;
+
+    bridge.delegate(serde_json::from_str(BATCHED).unwrap()).await;
+    client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
+
+    let calls = given(&thread).unwrap();
+    assert_eq!(thread.task(1).unwrap().call, Some(calls[1]), "{:?}", thread.items);
+    interrupt(&mut client, &mut thread).await;
 }
 
 /// A task's result says its child ran on another model than the one asked for only where it did: a model the

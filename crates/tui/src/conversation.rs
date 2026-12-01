@@ -3164,7 +3164,7 @@ mod tests {
             native: None,
             progress: None,
             started: None,
-            by_call: false,
+            call: None,
         };
         for message in [waiting(2, "Get a review"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
             app.proxy().send(message).unwrap();
@@ -4050,7 +4050,7 @@ mod tests {
             native: None,
             progress: None,
             started: None,
-            by_call: false,
+            call: None,
         };
         for message in [
             waiting(2, "Get it reviewed"),

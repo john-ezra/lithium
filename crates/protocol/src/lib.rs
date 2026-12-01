@@ -1407,10 +1407,11 @@ pub struct Task {
     /// tasks held their times.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<u64>,
-    /// Whether the agent's call to delegate it started it, which is then the item it shows [`after`](Task::after), the
-    /// thread's latest as that call ran, and which shows only as its card, as T3 Code leaves out a delegation's row.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub by_call: bool,
+    /// The agent's call that delegated it, the tool call item whose input is what the call the daemon answered asked,
+    /// which shows only as the task's card, as T3 Code leaves out a delegation's row once its child's card shows; none
+    /// where no call of the thread's own delegated it, or none matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<ItemId>,
 }
 
 impl Task {
