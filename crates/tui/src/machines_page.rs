@@ -1,10 +1,12 @@
 //! The machines page, which c in the list shows in its place, as T3 Code's settings show the machines it links with:
-//! this machine, how other machines can reach it, which enter there chooses among three, where its daemon listens
-//! for them and where the group dials it, and each code it made that no machine has used yet, with the time it has
-//! left, which enter there revokes, as T3 Code lists its pairing links not yet used; each other machine of its group,
-//! once, with its addresses and how its link stands; and the devices on the tailnet signed in to Tailscale as this
-//! machine's user that are not in the group, which the daemon reads from this machine's Tailscale as the page opens
-//! and again on r, as it exchanges with every member of the group.
+//! this machine, how other machines can reach it, which enter there chooses among three, where its daemon listens for
+//! them and where the group dials it, and each code it made that no machine has used yet, with the time it has left,
+//! which enter there revokes, as T3 Code lists its pairing links not yet used; each other machine of its group that
+//! this machine can reach, once, with its addresses and how its link stands; under a heading of its own each member
+//! that lets no machine in, which only reaches in, with when a link from it stands or last stood, as T3 Code shows a
+//! machine whose network access is off only as a session that reaches it; and the devices on the tailnet signed in to
+//! Tailscale as this machine's user that are not in the group, which the daemon reads from this machine's Tailscale as
+//! the page opens and again on r, as it exchanges with every member of the group.
 //!
 //! The group is one, which every member holds alike: enter on a device adds it to the group with no code, and pairing
 //! by code stays, for a machine not on the tailnet: p pairs with one by its address and code, or by a pairing link,
@@ -18,25 +20,27 @@
 //! the one group.
 //!
 //! Under Agent links the page draws the group's agent links as T3 Code's settings draw its peer links between
-//! environments, a node for each and an edge for each link: a box for each machine in a row, this one first, saying
-//! how many links it has out, and under the boxes an arrow for each agent link that is on, which lets the agents of
-//! the machine at its tail delegate to the machine at its head, apart from showing its threads here. As in a sequence
-//! diagram, each box has a lifeline hanging from it and each arrow runs along a line of its own between two lifelines,
-//! so that the drawing needs no routing and never crosses itself, whatever the number of machines. A machine comes to
-//! be a member with each of its own off. The cursor moves along the boxes with the left and right arrows, and onto
-//! each arrow as onto any other row. Enter on a box starts a link from its machine, as T3 Code's Link does: an arrow
-//! pending, its head on the first machine the box does not link to, which the left and right arrows move among those
-//! and enter asks for, at once. Enter on an arrow turns its link off, which is asked first, as T3 Code's Forget is, and
-//! stops agents of that machine starting more work there and leaves a task delegated there to run to its end; b on it
-//! turns on the link the other way, as T3 Code's Link back does. This machine's links are what its daemon tells of its
-//! members. Every other machine's are what that member said when this machine's daemon last asked it, which the page
-//! has it do for each member apart, so that each shows as its member answers and one slow to answer holds up no other:
-//! as the page opens, on r, and, every member, as one comes or goes, or comes to be askable or stops being so, while
-//! the page is open, and as one of its links is turned, when its links become what the member answered. A member's
-//! links have one request out at most, whose answer alone they take: a turn of one takes the place of a read, and no
-//! read is made of them while a turn is out, as the turn's answer is the links as they then stand. A member that did
-//! not answer, cannot be dialed, is switched off here, or runs an earlier Lithium has its links said not to be known,
-//! and why, with no arrow drawn from it, as T3 Code says of an environment whose links it cannot read.
+//! environments, a node for each and an edge for each link: a box in a row for this machine, first, and each member it
+//! can reach, and for a member that lets no machine in only where an arrow points at it, as T3 Code shows a machine
+//! known only through a link, each saying how many links it has out, and under the boxes an arrow for each agent link
+//! that is on, which lets the agents of the machine at its tail delegate to the machine at its head, apart from showing
+//! its threads here. As in a sequence diagram, each box has a lifeline hanging from it and each arrow runs along a line
+//! of its own between two lifelines, so that the drawing needs no routing and never crosses itself, whatever the number
+//! of machines. A machine comes to be a member with each of its own off. The cursor moves along the boxes with the left
+//! and right arrows, and onto each arrow as onto any other row. Enter on a box starts a link from its machine, as T3
+//! Code's Link does: an arrow pending, its head on the first machine the box does not link to, which the left and right
+//! arrows move among those and enter asks for, at once. Enter on an arrow turns its link off, which is asked first, as
+//! T3 Code's Forget is, and stops agents of that machine starting more work there and leaves a task delegated there to
+//! run to its end; b on it turns on the link the other way, as T3 Code's Link back does. This machine's links are what
+//! its daemon tells of its members. Every other machine's are what that member said when this machine's daemon last
+//! asked it, which the page has it do for each member apart, so that each shows as its member answers and one slow to
+//! answer holds up no other: as the page opens, on r, and, every member, as one comes or goes, or comes to be askable
+//! or stops being so, while the page is open, and as one of its links is turned, when its links become what the member
+//! answered. A member's links have one request out at most, whose answer alone they take: a turn of one takes the place
+//! of a read, and no read is made of them while a turn is out, as the turn's answer is the links as they then stand. A
+//! member that lets no machine in is not asked. It, and a member that did not answer, is switched off here, or runs an
+//! earlier Lithium, has its links said not to be known, and why, with no arrow drawn from it, as T3 Code says of an
+//! environment whose links it cannot read.
 //!
 //! Each goes to this machine's daemon, which alone pairs and keeps the group, and knows a machine by its key, and
 //! which tells the interface of every change, by whichever client or member, as
@@ -52,7 +56,8 @@ use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::link::{Answered, Disconnected};
 use crate::machines::{
-    self, ADDRESS_FAULT, THIS_MACHINE, clock, is_pairing_link, lasting, not_known, pairing_link, read_pairing_link,
+    self, ADDRESS_FAULT, LETS_NO_MACHINE_IN, THIS_MACHINE, can_reach, clock, is_pairing_link, lasting, not_known,
+    pairing_link, read_pairing_link,
 };
 use lithium_protocol::machines::{
     AgentLink, Held, MachinesAnswer, MachinesRequest, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
@@ -334,7 +339,7 @@ impl MachinesPage {
     /// used or revoked. A member's view closes once it is no longer listed, and a question about a member goes, said to
     /// have, once anything of it the view switches changes, so that what is confirmed is always asked of the member as
     /// it shows. Where a member comes or goes while the page is open, or comes to be askable or stops being so, switched
-    /// on here and dialable, every member is asked for its agent links again, as the page asks as it opens, since a
+    /// on here and reachable, every member is asked for its agent links again, as the page asks as it opens, since a
     /// member may hold a link to the one that came, a name that went may come to name another machine, and links not
     /// known for want of being askable can now be known: which this says.
     pub fn listed(
@@ -361,12 +366,9 @@ impl MachinesPage {
             }
         }
         self.opened.take_if(|(name, _)| listed(name).is_none());
-        // Who is a member, and whether the daemon can ask each, as switched on here and dialable.
+        // Who is a member, and whether the daemon can ask each, as switched on here and reachable.
         let askable = |members: &[Member]| {
-            members
-                .iter()
-                .map(|member| (member.name.clone(), !member.off && member.can_be_dialed()))
-                .collect::<Vec<_>>()
+            members.iter().map(|member| (member.name.clone(), !member.off && can_reach(member))).collect::<Vec<_>>()
         };
         let changed = self.members.as_deref().map(askable) != Some(askable(&members));
         self.keeping_cursor(|page| {
@@ -449,11 +451,13 @@ impl MachinesPage {
         (!asks.is_empty()).then_some(Chosen::Ask(asks))
     }
 
-    /// The requests for the agent links of every member listed but one whose links have a set out, each numbered and
-    /// in the place of a read out of them, letting go of those of each machine no longer listed, if the page is open.
+    /// The requests for the agent links of every member listed that this machine can reach but one whose links have a
+    /// set out, each numbered and in the place of a read out of them, letting go of those of each other machine, if the
+    /// page is open.
     fn ask_agent_links(&mut self) -> Vec<(u64, MachinesRequest)> {
         let Some(heard) = &mut self.heard else { return Vec::new() };
-        let names: Vec<String> = self.members.iter().flatten().map(|member| member.name.clone()).collect();
+        let reached = self.members.iter().flatten().filter(|member| can_reach(member));
+        let names: Vec<String> = reached.map(|member| member.name.clone()).collect();
         heard.retain(|name, _| names.contains(name));
         let mut asks = Vec::new();
         for name in names {
@@ -883,11 +887,18 @@ impl MachinesPage {
         self.still_asked();
     }
 
-    /// The machines under Agent links, in the order their boxes show: this machine, as `None`, then each member by its
-    /// name, as the daemon lists them.
+    /// The machines under Agent links, in the order their boxes show: this machine, as `None`, then each member this
+    /// machine can reach, by its name, as the daemon lists them, then each it cannot reach that a link shown points at,
+    /// as T3 Code shows a machine known only through a link.
     fn machines(&self) -> Vec<Option<String>> {
-        let members = self.members.iter().flatten().map(|member| Some(member.name.clone()));
-        std::iter::once(None).chain(members).collect()
+        let members = self.members.iter().flatten();
+        let reached = members.clone().filter(|member| can_reach(member)).map(|member| Some(member.name.clone()));
+        let mut machines: Vec<Option<String>> = std::iter::once(None).chain(reached).collect();
+        let in_only = members.filter(|member| !can_reach(member)).map(|member| Some(member.name.clone()));
+        let pointed_at: Vec<_> =
+            in_only.filter(|to| machines.iter().any(|from| self.cell(from, to) == Some(true))).collect();
+        machines.extend(pointed_at);
+        machines
     }
 
     /// The agent links of `from` that show, as its machine last said them, or why none show.
@@ -901,6 +912,9 @@ impl MachinesPage {
                 _ => Err(Unshown::NotKnown("not yet told by the daemon".to_owned())),
             };
         };
+        if self.member(name).is_some_and(|member| !can_reach(member)) {
+            return Err(Unshown::NotKnown(LETS_NO_MACHINE_IN.to_owned()));
+        }
         let heard = self.heard.as_ref().and_then(|heard| heard.get(name));
         match heard.map(|heard| (&heard.held, matches!(heard.out, Some(Out::Read(_))))) {
             Some((Some(Ok(Held::Known { links })), _)) => Ok(links.clone()),
@@ -935,10 +949,10 @@ impl MachinesPage {
         self.machines().into_iter().filter(|to| self.cell(from, to) == Some(false)).collect()
     }
 
-    /// The machine whose box the cursor is on while it is on the boxes: the one it was last moved to, while that is
-    /// listed, or else this machine.
+    /// The machine whose box the cursor is on while it is on the boxes: the one it was last moved to, while that has a
+    /// box, or else this machine.
     fn boxed(&self) -> Option<String> {
-        self.at_box.clone().filter(|name| self.member(name).is_some())
+        self.at_box.clone().filter(|name| self.machines().contains(&Some(name.clone())))
     }
 
     /// The member the daemon knows as `name`, if it is listed.
@@ -956,9 +970,12 @@ impl MachinesPage {
         let Some(members) = &self.members else { return Vec::new() };
         let codes = self.unused().map(|code| Row::Code(code.id));
         let arrows = self.arrows().into_iter().map(|(from, to)| Row::Arrow(from, to));
-        let links =
-            if members.is_empty() { Vec::new() } else { std::iter::once(Row::Machines).chain(arrows).collect() };
-        let members = members.iter().map(|member| Row::Member(member.name.clone()));
+        let links = match members.iter().any(can_reach) {
+            true => std::iter::once(Row::Machines).chain(arrows).collect(),
+            false => Vec::new(),
+        };
+        let (reached, in_only): (Vec<&Member>, Vec<&Member>) = members.iter().partition(|member| can_reach(member));
+        let members = reached.into_iter().chain(in_only).map(|member| Row::Member(member.name.clone()));
         let devices = self.outside().filter_map(|device| device.addresses.first().copied().map(Row::Device));
         [Row::Reachable].into_iter().chain(codes).chain(members).chain(links).chain(devices).collect()
     }
@@ -1194,10 +1211,11 @@ impl MachinesPage {
         }
         lines.text("");
         lines.text("Connected devices");
+        let (reached, in_only): (Vec<&Member>, Vec<&Member>) = members.iter().partition(|member| can_reach(member));
         let named: Vec<[String; 2]> =
-            members.iter().map(|member| [one_line(app, &member.name), addresses_or(&member.addresses, "")]).collect();
+            reached.iter().map(|member| [one_line(app, &member.name), addresses_or(&member.addresses, "")]).collect();
         let widths = [0, 1].map(|column| named.iter().map(|cells| columns(app, &cells[column])).max().unwrap_or(0));
-        for (member, [name, addresses]) in members.iter().zip(named) {
+        for (member, [name, addresses]) in reached.iter().zip(named) {
             let chosen = self.cursor.as_ref() == Some(&Row::Member(member.name.clone()));
             let disconnected = down(&member.name);
             let (word, color) = stands(self.theme, member, disconnected);
@@ -1209,9 +1227,21 @@ impl MachinesPage {
             ];
             lines.add(Some(chosen), &parts, None);
         }
-        if members.is_empty() {
+        if reached.is_empty() {
             lines.said("None yet: enter on a device below connects it, and p pairs with one by code.", 4);
-        } else {
+        }
+        if !in_only.is_empty() {
+            lines.text("");
+            let note = format!("{LETS_NO_MACHINE_IN}, so nothing here reaches it");
+            lines.add(None, &[("Reaches in only".to_owned(), None), (note, muted)], None);
+            let width = in_only.iter().map(|member| columns(app, &one_line(app, &member.name))).max().unwrap_or(0);
+            for member in in_only {
+                let chosen = self.cursor.as_ref() == Some(&Row::Member(member.name.clone()));
+                let parts = [(pad(app, &one_line(app, &member.name), width), None), (self.connected(member), muted)];
+                lines.add(Some(chosen), &parts, None);
+            }
+        }
+        if !reached.is_empty() {
             self.links_lines(lines);
         }
         let made = self.code.as_ref().and_then(|made| Some((made, self.unused().find(|code| code.id == made.id)?)));
@@ -1423,28 +1453,22 @@ impl MachinesPage {
     fn view_lines<'a>(&self, lines: &mut Lines, member: &Member, down: &impl Fn(&str) -> Option<&'a Disconnected>) {
         let (app, muted) = (lines.app, Some(self.theme.muted));
         let name = one_line(app, &member.name);
-        let disconnected = down(&member.name);
-        let addresses = member.can_be_dialed().then(|| (addresses_or(&member.addresses, ""), muted));
-        let heading =
-            [(name.clone(), None)].into_iter().chain(addresses).chain([stands(self.theme, member, disconnected)]);
+        let reached = can_reach(member);
+        // A link this machine tries to one that lets no machine in is refused, which says nothing of it.
+        let disconnected = down(&member.name).filter(|_| reached);
+        let stood =
+            reached.then(|| [(addresses_or(&member.addresses, ""), muted), stands(self.theme, member, disconnected)]);
+        let heading = [(name.clone(), None)].into_iter().chain(stood.into_iter().flatten());
         lines.add(None, &heading.collect::<Vec<_>>(), None);
         if let Some(disconnected) = disconnected {
             lines.said(&shown_reason(app, &disconnected.reason), 0);
         }
         lines.said(&self.connected(member), 0);
-        if !member.can_be_dialed() {
+        if !reached {
             lines.said(
                 &format!(
-                    "{name} listens nowhere the group knows of, so no machine dials it: it links to the others where \
-                     it can, and learns of the group as it does."
-                ),
-                0,
-            );
-        } else if member.listens_nowhere {
-            lines.said(
-                &format!(
-                    "{name} says it can be reached by nobody: its daemon listens nowhere, so a link to it is refused \
-                     until it lets machines in again."
+                    "{name} {LETS_NO_MACHINE_IN}, so nothing here reaches it. It links to this machine where it \
+                     can, and learns of the group as it does."
                 ),
                 0,
             );
@@ -1634,12 +1658,11 @@ impl<'a> Drawing<'a> {
     }
 }
 
-/// The word for how the link from here to `member` stands: none where it is switched off or cannot be dialed, down as
-/// `disconnected` says, or else connected, in `theme`'s color for it.
+/// The word for how the link from here to `member`, one this machine can reach, stands: none where it is switched off,
+/// down as `disconnected` says, or else connected, in `theme`'s color for it.
 fn stands(theme: Theme, member: &Member, disconnected: Option<&Disconnected>) -> Part {
     match disconnected {
         _ if member.off => ("switched off".to_owned(), Some(theme.muted)),
-        _ if !member.can_be_dialed() => ("cannot be dialed".to_owned(), Some(theme.muted)),
         Some(disconnected) => {
             let word = if disconnected.retrying { "reconnecting" } else { "disconnected" };
             (word.to_owned(), Some(theme.warning))
@@ -1926,6 +1949,38 @@ mod tests {
         assert!(frame.contains("Agents on studio may work on this machine now."), "{frame}");
         assert_eq!(arrows(&again), pairs(&[]), "{again}");
         assert!(again.contains("Agents on studio may no longer start work on this machine"), "{again}");
+    }
+
+    /// A member shows among the connected devices, and has a box under Agent links, only where this machine can reach
+    /// it: one that lets no machine in, as one the group knows nowhere to dial or one that says it listens nowhere,
+    /// shows in the block under them, and has a box only where an arrow points at it.
+    #[test]
+    fn a_member_this_machine_cannot_reach_is_not_shown_as_connected() {
+        let (app, _) = starting(100, 40, Start::Projects { agent: None });
+        app.press("c");
+        let hs420 = Member { listens_nowhere: true, ..member("hs420") };
+        let nas = Member { addresses: Vec::new(), agent_link: true, ..member("nas") };
+        app.proxy().send(listed(vec![hs420, member("mac-mini"), nas])).unwrap();
+        let frame = settled(&app);
+
+        let mut blocks = vec![Vec::new()];
+        for line in frame.lines() {
+            match line.trim().is_empty() {
+                true => blocks.push(Vec::new()),
+                false => blocks.last_mut().unwrap().push(line),
+            }
+        }
+        blocks.retain(|block| !block.is_empty());
+        let at = blocks.iter().position(|block| block[0].trim() == "Connected devices").expect(&frame);
+        let shown_in = |block: &[&str]| {
+            let names = ["mac-mini", "hs420", "nas"];
+            let shows = |name: &&str| block.iter().any(|line| line.split_whitespace().any(|word| word == *name));
+            names.into_iter().filter(shows).collect::<Vec<_>>()
+        };
+        assert_eq!(shown_in(&blocks[at]), ["mac-mini"], "{frame}");
+        assert_eq!(shown_in(&blocks[at + 1]), ["hs420", "nas"], "{frame}");
+        let boxes: Vec<String> = drawn(&frame).0.into_iter().map(|(name, _)| name).collect();
+        assert_eq!(boxes, ["This machine", "mac-mini", "nas"], "{frame}");
     }
 
     /// The row says how this machine can be reached only while the daemon that said it is there: once it is lost the

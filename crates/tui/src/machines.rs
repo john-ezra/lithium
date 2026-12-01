@@ -47,15 +47,17 @@ address, port 7300, and the group dials it at each of those that is a particular
 given one of them, by its name or its address, it adds it to the group with no code, dialing it at port 7300 or the
 --port given. This machine knows it as its own Tailscale names it, unless given <name>, or by the name it knows it by
 already, and it knows this machine as its Tailscale names this one. --list shows each other member, with where the
-group dials it, whether it is switched off, whether its agent link is on, and when a link last stood between it and
-this machine, then where the group dials this machine, then each code not yet used, by its number, with the time it
-has left, then how this machine can be reached and where its daemon listens. --forget removes a member from the
-group, for every member: each link to it ends, and it keeps a group of itself alone. --switch-off keeps a member, by
-its name, and links nothing here to it: each task delegated there from this machine is told to stop, and it says how
-many, its threads are not shown, and no agent here works there, until --switch-on, with nothing paired anew.
+group dials it, or, last, that it lets no machine in where nothing here can reach it, whether it is switched off,
+whether its agent link is on, and when a link last stood between it and this machine, then where the group dials this
+machine, then each code not yet used, by its number, with the time it has left, then how this machine can be reached
+and where its daemon listens. --forget removes a member from the group, for every member: each link to it ends, and
+it keeps a group of itself alone. --switch-off keeps a member, by its name, and links nothing here to it: each task
+delegated there from this machine is told to stop, and it says how many, its threads are not shown, and no agent here
+works there, until --switch-on, with nothing paired anew.
 --agents shows the group's agent links, each that is on as an arrow from the machine whose agents may start work to
 the machine they may start work on: this machine's, and each other member's as that member says when its daemon is
-asked now, or why they are not known. --agents-on turns on the agent link to a member, by its name, or to this machine, --here,
+asked now, or why they are not known. A member that lets no machine in is not asked, and is named only where an
+arrow points at it. --agents-on turns on the agent link to a member, by its name, or to this machine, --here,
 which lets the agents of the machine that keeps it work there: delegate tasks there, read its threads, and ask what
 runs there. It is this machine's own, or, with --from, that member's, which its daemon is asked to turn. A machine
 that comes to be a member has each of its own off. --agents-off turns it off, so that its agents start no more work
@@ -113,6 +115,16 @@ pub fn done(request: &MachinesRequest) -> Option<String> {
 /// What the machines page and `--agents` call this machine.
 pub const THIS_MACHINE: &str = "This machine";
 
+/// What the machines page and `pair` say of a member this machine cannot reach, in words that follow its name.
+pub const LETS_NO_MACHINE_IN: &str = "lets no machine in";
+
+/// Whether this machine can reach `member`: the group knows where to dial it, and it does not say it listens nowhere.
+/// One switched off here, or that is dialable and does not answer, still can, as T3 Code keeps an environment it is
+/// not connected to, where one that lets no machine in is only a client that reaches in.
+pub fn can_reach(member: &Member) -> bool {
+    member.can_be_dialed() && !member.listens_nowhere
+}
+
 /// Why a member's agent links are not known, `why`, in words that follow "not known: ".
 pub fn not_known(why: NotKnown) -> &'static str {
     match why {
@@ -154,18 +166,24 @@ pub fn agent_link_set(row: &AgentLinksOf, to: Option<&str>, on: bool) -> Result<
     }
 }
 
-/// What `--agents` prints of `machines`, the group's agent links, this machine's first: an arrow for each link that
-/// is on, from the machine whose agents start work to the one they may work on, by the first and then by the second
-/// in the order of `machines`, then a line for each machine that links to none, or whose links are not known, and why.
-fn agent_links_listed(machines: &[AgentLinksOf]) -> String {
+/// What `--agents` prints of `machines`, the group's agent links, this machine's first, and of `in_only`, the members
+/// this machine cannot reach, which were not asked: an arrow for each link that is on, from the machine whose agents
+/// start work to the one they may work on, by the first and then by the second in the order of `machines` and then of
+/// `in_only`, then a line for each machine that links to none, or whose links are not known, and why, which for a
+/// member of `in_only` is only where an arrow points at it, as the machines page draws it a box only then.
+fn agent_links_listed(machines: &[AgentLinksOf], in_only: &[String]) -> String {
     let named = |machine: &Option<String>| machine.as_deref().map_or_else(|| THIS_MACHINE.to_owned(), printable_line);
     let mut listed =
         "Agent links: the agents of the machine before an arrow may start work on the machine after it.".to_owned();
+    let targets: Vec<Option<String>> =
+        machines.iter().map(|row| row.machine.clone()).chain(in_only.iter().cloned().map(Some)).collect();
+    let mut pointed_at = Vec::new();
     for row in machines {
         let Held::Known { links } = &row.held else { continue };
-        for to in machines.iter().map(|to| &to.machine) {
+        for to in &targets {
             if links.iter().any(|link| link.to == *to && link.on) {
                 listed += &format!("\n    {} → {}", named(&row.machine), named(to));
+                pointed_at.push(to);
             }
         }
     }
@@ -179,6 +197,9 @@ fn agent_links_listed(machines: &[AgentLinksOf]) -> String {
                 listed += &format!("\n    {}'s links are not known: {}.", named(&row.machine), not_known(*why));
             }
         }
+    }
+    for name in in_only.iter().filter(|name| pointed_at.iter().any(|to| to.as_ref() == Some(*name))) {
+        listed += &format!("\n    {}'s links are not known: {LETS_NO_MACHINE_IN}.", printable_line(name));
     }
     listed
 }
@@ -390,9 +411,11 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
                 MachinesAnswer::Refused { reason } => return Err(reason),
                 _ => return Err("the daemon answered with what was not asked".to_owned()),
             };
+            let (reached, in_only): (Vec<Member>, Vec<Member>) = members.into_iter().partition(can_reach);
             let mut machines = vec![here];
-            machines.extend(members_agent_links(&members, path).await?);
-            Ok(agent_links_listed(&machines))
+            machines.extend(members_agent_links(&reached, path).await?);
+            let in_only: Vec<String> = in_only.into_iter().map(|member| member.name).collect();
+            Ok(agent_links_listed(&machines, &in_only))
         }
         (MachinesRequest::SetAgentLink { from, to, on }, MachinesAnswer::AgentLinks(row)) if row.machine == from => {
             agent_link_set(&row, to.as_deref(), on)
@@ -436,20 +459,19 @@ async fn members_agent_links(members: &[Member], path: &Path) -> Result<Vec<Agen
     Ok(rows.into_iter().flatten().collect())
 }
 
-/// What `--list` prints of `members`, one to a line, in columns, and of `dialed_at`, where the group dials this
-/// machine.
+/// What `--list` prints of `members`, one to a line, in columns, those this machine cannot reach last, and of
+/// `dialed_at`, where the group dials this machine.
 fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
     let rows: Vec<[String; 3]> = members
         .iter()
+        .filter(|member| can_reach(member))
+        .chain(members.iter().filter(|member| !can_reach(member)))
         .map(|member| {
             let addresses: Vec<String> = member.addresses.iter().map(ToString::to_string).collect();
-            let addresses = if addresses.is_empty() { "cannot be dialed".to_owned() } else { addresses.join(", ") };
+            let addresses = if can_reach(member) { addresses.join(", ") } else { LETS_NO_MACHINE_IN.to_owned() };
             let mut stands = String::new();
             if member.off {
                 stands += "switched off, ";
-            }
-            if member.listens_nowhere {
-                stands += "reached by nobody, ";
             }
             stands += if member.agent_link { "agent link on" } else { "agent link off" };
             // As T3 Code's list of its sessions says of each client, in its words.
