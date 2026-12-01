@@ -121,6 +121,7 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
             delivered: None,
             native: None,
             progress: None,
+            started: None,
         })
         .map_err(not_kept)?;
     let task = match begun {
@@ -212,9 +213,9 @@ pub(crate) fn within(held: &Selection, mode: RuntimeMode, plan: bool) -> Result<
     Ok(())
 }
 
-/// Follows each task of each thread among `threads` that has not ended, as a daemon that comes back does: one whose
-/// child is there, or on another machine, is followed until the child settles, and one whose child was never made
-/// ends failed. `models` lists the models of an agent of this daemon's, by its name.
+/// Follows each task of each thread among `threads` that has not ended, as a daemon that comes back does: a subagent's
+/// is cut short, as [`crate::subagents::cut_short`] says, one whose child is there, or on another machine, is followed
+/// until the child settles, and one whose child was never made ends failed. `models` lists the models of an agent of this daemon's, by its name.
 pub(crate) fn resume(
     store: &Store,
     machines: &Arc<Machines>,
@@ -222,6 +223,7 @@ pub(crate) fn resume(
     models: &dyn Fn(String) -> ListFuture,
 ) {
     for parent in threads {
+        crate::subagents::cut_short(parent);
         let Some((snapshot, _)) = parent.subscribe() else { continue };
         for task in snapshot.tasks.iter().filter(|task| task.ended.is_none()) {
             if task.machine.is_some() {
@@ -358,7 +360,8 @@ pub(crate) async fn result_text(store: &Store, result: &Attachment) -> String {
 }
 
 /// The text of the daemon's message telling a parent's agent what each of the ended tasks `tasks` came to: each whole,
-/// while [`WAKE_BUDGET`] allows, and past that a pointer to `task_status`.
+/// while [`WAKE_BUDGET`] allows, and past that a pointer to `task_status`. A subagent its provider ran is told of as
+/// T3 Code tells of one.
 pub(crate) fn wake_text(tasks: &[&Task]) -> String {
     let mut left = WAKE_BUDGET;
     let told: Vec<String> = tasks
@@ -369,9 +372,16 @@ pub(crate) fn wake_text(tasks: &[&Task]) -> String {
                 Some(machine) => format!("thread {} on {machine}", task.child.0),
                 None => format!("child thread {}", task.child.0),
             };
-            let label = format!("Delegated task {} ({}) in {place} [{status}]", task.id, task.title);
+            let label = match task.is_native() {
+                true => format!("Subagent {status}: {}", task.title),
+                false => format!("Delegated task {} ({}) in {place} [{status}]", task.id, task.title),
+            };
             if let Some(Attachment::Inline { text, .. }) = task.ended.as_ref().map(|ended| &ended.result) {
-                let whole = format!("{label}:\n{text}");
+                let whole = match task.is_native() {
+                    true if text.is_empty() => label.clone(),
+                    true => format!("{label}\n\nResult:\n{text}"),
+                    false => format!("{label}:\n{text}"),
+                };
                 if whole.len() <= left {
                     left -= whole.len();
                     return whole;

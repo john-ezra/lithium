@@ -7,6 +7,7 @@
 //! which read only what Lithium uses and pass over the rest, a part at a time.
 
 use super::attach::Prompts;
+use super::subagents::{self, Launch};
 use crate::agent::Given;
 use lithium_protocol::{
     Command, Context, ItemKind, Model, ModelOption, OptionValue, Options, RuntimeMode, Selection, Setting, Settings,
@@ -55,6 +56,16 @@ pub(crate) enum Step {
     Skipped(String),
     /// How full the session's context window is now, as T3 Code reads Antigravity's `usage_update`.
     Context(Context),
+    /// The call `call` started subagents, as `launch` says, in place of showing as a call.
+    Launched {
+        call: String,
+        launch: Launch,
+    },
+    /// The subagents the call `call` started failed, as `why` says, if Antigravity said.
+    LaunchFailed {
+        call: String,
+        why: Option<String>,
+    },
 }
 
 impl Step {
@@ -93,6 +104,8 @@ pub(crate) struct Translator {
     /// The turn's tool calls, by Antigravity's id for each, kept until the turn ends, so that a request about one
     /// that has ended still shows what was known of it.
     calls: HashMap<String, Call>,
+    /// The turn's calls that started subagents, by Antigravity's id for each, with whether they failed.
+    launches: HashMap<String, bool>,
     keys: u64,
 }
 
@@ -126,7 +139,7 @@ pub(crate) const UNSAID: &str = "Antigravity has not said what this would run.";
 
 impl Translator {
     pub(crate) fn new(session: &str) -> Self {
-        Self { session: session.to_owned(), streaming: None, calls: HashMap::new(), keys: 0 }
+        Self { session: session.to_owned(), streaming: None, calls: HashMap::new(), launches: HashMap::new(), keys: 0 }
     }
 
     fn key(&mut self) -> Key {
@@ -160,7 +173,7 @@ impl Translator {
                 self.call(call, &mut steps);
             }
             SessionUpdate::ToolCallUpdate(call) => {
-                if !self.calls.contains_key(&call.id) {
+                if !self.calls.contains_key(&call.id) && !self.launches.contains_key(&call.id) {
                     self.end_streaming(&mut steps);
                 }
                 self.call(call, &mut steps);
@@ -214,8 +227,31 @@ impl Translator {
     }
 
     /// A call starts the first time Antigravity tells of it, and ends, with what it returned, once it says the call
-    /// completed or failed. What a later update says of its title or input is still kept.
+    /// completed or failed. What a later update says of its title or input is still kept. A call that starts
+    /// subagents, as the first update of it says, shows as them instead, which only its failure ends, as T3 Code reads
+    /// it.
     fn call(&mut self, update: CallUpdate, steps: &mut Vec<Step>) {
+        let failed = matches!(update.status, Some(Status::Failed));
+        if let Some(ended) = self.launches.get_mut(&update.id) {
+            if failed && !std::mem::replace(ended, true) {
+                steps.push(Step::LaunchFailed { call: update.id, why: update.raw_output });
+            }
+            return;
+        }
+        if !self.calls.contains_key(&update.id) {
+            let mcp = update.meta.as_ref().is_some_and(|meta| meta.is_mcp_tool_call == Some(true));
+            let input = update.raw_input.as_ref().map(|input| input.json.as_str());
+            let title = update.title.as_deref().unwrap_or("").trim();
+            let launch = subagents::launch(title, update.kind.as_deref(), mcp, input, update.raw_output.as_deref());
+            if let Some(launch) = launch {
+                self.launches.insert(update.id.clone(), failed);
+                steps.push(Step::Launched { call: update.id.clone(), launch });
+                if failed {
+                    steps.push(Step::LaunchFailed { call: update.id, why: update.raw_output });
+                }
+                return;
+            }
+        }
         let content = match update.content {
             Some(Maybe::Expected(content)) => Some(parts(content, steps)),
             Some(Maybe::Unexpected(_)) => {
@@ -884,6 +920,18 @@ struct CallUpdate {
     /// Read apart from the rest, so that content of a shape the types do not expect costs only itself.
     #[serde(default)]
     content: Option<Maybe<Each<ToolContent>>>,
+    /// What the call returned, where it is text, as Antigravity says why a call failed.
+    #[serde(default, deserialize_with = "lenient")]
+    raw_output: Option<String>,
+    #[serde(default, rename = "_meta", deserialize_with = "lenient")]
+    meta: Option<CallMeta>,
+}
+
+/// What Antigravity says of a call beside the protocol's fields.
+#[derive(Deserialize)]
+struct CallMeta {
+    #[serde(default, deserialize_with = "lenient")]
+    is_mcp_tool_call: Option<bool>,
 }
 
 /// A file a tool call is about.

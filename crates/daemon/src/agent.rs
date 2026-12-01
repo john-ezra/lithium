@@ -439,6 +439,12 @@ impl Turn {
         self.chose.clone().or_else(|| self.record.selection()).unwrap_or_default()
     }
 
+    /// The thread runs on `selection` from now, as its provider reports, which is no choice of the user's: as a
+    /// subagent's replies say the model it runs on.
+    pub(crate) fn select(&mut self, selection: Selection) {
+        self.record.select(selection);
+    }
+
     /// The files the user attached to the message the turn answers, in the order attached, as the daemon keeps them:
     /// none for a turn the agent started by itself.
     pub fn attachments(&self) -> &[Attached] {

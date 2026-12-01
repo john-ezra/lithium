@@ -56,6 +56,9 @@ pub(crate) enum ListChange {
 /// How long an interrupted agent has to stop before the daemon ends its turn without it.
 pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(5);
 
+/// How a turn ends that a daemon that stopped left running.
+const STOPPED_DURING: &str = "The daemon stopped during this turn, so it ended here.";
+
 /// How the turn of a message ends that a daemon handed to the agent and stopped before the agent took it up.
 const HANDED_BEFORE_STOPPING: &str = "The daemon stopped after handing this message to the agent, so it does not know whether the agent took it, and \
      has not sent it again.";
@@ -144,12 +147,15 @@ impl Thread {
         natives: Natives,
     ) -> Self {
         let (id, handed, started_by) = (stored.thread.id, stored.handed, stored.thread.started_by);
+        let native_child = stored.thread.delegated_from.as_ref().is_some_and(|from| from.native);
         let record = Arc::new(Record { natives, ..Record::open(stored, list) });
         let limits = account.follow(&record);
         if let Some(turn) = Turn::left_running(record.clone(), store.clone(), account.clone()) {
-            turn.finish(Ending::Failed(TurnFailed(
-                "The daemon stopped during this turn, so it ended here.".to_owned(),
-            )));
+            // A subagent's child says its subagent was cut short, as its task is, once its parent is served.
+            turn.finish(match native_child {
+                true => Ending::Interrupted(crate::subagents::CUT_SHORT.to_owned()),
+                false => Ending::Failed(TurnFailed(STOPPED_DURING.to_owned())),
+            });
         }
         let handed = record.next_waiting().filter(|message| Some(message.id) == handed);
         if let Some((turn, _)) = handed
@@ -158,7 +164,7 @@ impl Thread {
             turn.finish(Ending::Failed(TurnFailed(HANDED_BEFORE_STOPPING.to_owned())));
         }
         // Tasks that ended as the daemon stopped, before the agent was told of them; the answering below finds it.
-        record.wake();
+        record.wake_unless_settled();
         let ((waiting, waits), (rewinds, rewound)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
         let ended = agent.ended(id);
         let answering = Answering { record: record.clone(), store, account, checkpoints };
@@ -226,14 +232,17 @@ impl Thread {
     /// Has the thread run on `selection` from now, if its agent takes such a choice, as an agent's launch of a thread
     /// with no message has it: what the thread holds is what a message sent with no choice runs on.
     pub(crate) fn select(&self, selection: Selection) {
-        if self.selection().is_some_and(|held| held != selection) {
-            self.record.publish(ThreadEvent::Selected { selection });
-        }
+        self.record.select(selection);
     }
 
     /// The task numbered `id` the thread's agent delegated, as it stands, if there is one.
     pub(crate) fn task(&self, id: u32) -> Option<Task> {
         self.record.lock().thread.task(id).cloned()
+    }
+
+    /// Each task of the subagent the agent's provider names `native`, one for each time it ran, in order.
+    pub(crate) fn runs_of(&self, native: &str) -> Vec<Task> {
+        self.record.runs_of(native)
     }
 
     /// The tasks the thread's agent delegated that have yet to end.
@@ -266,7 +275,31 @@ impl Thread {
     /// Records that the task `task` ended as `status` says, with `result`, if it had not already, and, if no turn
     /// runs, has the agent told of it in a message of the daemon's, which is then answered.
     pub(crate) fn end_task(&self, task: u32, status: TaskStatus, result: Attachment) {
-        if self.record.end_task(task, status, result) {
+        if self.record.end_tasks(vec![(task, status, result)], false) {
+            self.woken(self.record.wake());
+        }
+    }
+
+    /// Records that the task `task` of a subagent the agent's provider runs ended, its provider leaving its end unread,
+    /// so that the agent is told of it as of a delegated task's, as [`Self::end_task`] says.
+    pub(crate) fn end_unread(&self, task: u32, status: TaskStatus, result: Attachment) {
+        if self.record.end_tasks(vec![(task, status, result)], true) {
+            self.woken(self.record.wake());
+        }
+    }
+
+    /// Records that each task `ended` names was cut short as the daemon came back, as [`Self::end_task`] says of one,
+    /// or with `unread`, as [`Self::end_unread`] does, telling the agent of them together, unless the user settled the
+    /// thread, as [`Record::wake_unless_settled`] says.
+    pub(crate) fn cut_tasks(&self, ended: Vec<(u32, TaskStatus, Attachment)>, unread: bool) {
+        if self.record.end_tasks(ended, unread) {
+            self.woken(self.record.wake_unless_settled());
+        }
+    }
+
+    /// Has the answering find the wake just queued, if `woken`.
+    fn woken(&self, woken: bool) {
+        if woken {
             // Fails only once the runtime is shutting down, which ends the thread's task.
             let _ = self.waiting.send(());
         }
@@ -275,6 +308,12 @@ impl Thread {
     /// Records that the agent read what the task `task` came to, if it has ended and was not delivered before.
     pub(crate) fn deliver(&self, task: u32) {
         self.record.deliver(task);
+    }
+
+    /// Records that the subagent the task `task` runs as runs on `selection`, as its provider reports, if the task has
+    /// yet to end.
+    pub(crate) fn select_task(&self, task: u32, selection: Selection) {
+        self.record.select_task(task, selection);
     }
 
     /// Tells the thread's clients what the subagent the task `task` runs as says it is doing now, as
@@ -1158,6 +1197,14 @@ impl Record {
         self.lock().thread.selection.clone()
     }
 
+    /// Has the thread run on `selection` from now, if its agent takes such a choice and it runs on another.
+    pub(crate) fn select(&self, selection: Selection) {
+        let mut state = self.lock();
+        if state.thread.selection.as_ref().is_some_and(|held| *held != selection) {
+            Self::publish_locked(&mut state, ThreadEvent::Selected { selection });
+        }
+    }
+
     /// Publishes `event`, and says whether it was recorded, which it is unless the store has closed.
     pub(crate) fn publish(&self, event: ThreadEvent) -> bool {
         Self::publish_locked(&mut self.lock(), event)
@@ -1280,8 +1327,8 @@ impl Record {
     }
 
     /// Records that the thread's agent delegated a task, which `task` makes of its number and of the thread's latest
-    /// item, once the file has it; unless the thread holds a task the agent named `request` already, which is returned
-    /// instead. The error says why the file could not take it, when there is no task.
+    /// item, as starting now, once the file has it; unless the thread holds a task the agent named `request` already,
+    /// which is returned instead. The error says why the file could not take it, when there is no task.
     pub(crate) fn start_task(
         &self,
         request: Option<&str>,
@@ -1293,7 +1340,8 @@ impl Record {
             return Ok(Begun::Again(held.clone()));
         }
         let id = u32::try_from(state.thread.tasks.len() + 1).map_err(|_| "the thread has delegated too many tasks")?;
-        let task = task(id, state.thread.items.last().map(|item| item.id));
+        let task =
+            Task { started: Some(crate::projects::now()), ..task(id, state.thread.items.last().map(|item| item.id)) };
         let started = ThreadEvent::TaskStarted { task: Box::new(task.clone()) };
         match state.journal.record_whole(&started) {
             Ok(()) => {}
@@ -1304,20 +1352,40 @@ impl Record {
         Ok(Begun::New(task))
     }
 
-    /// Records that the task `task` ended as `status` says, with `result`, unless it ended already, and says whether a
-    /// wake was queued for it then, as one is when no turn runs. A subagent the agent's provider ran is delivered as it
-    /// ends, since the agent heard of its end from its provider.
-    fn end_task(&self, task: u32, status: TaskStatus, result: Attachment) -> bool {
+    /// Records that each task `ended` names ended as it says, with its result, unless it ended already, and says
+    /// whether any is left for a wake to tell the agent of. A subagent the agent's provider ran is delivered as it
+    /// ends, since the agent heard of its end from its provider, unless its provider left its end `unread`.
+    fn end_tasks(&self, ended: Vec<(u32, TaskStatus, Attachment)>, unread: bool) -> bool {
         let mut state = self.lock();
-        let Some(native) = state.thread.task(task).filter(|task| task.ended.is_none()).map(Task::is_native) else {
-            return false;
-        };
-        Self::publish_locked(&mut state, ThreadEvent::TaskEnded { task, status, result });
-        if native {
-            Self::publish_locked(&mut state, ThreadEvent::TaskDelivered { task });
-            return false;
+        let mut told = false;
+        for (task, status, result) in ended {
+            let Some(native) = state.thread.task(task).filter(|task| task.ended.is_none()).map(Task::is_native) else {
+                continue;
+            };
+            Self::publish_locked(
+                &mut state,
+                ThreadEvent::TaskEnded { task, status, result, at: Some(crate::projects::now()) },
+            );
+            match native && !unread {
+                true => drop(Self::publish_locked(&mut state, ThreadEvent::TaskDelivered { task })),
+                false => told = true,
+            }
         }
-        state.turn.is_none() && Self::wake_locked(&mut state)
+        told
+    }
+
+    /// Each task of the subagent the agent's provider names `native`, one for each time it ran, in order.
+    pub(crate) fn runs_of(&self, native: &str) -> Vec<Task> {
+        let state = self.lock();
+        state.thread.tasks.iter().filter(|task| task.native.as_deref() == Some(native)).cloned().collect()
+    }
+
+    /// Records that the subagent the task `task` runs as runs on `selection`, if it has yet to end.
+    fn select_task(&self, task: u32, selection: Selection) {
+        let mut state = self.lock();
+        if state.thread.task(task).is_some_and(|task| task.ended.is_none()) {
+            Self::publish_locked(&mut state, ThreadEvent::TaskSelected { task, selection });
+        }
     }
 
     /// Tells the thread's clients what the subagent the task `task` runs as says it is doing now, if it has yet to
@@ -1349,6 +1417,14 @@ impl Record {
     pub(crate) fn wake(&self) -> bool {
         let mut state = self.lock();
         state.turn.is_none() && Self::wake_locked(&mut state)
+    }
+
+    /// Queues a wake as [`Self::wake`] does, unless the user settled the thread, as a daemon that comes back takes up
+    /// no thread the user settled, after T3 Code; its agent is told with the next message instead, as [`Self::wait`]
+    /// says.
+    pub(crate) fn wake_unless_settled(&self) -> bool {
+        let mut state = self.lock();
+        state.turn.is_none() && state.thread.place.settled.is_none() && Self::wake_locked(&mut state)
     }
 
     /// Queues the daemon's message telling the agent what each task that ended and was not delivered came to, which
@@ -1608,6 +1684,11 @@ impl Record {
         }
         if state.thread.place.archived.is_some() {
             return Err("this thread is archived, and takes no message until it is unarchived".to_owned());
+        }
+        // The agent hears first of tasks it was not told of, as it is not of a settled thread's once the daemon comes
+        // back, as T3 Code puts its note of them ahead of the user's words.
+        if state.turn.is_none() {
+            Self::wake_locked(&mut state);
         }
         // Only a choice the agent takes is kept.
         let selection = selection.filter(|_| state.thread.selection.is_some());
@@ -1994,6 +2075,7 @@ impl Record {
             || state.thread.place != summary.place
             || state.thread.titling != summary.titling
             || state.thread.pull_request_badge() != summary.pull_request
+            || state.thread.tasks_running() != summary.tasks_running
         {
             state.summary = state.thread.summary();
             // Before the thread's clients, any of whom may change another thread the moment they hear of this.

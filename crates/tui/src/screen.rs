@@ -16,7 +16,7 @@
 
 use crate::accounts::{self, Accounts};
 use crate::actions::{self, Actions};
-use crate::agents::{self, Agent, Agents};
+use crate::agents::{self, Agent, Agents, Lineage};
 use crate::attach::{self, Pasted};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
@@ -169,7 +169,7 @@ pub fn build(
         .child(&find.view)
         .child(&menu.view)
         .child(&composer);
-    let now = Rc::new(now);
+    let now: Rc<dyn Fn() -> u64> = Rc::new(now);
     let keys = Rc::new(RefCell::new(keys));
     let mut list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
         let now = now.clone();
@@ -205,7 +205,7 @@ pub fn build(
     let shown = match start {
         Start::Thread(thread) => {
             following.insert(At::new(on, thread.id));
-            Shown::Thread(Conversation::new(app, &room, *thread, true, &clicks))
+            Shown::Thread(Conversation::new(app, &room, *thread, true, &clicks, now.clone()))
         }
         Start::New { agent, folder } => Shown::New(New::named(agent, folder)),
         Start::Projects { agent } => Shown::New(New::named(agent, String::new())),
@@ -271,7 +271,7 @@ pub fn build(
         session_room: Cell::new(false),
         details,
         detailed: Cell::new(false),
-        now: Box::new(move || now()),
+        now,
         composer,
         message_box,
         keys_named,
@@ -334,7 +334,8 @@ pub fn build(
         }
     });
 
-    // The machines page says how long each code has left and each machine has been connected, as T3 Code counts them.
+    // The machines page says how long each code has left and each machine has been connected, as T3 Code counts them,
+    // and the agents of the thread shown how long each has run.
     app.set_interval(COUNTS_EVERY, {
         let screen = Rc::downgrade(&screen);
         move |cx| {
@@ -343,6 +344,7 @@ pub fn build(
                 if screen.over == Some(Over::Machines) {
                     screen.draw_over(cx.app());
                 }
+                screen.count_running(cx.app());
             }
         }
     });
@@ -963,7 +965,7 @@ struct Screen {
     /// Whether the details, as last drawn, say all that the session row would, which is then not drawn.
     detailed: Cell<bool>,
     /// The time, in seconds since the Unix epoch.
-    now: Box<dyn Fn() -> u64>,
+    now: Rc<dyn Fn() -> u64>,
     /// The message box and, under it, the row that names the keys that work now, but for those that answer a
     /// request.
     composer: View,
@@ -2541,6 +2543,24 @@ impl Screen {
         }
     }
 
+    /// Says again how long each task of the thread shown that runs has run, as time passes, wherever it is said: on
+    /// its card, in the details, and in the agents' view. A thread with none running is left as it is.
+    fn count_running(&mut self, app: &App) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let conversation = conversation.clone();
+        let conversation = conversation.borrow();
+        if conversation.thread().tasks.iter().all(|task| task.ended.is_some() || task.started.is_none()) {
+            return;
+        }
+        conversation.tick(app);
+        drop(conversation);
+        if self.over == Some(Over::Agents) {
+            self.draw_over(app);
+        } else if self.page_shows() && self.say_details(app) != self.detailed.get() {
+            self.refresh(app);
+        }
+    }
+
     /// Has the details and the session row say again what they say of the limits, as time has aged it, if the page
     /// shows: the details, if they show, and the row, if they leave it to be drawn, the page has room for it, and
     /// what it would say has changed. The rest of the page is left as it is, unless the row comes to say something
@@ -2712,7 +2732,7 @@ impl Screen {
         // A conversation of its own, so that a request of the thread before cannot pass for one of this thread's, nor
         // its answer keys act here before this thread's own moment.
         let reachable = self.following.contains(&At::new(machine, thread.id));
-        let conversation = Conversation::new(app, &self.room, thread, reachable, &self.clicks);
+        let conversation = Conversation::new(app, &self.room, thread, reachable, &self.clicks, self.now.clone());
         self.show_page(app, machine, Shown::Thread(conversation));
     }
 
@@ -3518,20 +3538,31 @@ impl Screen {
         }
     }
 
-    /// The title of the thread shown, and its agents, for the agents' view: the thread it was delegated from, while
-    /// the daemon has it, and then the tasks it delegated and its agent's subagents together, newest first, as T3 Code
-    /// lists both.
-    fn agents_of(&self) -> Option<(String, Vec<Agent>)> {
+    /// The title of the thread shown, and its agents, for the agents' view and the details, as T3 Code's lineage lists
+    /// them: the thread it was delegated from, while the daemon has it, and then its children, each the child of the
+    /// tasks it delegated or of its agent's subagents, one row however many tasks it ran, standing as the latest of
+    /// them, newest first.
+    fn agents_of(&self) -> Option<(String, Lineage)> {
         let Shown::Thread(conversation) = &self.shown else { return None };
         let conversation = conversation.borrow();
         let thread = conversation.thread();
         let parent = thread.delegated_from.as_ref().and_then(|from| {
             let summary = self.list.summary(At::new(self.on, from.thread))?;
             let (title, runs_on) = (summary.title.clone(), summary.agent.clone());
-            let thread = Some(At::new(self.on, from.thread));
-            Some(Agent { thread, task: None, state: "parent", stops: false, subagent: false, title, runs_on })
+            let (thread, task, ran) = (Some(At::new(self.on, from.thread)), None, None);
+            let (state, stops, subagent) = ("parent", false, false);
+            Some(Agent { thread, task, state, stops, subagent, title, runs_on, ran })
         });
-        let tasks = thread.tasks.iter().rev().map(|task| {
+        // A child stands as its latest task, in the place of its first.
+        let mut children: Vec<&Task> = Vec::new();
+        for task in &thread.tasks {
+            match children.iter_mut().find(|child| child.child == task.child && child.machine == task.machine) {
+                Some(child) => *child = task,
+                None => children.push(task),
+            }
+        }
+        let now = (self.now)().saturating_mul(1000);
+        let children = children.into_iter().rev().map(|task| {
             let at = self.child_of(task);
             let child = at.and_then(|at| self.list.summary(at)).map(|child| child.state);
             let (state, runs) = match (&task.ended, child) {
@@ -3545,10 +3576,10 @@ impl Screen {
             if let Some(machine) = &task.machine {
                 runs_on = format!("{runs_on} · on {machine}");
             }
-            let (stops, subagent) = (runs, task.is_native());
-            Agent { thread: at, task: Some(task.id), state, stops, subagent, title: task.title.clone(), runs_on }
+            let (stops, subagent, title) = (runs, task.is_native(), task.title.clone());
+            Agent { thread: at, task: Some(task.id), state, stops, subagent, title, runs_on, ran: task.ran_for(now) }
         });
-        Some((thread.title().into_owned(), parent.into_iter().chain(tasks).collect()))
+        Some((thread.title().into_owned(), Lineage::new(parent.into_iter().collect(), children.collect())))
     }
 
     /// The child of `task`, a task of a thread of the machine of the page shown: a thread of that machine, or, for a task
@@ -4035,7 +4066,7 @@ impl Screen {
                 // The choice was the new thread's, which is now started.
                 self.choice.reset();
                 let agent = thread.agent.clone();
-                let conversation = Conversation::new(app, &self.room, thread, true, &self.clicks);
+                let conversation = Conversation::new(app, &self.room, thread, true, &self.clicks, self.now.clone());
                 self.body.add(&conversation.borrow().view);
                 let (Starting { first, files, first_id, selection, then_new, .. }, folder) =
                     match self.replace_shown(app, machine, Shown::Thread(conversation)) {
@@ -7194,6 +7225,7 @@ mod tests {
             delivered: None,
             native: None,
             progress: None,
+            started: None,
         });
         let mut child = notes(5);
         child.delegated_from = Some(lithium_protocol::DelegatedFrom {

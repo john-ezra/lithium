@@ -1218,6 +1218,9 @@ pub enum ThreadItem {
     AgentMessage {
         id: String,
         text: String,
+        /// Whether the message is the turn's answer, or what Codex says on the way to it; Codex does not always say.
+        #[serde(default)]
+        phase: Option<MessagePhase>,
     },
     /// The plan Codex proposes while it plans, whole once it completes.
     Plan {
@@ -1270,6 +1273,109 @@ pub enum ThreadItem {
     ContextCompaction {
         id: String,
     },
+    /// What a conversation's turn was given to work on: for a subagent's conversation, what its parent sent it.
+    UserMessage {
+        content: Vec<UserContent>,
+    },
+    /// A call of Codex's tools for its subagents, as the first kind of them names them: to start one, which names
+    /// the conversation each runs in once the call completes, to send one more, to wait for one, and the rest.
+    #[serde(rename_all = "camelCase")]
+    CollabAgentToolCall {
+        id: String,
+        tool: CollabTool,
+        receiver_thread_ids: Vec<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+        /// The model a subagent it starts runs on, or nothing, as Codex leaves it until the call completes.
+        #[serde(default)]
+        model: Option<String>,
+        /// Where each subagent the call is about stands, by the conversation it runs in, as far as Codex knows.
+        agents_states: BTreeMap<String, AgentState>,
+    },
+    /// A subagent's start or end, as the second kind of Codex's tools for its subagents tells it.
+    #[serde(rename_all = "camelCase")]
+    SubAgentActivity {
+        id: String,
+        kind: ActivityKind,
+        /// The conversation the subagent runs in.
+        agent_thread_id: String,
+        /// The subagent's name, as the path of names from the first conversation down to it.
+        agent_path: String,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `v2/MessagePhase`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "snake_case")]
+pub enum MessagePhase {
+    Commentary,
+    FinalAnswer,
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `v2/UserInput`, as Lithium reads it in a conversation's turn: its text.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum UserContent {
+    Text {
+        text: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `v2/CollabAgentTool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum CollabTool {
+    SpawnAgent,
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `v2/CollabAgentState`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct AgentState {
+    pub status: AgentStatus,
+    /// What the subagent last said, or why it failed.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Definition `v2/CollabAgentStatus`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum AgentStatus {
+    PendingInit,
+    Running,
+    Interrupted,
+    Completed,
+    Errored,
+    /// Closed by the conversation that started it.
+    Shutdown,
+    NotFound,
+    #[serde(other)]
+    Other,
+}
+
+/// Definition `v2/SubAgentActivityKind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum ActivityKind {
+    Started,
+    Interrupted,
+    Completed,
     #[serde(other)]
     Other,
 }
@@ -2046,13 +2152,45 @@ mod tests {
             read.push(("ServerRequest", line, incoming));
         }
         let mut items = vec![
-            ThreadItem::AgentMessage { id: "item".to_owned(), text: "Hi".to_owned() },
+            ThreadItem::AgentMessage { id: "item".to_owned(), text: "Hi".to_owned(), phase: None },
+            ThreadItem::AgentMessage {
+                id: "item".to_owned(),
+                text: "Hi".to_owned(),
+                phase: Some(MessagePhase::Commentary),
+            },
+            ThreadItem::AgentMessage {
+                id: "item".to_owned(),
+                text: "Hi".to_owned(),
+                phase: Some(MessagePhase::FinalAnswer),
+            },
+            ThreadItem::UserMessage { content: vec![UserContent::Text { text: "Read a.txt".to_owned() }] },
+            ThreadItem::CollabAgentToolCall {
+                id: "item".to_owned(),
+                tool: CollabTool::SpawnAgent,
+                receiver_thread_ids: vec!["child".to_owned()],
+                prompt: Some("Read a.txt".to_owned()),
+                model: Some("gpt-5.5".to_owned()),
+                agents_states: [AgentStatus::Completed, AgentStatus::Errored, AgentStatus::Shutdown]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(at, status)| (format!("child{at}"), AgentState { status, message: Some("Done".to_owned()) }))
+                    .collect(),
+            },
             ThreadItem::Plan { id: "item".to_owned(), text: "1. Read".to_owned() },
             ThreadItem::Reasoning { id: "item".to_owned(), summary: vec!["Thinking".to_owned()] },
             ThreadItem::WebSearch { id: "item".to_owned(), query: "rust".to_owned() },
             ThreadItem::ImageView { id: "item".to_owned(), path: "/work/a.png".to_owned() },
             ThreadItem::ContextCompaction { id: "item".to_owned() },
         ];
+        for kind in [ActivityKind::Started, ActivityKind::Interrupted, ActivityKind::Completed] {
+            items.push(ThreadItem::SubAgentActivity {
+                id: "item".to_owned(),
+                kind,
+                agent_thread_id: "child".to_owned(),
+                agent_path: "/root/reader".to_owned(),
+                model: Some("gpt-5.5".to_owned()),
+            });
+        }
         let statuses = [ToolStatus::InProgress, ToolStatus::Completed, ToolStatus::Failed, ToolStatus::Declined];
         for status in statuses {
             items.push(ThreadItem::CommandExecution {

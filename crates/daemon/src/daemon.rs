@@ -26,7 +26,7 @@ use lithium_protocol::{
     ModelList, NewWorktree, Project, ProjectId, ProjectRepository, Remembered, Removable, RuntimeMode, Selection,
     SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
@@ -392,16 +392,26 @@ const SHARED_WORKSPACE: &str = "File restore requires an isolated worktree. This
      no longer need.";
 
 /// Whether the thread `id` among `threads` works in a worktree the daemon made for it, that no other thread works in,
-/// inside, or around, but its own children that have ended and have nothing to answer.
+/// inside, or around, but its own descendants, its children and theirs, that have ended and have nothing to answer,
+/// as T3 Code walks a thread's ancestry to find them.
 fn restorable(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> bool {
     let Some(served) = threads.get(&id).filter(|served| served.origin.worktree.is_some()) else { return false };
     let folder = PathBuf::from(served.thread.folder());
+    let descends = |thread: &Thread| {
+        let mut from = thread.delegated_from().map(|from| from.thread);
+        let mut seen = HashSet::new();
+        while let Some(parent) = from.filter(|parent| seen.insert(*parent)) {
+            if parent == id {
+                return true;
+            }
+            from = threads.get(&parent).and_then(|served| served.thread.delegated_from()).map(|from| from.thread);
+        }
+        false
+    };
     threads.iter().filter(|(other, _)| **other != id).all(|(_, other)| {
         let theirs = PathBuf::from(other.thread.folder());
         let apart = !theirs.starts_with(&folder) && !folder.starts_with(&theirs);
-        let settled_child =
-            other.thread.delegated_from().is_some_and(|from| from.thread == id) && other.thread.settled();
-        apart || settled_child
+        apart || (other.thread.settled() && descends(&other.thread))
     })
 }
 
@@ -497,9 +507,9 @@ impl Daemon {
             .map_err(|error| io::Error::new(error.kind(), format!("the projects cannot be kept: {error}")))?;
         for mut stored in stored {
             let constructor = agents.constructor(&stored.thread.agent).expect("only a thread of an agent is loaded");
-            // A subagent's child shows what its provider ran, which no daemon that starts runs any more.
+            // A subagent's child shows what its provider ran, and nothing more unless the subagent runs again.
             let agent: Box<dyn Agent> = match stored.thread.delegated_from.as_ref().is_some_and(|from| from.native) {
-                true => Box::new(Relay::closed()),
+                true => Box::new(Relay::default()),
                 false => constructor(Path::new(&stored.thread.folder), stored.kept.take()),
             };
             let chooses = agents.chooses(&stored.thread.agent);
@@ -538,6 +548,11 @@ impl Daemon {
             natives,
             heard: Mutex::new(Some(heard)),
         })
+    }
+
+    /// Where each thread's agent says what its provider's subagents do.
+    pub(crate) fn natives(&self) -> &Natives {
+        &self.natives
     }
 
     /// Where each thread's agent says what its provider's subagents do, the first time it is asked, for that to be
@@ -1024,8 +1039,8 @@ impl Daemon {
 
     /// What rewinds the conversation of the thread `id` to before the user's message `message`, and with `files` puts
     /// its folder back as it was then, as [`Thread::rewind`] says; which, as in T3 Code, puts back only the folder of
-    /// a thread in a worktree the daemon made for it that no other thread works in, inside, or around, but a child of
-    /// its own that has ended and has nothing to answer. The error says, for the user, why it was not done.
+    /// a thread in a worktree the daemon made for it that no other thread works in, inside, or around, but a
+    /// descendant of its own that has ended and has nothing to answer. The error says, for the user, why it was not done.
     pub(crate) fn rewind(
         &self,
         id: ThreadId,
@@ -1355,6 +1370,23 @@ impl Daemon {
     /// The model the agent named `agent` names `id`, as its provider listed it, or by its id alone.
     pub(crate) fn model_named(&self, agent: &str, id: String) -> Model {
         crate::delegation::model(self.held_models(agent), id)
+    }
+
+    /// The model the agent named `agent` lists that its provider's program says it runs on as `id`: the one listed
+    /// under that id, or else the one whose name the provider says stands for it, as Claude's `haiku` stands for a
+    /// dated id, but for the one a thread runs on where none is chosen, which names no model of its own; or else one
+    /// known by its id alone.
+    pub(crate) fn reported_model(&self, agent: &str, id: String) -> Model {
+        let models = self.models.lock().expect("the models are consistent");
+        let Some(ModelList::Listed { models, resolved, default, .. }) = models.get(agent) else {
+            return crate::delegation::model(None, id);
+        };
+        let named = |model: &&Model| {
+            let stands_for = || resolved.get(&model.id).is_some_and(|ids| ids.contains(&id));
+            Some(&model.id) != default.as_ref() && stands_for()
+        };
+        let found = models.iter().find(|model| model.id == id).or_else(|| models.iter().find(named));
+        found.cloned().unwrap_or_else(|| crate::delegation::model(None, id))
     }
 
     /// The daemon's state.

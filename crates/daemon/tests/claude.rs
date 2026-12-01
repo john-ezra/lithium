@@ -9,8 +9,8 @@ use ItemKind::{
 use client::{Client, Run, SocketPath, temp_folder};
 use lithium_protocol::{
     AccountChange, Answer, Attachment, Bytes, ClientMessage, CommandList, DaemonMessage, Heard, Item, ItemId, ItemKind,
-    ItemState, Limit, Limits, ModelList, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes,
-    TaskStatus, Thread, ThreadEvent, Upload, Used, Window,
+    ItemState, Limit, Limits, ModelList, Organize, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings,
+    Takes, TaskStatus, Thread, ThreadEvent, ThreadId, Upload, Used, Window,
 };
 use lithiumd::{Adapter, Agents, Claude, Commander, Lister, Provided, Provider};
 use serde::Deserialize;
@@ -2971,12 +2971,14 @@ async fn the_models_offered_are_claudes_own_and_are_asked_for_once() {
     assert_eq!(lists, [models.clone(), models]);
 }
 
-/// Each subagent of `thread` as its child shows it once its task has ended, after following `thread` at `path` until
-/// every task it has ended: the task, and the child's conversation.
-async fn subagents(path: &SocketPath, thread: &Thread) -> Vec<(lithium_protocol::Task, Thread)> {
+/// The `count` tasks of `thread` at `path`, once there are that many and each has ended and been delivered, each with
+/// its child as it shows then.
+async fn subagents(path: &SocketPath, thread: &Thread, count: usize) -> Vec<(lithium_protocol::Task, Thread)> {
     let mut client = Client::join(&path.0).await;
     let mut parent = client.open(thread.id).await;
-    let ended = |thread: &Thread| thread.tasks.iter().all(|task| task.ended.is_some() && task.delivered.is_some());
+    let ended = |thread: &Thread| {
+        thread.tasks.len() == count && thread.tasks.iter().all(|task| task.ended.is_some() && task.delivered.is_some())
+    };
     client.follow_until(&mut parent, ended).await;
     let mut shown = Vec::new();
     for task in parent.tasks.clone() {
@@ -3004,7 +3006,7 @@ async fn a_subagent_of_claudes_runs_as_a_child_whose_reply_ends_its_task() {
 
     let calls: Vec<_> = conversation(&thread).into_iter().filter(|(kind, _, _)| *kind == ToolCall).collect();
     assert_eq!(calls, [], "a subagent showed as a call");
-    let subagents = subagents(&path, &thread).await;
+    let subagents = subagents(&path, &thread, 2).await;
     let titles: Vec<_> = subagents.iter().map(|(task, _)| task.title.as_str()).collect();
     assert_eq!(titles, ["Read package.json", "Read tsconfig.json"]);
     for (task, child) in &subagents {
@@ -3021,14 +3023,16 @@ async fn a_subagent_of_claudes_runs_as_a_child_whose_reply_ends_its_task() {
 }
 
 /// A subagent a subagent starts is another of the thread's, taking the model of the one that started it when it
-/// asks for none, and its call shows in no conversation.
+/// asks for none, and its call shows in no conversation; and a subagent whose replies report the model they ran on
+/// takes that model from then, in its task and in the thread it runs as, here by the model's id alone, as no list of
+/// Claude's models is held.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagents_own_subagent_is_the_threads_and_takes_its_model() {
     let path = SocketPath::new();
     let recording = Recording::read("t3code/claude_nested_subagent_model/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
-    let subagents = subagents(&path, &thread).await;
+    let subagents = subagents(&path, &thread, 2).await;
     let shown: Vec<_> = subagents
         .iter()
         .map(|(task, child)| {
@@ -3042,7 +3046,10 @@ async fn a_subagents_own_subagent_is_the_threads_and_takes_its_model() {
     let leaf = (TaskStatus::Completed, "NESTED_LEAF_OK");
     assert_eq!(
         shown,
-        [("Nested subagent test", Some("haiku"), leaf, 0), ("Test nested agent response", Some("haiku"), leaf, 0),]
+        [
+            ("Nested subagent test", Some("claude-haiku-4-5-20251001"), leaf, 0),
+            ("Test nested agent response", Some("haiku"), leaf, 0),
+        ]
     );
 }
 
@@ -3055,7 +3062,7 @@ async fn a_subagent_in_the_background_ends_as_reported_and_runs_again_when_sent_
     let recording = Recording::read("t3code/claude_background_subagent_lifecycle/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
-    let subagents = subagents(&path, &thread).await;
+    let subagents = subagents(&path, &thread, 3).await;
     let shown: Vec<_> = subagents.iter().map(|(task, _)| (task.title.as_str(), task.child, ending(task))).collect();
     let (a, b) = (subagents[0].1.id, subagents[1].1.id);
     assert_eq!(
@@ -3161,7 +3168,7 @@ async fn a_forked_skill_runs_as_a_subagent_that_ends_with_its_last_reply() {
         let thread = converse_in_time(&path.0, &["/fork-probe go"]).await;
 
         let shown =
-            tokio::time::timeout(Duration::from_secs(5), subagents(&path, &thread)).await.expect("it never ended");
+            tokio::time::timeout(Duration::from_secs(5), subagents(&path, &thread, 1)).await.expect("it never ended");
         let [(task, child)] = &shown[..] else { panic!("{} subagents", shown.len()) };
         assert_eq!(ending(task), (TaskStatus::Completed, result));
         let read =
@@ -3234,4 +3241,176 @@ async fn a_foreground_subagent_the_user_stops_ends_stopped_once_claude_code_says
         assert_eq!(stopped, Ok(()));
         assert_eq!(ending(&thread.tasks[0]).0, TaskStatus::Cancelled);
     }
+}
+
+/// What a subagent of a recorded session said and ran, by the `SUB_` word each names, as each of `thread`'s replies and
+/// calls that names one shows it.
+fn named_work(thread: &Thread) -> Vec<(ItemKind, &str)> {
+    let shown = thread.items.iter().filter(|item| matches!(item.kind, AssistantText | ToolCall));
+    shown
+        .filter_map(|item| {
+            let words = item.text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            Some((item.kind, words.into_iter().find(|word| word.starts_with("SUB_"))?))
+        })
+        .collect()
+}
+
+/// A subagent in the background goes on after Claude's turn has ended, and its child holds all it says and runs then,
+/// in order, and the parent none of it, as T3 Code shows it from what Claude Code says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_subagent_that_outlives_its_parents_turn_shows_all_its_work_in_its_child() {
+    let path = SocketPath::new();
+    let recording = Recording::read("t3code/claude_background_subagent_after_root/claude_transcript.ndjson");
+    let (thread, _, _) = recording.replay_at(&path).await;
+
+    let subagents = subagents(&path, &thread, 1).await;
+    let [(task, child)] = subagents.as_slice() else { panic!("{} subagents", subagents.len()) };
+    assert_eq!(ending(task), (TaskStatus::Completed, "SUB_FINAL_REPORT"));
+    let steps = [
+        (AssistantText, "SUB_STEP_1"),
+        (ToolCall, "SUB_DONE_1"),
+        (AssistantText, "SUB_STEP_2"),
+        (ToolCall, "SUB_DONE_2"),
+        (AssistantText, "SUB_FINAL_REPORT"),
+    ];
+    assert_eq!(named_work(child), steps);
+    assert_eq!(named_work(&thread), [], "the subagent's work showed in its parent");
+}
+
+/// A subagent Claude sends a message to once no session of its adapter's started it, as after the adapter was replaced
+/// or the daemon started again, runs again as another task in the child it had, which shows the message and all the
+/// subagent does then, and ends with its report, as T3 Code finds the subagent in Claude Code's record and Lithium in
+/// its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_claude_runs_again_from_another_adapter_goes_on_in_the_child_it_had() {
+    let path = SocketPath::new();
+    let recording = Recording::read("t3code/claude_subagent_resume_after_restart/claude_transcript.ndjson");
+    let (thread, _, _) = recording.replay_at(&path).await;
+
+    let subagents = subagents(&path, &thread, 2).await;
+    let [(first, _), (again, child)] = subagents.as_slice() else { panic!("{} subagents", subagents.len()) };
+    assert_eq!((first.child, again.native.as_deref()), (again.child, Some("a44c0ed810da9e4f3")));
+    let sent = thread.items.iter().find(|item| Some(item.id) == again.after).expect("the card follows an item");
+    assert!(sent.kind == ToolCall && sent.text.starts_with("SendMessage"), "{sent:?}");
+    let shown = conversation(child);
+    let asked: Vec<_> = shown.iter().filter(|(kind, _, _)| *kind == UserMessage).map(|(_, text, _)| *text).collect();
+    assert!(matches!(asked[..], [_, again] if again.starts_with("Look again at")), "{asked:?}");
+    assert!(shown.iter().any(|(kind, text, _)| *kind == ToolCall && text.starts_with("Edit ")), "{shown:?}");
+    let last = shown.iter().rfind(|(kind, _, _)| *kind == AssistantText).expect("the subagent replied");
+    assert_eq!(ending(again), (TaskStatus::Completed, last.1));
+}
+
+/// Plays the recorded background subagent on a daemon that stops in the middle of the subagent's work, the user first
+/// settling its thread if `settle`, and starts the daemon again with Claude answering as `answers` says. Returns the
+/// daemon that runs, the thread's id, and what Claude was given.
+fn restarted_under_subagent(
+    path: &SocketPath,
+    settle: bool,
+    answers: Vec<Vec<String>>,
+) -> (Run, ThreadId, Arc<Mutex<Vec<Vec<Value>>>>) {
+    let recording = Recording::read("t3code/claude_background_subagent_after_root/claude_transcript.ndjson");
+    let turn = &recording.processes[0][0];
+    let cut = turn.iter().position(|line| line.contains("SUB_STEP_1")).unwrap() + 2;
+    let begun = turn[..cut].to_vec();
+    let (written, told) = std::sync::mpsc::channel();
+    // It begins the subagent's work and says nothing more, keeping its pipes open.
+    let launch = move || {
+        let (daemon_input, input) = tokio::io::duplex(1 << 16);
+        let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
+        let (written, begun) = (written.clone(), begun.clone());
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(input).lines();
+            let (_options, first) = (next(&mut lines).await, next(&mut lines).await);
+            write(&mut output, &begun, first["uuid"].as_str().unwrap()).await;
+            written.send(()).unwrap();
+            let _open = (lines, output);
+            std::future::pending::<()>().await
+        });
+        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude's adapter"))
+    };
+    let silent = Claude::new(launch, Some(PROGRAM.to_owned()));
+    let first =
+        Run::start(path, Agents::new().register("claude", move |folder, kept| Box::new(silent.agent(folder, kept))));
+    let id = first.block_on(async {
+        let mut listing = Client::join(&path.0).await;
+        listing.list().await;
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+        client.exchange(&mut thread, "Begin").await;
+        client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
+        while listing.listed().await.id != thread.tasks[0].child {}
+        let mut client = Client::join(&path.0).await;
+        let mut child = client.open(thread.tasks[0].child).await;
+        client.follow_until(&mut child, |child| child.items.iter().any(|item| item.kind == ToolCall)).await;
+        if settle {
+            let change = Organize::Settle;
+            client.send(ClientMessage::Organize { thread: thread.id, change }).await;
+            while !matches!(client.message().await, Some(DaemonMessage::Organized { .. })) {}
+        }
+        thread.id
+    });
+    told.recv_timeout(Duration::from_secs(10)).expect("the subagent never began");
+    first.stop();
+
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let answering = scripted(vec![answers], given.clone());
+    let agents = Agents::new().register("claude", move |folder, kept| Box::new(answering.agent(folder, kept)));
+    (Run::start(path, agents), id, given)
+}
+
+/// The text of each user message the daemon sent Claude, in order.
+fn sent_texts(given: &Mutex<Vec<Vec<Value>>>) -> Vec<String> {
+    let given = given.lock().unwrap();
+    let sent = given.iter().flat_map(|launch| without_ids(&launch[1..]));
+    sent.map(|message| message["message"]["content"].as_str().unwrap().to_owned()).collect()
+}
+
+/// A subagent the daemon leaves running as it stops is cancelled as the daemon starts again, as T3 Code cancels one,
+/// since Claude Code stopped with the daemon: its child says so, and Claude is told, with the subagent's id, in a
+/// message of the daemon's that needs no word from the user.
+#[test]
+fn a_subagent_left_running_as_the_daemon_stops_is_cancelled_and_claude_told_of_it() {
+    let path = SocketPath::new();
+    let (second, id, given) = restarted_under_subagent(&path, false, vec![reply("Noted")]);
+    let (thread, child) = second.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(id).await;
+        client.follow_until(&mut thread, Thread::settled).await;
+        let child = Client::join(&path.0).await.open(thread.tasks[0].child).await;
+        (thread, child)
+    });
+    second.stop();
+
+    let (status, result) = ending(&thread.tasks[0]);
+    assert!(status == TaskStatus::Cancelled && result.contains("a2995bfced8019363"), "{status:?}: {result}");
+    let cut_short = conversation(&child).last().copied();
+    assert!(matches!(cut_short, Some((Interruption, text, false)) if text.contains("daemon")), "{cut_short:?}");
+    let sent = sent_texts(&given);
+    let [text] = sent.as_slice() else { panic!("Claude was sent {sent:?}") };
+    assert!(text.contains("a2995bfced8019363"), "Claude was not told which subagent was cancelled: {text}");
+}
+
+/// A thread the user settled is not taken up again as the daemon starts again, as T3 Code continues no settled thread
+/// after a restart: its subagent is cancelled all the same, and Claude is told of it with the user's next message.
+#[test]
+fn a_settled_thread_whose_subagent_the_daemon_cut_short_stays_settled_until_the_user_writes() {
+    let path = SocketPath::new();
+    let (second, id, given) = restarted_under_subagent(&path, true, vec![reply("Noted"), reply("Nothing yet")]);
+    let (settled, sent_before) = second.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(id).await;
+        client.follow_until(&mut thread, |thread| thread.tasks[0].ended.is_some()).await;
+        let settled = thread.place.settled.is_some() && thread.running_turn.is_none() && thread.waiting.is_empty();
+        let sent_before = sent_texts(&given);
+        client.exchange(&mut thread, "What did it find?").await;
+        client.follow_until(&mut thread, Thread::settled).await;
+        (settled, sent_before)
+    });
+    second.stop();
+
+    assert!(settled && sent_before.is_empty(), "the settled thread was taken up again, Claude sent {sent_before:?}");
+    // Told no later than it is asked, whether in one message or two.
+    let sent = sent_texts(&given);
+    let told = sent.iter().position(|text| text.contains("a2995bfced8019363"));
+    let asked = sent.iter().position(|text| text.contains("What did it find?"));
+    assert!(matches!((told, asked), (Some(told), Some(asked)) if told <= asked), "Claude was sent {sent:?}");
 }

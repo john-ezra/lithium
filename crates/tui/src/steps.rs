@@ -7,22 +7,93 @@
 //! is drawn from the thread and the folds the user opened alone, so a client that opens a thread late shows what one
 //! that watched it shows.
 
-use lithium_protocol::{Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
+use lithium_protocol::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
-/// What the conversation shows of the agent's work: the folds of the turns that ended, and the runs of the steps not
-/// hidden behind a closed fold, each in order.
+/// What the conversation shows of the agent's work: the folds of the turns that ended, the runs of the steps not
+/// hidden behind a closed fold, each in order, and the calls its cards stand for.
 pub struct Layout {
     pub folds: Vec<Fold>,
     pub runs: Vec<Run>,
+    pub delegations: Delegations,
 }
 
 /// The layout of `thread`'s work, the folds `opened` by the message each shows under being open.
 pub fn layout(thread: &Thread, opened: &HashSet<ItemId>) -> Layout {
-    let folds = folds(thread);
+    let delegations = delegations(thread);
+    let folds = folds(thread, &delegations);
     let closed = folds.iter().filter(|fold| !opened.contains(&fold.under));
     let hidden: HashSet<ItemId> = closed.flat_map(|fold| fold.hides.iter().copied()).collect();
-    Layout { runs: runs(thread, &hidden), folds }
+    Layout { runs: runs(thread, &hidden, &delegations), folds, delegations }
+}
+
+/// The calls that delegated a task through Lithium's own tools, which show only as the task's card, as T3 Code leaves
+/// out a delegation's row once the child's card shows: each with the item the card shows after, the last before it
+/// that is no such call, so that tasks delegated one call after another show together.
+pub type Delegations = HashMap<ItemId, ItemId>;
+
+/// The [`Delegations`] of `thread`: each `delegate_task` call whose result names a task of the thread, as T3 Code
+/// leaves out a delegation's row only once its output's task id matches a child's card, and keeps a failed one.
+pub fn delegations(thread: &Thread) -> Delegations {
+    let mut delegations = HashMap::new();
+    let mut before = None;
+    for item in &thread.items {
+        match before {
+            Some(before) if delegated(item).is_some_and(|task| thread.task(task).is_some()) => {
+                delegations.insert(item.id, before);
+            }
+            _ => before = Some(item.id),
+        }
+    }
+    delegations
+}
+
+/// The task the tool call `item` delegated, if it is a call of the daemon's `delegate_task` that completed and the
+/// answer the daemon gave it, kept whole, names one, as T3 Code reads a delegation's task id from its output.
+fn delegated(item: &Item) -> Option<u32> {
+    #[derive(Deserialize)]
+    struct Answer {
+        #[serde(rename = "taskId")]
+        task: u32,
+    }
+    if item.kind != ItemKind::ToolCall || item.state != ItemState::Complete || !delegates(item) {
+        return None;
+    }
+    let answer = |attachment: &Attachment| match attachment {
+        Attachment::Inline { text, .. } => serde_json::from_str::<Answer>(text).ok().map(|answer| answer.task),
+        _ => None,
+    };
+    item.attachments.iter().find_map(answer)
+}
+
+/// Whether the tool call `item` is of the daemon's `delegate_task`, of its tool server `lithium`, by the name its
+/// provider gives the call, as T3 Code tells one: Claude's `mcp__lithium__delegate_task`, Codex's
+/// `lithium/delegate_task`, and Antigravity's `Run mcp_lithium_delegate_task`, or its `MCP Tool delegate_task` through
+/// `call_mcp_tool`, whose input names the server and the tool.
+fn delegates(item: &Item) -> bool {
+    #[derive(Deserialize)]
+    struct Proxied {
+        #[serde(rename = "ServerName")]
+        server: String,
+        #[serde(rename = "ToolName")]
+        tool: String,
+    }
+    let proxied = || match &item.input {
+        Some(Input::Tool { input: Attachment::Inline { text, .. } }) => serde_json::from_str::<Proxied>(text)
+            .is_ok_and(|proxied| proxied.server == "lithium" && proxied.tool == "delegate_task"),
+        _ => false,
+    };
+    let text = item.text.trim().trim_end_matches('?');
+    match text.split_whitespace().next().unwrap_or_default() {
+        "mcp__lithium__delegate_task" | "lithium/delegate_task" => true,
+        _ => text == "Run mcp_lithium_delegate_task" || (text == "MCP Tool delegate_task" && proxied()),
+    }
+}
+
+/// The item the card of a task started after `after` shows after, of `delegations`.
+pub fn card_after(delegations: &Delegations, after: Option<ItemId>) -> Option<ItemId> {
+    after.map(|after| delegations.get(&after).copied().unwrap_or(after))
 }
 
 /// The work of an ended turn, or of the part of it after a message the user sent into it, which shows as one line
@@ -97,12 +168,12 @@ fn duration(millis: u64) -> String {
 /// The folds of `thread`'s turns, in order, as T3 Code's `deriveTurnFolds` folds them. A turn folds once it has ended,
 /// unless it failed, whose work stays listed so the failure reads in place, or the user stopped it and no newer turn
 /// has started.
-fn folds(thread: &Thread) -> Vec<Fold> {
+fn folds(thread: &Thread, delegations: &Delegations) -> Vec<Fold> {
     let opens: HashSet<ItemId> = thread.turns.iter().copied().collect();
     let latest = thread.turns.last().copied();
     let mut cards: HashMap<ItemId, Vec<&Task>> = HashMap::new();
     for task in &thread.tasks {
-        if let Some(after) = task.after {
+        if let Some(after) = card_after(delegations, task.after) {
             cards.entry(after).or_default().push(task);
         }
     }
@@ -116,24 +187,26 @@ fn folds(thread: &Thread) -> Vec<Fold> {
         if Some(opener.id) != thread.running_turn {
             let end = thread.turn_ends.iter().find(|end| end.turn == opener.id);
             let took = opener.started.zip(end).map(|(start, end)| end.at.saturating_sub(start));
-            folds.extend(turn_folds(opener.id, took, turn, latest == Some(opener.id), &cards));
+            folds.extend(turn_folds(opener.id, took, turn, latest == Some(opener.id), &cards, delegations));
         }
     }
     folds
 }
 
 /// The folds of the ended turn that `opener` opened, which `took` so long, whose items after it are `turn`, if it is
-/// the `latest` turn, the tasks delegated after each item being `cards`. All of the agent's work but its last reply
-/// folds, bar what T3 Code keeps in sight: the latest compaction, the card of a task still running, a question
-/// answered, and anything that still asks; and after the last reply, anything but work done without failing. A message
-/// the user sends into the turn once it has done something parts it, the work after the message folding under a line of
-/// its own, which shows only where it hides something; and no line shows where the turn hides nothing but compaction.
+/// the `latest` turn, the cards shown after each item being `cards`, and the calls they stand for `delegations`, which
+/// show nothing of their own. All of the agent's work but its last reply folds, bar what T3 Code keeps in sight: the
+/// latest compaction, the cards after an item while any of them runs, a question answered, and anything that still
+/// asks; and after the last reply, anything but work done without failing. A message the user sends into the turn once
+/// it has done something parts it, the work after the message folding under a line of its own, which shows only where
+/// it hides something; and no line shows where the turn hides nothing but compaction.
 fn turn_folds(
     opener: ItemId,
     took: Option<u64>,
     turn: &[Item],
     latest: bool,
     cards: &HashMap<ItemId, Vec<&Task>>,
+    delegations: &Delegations,
 ) -> Vec<Fold> {
     let has = |kind| turn.iter().any(|item: &Item| item.kind == kind);
     let stopped = has(ItemKind::Interruption);
@@ -144,19 +217,29 @@ fn turn_folds(
     let compaction = turn.iter().rposition(|item| item.kind == ItemKind::Compaction);
     let before_reply = |at: usize| reply.is_none_or(|reply| at < reply);
     let hidden = |at: usize, item: &Item| match item.kind {
-        _ if !is_work(item) || Some(at) == reply => false,
+        _ if !is_work(item) || Some(at) == reply || delegations.contains_key(&item.id) => false,
         _ if item.kind.asks_the_user() && item.state == ItemState::Open => false,
         _ if item.questions.as_ref().is_some_and(|questions| !questions.replies.is_empty()) => false,
         ItemKind::Compaction => Some(at) != compaction,
         _ => before_reply(at) || item.state == ItemState::Complete,
     };
     let begun = |under, part, took| (Fold { under, part, took, hides: Vec::new(), cards: Vec::new() }, false);
+    // The cards after an item show as one group, which folds once all of them have ended, as T3 Code keeps a run's
+    // subagents that come one after another in sight while any of them runs.
+    let fold_group = |after: ItemId, (fold, hides_work): &mut (Fold, bool)| {
+        let group = cards.get(&after).map_or(&[][..], Vec::as_slice);
+        if !group.is_empty() && group.iter().all(|task| task.ended.is_some()) {
+            fold.cards.extend(group.iter().map(|task| task.id));
+            *hides_work = true;
+        }
+    };
     // Each part, and whether it hides anything that shows but compaction.
     let mut parts = vec![begun(opener, if stopped { Part::Stopped } else { Part::Worked }, took)];
+    fold_group(opener, &mut parts[0]);
     // Where each part starts among the turn's items, from which its time is told.
     let mut starts = vec![0];
     // Whether the last part holds any work yet, before which a message sent into the turn does not part it.
-    let mut worked = false;
+    let mut worked = cards.contains_key(&opener);
     for (at, item) in turn.iter().enumerate() {
         if item.kind == ItemKind::UserMessage {
             match parts.as_mut_slice() {
@@ -169,16 +252,13 @@ fn turn_folds(
                 _ => {}
             }
         }
-        let Some((fold, hides_work)) = parts.last_mut() else { continue };
+        let Some(part) = parts.last_mut() else { continue };
         if hidden(at, item) {
-            fold.hides.push(item.id);
-            *hides_work |= item.kind != ItemKind::Compaction && shows(item);
+            part.0.hides.push(item.id);
+            part.1 |= item.kind != ItemKind::Compaction && shows(item);
         }
-        for task in cards.get(&item.id).into_iter().flatten() {
-            if task.ended.is_some() && before_reply(at) {
-                fold.cards.push(task.id);
-                *hides_work = true;
-            }
+        if before_reply(at) {
+            fold_group(item.id, part);
         }
         worked = (worked && item.kind != ItemKind::UserMessage) || is_work(item) || cards.contains_key(&item.id);
     }
@@ -257,16 +337,16 @@ enum Place {
 /// The runs of `thread`'s steps, in order. A tool call is a step, unless a request still open about it asks through
 /// it; thinking is a step once it says anything, as T3 Code leaves empty reasoning out. A request that shows through
 /// its call shows nothing of its own, nor does a reply with nothing in it yet; whatever else shows ends a run, as does
-/// the card of a task delegated after it, and anything `hidden` that would show, as T3 Code's work folded away parts
-/// the work on either side of it.
-fn runs(thread: &Thread, hidden: &HashSet<ItemId>) -> Vec<Run> {
+/// the cards shown after it, and anything `hidden` that would show, as T3 Code's work folded away parts the work on
+/// either side of it. A call of `delegations` shows nothing of its own.
+fn runs(thread: &Thread, hidden: &HashSet<ItemId>, delegations: &Delegations) -> Vec<Run> {
     let asked_about: HashSet<ItemId> = thread
         .items
         .iter()
         .filter(|item| item.state == ItemState::Open)
         .filter_map(|item| item.request.as_ref()?.call)
         .collect();
-    let cards: HashSet<ItemId> = thread.tasks.iter().filter_map(|task| task.after).collect();
+    let cards: HashSet<ItemId> = thread.tasks.iter().filter_map(|task| card_after(delegations, task.after)).collect();
     let running = thread.running_turn.is_some();
     let mut calls = HashSet::new();
     let (mut runs, mut steps, mut open) = (Vec::new(), Vec::new(), false);
@@ -279,7 +359,7 @@ fn runs(thread: &Thread, hidden: &HashSet<ItemId>) -> Vec<Run> {
     };
     for item in &thread.items {
         let place = match item.kind {
-            _ if !shows(item) => Place::Nothing,
+            _ if !shows(item) || delegations.contains_key(&item.id) => Place::Nothing,
             ItemKind::ToolCall | ItemKind::Thinking if hidden.contains(&item.id) => Place::Ends,
             ItemKind::ToolCall if asked_about.contains(&item.id) => Place::Ends,
             ItemKind::ToolCall | ItemKind::Thinking => Place::Step,
