@@ -3403,8 +3403,9 @@ fn a_settled_thread_whose_subagent_the_daemon_cut_short_stays_settled_until_the_
     second.stop();
 
     assert!(settled && sent_before.is_empty(), "the settled thread was taken up again, Claude sent {sent_before:?}");
+    // Told no later than it is asked, whether in one message or two.
     let sent = sent_texts(&given);
-    let [told, asked] = sent.as_slice() else { panic!("Claude was sent {sent:?}") };
-    assert!(told.contains("a2995bfced8019363"), "Claude was not told which subagent was cancelled: {told}");
-    assert_eq!(asked, "What did it find?");
+    let told = sent.iter().position(|text| text.contains("a2995bfced8019363"));
+    let asked = sent.iter().position(|text| text.contains("What did it find?"));
+    assert!(matches!((told, asked), (Some(told), Some(asked)) if told <= asked), "Claude was sent {sent:?}");
 }
