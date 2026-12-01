@@ -1,8 +1,9 @@
 //! The view of one thread's conversation: the conversation and under it the messages that wait, and the permission
-//! request or the questions that ask, pinned under them. The agent's steps show gathered into runs, as [`steps`]
-//! gathers them, each run as one line. It is drawn from the thread alone, as the daemon last told it, so that a client
-//! that opens the thread late draws what one that watched every event come draws; only what the user opened is its
-//! own. It knows nothing of other threads, and says what the user's keys asked of the daemon rather than send it.
+//! request or the questions that ask, pinned under them. The agent's steps show gathered into runs, each run as one
+//! line, and each ended turn's work folded behind one line, as [`steps`] lays them out. It is drawn from the thread
+//! alone, as the daemon last told it, so that a client that opens the thread late draws what one that watched every
+//! event come draws; only what the user opened is its own. It knows nothing of other threads, and says what the
+//! user's keys asked of the daemon rather than send it.
 
 use crate::find::{self, Look};
 use crate::fit::{
@@ -10,7 +11,7 @@ use crate::fit::{
 };
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::steps::{self, Run};
+use crate::steps::{self, Fold, Run};
 use crate::{attach, input, page};
 use lithium_protocol::{
     Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
@@ -73,12 +74,25 @@ pub struct Conversation {
     drawn: usize,
     /// Where each item given a way to show is among the thread's items, which only a rewind changes.
     at: HashMap<ItemId, usize>,
-    /// The runs of the thread's steps, as [`steps::runs`] last gathered them.
+    /// The runs of the thread's steps, as [`steps::layout`] last laid them out.
     runs: Vec<Run>,
     /// The line of each run that shows as a line of its own, by the step that leads it.
     run_lines: HashMap<ItemId, RunLine>,
     /// The step that leads the run each step is one of, for each step of a run that shows as a line of its own.
     gathered: HashMap<ItemId, ItemId>,
+    /// The folds of the turns that ended, as [`steps::layout`] last laid them out.
+    folds: Vec<Fold>,
+    /// The line of each fold, by the message it shows under.
+    fold_lines: HashMap<ItemId, FoldLine>,
+    /// Under each message that may open a turn or part of one, the place where a fold's line shows, which shows only
+    /// while it holds one.
+    under: HashMap<ItemId, View>,
+    /// The fold, by the message it shows under, that hides each item it hides while closed.
+    folded: HashMap<ItemId, ItemId>,
+    /// The fold, by the message it shows under, that hides each task's card it hides while closed.
+    folded_cards: HashMap<u32, ItemId>,
+    /// The folds opened, by the message each shows under.
+    opened_folds: HashSet<ItemId>,
     /// The card of each task the thread delegated, by the task's number, under the item it started after.
     cards: HashMap<u32, Card>,
     /// The line the mark is on while the user chooses among the steps.
@@ -142,6 +156,12 @@ impl Conversation {
                 runs: Vec::new(),
                 run_lines: HashMap::new(),
                 gathered: HashMap::new(),
+                folds: Vec::new(),
+                fold_lines: HashMap::new(),
+                under: HashMap::new(),
+                folded: HashMap::new(),
+                folded_cards: HashMap::new(),
+                opened_folds: HashSet::new(),
                 cards: HashMap::new(),
                 marked: None,
                 opened: HashSet::new(),
@@ -326,6 +346,9 @@ impl Conversation {
         for head in self.run_lines.keys() {
             self.draw_run(app, *head);
         }
+        for under in self.fold_lines.keys() {
+            self.draw_fold(app, *under);
+        }
     }
 
     /// Draws the thread afresh, in new widgets, for the room's width.
@@ -337,6 +360,11 @@ impl Conversation {
         self.runs.clear();
         self.run_lines.clear();
         self.gathered.clear();
+        self.folds.clear();
+        self.fold_lines.clear();
+        self.under.clear();
+        self.folded.clear();
+        self.folded_cards.clear();
         self.cards.clear();
         self.drawn = 0;
         self.waiting.clear();
@@ -418,6 +446,11 @@ impl Conversation {
         self.waiting.visible(!self.waiting_messages.is_empty());
         while let Some(item) = self.thread.items.get(self.drawn) {
             let (id, shown) = (item.id, self.way_to_show(app, item));
+            if matches!(item.kind, ItemKind::UserMessage | ItemKind::Wake) {
+                let under = View::new(app).column().visible(false);
+                self.column.add(&under);
+                self.under.insert(id, under);
+            }
             self.items.insert(id, shown);
             self.at.insert(id, self.drawn);
             self.drawn += 1;
@@ -435,16 +468,18 @@ impl Conversation {
         for task in tasks {
             let (heading, result) = (Text::new(app, ""), Text::new(app, "").fg(self.theme.muted));
             let inside = View::new(app).column().child(&heading).child(&result);
-            self.column.add(&View::new(app).column().child(&quote(app, self.theme.muted, &inside)));
-            self.cards.insert(task, Card { heading, result });
+            let view = View::new(app).column().child(&quote(app, self.theme.muted, &inside));
+            self.column.add(&view);
+            self.cards.insert(task, Card { view, heading, result });
             self.draw_card(app, task);
         }
     }
 
     /// Draws the card of the task `id` as the thread now has it: where it stands, what it is, what it runs on, and
-    /// once it has ended, the opening of what it came to.
+    /// once it has ended, the opening of what it came to; or hides it behind a closed fold.
     fn draw_card(&self, app: &App, id: u32) {
         let (Some(card), Some(task)) = (self.cards.get(&id), self.thread.task(id)) else { return };
+        card.view.visible(!self.folded_cards.get(&id).is_some_and(|under| !self.opened_folds.contains(under)));
         let state = task.ended.as_ref().map_or("running", |ended| outcome(ended.status));
         let on = match &task.selection {
             Some(selection) => selection.model.as_ref().map_or("its default model", |model| model.name.as_str()),
@@ -577,7 +612,6 @@ impl Conversation {
     fn draw_item(&mut self, app: &App, id: ItemId) {
         let (thread, theme, room) = (&self.thread, &self.theme, self.step_room(id));
         let Some(item) = item(thread, id) else { return };
-        let gathered = self.gathered.get(&id).copied();
         let Some(Shown::Own { column, body, attached }) = self.items.get_mut(&id) else { return };
         #[cfg(test)]
         self.redrawn.push(id);
@@ -627,20 +661,175 @@ impl Conversation {
             }
             *attached = item.attachments.len();
         }
-        // The conversation's gap parts only the items that show, so one with nothing to show must take no place. A
-        // step of a run that shows as a line of its own shows in the run's list, and the step leading it holds the
-        // run's line.
-        column.visible(gathered.map_or(body.shows(item), |head| head == id));
+        self.place(id);
     }
 
-    /// Gathers the thread's steps into runs anew, as [`steps::runs`] says they are, and shows each run that changed:
-    /// one that shows as a line of its own in a line led by its first step, which holds its steps in a list, and one
-    /// that shows as its one step in that step's own place. A thread may hold thousands of items, of which an event
-    /// changes only what is near its end, so only the steps whose place changed are drawn again.
+    /// Shows the item `id`, which shows in widgets of its own, where it shows anything, or else takes it out of the
+    /// conversation. The conversation's gap parts only the items that show, so one with nothing to show must take no
+    /// place. A step of a run that shows as a line of its own shows in the run's list, and the step leading it holds
+    /// the run's line; and what a closed fold hides shows nothing.
+    fn place(&self, id: ItemId) {
+        let (Some(Shown::Own { column, body, .. }), Some(item)) = (self.items.get(&id), self.item_at(id)) else {
+            return;
+        };
+        let shows = self.gathered.get(&id).map_or(body.shows(item), |head| *head == id);
+        column.visible(shows && !self.hidden(id));
+    }
+
+    /// Whether a closed fold hides the item `id`.
+    fn hidden(&self, id: ItemId) -> bool {
+        self.folded.get(&id).is_some_and(|under| !self.opened_folds.contains(under))
+    }
+
+    /// Shows or hides each item and task's card `fold` hides while closed, as it now stands.
+    fn place_fold(&self, app: &App, fold: &Fold) {
+        for id in &fold.hides {
+            self.place(*id);
+        }
+        for task in &fold.cards {
+            self.draw_card(app, *task);
+        }
+    }
+
+    /// Lays the thread's work out anew, as [`steps::layout`] says it is, and shows what changed: the folds, and then
+    /// the runs, which gather only what no closed fold hides. A thread may hold thousands of items, of which an event
+    /// or a key changes only a few, so only the folds and runs that changed are drawn again, and only the items whose
+    /// place changed.
     fn lay_out(&mut self, app: &App) {
-        let runs = steps::runs(&self.thread);
-        let same = self.runs.iter().zip(&runs).take_while(|(was, is)| was == is).count();
-        let gone: Vec<Run> = self.runs.drain(same..).collect();
+        let steps::Layout { folds, runs } = steps::layout(&self.thread, &self.opened_folds);
+        let held = self.place_held(&folds);
+        let refolded = self.refold(app, folds);
+        self.regather(app, runs);
+        for fold in &refolded {
+            self.place_fold(app, fold);
+        }
+        if let Some(held) = held {
+            self.hold_place(app, held);
+        }
+        // The mark stays on the line that shows what it was on.
+        let marked = match self.marked {
+            Some(Mark::Step(id) | Mark::Run(id)) if self.hidden(id) => {
+                self.folded.get(&id).map(|&under| Mark::Fold(under))
+            }
+            Some(Mark::Fold(under)) if !self.fold_lines.contains_key(&under) => None,
+            Some(Mark::Step(step)) => match self.gathered.get(&step) {
+                Some(&head) if !self.opened_runs.contains(&head) => Some(Mark::Run(head)),
+                _ => Some(Mark::Step(step)),
+            },
+            Some(Mark::Run(head)) if !self.run_lines.contains_key(&head) => Some(Mark::Step(head)),
+            marked => marked,
+        };
+        if marked != self.marked {
+            self.mark(app, marked);
+        }
+    }
+
+    /// Takes `folds` as the thread's folds, and shows each that changed in a line under its message, and returns the
+    /// folds that changed, as they were and as they are, whose items and cards are then to be placed again.
+    fn refold(&mut self, app: &App, folds: Vec<Fold>) -> Vec<Fold> {
+        let (same, kept) = unchanged(&self.folds, &folds);
+        let gone: Vec<Fold> = self.folds.drain(same..self.folds.len() - kept).collect();
+        let came = &folds[same..folds.len() - kept];
+        for fold in &gone {
+            for id in &fold.hides {
+                self.folded.remove(id);
+            }
+            for task in &fold.cards {
+                self.folded_cards.remove(task);
+            }
+            if !came.iter().any(|came| came.under == fold.under)
+                && let (Some(_), Some(under)) = (self.fold_lines.remove(&fold.under), self.under.get(&fold.under))
+            {
+                under.clear().visible(false);
+            }
+        }
+        for fold in came {
+            self.folded.extend(fold.hides.iter().map(|id| (*id, fold.under)));
+            self.folded_cards.extend(fold.cards.iter().map(|task| (*task, fold.under)));
+            let Some(under) = self.under.get(&fold.under) else { continue };
+            let line = self.fold_lines.entry(fold.under).or_insert_with(|| FoldLine::new(app, under, fold.clone()));
+            line.fold = fold.clone();
+            under.visible(true);
+        }
+        let refolded: Vec<Fold> = gone.into_iter().chain(came.iter().cloned()).collect();
+        self.folds = folds;
+        for fold in &refolded {
+            self.draw_fold(app, fold.under);
+        }
+        refolded
+    }
+
+    /// The conversation's place, as of the last frame, where it is scrolled away from its end and a fold that comes
+    /// among `folds`, closed, would move what shows: the item at the top of what shows, from the message the first such
+    /// fold shows under on, and how far below the top it starts.
+    fn place_held(&self, folds: &[Fold]) -> Option<(ItemId, f64)> {
+        let (same, kept) = unchanged(&self.folds, folds);
+        let mut came = folds[same..folds.len() - kept].iter().filter(|fold| !self.opened_folds.contains(&fold.under));
+        let from = *self.at.get(&came.next()?.under)?;
+        if !self.away_from_end() {
+            return None;
+        }
+        let top = self.scroll.rect().screen_y;
+        self.thread.items[from..].iter().find_map(|item| {
+            let Some(Shown::Own { column, .. }) = self.items.get(&item.id) else { return None };
+            let rect = column.rect();
+            (rect.height > 0.0 && rect.screen_y + f64::from(rect.height) > top)
+                .then_some((item.id, rect.screen_y - top))
+        })
+    }
+
+    /// Keeps the conversation's place `held` once the next frame has laid it out: the item held, as far below the top
+    /// of what shows as it was, or where a closed fold now hides it, the fold's line at the top.
+    fn hold_place(&self, app: &App, (id, below): (ItemId, f64)) {
+        let (me, asked) = (self.me.clone(), app.frame_number());
+        app.animate(move |cx, _| {
+            if cx.app().frame_number() <= asked {
+                return true;
+            }
+            let Some(conversation) = me.upgrade() else { return false };
+            let Ok(conversation) = conversation.try_borrow() else { return true };
+            let top = conversation.scroll.content_view().rect().screen_y;
+            let row = match conversation.folded.get(&id).filter(|_| conversation.hidden(id)) {
+                Some(under) => conversation.fold_lines.get(under).map(|line| (line.lines.row.rect().screen_y, 0.0)),
+                None => match conversation.items.get(&id) {
+                    Some(Shown::Own { column, .. }) => Some((column.rect().screen_y, below)),
+                    _ => None,
+                },
+            };
+            if let Some((at, below)) = row {
+                conversation.scroll.scroll_to(0.0, (at - top - below).max(0.0).floor());
+            }
+            false
+        });
+    }
+
+    /// Opens the fold shown under the message `under`, or closes it, as `open` says.
+    fn open_fold(&mut self, app: &App, under: ItemId, open: bool) {
+        let changed = if open { self.opened_folds.insert(under) } else { self.opened_folds.remove(&under) };
+        let Some(fold) = self.fold_lines.get(&under).map(|line| line.fold.clone()).filter(|_| changed) else { return };
+        self.lay_out(app);
+        self.place_fold(app, &fold);
+        self.draw_fold(app, under);
+    }
+
+    /// Draws the line of the fold shown under the message `under`: what the fold holds, as [`Fold::label`] says,
+    /// marked as opened or closed, as T3 Code's fold shows, muted.
+    fn draw_fold(&self, app: &App, under: ItemId) {
+        let (Some(line), theme) = (self.fold_lines.get(&under), &self.theme) else { return };
+        let chosen = self.marked == Some(Mark::Fold(under));
+        line.lines.row.bg(if chosen { theme.surface } else { Color::TRANSPARENT });
+        let room = line.lines.choose(self.conversation_room(), chosen);
+        let mark = if self.opened_folds.contains(&under) { "▾" } else { "▸" };
+        line.lines.show(app, room, mark.fg(theme.muted), line.fold.label(), "", true);
+    }
+
+    /// Takes `runs` as the runs of the thread's steps, and shows each run that changed: one that shows as a line of
+    /// its own in a line led by its first step, which holds its steps in a list, and one that shows as its one step in
+    /// that step's own place.
+    fn regather(&mut self, app: &App, runs: Vec<Run>) {
+        let (same, kept) = unchanged(&self.runs, &runs);
+        let gone: Vec<Run> = self.runs.drain(same..self.runs.len() - kept).collect();
+        let changed = same..runs.len() - kept;
         // What led each step of the runs that changed: a step of none of them is new, or was no step before.
         let mut led_before: HashMap<ItemId, ItemId> = HashMap::new();
         for step in gone.iter().flat_map(|run| &run.steps) {
@@ -648,14 +837,14 @@ impl Conversation {
                 led_before.insert(*step, head);
             }
         }
-        let leads: HashSet<ItemId> = runs[same..].iter().filter(|run| run.gathered()).map(Run::head).collect();
+        let leads: HashSet<ItemId> = runs[changed.clone()].iter().filter(|run| run.gathered()).map(Run::head).collect();
         for run in gone.iter().filter(|run| run.gathered() && !leads.contains(&run.head())) {
             if let Some(line) = self.run_lines.remove(&run.head()) {
                 line.view.detach();
             }
         }
         let mut redrawn = Vec::new();
-        for run in runs[same..].iter().filter(|run| run.gathered()) {
+        for run in runs[changed.clone()].iter().filter(|run| run.gathered()) {
             let head = run.head();
             let Some(Shown::Own { column, .. }) = self.items.get(&head) else { continue };
             let line = self.run_lines.entry(head).or_insert_with(|| RunLine::new(app, column, run.clone()));
@@ -666,18 +855,18 @@ impl Conversation {
             for id in &run.steps {
                 self.gathered.insert(*id, head);
                 let Some(Shown::Own { body: Body::Step(step), .. }) = self.items.get_mut(id) else { continue };
-                let came = led_before.get(id) != Some(&head);
-                moved |= came;
+                let arrived = led_before.get(id) != Some(&head);
+                moved |= arrived;
                 if moved {
                     line.list.add(&step.view);
                 }
                 step.away = true;
-                if came {
+                if arrived {
                     redrawn.push(*id);
                 }
             }
         }
-        let alone = runs[same..].iter().filter(|run| !run.gathered()).flat_map(|run| &run.steps);
+        let alone = runs[changed.clone()].iter().filter(|run| !run.gathered()).flat_map(|run| &run.steps);
         for id in led_before.keys().chain(alone) {
             if self.gathered.contains_key(id) {
                 continue;
@@ -692,19 +881,7 @@ impl Conversation {
         for id in redrawn {
             self.draw_item(app, id);
         }
-        // The mark stays on the line that shows what it was on.
-        let marked = match self.marked {
-            Some(Mark::Step(step)) => match self.gathered.get(&step) {
-                Some(&head) if !self.opened_runs.contains(&head) => Some(Mark::Run(head)),
-                _ => Some(Mark::Step(step)),
-            },
-            Some(Mark::Run(head)) if !self.run_lines.contains_key(&head) => Some(Mark::Step(head)),
-            marked => marked,
-        };
-        if marked != self.marked {
-            self.mark(app, marked);
-        }
-        let heads: Vec<ItemId> = self.runs[same..].iter().filter(|run| run.gathered()).map(Run::head).collect();
+        let heads: Vec<ItemId> = self.runs[changed].iter().filter(|run| run.gathered()).map(Run::head).collect();
         for head in heads {
             self.draw_run(app, head);
         }
@@ -1045,8 +1222,8 @@ impl Conversation {
         Some(Key::Taken)
     }
 
-    /// The lines of the steps that show, in the order they read: each run's that shows as a line of its own, and
-    /// while it is opened its steps', and each step's that shows alone.
+    /// The lines of the steps that show, in the order they read: each fold's, each run's that shows as a line of its
+    /// own, and while it is opened its steps', and each step's that shows alone.
     fn marks(&self) -> Vec<Mark> {
         let mut marks = Vec::new();
         for item in &self.thread.items {
@@ -1056,10 +1233,14 @@ impl Conversation {
                     marks.extend(line.run.steps.iter().map(|step| Mark::Step(*step)));
                 }
             } else if !self.gathered.contains_key(&item.id)
+                && !self.hidden(item.id)
                 && let Some(Shown::Own { body: body @ Body::Step(_), .. }) = self.items.get(&item.id)
                 && body.shows(item)
             {
                 marks.push(Mark::Step(item.id));
+            }
+            if self.fold_lines.contains_key(&item.id) {
+                marks.push(Mark::Fold(item.id));
             }
         }
         marks
@@ -1068,6 +1249,7 @@ impl Conversation {
     /// The line `mark` is on.
     fn line_of(&self, mark: Mark) -> Option<&Text> {
         match mark {
+            Mark::Fold(under) => self.fold_lines.get(&under).map(|line| &line.lines.line),
             Mark::Run(head) => self.run_lines.get(&head).map(|line| &line.lines.line),
             Mark::Step(step) => match self.items.get(&step) {
                 Some(Shown::Own { body: Body::Step(step), .. }) => Some(&step.lines.line),
@@ -1099,16 +1281,21 @@ impl Conversation {
     /// Draws the line `mark` is on.
     fn draw_marked(&mut self, app: &App, mark: Mark) {
         match mark {
+            Mark::Fold(under) => self.draw_fold(app, under),
             Mark::Run(head) => self.draw_run(app, head),
             Mark::Step(step) => self.draw(app, step),
         }
     }
 
-    /// Opens what `mark` is on, or closes it: a run to its steps, thinking to all it says, and a call to all of it,
-    /// asking the daemon for the whole of each text it keeps of what the call was given and of what came of it, and
-    /// that has not been read.
+    /// Opens what `mark` is on, or closes it: a fold to its turn's work, a run to its steps, thinking to all it says,
+    /// and a call to all of it, asking the daemon for the whole of each text it keeps of what the call was given and of
+    /// what came of it, and that has not been read.
     fn open_or_close(&mut self, app: &App, mark: Mark) -> Key {
         let call = match mark {
+            Mark::Fold(under) => {
+                self.open_fold(app, under, !self.opened_folds.contains(&under));
+                return Key::Taken;
+            }
             Mark::Run(head) => {
                 if !self.opened_runs.remove(&head) {
                     self.opened_runs.insert(head);
@@ -1172,7 +1359,7 @@ impl Conversation {
         self.marked.is_some()
     }
 
-    /// Whether the conversation shows a step, which the user may choose among.
+    /// Whether the conversation shows a step or a fold's line, which the user may choose among.
     pub fn has_steps(&self) -> bool {
         !self.marks().is_empty()
     }
@@ -1347,11 +1534,16 @@ impl Conversation {
         }
     }
 
-    /// Steps find to the match numbered `at`, marking it more strongly than the rest, and scrolls to it.
+    /// Steps find to the match numbered `at`, marking it more strongly than the rest, and scrolls to it, opening the
+    /// fold that hides it, if one does, as T3 Code's find opens the fold of the match it steps to and leaves it open.
     fn step_to(&mut self, app: &App, at: usize) {
+        let Some(finding) = self.finding.as_ref() else { return };
+        let now = finding.matches[at].item;
+        if let Some(&under) = self.folded.get(&now).filter(|_| self.hidden(now)) {
+            self.open_fold(app, under, true);
+        }
         let Some(finding) = self.finding.as_mut() else { return };
         let was = finding.at.replace(at).map(|was| finding.matches[was].item);
-        let now = finding.matches[at].item;
         let nth = finding.matches[..at].iter().rev().take_while(|found| found.item == now).count();
         finding.marking.borrow_mut().active = Some((now, nth));
         if let Some(was) = was.filter(|was| *was != now) {
@@ -1402,10 +1594,13 @@ impl Conversation {
     }
 
     /// The row of the conversation `found` is on, from its first row, as the last frame laid the conversation out: in
-    /// a message, the row its wrapping puts it on, and in a reply, which Markdown lays out, as far down its rows as the
-    /// paragraph holding it is down its lines.
+    /// a message, the row its wrapping puts it on, in a reply, which Markdown lays out, as far down its rows as the
+    /// paragraph holding it is down its lines, and in what a closed fold hides, the fold's line.
     fn row_of(&self, app: &App, found: &Match) -> Option<f64> {
         let top = self.scroll.content_view().rect().screen_y;
+        if let Some(under) = self.folded.get(&found.item).filter(|_| self.hidden(found.item)) {
+            return Some(self.fold_lines.get(under)?.lines.line.rect().screen_y - top);
+        }
         let item = item(&self.thread, found.item)?;
         match self.items.get(&found.item)? {
             Shown::Own { body: Body::Plain(text), .. } => {
@@ -1604,11 +1799,20 @@ const THOUGHT: &str = "∴";
 /// How many rows the opening of what the agent last thought takes, at most, under a live run's line.
 const THOUGHT_ROWS: usize = 2;
 
-/// A line of the steps the user chooses among: a run's own line, by the step that leads it, or a step's.
+/// A line of the steps the user chooses among: a fold's, by the message it shows under, a run's own line, by the step
+/// that leads it, or a step's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mark {
+    Fold(ItemId),
     Run(ItemId),
     Step(ItemId),
+}
+
+/// How many of `was` are the same as `is` at their start, and then how many more at their end.
+fn unchanged<T: PartialEq>(was: &[T], is: &[T]) -> (usize, usize) {
+    let same = was.iter().zip(is).take_while(|(was, is)| was == is).count();
+    let (was, is) = (&was[same..], &is[same..]);
+    (same, was.iter().rev().zip(is.iter().rev()).take_while(|(was, is)| was == is).count())
 }
 
 /// A step of the agent's, a tool call or thinking: its line, and, opened, all of it, in a view that sits in its item's
@@ -1648,6 +1852,19 @@ impl RunLine {
         view.add(&list);
         column.insert(0, &view);
         Self { run, view, lines, list }
+    }
+}
+
+/// The line of a fold, in the place under the message it shows under.
+struct FoldLine {
+    fold: Fold,
+    lines: Lines,
+}
+
+impl FoldLine {
+    /// The line of `fold`, in `under`, the place under its message.
+    fn new(app: &App, under: &View, fold: Fold) -> Self {
+        Self { fold, lines: Lines::new(app, under) }
     }
 }
 
@@ -1982,6 +2199,7 @@ impl Body {
 /// A delegated task's card: where it stands, what it is, and what it runs on, and under that the opening of what it
 /// came to.
 struct Card {
+    view: View,
     heading: Text,
     result: Text,
 }
@@ -2593,10 +2811,13 @@ mod tests {
             agent: "test".to_owned(),
             selection: None,
             request: None,
-            after: Some(ItemId(1)),
+            after: Some(ItemId(2)),
             ended: None,
             delivered: None,
         };
+        for message in [waiting(2, "Get a review"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
+            app.proxy().send(message).unwrap();
+        }
         app.proxy().send(event(ThreadEvent::TaskStarted { task: Box::new(task) })).unwrap();
         app.proxy().send(started(3, ItemKind::AssistantText, "Asked a reviewer.")).unwrap();
         let running = settled(&app);
@@ -3469,6 +3690,50 @@ mod tests {
         assert_eq!(besides_visits(&sent.borrow()), [message(THREAD, "Ping again")]);
     }
 
+    /// Folding an ended turn's work never hides what the user needs from the turn: its last reply, the card of a task
+    /// it delegated that still runs, and, where the turn failed, the work that shows how.
+    #[test]
+    fn a_folded_turn_keeps_its_last_reply_a_task_still_running_and_the_work_of_a_turn_that_failed_in_sight() {
+        let (app, _) = screen_of_height(40);
+        let task = Task {
+            id: 1,
+            child: ThreadId(7),
+            machine: None,
+            title: "Review the diff".to_owned(),
+            agent: "test".to_owned(),
+            selection: None,
+            request: None,
+            after: Some(ItemId(3)),
+            ended: None,
+            delivered: None,
+        };
+        for message in [
+            waiting(2, "Get it reviewed"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            started(3, ItemKind::ToolCall, "Bash git diff"),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+            event(ThreadEvent::TaskStarted { task: Box::new(task) }),
+            started(4, ItemKind::AssistantText, "A reviewer has it."),
+            event(ThreadEvent::ItemCompleted { item: ItemId(4) }),
+            event(ThreadEvent::TurnCompleted),
+            waiting(5, "Build it"),
+            event(ThreadEvent::TurnStarted { message: ItemId(5) }),
+            started(6, ItemKind::ToolCall, "Bash cargo build"),
+            event(ThreadEvent::ItemFailed { item: ItemId(6) }),
+            started(7, ItemKind::Failure, "The agent's program stopped."),
+            event(ThreadEvent::ItemCompleted { item: ItemId(7) }),
+            event(ThreadEvent::TurnCompleted),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+
+        let frame = settled(&app);
+
+        for shown in ["A reviewer has it.", "Review the diff", "cargo build"] {
+            assert!(frame.contains(shown), "{shown:?} is hidden:\n{frame}");
+        }
+    }
+
     /// A tool call chosen by its keys, in its run opened by them, opens to what ran, whole, and all that came of it,
     /// what the daemon keeps read from it, and closes again to its line; choosing ends without the key that ends it
     /// doing anything else.
@@ -3482,6 +3747,8 @@ mod tests {
         let kept = stored("text/plain", 12_000, Some("first\nsecond"));
         let Attachment::Stored { sha256, .. } = kept else { unreachable!("stored") };
         for message in [
+            waiting(4, "Test it"),
+            event(ThreadEvent::TurnStarted { message: ItemId(4) }),
             started(2, ItemKind::ToolCall, "Bash cargo test"),
             given(2, command),
             attached(2, inline(&output.join("\n"))),
@@ -3490,6 +3757,7 @@ mod tests {
             given(3, read_input),
             attached(3, kept),
             event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+            started(5, ItemKind::AssistantText, "Tested."),
         ] {
             app.proxy().send(message).unwrap();
         }
@@ -3575,6 +3843,8 @@ mod tests {
     fn an_attachment_shows_under_its_item_as_its_text_or_as_what_the_daemon_kept() {
         let (app, _) = screen();
         for message in [
+            waiting(4, "Run it"),
+            event(ThreadEvent::TurnStarted { message: ItemId(4) }),
             event(ThreadEvent::ItemStarted {
                 item: ItemId(2),
                 kind: ItemKind::AssistantText,
