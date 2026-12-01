@@ -989,6 +989,7 @@ fn page_first(command: Command) -> bool {
     matches!(
         command,
         Threads
+            | NewLocal
             | ThreadsColumn
             | DetailsColumn
             | Accounts
@@ -1670,6 +1671,7 @@ impl Screen {
             Command::Palette => !matches!(self.over, Some(Over::Terminal | Over::Search)),
             Command::Keys => !matches!(self.over, Some(Over::Terminal | Over::Keys)),
             Command::Threads | Command::AddProject | Command::Machines => !self.starting(),
+            Command::NewLocal => thread.is_some(),
             Command::NewWithoutProject => self.starts_alone().is_some(),
             Command::ThreadsColumn | Command::DetailsColumn | Command::Accounts => true,
             Command::Kept => !self.kept.is_empty(),
@@ -1754,6 +1756,7 @@ impl Screen {
                 self.show_list(app);
                 self.run(app, command);
             }
+            Command::NewLocal => self.new_in_project(app),
             Command::NewWithoutProject => {
                 if let Some(machine) = self.starts_alone()
                     && (self.send)(machine, ClientMessage::NoProject)
@@ -2106,8 +2109,8 @@ impl Screen {
         let resumes = held && self.message.text().trim().is_empty() && self.attached.is_empty();
         let bindings = self.keys.borrow();
         let works = |command| self.works(app, command);
-        // Each with whether it gives way first where the row has no room for every key, so that quitting, the tool
-        // calls, and the Git actions stay named on a terminal of 80 columns.
+        // Each with whether it gives way first where the row has no room for every key, so that quitting and the new
+        // thread stay named on a terminal of 80 columns, and after them the tool calls and the Git actions.
         let named = |command: Command, word: &'static str| bindings.hint(command, word, works);
         let key = |command: Command| named(command, keys::entry_of(command).hint);
         let own = |key: &'static str, does: &'static str, yields: bool| {
@@ -2148,6 +2151,7 @@ impl Screen {
                 .then(|| key(Command::NewWithoutProject))
                 .flatten(),
             own("ctrl+c", "quit", false),
+            self.shown_id().is_some().then(|| key(Command::NewLocal)).flatten(),
             views.then(|| key(Command::Terminal)).flatten(),
             (calls && !editing).then(|| key(Command::Calls)).flatten(),
             git.then(|| key(Command::Git)).flatten(),

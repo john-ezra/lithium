@@ -411,8 +411,8 @@ const OPEN_KEYS: &[Named] = &[
     Own("ctrl+c", "quit"),
 ];
 const THREAD_KEYS: &[Named] = &[
-    Own("enter", "open"),
     Run(Command::NewThread),
+    Own("enter", "open"),
     Own("esc", "back"),
     Run(Command::Delete),
     Run(Command::Rename),
