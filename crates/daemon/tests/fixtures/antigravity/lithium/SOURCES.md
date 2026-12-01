@@ -1,6 +1,6 @@
 # Sources
 
-These sessions were recorded by Lithium with `agy acp` 1.5.18, through `crates/daemon/examples/record_antigravity.rs`, in a scratch folder, about nothing real.
+These sessions were recorded by Lithium with `agy acp` 1.5.18, and `subagents_in_parallel.jsonl` with 1.5.21, through `crates/daemon/examples/record_antigravity.rs`, in a scratch folder, about nothing real.
 
 | File | What it holds |
 | --- | --- |
@@ -8,6 +8,7 @@ These sessions were recorded by Lithium with `agy acp` 1.5.18, through `crates/d
 | `permission_allowed_then_denied.jsonl` | Two turns that each ask permission to run a shell command, allowed once and then rejected once. |
 | `cancel_mid_reply.jsonl` | A long reply cancelled with `session/cancel` once it had begun. |
 | `scheduled_reply.jsonl` | A one-time `/schedule`, 30 seconds out, whose reply came within the turn that asked for it. |
+| `subagents_in_parallel.jsonl` | Two subagents started in parallel by `invoke_subagent`, each reading a file, whose calls completed as they started; the turn ended once both had reported. |
 
 Each file's first line names the program and its version. Then `{"process": "start"}` begins each `agy` process, `{"sent": ...}` is a line the recorder wrote to it, and `{"received": ...}` is a line it wrote, exactly as written. The recorder numbers its calls from 0 in each process, as the daemon does, and offers no client capabilities.
 

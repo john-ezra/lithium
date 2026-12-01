@@ -7,6 +7,7 @@
 
 mod attach;
 mod rpc;
+mod subagents;
 mod translate;
 mod write;
 
@@ -25,7 +26,7 @@ use agent_client_protocol_schema::v1::{
     RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest,
     SetSessionModeRequest,
 };
-use lithium_protocol::{Answer, CommandList, ItemId, Model, ModelList, Selection, Takes, ThreadId};
+use lithium_protocol::{Answer, CommandList, ItemId, Model, ModelList, Selection, Takes, TaskStatus, ThreadId};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -810,6 +811,7 @@ impl AntigravityAgent {
     /// Until then `agy` is this future's alone, so that dropping the future ends it.
     async fn follow(&mut self, mut connection: Connection, mut prompt: i64, turn: &mut Turn) -> Result<(), TurnFailed> {
         let mut translator = Translator::new(&connection.session);
+        let mut natives = subagents::Natives::new(turn.subagents());
         let mut items = HashMap::new();
         let mut asked: HashMap<ItemId, Open> = HashMap::new();
         // The prompts a message sent into the turn took the place of, whose answers end nothing.
@@ -824,6 +826,7 @@ impl AntigravityAgent {
                     match action {
                         FromUser::Interrupt if !interrupted => {
                             interrupted = true;
+                            natives.stop();
                             let cancel = CancelNotification::new(connection.session.clone());
                             connection.adapter.send(&rpc::notify("session/cancel", cancel));
                             // As the protocol says a client cancelling a turn answers what it was asked.
@@ -848,7 +851,7 @@ impl AntigravityAgent {
                         FromUser::Reply { .. } => {}
                         FromUser::Steer(message) if connection.steers && !interrupted => {
                             if let Some(message) = turn.steer(message) {
-                                apply(translator.steered(), turn, &mut items, &mut taken).await;
+                                apply(translator.steered(), turn, &mut items, &mut natives, &mut taken).await;
                                 let attached = turn.attached(&message.attachments);
                                 let blocks = attach::prompt(&message.text, &attached, connection.prompts).await?;
                                 let (id, line) = connection
@@ -901,14 +904,18 @@ impl AntigravityAgent {
                     self.connection = Some(connection);
                     // What streamed of a turn that did not end well never finished, and fails with it.
                     if ended.is_ok() {
-                        apply(translator.end(), turn, &mut items, &mut taken).await;
+                        apply(translator.end(), turn, &mut items, &mut natives, &mut taken).await;
+                    }
+                    match &ended {
+                        Ok(()) => natives.end(TaskStatus::Completed, ""),
+                        Err(TurnFailed(why)) => natives.end(TaskStatus::Failed, why),
                     }
                     return ended;
                 }
                 Ok(Incoming::Notification { method, params }) if method == "session/update" => {
                     connection.hear_update(params.as_deref());
                     turn.settings(connection.config.settings());
-                    apply(translator.update(params.as_deref()), turn, &mut items, &mut taken).await;
+                    apply(translator.update(params.as_deref()), turn, &mut items, &mut natives, &mut taken).await;
                 }
                 Ok(Incoming::Notification { .. }) => {
                     eprintln!("lithiumd: skipped a notification from Antigravity of a method Lithium does not know");
@@ -956,9 +963,15 @@ impl AntigravityAgent {
     }
 }
 
-/// Makes the changes to the turn that `steps` call for, noting in `taken` whether any answers the message, which takes
-/// it up.
-async fn apply(steps: Vec<Step>, turn: &mut Turn, items: &mut HashMap<Key, OpenItem>, taken: &mut bool) {
+/// Makes the changes to the turn that `steps` call for, telling `natives` of the subagents they say of, and noting in
+/// `taken` whether any answers the message, which takes it up.
+async fn apply(
+    steps: Vec<Step>,
+    turn: &mut Turn,
+    items: &mut HashMap<Key, OpenItem>,
+    natives: &mut subagents::Natives,
+    taken: &mut bool,
+) {
     for step in steps {
         if step.answers() {
             *taken = true;
@@ -998,6 +1011,8 @@ async fn apply(steps: Vec<Step>, turn: &mut Turn, items: &mut HashMap<Key, OpenI
             }
             Step::Skipped(what) => eprintln!("lithiumd: skipped {what} from Antigravity"),
             Step::Context(context) => turn.context(context),
+            Step::Launched { call, launch } => natives.start(call, launch),
+            Step::LaunchFailed { call, why } => natives.failed(&call, why),
         }
     }
 }
