@@ -1393,8 +1393,10 @@ impl Conversation {
         };
         let calls: Vec<ItemId> =
             self.opened.iter().copied().filter(|call| item(&self.thread, *call).is_some_and(holds)).collect();
-        // What a call opened was waiting for comes after the frame that held its line, so the line is held again.
-        self.holding_mark(app, self.marked, |conversation, app| {
+        // What a call opened was waiting for comes after the frame that held its line, so its line is held again,
+        // unless the user has since gone where it is out of sight.
+        let held = calls.iter().map(|call| Mark::Step(*call)).find(|call| self.in_sight(*call));
+        self.holding_mark(app, held, |conversation, app| {
             for call in calls {
                 conversation.draw(app, call);
             }
