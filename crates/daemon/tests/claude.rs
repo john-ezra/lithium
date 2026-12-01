@@ -385,7 +385,8 @@ fn scripted(processes: Vec<Vec<Vec<String>>>, given: Arc<Mutex<Vec<Vec<Value>>>>
 /// lines, echoing the identifier of the message last sent where they hold [`MESSAGE_UUID`], and of the one before it,
 /// to this process or to the one `given` noted before it, where they hold [`EARLIER_UUID`]. Its input closes before
 /// the last turn's lines, as a process that has exited stops reading, so that a daemon that writes to it again sees
-/// it gone. A process the daemon lets go of before its last turn is noted once it is let go.
+/// it gone. A process the daemon lets go of before its last turn is noted once it is let go. The daemon's calls for
+/// the account's usage limits it passes over, as [`sent`] does.
 async fn play(
     turns: Vec<Vec<String>>,
     input: DuplexStream,
@@ -399,7 +400,7 @@ async fn play(
         given.lock().unwrap().iter().flatten().filter_map(|line| line["uuid"].as_str()).next_back().map(str::to_owned);
     let (mut uuid, mut before) = (sent_before.unwrap_or_default(), String::new());
     let mut read = async |lines: &mut Lines<_>, launch: &mut Vec<Value>| {
-        let line: Value = serde_json::from_str(&lines.next_line().await.unwrap()?).unwrap();
+        let line = sent(lines).await?;
         if let Some(sent) = line["uuid"].as_str() {
             before = std::mem::replace(&mut uuid, sent.to_owned());
         }
@@ -423,8 +424,21 @@ async fn play(
     write(&mut output, &named(last, &before), &uuid).await;
 }
 
+/// The next line the daemon sends, as [`sent`] reads it.
 async fn next(lines: &mut Lines<BufReader<DuplexStream>>) -> Value {
-    serde_json::from_str(&lines.next_line().await.unwrap().expect("the daemon sent a line")).unwrap()
+    sent(lines).await.expect("the daemon sent a line")
+}
+
+/// The next line the daemon sends, or `None` once it sends no more, passing over its calls for the account's usage
+/// limits, which go unanswered, as Claude Code may leave them, so that each line a test scripts an answer to is one
+/// the daemon would send whatever the account.
+async fn sent(lines: &mut Lines<BufReader<DuplexStream>>) -> Option<Value> {
+    loop {
+        let line: Value = serde_json::from_str(&lines.next_line().await.unwrap()?).unwrap();
+        if line["type"] != "usage" {
+            return Some(line);
+        }
+    }
 }
 
 /// Writes `lines`, with `uuid` for [`MESSAGE_UUID`].
@@ -1170,6 +1184,8 @@ started() {
     mv "$LAUNCHES.child.part" "$LAUNCHES.child"
 }
 while read -r message; do
+    # The daemon's call for the account's usage limits, which goes unanswered.
+    case "$message" in '{"type":"usage",'*) continue ;; esac
     read=$((read + 1))
     printf '%s\n' "$message" >> "$SENT"
     # The identifier the message was sent with, which Claude names its turn's lines by.
@@ -1419,8 +1435,8 @@ async fn an_adapter_that_ends_between_turns_is_replaced_before_the_next_message_
                             None => drop(output),
                         }
                         let mut late = Vec::new();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            late.push(line);
+                        while let Some(line) = sent(&mut lines).await {
+                            late.push(line.to_string());
                         }
                         let _ = report.send(late);
                     })),
@@ -1968,6 +1984,47 @@ async fn a_recorded_turn_says_what_claude_runs_on_and_how_much_of_the_plan_is_us
     let week = Window { minutes: std::num::NonZeroU32::new(7 * 24 * 60).unwrap(), models: None };
     let weekly = Limit::new(week, Used::of_percent(77.0), Some(1_767_744_000)).unwrap();
     assert_eq!(windows.iter().map(|Heard { limit, .. }| limit).collect::<Vec<_>>(), [&weekly]);
+}
+
+/// As each turn ends, the daemon asks Claude Code for the plan's limits, as T3 Code asks, and hears its answer, in
+/// percent and ISO 8601, window by window: the weekly window of a family of models the plan counts apart, such as
+/// Fable's, shows apart from the weekly window of every model's use, so a thread does not show room left in the week
+/// that Fable has none of. A window it says nothing of, and a family Lithium does not know, are not shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limits_claude_code_answers_after_a_turn_show_fables_weekly_window_apart_from_every_models() {
+    let claude = through_small_pipes(1 << 16, |mut lines, mut output| async move {
+        let (_options, message) = (next(&mut lines).await, next(&mut lines).await);
+        write(&mut output, &reply("One"), message["uuid"].as_str().unwrap()).await;
+        let asked: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let resets = "2026-12-04T17:59:59.94+00:00";
+        let limits = json!({
+            "five_hour": null,
+            "seven_day": {"utilization": 90, "resets_at": resets},
+            "model_scoped": [
+                {"display_name": "Fable", "utilization": 100, "resets_at": resets},
+                {"display_name": "Unknown family", "utilization": 5, "resets_at": resets},
+            ],
+        });
+        let answer = json!({"type": "call_result", "id": asked["id"], "result": {"rate_limits": limits}});
+        write(&mut output, &[answer.to_string()], "").await;
+        let _open = (lines, output);
+        std::future::pending().await
+    });
+    let path = SocketPath::new();
+    start_daemon(&path, claude);
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.exchange(&mut thread, "First").await;
+    let heard = client.follow_until(&mut thread, |thread| matches!(thread.limits, Limits::Heard { .. }));
+    tokio::time::timeout(Duration::from_secs(10), heard).await.expect("no limits were heard");
+
+    let Limits::Heard { windows } = &thread.limits else { unreachable!() };
+    let week = |models| Window { minutes: std::num::NonZeroU32::new(7 * 24 * 60).unwrap(), models };
+    let resets = Some(1_796_407_199);
+    let every = Limit::new(week(None), Used::of_percent(90.0), resets).unwrap();
+    let fable = Limit::new(week(Some(lithium_protocol::Models::Fable)), Used::of_percent(100.0), resets).unwrap();
+    let heard: Vec<&Limit> = windows.iter().map(|Heard { limit, .. }| limit).collect();
+    assert!(heard.len() == 2 && heard.contains(&&every) && heard.contains(&&fable), "{heard:?}");
 }
 
 /// A request Claude withdraws is no longer open, so the turn's end denies nothing for it.
@@ -2760,7 +2817,8 @@ async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_or_its
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
     // The first Claude would answer a third message, were it sent one.
-    let first = vec![reply("One"), vec![set(1)], vec![set(2)], reply("Two"), reply("Unsent")];
+    // The call for the limits after the first turn takes the first id.
+    let first = vec![reply("One"), vec![set(2)], vec![set(3)], reply("Two"), reply("Unsent")];
     start_daemon(&path, scripted(vec![first, vec![reply("Three")]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
     let value = |id: &str| lithium_protocol::OptionValue {
@@ -2809,8 +2867,9 @@ async fn a_change_of_mode_starts_claude_again_in_it_and_a_change_of_model_or_its
 /// is kept, as T3 Code fails it; the thread runs on what it ran on, and the next message tries the model again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_claude_code_refuses_fails_the_turn_before_its_message_and_the_next_tries_it_again() {
-    let refused = json!({"type": "call_error", "id": 1}).to_string();
-    let set = json!({"type": "call_result", "id": 2, "result": null}).to_string();
+    // The call for the limits after the first turn takes the first id.
+    let refused = json!({"type": "call_error", "id": 2}).to_string();
+    let set = json!({"type": "call_result", "id": 3, "result": null}).to_string();
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
     start_daemon(&path, scripted(vec![vec![reply("One"), vec![refused], vec![set], reply("Three")]], given.clone()));

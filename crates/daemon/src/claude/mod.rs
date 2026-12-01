@@ -8,9 +8,11 @@ pub(crate) mod launch;
 mod options;
 mod subagents;
 mod translate;
+mod usage;
 
 pub use translate::takes_up;
 
+use crate::account::Account;
 use crate::accounts::Launching;
 use crate::agent::{
     Agent, Commander, EndedFuture, FromUser, Lister, NotRewound, OpenItem, RewindFuture, Start, Turn, TurnFailed,
@@ -466,14 +468,18 @@ struct Kept {
     background: bool,
     /// Claude's subagents in the adapter's session, as what it has written that the daemon has read tells of them.
     natives: subagents::Natives,
+    /// The usage call last made of the adapter, whose answer is heard as the adapter is read.
+    usage: usage::Usage,
     /// Claude Code's ids for the subagents the daemon asks the session to stop, which go to the adapter as it is read.
     stopping: mpsc::UnboundedReceiver<String>,
 }
 
 impl Kept {
-    /// The adapter `adapter`, started on `on`, which tells `told` of Claude's subagents, if it runs a thread's session.
-    fn new(adapter: Adapter, on: On, told: Option<Subagents>) -> Self {
+    /// The adapter `adapter`, started on `on`, which tells `told` of Claude's subagents, and the account of the
+    /// thread's agent of its limits, if it runs a thread's session.
+    fn new(adapter: Adapter, on: On, told: Option<(Subagents, Account)>) -> Self {
         let (stops, stopping) = mpsc::unbounded_channel();
+        let (told, account) = told.unzip();
         let natives = subagents::Natives::new(told, stops);
         Self {
             adapter,
@@ -484,7 +490,24 @@ impl Kept {
             notified: Vec::new(),
             background: false,
             natives,
+            usage: usage::Usage::new(account),
             stopping,
+        }
+    }
+
+    /// Hears `line`, which the adapter wrote, for what it says of Claude's subagents and the account's limits, which
+    /// may come at any time.
+    fn heard(&mut self, line: &str) {
+        self.natives.hear(line);
+        self.usage.hear(line);
+    }
+
+    /// Asks Claude Code for the limits on the account, as [`usage`] says, if the adapter runs a thread's session.
+    fn ask_usage(&mut self) {
+        let id = self.calls + 1;
+        if let Some(call) = self.usage.ask(id) {
+            self.calls = id;
+            self.adapter.send(&call);
         }
     }
 
@@ -592,7 +615,7 @@ impl Kept {
                 Awaited::Line(line) => match translate::answer(&line, id) {
                     Some(answered) => return Some(answered),
                     None => {
-                        self.natives.hear(&line);
+                        self.heard(&line);
                         line
                     }
                 },
@@ -680,7 +703,7 @@ impl Kept {
             };
             return match line {
                 Ok(Some(line)) => {
-                    self.natives.hear(&line);
+                    self.heard(&line);
                     Next::Line(line)
                 }
                 Ok(None) | Err(_) => Next::Ended,
@@ -888,7 +911,7 @@ impl ClaudeAgent {
         let options = self.options(&on, tools.as_ref()).map_err(TurnFailed)?;
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&options);
-        let mut kept = Kept::new(adapter, on, Some(turn.subagents()));
+        let mut kept = Kept::new(adapter, on, Some((turn.subagents(), turn.account().clone())));
         let content = kept.content(prompt).await;
         let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
         turn.handing_over()?;
@@ -1015,10 +1038,11 @@ impl ClaudeAgent {
         kept.adapter.send(&line);
     }
 
-    /// Ends the turn `reading` has read as Claude ended it, with `outcome`, keeping `kept` for the next turn; unless the
-    /// user interrupted the turn while a message sent into it was unread, which Claude Code would answer next, as it
-    /// keeps what waits in its queue through an interrupt: the turn says so, and the adapter is let go, as T3 Code lets
-    /// Claude go whenever the user stops a turn.
+    /// Ends the turn `reading` has read as Claude ended it, with `outcome`, keeping `kept` for the next turn, and asking
+    /// it, as T3 Code asks Claude Code, for the limits on the account, which the turn's own lines cannot all name;
+    /// unless the user interrupted the turn while a message sent into it was unread, which Claude Code would answer
+    /// next, as it keeps what waits in its queue through an interrupt: the turn says so, and the adapter is let go, as
+    /// T3 Code lets Claude go whenever the user stops a turn.
     fn ended(
         &mut self,
         mut kept: Kept,
@@ -1036,6 +1060,7 @@ impl ClaudeAgent {
                 "lithiumd: let go of Claude's adapter, which holds unread a message sent into a turn the user interrupted"
             );
         } else {
+            kept.ask_usage();
             self.kept = Some(kept);
         }
         outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)))
@@ -1238,7 +1263,7 @@ impl Unfinished {
 }
 
 impl Agent for ClaudeAgent {
-    /// Claude Code tells of the limits on a claude.ai plan in the turns it runs.
+    /// Claude Code tells of the limits on a claude.ai plan in the turns it runs, and as asked after each.
     fn hears_limits(&self) -> bool {
         true
     }
@@ -1311,7 +1336,8 @@ impl Agent for ClaudeAgent {
                     }
                     between => {
                         if let Ok(Some(line)) = kept.adapter.peek().await {
-                            kept.natives.hear(line);
+                            let line = line.to_owned();
+                            kept.heard(&line);
                         }
                         kept.adapter.skip();
                         kept.hear(between);

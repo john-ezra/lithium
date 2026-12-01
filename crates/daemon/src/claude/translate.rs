@@ -1562,7 +1562,7 @@ struct UserMessage {
 /// A list read item by item, so that an item of a shape the types do not expect costs only itself.
 #[derive(Deserialize)]
 #[serde(transparent)]
-struct Each<T>(Vec<Maybe<T>>);
+pub(super) struct Each<T>(Vec<Maybe<T>>);
 
 /// An item of an [`Each`]. It is not read by way of a JSON value, which would put the fields of a tool's input in
 /// alphabetical order.
@@ -1575,7 +1575,7 @@ enum Maybe<T> {
 
 impl<T> Each<T> {
     /// The items that could be read.
-    fn readable(self) -> impl Iterator<Item = T> {
+    pub(super) fn readable(self) -> impl Iterator<Item = T> {
         self.0.into_iter().filter_map(|item| match item {
             Maybe::Expected(value) => Some(value),
             Maybe::Unexpected(_) => None,

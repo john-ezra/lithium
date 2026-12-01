@@ -43,13 +43,14 @@ const LISTED_AS: &str = "stand-in";
 /// answers each message with the turn that takes it up, as the adapter passes on what Claude Code says, on the model
 /// and in the mode the turn's first line names. A turn of [`HOLD`] ends only once the daemon writes the adapter
 /// another line, as it does when the user interrupts, and the stand-in exits once a turn of [`EXIT`] ends, or when its
-/// input does, and in the middle of a turn of [`STOP`].
+/// input does, and in the middle of a turn of [`STOP`]. The daemon's calls for the account's usage limits go unanswered.
 const STAND_IN: &str = r#"
 OPTIONS=$1
 read -r options || exit 0
 printf '%s\n' "$options" > "$OPTIONS.part"
 mv "$OPTIONS.part" "$OPTIONS"
 while read -r message; do
+    case "$message" in '{"type":"usage",'*) continue ;; esac
     uuid=${message#*\"uuid\":\"}
     uuid=${uuid%%\"*}
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"s","model":"stand-in-model","permissionMode":"default","user_message_uuids":["%s"]}\n' "$uuid"

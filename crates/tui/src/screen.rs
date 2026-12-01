@@ -1211,7 +1211,7 @@ const TITLE_LEAST: usize = 2;
 fn ran(thread: &Thread) -> &'static str {
     let stopped = thread.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
     match thread.state() {
-        ThreadState::Working | ThreadState::Asking => "running",
+        ThreadState::Working | ThreadState::Asking | ThreadState::Waiting => "running",
         ThreadState::Failed => conversation::outcome(TaskStatus::Failed),
         ThreadState::Idle if stopped => conversation::outcome(TaskStatus::Cancelled),
         ThreadState::Idle => conversation::outcome(TaskStatus::Completed),
@@ -2271,8 +2271,9 @@ impl Screen {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let settled = matches!(thread.state(), ThreadState::Idle | ThreadState::Failed);
-                let compacts = settled && !thread.items.is_empty();
+                // As T3 Code's, while no turn works, whatever its tasks do.
+                let at_rest = thread.running_turn.is_none() && thread.state() != ThreadState::Working;
+                let compacts = at_rest && !thread.items.is_empty();
                 menu::Context { agent: Some(thread.agent.clone()), folder: thread.folder.clone(), chooses, compacts }
             }
             Shown::New(new) => {
