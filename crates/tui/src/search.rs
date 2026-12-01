@@ -16,7 +16,7 @@ use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
-use crate::keys_line::{KeysLine, Shown};
+use crate::keys_line::KeysLine;
 use crate::list::{OnMachine, branch_shown};
 use crate::window::Window;
 use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
@@ -225,7 +225,7 @@ impl Search {
         let view =
             View::new(app).column().grow(1.0).child(&bar).child(&typing).child(&rows).child(&notice).child(&keys);
         view.visible(false);
-        named.clicked_in(&keys, Shown::Text);
+        named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
             view,

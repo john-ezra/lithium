@@ -10,7 +10,7 @@ use crate::conversation::ARM_AFTER;
 use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::{KeysLine, Shown};
+use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_protocol::{ItemId, ItemKind, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -76,7 +76,7 @@ impl Rewind {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&said).child(&rows).child(&keys);
         view.visible(false);
-        named.clicked_in(&keys, Shown::Text);
+        named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         let armed = Rc::default();
         let messages = Vec::new();

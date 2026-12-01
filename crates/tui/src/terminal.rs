@@ -19,7 +19,7 @@ use crate::conversation::ARM_AFTER;
 use crate::fit::{columns, cut_end, cut_start, one_line};
 use crate::frame::Room;
 use crate::keys::key_named;
-use crate::keys_line::{self, Line, Named};
+use crate::keys_line::{Line, Named};
 use lithium_protocol::{Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalSize, ThreadId, ThreadState};
 use opentui::input::KeyEventKind;
 use opentui::native::WrapMode;
@@ -153,7 +153,7 @@ impl TerminalPage {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let named = Named::new(clicks);
-        named.clicked_in(&status, keys_line::Shown::Text);
+        named.clicked_in(&status);
         let bar =
             View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
         let said = Text::new(app, "").padding_x(1).wrap(WrapMode::Word);
