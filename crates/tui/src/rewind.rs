@@ -241,6 +241,8 @@ mod tests {
             request: None,
             questions: None,
             send_id: None,
+            started: None,
+            ended: None,
             input: None,
         };
         thread.items.extend([

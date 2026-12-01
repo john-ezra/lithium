@@ -3,8 +3,9 @@
 //! one line that says what was done, or, while the agent is still at it, as one live line of what the agent does now.
 //! A step alone shows as itself. Once a turn has ended, its work folds behind one line under the message that opened
 //! it, so that the turn reads as that message, the line, and the agent's last reply; closed, a fold's work gathers
-//! into no run. Everything here is drawn from the thread and the folds the user opened alone, so a client that opens a
-//! thread late shows what one that watched it shows.
+//! into no run. The line says how long the work it holds went on, from the times the daemon recorded. Everything here
+//! is drawn from the thread and the folds the user opened alone, so a client that opens a thread late shows what one
+//! that watched it shows.
 
 use lithium_protocol::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
 use serde::Deserialize;
@@ -104,6 +105,10 @@ pub struct Fold {
     /// sent into it that the part follows.
     pub under: ItemId,
     pub part: Part,
+    /// How long, in milliseconds, the work went on: for the turn's own work, the whole turn, from its start to its end;
+    /// for the work after a message sent into it, as T3 Code times that, from the message to the latest end among the
+    /// items the part holds. Not known where any of those has no time, as one recorded before times were.
+    pub took: Option<u64>,
     /// The items it hides while closed, in order.
     pub hides: Vec<ItemId>,
     /// The tasks whose cards it hides while closed.
@@ -122,13 +127,41 @@ pub enum Part {
 }
 
 impl Fold {
-    /// What the fold's line says, in T3 Code's words for a fold it has no time for.
-    pub fn label(&self) -> &'static str {
-        match self.part {
-            Part::Worked => "Worked",
-            Part::Stopped => "You stopped this response",
-            Part::Continued => "Continued",
+    /// What the fold's line says, in T3 Code's words, which leave out how long where that is not known.
+    pub fn label(&self) -> String {
+        match (self.part, self.took.map(duration)) {
+            (Part::Worked, Some(took)) => format!("Worked for {took}"),
+            (Part::Worked, None) => "Worked".to_owned(),
+            (Part::Stopped, Some(took)) => format!("You stopped after {took}"),
+            (Part::Stopped, None) => "You stopped this response".to_owned(),
+            (Part::Continued, Some(took)) => format!("Continued for {took}"),
+            (Part::Continued, None) => "Continued".to_owned(),
         }
+    }
+}
+
+/// `millis` in T3 Code's words for how long something took: milliseconds below a second, seconds to a tenth below ten,
+/// whole seconds below a minute, and then minutes and seconds, with hours ahead of them from an hour, each rounded as
+/// T3 Code rounds it, to the nearest, half up.
+fn duration(millis: u64) -> String {
+    if millis < 1_000 {
+        return format!("{}ms", millis.max(1));
+    }
+    if millis < 10_000 {
+        let tenths = (millis + 50) / 100;
+        return match tenths % 10 {
+            0 => format!("{}s", tenths / 10),
+            tenth => format!("{}.{tenth}s", tenths / 10),
+        };
+    }
+    let seconds = (millis + 500) / 1_000;
+    let (hours, minutes, seconds) = (seconds / 3_600, seconds % 3_600 / 60, seconds % 60);
+    match (hours, minutes, seconds) {
+        (0, 0, seconds) => format!("{seconds}s"),
+        (0, minutes, seconds) => format!("{minutes}m {seconds}s"),
+        (hours, 0, 0) => format!("{hours}h"),
+        (hours, 0, seconds) => format!("{hours}h {seconds}s"),
+        (hours, minutes, seconds) => format!("{hours}h {minutes}m {seconds}s"),
     }
 }
 
@@ -150,23 +183,26 @@ fn folds(thread: &Thread, delegations: &Delegations) -> Vec<Fold> {
     let mut next = opening(0);
     while let Some(at) = next {
         next = opening(at + 1);
-        let (opener, turn) = (items[at].id, &items[at + 1..next.unwrap_or(items.len())]);
-        if Some(opener) != thread.running_turn {
-            folds.extend(turn_folds(opener, turn, latest == Some(opener), &cards, delegations));
+        let (opener, turn) = (&items[at], &items[at + 1..next.unwrap_or(items.len())]);
+        if Some(opener.id) != thread.running_turn {
+            let end = thread.turn_ends.iter().find(|end| end.turn == opener.id);
+            let took = opener.started.zip(end).map(|(start, end)| end.at.saturating_sub(start));
+            folds.extend(turn_folds(opener.id, took, turn, latest == Some(opener.id), &cards, delegations));
         }
     }
     folds
 }
 
-/// The folds of the ended turn that `opener` opened, whose items after it are `turn`, if it is the `latest` turn, the
-/// cards shown after each item being `cards`, and the calls they stand for `delegations`, which show nothing of their
-/// own. All of the agent's work but its last reply folds, bar what T3 Code keeps in sight: the latest compaction, the
-/// cards after an item while any of them runs, a question answered, and anything that still asks; and after the last
-/// reply, anything but work done without failing. A message the user sends into the turn once it has done something
-/// parts it, the work after the message folding under a line of its own, which shows only where it hides something;
-/// and no line shows where the turn hides nothing but compaction.
+/// The folds of the ended turn that `opener` opened, which `took` so long, whose items after it are `turn`, if it is
+/// the `latest` turn, the cards shown after each item being `cards`, and the calls they stand for `delegations`, which
+/// show nothing of their own. All of the agent's work but its last reply folds, bar what T3 Code keeps in sight: the
+/// latest compaction, the cards after an item while any of them runs, a question answered, and anything that still
+/// asks; and after the last reply, anything but work done without failing. A message the user sends into the turn once
+/// it has done something parts it, the work after the message folding under a line of its own, which shows only where
+/// it hides something; and no line shows where the turn hides nothing but compaction.
 fn turn_folds(
     opener: ItemId,
+    took: Option<u64>,
     turn: &[Item],
     latest: bool,
     cards: &HashMap<ItemId, Vec<&Task>>,
@@ -187,7 +223,7 @@ fn turn_folds(
         ItemKind::Compaction => Some(at) != compaction,
         _ => before_reply(at) || item.state == ItemState::Complete,
     };
-    let begun = |under, part| (Fold { under, part, hides: Vec::new(), cards: Vec::new() }, false);
+    let begun = |under, part, took| (Fold { under, part, took, hides: Vec::new(), cards: Vec::new() }, false);
     // The cards after an item show as one group, which folds once all of them have ended, as T3 Code keeps a run's
     // subagents that come one after another in sight while any of them runs.
     let fold_group = |after: ItemId, (fold, hides_work): &mut (Fold, bool)| {
@@ -198,14 +234,19 @@ fn turn_folds(
         }
     };
     // Each part, and whether it hides anything that shows but compaction.
-    let mut parts = vec![begun(opener, if stopped { Part::Stopped } else { Part::Worked })];
+    let mut parts = vec![begun(opener, if stopped { Part::Stopped } else { Part::Worked }, took)];
     fold_group(opener, &mut parts[0]);
+    // Where each part starts among the turn's items, from which its time is told.
+    let mut starts = vec![0];
     // Whether the last part holds any work yet, before which a message sent into the turn does not part it.
     let mut worked = cards.contains_key(&opener);
     for (at, item) in turn.iter().enumerate() {
         if item.kind == ItemKind::UserMessage {
             match parts.as_mut_slice() {
-                _ if worked => parts.push(begun(item.id, Part::Continued)),
+                _ if worked => {
+                    parts.push(begun(item.id, Part::Continued, None));
+                    starts.push(at);
+                }
                 // Messages sent into the turn one after another part it once, after the last of them.
                 [_, .., (last, _)] => last.under = item.id,
                 _ => {}
@@ -224,8 +265,22 @@ fn turn_folds(
     if !parts.iter().any(|(_, hides_work)| *hides_work) {
         return Vec::new();
     }
+    starts.push(turn.len());
+    for (at, (fold, _)) in parts.iter_mut().enumerate().skip(1) {
+        let held = &turn[starts[at]..starts[at + 1]];
+        fold.took = held.iter().find(|item| item.id == fold.under).and_then(|from| continued(from, held));
+    }
     let shown = parts.into_iter().enumerate().filter(|(at, (_, hides_work))| *at == 0 || *hides_work);
     shown.map(|(_, (fold, _))| fold).collect()
+}
+
+/// How long the work among `held`, after the message `from` sent into its turn, went on, in milliseconds: from when
+/// `from` started to the latest end among them, the messages aside, as T3 Code counts no message among a fold's work,
+/// if each of those is known.
+fn continued(from: &Item, held: &[Item]) -> Option<u64> {
+    let work = held.iter().filter(|item| item.kind != ItemKind::UserMessage);
+    let ends: Option<Vec<u64>> = work.map(|item| item.ended).collect();
+    Some(ends?.into_iter().max()?.saturating_sub(from.started?))
 }
 
 /// Whether `item` is the agent's work, which a fold may hide: anything but a message, and what the turn's own words

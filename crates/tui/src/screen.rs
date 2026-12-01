@@ -5355,7 +5355,7 @@ mod tests {
             held: false,
             unattended: false,
         });
-        thread.apply(&ThreadEvent::TurnStarted { message: ItemId(2) });
+        thread.apply(&ThreadEvent::TurnStarted { message: ItemId(2), at: None });
         let (app, sent) = showing(80, 20, thread);
 
         for key in ["up", "up", "down", "enter"] {
@@ -5549,14 +5549,15 @@ mod tests {
                     held: false,
                     unattended: false,
                 },
-                ThreadEvent::TurnStarted { message: ItemId(2) },
+                ThreadEvent::TurnStarted { message: ItemId(2), at: None },
                 ThreadEvent::ItemStarted {
                     item: ItemId(3),
                     kind: ItemKind::AssistantText,
                     text: "Answered meanwhile".to_owned(),
+                    at: None,
                 },
-                ThreadEvent::ItemCompleted { item: ItemId(3) },
-                ThreadEvent::TurnCompleted,
+                ThreadEvent::ItemCompleted { item: ItemId(3), at: None },
+                ThreadEvent::TurnCompleted { at: None },
             ],
         )
     }
@@ -5604,7 +5605,10 @@ mod tests {
         app.proxy().send(Reconnected).unwrap();
         settled(&app);
         let sent_back = sent.borrow()[sent_down.len()..].to_vec();
-        let answered = [ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow }, ThreadEvent::TurnCompleted];
+        let answered = [
+            ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow, at: None },
+            ThreadEvent::TurnCompleted { at: None },
+        ];
         for message in [
             DaemonMessage::List {
                 projects: projects_of(&threads()),
@@ -5652,10 +5656,14 @@ mod tests {
                 held: false,
                 unattended: false,
             },
-            ThreadEvent::TurnStarted { message: ItemId(2) },
-            ThreadEvent::Questioned { item: ItemId(3), questions },
+            ThreadEvent::TurnStarted { message: ItemId(2), at: None },
+            ThreadEvent::Questioned { item: ItemId(3), questions, at: None },
         ];
-        events.extend(replies.iter().map(|reply| ThreadEvent::Replied { item: ItemId(3), reply: reply.clone() }));
+        events.extend(replies.iter().map(|reply| ThreadEvent::Replied {
+            item: ItemId(3),
+            reply: reply.clone(),
+            at: None,
+        }));
         changed(earlier(), &events)
     }
 
@@ -5723,7 +5731,7 @@ mod tests {
         let mut thread = earlier();
         let asking = [
             waiting(2, "Take notes"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             started(3, ItemKind::ToolCall, WRITE),
             asks(4, WRITE, Some(ItemId(3))),
             attached(4, inline(INPUT)),
@@ -5774,10 +5782,15 @@ mod tests {
                     held: false,
                     unattended: false,
                 },
-                ThreadEvent::TurnStarted { message: ItemId(0) },
-                ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: "Its answer".into() },
-                ThreadEvent::ItemCompleted { item: ItemId(1) },
-                ThreadEvent::TurnCompleted,
+                ThreadEvent::TurnStarted { message: ItemId(0), at: None },
+                ThreadEvent::ItemStarted {
+                    item: ItemId(1),
+                    kind: ItemKind::AssistantText,
+                    text: "Its answer".into(),
+                    at: None,
+                },
+                ThreadEvent::ItemCompleted { item: ItemId(1), at: None },
+                ThreadEvent::TurnCompleted { at: None },
             ],
         )
     }
@@ -6093,10 +6106,15 @@ mod tests {
                     held: false,
                     unattended: false,
                 },
-                ThreadEvent::TurnStarted { message: ItemId(2) },
-                ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: "Its answer".into() },
-                ThreadEvent::ItemCompleted { item: ItemId(3) },
-                ThreadEvent::TurnCompleted,
+                ThreadEvent::TurnStarted { message: ItemId(2), at: None },
+                ThreadEvent::ItemStarted {
+                    item: ItemId(3),
+                    kind: ItemKind::AssistantText,
+                    text: "Its answer".into(),
+                    at: None,
+                },
+                ThreadEvent::ItemCompleted { item: ItemId(3), at: None },
+                ThreadEvent::TurnCompleted { at: None },
             ],
         );
         app.proxy().send(DaemonMessage::Snapshot { thread: answered }).unwrap();
@@ -6318,14 +6336,20 @@ mod tests {
                 held: false,
                 unattended: false,
             },
-            ThreadEvent::TurnStarted { message: ItemId(0) },
-            ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::ToolCall, text: "Write notes.txt".to_owned() },
+            ThreadEvent::TurnStarted { message: ItemId(0), at: None },
+            ThreadEvent::ItemStarted {
+                item: ItemId(1),
+                kind: ItemKind::ToolCall,
+                text: "Write notes.txt".to_owned(),
+                at: None,
+            },
             ThreadEvent::Asked {
                 item: ItemId(2),
                 text: "Write notes.txt".to_owned(),
                 call: Some(ItemId(1)),
                 input: None,
                 takes: Takes::default(),
+                at: None,
             },
         ] {
             thread.apply(&event);
@@ -6384,7 +6408,7 @@ mod tests {
     #[test]
     fn a_request_that_comes_while_the_list_shows_is_not_answered_until_it_has_shown_for_a_moment() {
         let (app, sent) = screen_of_height(30);
-        for message in [waiting(2, "Take notes"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
+        for message in [waiting(2, "Take notes"), event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })] {
             app.proxy().send(message).unwrap();
         }
         settled(&app);
@@ -6448,7 +6472,7 @@ mod tests {
         app.type_text("For the notes");
         for message in [
             waiting(2, "While away"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             started(3, ItemKind::AssistantText, "Answered while away"),
         ] {
             app.proxy().send(message).unwrap();
@@ -6768,7 +6792,7 @@ mod tests {
         ];
         let (app, sent) = listing(100, 24, others);
         for message in
-            [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2) }), waiting(3, "Queued")]
+            [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }), waiting(3, "Queued")]
         {
             app.proxy().send(message).unwrap();
         }
@@ -6793,7 +6817,7 @@ mod tests {
         let saved = settled(&app);
         app.press("ctrl+q");
         app.type_text(" again");
-        let gone = away_and_back(&app, Some(ThreadEvent::Steered { message: ItemId(3) }));
+        let gone = away_and_back(&app, Some(ThreadEvent::Steered { message: ItemId(3), at: None }));
 
         assert!(in_order(&back, &["Queued", "editing"]) && boxed(&back).contains("Queued, changed"), "{back}");
         assert!(boxed(&saved).contains("draft") && !saved.contains("editing"), "{saved}");
@@ -6926,9 +6950,9 @@ mod tests {
         for height in [24, 9] {
             let (app, _) = showing(40, height, earlier());
             let woken = [
-                event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned() }),
+                event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned(), at: None }),
                 started(3, ItemKind::AssistantText, "It printed done."),
-                event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+                event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
             ];
             for message in woken {
                 app.proxy().send(message).unwrap();
@@ -6962,7 +6986,7 @@ mod tests {
         let (app, sent) = showing(30, height, earlier());
         for message in [
             waiting(2, "Run the tests"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             started(3, ItemKind::ToolCall, "Bash cargo test"),
             asks(4, LONG, Some(ItemId(3))),
         ] {
@@ -7324,7 +7348,7 @@ mod tests {
         let asking = settled(&app);
         app.press("ctrl+y");
         let answered = unnamed(&sent.borrow());
-        let answer = ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow };
+        let answer = ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow, at: None };
         app.proxy().send(DaemonMessage::Event { thread: ThreadId(5), event: answer }).unwrap();
         let after = settled(&app);
 
@@ -7400,10 +7424,10 @@ mod tests {
             .collect();
         for message in [
             waiting(2, "Where are the notes?"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             started(3, ItemKind::AssistantText, &reply),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
-            event(ThreadEvent::TurnCompleted),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
+            event(ThreadEvent::TurnCompleted { at: None }),
         ] {
             app.proxy().send(message).unwrap();
         }
@@ -7449,11 +7473,11 @@ mod tests {
     fn a_turn_that_ends_unseen_shows_done_until_its_thread_shows_and_one_marked_unread_stays_so() {
         let (app, sent) = listing(80, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
         let seen = |turn| ClientMessage::Seen { thread: THREAD, turn };
-        for message in [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
+        for message in [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })] {
             app.proxy().send(message).unwrap();
         }
         app.press("ctrl+t");
-        app.proxy().send(event(ThreadEvent::TurnCompleted)).unwrap();
+        app.proxy().send(event(ThreadEvent::TurnCompleted { at: None })).unwrap();
         let unseen = summary(1, PROJECT, "Earlier question", ThreadState::Idle);
         let unseen = lithium_protocol::ThreadSummary { unseen: true, ..unseen };
         app.proxy().send(listed(unseen)).unwrap();

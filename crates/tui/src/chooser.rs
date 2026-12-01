@@ -645,7 +645,7 @@ mod tests {
                 held: false,
                 unattended: false,
             },
-            ThreadEvent::TurnStarted { message: item },
+            ThreadEvent::TurnStarted { message: item, at: None },
             ThreadEvent::Selected { selection: supervised.clone() },
             // Another interface's message, handed over since.
             ThreadEvent::Selected { selection: full.clone() },

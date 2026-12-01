@@ -917,7 +917,7 @@ impl List {
 
     /// The newest thread of the project `id` that shows in a row of its own and is neither settled nor archived, as
     /// T3 Code's palette opens a project at its latest. T3 Code takes the latest by the user's last message, then by
-    /// the thread's id; the daemon keeps no times of messages, so the newer thread is taken.
+    /// the thread's id; a thread's summary holds no time of its messages, so the newer thread is taken.
     pub fn newest_open_in(&self, id: ProjectAt) -> Option<ThreadAt> {
         self.newest_where(id, |thread| thread.place.settled.is_none())
     }

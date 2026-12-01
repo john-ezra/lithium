@@ -28,7 +28,9 @@
 //! ```
 //!
 //! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
-//! so nothing on disk is ever rewritten. Deleting a thread removes its file, and each content file no other thread
+//! so nothing on disk is ever rewritten. Each change that starts or ends a turn or an item holds when it happened,
+//! by the daemon's clock as it was recorded, so that a thread loaded holds the times it was made with; one recorded
+//! before the daemon kept times holds none. Deleting a thread removes its file, and each content file no other thread
 //! refers to, and leaves no other trace of it. `last-thread` holds a number alone, so that the id of a thread deleted
 //! is never given again in this directory, though it was the highest.
 
@@ -862,7 +864,7 @@ fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
 pub(crate) mod tests {
     pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
-    use lithium_protocol::{Item, ItemId, ItemKind, ItemState};
+    use lithium_protocol::{Item, ItemId, ItemKind, ItemState, TurnEnd};
 
     use lithium_testing::TestFolder;
 
@@ -927,12 +929,12 @@ pub(crate) mod tests {
     fn one_exchange() -> (String, Thread) {
         let lines = [
             r#"{"type":"message_waiting","item":0,"text":"Hi"}"#,
-            r#"{"type":"turn_started","message":0}"#,
-            r#"{"type":"item_started","item":1,"kind":"assistant_text","text":""}"#,
+            r#"{"type":"turn_started","message":0,"at":1764547200000}"#,
+            r#"{"type":"item_started","item":1,"kind":"assistant_text","text":"","at":1764547201500}"#,
             r#"{"type":"text_appended","item":1,"text":"Hello "}"#,
             r#"{"type":"text_appended","item":1,"text":"there."}"#,
-            r#"{"type":"item_completed","item":1}"#,
-            r#"{"type":"turn_completed"}"#,
+            r#"{"type":"item_completed","item":1,"at":1764547204000}"#,
+            r#"{"type":"turn_completed","at":1764547204100}"#,
         ];
         let thread = Thread {
             id: ThreadId(1),
@@ -944,6 +946,7 @@ pub(crate) mod tests {
             tasks: Vec::new(),
             delegated_from: None,
             turns: vec![ItemId(0)],
+            turn_ends: vec![TurnEnd { turn: ItemId(0), at: 1764547204100 }],
             issues: Vec::new(),
             context: None,
             renamed: None,
@@ -964,6 +967,8 @@ pub(crate) mod tests {
                     request: None,
                     questions: None,
                     send_id: None,
+                    started: Some(1764547200000),
+                    ended: Some(1764547200000),
                 },
                 Item {
                     id: ItemId(1),
@@ -975,6 +980,8 @@ pub(crate) mod tests {
                     request: None,
                     questions: None,
                     send_id: None,
+                    started: Some(1764547201500),
+                    ended: Some(1764547204000),
                 },
             ],
             waiting: Vec::new(),
@@ -1092,7 +1099,7 @@ pub(crate) mod tests {
         let stored = store.resume(loaded);
         assert!(std::fs::read_to_string(directory.thread_file(1)).unwrap().ends_with("turn_comp"), "loading wrote");
 
-        stored.journal.record(&ThreadEvent::TurnCompleted);
+        stored.journal.record(&ThreadEvent::TurnCompleted { at: None });
         store.close();
         let text = std::fs::read_to_string(directory.thread_file(1)).unwrap();
         assert_eq!(text, whole + "{\"type\":\"turn_completed\"}\n");

@@ -471,7 +471,7 @@ impl Turn {
     pub fn start_item(&mut self, kind: ItemKind, text: &str) -> OpenItem {
         self.record.take_up();
         let text = self.recorded(kind, text);
-        OpenItem(self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text }))
+        OpenItem(self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text, at: None }))
     }
 
     /// `text`, of an item of `kind`, as the turn keeps it: for an item that tells the user how the turn went, which
@@ -553,12 +553,12 @@ impl Turn {
     }
 
     pub fn complete(&mut self, OpenItem(item): OpenItem) {
-        self.record.end(item, ThreadEvent::ItemCompleted { item });
+        self.record.end(item, ThreadEvent::ItemCompleted { item, at: None });
     }
 
     /// Completes the item as one that ended in failure.
     pub fn fail(&mut self, OpenItem(item): OpenItem) {
-        self.record.end(item, ThreadEvent::ItemFailed { item });
+        self.record.end(item, ThreadEvent::ItemFailed { item, at: None });
     }
 
     /// Ends the turn as `ending` says. The items the agent left open are completed, and those of a turn that failed
@@ -576,12 +576,12 @@ impl Turn {
             Ending::Interrupted(reason) => Some((ItemKind::Interruption, reason)),
         };
         self.record.end_open(|item, kind| match why {
-            None if !kind.asks_the_user() => ThreadEvent::ItemCompleted { item },
-            _ => ThreadEvent::ItemFailed { item },
+            None if !kind.asks_the_user() => ThreadEvent::ItemCompleted { item, at: None },
+            _ => ThreadEvent::ItemFailed { item, at: None },
         });
         if let Some((kind, why)) = why {
-            let item = self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text: why });
-            self.record.publish(ThreadEvent::ItemCompleted { item });
+            let item = self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text: why, at: None });
+            self.record.publish(ThreadEvent::ItemCompleted { item, at: None });
         }
         self.record.end_turn();
     }
@@ -655,7 +655,7 @@ pub(crate) mod tests {
 
     /// Returns once a turn of the thread whose events are `events` has ended.
     pub(crate) async fn ended(events: &mut broadcast::Receiver<ThreadEvent>) {
-        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
     }
 
     /// The thread's conversation, as the kind and text of each item.

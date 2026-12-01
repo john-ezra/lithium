@@ -298,7 +298,7 @@ esac
         let (daemon, thread, _, bin) = watching(&directory, agents).await;
         let (_, mut events) = thread.subscribe().unwrap();
         thread.send(Sent::typed("Merge it.")).unwrap();
-        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
         let mut memory = watch::Memory::default();
         watch::look(&daemon, &mut memory, watch::now()).await;
 

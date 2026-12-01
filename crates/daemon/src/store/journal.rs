@@ -458,11 +458,11 @@ pub(super) mod tests {
                 held: false,
                 unattended: false,
             },
-            ThreadEvent::TurnStarted { message },
-            ThreadEvent::ItemStarted { item: reply, kind: ItemKind::AssistantText, text: String::new() },
+            ThreadEvent::TurnStarted { message, at: None },
+            ThreadEvent::ItemStarted { item: reply, kind: ItemKind::AssistantText, text: String::new(), at: None },
         ];
         events.extend(pieces.iter().map(|piece| appended(reply.0, piece)));
-        events.extend([ThreadEvent::ItemCompleted { item: reply }, ThreadEvent::TurnCompleted]);
+        events.extend([ThreadEvent::ItemCompleted { item: reply, at: None }, ThreadEvent::TurnCompleted { at: None }]);
         events
     }
 
@@ -570,7 +570,7 @@ pub(super) mod tests {
         let (failed, failed_synced) = failing_journal(&directory, &store, 3, vec![Fault::Refused]);
         held.record(&appended(0, "Held"));
         gone.record(&appended(0, "Gone"));
-        failed.record(&ThreadEvent::TurnCompleted);
+        failed.record(&ThreadEvent::TurnCompleted { at: None });
         drop((gone, failed));
 
         store.close();
@@ -602,12 +602,13 @@ pub(super) mod tests {
             item: ItemId(0),
             kind: ItemKind::AssistantText,
             text: String::new(),
+            at: None,
         });
         for piece in &pieces {
             tokio::time::sleep(Duration::from_millis(10)).await;
             journal.record(&appended(0, piece));
         }
-        journal.record(&ThreadEvent::ItemCompleted { item: ItemId(0) });
+        journal.record(&ThreadEvent::ItemCompleted { item: ItemId(0), at: None });
 
         assert_eq!(
             directory.changes(1),
@@ -658,7 +659,7 @@ pub(super) mod tests {
         journal.record(&appended(0, "held back"));
 
         store.close();
-        journal.record(&ThreadEvent::TurnCompleted);
+        journal.record(&ThreadEvent::TurnCompleted { at: None });
         tokio::time::sleep(Duration::from_secs(2)).await;
 
         assert_eq!(directory.changes(1), [appended_line(0, "held back")]);

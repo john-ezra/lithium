@@ -7,7 +7,7 @@ use lithium_protocol::{
     Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions,
     Remembered, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill,
     Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId,
-    ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, WatchWake, Window, decode, encode,
+    ThreadState, ThreadSummary, TurnEnd, Uncommitted, Used, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -174,6 +174,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             questions: (kind == ItemKind::Question)
                 .then(|| Questions { asked: questions.clone(), replies: replies.clone() }),
             send_id: (kind == ItemKind::UserMessage).then_some(send_id),
+            started: Some(1_764_547_200_000 + id),
+            ended: (id % 3 != 0).then_some(1_764_547_260_000 + id),
         })
         .collect(),
         waiting: vec![
@@ -216,6 +218,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ],
         delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone(), native: true }),
         turns: vec![ItemId(0), ItemId(7)],
+        turn_ends: vec![TurnEnd { turn: ItemId(0), at: 1_764_547_260_000 }],
         issues: vec![IssueLink {
             project: ProjectId(3),
             team: "ENG".to_owned(),
@@ -550,8 +553,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             held: false,
             unattended: false,
         },
-        ThreadEvent::TurnStarted { message: item },
-        ThreadEvent::Steered { message: item },
+        ThreadEvent::TurnStarted { message: item, at: None },
+        ThreadEvent::Steered { message: item, at: None },
         ThreadEvent::WaitingEdited { item, text: text.clone() },
         ThreadEvent::WaitingRemoved { item },
         ThreadEvent::Rewound { message: item },
@@ -569,8 +572,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Archived { at: 2 },
         ThreadEvent::Unarchived,
         ThreadEvent::ProjectChanged { project: ProjectId(2) },
-        ThreadEvent::Woke { item, text: text.clone() },
-        ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone() },
+        ThreadEvent::Woke { item, text: text.clone(), at: None },
+        ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone(), at: None },
         ThreadEvent::TextAppended { item, text: text.clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[0].clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[1].clone() },
@@ -578,20 +581,21 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::InputGiven { item, input: Input::Command { command: attachments[0].clone() } },
         ThreadEvent::InputGiven { item, input: Input::Edit { paths: vec![text.clone(), "/b".to_owned()] } },
         ThreadEvent::InputGiven { item, input: Input::Tool { input: attachments[1].clone() } },
-        ThreadEvent::ItemCompleted { item },
-        ThreadEvent::ItemFailed { item },
+        ThreadEvent::ItemCompleted { item, at: None },
+        ThreadEvent::ItemFailed { item, at: None },
         ThreadEvent::Asked {
             item,
             text: text.clone(),
             call: Some(ItemId(2)),
             input: Some(attachments[0].clone()),
             takes: Takes { session: true, words: false },
+            at: None,
         },
-        ThreadEvent::Asked { item, text: text.clone(), call: None, input: None, takes: Takes::default() },
-        ThreadEvent::Answered { item, answer: Answer::Allow },
-        ThreadEvent::Questioned { item, questions: questions.clone() },
-        ThreadEvent::Replied { item, reply: replies[1].clone() },
-        ThreadEvent::TurnCompleted,
+        ThreadEvent::Asked { item, text: text.clone(), call: None, input: None, takes: Takes::default(), at: None },
+        ThreadEvent::Answered { item, answer: Answer::Allow, at: None },
+        ThreadEvent::Questioned { item, questions: questions.clone(), at: None },
+        ThreadEvent::Replied { item, reply: replies[1].clone(), at: None },
+        ThreadEvent::TurnCompleted { at: None },
         ThreadEvent::HeadChanged { head: Some(Head::Branch(text.clone())) },
         ThreadEvent::HeadChanged { head: Some(Head::Detached("a1b2c3d".to_owned())) },
         ThreadEvent::HeadChanged { head: None },
@@ -685,9 +689,9 @@ fn a_use_is_a_whole_percentage_that_is_all_of_the_window_only_once_it_is() {
 fn an_item_that_fails_stands_failed_and_the_others_are_untouched() {
     let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
     for event in [
-        ThreadEvent::ItemStarted { item: ItemId(0), kind: ItemKind::ToolCall, text: "Read a.txt".to_owned() },
-        ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::ToolCall, text: "Read b.txt".to_owned() },
-        ThreadEvent::ItemFailed { item: ItemId(0) },
+        ThreadEvent::ItemStarted { item: ItemId(0), kind: ItemKind::ToolCall, text: "Read a.txt".to_owned(), at: None },
+        ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::ToolCall, text: "Read b.txt".to_owned(), at: None },
+        ThreadEvent::ItemFailed { item: ItemId(0), at: None },
     ] {
         thread.apply(&event);
     }
@@ -712,17 +716,17 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
     };
     for event in [
         waiting(0, "First"),
-        ThreadEvent::TurnStarted { message: ItemId(0) },
+        ThreadEvent::TurnStarted { message: ItemId(0), at: None },
         waiting(1, "Second"),
-        ThreadEvent::ItemStarted { item: ItemId(2), kind: ItemKind::AssistantText, text: "One".to_owned() },
+        ThreadEvent::ItemStarted { item: ItemId(2), kind: ItemKind::AssistantText, text: "One".to_owned(), at: None },
     ] {
         thread.apply(&event);
     }
     let while_first_runs = thread.clone();
     for event in [
-        ThreadEvent::ItemCompleted { item: ItemId(2) },
-        ThreadEvent::TurnCompleted,
-        ThreadEvent::TurnStarted { message: ItemId(1) },
+        ThreadEvent::ItemCompleted { item: ItemId(2), at: None },
+        ThreadEvent::TurnCompleted { at: None },
+        ThreadEvent::TurnStarted { message: ItemId(1), at: None },
     ] {
         thread.apply(&event);
     }
@@ -759,7 +763,7 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
 #[test]
 fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
     let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
-    let woke = ThreadEvent::Woke { item: ItemId(0), text: "A background task finished.".to_owned() };
+    let woke = ThreadEvent::Woke { item: ItemId(0), text: "A background task finished.".to_owned(), at: None };
     for event in [
         woke,
         ThreadEvent::MessageWaiting {
@@ -771,12 +775,17 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
             held: false,
             unattended: false,
         },
-        ThreadEvent::ItemStarted { item: ItemId(2), kind: ItemKind::AssistantText, text: "It passed.".to_owned() },
+        ThreadEvent::ItemStarted {
+            item: ItemId(2),
+            kind: ItemKind::AssistantText,
+            text: "It passed.".to_owned(),
+            at: None,
+        },
     ] {
         thread.apply(&event);
     }
     let while_woken = thread.clone();
-    for event in [ThreadEvent::TurnCompleted, ThreadEvent::TurnStarted { message: ItemId(1) }] {
+    for event in [ThreadEvent::TurnCompleted { at: None }, ThreadEvent::TurnStarted { message: ItemId(1), at: None }] {
         thread.apply(&event);
     }
 
@@ -885,7 +894,7 @@ fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
         thread.apply(&event);
     }
     let waiting = thread.clone();
-    thread.apply(&ThreadEvent::TurnStarted { message: ItemId(0) });
+    thread.apply(&ThreadEvent::TurnStarted { message: ItemId(0), at: None });
 
     assert!(waiting.holds(first) && waiting.holds(second) && !waiting.holds(never));
     assert!(thread.holds(first) && thread.holds(second) && !thread.holds(never));
@@ -924,10 +933,13 @@ fn a_request_holds_the_call_it_is_about_and_then_its_answer() {
         call,
         input: None,
         takes: Takes::default(),
+        at: None,
     };
-    for event in
-        [asked(1, Some(ItemId(0))), asked(2, None), ThreadEvent::Answered { item: ItemId(1), answer: Answer::Deny }]
-    {
+    for event in [
+        asked(1, Some(ItemId(0))),
+        asked(2, None),
+        ThreadEvent::Answered { item: ItemId(1), answer: Answer::Deny, at: None },
+    ] {
         thread.apply(&event);
     }
 

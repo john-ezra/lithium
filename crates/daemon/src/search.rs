@@ -4,8 +4,8 @@
 //! found by title. A thread an agent delegated a task to has no row of its own, and is not searched.
 //!
 //! Titles, branches, and projects match as [`lithium_protocol::matching`] says. Where T3 Code lifts a thread the user
-//! has used lately or opened often, Lithium, which records no times of a thread's messages and no opens, takes the
-//! newer thread.
+//! has used lately or opened often, Lithium, which records no opens, and the times of a thread's messages only since
+//! it began to keep them, takes the newer thread.
 
 use lithium_protocol::matching::{
     Field, MID_WORD, ThreadMatch, alphanumeric, cjk, find, fold_search_query, is_exact, marked, match_class, merged,
@@ -532,6 +532,8 @@ mod tests {
                 request: None,
                 questions: None,
                 send_id: None,
+                started: None,
+                ended: None,
                 input: None,
             })
             .collect();
