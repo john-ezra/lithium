@@ -525,6 +525,7 @@ async fn start(daemon: &Daemon, parent: Arc<Thread>, after: Option<ItemId>, star
         native: Some(native.clone()),
         progress: None,
         started: None,
+        by_call: false,
     });
     let task = match begun {
         Ok(Begun::New(task)) => task,

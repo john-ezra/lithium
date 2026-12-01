@@ -122,6 +122,7 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
             native: None,
             progress: None,
             started: None,
+            by_call: true,
         })
         .map_err(not_kept)?;
     let task = match begun {

@@ -64,6 +64,7 @@ fn task_of(
         native: None,
         progress: None,
         started: None,
+        by_call: false,
     });
     let task = match begun {
         Ok(Begun::New(task) | Begun::Again(task)) => task,

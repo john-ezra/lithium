@@ -2044,17 +2044,9 @@ impl List {
                         false => (word, STATE_COLUMNS),
                     };
                     let mut room = across.saturating_sub(state_columns);
-                    let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
-                    // As T3 Code's row names the machine it is on. Among another machine's threads under one group
-                    // nothing else tells it from them, so there the title gives way to the name, in a list of any
-                    // width; anywhere else the name comes last, and gives way first.
-                    let machine_name = self.machines.paired_name(*machine).map(|name| one_line(app, name));
-                    let apart = machine_name.as_ref().filter(|_| *among);
-                    let apart = apart.map(|name| cut_end(app, name, room.saturating_sub(TITLE_LEAST + 2)));
-                    let apart = apart.filter(|name| !name.is_empty());
-                    room -= apart.as_ref().map_or(0, |name| 2 + columns(app, name));
-                    // As T3 Code's row counts the subagents that run, in a badge it keeps room for, the title giving
-                    // way to it: in words where the row says where its thread stands in a word, and else by a mark.
+                    // As T3 Code's row counts the subagents that run, in a badge it keeps room for before anything
+                    // else the row says, the title giving way to it: in words where the row says where its thread
+                    // stands in a word, and else by a mark.
                     let running = match (thread.tasks_running, narrow) {
                         (0, _) => String::new(),
                         (count, true) => format!("{RUNNING_MARK}{count}"),
@@ -2066,6 +2058,15 @@ impl List {
                     if shows_running {
                         room -= running_wants;
                     }
+                    let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
+                    // As T3 Code's row names the machine it is on. Among another machine's threads under one group
+                    // nothing else tells it from them, so there the title gives way to the name, in a list of any
+                    // width; anywhere else the name comes last, and gives way first.
+                    let machine_name = self.machines.paired_name(*machine).map(|name| one_line(app, name));
+                    let apart = machine_name.as_ref().filter(|_| *among);
+                    let apart = apart.map(|name| cut_end(app, name, room.saturating_sub(TITLE_LEAST + 2)));
+                    let apart = apart.filter(|name| !name.is_empty());
+                    room -= apart.as_ref().map_or(0, |name| 2 + columns(app, name));
                     // Each shows whole beside the least of the title, which in a narrow list is all of it, or not at
                     // all, and the agent only where the branch does, which it gives way to.
                     let least = if narrow { columns(app, &title).max(TITLE_LEAST) } else { TITLE_LEAST };

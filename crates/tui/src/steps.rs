@@ -31,11 +31,11 @@ pub fn layout(thread: &Thread, opened: &HashSet<ItemId>) -> Layout {
 /// that is no such call, so that tasks delegated one call after another show together.
 pub type Delegations = HashMap<ItemId, ItemId>;
 
-/// The [`Delegations`] of `thread`: each tool call a task not of the provider's own started after, the task's call,
-/// unless it failed, as T3 Code keeps a failed delegation's row.
+/// The [`Delegations`] of `thread`: each tool call that delegated a task [by its call](Task::by_call), unless it
+/// failed, as T3 Code leaves out only a delegation's row whose own child has a card, and keeps a failed one.
 pub fn delegations(thread: &Thread) -> Delegations {
     let started: HashSet<ItemId> =
-        thread.tasks.iter().filter(|task| !task.is_native()).filter_map(|task| task.after).collect();
+        thread.tasks.iter().filter(|task| task.by_call).filter_map(|task| task.after).collect();
     let mut delegations = HashMap::new();
     let mut before = None;
     for item in &thread.items {

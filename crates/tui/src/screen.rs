@@ -7202,6 +7202,7 @@ mod tests {
             native: None,
             progress: None,
             started: None,
+            by_call: false,
         });
         let mut child = notes(5);
         child.delegated_from = Some(lithium_protocol::DelegatedFrom {
