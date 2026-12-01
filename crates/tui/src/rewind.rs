@@ -11,12 +11,13 @@ use crate::dialog;
 use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::KeysLine;
+use crate::keys_line::{self, KeysLine};
 use crate::window::Window;
 use lithium_protocol::{ItemId, ItemKind, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
+use opentui::style::Span;
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 
@@ -134,7 +135,7 @@ impl Rewind {
             () if key.kind == KeyEventKind::Repeat => return None,
             () if key.matches("ctrl+y") || key.matches("ctrl+w") => {
                 let files = key.matches("ctrl+w");
-                if !self.keys_line(app).contains(&(if files { REVERT } else { KEEP }).to_string()) {
+                if !keys_line::plain(&self.keys_line(app)).contains(&(if files { REVERT } else { KEEP }).to_string()) {
                     return None;
                 }
                 let (thread, (message, prompt)) = (self.thread?, self.messages.get(self.cursor)?.clone());
@@ -205,7 +206,7 @@ impl Rewind {
     }
 
     /// The keys line as it is drawn now, each key that rewinds on it only once it acts and while it fits.
-    fn keys_line(&self, app: &App) -> String {
+    fn keys_line(&self, app: &App) -> Vec<Span<'static>> {
         self.named.asked(app, self.keys_named(self.armed.get()), usize::from(self.room.width()))
     }
 

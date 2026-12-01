@@ -1,11 +1,15 @@
 //! The menus that open above the message box as the user types, as T3 Code's composer opens them: `/` for commands,
 //! `$` for skills, and `@` for the files and folders in the thread's folder. Each opens on the word the cursor ends,
-//! narrows as more is typed, and puts what is chosen in place of that word.
+//! narrows as more is typed, and puts what is chosen in place of that word. It is a popup, as T3 Code's floats over
+//! its thread and opencode's sits on its prompt: it floats over the page, on the message box and as wide, which keeps
+//! the keyboard, and moves nothing under it.
 
 use crate::click::{Clicked, Clicks, Pointed};
+use crate::dialog;
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::Hint;
+use crate::theme::{BAR, LEFT, RIGHT};
 use crate::window::Window;
 use lithium_protocol::{ClientMessage, Command, CommandList, FileEntry, Skill};
 use opentui::input::KeyEvent;
@@ -16,6 +20,9 @@ use std::time::{Duration, Instant};
 
 /// The most rows a menu shows at once; the one marked is kept among them.
 const MOST_ROWS: usize = 8;
+
+/// The rows of the menu's panel around its entries: one clear above them, and one below.
+pub const AROUND: u16 = 2;
 
 /// How long what an agent offers in a folder is kept before the daemon is asked again, as T3 Code keeps a provider's
 /// commands and skills for a folder, since a provider may come to offer more, as Antigravity's sessions say.
@@ -161,8 +168,8 @@ pub struct Menu {
 
 impl Menu {
     pub fn new(app: &App, room: &Room, clicks: &Clicks) -> Self {
-        let view = View::new(app).column().overflow(Overflow::Hidden);
-        view.visible(false);
+        // Its sides are the message box's.
+        let view = dialog::popup(app).overflow(Overflow::Hidden).position(Edge::Left, BAR).position(Edge::Right, RIGHT);
         Self {
             window: Window::over(clicks, &view),
             view,
@@ -467,17 +474,22 @@ impl Menu {
         Some(Pointed::enter())
     }
 
-    /// Draws the menu in `rows` rows, none hiding it, its entries from the one that keeps the mark in view.
-    pub fn lay_out(&self, app: &App, rows: u16) {
+    /// Draws the menu in `rows` rows of entries, with its panel's rows around them, its foot `above` rows from the
+    /// page's, which is the top of the message box; or hides it where it is given none. Its entries show from the one
+    /// that keeps the mark in view, and what each names begins in the column the message's text does.
+    pub fn lay_out(&self, app: &App, rows: u16, above: u16) {
         self.view.clear();
-        self.view.height(rows).visible(rows > 0);
+        self.view.position(Edge::Bottom, above).height(rows + AROUND).visible(rows > 0);
         if rows == 0 {
             return;
         }
-        let inside = usize::from(self.room.width()).saturating_sub(4);
+        // The columns of a row, inside the panel's, and those of the space and the mark that lead what it names.
+        let row_columns = usize::from(self.room.width().saturating_sub(BAR + RIGHT));
+        let lead = usize::from(LEFT - BAR);
+        let inside = row_columns.saturating_sub(lead + 1);
         if self.entries.is_empty() {
             let said = Text::new(app, cut_end(app, &self.empty(app), inside)).fg(self.theme.muted).wrap(WrapMode::None);
-            self.view.add(&View::new(app).row().padding_x(2).child(&said));
+            self.view.add(&View::new(app).row().padding_edge(Edge::Left, LEFT - BAR).child(&said));
             return;
         }
         let mark = self.mark();
@@ -488,13 +500,13 @@ impl Menu {
         for (at, entry) in self.entries.iter().enumerate().skip(shown.start).take(shown.len()) {
             let row = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             if at == mark {
-                row.bg(self.theme.surface);
+                row.bg(self.theme.highlight_bg);
             }
             let mark = if at == mark { "› " } else { "  " };
             let label = cut_end(app, &one_line(app, &entry.label), widest);
             let label = Text::new(app, label).width(u16::try_from(widest).unwrap_or(u16::MAX)).wrap(WrapMode::None);
             row.add(&Text::new(app, mark).shrink(0.0).wrap(WrapMode::None)).add(&label);
-            let beside = inside.saturating_sub(widest + 4);
+            let beside = inside.saturating_sub(widest + 2);
             if !entry.description.is_empty() && beside > 0 {
                 let description = format!("  {}", cut_end(app, &one_line(app, &entry.description), beside));
                 row.add(&Text::new(app, description).fg(self.theme.muted).wrap(WrapMode::None));

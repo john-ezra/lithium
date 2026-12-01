@@ -13,7 +13,7 @@ use crate::fit::{
 };
 use crate::frame::Room;
 use crate::keys::{Hint, key_named};
-use crate::keys_line::{Line, Named};
+use crate::keys_line::{self, Line, Named};
 use crate::steps::{self, Fold, Run};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::window::Window;
@@ -1249,8 +1249,16 @@ impl Conversation {
         // Until the keys act their rows are kept, so that nothing moves as they come, and name nothing to click.
         let named = hint_rows(hints, room);
         let keys = match asking.armed {
-            true => named.iter().map(|row| joined(row)).collect::<Vec<_>>().join("\n"),
-            false => vec![" "; named.len()].join("\n"),
+            true => keys_line::stacked(
+                named
+                    .iter()
+                    .map(|row| {
+                        let (line, keys) = keys_line::naming(row, "");
+                        keys_line::lit(&line, &line, &keys, theme)
+                    })
+                    .collect(),
+            ),
+            false => vec![Span::from(vec![" "; named.len()].join("\n"))],
         };
         let lines = named.iter().map(|row| Line::naming(app, 0, row, room)).filter(|_| asking.armed);
         panel.named.show(lines.collect());
@@ -2415,16 +2423,15 @@ fn hint_rows(hints: &[Hint], width: usize) -> Vec<Vec<&Hint>> {
     for hint in hints {
         match rows.last_mut() {
             // Every hint is of characters one column wide.
-            Some(row) if joined(row).chars().count() + 3 + hint.to_string().chars().count() <= width => row.push(hint),
+            Some(row)
+                if keys_line::naming(row, "").0.chars().count() + 3 + hint.to_string().chars().count() <= width =>
+            {
+                row.push(hint)
+            }
             _ => rows.push(vec![hint]),
         }
     }
     rows
-}
-
-/// The hints of a row as it names them, with ` · ` between.
-fn joined(row: &[&Hint]) -> String {
-    row.iter().map(|hint| hint.to_string()).collect::<Vec<_>>().join(" · ")
 }
 
 /// How an item shows.

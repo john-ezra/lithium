@@ -10,6 +10,9 @@
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
 //!
+//! What the list asks, a confirmation or a question, it asks in a dialog over the screen, as T3 Code asks in its
+//! dialogs, narrower than a view's, the list dimmed behind it.
+//!
 //! A thread is deleted from the list only once the user confirms it, by a key that is never text, pressed once the
 //! confirmation has been on screen, unchanged and whole, for [`ARM_AFTER`], as a request's answer keys are. A thread
 //! in a worktree the daemon made is asked of first, and where no other thread works in the worktree the confirmation
@@ -21,6 +24,7 @@ use crate::browse::{Browser, NEEDS_PROJECT, Step};
 use crate::chooser::{Drawn, draw_choices};
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::ARM_AFTER;
+use crate::dialog::{self, Layer};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::group::{self, Group, Key};
@@ -108,7 +112,7 @@ enum Spot {
     Settled,
 }
 
-/// What the list asks the user, at its foot: to choose, or to type in the row under its question.
+/// What the list asks the user in its dialog: to choose, or to type.
 enum Asking {
     /// Which machine to add a project on, the cursor on this one, or on the first where this one is not among them.
     Machine(Machine),
@@ -131,7 +135,7 @@ pub struct List {
     title: Text,
     status: Text,
     rows: View,
-    /// Under the rows: the notice, what is typed, and the keys.
+    /// Under the rows: the notice and the keys.
     foot: View,
     /// What the list says under its threads until the next key, such as why the daemon would not open or delete a
     /// thread. It stays while the list has no keyboard, to show when it next has it.
@@ -143,13 +147,21 @@ pub struct List {
     /// The projects whose removal the daemon has yet to answer, each as the list named it when it was confirmed.
     removing: HashMap<ProjectAt, String>,
     /// What the user is asked, if anything: to choose a machine, among `choices`, or to type, which `input` takes while
-    /// it shows, in `typing`, after `prompt`, with the folders under a folder typed in `folders`.
+    /// it shows, in `typing`, with the folders under a folder typed in `folders`.
     asking: Option<Asking>,
+    /// The dialog that asks what the list asks: the layer it shows in, and what shows in it, which is its `heading`,
+    /// with `aside` at its end; what a confirmation `says` under it; what is chosen among or typed, and why what was
+    /// typed was not taken, its `refusal`; and the keys that answer, its `answers`.
+    pub popup: Layer,
+    heading: Text,
+    aside: Text,
+    says: Text,
     choices: View,
     typing: View,
-    prompt: Text,
     input: Input,
     folders: View,
+    refusal: Text,
+    answers: Text,
     /// The number of the last request the list made of a daemon, so that no answer to one is taken for another's.
     requests: u64,
     notice: Text,
@@ -249,8 +261,22 @@ enum Offer {
 /// started as it came to show so says. Made afresh whenever what shows changes, so that the timer of what showed
 /// before, which holds only a weak hold on it, reaches nothing.
 struct Showing {
-    lines: Vec<String>,
+    asked: Asked,
     armed: Rc<Cell<bool>>,
+}
+
+/// What a confirmation says: its question, which heads its dialog, and under it the rest, each line in its color.
+#[derive(Clone, PartialEq)]
+struct Asked {
+    question: Vec<String>,
+    says: Vec<(String, Color)>,
+}
+
+impl Asked {
+    /// The rows it takes.
+    fn rows(&self) -> usize {
+        self.question.len() + self.says.len()
+    }
 }
 
 /// What a confirmation says of a deletion under the line that names the thread.
@@ -449,8 +475,8 @@ const THREAD_KEYS: &[Named] = &[
 const ARCHIVED_KEYS: &[Named] =
     &[Run(Command::Unarchive), Run(Command::Delete), Own("esc", "back"), Own("↑↓", "choose"), Own("ctrl+c", "quit")];
 const ARCHIVE_KEYS: &[Named] = &[Own("esc", "back"), Own("↑↓", "choose"), Own("ctrl+c", "quit")];
-const MACHINE_KEYS: &[Named] = &[Own("enter", "choose"), Own("esc", "cancel"), Own("↑↓", "move")];
-const RENAME_KEYS: &[Named] = &[Own("enter", "rename"), Own("esc", "cancel")];
+const MACHINE_KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "cancel"), Hint::own("↑↓", "move")];
+const RENAME_KEYS: &[Hint] = &[Hint::own("enter", "rename"), Hint::own("esc", "cancel")];
 
 /// What the list of archived threads says while it has none, as T3 Code's archive does.
 const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
@@ -581,17 +607,26 @@ impl List {
         let bar = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&status);
         let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
         let notice = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
-        let prompt = Text::new(app, "").fg(theme.muted).shrink(0.0).wrap(WrapMode::None);
-        let input = Input::new(app);
-        let typing = View::new(app).padding_x(1).child(&prompt).child(&input).visible(false);
-        let choices = View::new(app).column().shrink(0.0).visible(false);
-        let folders = View::new(app).column().shrink(0.0).visible(false);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let keys_margin = View::new(app).shrink(0.0).child(&keys);
         let named = KeysLine::new(&bindings, clicks);
         named.clicked_in(&keys);
-        let foot = View::new(app).column().shrink(0.0).child(&notice).child(&choices).child(&typing).child(&folders);
-        let foot = foot.child(&keys_margin);
+        let foot = View::new(app).column().shrink(0.0).child(&notice).child(&keys_margin);
+        // What the dialog holds begins a column in, as its heading does.
+        let says = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
+        let choices = View::new(app).column().shrink(0.0).visible(false);
+        let input = Input::new(app).grow(1.0);
+        let typing = View::new(app).row().padding_x(1).child(&input).visible(false);
+        let refusal = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
+        // The folders under what is typed are set a row off from it.
+        let folders = View::new(app).column().shrink(0.0).margin_edge(Edge::Top, 1).visible(false);
+        let body = View::new(app).column().child(&says).child(&choices).child(&typing).child(&refusal).child(&folders);
+        let (heading, aside) = (Text::new(app, "").wrap(WrapMode::None), Text::new(app, "").wrap(WrapMode::None));
+        let answers = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        named.clicked_in(&answers);
+        let dialog = dialog::content(app, &heading, Some(&aside), &body, &answers);
+        let popup = Layer::new(app, clicks, dialog::QUESTION);
+        popup.add(&dialog.visible(true));
         // As wide as its room, which the screen gives it.
         let view = View::new(app).column().shrink(0.0).child(&bar).child(&rows).child(&foot);
         view.visible(false);
@@ -611,11 +646,16 @@ impl List {
             deleting: HashMap::new(),
             removing: HashMap::new(),
             asking: None,
+            popup,
+            heading,
+            aside,
+            says,
             choices,
             typing,
-            prompt,
             input,
             folders,
+            refusal,
+            answers,
             requests: 0,
             notice,
             keys,
@@ -656,10 +696,6 @@ impl List {
         self.bar.bg(if column { theme.surface } else { theme.background }).padding_edge(Edge::Bottom, margin);
         self.bar.padding_edge(Edge::Left, left);
         self.notice.padding_edge(Edge::Left, left);
-        self.typing.padding_edge(Edge::Left, left);
-        // Each choice begins with a column of its own, as the keys do.
-        self.choices.padding_edge(Edge::Left, left - 1);
-        self.folders.padding_edge(Edge::Left, left - 1);
         // Each line of the keys begins with a column of its own.
         self.keys_margin.padding_edge(Edge::Left, left - 1);
     }
@@ -744,8 +780,7 @@ impl List {
         };
         if asked {
             self.asking = None;
-            self.typing.visible(false);
-            app.blur();
+            self.hide_question(app);
         }
         if !self.order().iter().any(|row| Some(*row) == self.cursor) {
             self.cursor = None;
@@ -1011,8 +1046,7 @@ impl List {
         self.confirming = None;
         self.asking = None;
         self.covered = false;
-        self.typing.visible(false);
-        self.choices.visible(false);
+        self.popup.view.visible(false);
     }
 
     /// Takes it that the palette covers the list, until [`List::shown_again`]: beside the palette the list draws as
@@ -1025,8 +1059,6 @@ impl List {
     /// shown for [`ARM_AFTER`] again, as on any showing.
     pub fn shown_again(&mut self) {
         self.covered = false;
-        // What is typed shows again before it is drawn, so that it can take the keyboard back.
-        self.typing.visible(self.types());
         if let Some(confirming) = &mut self.confirming {
             confirming.showing = None;
         }
@@ -1310,7 +1342,7 @@ impl List {
 
     /// The row chosen, which is none where no row fits, since none is drawn.
     fn chosen(&self, app: &App) -> Option<Spot> {
-        self.cursor.filter(|_| self.fits(app, self.keys_least(app)) > 0)
+        self.cursor.filter(|_| self.fits(app, self.keys_least()) > 0)
     }
 
     /// The thread of the row chosen, if it is a thread's.
@@ -1529,8 +1561,7 @@ impl List {
     fn answered(&mut self, app: &App, key: &KeyEvent, mut asking: Asking, here: &Here) -> Option<Chosen> {
         self.said = None;
         if key.matches("escape") {
-            self.typing.visible(false);
-            app.blur();
+            self.hide_question(app);
             return None;
         }
         let value = self.input.value();
@@ -1567,8 +1598,7 @@ impl List {
         };
         match chosen {
             Ok(chosen) => {
-                self.typing.visible(false);
-                app.blur();
+                self.hide_question(app);
                 chosen
             }
             // Asked still, saying why where what was typed was not taken.
@@ -1658,9 +1688,25 @@ impl List {
     fn ask(&mut self, asking: Asking, value: &str) {
         self.asking = Some(asking);
         self.input.set_value(value);
-        // Only a widget that shows takes the focus.
-        self.typing.visible(true);
-        self.input.focus();
+        self.take_typing();
+    }
+
+    /// Gives what is typed the keyboard, while the list asks for it: the dialog shows first, as only a widget that
+    /// shows takes the keyboard.
+    fn take_typing(&self) {
+        if self.types() && self.keyboard && !self.covered {
+            self.popup.view.visible(true);
+            self.typing.visible(true);
+            if !self.input.is_focused() {
+                self.input.focus();
+            }
+        }
+    }
+
+    /// Hides the dialog, which takes the keyboard from what is typed in it.
+    fn hide_question(&self, app: &App) {
+        self.popup.view.visible(false);
+        app.blur();
     }
 
     /// Acts on `key` while a deletion asks to be confirmed. Ctrl+Y, which is never text, confirms it, and Ctrl+W, where
@@ -1695,12 +1741,12 @@ impl List {
     /// Has the confirming key act once `showing` has shown for [`ARM_AFTER`], if it is still what shows, and the keys
     /// then say so.
     fn arm(&self, app: &App, showing: &Showing, named: &'static [Hint]) {
-        let (armed, keys): (Weak<Cell<bool>>, Text) = (Rc::downgrade(&showing.armed), self.keys.clone());
-        let (room, column, line) = (self.room.clone(), self.column, self.named.clone());
+        let (armed, answers): (Weak<Cell<bool>>, Text) = (Rc::downgrade(&showing.armed), self.answers.clone());
+        let (room, line) = (self.popup.room().clone(), self.named.clone());
         app.set_timeout(ARM_AFTER, move |cx| {
             if let Some(armed) = armed.upgrade() {
                 armed.set(true);
-                keys.set_text(name_keys(cx.app(), &line, named, room.width(), column).join("\n"));
+                answers.set_text(line.asked_in_lines(cx.app(), named, usize::from(room.width())));
             }
         });
     }
@@ -1723,60 +1769,31 @@ impl List {
         usize::from(self.room.width().saturating_sub(GUTTER + 1))
     }
 
-    /// Whether the list is too narrow for a row to say where its thread stands in a word, or to ask for what is typed
-    /// in the row that takes it.
+    /// The columns inside the dialog, for what it says.
+    fn asked_inside(&self) -> usize {
+        usize::from(self.popup.room().width().saturating_sub(2))
+    }
+
+    /// Whether the list is too narrow for a row to say where its thread stands in a word.
     fn narrow(&self) -> bool {
         usize::from(self.room.width()).saturating_sub(2) < WORD_LEAST
     }
 
     /// The rows the list has for its rows, its notice and its keys: all its room's but its head's, which is the bar,
     /// or in the column the margins, the heading and the row under it, with one above the foot while it has the
-    /// keyboard, and but those of what is asked: what is typed, a row, or two in a narrow list, with the folders under
-    /// a folder typed, or the question of which machine, a row and one for each machine.
-    fn rows_left(&self, app: &App) -> usize {
-        let room = self.rows_beside_typing();
-        let asked = match &self.asking {
-            Some(Asking::Folder(browser)) => self.folder_rows(app, browser, room),
-            _ => 0,
-        };
-        room.saturating_sub(asked)
-    }
-
-    /// The rows [`Self::rows_left`] gives, but for the folders under a folder typed.
-    fn rows_beside_typing(&self) -> usize {
+    /// keyboard.
+    fn rows_left(&self) -> usize {
         let head = match (self.column, self.keyboard) {
             (false, _) => 1,
             (true, false) => 4,
             (true, true) => 5,
         };
-        let asked = match self.asking {
-            Some(Asking::Machine(_)) => 1 + self.can_add_on().len(),
-            Some(_) if self.narrow() => 2,
-            Some(_) => 1,
-            None => 0,
-        };
-        usize::from(self.room.height()).saturating_sub(head + asked)
+        usize::from(self.room.height()).saturating_sub(head)
     }
 
-    /// The rows the folders under a folder typed take of `room`, the rows besides what is typed: as many as their
-    /// lines, of half the room at most, so that the threads still show above them.
-    fn folder_rows(&self, app: &App, browser: &Browser, room: usize) -> usize {
-        browser.lines(app, &self.input.value()).len().min(room / 2)
-    }
-
-    /// `keys`, those of a confirmation, the most important first, as the list names them at its foot: on one row,
-    /// and in the column over as many as they need, of `rows` at most.
-    fn keys_lines(&self, app: &App, keys: &[Hint], rows: usize) -> Vec<String> {
-        keys_lines(app, keys, self.room.width(), self.column, rows)
-    }
-
-    /// The fewest rows the keys take: every one a confirmation's keys need, a row for any others, and none while the
-    /// list has no keyboard to name keys for.
-    fn keys_least(&self, app: &App) -> usize {
-        match &self.confirming {
-            Some(confirming) => self.keys_lines(app, confirming.keys(), usize::MAX).len(),
-            None => usize::from(self.keyboard),
-        }
+    /// The rows the keys take: a row while the list has the keyboard to name keys for, and none without it.
+    fn keys_least(&self) -> usize {
+        usize::from(self.keyboard)
     }
 
     /// How many of the list's rows fit with `keys` rows of keys: all that are left but the notice's, and none in a
@@ -1785,23 +1802,21 @@ impl List {
         if self.room.width() < 3 {
             return 0;
         }
-        self.rows_left(app).saturating_sub(self.notice_rows(app) + keys)
+        self.rows_left().saturating_sub(self.notice_rows(app) + keys)
     }
 
-    /// The rows the notice takes, a refusal or a confirmation: as many as it needs, of all that are left but the
-    /// keys'. What the list says shows only while it has the keyboard, as the key that follows ends it.
+    /// The rows the notice takes: as many as what the list says needs, of all that are left but the keys'. What the
+    /// list says shows only while it has the keyboard, as the key that follows ends it, and while it asks nothing,
+    /// as its dialog then says it.
     fn notice_rows(&self, app: &App) -> usize {
-        let lines = match (&self.confirming, &self.said) {
-            (Some(confirming), _) => self.confirmation(app, confirming).map_or(0, |lines| lines.len()),
-            (None, Some(said)) if self.keyboard => wrapped(app, &said.text, self.inside()).len(),
-            (None, _) => 0,
-        };
-        lines.min(self.rows_left(app).saturating_sub(self.keys_least(app)))
+        let said = self.said.as_ref().filter(|_| self.keyboard && !self.asks_the_user());
+        let lines = said.map_or(0, |said| wrapped(app, &said.text, self.inside()).len());
+        lines.min(self.rows_left().saturating_sub(self.keys_least()))
     }
 
-    /// What `confirming` says, whole, at the page's width. None where too little of what it names fits to tell it
+    /// What `confirming` says, whole, at the dialog's width. None where too little of what it names fits to tell it
     /// by.
-    fn confirmation(&self, app: &App, confirming: &Confirmation) -> Option<Vec<String>> {
+    fn confirmation(&self, app: &App, confirming: &Confirmation) -> Option<Asked> {
         match confirming.target {
             Target::Thread(thread) => self.deletion(app, thread, &confirming.offer),
             Target::Project(project) => self.removal(app, project),
@@ -1810,11 +1825,11 @@ impl List {
 
     /// What the confirmation of deleting `thread` says: the thread, by its title, what is and is not removed, and the
     /// worktree it `offer`s to remove besides, with what removing that would lose.
-    fn deletion(&self, app: &App, thread: ThreadAt, offer: &Offer) -> Option<Vec<String>> {
-        let inside = self.inside();
-        let naming = question(app, "Delete “", &self.threads.get(&thread)?.title, "”?", inside)
+    fn deletion(&self, app: &App, thread: ThreadAt, offer: &Offer) -> Option<Asked> {
+        let (inside, muted) = (self.asked_inside(), self.theme.muted);
+        let question = question(app, "Delete “", &self.threads.get(&thread)?.title, "”?", inside)
             .unwrap_or_else(|| wrapped(app, "Delete this new thread?", inside));
-        let mut lines = [naming, wrapped(app, DELETES, inside)].concat();
+        let mut says = colored(app, DELETES, inside, muted);
         let running = match self.running_children(thread) {
             0 => None,
             1 => Some(
@@ -1824,25 +1839,26 @@ impl List {
                 "Its {count} running delegated tasks run on, as threads of their own, and their results are dropped."
             )),
         };
-        lines.extend(running.iter().flat_map(|running| wrapped(app, running, inside)));
+        says.extend(running.iter().flat_map(|running| colored(app, running, inside, muted)));
         if let Offer::Worktree(Removable { folder, uncommitted }) = offer {
             // Named as T3 Code names it, by its last folder, which is its branch's name unless that was taken.
             let name = one_line(app, folder.rsplit('/').next().unwrap_or(folder));
             let offer = format!(
                 "It is the only thread in its worktree, {name}, which ctrl+w removes with it. Its branch stays either way."
             );
-            lines.extend(wrapped(app, &offer, inside));
+            says.extend(colored(app, &offer, inside, muted));
+            // What would be lost is what the eye must not miss.
             if let Some(losing) = losing(*uncommitted) {
-                lines.extend(wrapped(app, &losing, inside));
+                says.extend(colored(app, &losing, inside, self.theme.warning));
             }
         }
-        Some(lines)
+        Some(Asked { question, says })
     }
 
     /// What the confirmation of removing the project `id` says, as T3 Code's does: the project, by its title, how
     /// many of its threads it deletes, its folder, and what is and is not removed.
-    fn removal(&self, app: &App, id: ProjectAt) -> Option<Vec<String>> {
-        let inside = self.inside();
+    fn removal(&self, app: &App, id: ProjectAt) -> Option<Asked> {
+        let (inside, muted) = (self.asked_inside(), self.theme.muted);
         let project = self.projects.get(&id)?;
         // Every thread of it, settled and archived among them, as each goes with it.
         let own = self.threads.iter().filter(|(at, thread)| !self.under_parent(at.machine, thread));
@@ -1853,23 +1869,24 @@ impl List {
             1 => format!("”{on} and delete its 1 thread?"),
             count => format!("”{on} and delete its {count} threads?"),
         };
-        let mut lines = question(app, "Remove project “", &title, &after, inside)?;
+        let question = question(app, "Remove project “", &title, &after, inside)?;
         let folder = one_line(app, &folder_as_shown(&project.folder, self.home.as_deref()));
         let path = format!("Path: {}", cut_start(app, &folder, inside.saturating_sub(columns(app, "Path: "))));
-        lines.push(path);
+        let mut says = vec![(path, muted)];
         let said = (count > 0).then_some(REMOVES_THREADS).into_iter().chain(REMOVES.iter().copied());
-        lines.extend(said.flat_map(|said| wrapped(app, said, inside)));
-        Some(lines)
+        says.extend(said.flat_map(|said| colored(app, said, inside, muted)));
+        Some(Asked { question, says })
     }
 
-    /// `confirming` as it shows whole in the list's room, every line of it between the head and the keys, with each
-    /// confirming key named under it; or None where it cannot.
-    fn whole(&self, app: &App, confirming: &Confirmation) -> Option<Vec<String>> {
+    /// `confirming` as it shows whole in the dialog's room, every line of it between the dialog's head and its keys,
+    /// with each confirming key named under it; or None where it cannot.
+    fn whole(&self, app: &App, confirming: &Confirmation) -> Option<Asked> {
         let keys = confirming.keys();
-        let shown = self.keys_lines(app, keys, usize::MAX);
+        let room = self.popup.room();
+        let shown = keys_line::lines(app, keys, usize::from(room.width()), usize::MAX);
         let named = keys[..keys.len() - 1].iter().all(|key| shown.iter().any(|line| line.contains(&key.to_string())));
-        let rows = self.rows_left(app);
-        self.confirmation(app, confirming).filter(|lines| named && lines.len() + shown.len() <= rows)
+        let rows = usize::from(room.height());
+        self.confirmation(app, confirming).filter(|asked| named && asked.rows() + shown.len() <= rows)
     }
 
     /// Draws the list as it stands, with the thread `here` marked as the one open, the word for the link to each
@@ -1894,8 +1911,9 @@ impl List {
         if self.cursor.is_none_or(|cursor| !order.contains(&cursor)) {
             self.cursor = first(&self.rows());
         }
+        self.end_unaskable(app);
         let keys = self.draw_foot(app, here);
-        self.draw_folders(app);
+        self.draw_question(app);
         let theme = &self.theme;
         let (inside, across, narrow) = (self.inside(), self.across(), self.narrow());
         // The heading says by its color, in the column, that the keyboard is here.
@@ -1927,30 +1945,6 @@ impl List {
         }
         self.status.set_text(status);
         self.title.fg(heading).set_text(title);
-        let prompt = match &self.asking {
-            Some(Asking::Machine(_)) | None => None,
-            Some(Asking::Folder(browser)) => Some(match self.machines.paired_name(browser.machine()) {
-                Some(name) => format!("Add project on {} ", one_line(app, name)),
-                None => "Add project ".to_owned(),
-            }),
-            // Which machine's it is, where its row is of other projects besides, as its removal and defaults say.
-            Some(Asking::Name(Target::Project(id))) => {
-                let on = self.project_named(app, *id).map(|(_, on)| on).unwrap_or_default();
-                Some(format!("Rename{on} to "))
-            }
-            Some(Asking::Name(Target::Thread(_))) => Some("Rename to ".to_owned()),
-        };
-        // In a narrow list what is typed has the row under the question to itself.
-        if narrow {
-            self.typing.column();
-            self.input.grow(0.0);
-        } else {
-            self.typing.row();
-            self.input.grow(1.0);
-        }
-        self.prompt.set_text(prompt.as_deref().map(|prompt| cut_end(app, prompt, inside)).unwrap_or_default());
-        self.typing.visible(prompt.is_some());
-        self.draw_machines(app);
         let room = self.fits(app, keys);
         self.rows.clear();
         let open = self.row_shown(self.here);
@@ -2135,56 +2129,158 @@ impl List {
         }
     }
 
-    /// Draws the question of which machine to add a project on, while the list asks it, as the chooser draws its
-    /// choices, under the words the folder's prompt then begins with; and else nothing.
-    fn draw_machines(&self, app: &App) {
-        let Some(Asking::Machine(at)) = self.asking else {
-            self.choices.visible(false);
-            return;
+    /// Ends the confirmation asked, saying why, where it can no longer be: where what it deletes is gone, it cannot
+    /// reach the daemon, the daemon has yet to list its rows on the connection the link is on, or it no longer shows
+    /// whole.
+    fn end_unaskable(&mut self, app: &App) {
+        let machine = self.confirming.as_ref().map(|confirming| confirming.target.machine());
+        let down = machine.is_some_and(|machine| self.down.contains_key(&machine));
+        let listed = machine.is_some_and(|machine| self.listed.contains(&machine));
+        let ended = match &self.confirming {
+            Some(confirming) if down => Some(format!("{}, as the daemon could not be reached.", confirming.not_done())),
+            Some(confirming) if !listed => {
+                Some(format!("{}, as the daemon had yet to list its threads again.", confirming.not_done()))
+            }
+            Some(Confirmation { target: Target::Thread(thread), .. }) if !self.threads.contains_key(thread) => {
+                Some("That thread has been deleted.".to_owned())
+            }
+            Some(Confirmation { target: Target::Project(project), .. }) if !self.projects.contains_key(project) => {
+                Some("That project has been removed.".to_owned())
+            }
+            Some(confirming) if self.whole(app, confirming).is_none() => Some(too_small(confirming)),
+            _ => None,
         };
-        let (machines, place) = self.machine_choices(at);
-        let named = machines.iter().enumerate().map(|(row, machine)| {
-            let name = self
-                .machines
-                .paired_name(*machine)
-                .map_or_else(|| "This machine".to_owned(), |name| one_line(app, name));
-            Drawn::Choice { name, description: String::new(), chosen: false, on_cursor: row == place }
-        });
-        let lines: Vec<Drawn> = std::iter::once(Drawn::Heading("Add project on".to_owned())).chain(named).collect();
-        let inside = self.inside();
-        self.asked.to_first();
-        draw_choices(app, &self.choices, &lines, &self.asked, lines.len(), inside, &self.theme);
-        self.choices.visible(true);
+        if let Some(ended) = ended {
+            self.confirming = None;
+            self.tell(ended);
+        }
     }
 
-    /// Draws the folders under a folder typed, while the list asks for one, as the chooser draws its choices, from the
-    /// line that keeps the row highlighted in view; and else nothing.
-    fn draw_folders(&mut self, app: &App) {
-        let room = self.rows_beside_typing();
+    /// Draws the dialog that asks what the list asks, while it has the keyboard to answer by, and else hides it.
+    fn draw_question(&mut self, app: &App) {
+        if !self.keyboard || !self.asks_the_user() {
+            self.popup.view.visible(false);
+            return;
+        }
+        match self.confirming.as_ref().and_then(|confirming| self.whole(app, confirming)) {
+            Some(asked) => self.draw_confirmation(app, asked),
+            None => self.draw_asking(app),
+        }
+        self.popup.view.visible(true);
+        self.take_typing();
+    }
+
+    /// Draws the confirmation asked, as `asked` shows it whole: its question as the dialog's heading, as T3 Code's
+    /// dialog that confirms is titled by it, and what it says under it. One whose showing has changed, or begun, shows
+    /// anew, its key acting after [`ARM_AFTER`] again, and until then the rows of its keys are kept, so that nothing
+    /// moves as they come, and name no key to click.
+    fn draw_confirmation(&mut self, app: &App, asked: Asked) {
+        let width = usize::from(self.popup.room().width());
+        self.heading.set_text(asked.question.join("\n"));
+        self.aside.set_text("");
+        let says = asked.says.iter().map(|(line, color)| vec![line.clone().fg(*color)]).collect();
+        self.says.visible(true).set_text(keys_line::stacked(says));
+        for hidden in [&self.choices, &self.typing, &self.folders] {
+            hidden.visible(false);
+        }
+        self.refusal.visible(false);
+        let confirming = self.confirming.as_mut().expect("a confirmation is asked");
+        let named = confirming.keys();
+        if matches!(confirming.offer, Offer::Asking) {
+            confirming.showing = None;
+        } else if confirming.showing.as_ref().map(|showing| &showing.asked) != Some(&asked) {
+            let showing = Showing { asked, armed: Rc::default() };
+            self.arm(app, &showing, named);
+            self.confirming.as_mut().expect("a confirmation is asked").showing = Some(showing);
+        }
+        let armed = self.confirming.as_ref().and_then(|confirming| confirming.showing.as_ref());
+        let keys = match armed.is_some_and(|showing| showing.armed.get()) {
+            true => self.named.asked_in_lines(app, named, width),
+            false => {
+                self.named.take(named.to_vec());
+                let rows = keys_line::lines(app, named, width, usize::MAX).len();
+                vec![Span::from(vec![" "; rows].join("\n"))]
+            }
+        };
+        self.answers.set_text(keys);
+    }
+
+    /// Draws what the list asks the user to choose or type: under a heading that says what it is for, the machines
+    /// chosen among, or what is typed, why what was typed was not taken, and the folders under a folder typed, as the
+    /// chooser draws its choices, from the line that keeps the row highlighted in view; and the keys that answer.
+    fn draw_asking(&mut self, app: &App) {
+        let (width, height) = (usize::from(self.popup.room().width()), usize::from(self.popup.room().height()));
+        let inside = self.asked_inside();
+        let (heading, aside, keys) = match &self.asking {
+            Some(Asking::Machine(_)) => ("Add project", None, MACHINE_KEYS.to_vec()),
+            Some(Asking::Folder(browser)) => {
+                let on = self.machines.paired_name(browser.machine()).map(|name| format!("on {}", one_line(app, name)));
+                ("Add project", on, browser.keys(&self.input.value()))
+            }
+            // Which machine's it is, where its row is of other projects besides, as its removal and defaults say.
+            Some(Asking::Name(Target::Project(id))) => {
+                let on = self.project_named(app, *id).map(|(_, on)| on.trim().to_owned()).filter(|on| !on.is_empty());
+                ("Rename project", on, RENAME_KEYS.to_vec())
+            }
+            Some(Asking::Name(Target::Thread(_))) => ("Rename thread", None, RENAME_KEYS.to_vec()),
+            None => return,
+        };
+        let aside = aside.map(|aside| cut_end(app, &aside, inside.saturating_sub(columns(app, heading) + 1)));
+        self.heading.set_text(cut_end(app, heading, inside));
+        self.aside.set_text(aside.unwrap_or_default());
+        self.says.visible(false);
+        self.answers.set_text(self.named.asked(app, keys, width));
+        // The rows left for what the dialog asks, under its heading and over its keys.
+        let mut left = height.saturating_sub(2);
+        let machines = match self.asking {
+            Some(Asking::Machine(at)) => Some(self.machine_choices(at)),
+            _ => None,
+        };
+        self.choices.visible(machines.is_some());
+        if let Some((machines, place)) = machines {
+            let named = machines.iter().enumerate().map(|(row, machine)| {
+                let name = self
+                    .machines
+                    .paired_name(*machine)
+                    .map_or_else(|| "This machine".to_owned(), |name| one_line(app, name));
+                Drawn::Choice { name, description: String::new(), chosen: false, on_cursor: row == place }
+            });
+            let lines: Vec<Drawn> = named.collect();
+            self.asked.to_first();
+            draw_choices(app, &self.choices, &lines, &self.asked, lines.len().min(left), inside, &self.theme);
+        }
+        let types = self.types();
+        self.typing.visible(types);
+        left = left.saturating_sub(usize::from(types));
+        let said = self.said.as_ref();
+        let refusal = said.map_or_else(Vec::new, |said| wrapped_within(app, &said.text, inside, left));
+        left -= refusal.len();
+        let refusing = said.is_none_or(|said| said.refusing);
+        self.refusal.fg(if refusing { self.theme.error } else { self.theme.muted }).visible(!refusal.is_empty());
+        self.refusal.set_text(refusal.join("\n"));
         let Some(Asking::Folder(browser)) = &self.asking else {
             self.folders.visible(false);
             return;
         };
-        let (lines, rows) = (browser.lines(app, &self.input.value()), self.folder_rows(app, browser, room));
-        draw_choices(app, &self.folders, &lines, &self.asked, rows, self.inside(), &self.theme);
+        let lines = browser.lines(app, &self.input.value());
+        let rows = lines.len().min(left.saturating_sub(1));
+        draw_choices(app, &self.folders, &lines, &self.asked, rows, inside, &self.theme);
         self.folders.visible(rows > 0);
     }
 
-    /// The keys that work in the list as it stands, but for a confirmation's, the most important first, `here` being
-    /// where the page behind it is. On a thread they name what each would do to it, pinning or unpinning, settling or
-    /// un-settling, and archiving only where the thread does not run, as T3 Code's menu of a thread does.
+    /// The keys that work in the list as it stands, but for those that answer what it asks, the most important first,
+    /// `here` being where the page behind it is. On a thread they name what each would do to it, pinning or
+    /// unpinning, settling or un-settling, and archiving only where the thread does not run, as T3 Code's menu of a
+    /// thread does.
     fn keys_now(&self, app: &App, here: &Here) -> Vec<Hint> {
-        let named = match (&self.asking, self.cursor) {
-            (Some(Asking::Machine(_)), _) => MACHINE_KEYS,
-            (Some(Asking::Folder(browser)), _) => return browser.keys(&self.input.value()),
-            (Some(Asking::Name(_)), _) => RENAME_KEYS,
-            (None, Some(Spot::Thread(_))) if self.archive => ARCHIVED_KEYS,
-            (None, _) if self.archive => ARCHIVE_KEYS,
-            (None, _) if self.projects.is_empty() => NO_PROJECT_KEYS,
-            (None, Some(Spot::Project(_))) => PROJECT_KEYS,
-            (None, Some(Spot::Settled)) if self.settled_open => OPEN_KEYS,
-            (None, Some(Spot::Settled)) => SHUT_KEYS,
-            (None, _) => THREAD_KEYS,
+        let named = match self.cursor {
+            Some(Spot::Thread(_)) if self.archive => ARCHIVED_KEYS,
+            _ if self.archive => ARCHIVE_KEYS,
+            _ if self.projects.is_empty() => NO_PROJECT_KEYS,
+            Some(Spot::Project(_)) => PROJECT_KEYS,
+            Some(Spot::Settled) if self.settled_open => OPEN_KEYS,
+            Some(Spot::Settled) => SHUT_KEYS,
+            _ => THREAD_KEYS,
         };
         let place = self.chosen_thread(app).map(|(_, thread)| thread.place).unwrap_or_default();
         let titling = self.chosen_thread(app).is_some_and(|(_, thread)| thread.titling);
@@ -2211,75 +2307,26 @@ impl List {
         named.collect()
     }
 
-    /// Draws the list's foot, and says how many rows its keys take: the notice, what the list says or the
-    /// confirmation of a deletion, and under it the keys, on one row, but a confirmation's, which are named whole on
-    /// as many as they need. A confirmation whose showing has changed, or begun, shows anew, its key acting
-    /// after [`ARM_AFTER`] again. One what it deletes is gone from, that cannot reach the daemon, whose rows the
-    /// daemon has yet to list on the connection the link is on, or that no longer shows whole, ends saying why.
+    /// Draws the list's foot, and says how many rows its keys take: what the list says, and under it the keys that
+    /// work in it, on one row. While the list asks, its dialog names the keys that answer, and the row stays, empty,
+    /// so that nothing under the dialog moves.
     fn draw_foot(&mut self, app: &App, here: &Here) -> usize {
-        let machine = self.confirming.as_ref().map(|confirming| confirming.target.machine());
-        let down = machine.is_some_and(|machine| self.down.contains_key(&machine));
-        let listed = machine.is_some_and(|machine| self.listed.contains(&machine));
-        let ended = match &self.confirming {
-            Some(confirming) if down => Some(format!("{}, as the daemon could not be reached.", confirming.not_done())),
-            Some(confirming) if !listed => {
-                Some(format!("{}, as the daemon had yet to list its threads again.", confirming.not_done()))
-            }
-            Some(Confirmation { target: Target::Thread(thread), .. }) if !self.threads.contains_key(thread) => {
-                Some("That thread has been deleted.".to_owned())
-            }
-            Some(Confirmation { target: Target::Project(project), .. }) if !self.projects.contains_key(project) => {
-                Some("That project has been removed.".to_owned())
-            }
-            Some(confirming) if self.whole(app, confirming).is_none() => Some(too_small(confirming)),
-            _ => None,
-        };
-        if let Some(ended) = ended {
-            self.confirming = None;
-            self.tell(ended);
-        }
         self.foot.padding_edge(Edge::Top, u16::from(self.column && self.keyboard));
-        let whole = self.confirming.as_ref().and_then(|confirming| self.whole(app, confirming));
-        let Some(lines) = whole else {
-            let said = self.said.as_ref().filter(|_| self.keyboard);
-            let (said, refusing) = said.map_or(("", true), |said| (said.text.as_str(), said.refusing));
-            let notice = self.notice_rows(app);
-            let said = wrapped_within(app, said, self.inside(), notice);
-            self.notice.fg(if refusing { self.theme.error } else { self.theme.muted }).visible(!said.is_empty());
-            self.notice.set_text(said.join("\n"));
-            let keys = if self.keyboard { self.keys_now(app, here) } else { Vec::new() };
-            let rows = self.keys_least(app).min(self.rows_left(app).saturating_sub(notice));
-            // The keys that answer which folder are named alone, so that what Enter does shows even in the column.
-            let named = match self.asking {
-                Some(Asking::Folder(_)) => self.named.asked(app, keys, usize::from(self.room.width())),
-                _ => self.named.row(app, keys, usize::from(self.room.width())),
-            };
-            self.keys.visible(rows > 0).set_text(named);
+        let said = self.said.as_ref().filter(|_| self.keyboard && !self.asks_the_user());
+        let (said, refusing) = said.map_or(("", true), |said| (said.text.as_str(), said.refusing));
+        let notice = self.notice_rows(app);
+        let said = wrapped_within(app, said, self.inside(), notice);
+        self.notice.fg(if refusing { self.theme.error } else { self.theme.muted }).visible(!said.is_empty());
+        self.notice.set_text(said.join("\n"));
+        let rows = self.keys_least().min(self.rows_left().saturating_sub(notice));
+        if self.keyboard && self.asks_the_user() {
+            self.keys.visible(rows > 0).set_text("");
             return rows;
-        };
-        self.notice.fg(self.theme.warning).visible(true);
-        self.notice.set_text(lines.join("\n"));
-        let confirming = self.confirming.as_mut().expect("a confirmation is asked");
-        let named = confirming.keys();
-        if matches!(confirming.offer, Offer::Asking) {
-            confirming.showing = None;
-        } else if confirming.showing.as_ref().map(|showing| &showing.lines) != Some(&lines) {
-            let showing = Showing { lines, armed: Rc::default() };
-            self.arm(app, &showing, named);
-            self.confirming.as_mut().expect("a confirmation is asked").showing = Some(showing);
         }
-        let armed = self.confirming.as_ref().and_then(|confirming| confirming.showing.as_ref());
-        let armed = armed.is_some_and(|showing| showing.armed.get());
-        // Until the key acts its rows are kept, so that nothing moves as it comes, and name no key to click.
-        let keys = match armed {
-            true => name_keys(app, &self.named, named, self.room.width(), self.column),
-            false => {
-                self.named.take(named.to_vec());
-                vec![" ".to_owned(); self.keys_lines(app, named, usize::MAX).len()]
-            }
-        };
-        self.keys.visible(true).set_text(keys.join("\n"));
-        keys.len()
+        let keys = if self.keyboard { self.keys_now(app, here) } else { Vec::new() };
+        let named = self.named.row(app, keys, usize::from(self.room.width()));
+        self.keys.visible(rows > 0).set_text(named);
+        rows
     }
 }
 
@@ -2332,6 +2379,11 @@ fn question(app: &App, before: &str, title: &str, after: &str, inside: usize) ->
     Some(wrapped(app, &format!("{before}{}{after}", cut_end(app, &title, room)), inside))
 }
 
+/// `text` in lines of `inside` columns, as [`wrapped`] breaks it, each in `color`.
+fn colored(app: &App, text: &str, inside: usize, color: Color) -> Vec<(String, Color)> {
+    wrapped(app, text, inside).into_iter().map(|line| (line, color)).collect()
+}
+
 /// What removing a worktree that holds `uncommitted` would lose, in words, or `None` where it would lose nothing.
 fn losing(uncommitted: Option<Uncommitted>) -> Option<String> {
     let Some(Uncommitted { changed, untracked }) = uncommitted else {
@@ -2357,23 +2409,6 @@ fn named(app: &App, title: &str) -> String {
     match one_line(app, title).as_str() {
         "" => "the new thread".to_owned(),
         title => format!("“{title}”"),
-    }
-}
-
-/// `keys`, those of a confirmation, the most important first, as a list `width` columns wide names them at its foot:
-/// on one row, and in the `column` over as many as they need, of `rows` at most.
-fn keys_lines(app: &App, keys: &[Hint], width: u16, column: bool, rows: usize) -> Vec<String> {
-    match column {
-        true => keys_line::lines(app, keys, usize::from(width.saturating_sub(GUTTER - 1)), rows),
-        false => vec![keys_line::row(app, keys, None, usize::from(width))].into_iter().take(rows).collect(),
-    }
-}
-
-/// Every line of [`keys_lines`], given by `line`, the list's keys line, which then has a click on a key press it.
-fn name_keys(app: &App, line: &KeysLine, keys: &[Hint], width: u16, column: bool) -> Vec<String> {
-    match column {
-        true => line.asked_in_lines(app, keys, usize::from(width.saturating_sub(GUTTER - 1))),
-        false => vec![line.asked(app, keys.to_vec(), usize::from(width))],
     }
 }
 
@@ -2631,15 +2666,15 @@ mod tests {
 
         let named = [
             "Delete “Write the notes”?",
-            "Lithium removes its record from disk, for good. The provider's own transcript",
-            "of it, if it keeps one, is left alone.",
+            "Lithium removes its record from disk, for good. The",
+            "provider's own transcript of it, if it keeps one, is",
+            "left alone.",
         ];
-        assert_eq!(rows(&asked)[rows(&asked).len() - 3..], named, "{asked}");
-        assert!(asked.contains("› asking   Write the notes"), "the thread is not shown chosen:\n{asked}");
+        assert!(in_order(&asked, &named), "{asked}");
         assert!(!asked.contains("ctrl+y"), "the key is named before it acts:\n{asked}");
         assert!(sent_early.is_empty(), "deleted before the confirmation had shown for half a second");
         assert!(!early.contains("ctrl+y"), "the key is named before its moment:\n{early}");
-        assert_eq!(rows(&armed).last().unwrap(), CONFIRM, "{armed}");
+        assert!(armed.contains(CONFIRM), "{armed}");
         assert_eq!(deletes(&sent), [4]);
         assert!(!after.contains("Delete “"), "the confirmation stays:\n{after}");
     }
@@ -2873,7 +2908,7 @@ mod tests {
         app.press("ctrl+t");
         app.press("up");
         app.press("d");
-        let asked = rows(&settled(&app)).join(" ");
+        let asked = settled(&app);
         app.press("ctrl+y");
         let sent_early = sent.borrow().clone();
         app.press("d");
@@ -2887,7 +2922,8 @@ mod tests {
         app.proxy().send(DaemonMessage::ProjectRemoved { project: id }).unwrap();
         let removed = settled(&app);
 
-        assert!(asked.contains("Remove project “project” and delete its 3 threads? Path: ~/project"), "{asked}");
+        let says = ["Remove project “project” and delete its 3 threads?", "Path: ~/project"];
+        assert!(in_order(&asked, &says), "{asked}");
         assert!(sent_early.is_empty(), "removed before the confirmation had shown for half a second");
         assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject { project: id }]);
         assert!(removed.contains("Removed “project”."), "{removed}");

@@ -24,7 +24,7 @@ use crate::chooser::{self, Chooser, Choosing, Chose};
 use crate::click::{Click, Clicked, Clicks, Pointed};
 use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled};
 use crate::details::{self, Details};
-use crate::dialog::Layer;
+use crate::dialog::{self, Layer};
 use crate::drafts::Drafts;
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
@@ -167,9 +167,10 @@ pub fn build(
         .child(&body)
         .child(&others_row)
         .child(&choice.view)
+        .child(&composer)
+        // Popups over the page, out of its flow.
         .child(&find.view)
-        .child(&menu.view)
-        .child(&composer);
+        .child(&menu.view);
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
     let keys = Rc::new(RefCell::new(keys));
     let mut list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
@@ -181,7 +182,7 @@ pub fn build(
     let changes = Changes::new(app, &room, named(), &clicks);
     let terminal = TerminalPage::new(app, &room, &clicks);
     // Every other view shows over the page as a dialog, in the dialogs' own room.
-    let popup = Layer::new(app, &clicks);
+    let popup = Layer::new(app, &clicks, dialog::VIEW);
     let dialog = popup.room();
     let chooser = Chooser::new(app, dialog, named(), &clicks);
     let agents = Agents::new(app, dialog, named(), &clicks);
@@ -209,6 +210,8 @@ pub fn build(
     }
     app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
     app.root().add(&popup.view);
+    // What the list asks shows over everything, as it asks only while it has the keyboard.
+    app.root().add(&list.popup.view);
     let mut following = HashSet::new();
     let nowhere = matches!(start, Start::Projects { .. });
     let shown = match start {
@@ -1598,8 +1601,10 @@ impl Screen {
             return true;
         }
         if let Some(over) = self.over {
-            // Tab moves the keyboard to the next widget on screen, which under a dialog may be one it dims.
-            let leaves = over.pops_up() && (key.matches("tab") || key.matches("shift+tab"));
+            // Tab moves the keyboard to the next widget on screen, which under a dialog may be one it dims, as under
+            // what the list asks.
+            let asks = over.pops_up() || (over == Over::List && self.list.asks_the_user());
+            let leaves = asks && (key.matches("tab") || key.matches("shift+tab"));
             return self.over_key(app, over, key) || leaves;
         }
         let menu = (!self.find.is_open()).then(|| self.menu.key(key, &self.message.text(), self.menu_rows.get() > 0));
@@ -2454,8 +2459,7 @@ impl Screen {
             self.subagent_lead.set_text(cut_end(app, &lead, room));
         }
         // The row's margins, less the column its words begin with.
-        let named = self.named.row(app, hints, width.saturating_sub(margins - 2));
-        self.keys_named.set_text(self.named.lit(named, &self.theme));
+        self.keys_named.set_text(self.named.row(app, hints, width.saturating_sub(margins - 2)));
         let others = self.list.asking_besides(self.shown_id());
         // Under a dialog, the key reaches no page.
         let threads_key = threads_key.filter(|_| !self.over.is_some_and(Over::pops_up));
@@ -2682,13 +2686,14 @@ impl Screen {
         let subagent = self.subagent_parent().is_some();
         let tray = u16::from(!subagent && !self.attached.is_empty() && self.editing().is_none());
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
+        // The menu covers what asks, which then neither shows nor answers, as its keys must be seen to act.
+        let menu = self.menu.wants();
         let wants = page::Wants {
             session,
-            request: conversation.and_then(|conversation| conversation.borrow().wants(app)),
+            request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow().wants(app)),
             refusal: refusal.as_ref().map_or(0, |(_, lines)| rows(lines.len())),
             notice,
-            menu: self.menu.wants(),
-            choice: u16::from(if conversation.is_none() { self.choice.is_on() } else { self.find.is_open() }),
+            choice: u16::from(conversation.is_none() && self.choice.is_on()),
             message: match subagent {
                 true => 1,
                 false => {
@@ -2709,10 +2714,16 @@ impl Screen {
             conversation.borrow_mut().fit(app, given);
         }
         self.others_row.height(given.notice).visible(given.notice > 0);
-        self.choice.lay_out(app, if conversation.is_none() { given.choice } else { 0 });
-        self.find.lay_out(app, if conversation.is_some() { given.choice } else { 0 });
-        self.menu_rows.set(given.menu);
-        self.menu.lay_out(app, given.menu);
+        self.choice.lay_out(app, given.choice);
+        // Find floats over the conversation's first rows, at its right, and the menu on the message box, over what is
+        // above it but the bar.
+        let top = given.bar + given.session + given.refusal;
+        self.find.lay_out(app, (conversation.is_some() && given.conversation >= find::ROWS).then_some(top));
+        let composer = if given.message > 0 { given.message + page::BOX_ROWS } else { 0 };
+        let over = height.saturating_sub(given.bar + composer);
+        let menu = if composer > 0 && over > menu::AROUND { menu.min(over - menu::AROUND) } else { 0 };
+        self.menu_rows.set(menu);
+        self.menu.lay_out(app, menu, composer);
         // The text keeps the box's one row when it has no more, and the files attached show above it in the next.
         let tray = if given.message > 1 { tray } else { 0 };
         let labels: Vec<String> = self.attached.iter().map(attach::upload_label).collect();
@@ -2860,6 +2871,7 @@ impl Screen {
         self.page.visible(beneath.is_none() || listing);
         self.popup.fit(width, height);
         self.popup.view.visible(self.over.is_some_and(Over::pops_up));
+        self.list.popup.fit(width, height);
     }
 
     /// What shows under a dialog, or else what has the keyboard: the page, as none, or the view in its place, or the
@@ -7407,7 +7419,7 @@ mod tests {
         );
         assert!(!shown.contains("Fix the flaky test"), "a late answer replaced the last:\n{shown}");
         assert_eq!(unnamed(&sent.borrow()).last(), Some(&ClientMessage::Open { thread: ThreadId(3) }));
-        assert!(rows(&opened).iter().any(|row| row == "Find notes 1/2"), "{opened}");
+        assert!(rows(&opened).iter().any(|row| row.ends_with("Find notes 1/2")), "{opened}");
     }
 
     /// Ctrl+f finds what is typed in the conversation as it reads, in the user's messages and in a reply's prose,
@@ -7433,14 +7445,18 @@ mod tests {
         }
         settled(&app);
         let active = app.app().theme().warning;
-        // The row the match stepped to is marked on, and the count.
+        // The row the match stepped to is marked on, and the count, in the find line over the conversation's first
+        // rows, beside what of the conversation shows there.
         let stepped = || {
             let frame = settled(&app);
             let capture = app.render();
             let marked = (0..capture.height)
                 .find(|&row| (0..capture.width).any(|x| capture.cell(x, row).is_some_and(|cell| cell.bg == active)));
             let row = marked.map(|row| capture.row(row).split_whitespace().collect::<Vec<_>>().join(" "));
-            let count = rows(&frame).into_iter().find(|row| row.starts_with("Find "));
+            let count = rows(&frame).into_iter().find_map(|row| {
+                let words: Vec<&str> = row[row.find("Find ")?..].split_whitespace().take(3).collect();
+                Some(words.join(" "))
+            });
             (row, count)
         };
 

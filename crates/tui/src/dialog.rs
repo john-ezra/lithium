@@ -1,10 +1,15 @@
-//! What shows over the page as a dialog, as opencode's settings and pickers do: the screen behind it dimmed, and in
-//! front of it a panel that holds one view at a time, with the view's header, what it holds, and its keys.
+//! What shows over the page: a dialog, as opencode's settings and pickers show, or a popup, as its autocomplete sits
+//! on its prompt. Both are the same [`panel`], filled a step off the page.
 //!
-//! The panel is [`WIDTH`] columns where the terminal has them, a quarter of the way down where that leaves it
-//! [`LEAST`] rows, and as tall as what it holds, so that it grows downward as rows come rather than moving about. A
-//! view draws in the [`Room`] the layer gives it, which holds its header, its rows, and its keys: the panel's own
-//! space around them is the layer's.
+//! A dialog dims the screen behind it and holds one view at a time, with the view's header, what it holds, and its
+//! keys, which have the keyboard while it shows. Its panel is [`VIEW`] columns where the terminal has them, or
+//! [`QUESTION`] for one that asks the user something, a quarter of the way down where that leaves it [`LEAST`] rows,
+//! and as tall as what it holds, so that it grows downward as rows come rather than moving about. A view draws in the
+//! [`Room`] the layer gives it, which holds its header, its rows, and its keys: the panel's own space around them is
+//! the layer's.
+//!
+//! A popup dims nothing and has no keys of its own: it floats over the page against what it belongs to, which keeps
+//! the keyboard, as the menu of commands and files sits on the message box.
 
 use crate::click::{Click, Clicks};
 use crate::frame::Room;
@@ -13,8 +18,10 @@ use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::layout::Length;
 use opentui::prelude::*;
 
-/// The columns of the panel, where the terminal has them.
-const WIDTH: u16 = 80;
+/// The columns of a dialog's panel, where the terminal has them: one that holds a view, and one that asks a question,
+/// which is narrower, as T3 Code's dialog that confirms is narrower than its palette.
+pub const VIEW: u16 = 80;
+pub const QUESTION: u16 = 60;
 
 /// The columns the panel keeps from each edge of a terminal narrower than it and those.
 const MARGIN: u16 = 2;
@@ -33,16 +40,29 @@ const CLEAR: u16 = 1;
 /// terminal too short to give it them a quarter of the way down, the panel rises toward the top.
 const LEAST: u16 = 20;
 
-/// The layer over the whole screen that the dialogs show in, one at a time.
+/// What a dialog and a popup show in: a fill a step off the page, with a row clear above and below what it holds.
+fn panel(app: &App) -> View {
+    View::new(app).column().bg(app.theme().surface).padding_y(1)
+}
+
+/// A popup's [`panel`], hidden, which floats over the page, above what it covers, where whoever holds it places it
+/// by its edges.
+pub fn popup(app: &App) -> View {
+    panel(app).absolute().z_index(1).visible(false)
+}
+
+/// The layer over the whole screen that dialogs show in, one at a time, in a panel `width` columns wide where the
+/// terminal has them.
 pub struct Layer {
     pub view: View,
     panel: View,
     room: Room,
+    width: u16,
 }
 
 impl Layer {
-    pub fn new(app: &App, clicks: &Clicks) -> Self {
-        let panel = View::new(app).column().bg(app.theme().surface).padding_x(SIDES).padding_y(1);
+    pub fn new(app: &App, clicks: &Clicks, width: u16) -> Self {
+        let panel = panel(app).padding_x(SIDES);
         let view = View::new(app)
             .absolute()
             .position(Edge::Top, 0)
@@ -57,7 +77,7 @@ impl Layer {
         // What the dialog dims is no longer what the user works on, and a click there puts the dialog away, as escape
         // does.
         clicks.around(&view, &panel, Click::Key(KeyEvent::new(KeyCode::Escape, Modifiers::NONE)));
-        Self { view, panel, room: Room::default() }
+        Self { view, panel, room: Room::default(), width }
     }
 
     /// The room every dialog draws in.
@@ -72,7 +92,7 @@ impl Layer {
 
     /// Fits the panel to a terminal `width` columns by `height` rows, and gives the room to the dialogs.
     pub fn fit(&self, width: u16, height: u16) {
-        let panel = WIDTH.min(width.saturating_sub(2 * MARGIN));
+        let panel = self.width.min(width.saturating_sub(2 * MARGIN));
         let top = (height / 4).min(height.saturating_sub(LEAST + SPACING + CLEAR)).max(CLEAR);
         self.panel.width(panel);
         self.view.padding_edge(Edge::Top, top);

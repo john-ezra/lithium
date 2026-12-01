@@ -19,7 +19,7 @@ use crate::conversation::ARM_AFTER;
 use crate::fit::{columns, cut_end, cut_start, one_line};
 use crate::frame::Room;
 use crate::keys::key_named;
-use crate::keys_line::{Line, Named};
+use crate::keys_line::{self, Line, Named};
 use lithium_protocol::{Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalSize, ThreadId, ThreadState};
 use opentui::input::KeyEventKind;
 use opentui::native::WrapMode;
@@ -406,15 +406,26 @@ impl TerminalPage {
             true => asked.iter().map(|(part, key)| (part.clone(), Some(key))).collect(),
             false => plain.unwrap_or_else(|| named(false)),
         };
-        let status = said(&parts);
+        let said = said(&parts);
+        // Where each key the status names is in it, by bytes.
+        let (mut keys, mut at) = (Vec::new(), 0);
+        for (part, key) in &parts {
+            keys.extend(key.filter(|key| part.starts_with(key.as_str())).map(|key| at..at + key.len()));
+            at += part.len() + " · ".len();
+        }
         let (background, foreground) = match asking || closing {
             true => (self.theme.warning, crate::theme::painted(&self.theme).background),
             false => (self.theme.highlight_bg, self.theme.highlight_fg),
         };
         // The bar's margins, and a gap before the status.
-        let status = cut_end(app, &status, width.saturating_sub(2));
+        let status = cut_end(app, &said, width.saturating_sub(2));
         let pressed = parts.iter().map(|(part, key)| (part.as_str(), key.and_then(|key| key_named(key))));
         self.named.show(vec![Line::of(app, 0, pressed, columns(app, &status))]);
+        // Its keys are lit as every view's are, but on the warning's fill, where only one color reads.
+        let (quiet, lit) = match asking || closing {
+            true => (foreground, vec![Span::from(status.clone())]),
+            false => (self.theme.muted, keys_line::lit_in(&status, &said, &keys, foreground)),
+        };
         let room = width.saturating_sub(4 + columns(app, &status));
         let folder = one_line(app, folder);
         // The folder, cut from its start, beside the word that names the page, while a column of it and the ellipsis
@@ -426,7 +437,7 @@ impl TerminalPage {
         };
         self.bar.bg(background);
         self.title.fg(foreground).set_text(title);
-        self.status.fg(foreground).set_text(status);
+        self.status.fg(quiet).set_text(lit);
         let (said, color) = match &shown.stage {
             Stage::Opening(_) => ("Opening the terminal…".to_owned(), self.theme.muted),
             Stage::Failed(reason) => (format!("No terminal: {}", one_line(app, reason)), self.theme.error),
