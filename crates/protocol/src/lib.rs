@@ -207,7 +207,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 63;
+pub const PROTOCOL_VERSION: u32 = 64;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +315,13 @@ pub enum ClientMessage {
     /// stopped: the turn of each opens and ends at once with an [`ItemKind::Interruption`] saying so. A child still
     /// being made is never started. An interrupt stops only the turn, and a child stopped so still wakes its parent.
     Stop { thread: ThreadId },
+    /// Stops the subagent that runs as the task `task` of `thread`, which the thread's agent's provider runs, as T3
+    /// Code's Stop subagent does: the provider is asked to stop it, and its task ends as the provider then says it
+    /// ended, cancelled where it stopped, in a [`ThreadEvent::TaskEnded`]. Where it was not stopped, the daemon says
+    /// why with a [`DaemonMessage::NotStopped`]: the session that runs it is no longer live, its provider offers no
+    /// way to stop it, or the provider did not say it ended within two seconds. A task that has ended is left as it
+    /// is.
+    StopSubagent { thread: ThreadId, task: u32 },
     /// Releases every message held in `thread`, as T3 Code's Resume does, as [`ThreadEvent::Released`]: they are
     /// answered in order from then on.
     Resume { thread: ThreadId },
@@ -753,6 +760,12 @@ pub enum DaemonMessage {
     NotRewound {
         thread: ThreadId,
         message: ItemId,
+        reason: String,
+    },
+    /// Why the [`ClientMessage::StopSubagent`] of the task `task` of `thread` did not stop it, in words for the user.
+    NotStopped {
+        thread: ThreadId,
+        task: u32,
         reason: String,
     },
     /// Why there is no diff of `thread` for the [`ClientMessage::Diff`] numbered `request`, in words for the user:

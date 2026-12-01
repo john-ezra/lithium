@@ -1465,6 +1465,9 @@ impl Screen {
             DaemonMessage::NotRewound { thread, message, reason } => {
                 self.rewound(app, At::new(machine, *thread), *message, Some(reason));
             }
+            DaemonMessage::NotStopped { thread, task, reason } => {
+                self.not_stopped(app, At::new(machine, *thread), *task, reason)
+            }
             DaemonMessage::NotKept { thread, send_id, reason } => {
                 self.not_kept(app, At::new(machine, *thread), *send_id, reason);
             }
@@ -3277,6 +3280,17 @@ impl Screen {
         true
     }
 
+    /// Says why the subagent of the task `task` of the thread `id` was not stopped, `reason`, as the daemon says: in
+    /// the agents' view, if it shows that thread's, and else on the thread's page.
+    fn not_stopped(&mut self, app: &App, id: ThreadAt, task: u32, reason: &str) {
+        if self.over == Some(Over::Agents) && self.shown_id() == Some(id) {
+            self.agents.not_stopped(task, reason);
+            self.draw_over(app);
+        } else {
+            self.tell(id, &agents::not_stopped(reason));
+        }
+    }
+
     /// Takes it that the thread `id` was rewound to before `message`, as the daemon says, or not, for `refused`: the
     /// prompt of a rewind asked here goes back to the thread's box below what it holds, as T3 Code puts it back, or
     /// the page says why not.
@@ -3359,6 +3373,17 @@ impl Screen {
             Some(agents::Chosen::Open(thread)) => self.open(app, thread),
             Some(agents::Chosen::Stop(thread)) if self.up(thread.machine) => {
                 (self.send)(thread.machine, ClientMessage::Stop { thread: thread.id });
+                self.draw_over(app);
+            }
+            Some(agents::Chosen::StopSubagent(task)) => {
+                let sent = self.shown_id().is_some_and(|thread| {
+                    self.up(thread.machine)
+                        && (self.send)(thread.machine, ClientMessage::StopSubagent { thread: thread.id, task })
+                });
+                if !sent {
+                    self.agents.not_stopped(task, "The daemon cannot be reached.");
+                }
+                self.draw_over(app);
             }
             Some(agents::Chosen::Back) => self.reveal(app),
             _ => self.draw_over(app),
@@ -3482,7 +3507,7 @@ impl Screen {
             let summary = self.list.summary(At::new(self.on, from.thread))?;
             let (title, runs_on) = (summary.title.clone(), summary.agent.clone());
             let thread = Some(At::new(self.on, from.thread));
-            Some(Agent { thread, task: None, state: "parent", stops: false, title, runs_on })
+            Some(Agent { thread, task: None, state: "parent", stops: false, subagent: false, title, runs_on })
         });
         let tasks = thread.tasks.iter().rev().map(|task| {
             let at = self.child_of(task);
@@ -3498,8 +3523,8 @@ impl Screen {
             if let Some(machine) = &task.machine {
                 runs_on = format!("{runs_on} · on {machine}");
             }
-            let stops = runs && !task.is_native();
-            Agent { thread: at, task: Some(task.id), state, stops, title: task.title.clone(), runs_on }
+            let (stops, subagent) = (runs, task.is_native());
+            Agent { thread: at, task: Some(task.id), state, stops, subagent, title: task.title.clone(), runs_on }
         });
         Some((thread.title().into_owned(), parent.into_iter().chain(tasks).collect()))
     }
