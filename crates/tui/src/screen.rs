@@ -44,7 +44,7 @@ use crate::recall::{self, Direction};
 use crate::rewind::{self, Rewind};
 use crate::schedules::{self, Schedules};
 use crate::search::{self, Search};
-use crate::terminal::{TerminalPage, Typed};
+use crate::terminal::{BarKeys, TerminalPage, Typed};
 use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
@@ -989,6 +989,7 @@ fn page_first(command: Command) -> bool {
     matches!(
         command,
         Threads
+            | NewLocal
             | ThreadsColumn
             | DetailsColumn
             | Accounts
@@ -1565,13 +1566,27 @@ impl Screen {
     /// Acts on `key` in the view `over`, which shows in the page's place, and says whether it did, as each view does
     /// every key but the app's own, ctrl+c, and the terminal those its shell takes. The key of the command that shows a
     /// view is handed to it as such, for it to give the page back by, as it does by escape; in what has changed, the
-    /// keys of the list and the terminal show those in its place; and in the list, the keys that hide and show a
-    /// column do, whatever the list asks.
+    /// keys of the list and the terminal show those in its place; in the terminal, the key that closes it asks whether
+    /// to, and the question then has every key; and in the list, the keys that hide and show a column do, whatever the
+    /// list asks.
     fn over_key(&mut self, app: &App, over: Over, key: &KeyEvent) -> bool {
+        if over == Over::Terminal
+            && let Some(closes) = self.terminal.answer(key)
+        {
+            let thread = self.terminal.thread().filter(|_| closes);
+            // The daemon ends it, and tells every client of the thread once it has; the page goes at once, as T3
+            // Code's drawer does.
+            match thread.is_some_and(|thread| (self.send)(self.on, ClientMessage::CloseTerminal { thread })) {
+                true => self.reveal(app),
+                false => self.draw_terminal(app),
+            }
+            return true;
+        }
         let shown_by = shown_by(over);
         let others: &[Command] = match over {
             Over::Changes => &[Command::Threads, Command::Terminal],
             Over::List => &[Command::ThreadsColumn, Command::DetailsColumn],
+            Over::Terminal => &[Command::TerminalClose],
             _ => &[],
         };
         let commands: Vec<Command> = shown_by.into_iter().chain(others.iter().copied()).collect();
@@ -1670,11 +1685,13 @@ impl Screen {
             Command::Palette => !matches!(self.over, Some(Over::Terminal | Over::Search)),
             Command::Keys => !matches!(self.over, Some(Over::Terminal | Over::Keys)),
             Command::Threads | Command::AddProject | Command::Machines => !self.starting(),
+            Command::NewLocal => thread.is_some(),
             Command::NewWithoutProject => self.starts_alone().is_some(),
             Command::ThreadsColumn | Command::DetailsColumn | Command::Accounts => true,
             Command::Kept => !self.kept.is_empty(),
             Command::Changes => views && !self.alone(),
             Command::Terminal => views,
+            Command::TerminalClose => self.over == Some(Over::Terminal),
             Command::Rewind => self.rewinds(),
             Command::Agents => thread.is_some(),
             Command::Settings => {
@@ -1754,6 +1771,7 @@ impl Screen {
                 self.show_list(app);
                 self.run(app, command);
             }
+            Command::NewLocal => self.new_in_project(app),
             Command::NewWithoutProject => {
                 if let Some(machine) = self.starts_alone()
                     && (self.send)(machine, ClientMessage::NoProject)
@@ -1770,6 +1788,14 @@ impl Screen {
                 }
             }
             Command::Terminal => self.show_terminal(app),
+            // As T3 Code asks before it closes one. One that no longer runs has nothing to close but its page.
+            Command::TerminalClose if !self.terminal.may_run() => self.reveal(app),
+            Command::TerminalClose => {
+                if self.reachable() {
+                    self.terminal.ask_to_close(app);
+                    self.draw_terminal(app);
+                }
+            }
             Command::Rewind => self.cover(app, Over::Rewind),
             Command::Agents => self.cover(app, Over::Agents),
             Command::Settings => self.show_chooser(app),
@@ -2106,8 +2132,8 @@ impl Screen {
         let resumes = held && self.message.text().trim().is_empty() && self.attached.is_empty();
         let bindings = self.keys.borrow();
         let works = |command| self.works(app, command);
-        // Each with whether it gives way first where the row has no room for every key, so that quitting, the steps,
-        // and the Git actions stay named on a terminal of 80 columns.
+        // Each with whether it gives way first where the row has no room for every key, so that quitting and the new
+        // thread stay named on a terminal of 80 columns, and after them the steps and the Git actions.
         let named = |command: Command, word: &'static str| bindings.hint(command, word, works);
         let key = |command: Command| named(command, keys::entry_of(command).hint);
         let own = |key: &'static str, does: &'static str, yields: bool| {
@@ -2148,6 +2174,7 @@ impl Screen {
                 .then(|| key(Command::NewWithoutProject))
                 .flatten(),
             own("ctrl+c", "quit", false),
+            self.shown_id().is_some().then(|| key(Command::NewLocal)).flatten(),
             views.then(|| key(Command::Terminal)).flatten(),
             (steps && !editing).then(|| key(Command::Steps)).flatten(),
             git.then(|| key(Command::Git)).flatten(),
@@ -3392,7 +3419,7 @@ impl Screen {
             }
             Over::Terminal => {
                 self.terminal.view.visible(false);
-                if let Some(leave) = self.terminal.close().filter(|_| self.up(self.on)) {
+                if let Some(leave) = self.terminal.leave().filter(|_| self.up(self.on)) {
                     (self.send)(self.on, leave);
                 }
             }
@@ -3486,7 +3513,12 @@ impl Screen {
             let conversation = conversation.borrow();
             let thread = conversation.thread();
             let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
-            self.terminal.draw(app, &folder, thread.state(), self.disconnected.get(&self.on).map(down_word));
+            let (bindings, works) = (self.keys.borrow(), |command| self.works(app, command));
+            let keys = BarKeys {
+                back: bindings.key_of(Command::Terminal, works),
+                close: bindings.key_of(Command::TerminalClose, works),
+            };
+            self.terminal.draw(app, &folder, thread.state(), self.disconnected.get(&self.on).map(down_word), &keys);
         }
     }
 

@@ -2824,7 +2824,8 @@ mod tests {
             app.press(key);
         }
 
-        assert_eq!(keys(&frame), "ctrl+t threads · ctrl+c quit · ctrl+x steps · ctrl+v image · alt+k keys");
+        let offered = ["enter", "esc", "ctrl+y", "ctrl+n"].iter().any(|key| keys(&frame).contains(key));
+        assert!(!offered, "the keys offer what needs the daemon:\n{frame}");
         assert_eq!(panel(&frame).first(), Some(&format!("? {WRITE}")), "the request no longer shows:\n{frame}");
         assert!(!panel(&frame).iter().any(|row| row.contains("ctrl+")), "the panel offers the keys:\n{frame}");
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
