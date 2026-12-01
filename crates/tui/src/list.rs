@@ -2580,8 +2580,12 @@ mod tests {
         app.proxy().send(listed(thread.summary())).unwrap();
         let ended = settled(&app);
 
-        assert!(rows(&held).iter().any(|row| row.contains("› waiting Earlier question")), "{held}");
-        assert!(rows(&ended).iter().any(|row| row.contains("› done Earlier question")), "{ended}");
+        let says = |frame: &str, word: &str| {
+            let row = rows(frame).into_iter().find(|row| row.contains("Earlier question")).unwrap_or_default();
+            row.split_whitespace().any(|said| said == word)
+        };
+        assert!(says(&held, "waiting") && !says(&held, "done"), "{held}");
+        assert!(says(&ended, "done") && !says(&ended, "waiting"), "{ended}");
     }
 
     /// The list shows each project above its threads, newest first, each with where it stands, what it is about, and

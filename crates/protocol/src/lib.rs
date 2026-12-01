@@ -207,7 +207,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 66;
+pub const PROTOCOL_VERSION: u32 = 67;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2205,9 +2205,9 @@ pub struct Item {
 
 impl Item {
     /// The daemon's own tool the item calls, if it is a call of one, by the name its provider gives the call, as T3
-    /// Code tells one of its own: Claude's `mcp__lithium__<tool>`, Codex's `lithium/<tool>`, and Antigravity's `Run
-    /// mcp_lithium_<tool>`, or its `MCP Tool <tool>` through `call_mcp_tool`, whose input names the server and the
-    /// tool.
+    /// Code tells one of its own: Claude's `mcp__lithium__<tool>`, Codex's `lithium/<tool>`, or `lithium-direct/<tool>`
+    /// for one Codex is to call only directly, and Antigravity's `Run mcp_lithium_<tool>`, or its `MCP Tool <tool>`
+    /// through `call_mcp_tool`, whose input names the server and the tool.
     pub fn daemon_tool(&self) -> Option<&str> {
         if self.kind != ItemKind::ToolCall {
             return None;
@@ -2219,6 +2219,7 @@ impl Item {
         };
         let tool = (first.strip_prefix("mcp__lithium__"))
             .or_else(|| first.strip_prefix("lithium/"))
+            .or_else(|| first.strip_prefix("lithium-direct/"))
             .or_else(|| text.strip_prefix("Run mcp_lithium_"))
             .or_else(|| text.strip_prefix("MCP Tool ").filter(proxied));
         tool.filter(|tool| !tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
