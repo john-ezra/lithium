@@ -359,7 +359,8 @@ pub(crate) async fn result_text(store: &Store, result: &Attachment) -> String {
 }
 
 /// The text of the daemon's message telling a parent's agent what each of the ended tasks `tasks` came to: each whole,
-/// while [`WAKE_BUDGET`] allows, and past that a pointer to `task_status`.
+/// while [`WAKE_BUDGET`] allows, and past that a pointer to `task_status`. A subagent its provider ran is told of as
+/// T3 Code tells of one.
 pub(crate) fn wake_text(tasks: &[&Task]) -> String {
     let mut left = WAKE_BUDGET;
     let told: Vec<String> = tasks
@@ -370,9 +371,16 @@ pub(crate) fn wake_text(tasks: &[&Task]) -> String {
                 Some(machine) => format!("thread {} on {machine}", task.child.0),
                 None => format!("child thread {}", task.child.0),
             };
-            let label = format!("Delegated task {} ({}) in {place} [{status}]", task.id, task.title);
+            let label = match task.is_native() {
+                true => format!("Subagent {status}: {}", task.title),
+                false => format!("Delegated task {} ({}) in {place} [{status}]", task.id, task.title),
+            };
             if let Some(Attachment::Inline { text, .. }) = task.ended.as_ref().map(|ended| &ended.result) {
-                let whole = format!("{label}:\n{text}");
+                let whole = match task.is_native() {
+                    true if text.is_empty() => label.clone(),
+                    true => format!("{label}\n\nResult:\n{text}"),
+                    false => format!("{label}:\n{text}"),
+                };
                 if whole.len() <= left {
                     left -= whole.len();
                     return whole;

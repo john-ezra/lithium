@@ -264,7 +264,17 @@ impl Thread {
     /// Records that the task `task` ended as `status` says, with `result`, if it had not already, and, if no turn
     /// runs, has the agent told of it in a message of the daemon's, which is then answered.
     pub(crate) fn end_task(&self, task: u32, status: TaskStatus, result: Attachment) {
-        if self.record.end_task(task, status, result) {
+        self.ended(task, status, result, false);
+    }
+
+    /// Records that the task `task` of a subagent the agent's provider runs ended, its provider leaving its end unread,
+    /// so that the agent is told of it as of a delegated task's, as [`Self::end_task`] says.
+    pub(crate) fn end_unread(&self, task: u32, status: TaskStatus, result: Attachment) {
+        self.ended(task, status, result, true);
+    }
+
+    fn ended(&self, task: u32, status: TaskStatus, result: Attachment, unread: bool) {
+        if self.record.end_task(task, status, result, unread) {
             // Fails only once the runtime is shutting down, which ends the thread's task.
             let _ = self.waiting.send(());
         }
@@ -1318,8 +1328,9 @@ impl Record {
 
     /// Records that the task `task` ended now as `status` says, with `result`, unless it ended already, and says
     /// whether a wake was queued for it then, as one is when no turn runs. A subagent the agent's provider ran is
-    /// delivered as it ends, since the agent heard of its end from its provider.
-    fn end_task(&self, task: u32, status: TaskStatus, result: Attachment) -> bool {
+    /// delivered as it ends, since the agent heard of its end from its provider, unless its provider left its end
+    /// `unread`.
+    fn end_task(&self, task: u32, status: TaskStatus, result: Attachment, unread: bool) -> bool {
         let mut state = self.lock();
         let Some(native) = state.thread.task(task).filter(|task| task.ended.is_none()).map(Task::is_native) else {
             return false;
@@ -1328,7 +1339,7 @@ impl Record {
             &mut state,
             ThreadEvent::TaskEnded { task, status, result, at: Some(crate::projects::now()) },
         );
-        if native {
+        if native && !unread {
             Self::publish_locked(&mut state, ThreadEvent::TaskDelivered { task });
             return false;
         }

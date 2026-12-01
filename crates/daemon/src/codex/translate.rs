@@ -213,7 +213,7 @@ impl Translator {
 
     fn started(&mut self, item: ThreadItem, steps: &mut Vec<Step>) {
         match item {
-            ThreadItem::AgentMessage { id, text } | ThreadItem::Plan { id, text } => {
+            ThreadItem::AgentMessage { id, text, .. } | ThreadItem::Plan { id, text } => {
                 self.texts
                     .entry(id.clone())
                     .or_insert_with(|| Text::new(ItemKind::AssistantText))
@@ -247,7 +247,7 @@ impl Translator {
 
     fn completed(&mut self, item: ThreadItem, steps: &mut Vec<Step>) {
         let (id, whole) = match &item {
-            ThreadItem::AgentMessage { id, text } | ThreadItem::Plan { id, text } => (id, text.clone()),
+            ThreadItem::AgentMessage { id, text, .. } | ThreadItem::Plan { id, text } => (id, text.clone()),
             ThreadItem::Reasoning { id, summary, .. } => (id, summary.join(PARTS)),
             ThreadItem::ContextCompaction { id } => {
                 self.compacting.remove(id);

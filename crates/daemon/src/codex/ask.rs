@@ -147,8 +147,8 @@ pub fn unasked(request: &ServerRequest, mode: RuntimeMode) -> Option<Value> {
     }
 }
 
-/// What the user is asked of `request`, a request of the turn `translator` translates.
-pub fn question(translator: &Translator, request: &ServerRequest) -> Question {
+/// What the user is asked of `request`, a request of the turn `translator` translates, if one does.
+pub fn question(translator: Option<&Translator>, request: &ServerRequest) -> Question {
     match request {
         ServerRequest::Command(asked) => command(translator, asked),
         ServerRequest::FileChange(asked) => file_change(translator, asked),
@@ -159,8 +159,11 @@ pub fn question(translator: &Translator, request: &ServerRequest) -> Question {
 
 /// A request to run a command, titled by the call it is of, or else by the first line of the command, and shown with
 /// the whole command, where it runs, and the host it would reach.
-fn command(translator: &Translator, asked: &CommandApprovalParams) -> Question {
-    let text = match (translator.call(&asked.item_id), asked.command.as_deref().and_then(first_line)) {
+fn command(translator: Option<&Translator>, asked: &CommandApprovalParams) -> Question {
+    let text = match (
+        translator.and_then(|translator| translator.call(&asked.item_id)),
+        asked.command.as_deref().and_then(first_line),
+    ) {
         (Some((title, _)), _) => title.to_owned(),
         (None, Some(command)) => format!("Run {command}"),
         (None, None) => "Run a command".to_owned(),
@@ -175,8 +178,8 @@ fn command(translator: &Translator, asked: &CommandApprovalParams) -> Question {
 
 /// A request to edit files, titled by the call that makes the edit, and shown with the changes it makes and the folder
 /// it asks to write anything under for the rest of the session.
-fn file_change(translator: &Translator, asked: &FileChangeApprovalParams) -> Question {
-    let (text, mut detail) = match translator.call(&asked.item_id) {
+fn file_change(translator: Option<&Translator>, asked: &FileChangeApprovalParams) -> Question {
+    let (text, mut detail) = match translator.and_then(|translator| translator.call(&asked.item_id)) {
         Some((title, changes)) => (title.to_owned(), changes.to_vec()),
         None => ("Edit files".to_owned(), Vec::new()),
     };

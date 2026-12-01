@@ -359,7 +359,7 @@ impl Native {
             true => self.replied.clone(),
             false => result,
         };
-        self.told.end(status, result);
+        self.told.end(status, result, false);
     }
 }
 

@@ -2,13 +2,16 @@
 //! them: each is a task of the thread whose agent started it, as a delegated task is, whose child thread shows what
 //! the subagent does and takes no messages. The provider runs the subagent and tells its agent of it, and the agent
 //! tells the daemon, through [`Subagents`], which a turn hands it: the subagent's start, what it does, and how it
-//! ended. A subagent a subagent starts is another task of the same thread, whose session runs them both.
+//! ended. A subagent a subagent starts is, as its provider shows it, either another task of the same thread, whose
+//! session runs them both, as Claude's are, or a task of the child of the subagent that started it, as Codex's are.
 //!
 //! What an agent says of its subagents reaches the daemon in the order said, which [`run`] keeps: it records each
 //! task, makes its child, and hands the child what the subagent does, through a [`Relay`], the child's agent, which
 //! shows it as the child's turns. A task ends as the provider says, and its end is delivered then, since the agent
-//! heard it from its provider. A subagent its agent stops telling of before it ends, as when the provider's program
-//! stops, ends failed, and so does one a daemon that stops leaves running, as every turn left running does.
+//! heard it from its provider, unless the agent says its provider leaves it unread, when the daemon tells the agent of
+//! it as it tells of a delegated task's. A subagent its agent stops telling of before it ends, as when the
+//! provider's program stops, ends failed, and so does one a daemon that stops leaves running, as every turn left
+//! running does.
 //!
 //! The user may stop a subagent that runs, as T3 Code's Stop subagent does, where its provider offers a way to, with
 //! [`Started::stops`]: [`Natives::stop`] asks the provider, and the subagent is stopped once the provider says it
@@ -86,14 +89,13 @@ pub type Stops = mpsc::UnboundedSender<String>;
 /// What an agent says of a subagent, which [`Subagent::key`] names.
 pub(crate) enum Said {
     Started {
-        parent: ThreadId,
+        at: Place,
         key: u64,
-        after: Option<ItemId>,
         started: Started,
     },
     Resumed {
         key: u64,
-        after: Option<ItemId>,
+        at: Place,
         call: String,
         prompt: String,
     },
@@ -113,6 +115,7 @@ pub(crate) enum Said {
         key: u64,
         status: TaskStatus,
         result: String,
+        unread: bool,
     },
     /// The agent tells of the subagent no more.
     Gone {
@@ -125,6 +128,14 @@ pub(crate) enum Said {
         task: u32,
         said: oneshot::Sender<Result<(), String>>,
     },
+}
+
+/// Where a subagent's task shows: in a thread, after the item named, or in the child of the subagent the key names,
+/// after what that child shows by the time it is told of, which only [`run`] can know, as it relays what the child
+/// shows.
+pub(crate) enum Place {
+    Thread { id: ThreadId, after: Option<ItemId> },
+    Within(u64),
 }
 
 /// A subagent the agent's provider has started.
@@ -158,22 +169,42 @@ impl Subagents {
 
     /// Tells of a subagent that `started`, which shows after the thread's latest item as it stands now.
     pub fn start(&self, started: Started) -> Subagent {
-        let key = KEYS.fetch_add(1, Ordering::Relaxed);
-        let (parent, after) = (self.record.id(), self.record.latest_item());
-        self.record.natives().say(Said::Started { parent, key, after, started });
-        Subagent { key, record: self.record.clone() }
+        told(&self.record, None, started)
     }
+}
+
+/// Tells of a subagent that `started`, a task of the thread `record` keeps, or else of the child of the subagent
+/// `within` names, showing after what it shows now.
+fn told(record: &Arc<Record>, within: Option<u64>, started: Started) -> Subagent {
+    let subagent = Subagent { key: KEYS.fetch_add(1, Ordering::Relaxed), record: record.clone(), within };
+    subagent.say(Said::Started { at: subagent.place(), key: subagent.key, started });
+    subagent
 }
 
 /// A subagent the agent's provider runs, until the agent drops it, which says the agent tells of it no more.
 pub struct Subagent {
     key: u64,
     record: Arc<Record>,
+    /// The subagent in whose child this one's task shows, if a subagent started it and its provider shows it there.
+    within: Option<u64>,
 }
 
 impl Subagent {
     fn say(&self, said: Said) {
         self.record.natives().say(said);
+    }
+
+    /// Where the subagent's task shows, were it to start now.
+    fn place(&self) -> Place {
+        match self.within {
+            Some(within) => Place::Within(within),
+            None => Place::Thread { id: self.record.id(), after: self.record.latest_item() },
+        }
+    }
+
+    /// Tells of a subagent this one started, `started`, whose task shows in this one's child, after what it shows now.
+    pub fn start(&self, started: Started) -> Subagent {
+        told(&self.record, Some(self.key), started)
     }
 
     /// Shows `step` of what the subagent does in its child.
@@ -191,16 +222,16 @@ impl Subagent {
         self.say(Said::RanOn { key: self.key, model });
     }
 
-    /// The subagent ended as `status` says, coming to `result`, which its child shows, a failure's as why.
-    pub fn end(&self, status: TaskStatus, result: String) {
-        self.say(Said::Ended { key: self.key, status, result });
+    /// The subagent ended as `status` says, coming to `result`, which its child shows, a failure's as why. Where its
+    /// provider leaves its end `unread` by the agent, the agent is told of it as of a delegated task's.
+    pub fn end(&self, status: TaskStatus, result: String, unread: bool) {
+        self.say(Said::Ended { key: self.key, status, result, unread });
     }
 
     /// The subagent, which ended, runs again, by the call `call`, asked to do `prompt`, which its child shows as a
-    /// message of its own, as a new task of the thread's that shows after its latest item.
+    /// message of its own, as a new task where its first showed, after what shows there now.
     pub fn resume(&self, call: String, prompt: String) {
-        let after = self.record.latest_item();
-        self.say(Said::Resumed { key: self.key, after, call, prompt });
+        self.say(Said::Resumed { key: self.key, at: self.place(), call, prompt });
     }
 }
 
@@ -229,6 +260,8 @@ enum Relayed {
     Selected(Selection),
     /// The subagent's run ended as the status says, coming to the result given, which says why where it failed.
     End(TaskStatus, String),
+    /// Asks for the child's latest item once every step before this one shows.
+    Mark(oneshot::Sender<Option<ItemId>>),
 }
 
 /// What a subagent's child says where the subagent was stopped, by its agent or by whoever else could.
@@ -268,6 +301,10 @@ impl Agent for Relay {
                         continue;
                     }
                     Some(Relayed::End(status, result)) => return ended(turn, status, result),
+                    Some(Relayed::Mark(latest)) => {
+                        let _ = latest.send(turn.subagents().record.latest_item());
+                        continue;
+                    }
                     None => {
                         self.relayed = None;
                         return Err(TurnFailed(GONE.to_owned()));
@@ -331,6 +368,9 @@ struct Running {
     task: u32,
     child: Arc<Thread>,
     relaying: mpsc::UnboundedSender<Relayed>,
+    /// Whether the child's relay shows what the subagent does now, or is to once its child takes up the message it
+    /// was sent: from the subagent's start, or its resumption, until its end.
+    showing: bool,
     /// The provider's own name for it.
     native: String,
     stops: Option<Stops>,
@@ -339,10 +379,34 @@ struct Running {
 }
 
 impl Running {
+    /// The child's latest item, once what has been relayed to it shows.
+    async fn latest(&self) -> Option<ItemId> {
+        if self.showing {
+            let (mark, marked) = oneshot::channel();
+            if self.relaying.send(Relayed::Mark(mark)).is_ok()
+                && let Ok(latest) = marked.await
+            {
+                return latest;
+            }
+        }
+        self.child.latest_item()
+    }
+
     /// Tells each stop that waits for the subagent's end that it has ended.
     fn stopped(&mut self) {
         for said in self.stopping.drain(..) {
             let _ = said.send(Ok(()));
+        }
+    }
+}
+
+/// The thread a subagent's task shows in, by `at`, and the item it shows after.
+async fn placed(daemon: &Daemon, running: &HashMap<u64, Running>, at: Place) -> Option<(Arc<Thread>, Option<ItemId>)> {
+    match at {
+        Place::Thread { id, after } => Some((daemon.thread(id)?, after)),
+        Place::Within(key) => {
+            let within = running.get(&key)?;
+            Some((within.child.clone(), within.latest().await))
         }
     }
 }
@@ -352,15 +416,19 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
     let mut running: HashMap<u64, Running> = HashMap::new();
     while let Some(said) = heard.recv().await {
         match said {
-            Said::Started { parent, key, after, started } => {
-                let Some(parent) = daemon.thread(parent) else { continue };
+            Said::Started { at, key, started } => {
+                let Some((parent, after)) = placed(&daemon, &running, at).await else { continue };
                 if let Some(started) = start(&daemon, parent, after, started).await {
                     running.insert(key, started);
                 }
             }
-            Said::Resumed { key, after, call, prompt } => {
+            Said::Resumed { key, at, call, prompt } => {
+                if !running.contains_key(&key) {
+                    continue;
+                }
+                let after = placed(&daemon, &running, at).await.and_then(|(_, after)| after);
                 if let Some(running) = running.get_mut(&key) {
-                    resume(running, after, call, prompt);
+                    running.showing |= resume(running, after, call, prompt);
                 }
             }
             Said::Progressed { key, progress } => {
@@ -378,12 +446,16 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
                     let _ = running.relaying.send(Relayed::Step(step));
                 }
             }
-            Said::Ended { key, status, result } => {
+            Said::Ended { key, status, result, unread } => {
                 if let Some(subagent) = running.get_mut(&key) {
-                    let Running { parent, task, relaying, .. } = subagent;
+                    let Running { parent, task, relaying, showing, .. } = subagent;
                     let kept = delegation::kept(daemon.store(), parent.id(), result.clone()).await;
-                    parent.end_task(*task, status, kept);
+                    match unread {
+                        true => parent.end_unread(*task, status, kept),
+                        false => parent.end_task(*task, status, kept),
+                    }
                     let _ = relaying.send(Relayed::End(status, result));
+                    *showing = false;
                     subagent.stopped();
                 }
             }
@@ -466,7 +538,10 @@ async fn start(daemon: &Daemon, parent: Arc<Thread>, after: Option<ItemId>, star
     let (relaying, relayed) = mpsc::unbounded_channel();
     let relay = Relay { relayed: Some(relayed) };
     match daemon.start_subagent(&parent, &task, prompt, relay).await {
-        Ok(child) => Some(Running { parent, task: task.id, child, relaying, native, stops, stopping: Vec::new() }),
+        Ok(child) => {
+            let stopping = Vec::new();
+            Some(Running { parent, task: task.id, child, relaying, showing: true, native, stops, stopping })
+        }
         Err(why) => {
             eprintln!("lithiumd: the child thread of a subagent of thread {} was not started", parent.id().0);
             let why = format!("The subagent's child thread could not be started: {why}");
@@ -493,10 +568,10 @@ fn ran_on(daemon: &Daemon, parent: &Thread, task: u32, relaying: &mpsc::Unbounde
 }
 
 /// Runs the subagent `running` follows again, as a new task of its parent's by the call `call`, showing after the item
-/// `after`, whose child, the same, is given `prompt` as a message of its own.
-fn resume(running: &mut Running, after: Option<ItemId>, call: String, prompt: String) {
+/// `after`, whose child, the same, is given `prompt` as a message of its own; returns whether it was given it.
+fn resume(running: &mut Running, after: Option<ItemId>, call: String, prompt: String) -> bool {
     let Running { parent, task, child, .. } = running;
-    let Some(ended) = parent.task(*task).filter(|task| task.ended.is_some()) else { return };
+    let Some(ended) = parent.task(*task).filter(|task| task.ended.is_some()) else { return false };
     let begun = parent.start_task(Some(&call), |id, _| Task {
         id,
         request: Some(call.clone()),
@@ -508,16 +583,18 @@ fn resume(running: &mut Running, after: Option<ItemId>, call: String, prompt: St
     });
     let resumed = match begun {
         Ok(Begun::New(resumed)) => resumed,
-        Ok(Begun::Again(_)) => return,
+        Ok(Begun::Again(_)) => return false,
         Err(why) => {
             eprintln!("lithiumd: a subagent of thread {} was not kept as it ran again: {why}", parent.id().0);
-            return;
+            return false;
         }
     };
-    let Ok(send_id) = SendId::new() else { return };
+    *task = resumed.id;
+    let Ok(send_id) = SendId::new() else { return false };
     let sent = Sent { text: prompt, send_id, selection: None, steer: None, attachments: Vec::new(), unattended: true };
     if let Err(why) = child.send(sent) {
         eprintln!("lithiumd: a subagent's child thread {} was not given its message: {why}", child.id().0);
+        return false;
     }
-    *task = resumed.id;
+    true
 }
