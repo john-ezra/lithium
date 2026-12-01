@@ -663,7 +663,8 @@ fn give(child: &Thread, prompt: String) -> bool {
 /// Code ends one: no provider's program outlives the daemon, so none will say it ended. Each is cancelled, and the
 /// agent is told so in one message of the daemon's, with the subagent's own name for its provider, by which it may
 /// run it again, as T3 Code tells it in the message that continues its thread; but for those of a subagent's child,
-/// whose agent shows what its provider ran and is told nothing.
+/// whose agent shows what its provider ran and is told nothing. A thread the user settled is told with the user's next
+/// message, as T3 Code continues no settled thread.
 pub(crate) fn cut_short(parent: &Thread) {
     let cut: Vec<_> = (parent.unended_tasks().into_iter())
         .filter_map(|task| {
@@ -676,5 +677,5 @@ pub(crate) fn cut_short(parent: &Thread) {
         })
         .collect();
     let told = !parent.delegated_from().is_some_and(|from| from.native);
-    parent.end_tasks(cut, told);
+    parent.cut_tasks(cut, told);
 }

@@ -164,7 +164,7 @@ impl Thread {
             turn.finish(Ending::Failed(TurnFailed(HANDED_BEFORE_STOPPING.to_owned())));
         }
         // Tasks that ended as the daemon stopped, before the agent was told of them; the answering below finds it.
-        record.wake();
+        record.wake_unless_settled();
         let ((waiting, waits), (rewinds, rewound)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
         let ended = agent.ended(id);
         let answering = Answering { record: record.clone(), store, account, checkpoints };
@@ -277,19 +277,31 @@ impl Thread {
     /// Records that the task `task` ended as `status` says, with `result`, if it had not already, and, if no turn
     /// runs, has the agent told of it in a message of the daemon's, which is then answered.
     pub(crate) fn end_task(&self, task: u32, status: TaskStatus, result: Attachment) {
-        self.end_tasks(vec![(task, status, result)], false);
+        if self.record.end_tasks(vec![(task, status, result)], false) {
+            self.woken(self.record.wake());
+        }
     }
 
     /// Records that the task `task` of a subagent the agent's provider runs ended, its provider leaving its end unread,
     /// so that the agent is told of it as of a delegated task's, as [`Self::end_task`] says.
     pub(crate) fn end_unread(&self, task: u32, status: TaskStatus, result: Attachment) {
-        self.end_tasks(vec![(task, status, result)], true);
+        if self.record.end_tasks(vec![(task, status, result)], true) {
+            self.woken(self.record.wake());
+        }
     }
 
-    /// Records that each task `ended` names ended as it says, as [`Self::end_task`] says of one, or with `unread`, as
-    /// [`Self::end_unread`] does, telling the agent of them together.
-    pub(crate) fn end_tasks(&self, ended: Vec<(u32, TaskStatus, Attachment)>, unread: bool) {
+    /// Records that each task `ended` names was cut short as the daemon came back, as [`Self::end_task`] says of one,
+    /// or with `unread`, as [`Self::end_unread`] does, telling the agent of them together, unless the user settled the
+    /// thread, as [`Record::wake_unless_settled`] says.
+    pub(crate) fn cut_tasks(&self, ended: Vec<(u32, TaskStatus, Attachment)>, unread: bool) {
         if self.record.end_tasks(ended, unread) {
+            self.woken(self.record.wake_unless_settled());
+        }
+    }
+
+    /// Has the answering find the wake just queued, if `woken`.
+    fn woken(&self, woken: bool) {
+        if woken {
             // Fails only once the runtime is shutting down, which ends the thread's task.
             let _ = self.waiting.send(());
         }
@@ -1327,9 +1339,8 @@ impl Record {
     }
 
     /// Records that each task `ended` names ended as it says, with its result, unless it ended already, and says
-    /// whether a wake was queued for them then, as one is when no turn runs. A subagent the agent's provider ran is
-    /// delivered as it ends, since the agent heard of its end from its provider, unless its provider left its end
-    /// `unread`.
+    /// whether any is left for a wake to tell the agent of. A subagent the agent's provider ran is delivered as it
+    /// ends, since the agent heard of its end from its provider, unless its provider left its end `unread`.
     fn end_tasks(&self, ended: Vec<(u32, TaskStatus, Attachment)>, unread: bool) -> bool {
         let mut state = self.lock();
         let mut told = false;
@@ -1343,7 +1354,7 @@ impl Record {
                 false => told = true,
             }
         }
-        told && state.turn.is_none() && Self::wake_locked(&mut state)
+        told
     }
 
     /// Each task of the subagent the agent's provider names `native`, one for each time it ran, in order.
@@ -1381,6 +1392,14 @@ impl Record {
     pub(crate) fn wake(&self) -> bool {
         let mut state = self.lock();
         state.turn.is_none() && Self::wake_locked(&mut state)
+    }
+
+    /// Queues a wake as [`Self::wake`] does, unless the user settled the thread, as a daemon that comes back takes up
+    /// no thread the user settled, after T3 Code; its agent is told with the next message instead, as [`Self::wait`]
+    /// says.
+    pub(crate) fn wake_unless_settled(&self) -> bool {
+        let mut state = self.lock();
+        state.turn.is_none() && state.thread.place.settled.is_none() && Self::wake_locked(&mut state)
     }
 
     /// Queues the daemon's message telling the agent what each task that ended and was not delivered came to, which
@@ -1640,6 +1659,11 @@ impl Record {
         }
         if state.thread.place.archived.is_some() {
             return Err("this thread is archived, and takes no message until it is unarchived".to_owned());
+        }
+        // The agent hears first of tasks it was not told of, as it is not of a settled thread's once the daemon comes
+        // back, as T3 Code puts its note of them ahead of the user's words.
+        if state.turn.is_none() {
+            Self::wake_locked(&mut state);
         }
         // Only a choice the agent takes is kept.
         let selection = selection.filter(|_| state.thread.selection.is_some());
