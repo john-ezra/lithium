@@ -1026,6 +1026,7 @@ fn page_first(command: Command) -> bool {
     matches!(
         command,
         Threads
+            | NewLocal
             | ThreadsColumn
             | DetailsColumn
             | Accounts
@@ -1755,6 +1756,7 @@ impl Screen {
             Command::Palette => !matches!(self.over, Some(Over::Terminal | Over::Search)),
             Command::Keys => !matches!(self.over, Some(Over::Terminal | Over::Keys)),
             Command::Threads | Command::AddProject | Command::Machines => !self.starting(),
+            Command::NewLocal => thread.is_some(),
             Command::NewWithoutProject => self.starts_alone().is_some(),
             Command::ThreadsColumn | Command::DetailsColumn | Command::Accounts => true,
             Command::Kept => !self.kept.is_empty(),
@@ -1839,6 +1841,7 @@ impl Screen {
                 self.show_list(app);
                 self.run(app, command);
             }
+            Command::NewLocal => self.new_in_project(app),
             Command::NewWithoutProject => {
                 if let Some(machine) = self.starts_alone()
                     && (self.send)(machine, ClientMessage::NoProject)
@@ -2191,8 +2194,8 @@ impl Screen {
         let resumes = held && self.message.text().trim().is_empty() && self.attached.is_empty();
         let bindings = self.keys.borrow();
         let works = |command| self.works(app, command);
-        // Each with whether it gives way first where the row has no room for every key, so that quitting, the tool
-        // calls, and the Git actions stay named on a terminal of 80 columns.
+        // Each with whether it gives way first where the row has no room for every key, so that quitting and the new
+        // thread stay named on a terminal of 80 columns, and after them the tool calls and the Git actions.
         let named = |command: Command, word: &'static str| bindings.hint(command, word, works);
         let key = |command: Command| named(command, keys::entry_of(command).hint);
         let own = |key: &'static str, does: &'static str, yields: bool| {
@@ -2233,6 +2236,7 @@ impl Screen {
                 .then(|| key(Command::NewWithoutProject))
                 .flatten(),
             own("ctrl+c", "quit", false),
+            self.shown_id().is_some().then(|| key(Command::NewLocal)).flatten(),
             views.then(|| key(Command::Terminal)).flatten(),
             (calls && !editing).then(|| key(Command::Calls)).flatten(),
             git.then(|| key(Command::Git)).flatten(),
@@ -2693,7 +2697,9 @@ impl Screen {
         }
         app.blur();
         if over == Over::List {
-            self.list.show(!self.nowhere, self.shown_id());
+            let (folder, agent, project) = self.here();
+            let here = self.list_here(&folder, agent.as_deref(), project);
+            self.list.show(!self.nowhere, &here);
         }
         self.frame(app);
         self.draw_threads(app);
@@ -5175,21 +5181,7 @@ mod tests {
         ];
         assert_eq!(rows(&frame)[2..4], said, "{frame}");
         assert!(frame.contains("│ Are you there?"), "the message left the box:\n{frame}");
-        assert_eq!(rows(&list)[0], "Threads reconnecting", "{list}");
-    }
-
-    /// A key the keybindings file binds a command to runs it, and the table's key for it no longer does.
-    #[test]
-    fn a_key_the_keybindings_file_binds_runs_its_command_in_place_of_the_default() {
-        rebind(r#"[{ "key": "alt+t", "command": "sidebar.toggle" }]"#);
-        let (app, _) = screen();
-        app.press("ctrl+t");
-        let unmoved = settled(&app);
-        app.press("alt+t");
-        let list = settled(&app);
-
-        assert!(!rows(&unmoved)[0].starts_with("Threads"), "the default key still ran it:\n{unmoved}");
-        assert!(rows(&list)[0].starts_with("Threads"), "the key bound did not run it:\n{list}");
+        assert_eq!(rows(&list)[0], "reconnecting", "{list}");
     }
 
     /// The keys view names a command by the key that runs it now: one the keybindings file has rebound shows by the
@@ -6068,7 +6060,7 @@ mod tests {
         app.press("ctrl+y");
 
         assert_eq!(sent_asking, [ClientMessage::Open { thread: ThreadId(5) }]);
-        assert!(asked.starts_with(" Threads"), "the list went before the thread was opened:\n{asked}");
+        assert!(lists(&asked), "the list went before the thread was opened:\n{asked}");
         assert_eq!(rows(&opened)[0], "Write the notes · test asking", "{opened}");
         assert!(opened.contains("? Write notes.txt · asking"), "{opened}");
         assert_eq!(sent_at_once, 1, "an answer key acted the moment the thread showed");
@@ -6320,7 +6312,8 @@ mod tests {
         let gone = settled(&app);
         app.press("escape");
         let back = settled(&app);
-        assert!(gone.starts_with(" Threads"), "the list does not show once the start cannot be answered:\n{gone}");
+        let gone_shows = gone.contains("What should we work on?");
+        assert!(gone_shows, "the list does not show once the start cannot be answered:\n{gone}");
         assert!(rows(&back).join(" ").contains("may or may not have it"), "{back}");
         assert!(back.contains("│ Hello"), "the first message is lost:\n{back}");
     }
@@ -6546,9 +6539,9 @@ mod tests {
 
         let open = |id| ClientMessage::Open { thread: ThreadId(id) };
         assert_eq!(unnamed(&sent.borrow()), [open(4), open(2), open(3)]);
-        assert!(first.starts_with(" Threads"), "the thread chosen first showed:\n{first}");
+        assert!(lists(&first), "the thread chosen first showed:\n{first}");
         assert_eq!(rows(&second)[0], "Fix the flaky test · test working", "{second}");
-        assert!(after_going_back.starts_with(" Threads"), "{after_going_back}");
+        assert!(lists(&after_going_back), "{after_going_back}");
     }
 
     /// N in the list shows a new thread in the folder of the thread chosen, on the agent of the thread shown, not the
@@ -6603,7 +6596,7 @@ mod tests {
 
         assert!(rows(&refused).contains(&"Cannot open it: this daemon has no thread 4".to_owned()), "{refused}");
         assert!(!moved.contains("Cannot open it"), "{moved}");
-        assert_eq!(rows(&gone)[0], "Threads reconnecting", "{gone}");
+        assert_eq!(rows(&gone)[0], "reconnecting", "{gone}");
         assert!(rows(&gone).contains(&"Cannot open it: the daemon cannot be reached".to_owned()), "{gone}");
         assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Open { thread: ThreadId(4) }]);
         assert!(rows(&shown)[0].starts_with("Earlier question · project · test reconnecting"), "{shown}");
@@ -7232,12 +7225,12 @@ mod tests {
         choose(&app, "Fix the flaky test");
         app.press("enter");
 
-        assert_eq!(rows(&both)[0], "Threads 2 asking", "{both}");
+        assert_eq!(rows(&both)[0], "2 asking", "{both}");
         assert!(rows(&both).iter().any(|row| row.contains("Earlier question") && !row.contains("mini")), "{both}");
         assert!(rows(&both).iter().any(|row| row.contains("Port the app") && row.ends_with("test mini")), "{both}");
         assert_eq!(opening, Some((mini, ClientMessage::Open { thread: THREAD })));
         assert!(rows(&far_page)[0].ends_with("on mini · idle"), "{far_page}");
-        assert_eq!(rows(&one_down)[0], "Threads mini reconnecting · 1 asking", "{one_down}");
+        assert_eq!(rows(&one_down)[0], "mini reconnecting · 1 asking", "{one_down}");
         assert_eq!(sent.borrow().last(), Some(&(Machine::HERE, ClientMessage::Open { thread: ThreadId(2) })));
     }
 

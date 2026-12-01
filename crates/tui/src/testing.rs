@@ -521,6 +521,11 @@ pub(crate) fn listed(thread: ThreadSummary) -> DaemonMessage {
     DaemonMessage::Listed { thread }
 }
 
+/// Whether `frame` shows the list with the keyboard, as the mark of its row chosen, at the list's left edge, says.
+pub(crate) fn lists(frame: &str) -> bool {
+    frame.lines().any(|line| line.starts_with(" › ") || line.starts_with("▎› "))
+}
+
 /// The frame's rows that show anything, each without the spaces at its ends and with each run of spaces inside
 /// it as one.
 pub(crate) fn rows(frame: &str) -> Vec<String> {
