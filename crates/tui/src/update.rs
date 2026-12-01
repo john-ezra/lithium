@@ -1,8 +1,8 @@
-//! `lithium update`: upgrades Lithium through the mise that installed it, as `mise upgrade` does, and then restarts
-//! the daemon's service, as `lithiumd service restart` does, where the upgrade installed a newer version and none of
-//! the daemon's threads is at work, since a restart ends every running turn. A daemon it leaves running an older
-//! version, as where a thread was at work, it notes in the state directory's [`RESTART_PENDING`], as T3 Code's update
-//! notes a restart it put off, so that a later update restarts it though nothing newer is installed then.
+//! `lithium update`: upgrades Lithium through the mise that installed it, as `mise upgrade` does, and then, as T3
+//! Code's `t3 update` does, restarts the daemon's service, as `lithiumd service restart` does, with the user's consent:
+//! given with `--yes`, or asked at a terminal, since a restart ends every turn under way and every process in the
+//! threads' terminals. A restart it does not make it notes in the state directory's [`RESTART_PENDING`], as T3 Code's
+//! update notes its own, so that a later update asks again though nothing newer is installed then.
 
 use crate::drafts::write_whole;
 use crate::fit::printable_line;
@@ -12,18 +12,18 @@ use lithium_protocol::{Home, RESTART_PENDING, started_as};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub const SYNOPSIS: &str = "       lithium update";
+pub const SYNOPSIS: &str = "       lithium update [--yes]";
 
 pub const ABOUT: &str = "\
 lithium update upgrades Lithium through mise, which installed it, looking afresh for a newer release, and says which
 version it is now. Where that installed a newer version, or an update before it left the daemon running an older one,
-it restarts the daemon's service, as lithiumd service restart does, so that the daemon runs the newest, unless a
-thread of the daemon's is at work, whose turn a restart would end: it then names them, and lithium update, once they
-are done, restarts it.";
+it names the daemon's threads at work, says that a restart ends their turns and every process in the threads'
+terminals, and asks whether to restart the daemon's service, as lithiumd service restart does, so that the daemon runs
+the newest. With --yes it restarts without asking, as a script, which has no terminal to ask at, needs it to.";
 
 /// What `lithium update` runs, and the program it updates.
 pub struct Update {
@@ -36,6 +36,18 @@ pub struct Update {
     pub daemon: PathBuf,
     /// Lithium's state directory, where it notes that the daemon runs an older version than is installed.
     pub state: PathBuf,
+    /// How it has the user's consent to restart the daemon.
+    pub consent: Consent,
+}
+
+/// How `lithium update` has the user's consent to restart the daemon.
+pub enum Consent {
+    /// Given beforehand, with `--yes`.
+    Given,
+    /// Asked: the function is handed the question, and says whether the user answered yes.
+    Asked(Box<dyn Fn(&str) -> bool>),
+    /// Not to be had, as where there is no terminal to ask at.
+    Withheld,
 }
 
 /// One version of a tool that mise lists as installed.
@@ -45,28 +57,38 @@ struct Installed {
     install_path: PathBuf,
 }
 
-/// Reads the arguments after `update`, which are none.
-pub fn command(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
-    match args.next() {
-        None => Ok(()),
-        Some(arg) => Err(format!("lithium update takes no arguments, and was given {}", arg.to_string_lossy())),
+/// Reads the arguments after `update`, and says whether they give consent to restart the daemon.
+pub fn command(args: impl Iterator<Item = OsString>) -> Result<bool, String> {
+    let mut yes = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("--yes") => yes = true,
+            _ => return Err(format!("lithium update takes --yes alone, and was given {}", arg.to_string_lossy())),
+        }
     }
+    Ok(yes)
 }
 
 impl Update {
-    /// This program's, with the `mise` on `PATH`, and this user's state directory.
-    pub fn of_this_program() -> Result<Self, String> {
+    /// This program's, with the `mise` on `PATH`, this user's state directory, and consent given where `yes`, else
+    /// asked where stdin and stdout are a terminal, and else withheld.
+    pub fn of_this_program(yes: bool) -> Result<Self, String> {
         let unnamed = |error: io::Error| format!("cannot find this program: {error}");
         let program = std::env::current_exe().and_then(|program| program.canonicalize()).map_err(unnamed)?;
         let daemon = started_as().map_err(unnamed)?.with_file_name("lithiumd");
         let home = Home::of_this_user().map_err(|error| format!("cannot find Lithium's home: {error}"))?;
-        Ok(Self { mise: PathBuf::from("mise"), program, daemon, state: home.userdata() })
+        let consent = match yes {
+            true => Consent::Given,
+            false if io::stdin().is_terminal() && io::stdout().is_terminal() => Consent::Asked(Box::new(ask)),
+            false => Consent::Withheld,
+        };
+        Ok(Self { mise: PathBuf::from("mise"), program, daemon, state: home.userdata(), consent })
     }
 
-    /// Upgrades the tool that holds this program, and restarts the daemon listening at `socket` where that installed a
-    /// newer version, or the daemon was left running an older one, and none of its threads is at work. Returns what it
-    /// says of that, or why it changed nothing, or, where mise failed, why the upgrade did not happen.
-    pub async fn run(&self, socket: &Path) -> Result<String, String> {
+    /// Upgrades the tool that holds this program, saying what came of it as it goes, and where that installed a newer
+    /// version, or the daemon was left running an older one, restarts the daemon listening at `socket` with the
+    /// user's consent. Fails, saying why, where it changed nothing or mise did not upgrade.
+    pub async fn run(&self, socket: &Path) -> Result<(), String> {
         let (tool, before) = self.tool().map_err(|why| {
             format!(
                 "this Lithium, {}, was not installed through mise ({why}), so it is updated however it was installed",
@@ -83,15 +105,16 @@ impl Update {
         }
         let after = self.installed()?.remove(&tool).and_then(|versions| newest(&versions).map(str::to_owned));
         let after = after.ok_or_else(|| format!("mise no longer lists {tool} as installed: nothing was restarted"))?;
-        let said = if after == before {
-            if !self.state.join(RESTART_PENDING).exists() {
-                return Ok(format!("Lithium is already the newest, {after}."));
-            }
-            format!("Lithium is already the newest, {after}, which the daemon does not run yet.")
+        if after != before {
+            println!("Lithium is now {after}, from {before}.");
+        } else if self.state.join(RESTART_PENDING).exists() {
+            println!("Lithium is already the newest, {after}, which the daemon does not run yet.");
         } else {
-            format!("Lithium is now {after}, from {before}.")
-        };
-        Ok(format!("{said}\n{}", self.restarted(socket, &after).await))
+            println!("Lithium is already the newest, {after}.");
+            return Ok(());
+        }
+        self.restart(socket, &after).await;
+        Ok(())
     }
 
     /// The tool mise lists that holds this program, and its newest installed version.
@@ -126,16 +149,58 @@ impl Update {
         serde_json::from_slice(&listed.stdout).map_err(|error| format!("mise's list of what it installed is {error}"))
     }
 
-    /// Restarts the daemon listening at `socket` where none of its threads is at work, so that it runs `version`, and
-    /// says what came of it, noting where it leaves the daemon running an older version.
-    async fn restarted(&self, socket: &Path, version: &str) -> String {
-        match self.restart(socket, version).await {
-            Left::Newest(said) => said,
-            Left::Older(said) => match self.note_restart_pending(version) {
-                Ok(()) => said,
-                Err(error) => format!("{said} Cannot note that a restart is due, for lithium update to make: {error}."),
+    /// Restarts the daemon listening at `socket`, so that it runs `version`, where the user consents, having said
+    /// what a restart ends, and notes where it leaves the daemon running an older version.
+    async fn restart(&self, socket: &Path, version: &str) {
+        match Link::connect(socket).await {
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+                println!("No daemon is running; it runs {version} when it next starts.");
+                return;
+            }
+            Err(error) => println!("{}", unnamed(&error)),
+            Ok(mut link) => match link.list().await {
+                Ok((_, threads)) => println!("{}", at_work(&threads)),
+                Err(error) => println!("{}", unnamed(&error)),
             },
         }
+        println!("Restarting the daemon ends every turn under way and every process in its threads' terminals.");
+        let question = format!("Restart the daemon now, so that it runs {version}?");
+        let restarted = match &self.consent {
+            Consent::Given => self.restarted(version),
+            Consent::Asked(ask) if ask(&question) => self.restarted(version),
+            Consent::Asked(_) => {
+                println!("The daemon was not restarted: the next lithium update asks again.");
+                false
+            }
+            Consent::Withheld => {
+                println!(
+                    "Not a terminal, so the daemon keeps running the version it started with: lithium update --yes \
+                     restarts it now, as lithiumd service restart does."
+                );
+                false
+            }
+        };
+        if !restarted && let Err(error) = self.note_restart_pending(version) {
+            println!("Cannot note that a restart is due, for lithium update to ask again: {error}.");
+        }
+    }
+
+    /// Runs `lithiumd service restart`, so that the daemon runs `version`, says what came of it, and says whether it
+    /// did.
+    fn restarted(&self, version: &str) -> bool {
+        let still = "The daemon runs the version it started with until it is restarted.";
+        match Command::new(&self.daemon).args(["service", "restart"]).stdin(Stdio::null()).output() {
+            Ok(done) if done.status.success() => {
+                println!("The daemon was restarted, and runs {version}.");
+                return true;
+            }
+            Ok(done) => println!(
+                "lithiumd service restart said: {}. {still}",
+                printable_line(&String::from_utf8_lossy(&done.stderr))
+            ),
+            Err(error) => println!("Cannot run {}: {error}. {still}", self.daemon.display()),
+        }
+        false
     }
 
     /// Notes in the state directory that the daemon runs a version older than `version`, which is installed.
@@ -143,65 +208,45 @@ impl Update {
         let incoming = self.state.join(format!(".incoming-{RESTART_PENDING}-{}", std::process::id()));
         write_whole(&self.state, &incoming, &self.state.join(RESTART_PENDING), &format!("{version}\n"))
     }
+}
 
-    /// Restarts the daemon listening at `socket` where none of its threads is at work, and says whether it is left
-    /// running an older version than `version`, and what came of it.
-    async fn restart(&self, socket: &Path, version: &str) -> Left {
-        let threads = match Link::connect(socket).await {
-            Ok(mut link) => link.list().await.map(|(_, threads)| threads),
-            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
-                return Left::Newest(format!("No daemon is running; it runs {version} when it next starts."));
-            }
-            Err(error) => Err(error),
-        };
-        let threads = match threads {
-            Ok(threads) => threads,
-            Err(error) => {
-                return Left::Older(format!(
-                    "The daemon was not restarted, as it could not be asked whether a thread is at work: {}. \
-                     lithium update, once none is, restarts it to run {version}, as lithiumd service restart does now.",
-                    printable_line(&error.to_string())
-                ));
-            }
-        };
-        let at_work: Vec<String> = threads
-            .iter()
-            .filter(|thread| runs(thread.state))
-            .map(|thread| match printable_line(&thread.title) {
-                title if title.is_empty() => format!("thread {}", thread.id.0),
-                title => format!("\"{title}\""),
-            })
-            .collect();
-        if !at_work.is_empty() {
-            let count = match at_work.len() {
-                1 => "1 thread is".to_owned(),
-                count => format!("{count} threads are"),
-            };
-            return Left::Older(format!(
-                "{count} at work: {}. The daemon was not restarted, as a restart ends the turns under way: \
-                 lithium update, once none is at work, restarts it to run {version}, as lithiumd service restart does \
-                 now.",
-                at_work.join(", ")
-            ));
-        }
-        let still = "The daemon runs the version it started with until it is restarted.";
-        match Command::new(&self.daemon).args(["service", "restart"]).stdin(Stdio::null()).output() {
-            Ok(done) if done.status.success() => Left::Newest(format!("The daemon was restarted, and runs {version}.")),
-            Ok(done) => Left::Older(format!(
-                "lithiumd service restart said: {}. {still}",
-                printable_line(&String::from_utf8_lossy(&done.stderr))
-            )),
-            Err(error) => Left::Older(format!("Cannot run {}: {error}. {still}", self.daemon.display())),
-        }
+/// What is said of the daemon's `threads` that are at work, or that none is.
+fn at_work(threads: &[lithium_protocol::ThreadSummary]) -> String {
+    let at_work: Vec<String> = threads
+        .iter()
+        .filter(|thread| runs(thread.state))
+        .map(|thread| match printable_line(&thread.title) {
+            title if title.is_empty() => format!("thread {}", thread.id.0),
+            title => format!("\"{title}\""),
+        })
+        .collect();
+    match at_work.len() {
+        0 => "No thread of the daemon's is at work.".to_owned(),
+        1 => format!("1 thread is at work: {}.", at_work[0]),
+        count => format!("{count} threads are at work: {}.", at_work.join(", ")),
     }
 }
 
-/// What a restart left the daemon running, with what is said of it.
-enum Left {
-    /// The newest version installed, or nothing, so that the daemon's next start runs the newest.
-    Newest(String),
-    /// A version older than the newest installed.
-    Older(String),
+/// Why the daemon's threads at work are not named, the daemon having answered `error` when asked.
+fn unnamed(error: &io::Error) -> String {
+    format!(
+        "The daemon's threads at work cannot be named, as it could not be asked: {}.",
+        printable_line(&error.to_string())
+    )
+}
+
+/// Asks `question` at the terminal, and says whether the user answered yes, which is what Enter alone answers.
+fn ask(question: &str) -> bool {
+    print!("{question} [Y/n] ");
+    let _ = io::stdout().flush();
+    let mut answer = String::new();
+    match io::stdin().lock().read_line(&mut answer) {
+        Ok(0) | Err(_) => {
+            println!();
+            false
+        }
+        Ok(_) => matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes"),
+    }
 }
 
 /// The newest of a tool's `versions`, which mise lists oldest first.
@@ -213,21 +258,19 @@ fn newest(versions: &[Installed]) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::testing::TestDirectory;
-    use lithium_protocol::{ClientMessage, DaemonMessage, SendId, ThreadId};
-    use lithiumd::{Agents, Git, LocalSocket, Store, Terminals, TestAgent, serve};
     use std::os::unix::fs::PermissionsExt;
-    use std::time::{Duration, Instant};
+    use std::os::unix::net::UnixListener;
 
     fn script(path: &Path, text: &str) {
         std::fs::write(path, text).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// An update that installs a newer version restarts the daemon while none of its threads is at work, and leaves
-    /// it running while one is, since the restart would end that turn's work; and the next update, once none is,
-    /// restarts it though it installs nothing, so that the daemon is not left running the older version.
+    /// An update restarts the daemon only with the user's consent, since a restart ends the turns and the terminals'
+    /// work under way, and one that did not restart it asks again on the next update though nothing newer is installed
+    /// then, whether or not the daemon, as one of another protocol, can be asked about its threads.
     #[test]
-    fn an_update_restarts_the_daemon_only_while_no_turn_runs_and_once_none_does() {
+    fn an_update_restarts_the_daemon_only_with_consent_and_asks_again_until_it_does() {
         let places = TestDirectory::new("update");
         let (root, socket) = (places.0.clone(), places.socket("lithiumd.sock"));
         let version = |number: u32| root.join("installs/lithium").join(number.to_string());
@@ -248,74 +291,25 @@ mod tests {
         };
         let (mise, program, daemon, state) =
             (root.join("mise"), bin.join("lithium"), bin.join("lithiumd"), root.join("state"));
-        let update = Update { mise, program, daemon, state };
+        let mut update = Update { mise, program, daemon, state, consent: Consent::Withheld };
         let restarted = || std::fs::read_to_string(&restarts).unwrap_or_default().lines().count();
-
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let store = Store::open(&root.join("home")).unwrap();
-        let listening = runtime.block_on(async { LocalSocket::bind(&socket) }).unwrap();
-        let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::from_secs(3600))));
-        let terminals = Terminals::with_shell(["/bin/false"]);
-        runtime.spawn(serve(listening, store, agents, Git::with_settings("/dev/null"), terminals, Vec::new()));
-        let folder = root.join("folder");
-        std::fs::create_dir_all(&folder).unwrap();
-        let mut link = runtime.block_on(Link::connect(&socket)).unwrap();
-        let start = ClientMessage::Start {
-            agent: None,
-            folder: folder.into_os_string().into_string().unwrap(),
-            worktree: None,
-            first: None,
-            send_id: SendId::new().unwrap(),
-        };
-        let thread = runtime.block_on(async {
-            link.tell(&start).await.unwrap();
-            loop {
-                if let DaemonMessage::Opened { thread } = link.next().await.unwrap() {
-                    break thread.id;
-                }
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            for mut connection in listener.incoming().flatten() {
+                let _ = connection.write_all(b"{\"protocol\":0}\n");
             }
         });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
         std::fs::write(&installed, installs(1)).unwrap();
         std::fs::write(&next, installs(2)).unwrap();
         runtime.block_on(update.run(&socket)).unwrap();
-        assert_eq!(restarted(), 1, "the daemon was not restarted with no turn running");
-
-        let message = ClientMessage::Send {
-            thread,
-            text: "Say hello.".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            steer: None,
-            attachments: Vec::new(),
-        };
-        runtime.block_on(link.tell(&message)).unwrap();
-        runtime.block_on(standing(&socket, thread, true));
-        std::fs::write(&next, installs(3)).unwrap();
+        update.consent = Consent::Asked(Box::new(|_| false));
         runtime.block_on(update.run(&socket)).unwrap();
-        assert_eq!(restarted(), 1, "the daemon was restarted while a turn ran");
+        assert_eq!(restarted(), 0, "the daemon was restarted without consent");
 
-        runtime.block_on(async {
-            let opened = Link::connect(&socket).await.unwrap().open(thread).await.unwrap();
-            // A turn being given its message has it still waiting.
-            let turn = opened.running_turn.or(opened.next_waiting().map(|waiting| waiting.id)).unwrap();
-            link.tell(&ClientMessage::Interrupt { thread, turn }).await.unwrap();
-            standing(&socket, thread, false).await;
-        });
+        update.consent = Consent::Asked(Box::new(|_| true));
         runtime.block_on(update.run(&socket)).unwrap();
-        assert_eq!(restarted(), 2, "the daemon was left running the older version once no turn ran");
-    }
-
-    /// Waits until the daemon at `socket` lists `thread` as at work, or as not, as `working` says.
-    async fn standing(socket: &Path, thread: ThreadId, working: bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let (_, threads) = Link::connect(socket).await.unwrap().list().await.unwrap();
-            if threads.iter().any(|listed| listed.id == thread && runs(listed.state) == working) {
-                return;
-            }
-            assert!(Instant::now() < deadline, "the thread did not come to stand as asked");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        assert_eq!(restarted(), 1, "the next update did not restart the daemon left running the older version");
     }
 }

@@ -93,7 +93,7 @@ impl Home {
 }
 
 /// The file in the state directory that says the daemon runs an older version of Lithium than is installed, which
-/// `lithium update` leaves where it could not restart the daemon, holding the version installed, and the daemon removes
+/// `lithium update` leaves where it did not restart the daemon, holding the version installed, and the daemon removes
 /// as it starts, unless it names a version newer than the daemon's own, as T3 Code's service clears its own marker.
 pub const RESTART_PENDING: &str = "restart-pending";
 

@@ -38,11 +38,10 @@ async fn daemon() -> ExitCode {
         eprintln!("lithiumd: {unread}");
         return ExitCode::FAILURE;
     }
-    let store = match Home::of_this_user().and_then(|home| Ok((Store::open(home.path())?, home))) {
+    let (store, home) = match Home::of_this_user().and_then(|home| Ok((Store::open(home.path())?, home))) {
         Ok((store, home)) => {
             eprintln!("lithiumd: keeping everything in {}", home.path().display());
-            clear_restart_pending(&home.userdata().join(RESTART_PENDING));
-            store
+            (store, home)
         }
         Err(error) => {
             eprintln!("lithiumd: cannot open its home: {error}");
@@ -65,6 +64,7 @@ async fn daemon() -> ExitCode {
         }
     };
     eprintln!("lithiumd: listening at {}", path.display());
+    clear_restart_pending(&home.userdata().join(RESTART_PENDING));
     let (Ok(mut interrupt), Ok(mut terminate)) = (signal(SignalKind::interrupt()), signal(SignalKind::terminate()))
     else {
         eprintln!("lithiumd: cannot watch for signals");
