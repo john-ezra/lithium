@@ -60,7 +60,7 @@ struct Native {
     translator: Translator,
     /// The model it was asked to run on, which a subagent it starts runs on unless that one asks for another.
     model: Option<String>,
-    /// Whether it runs in the background, so that only Claude Code's word of how it ended ends it.
+    /// Whether only Claude Code's word of how it ended ends it, as for one that runs in the background.
     background: bool,
     /// Whether it is a forked skill, whose messages come only after Claude Code says how it ended, and whose last
     /// reply is its report.
@@ -263,12 +263,12 @@ impl Natives {
             }
             return;
         }
-        let said = native.said.take();
-        // Stopped as the user asked, it ended as Claude Code said, as T3 Code settles it, though its call then fails.
-        if let (true, Some((TaskStatus::Cancelled, summary))) = (native.stopping, &said) {
-            native.end(TaskStatus::Cancelled, summary.clone());
+        // One the user asked to stop ends as Claude Code says it did, as T3 Code settles it, its call failing first.
+        if failed && native.stopping {
+            native.background = true;
             return;
         }
+        let said = native.said.take();
         let status = match (failed, &said) {
             (true, _) => TaskStatus::Failed,
             (false, Some((status, _))) => *status,
@@ -283,7 +283,8 @@ impl Natives {
     }
 
     /// Hears that Claude Code says the subagent `task` ended as `status`, as `summary` sums it up, which ends one in
-    /// the background, and one in the foreground once its call has its result.
+    /// the background, and one in the foreground once its call has its result, or at once where it stopped as the user
+    /// asked.
     fn notified(&mut self, task: &str, status: TaskStatus, summary: String) {
         let Some(native) = self.started.get_mut(task).filter(|native| !native.ended) else { return };
         match (native.forked, native.background) {
@@ -292,6 +293,8 @@ impl Natives {
                 self.forks.push(task.to_owned());
             }
             (false, true) => native.end(status, summary),
+            // Stopped as the user asked, as T3 Code settles it, without waiting for its call's result.
+            (false, false) if native.stopping && status == TaskStatus::Cancelled => native.end(status, summary),
             (false, false) => native.said = Some((status, summary)),
         }
     }
