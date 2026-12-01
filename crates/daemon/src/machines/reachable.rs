@@ -8,7 +8,8 @@
 //!
 //! Where the daemon listens is what this machine's own entry in the roster says of where it listens, once it has one:
 //! the addresses it listens at, as each comes to be listened at, every address of the machine among them where it
-//! listens there, and none once nobody can reach it. While it is set to be reached and listens nowhere yet, that part
+//! listens there, so that a machine let in again is not taken as one reached by nobody, and none once nobody can
+//! reach it. While it is set to be reached and listens nowhere yet, that part
 //! is left as it stands; and before the setting is put in force, as the daemon starts, nothing is taken from it. Where
 //! members found it is theirs to write, and nothing here takes it away.
 

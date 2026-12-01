@@ -960,6 +960,14 @@ impl MachinesPage {
                 ),
                 0,
             );
+        } else if member.listens_nowhere {
+            lines.said(
+                &format!(
+                    "{name} says it can be reached by nobody: its daemon listens nowhere, so a link to it is refused \
+                     until it lets machines in again."
+                ),
+                0,
+            );
         }
         if let Some(unreached) = self.unreached(&name) {
             lines.said(&unreached, 0);
@@ -1169,6 +1177,7 @@ mod tests {
         Member {
             name: name.to_owned(),
             addresses,
+            listens_nowhere: false,
             off: false,
             agent_link: false,
             connected: false,

@@ -7304,6 +7304,7 @@ mod tests {
             let b = Member {
                 name: "B".to_owned(),
                 addresses,
+                listens_nowhere: false,
                 off: false,
                 agent_link: true,
                 connected: true,

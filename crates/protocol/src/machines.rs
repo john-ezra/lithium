@@ -131,7 +131,8 @@
 //!   corrected.
 //! - Where it listens, `listens`: written by the machine alone, the addresses its daemon listens at for other
 //!   machines, an unspecified one such as `0.0.0.0:7300` where it listens at every address, none while nobody can
-//!   reach it, and left as it stands while it is set to be reached and listens nowhere yet.
+//!   reach it, and left as it stands while it is set to be reached and listens nowhere yet. A machine writes it once
+//!   it has an entry, even where it says what the entry holds already, so that "none" is told from "not yet said".
 //!
 //! A part is written with a stamp: the time, in seconds since the Unix epoch, or one above the stamp held for that
 //! part where that is greater. A daemon takes each part of an entry another sends where it is the greater: a
@@ -140,7 +141,8 @@
 //! whatever order it heard of its parts in, a removal stands over its joining whatever the machine has since written
 //! of where it listens, and only a pairing anew makes a machine removed a member again. A removed machine's entry is
 //! kept, so that a member that had not heard brings nothing back. The group dials a machine where members found it,
-//! then at the particular addresses it listens at, and nowhere while it says it listens nowhere.
+//! then at the particular addresses it listens at, whatever else it says of itself: one that says it listens nowhere
+//! is dialed all the same, and refused, so that a pairing that has just reached it always leaves it dialable.
 //!
 //! The one request yet is `{"type":"roster","members":[<entry>,...]}`, the caller's roster whole, or, sent to a machine
 //! the caller holds as removed, as the daemon that removed it tells it once, that machine's own entry alone. The target
@@ -303,7 +305,8 @@ pub enum MachinesAnswer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReachableBy {
-    /// None: the daemon listens nowhere, a link another machine held to it ends, and the group cannot dial it.
+    /// None: the daemon listens nowhere, a link another machine held to it ends, and the group's dials of it are
+    /// refused.
     Nobody,
     /// A machine that pairs with a code, and the members of its group, which link to it. A pairing over Tailscale with
     /// no code is closed, having been sent nothing.
@@ -319,6 +322,10 @@ pub struct Member {
     pub name: String,
     /// The addresses the group dials it at, none where it cannot be dialed.
     pub addresses: Vec<SocketAddr>,
+    /// Whether it says it listens nowhere, as it does while it can be reached by nobody, so that a dial of it is
+    /// refused until it lets machines in again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub listens_nowhere: bool,
     /// Whether it is switched off here: a member still, and linked to by nothing of this machine's until it is
     /// switched on again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

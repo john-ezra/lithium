@@ -161,7 +161,15 @@ fn neither_daemon_logs_a_code_or_a_key_as_they_pair() {
 /// machine.
 fn member(name: &str, addresses: &[SocketAddr]) -> Member {
     let addresses = addresses.to_vec();
-    Member { name: name.to_owned(), addresses, off: false, agent_link: false, connected: false, last_connected: None }
+    Member {
+        name: name.to_owned(),
+        addresses,
+        listens_nowhere: false,
+        off: false,
+        agent_link: false,
+        connected: false,
+        last_connected: None,
+    }
 }
 
 /// Waits for `holds` to, asking again until it does or a minute has gone, since what one member changes reaches the

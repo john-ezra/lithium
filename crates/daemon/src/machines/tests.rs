@@ -86,7 +86,15 @@ fn listed(answer: MachinesAnswer) -> Vec<Member> {
 /// A member named `name`, dialed at `addresses`, switched on, with no agent link, never connected.
 fn member(name: &str, addresses: &[SocketAddr]) -> Member {
     let addresses = addresses.to_vec();
-    Member { name: name.to_owned(), addresses, off: false, agent_link: false, connected: false, last_connected: None }
+    Member {
+        name: name.to_owned(),
+        addresses,
+        listens_nowhere: false,
+        off: false,
+        agent_link: false,
+        connected: false,
+        last_connected: None,
+    }
 }
 
 /// A target that made a code for "Framework", listening, and a caller that paired with it as "Mac mini".

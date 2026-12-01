@@ -314,6 +314,9 @@ fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
             if member.off {
                 stands += "switched off, ";
             }
+            if member.listens_nowhere {
+                stands += "reached by nobody, ";
+            }
             stands += if member.agent_link { "agent link on" } else { "agent link off" };
             // As T3 Code's list of its sessions says of each client, in its words.
             let last = match (member.connected, member.last_connected) {

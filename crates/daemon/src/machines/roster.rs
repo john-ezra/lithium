@@ -58,17 +58,17 @@ impl Addresses {
 
 impl Entry {
     /// Where the group dials the machine, in order: where members found it, then the particular addresses it listens
-    /// at; or nowhere, where it says it listens nowhere, as it does while nobody can reach it, which leaves no address
-    /// it was found at that would answer.
+    /// at.
     pub fn dialed_at(&self) -> Vec<SocketAddr> {
-        let Addresses { at: listens, stamp } = &self.listens;
-        if *stamp > 0 && listens.is_empty() {
-            return Vec::new();
-        }
-        let particular = listens.iter().filter(|address| !address.ip().is_unspecified());
+        let particular = self.listens.at.iter().filter(|address| !address.ip().is_unspecified());
         let mut dialed = self.found.at.clone();
         dialed.extend(particular.filter(|address| !self.found.at.contains(address)));
         dialed
+    }
+
+    /// Whether the machine says it listens nowhere, as it does while nobody can reach it.
+    pub fn listens_nowhere(&self) -> bool {
+        self.listens.stamp > 0 && self.listens.at.is_empty()
     }
 
     /// Takes each part of `theirs`, an entry for the same key, where it is the greater: the membership by its joining,
@@ -264,9 +264,10 @@ impl Roster {
     }
 
     /// Has the entry of this machine, whose key is `own`, say that it listens at `addresses`, where it has an entry,
-    /// not removed, that says otherwise.
+    /// not removed, that has yet to say so: one that says otherwise, or has said nothing.
     pub fn listens_at(&mut self, own: PublicKey, addresses: Vec<SocketAddr>) {
-        if self.of(&own).is_some_and(|kept| !kept.entry.removed && kept.entry.listens.at != addresses) {
+        let said = |listens: &Addresses| listens.stamp > 0 && listens.at == addresses;
+        if self.of(&own).is_some_and(|kept| !kept.entry.removed && !said(&kept.entry.listens)) {
             let entry = self.entry_mut(own);
             entry.listens = Addresses::written(addresses, &entry.listens);
         }

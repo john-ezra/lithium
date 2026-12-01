@@ -342,6 +342,7 @@ impl Machines {
             .map(|(entry, local)| Member {
                 name: local.name.clone(),
                 addresses: entry.dialed_at(),
+                listens_nowhere: entry.listens_nowhere(),
                 off: local.off,
                 agent_link: local.agent_link,
                 connected: self.standing(&entry.key),
