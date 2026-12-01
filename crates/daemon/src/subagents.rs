@@ -511,7 +511,7 @@ async fn start(daemon: &Daemon, parent: Arc<Thread>, after: Option<ItemId>, star
         }
     };
     let title = delegation::title(Some(&title), &prompt);
-    let begun = parent.start_task(Some(&call), &[], |id, _| Task {
+    let begun = parent.start_task(Some(&call), |id, _| Task {
         id,
         child,
         machine: None,
@@ -525,7 +525,6 @@ async fn start(daemon: &Daemon, parent: Arc<Thread>, after: Option<ItemId>, star
         native: Some(native.clone()),
         progress: None,
         started: None,
-        call: None,
     });
     let task = match begun {
         Ok(Begun::New(task)) => task,
@@ -573,7 +572,7 @@ fn ran_on(daemon: &Daemon, parent: &Thread, task: u32, relaying: &mpsc::Unbounde
 fn resume(running: &mut Running, after: Option<ItemId>, call: String, prompt: String) -> bool {
     let Running { parent, task, child, .. } = running;
     let Some(ended) = parent.task(*task).filter(|task| task.ended.is_some()) else { return false };
-    let begun = parent.start_task(Some(&call), &[], |id, _| Task {
+    let begun = parent.start_task(Some(&call), |id, _| Task {
         id,
         request: Some(call.clone()),
         after,

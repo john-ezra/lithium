@@ -97,7 +97,6 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         native: None,
         progress: None,
         started: None,
-        call: None,
     };
     let ended = Some(TaskEnd { status: TaskStatus::Interrupted, result: attachments[0].clone(), at: None });
     let link = PullRequestLink {
@@ -211,7 +210,6 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             Task { native: Some(text.clone()), progress: Some(text.clone()), ..task.clone() },
             Task {
                 started: Some(1_700_000_000_000),
-                call: Some(ItemId(3)),
                 ended: Some(TaskEnd { at: Some(1_700_000_004_000), ..ended.clone().unwrap() }),
                 ..task.clone()
             },

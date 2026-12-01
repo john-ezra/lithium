@@ -3164,7 +3164,6 @@ mod tests {
             native: None,
             progress: None,
             started: None,
-            call: None,
         };
         for message in [waiting(2, "Get a review"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
             app.proxy().send(message).unwrap();
@@ -3196,6 +3195,53 @@ mod tests {
         assert!(!ended.contains("Fourth line") && !ended.contains("running"), "{ended}");
         assert!(ended.contains("Delegated task \"Review the diff\" finished"), "{ended}");
         assert!(!ended.contains("in child thread"), "the wake shows as the words given the agent:\n{ended}");
+    }
+
+    /// A `delegate_task` call shows until its result names its task, and only then gives way to the task's card, as
+    /// T3 Code leaves out a delegation's row; a `thread_send` made with it, whose follow-up's card shows beside the
+    /// delegated task's, stays.
+    #[test]
+    fn a_delegation_row_gives_way_to_its_card_only_once_its_result_names_the_task() {
+        let (app, _) = screen_of_height(30);
+        let task = |id: u32, child: u64, title: &str| lithium_protocol::Task {
+            id,
+            child: lithium_protocol::ThreadId(child),
+            machine: None,
+            title: title.to_owned(),
+            agent: "test".to_owned(),
+            selection: None,
+            request: None,
+            after: Some(ItemId(4)),
+            ended: None,
+            delivered: None,
+            native: None,
+            progress: None,
+            started: None,
+        };
+        for message in [
+            waiting(2, "Review it and nudge the writer"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            started(3, ItemKind::ToolCall, "mcp__lithium__delegate_task Review the diff"),
+            started(4, ItemKind::ToolCall, "mcp__lithium__thread_send Once more."),
+            attached(4, inline(r#"{"threadId":7,"taskId":2}"#)),
+            event(ThreadEvent::ItemCompleted { item: ItemId(4) }),
+            event(ThreadEvent::TaskStarted { task: Box::new(task(1, 8, "Review the diff")) }),
+            event(ThreadEvent::TaskStarted { task: Box::new(task(2, 7, "Once more.")) }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        let waiting = settled(&app);
+        for message in [
+            attached(3, inline(r#"{"taskId":1,"childThreadId":8,"status":"starting"}"#)),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        let answered = settled(&app);
+
+        assert!(in_order(&waiting, &["delegate_task Review the diff", "2 subagents"]), "{waiting}");
+        assert!(in_order(&answered, &["thread_send Once more.", "2 subagents"]), "{answered}");
+        assert!(!answered.contains("delegate_task"), "{answered}");
     }
 
     fn answer(item: u64, answer: Answer) -> ClientMessage {
@@ -4050,7 +4096,6 @@ mod tests {
             native: None,
             progress: None,
             started: None,
-            call: None,
         };
         for message in [
             waiting(2, "Get it reviewed"),

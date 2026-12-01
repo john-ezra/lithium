@@ -1983,7 +1983,6 @@ mod tests {
                 mode: None,
                 plan: None,
                 request: None,
-                calls: Vec::new(),
             };
             let Ok(task) = runtime.block_on(crate::delegation::delegate(&daemon, turned.id(), asked)) else {
                 panic!("the task was not delegated")

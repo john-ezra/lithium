@@ -252,28 +252,13 @@ impl Thread {
     }
 
     /// Records that the thread's agent delegated a task, made by `task` of its number and of the thread's latest item,
-    /// by the first of the tool calls `calls` no other task was delegated by, as [`Record::start_task`] says.
+    /// as [`Record::start_task`] says.
     pub(crate) fn start_task(
         &self,
         request: Option<&str>,
-        calls: &[ItemId],
         task: impl FnOnce(u32, Option<ItemId>) -> Task,
     ) -> Result<Begun, String> {
-        self.record.start_task(request, calls, task)
-    }
-
-    /// The tool calls of the thread's that run and that no task was delegated by, each with the input it was given,
-    /// in order: those an agent's call to delegate a task may be.
-    pub(crate) fn unclaimed_calls(&self) -> Vec<(ItemId, Attachment)> {
-        let state = self.record.lock();
-        let thread = &state.thread;
-        let claimed = |id: ItemId| thread.tasks.iter().any(|task| task.call == Some(id));
-        let open = |item: &&Item| item.kind == ItemKind::ToolCall && item.state == ItemState::Open && !claimed(item.id);
-        let input = |item: &Item| match &item.input {
-            Some(Input::Tool { input }) => Some((item.id, input.clone())),
-            _ => None,
-        };
-        thread.items.iter().filter(open).filter_map(input).collect()
+        self.record.start_task(request, task)
     }
 
     /// Records that the task `task` ended as `status` says, with `result`, if it had not already, and, if no turn
@@ -1316,13 +1301,11 @@ impl Record {
     }
 
     /// Records that the thread's agent delegated a task, which `task` makes of its number and of the thread's latest
-    /// item, as starting now, by the first of the tool calls `calls` that no other task was delegated by, once the
-    /// file has it; unless the thread holds a task the agent named `request` already, which is returned instead. The
-    /// error says why the file could not take it, when there is no task.
+    /// item, as starting now, once the file has it; unless the thread holds a task the agent named `request` already,
+    /// which is returned instead. The error says why the file could not take it, when there is no task.
     pub(crate) fn start_task(
         &self,
         request: Option<&str>,
-        calls: &[ItemId],
         task: impl FnOnce(u32, Option<ItemId>) -> Task,
     ) -> Result<Begun, String> {
         let mut state = self.lock();
@@ -1331,10 +1314,8 @@ impl Record {
             return Ok(Begun::Again(held.clone()));
         }
         let id = u32::try_from(state.thread.tasks.len() + 1).map_err(|_| "the thread has delegated too many tasks")?;
-        let claimed = |call: &&ItemId| state.thread.tasks.iter().any(|task| task.call == Some(**call));
-        let call = calls.iter().find(|call| !claimed(call)).copied();
-        let made = task(id, state.thread.items.last().map(|item| item.id));
-        let task = Task { started: Some(crate::projects::now()), call, ..made };
+        let task =
+            Task { started: Some(crate::projects::now()), ..task(id, state.thread.items.last().map(|item| item.id)) };
         let started = ThreadEvent::TaskStarted { task: Box::new(task.clone()) };
         match state.journal.record_whole(&started) {
             Ok(()) => {}

@@ -6,7 +6,8 @@
 //! into no run. Everything here is drawn from the thread and the folds the user opened alone, so a client that opens a
 //! thread late shows what one that watched it shows.
 
-use lithium_protocol::{Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
+use lithium_protocol::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
 /// What the conversation shows of the agent's work: the folds of the turns that ended, the runs of the steps not
@@ -31,22 +32,62 @@ pub fn layout(thread: &Thread, opened: &HashSet<ItemId>) -> Layout {
 /// that is no such call, so that tasks delegated one call after another show together.
 pub type Delegations = HashMap<ItemId, ItemId>;
 
-/// The [`Delegations`] of `thread`: each task's own [call](Task::call), unless it failed, as T3 Code leaves out only
-/// the row of a delegation whose task is the card's, and keeps a failed one.
+/// The [`Delegations`] of `thread`: each `delegate_task` call whose result names a task of the thread, as T3 Code
+/// leaves out a delegation's row only once its output's task id matches a child's card, and keeps a failed one.
 pub fn delegations(thread: &Thread) -> Delegations {
-    let calls: HashSet<ItemId> = thread.tasks.iter().filter_map(|task| task.call).collect();
     let mut delegations = HashMap::new();
     let mut before = None;
     for item in &thread.items {
-        let delegated = item.kind == ItemKind::ToolCall && item.state != ItemState::Failed && calls.contains(&item.id);
         match before {
-            Some(before) if delegated => {
+            Some(before) if delegated(item).is_some_and(|task| thread.task(task).is_some()) => {
                 delegations.insert(item.id, before);
             }
             _ => before = Some(item.id),
         }
     }
     delegations
+}
+
+/// The task the tool call `item` delegated, if it is a call of the daemon's `delegate_task` that completed and the
+/// answer the daemon gave it, kept whole, names one, as T3 Code reads a delegation's task id from its output.
+fn delegated(item: &Item) -> Option<u32> {
+    #[derive(Deserialize)]
+    struct Answer {
+        #[serde(rename = "taskId")]
+        task: u32,
+    }
+    if item.kind != ItemKind::ToolCall || item.state != ItemState::Complete || !delegates(item) {
+        return None;
+    }
+    let answer = |attachment: &Attachment| match attachment {
+        Attachment::Inline { text, .. } => serde_json::from_str::<Answer>(text).ok().map(|answer| answer.task),
+        _ => None,
+    };
+    item.attachments.iter().find_map(answer)
+}
+
+/// Whether the tool call `item` is of the daemon's `delegate_task`, of its tool server `lithium`, by the name its
+/// provider gives the call, as T3 Code tells one: Claude's `mcp__lithium__delegate_task`, Codex's
+/// `lithium/delegate_task`, and Antigravity's `Run mcp_lithium_delegate_task`, or its `MCP Tool delegate_task` through
+/// `call_mcp_tool`, whose input names the server and the tool.
+fn delegates(item: &Item) -> bool {
+    #[derive(Deserialize)]
+    struct Proxied {
+        #[serde(rename = "ServerName")]
+        server: String,
+        #[serde(rename = "ToolName")]
+        tool: String,
+    }
+    let proxied = || match &item.input {
+        Some(Input::Tool { input: Attachment::Inline { text, .. } }) => serde_json::from_str::<Proxied>(text)
+            .is_ok_and(|proxied| proxied.server == "lithium" && proxied.tool == "delegate_task"),
+        _ => false,
+    };
+    let text = item.text.trim().trim_end_matches('?');
+    match text.split_whitespace().next().unwrap_or_default() {
+        "mcp__lithium__delegate_task" | "lithium/delegate_task" => true,
+        _ => text == "Run mcp_lithium_delegate_task" || (text == "MCP Tool delegate_task" && proxied()),
+    }
 }
 
 /// The item the card of a task started after `after` shows after, of `delegations`.

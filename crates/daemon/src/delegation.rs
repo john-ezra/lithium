@@ -33,8 +33,8 @@ use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Begun, Thread};
 use lithium_protocol::{
-    Attachment, Item, ItemId, ItemKind, Model, ModelList, NewWorktree, Options, RuntimeMode, Selection, Task,
-    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState,
+    Attachment, Item, ItemKind, Model, ModelList, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
+    Thread as Snapshot, ThreadEvent, ThreadId, ThreadState,
 };
 use std::future::Future;
 use std::sync::Arc;
@@ -67,8 +67,6 @@ pub(crate) struct Asked {
     pub plan: Option<bool>,
     /// What the agent named the call by, so that the call made again is answered with the task it started.
     pub request: Option<String>,
-    /// The tool calls of the parent's, in order, that the call may be, as their input is what it asked.
-    pub calls: Vec<ItemId>,
 }
 
 /// Why a delegation was refused: a code the agent may act on, and words for it.
@@ -110,7 +108,7 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
     let child = daemon.store().reserve().map_err(|error| not_kept(error.to_string()))?;
     let title = title(asked.title.as_deref(), &asked.task);
     let begun = parent
-        .start_task(asked.request.as_deref(), &asked.calls, |id, after| Task {
+        .start_task(asked.request.as_deref(), |id, after| Task {
             id,
             child,
             machine: None,
@@ -124,7 +122,6 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
             native: None,
             progress: None,
             started: None,
-            call: None,
         })
         .map_err(not_kept)?;
     let task = match begun {
