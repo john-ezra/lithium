@@ -57,7 +57,7 @@ fn delegated(item: &Item) -> Option<u32> {
         #[serde(rename = "taskId")]
         task: u32,
     }
-    if item.kind != ItemKind::ToolCall || item.state != ItemState::Complete || !delegates(item) {
+    if item.state != ItemState::Complete || item.daemon_tool() != Some("delegate_task") {
         return None;
     }
     let answer = |attachment: &Attachment| match attachment {
@@ -65,30 +65,6 @@ fn delegated(item: &Item) -> Option<u32> {
         _ => None,
     };
     item.attachments.iter().find_map(answer)
-}
-
-/// Whether the tool call `item` is of the daemon's `delegate_task`, of its tool server `lithium`, by the name its
-/// provider gives the call, as T3 Code tells one: Claude's `mcp__lithium__delegate_task`, Codex's
-/// `lithium/delegate_task`, and Antigravity's `Run mcp_lithium_delegate_task`, or its `MCP Tool delegate_task` through
-/// `call_mcp_tool`, whose input names the server and the tool.
-fn delegates(item: &Item) -> bool {
-    #[derive(Deserialize)]
-    struct Proxied {
-        #[serde(rename = "ServerName")]
-        server: String,
-        #[serde(rename = "ToolName")]
-        tool: String,
-    }
-    let proxied = || match &item.input {
-        Some(Input::Tool { input: Attachment::Inline { text, .. } }) => serde_json::from_str::<Proxied>(text)
-            .is_ok_and(|proxied| proxied.server == "lithium" && proxied.tool == "delegate_task"),
-        _ => false,
-    };
-    let text = item.text.trim().trim_end_matches('?');
-    match text.split_whitespace().next().unwrap_or_default() {
-        "mcp__lithium__delegate_task" | "lithium/delegate_task" => true,
-        _ => text == "Run mcp_lithium_delegate_task" || (text == "MCP Tool delegate_task" && proxied()),
-    }
 }
 
 /// The item the card of a task started after `after` shows after, of `delegations`.

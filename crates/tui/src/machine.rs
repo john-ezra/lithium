@@ -16,7 +16,7 @@
 //! member removed and another added under its name are heard of as two changes, the second a machine of its own.
 
 use lithium_protocol::machines::Member;
-use lithium_protocol::{ProjectId, ThreadId};
+use lithium_protocol::{ProjectId, Task, ThreadId};
 use std::rc::Rc;
 
 /// A machine the interface links to, by the number it gave it: this machine's own first, then each machine it pairs
@@ -44,6 +44,32 @@ impl<Id> At<Id> {
 
 pub type ThreadAt = At<ThreadId>;
 pub type ProjectAt = At<ProjectId>;
+
+/// Where the children of the tasks of a thread of the machine `on` are, as the machines the interface links to, of
+/// `machines`, tell.
+#[derive(Clone, Debug)]
+pub struct Children {
+    on: Machine,
+    machines: Machines,
+}
+
+impl Children {
+    pub fn new(on: Machine, machines: Machines) -> Self {
+        Self { on, machines }
+    }
+
+    /// The child of `task`: a thread of `on`, or, for a task delegated to another machine, of that machine as its
+    /// daemon named it, which is known here only where that daemon is this machine's; none where it is not known.
+    pub fn of(&self, task: &Task) -> Option<ThreadAt> {
+        match &task.machine {
+            None => Some(At::new(self.on, task.child)),
+            Some(name) if self.on == Machine::HERE => {
+                self.machines.named(name).map(|machine| At::new(machine, task.child))
+            }
+            Some(_) => None,
+        }
+    }
+}
 
 /// The names of the machines the interface links to, of `members`, those the daemon lists: each that is switched on
 /// and can be dialed.

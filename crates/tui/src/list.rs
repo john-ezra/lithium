@@ -377,6 +377,7 @@ impl Stands {
             Stands::In(ThreadState::Working) => "●",
             Stands::In(ThreadState::Asking) => "◆",
             Stands::In(ThreadState::Failed) => "✕",
+            Stands::In(ThreadState::Waiting) => "○",
             Stands::In(ThreadState::Idle) => "",
         }
     }
@@ -552,6 +553,7 @@ pub fn state_word(state: ThreadState, theme: &Theme) -> (&'static str, Color) {
         ThreadState::Working => ("working", theme.foreground),
         ThreadState::Asking => ("asking", theme.warning),
         ThreadState::Failed => ("failed", theme.error),
+        ThreadState::Waiting => ("waiting", theme.muted),
     }
 }
 
@@ -991,7 +993,7 @@ impl List {
 
     /// The word for `thread`'s state, as its row shows it, and as the search shows it, and its color: deleting while
     /// its deletion awaits the daemon; asking while it or a thread under it asks; done once it has finished unseen; and
-    /// failed only until its failure is seen, as T3 Code's rows show them.
+    /// failed only until its failure is seen, and then waiting while its tasks hold it, as T3 Code's rows show them.
     fn row_word(&self, machine: Machine, thread: &ThreadSummary) -> (&'static str, Color) {
         self.row_stands(&self.family(), machine, thread).word(&self.theme)
     }
@@ -1003,6 +1005,7 @@ impl List {
             _ if self.deleting.contains_key(&at) => Stands::Deleting,
             _ if self.asks(family, at, None) => Stands::In(ThreadState::Asking),
             ThreadState::Idle if thread.unseen => Stands::Done,
+            ThreadState::Failed if !thread.unseen && thread.tasks_running > 0 => Stands::In(ThreadState::Waiting),
             ThreadState::Failed if !thread.unseen => Stands::In(ThreadState::Idle),
             state => Stands::In(state),
         }
@@ -1989,6 +1992,11 @@ impl List {
                 self.rows.add(&View::new(app).height(1).shrink(0.0));
                 continue;
             };
+            // As T3 Code's settled shelf, which takes the room its sidebar's rows leave, so that it rests at the foot
+            // of a list shorter than the room and follows the last row of one that fills it.
+            if let Row::Settled { .. } = row {
+                self.rows.add(&View::new(app).grow(1.0));
+            }
             let view = View::new(app).row().padding_edge(Edge::Right, 1).overflow(Overflow::Hidden);
             self.window.row(&view, row.spot());
             let chosen = self.keyboard && Some(row.spot()) == self.cursor;
@@ -2457,9 +2465,10 @@ fn capitalized(word: &str) -> String {
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
-/// Whether a thread that stands so runs, a turn or a message waiting for one.
+/// Whether a thread that stands so is at work: a turn, a message waiting for one, or a task of its that has yet to
+/// end.
 pub(crate) fn runs(state: ThreadState) -> bool {
-    matches!(state, ThreadState::Working | ThreadState::Asking)
+    matches!(state, ThreadState::Working | ThreadState::Asking | ThreadState::Waiting)
 }
 
 /// The rows of `list`, of its projects and their threads, laid out as T3 Code's sidebar that groups threads by project:
@@ -2552,10 +2561,48 @@ mod tests {
     use super::*;
     use crate::testing::rows;
     use crate::testing::*;
-    use lithium_protocol::{ClientMessage, DaemonMessage, Place, Removable, Uncommitted};
+    use lithium_protocol::{ClientMessage, DaemonMessage, ItemId, Place, Removable, ThreadEvent, Uncommitted};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::time::Duration;
+
+    /// A thread whose turn has ended while a subagent it started still runs stands waiting, never done, until the
+    /// subagent ends, as T3 Code's row holds a thread whose background work holds its completion.
+    #[test]
+    fn a_thread_whose_subagent_still_runs_stands_waiting_until_it_ends() {
+        let mut thread = earlier();
+        thread.seen = None;
+        let task = lithium_protocol::Task {
+            id: 1,
+            child: ThreadId(7),
+            machine: None,
+            title: "Survey the parser".to_owned(),
+            agent: "test".to_owned(),
+            selection: None,
+            request: None,
+            after: Some(ItemId(1)),
+            ended: None,
+            delivered: None,
+            native: Some("t1".to_owned()),
+            progress: None,
+            started: None,
+        };
+        thread.apply(&ThreadEvent::TaskStarted { task: Box::new(task) });
+        let (app, _) = listing(80, 24, vec![thread.summary()]);
+        app.press("ctrl+t");
+        let held = settled(&app);
+        let status = lithium_protocol::TaskStatus::Completed;
+        thread.apply(&ThreadEvent::TaskEnded { task: 1, status, result: inline("Surveyed"), at: None });
+        app.proxy().send(listed(thread.summary())).unwrap();
+        let ended = settled(&app);
+
+        let says = |frame: &str, word: &str| {
+            let row = rows(frame).into_iter().find(|row| row.contains("Earlier question")).unwrap_or_default();
+            row.split_whitespace().any(|said| said == word)
+        };
+        assert!(says(&held, "waiting") && !says(&held, "done"), "{held}");
+        assert!(says(&ended, "done") && !says(&ended, "waiting"), "{ended}");
+    }
 
     /// The list shows each project above its threads, newest first, each with where it stands, what it is about, and
     /// its agent, the project last at work first, and else by title; and it follows each change the daemon tells, as
