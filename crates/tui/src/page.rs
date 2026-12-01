@@ -13,7 +13,8 @@ pub struct Wants {
     /// What the page says of the daemon, under the bar: why the link to it is down, or that it does not yet follow
     /// the thread shown; and what is in the message box that was not sent, or was given back, and why.
     pub refusal: u16,
-    /// The choice of a worktree for the new thread shown, while it is to start in one, a row above the message box.
+    /// The choice of a worktree for the new thread shown, while it is to start in one, a row above the message box;
+    /// or the find line of the thread shown, while find is open, its rows above the conversation.
     pub choice: u16,
     /// Whether other threads ask, which the notice above the message box says.
     pub notice: bool,
@@ -64,7 +65,7 @@ pub const CONVERSATION_BESIDE_SESSION: u16 = 3;
 /// The rows of a page `height` rows high that each part of `wants` gets. Kept first, in this order: the bar; the
 /// message box with one line and the rows around it; and the keys that answer the request with the first row of its
 /// line, which says what they answer, whole or not at all. Then, as far as the rows go: the rest of the request's
-/// line; the choice of a worktree for a new thread; what the page says of the daemon; the notice; the message box's
+/// line; the choice of a worktree for a new thread, or find's line; what the page says of the daemon; the notice; the message box's
 /// further lines; the conversation, to [`CONVERSATION_LEAST`]; the glance; and the conversation all that is left.
 /// The conversation gives the request its gap once it has a row besides, and then the session row its row while it
 /// keeps [`CONVERSATION_BESIDE_SESSION`] of its own.

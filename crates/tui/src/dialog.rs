@@ -40,8 +40,9 @@ const CLEAR: u16 = 1;
 /// terminal too short to give it them a quarter of the way down, the panel rises toward the top.
 const LEAST: u16 = 20;
 
-/// What a dialog and a popup show in: a fill a step off the page, with a row clear above and below what it holds.
-fn panel(app: &App) -> View {
+/// What a dialog and a popup show in, and find: a fill a step off the page, with a row clear above and below what it
+/// holds.
+pub fn panel(app: &App) -> View {
     View::new(app).column().bg(app.theme().surface).padding_y(1)
 }
 

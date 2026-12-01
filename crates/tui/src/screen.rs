@@ -164,12 +164,12 @@ pub fn build(
         .child(&bar)
         .child(&session)
         .child(&refusal_row)
+        .child(&find.view)
         .child(&body)
         .child(&others_row)
         .child(&choice.view)
         .child(&composer)
-        // Popups over the page, out of its flow.
-        .child(&find.view)
+        // A popup over the page, out of its flow.
         .child(&menu.view);
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
     let keys = Rc::new(RefCell::new(keys));
@@ -1720,7 +1720,8 @@ impl Screen {
         }
         let page = self.columns.threads..self.columns.threads + self.columns.page;
         let beside = self.columns.threads > 0 && page.contains(&event.x);
-        if beside && self.over == Some(Over::List) && self.works(app, Command::Threads) {
+        // A click on what the list asks, which shows over the page, answers there.
+        if beside && self.over == Some(Over::List) && !self.list.asks_the_user() && self.works(app, Command::Threads) {
             self.run(app, Command::Threads);
         }
         match on {
@@ -2686,14 +2687,19 @@ impl Screen {
         let subagent = self.subagent_parent().is_some();
         let tray = u16::from(!subagent && !self.attached.is_empty() && self.editing().is_none());
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
-        // The menu covers what asks, which then neither shows nor answers, as its keys must be seen to act.
-        let menu = self.menu.wants();
+        // The menu covers what asks, which then neither shows nor answers, as its keys must be seen to act. It does not
+        // show while find has the keyboard, as it then takes no key.
+        let menu = if self.find.is_open() { 0 } else { self.menu.wants() };
         let wants = page::Wants {
             session,
             request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow().wants(app)),
             refusal: refusal.as_ref().map_or(0, |(_, lines)| rows(lines.len())),
             notice,
-            choice: u16::from(conversation.is_none() && self.choice.is_on()),
+            choice: match conversation {
+                None => u16::from(self.choice.is_on()),
+                Some(_) if self.find.is_open() => find::ROWS,
+                Some(_) => 0,
+            },
             message: match subagent {
                 true => 1,
                 false => {
@@ -2714,11 +2720,9 @@ impl Screen {
             conversation.borrow_mut().fit(app, given);
         }
         self.others_row.height(given.notice).visible(given.notice > 0);
-        self.choice.lay_out(app, given.choice);
-        // Find floats over the conversation's first rows, at its right, and the menu on the message box, over what is
-        // above it but the bar.
-        let top = given.bar + given.session + given.refusal;
-        self.find.lay_out(app, (conversation.is_some() && given.conversation >= find::ROWS).then_some(top));
+        self.choice.lay_out(app, if conversation.is_none() { given.choice } else { 0 });
+        self.find.lay_out(app, if conversation.is_some() { given.choice } else { 0 });
+        // The menu floats on the message box, over what is above it but the bar.
         let composer = if given.message > 0 { given.message + page::BOX_ROWS } else { 0 };
         let over = height.saturating_sub(given.bar + composer);
         let menu = if composer > 0 && over > menu::AROUND { menu.min(over - menu::AROUND) } else { 0 };
@@ -7419,7 +7423,7 @@ mod tests {
         );
         assert!(!shown.contains("Fix the flaky test"), "a late answer replaced the last:\n{shown}");
         assert_eq!(unnamed(&sent.borrow()).last(), Some(&ClientMessage::Open { thread: ThreadId(3) }));
-        assert!(rows(&opened).iter().any(|row| row.ends_with("Find notes 1/2")), "{opened}");
+        assert!(rows(&opened).iter().any(|row| row == "Find notes 1/2"), "{opened}");
     }
 
     /// Ctrl+f finds what is typed in the conversation as it reads, in the user's messages and in a reply's prose,
@@ -7445,18 +7449,14 @@ mod tests {
         }
         settled(&app);
         let active = app.app().theme().warning;
-        // The row the match stepped to is marked on, and the count, in the find line over the conversation's first
-        // rows, beside what of the conversation shows there.
+        // The row the match stepped to is marked on, and the count.
         let stepped = || {
             let frame = settled(&app);
             let capture = app.render();
             let marked = (0..capture.height)
                 .find(|&row| (0..capture.width).any(|x| capture.cell(x, row).is_some_and(|cell| cell.bg == active)));
             let row = marked.map(|row| capture.row(row).split_whitespace().collect::<Vec<_>>().join(" "));
-            let count = rows(&frame).into_iter().find_map(|row| {
-                let words: Vec<&str> = row[row.find("Find ")?..].split_whitespace().take(3).collect();
-                Some(words.join(" "))
-            });
+            let count = rows(&frame).into_iter().find(|row| row.starts_with("Find "));
             (row, count)
         };
 
