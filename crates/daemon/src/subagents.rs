@@ -363,9 +363,16 @@ impl Agent for Relay {
                         let _ = latest.send(turn.subagents().record.latest_item());
                         continue;
                     }
-                    // Its feed closes with nothing said only as the daemon stops serving: the turn is left running,
-                    // so that the daemon, starting again, says it cut the subagent short.
-                    None => return std::future::pending().await,
+                    // A feed that closes with nothing said was either outrun by a later session's, which takes over
+                    // once the first's last steps are shown, or closed as the daemon stops serving, and then the turn
+                    // is left running, so that the daemon, starting again, says it cut the subagent short.
+                    None => match turn.subagents().record.natives().fed(turn.thread()) {
+                        Some(fed) => {
+                            *relayed = fed;
+                            continue;
+                        }
+                        None => return std::future::pending().await,
+                    },
                 };
                 match step {
                     Step::Start { item, kind, text } => drop(items.insert(item, turn.start_item(kind, &text))),
