@@ -10,8 +10,14 @@
 //! shows it as the child's turns. A task ends as the provider says, and its end is delivered then, since the agent
 //! heard it from its provider, unless the agent says its provider leaves it unread, when the daemon tells the agent of
 //! it as it tells of a delegated task's. A subagent its agent stops telling of before it ends, as when the
-//! provider's program stops, ends failed, and so does one a daemon that stops leaves running, as every turn left
-//! running does.
+//! provider's program stops, ends failed. One a daemon that stops leaves running is cancelled as the daemon starts
+//! again, as T3 Code cancels it, since no provider's program outlives the daemon, and the agent is told so, as of a
+//! delegated task's end, with the subagent's own name for its provider, by which the agent can run it again.
+//!
+//! A subagent the thread ran before may run again though no session of its provider's tells of it now, as when Claude
+//! sends a message to one after its adapter was replaced, or the daemon started again: [`Subagents::launched`] finds
+//! it in the thread's record, by its provider's name for it, and [`Subagents::revive`] runs it again as a new task
+//! whose child is the one it had, as T3 Code finds it in its own record and runs it again in the same child.
 //!
 //! The user may stop a subagent that runs, as T3 Code's Stop subagent does, where its provider offers a way to, with
 //! [`Started::stops`]: [`Natives::stop`] asks the provider, and the subagent is stopped once the provider says it
@@ -22,33 +28,54 @@ use crate::daemon::Daemon;
 use crate::delegation;
 use crate::thread::{Begun, Record, Sent, Thread};
 use lithium_protocol::{ItemId, ItemKind, Options, Selection, SendId, Task, TaskStatus, ThreadId};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-/// Where what agents say of their subagents goes: to [`run`], or nowhere, as for a thread no daemon serves.
+/// Where what agents say of their subagents goes: to [`run`], or nowhere, as for a thread no daemon serves; and what
+/// [`run`] has for each subagent's child to show, a feed for each run of its subagent that no relay showed before, in
+/// order, until the child's [`Relay`] takes it.
 #[derive(Clone)]
-pub(crate) struct Natives(Option<mpsc::UnboundedSender<Said>>);
+pub(crate) struct Natives {
+    said: Option<mpsc::UnboundedSender<Said>>,
+    feeds: Arc<Mutex<HashMap<ThreadId, VecDeque<mpsc::UnboundedReceiver<Relayed>>>>>,
+}
 
 impl Natives {
     /// Where what is said goes nowhere.
     pub(crate) fn none() -> Self {
-        Self(None)
+        Self { said: None, feeds: Arc::default() }
     }
 
     /// Where what is said goes to the receiver returned, which [`run`] reads.
     pub(crate) fn channel() -> (Self, mpsc::UnboundedReceiver<Said>) {
         let (said, heard) = mpsc::unbounded_channel();
-        (Self(Some(said)), heard)
+        (Self { said: Some(said), feeds: Arc::default() }, heard)
     }
 
     fn say(&self, said: Said) {
-        if let Some(sender) = &self.0 {
+        if let Some(sender) = &self.said {
             // Fails only once the daemon has stopped serving, when nothing is shown any more.
             let _ = sender.send(said);
         }
+    }
+
+    /// Leaves `feed` for the child `child`'s relay to show once it has shown what was left for it before.
+    fn feed(&self, child: ThreadId, feed: mpsc::UnboundedReceiver<Relayed>) {
+        self.feeds.lock().expect("the feeds are consistent").entry(child).or_default().push_back(feed);
+    }
+
+    /// The first of what was left for the child `child`'s relay to show and it has yet to take, if anything was.
+    fn fed(&self, child: ThreadId) -> Option<mpsc::UnboundedReceiver<Relayed>> {
+        let mut feeds = self.feeds.lock().expect("the feeds are consistent");
+        let left = feeds.get_mut(&child)?;
+        let first = left.pop_front();
+        if left.is_empty() {
+            feeds.remove(&child);
+        }
+        first
     }
 
     /// Stops the subagent that runs as the task `task` of the thread `parent`, as T3 Code's Stop subagent does: its
@@ -58,7 +85,7 @@ impl Natives {
     /// ended within [`STOP_WITHIN`], as T3 Code waits for it.
     pub(crate) async fn stop(&self, parent: ThreadId, task: u32) -> Result<(), String> {
         let (said, stopped) = oneshot::channel();
-        let asked = self.0.as_ref().is_some_and(|sender| sender.send(Said::Stop { parent, task, said }).is_ok());
+        let asked = self.said.as_ref().is_some_and(|sender| sender.send(Said::Stop { parent, task, said }).is_ok());
         if !asked {
             return Err(NOT_LIVE.to_owned());
         }
@@ -98,6 +125,16 @@ pub(crate) enum Said {
         at: Place,
         call: String,
         prompt: String,
+    },
+    /// A subagent the thread ran before, which no session told of until now, runs again, as [`Subagents::revive`]
+    /// says.
+    Revived {
+        key: u64,
+        at: Place,
+        native: String,
+        call: String,
+        prompt: String,
+        stops: Option<Stops>,
     },
     Progressed {
         key: u64,
@@ -166,6 +203,24 @@ impl Subagents {
     /// Tells of a subagent that `started`, which shows after the thread's latest item as it stands now.
     pub fn start(&self, started: Started) -> Subagent {
         told(&self.record, None, started)
+    }
+
+    /// The call that first started the subagent its provider names `native`, if the thread ran it before, as the
+    /// thread's record keeps it.
+    pub fn launched(&self, native: &str) -> Option<String> {
+        self.record.runs_of(native).into_iter().next().and_then(|first| first.request)
+    }
+
+    /// Tells of the subagent its provider names `native`, which the thread ran before, as [`Self::launched`] finds,
+    /// and which runs again by the call `call`, asked to do `prompt`, though no session told of it until now: it runs
+    /// as a new task, showing after the thread's latest item as it stands now, in the child it had, which shows
+    /// `prompt` as a message of its own, as [`Subagent::resume`] says; and `stops` asks its provider to stop it.
+    pub fn revive(&self, native: String, call: String, prompt: String, stops: Option<Stops>) -> Subagent {
+        let subagent =
+            Subagent { key: KEYS.fetch_add(1, Ordering::Relaxed), record: self.record.clone(), within: None };
+        let at = subagent.place();
+        subagent.say(Said::Revived { key: subagent.key, at, native, call, prompt, stops });
+        subagent
     }
 }
 
@@ -262,21 +317,24 @@ const GONE: &str = "The program that ran this subagent stopped before it finishe
 /// The task of a subagent whose agent stopped telling of it before it ended.
 const GONE_RESULT: &str = "The subagent's provider stopped telling of it before it finished.";
 
-/// The agent of a subagent's child, which shows as its turns what the subagent does, as [`run`] relays it.
+/// What a subagent's child says where a daemon that stopped left it running.
+pub(crate) const CUT_SHORT: &str = "The daemon stopped before this subagent finished.";
+
+/// The agent of a subagent's child, which shows as its turns what the subagent does, as [`run`] relays it, from what
+/// [`run`] leaves for it each time its subagent starts or runs again with no relay that shows it.
+#[derive(Default)]
 pub(crate) struct Relay {
     relayed: Option<mpsc::UnboundedReceiver<Relayed>>,
-}
-
-impl Relay {
-    /// The relay of a child no subagent runs any more, as one a daemon finds on starting: it has nothing to show.
-    pub(crate) fn closed() -> Self {
-        Self { relayed: None }
-    }
 }
 
 impl Agent for Relay {
     fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
+            // What it showed before is spent once its subagent's session no longer tells of it, as when that ended.
+            let spent = self.relayed.as_ref().is_none_or(|relayed| relayed.is_closed() && relayed.is_empty());
+            if spent && let Some(fed) = turn.subagents().record.natives().fed(turn.thread()) {
+                self.relayed = Some(fed);
+            }
             let Some(relayed) = &mut self.relayed else { return Err(TurnFailed(GONE.to_owned())) };
             // The provider has the prompt already, and the child runs from now on what the subagent was asked to.
             turn.handing_over()?;
@@ -416,6 +474,12 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
                     running.showing |= resume(running, after, call, prompt);
                 }
             }
+            Said::Revived { key, at, native, call, prompt, stops } => {
+                let Some((parent, after)) = placed(&daemon, &running, at).await else { continue };
+                if let Some(revived) = revive(&daemon, parent, after, native, call, prompt, stops) {
+                    running.insert(key, revived);
+                }
+            }
             Said::Progressed { key, progress } => {
                 if let Some(Running { parent, task, .. }) = running.get(&key) {
                     parent.progress(*task, progress);
@@ -515,8 +579,8 @@ async fn start(daemon: &Daemon, parent: Arc<Thread>, after: Option<ItemId>, star
         }
     };
     let (relaying, relayed) = mpsc::unbounded_channel();
-    let relay = Relay { relayed: Some(relayed) };
-    match daemon.start_subagent(&parent, &task, prompt, relay).await {
+    daemon.natives().feed(task.child, relayed);
+    match daemon.start_subagent(&parent, &task, prompt, Relay::default()).await {
         Ok(child) => {
             let stopping = Vec::new();
             Some(Running { parent, task: task.id, child, relaying, showing: true, native, stops, stopping })
@@ -533,26 +597,59 @@ async fn start(daemon: &Daemon, parent: Arc<Thread>, after: Option<ItemId>, star
 /// Runs the subagent `running` follows again, as a new task of its parent's by the call `call`, showing after the item
 /// `after`, whose child, the same, is given `prompt` as a message of its own; returns whether it was given it.
 fn resume(running: &mut Running, after: Option<ItemId>, call: String, prompt: String) -> bool {
-    let Running { parent, task, child, .. } = running;
-    let Some(ended) = parent.task(*task).filter(|task| task.ended.is_some()) else { return false };
-    let begun = parent.start_task(Some(&call), |id, _| Task {
+    let Some(ended) = running.parent.task(running.task).filter(|task| task.ended.is_some()) else { return false };
+    let Some(task) = again(&running.parent, ended, after, &call) else { return false };
+    running.task = task;
+    give(&running.child, prompt)
+}
+
+/// Runs again the subagent the agent's provider names `native`, which `parent` ran before and no session tells of now,
+/// as a new task by the call `call`, showing after the item `after`, in the child its last run had, which is given
+/// `prompt` as a message of its own and shows what the subagent does from then on; `stops` asks its provider to stop
+/// it. There is none where the thread never ran it, or its child is gone.
+fn revive(
+    daemon: &Daemon,
+    parent: Arc<Thread>,
+    after: Option<ItemId>,
+    native: String,
+    call: String,
+    prompt: String,
+    stops: Option<Stops>,
+) -> Option<Running> {
+    let last = parent.runs_of(&native).pop()?;
+    let child = daemon.thread(last.child)?;
+    let task = again(&parent, last, after, &call)?;
+    let (relaying, relayed) = mpsc::unbounded_channel();
+    daemon.natives().feed(child.id(), relayed);
+    let showing = give(&child, prompt);
+    Some(Running { parent, task, child, relaying, showing, native, stops, stopping: Vec::new() })
+}
+
+/// Records in `parent` a new task of the subagent whose run `run` was, by the call `call`, showing after the item
+/// `after`, and returns its number.
+fn again(parent: &Thread, run: Task, after: Option<ItemId>, call: &str) -> Option<u32> {
+    let begun = parent.start_task(Some(call), |id, _| Task {
         id,
-        request: Some(call.clone()),
+        request: Some(call.to_owned()),
         after,
         ended: None,
         delivered: None,
         progress: None,
-        ..ended
+        ..run
     });
-    let resumed = match begun {
-        Ok(Begun::New(resumed)) => resumed,
-        Ok(Begun::Again(_)) => return false,
+    match begun {
+        Ok(Begun::New(task)) => Some(task.id),
+        Ok(Begun::Again(_)) => None,
         Err(why) => {
             eprintln!("lithiumd: a subagent of thread {} was not kept as it ran again: {why}", parent.id().0);
-            return false;
+            None
         }
-    };
-    *task = resumed.id;
+    }
+}
+
+/// Gives a subagent's child `child` the message `prompt`, unattended, as its subagent was asked to do it; returns
+/// whether it was given it.
+fn give(child: &Thread, prompt: String) -> bool {
     let Ok(send_id) = SendId::new() else { return false };
     let sent = Sent { text: prompt, send_id, selection: None, steer: None, attachments: Vec::new(), unattended: true };
     if let Err(why) = child.send(sent) {
@@ -560,4 +657,24 @@ fn resume(running: &mut Running, after: Option<ItemId>, call: String, prompt: St
         return false;
     }
     true
+}
+
+/// Ends each task of `parent`'s whose subagent a daemon that stopped left running, as the daemon starts again, as T3
+/// Code ends one: no provider's program outlives the daemon, so none will say it ended. Each is cancelled, and the
+/// agent is told so in one message of the daemon's, with the subagent's own name for its provider, by which it may
+/// run it again, as T3 Code tells it in the message that continues its thread; but for those of a subagent's child,
+/// whose agent shows what its provider ran and is told nothing.
+pub(crate) fn cut_short(parent: &Thread) {
+    let cut: Vec<_> = (parent.unended_tasks().into_iter())
+        .filter_map(|task| {
+            let native = task.native?;
+            let why = format!(
+                "The daemon restarted, and this subagent was cancelled before it finished. It will not report back on \
+                 its own, so resume or restart it if you still need its result (id {native})."
+            );
+            Some((task.id, TaskStatus::Cancelled, delegation::inline(why)))
+        })
+        .collect();
+    let told = !parent.delegated_from().is_some_and(|from| from.native);
+    parent.end_tasks(cut, told);
 }

@@ -4,6 +4,9 @@
 //! their parent; and Claude Code says what it is doing and how it ended. A subagent Claude waits for, in the
 //! foreground, ends with the result of its call, which holds its report; one in the background, whose call is answered
 //! at once, ends as Claude Code says it did. A subagent may start subagents of its own, which run in the same session.
+//! Claude may run a subagent again by sending it a message, which Claude Code says as it says a start, naming the
+//! message's call; the subagent's own messages then name the call that first started it, which the thread's record
+//! keeps where no session of this adapter's started it, as T3 Code finds it in Claude Code's record of the subagent.
 //!
 //! Every line the adapter writes is heard here, whatever turn it falls in, since a subagent in the background goes on
 //! between turns, in the order the daemon reads them, each once.
@@ -165,6 +168,15 @@ impl Natives {
             }
             return;
         }
+        if let (Some(launch), Some(call)) = (told.launched(&task), call.clone()) {
+            // Run again by a message Claude sent it, which only the thread's record knows it by.
+            let prompt = heard.prompt.unwrap_or_default();
+            let revived = told.revive(task.clone(), call, prompt, Some(self.stops.clone()));
+            self.started.insert(task.clone(), Native::running(revived, None, true, false));
+            self.calls.insert(launch.clone(), task);
+            self.shown_early(&launch);
+            return;
+        }
         let launch = call.as_ref().and_then(|call| self.launches.remove(call));
         let (model, background, owner) =
             launch.map_or((None, false, None), |launch| (launch.model, launch.background, launch.owner));
@@ -178,23 +190,19 @@ impl Natives {
         let request = call.clone().unwrap_or_else(|| task.clone());
         let stops = Some(self.stops.clone());
         let started = Started { call: request, native: task.clone(), title, prompt, model: model.clone(), stops };
-        let native = Native {
-            told: told.start(started),
-            translator: Translator::default(),
-            model,
-            background: background || heard.is_backgrounded == Some(true),
-            forked: forked.is_some(),
-            said: None,
-            stopping: false,
-            ended: false,
-            replied: String::new(),
-        };
+        let background = background || heard.is_backgrounded == Some(true);
+        let native = Native::running(told.start(started), model, background, forked.is_some());
         self.started.insert(task.clone(), native);
         let Some(call) = call else { return };
         self.calls.insert(call.clone(), task);
-        let held = self.early.iter().position(|(owner, _)| *owner == call);
+        self.shown_early(&call);
+    }
+
+    /// Shows the messages held of the subagent the call `call` started, now that Claude Code has said it started.
+    fn shown_early(&mut self, call: &str) {
+        let held = self.early.iter().position(|(owner, _)| owner == call);
         for line in held.map(|at| self.early.remove(at).1).unwrap_or_default() {
-            self.show(&call, &line);
+            self.show(call, &line);
         }
     }
 
@@ -314,6 +322,13 @@ impl Natives {
 }
 
 impl Native {
+    /// A subagent that runs as `told` tells of, asked to run on `model`, in the `background` or not, and `forked` or not.
+    fn running(told: Subagent, model: Option<String>, background: bool, forked: bool) -> Self {
+        let translator = Translator::default();
+        let (said, stopping, ended, replied) = (None, false, false, String::new());
+        Self { told, translator, model, background, forked, said, stopping, ended, replied }
+    }
+
     /// Ends the subagent as `status`, coming to `result`, which its conversation shows as its last reply unless that
     /// says it already, as T3 Code shows it, and a failure's as why it failed.
     fn end(&mut self, status: TaskStatus, result: String) {
