@@ -21,7 +21,7 @@ use crate::attach::{self, Pasted};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
 use crate::chooser::{self, Chooser, Choosing, Chose};
-use crate::click::{Click, Clicks};
+use crate::click::{Click, Clicked, Clicks, Pointed};
 use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled};
 use crate::details::{self, Details};
 use crate::drafts::Drafts;
@@ -54,7 +54,7 @@ use lithium_protocol::{
     Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId,
     Task, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
 };
-use opentui::input::{Event, KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
+use opentui::input::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -141,9 +141,10 @@ pub fn build(
         .child(&tray)
         .child(&message);
     let others = Text::new(app, "").fg(theme.warning).padding_x(2).wrap(WrapMode::None).visible(false);
+    let clicks = Clicks::default();
     let choice = Choice::new(app, &room, &message);
     let find = FindLine::new(app, &room);
-    let menu = Menu::new(app, &room);
+    let menu = Menu::new(app, &room, &clicks);
     let body = View::new(app).column();
     let page = View::new(app)
         .column()
@@ -159,30 +160,29 @@ pub fn build(
         .child(&message_box);
     let now = Rc::new(now);
     let keys = Rc::new(RefCell::new(keys));
-    let clicks = Clicks::default();
     let mut list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
         let now = now.clone();
         move || now()
     });
     list.set_notifying(notifications.mode().hint());
-    let named = || KeysLine::new(&keys);
-    let changes = Changes::new(app, &room, named());
-    let terminal = TerminalPage::new(app, &room);
-    let chooser = Chooser::new(app, &room, named());
-    let agents = Agents::new(app, &room, named());
-    let actions = Actions::new(app, &room, named());
-    let accounts = Accounts::new(app, &room, named(), {
+    let named = || KeysLine::new(&keys, &clicks);
+    let changes = Changes::new(app, &room, named(), &clicks);
+    let terminal = TerminalPage::new(app, &room, &clicks);
+    let chooser = Chooser::new(app, &room, named(), &clicks);
+    let agents = Agents::new(app, &room, named(), &clicks);
+    let actions = Actions::new(app, &room, named(), &clicks);
+    let accounts = Accounts::new(app, &room, named(), &clicks, {
         let now = now.clone();
         Box::new(move || now())
     });
-    let rewind = Rewind::new(app, &room, named());
-    let search = Search::new(app, &room, named(), home.clone());
-    let issues = Issues::new(app, &room, named());
-    let schedules = Schedules::new(app, &room, named());
-    let writer = WriterPage::new(app, &room, named());
-    let machines_page = MachinesPage::new(app, &room, named());
+    let rewind = Rewind::new(app, &room, named(), &clicks);
+    let search = Search::new(app, &room, named(), &clicks, home.clone());
+    let issues = Issues::new(app, &room, named(), &clicks);
+    let schedules = Schedules::new(app, &room, named(), &clicks);
+    let writer = WriterPage::new(app, &room, named(), &clicks);
+    let machines_page = MachinesPage::new(app, &room, named(), &clicks);
     let page_keys = named();
-    page_keys.clicked_in(&clicks, &message_box, KeysShown::LowerBorder);
+    page_keys.clicked_in(&message_box, KeysShown::LowerBorder);
     let details = Details::new(app, &beside);
     let main = View::new(app).column().grow(1.0);
     main.add(&page).add(&changes.view).add(&terminal.view).add(&chooser.view).add(&agents.view).add(&actions.view);
@@ -194,7 +194,7 @@ pub fn build(
     let shown = match start {
         Start::Thread(thread) => {
             following.insert(At::new(on, thread.id));
-            Shown::Thread(Conversation::new(app, &room, *thread, true))
+            Shown::Thread(Conversation::new(app, &room, *thread, true, &clicks))
         }
         Start::New { agent, folder } => Shown::New(New::named(agent, folder)),
         Start::Projects { agent } => Shown::New(New::named(agent, String::new())),
@@ -286,6 +286,7 @@ pub fn build(
         history_at: 0,
         stepping: None,
         focused: true,
+        clicks: clicks.clone(),
         pressed: None,
         notifications,
         keys,
@@ -443,21 +444,20 @@ pub fn build(
     app.on_mouse({
         let (screen, drawing) = (screen.clone(), Rc::new(Cell::new(false)));
         move |cx, event| {
-            let then = screen.borrow_mut().mouse(cx.app(), event, clicks.under(event));
+            let then = screen.borrow_mut().mouse(cx.app(), event);
             match then {
                 // Pressed once the mouse event is done with, as a key that comes from the terminal is.
                 Some(Then::Press(key)) => cx.app().defer(move |cx| cx.app().dispatch(Event::Key(key))),
-                // Drawn once, with the next frame: rows drawn now would not be under the pointer until a frame showed
-                // them, and the wheel's turns before then would go past them.
-                Some(Then::DrawThreads) if !drawing.replace(true) => {
+                // Drawn once, with the next frame, however many turns of the wheel come before it.
+                Some(Then::Draw) if !drawing.replace(true) => {
                     let (screen, drawing) = (screen.clone(), drawing.clone());
                     cx.app().animate(move |cx, _| {
                         drawing.set(false);
-                        screen.borrow_mut().draw_threads(cx.app());
+                        screen.borrow_mut().draw(cx.app());
                         false
                     });
                 }
-                Some(Then::DrawThreads) | None => {}
+                Some(Then::Draw) | None => {}
             }
         }
     });
@@ -527,8 +527,8 @@ fn after_pause(
 enum Then {
     /// Press the key.
     Press(KeyEvent),
-    /// Draw the threads where the wheel has left them.
-    DrawThreads,
+    /// Draw what shows where the wheel has left its rows.
+    Draw,
 }
 
 /// What the clipboard gave when ctrl+v read it for an image.
@@ -995,8 +995,11 @@ struct Screen {
     stepping: Option<usize>,
     /// Whether the terminal has the user's focus, as it says, which it is taken to until it says otherwise.
     focused: bool,
-    /// What a click does where the left button went down, if anything, while the button is down.
-    pressed: Option<Option<Click>>,
+    /// What each widget says the mouse does on it.
+    clicks: Clicks,
+    /// What a click does where the left button went down, if anything, and the cell it went down in, while the
+    /// button is down.
+    pressed: Option<(Option<Click>, (u16, u16))>,
     notifications: Notifications,
     /// The keys that run the commands, as the table binds them, and the keybindings file over it.
     keys: Rc<RefCell<Keys>>,
@@ -1600,52 +1603,97 @@ impl Screen {
         }
     }
 
-    /// Acts on what the mouse did, `on` being what a click where the pointer is does, as the view that drew it says,
-    /// and says what is left to do for it, if anything is. A click is the left button pressed and let go on the
-    /// same thing with no text selected between, so that selecting text to copy it stays what it was. A click on a
-    /// key that a keys line names presses the key. A click on a row of the threads does what enter does there,
-    /// whether the threads have the keyboard or not, as T3 Code's sidebar opens a thread whatever has the focus. A
-    /// click on the page takes the keyboard back from the threads beside it, as the key that hides them does, so that
-    /// a click in the message box finds it with the keyboard. The wheel over the threads moves their rows; over a
+    /// Acts on what the mouse did, and says what is left to do for it, if anything is. A click is the left button
+    /// pressed and let go on the same thing with no text selected between, so that selecting text to copy it stays
+    /// what it was, and it does what the widget under it says a click does. A click on a key that a keys line names
+    /// presses the key, and one on a row does what the key that chooses does with the mark there. A click on the page
+    /// takes the keyboard back from the threads beside it, as the key that hides them does, so that a click in the
+    /// message box finds it with the keyboard. The wheel moves the rows of the view the pointer is over; over a
     /// conversation or the message box it is theirs already.
-    fn mouse(&mut self, app: &App, event: &MouseEvent, on: Option<Click>) -> Option<Then> {
-        let threads = match self.columns.threads {
-            0 => self.over == Some(Over::List),
-            columns => event.x < columns,
-        };
-        let by = match event.kind {
+    fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<Then> {
+        let on = self.clicks.under(event);
+        match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.pressed = Some(on);
+                self.pressed = Some((on, (event.x, event.y)));
                 return None;
             }
-            MouseEventKind::Up(MouseButton::Left) => 0,
-            MouseEventKind::ScrollUp => -1,
-            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::Up(MouseButton::Left) => {}
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                return self.clicks.turned(event).then_some(Then::Draw);
+            }
             _ => return None,
-        };
-        if by != 0 {
-            return threads.then(|| {
-                self.list.scroll(by);
-                Then::DrawThreads
-            });
         }
-        if self.pressed.take() != Some(on.clone()) || app.selected_text().is_some() {
+        let (pressed, at) = self.pressed.take()?;
+        // Pressed again where it just was, the button selects the word there, which nobody dragged over: on a thing
+        // a click acts on, that is a second click, and the word is let go.
+        let again = on.is_some() && at == (event.x, event.y);
+        if pressed != on || !(again || app.selected_text().is_none()) {
             return None;
         }
-        let page = !threads && event.x < self.columns.threads + self.columns.page;
-        if page && self.over == Some(Over::List) && self.works(app, Command::Threads) {
+        if again {
+            app.clear_selection();
+        }
+        let page = self.columns.threads..self.columns.threads + self.columns.page;
+        let beside = self.columns.threads > 0 && page.contains(&event.x);
+        if beside && self.over == Some(Over::List) && self.works(app, Command::Threads) {
             self.run(app, Command::Threads);
         }
-        match on? {
-            Click::Key(key) => Some(Then::Press(key)),
-            // Only the threads say so yet. A thread that is starting leaves by no key, and so by no click.
-            Click::Row(row) => {
-                if threads && !self.starting() && self.list.point(row) {
-                    self.list_key(app, &KeyEvent::new(KeyCode::Enter, Modifiers::NONE));
-                }
-                None
+        match on {
+            Some(Click::Key(key)) => Some(Then::Press(key)),
+            Some(Click::Row(row)) => Some(match self.point(app, row)? {
+                Pointed::Press(key) => Then::Press(key),
+                Pointed::Marked => Then::Draw,
+            }),
+            // It may have given a text box the keyboard, which a view's keys line then says.
+            None => Some(Then::Draw),
+        }
+    }
+
+    /// Puts the mark on `row` in the view that drew it, as a click on it does, and says what the click then comes to,
+    /// as the view says, if anything is left of it. A row of the threads does what enter does there at once, whether
+    /// the threads have the keyboard or not, as T3 Code's sidebar opens a thread whatever has the focus; every other
+    /// view that shows rows has the keyboard, so the key that chooses there reaches it.
+    fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
+        // A thread that is starting leaves by no key, and so by no click.
+        if !self.starting()
+            && let Some(pointed) = self.list.point(row)
+        {
+            if let Pointed::Press(key) = pointed {
+                self.list_key(app, &key);
+            }
+            return None;
+        }
+        match self.over {
+            None => self.point_page(app, row),
+            Some(Over::List | Over::Terminal) => None,
+            Some(Over::Changes) => self.changes.point(row),
+            Some(Over::Chooser) => self.chooser.point(app, row),
+            Some(Over::Agents) => self.agents.point(row),
+            Some(Over::Actions) => self.actions.point(app, row),
+            Some(Over::Rewind) => self.rewind.point(row),
+            Some(Over::Issues) => self.issues.point(row),
+            Some(Over::Search | Over::Keys) => self.search.point(row),
+            Some(Over::Accounts) => self.accounts.point(row),
+            Some(Over::Schedules) => self.schedules.point(app, row),
+            Some(Over::Writer) => self.writer.point(row),
+            Some(Over::Machines) => self.machines_page.point(row),
+        }
+    }
+
+    /// Puts the mark on `row` on the page, as [`Self::point`] does: in the menu above the message box, or among the
+    /// rows of the question that asks.
+    fn point_page(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
+        if let Some(pointed) = self.menu.point(row) {
+            return Some(pointed);
+        }
+        let Shown::Thread(conversation) = &self.shown else { return None };
+        let did = conversation.borrow_mut().point(app, row)?;
+        if let Key::Sends(messages) = did {
+            for message in messages {
+                (self.send)(self.on, message);
             }
         }
+        Some(Pointed::Marked)
     }
 
     /// Acts on `key` in the view `over`, which shows in the page's place, and says whether it did, as each view does
@@ -2571,7 +2619,7 @@ impl Screen {
         // A conversation of its own, so that a request of the thread before cannot pass for one of this thread's, nor
         // its answer keys act here before this thread's own moment.
         let reachable = self.following.contains(&At::new(machine, thread.id));
-        let conversation = Conversation::new(app, &self.room, thread, reachable);
+        let conversation = Conversation::new(app, &self.room, thread, reachable, &self.clicks);
         self.show_page(app, machine, Shown::Thread(conversation));
     }
 
@@ -3860,7 +3908,7 @@ impl Screen {
                 // The choice was the new thread's, which is now started.
                 self.choice.reset();
                 let agent = thread.agent.clone();
-                let conversation = Conversation::new(app, &self.room, thread, true);
+                let conversation = Conversation::new(app, &self.room, thread, true, &self.clicks);
                 self.body.add(&conversation.borrow().view);
                 let (Starting { first, files, first_id, selection, then_new, .. }, folder) =
                     match self.replace_shown(app, machine, Shown::Thread(conversation)) {
@@ -7480,5 +7528,27 @@ mod tests {
         assert!(lists(&threads), "{threads}");
         assert!(!lists(&page), "{page}");
         assert!(keys.contains("Search keys"), "{keys}");
+    }
+
+    /// The button let go is told to the widget it went down on, wherever the pointer is by then, so a press on a
+    /// choice dragged off it would reply to the question, which the agent then acts on, were that taken for a click.
+    #[test]
+    fn a_press_on_a_choice_let_go_off_it_replies_nothing() {
+        let (app, sent) = questioned(80, 30, vec![library()]);
+        sent.borrow_mut().clear();
+        let frame = settled(&app);
+        let row = frame.lines().position(|line| line.contains("Luxon")).unwrap() as u16;
+
+        app.mouse(MouseEventKind::Down(MouseButton::Left), 70, row);
+        app.mouse(MouseEventKind::Up(MouseButton::Left), 70, row - 8);
+        let dragged = unnamed(&sent.borrow());
+        app.click(70, row);
+
+        assert_eq!(dragged, Vec::new(), "a press let go elsewhere replied");
+        let reply = Reply::Chose(vec![1]);
+        assert_eq!(
+            unnamed(&sent.borrow()),
+            vec![ClientMessage::Reply { thread: THREAD, item: ItemId(3), question: 0, reply }]
+        );
     }
 }

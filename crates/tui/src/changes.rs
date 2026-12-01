@@ -8,11 +8,13 @@
 //! the folder, as [`printable`] leaves it, broken to fit, its every space kept, as it is laid out in rows. Only the
 //! rows that fit are given widgets, so a change of thousands of lines costs what a screenful does.
 
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{broken, columns, cut_end, cut_start, one_line, printable, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::KeysLine;
+use crate::keys_line::{KeysLine, Shown};
 use crate::machine::ThreadAt;
+use crate::window::Window;
 use lithium_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -66,11 +68,11 @@ pub struct Changes {
     keep: Option<String>,
     /// The paths of the files read, as the daemon sent them, in their order.
     sent: Vec<String>,
-    /// The file chosen, and the first of its rows shown.
+    /// The file chosen, and which of its rows show.
     chosen: usize,
-    top: usize,
-    /// The first of the files shown in their list.
-    files_top: usize,
+    change: Window,
+    /// Which of the files show in their list.
+    listed: Window<usize>,
     side_by_side: bool,
     /// The rows of the file chosen, as last laid out, for the width and the way they were laid out for.
     laid: Option<Laid>,
@@ -139,7 +141,7 @@ enum Hunked<'a> {
 
 impl Changes {
     /// A view of no changes, hidden.
-    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -165,6 +167,8 @@ impl Changes {
             .child(&rows)
             .child(&keys);
         view.visible(false);
+        named.clicked_in(&keys, Shown::Text);
+        let (change, listed) = (Window::over(clicks, &view), Window::over(clicks, &files));
         let colors = DiffColors::from_theme(&crate::theme::painted(&theme));
         Self {
             view,
@@ -184,8 +188,8 @@ impl Changes {
             keep: None,
             sent: Vec::new(),
             chosen: 0,
-            top: 0,
-            files_top: 0,
+            change,
+            listed,
             side_by_side: false,
             laid: None,
             theme,
@@ -203,7 +207,8 @@ impl Changes {
                 self.keep = self.sent.get(self.chosen).cloned();
             }
         } else {
-            (self.chosen, self.top, self.files_top, self.keep, self.turn) = (0, 0, 0, None, None);
+            (self.chosen, self.keep, self.turn) = (0, None, None);
+            self.to_first();
         }
         self.turn = self.turn.filter(|turn| turns.contains(turn));
         self.turns = turns;
@@ -260,25 +265,28 @@ impl Changes {
             if chosen == self.turn {
                 return None;
             }
-            (self.turn, self.chosen, self.top, self.files_top, self.keep) = (chosen, 0, 0, 0, None);
+            (self.turn, self.chosen, self.keep) = (chosen, 0, None);
+            self.to_first();
             return Some(Asked::Read);
         }
         // Too narrow for two sides, s would change nothing, so it keeps what was chosen for a wider terminal.
         if key.matches("s") {
             if self.room.width() >= SIDE_BY_SIDE_LEAST {
                 self.side_by_side = !self.side_by_side;
-                self.top = 0;
+                self.change.to_first();
             }
             return None;
         }
         let files = self.files_read();
         let step = |chosen: usize, by: isize| chosen.saturating_add_signed(by).min(files.saturating_sub(1));
         if key.matches("tab") {
-            (self.chosen, self.top) = (step(self.chosen, 1), 0);
+            self.chosen = step(self.chosen, 1);
+            self.change.to_first();
             return None;
         }
         if key.matches("shift+tab") {
-            (self.chosen, self.top) = (step(self.chosen, -1), 0);
+            self.chosen = step(self.chosen, -1);
+            self.change.to_first();
             return None;
         }
         let page = isize::try_from(self.parts(app).change).unwrap_or(1).max(1);
@@ -291,8 +299,22 @@ impl Changes {
             () if key.matches("end") => isize::MAX,
             () => return None,
         };
-        self.top = self.top.saturating_add_signed(by);
+        self.change.scroll(by);
         None
+    }
+
+    /// Chooses the file on `row`, if it is one of the files listed, as a click on it does, and no more: its change
+    /// shows from its first row, as tab leaves it.
+    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+        self.chosen = self.listed.pointed(row)?;
+        self.change.to_first();
+        Some(Pointed::Marked)
+    }
+
+    /// Shows the files and the change of the one chosen from their first rows.
+    fn to_first(&self) {
+        self.change.to_first();
+        self.listed.to_first();
     }
 
     /// How the page's rows go, but the bar's, the notes', and the keys': to the list of files, a third of them at
@@ -464,11 +486,12 @@ impl Changes {
     fn draw_files(&mut self, app: &App, room: usize) {
         let State::Read(diff) = &self.state else { return };
         let inside = usize::from(self.room.width()).saturating_sub(2);
-        self.files_top = self.files_top.min(self.chosen).max((self.chosen + 1).saturating_sub(room));
+        let shown = self.listed.show_with(diff.files.len(), room, self.chosen);
         self.files.height(u16::try_from(room).unwrap_or(u16::MAX));
-        for (number, file) in diff.files.iter().enumerate().skip(self.files_top).take(room) {
+        for (number, file) in diff.files.iter().enumerate().skip(shown.start).take(shown.len()) {
             let chosen = number == self.chosen;
             let row = View::new(app).row().padding_x(1).overflow(Overflow::Hidden).height(1);
+            self.listed.row(&row, number);
             if chosen {
                 row.bg(self.theme.surface);
             }
@@ -511,8 +534,7 @@ impl Changes {
             return;
         }
         let laid = self.laid.as_ref().expect("laid out above");
-        self.top = self.top.min(laid.rows.len().saturating_sub(room));
-        for row in laid.rows.iter().skip(self.top).take(room) {
+        for row in &laid.rows[self.change.show(laid.rows.len(), room, None)] {
             self.rows.add(&self.drawn(app, laid, row));
         }
     }

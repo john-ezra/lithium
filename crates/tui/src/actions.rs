@@ -9,11 +9,14 @@
 //! shows until another is run or the view is closed. What the daemon sends is from outside, so each path and each
 //! reason is made one line before it shows.
 
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{columns, cut_end, cut_start, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::KeysLine;
+use crate::keys::key_named;
+use crate::keys_line::{KeysLine, Shown};
 use crate::machine::ThreadAt;
+use crate::window::Window;
 use lithium_protocol::{GitAct, GitAction, GitDone, GitStatus, PullRequestState};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -45,12 +48,11 @@ enum Stage {
     Confirm(Pending),
 }
 
-/// A commit being reviewed: the files left out of it, which of the files is chosen, and whether the keyboard is on
-/// the files or on the message.
+/// A commit being reviewed: the files left out of it, and which of the files is chosen. The keyboard is on the
+/// message while its box has it, and else on the files.
 struct Form {
     excluded: HashSet<String>,
     cursor: usize,
-    on_files: bool,
 }
 
 /// An action on the default branch, waiting for the user to say whether to go on there, on a new branch, or not.
@@ -105,6 +107,8 @@ pub struct Actions {
     /// kind.
     asked: u64,
     requests: u64,
+    /// Which of the folder's files show.
+    window: Window<usize>,
     /// Whether the latest request for where the folder stands is yet to be answered.
     reading: bool,
     /// The action running, by its request, and the step it has begun, if it has said.
@@ -113,7 +117,7 @@ pub struct Actions {
 }
 
 impl Actions {
-    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -139,6 +143,8 @@ impl Actions {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&message_box).child(&keys);
         view.visible(false);
+        named.clicked_in(&keys, Shown::Text);
+        let window = Window::over(clicks, &view);
         Self {
             view,
             title,
@@ -155,6 +161,7 @@ impl Actions {
             stage: Stage::Menu,
             asked: 0,
             requests: 0,
+            window,
             reading: false,
             running: None,
             said: None,
@@ -281,7 +288,8 @@ impl Actions {
             };
         }
         if key.matches("c") && idle && menu[0].1.is_none() {
-            self.stage = Stage::Commit(Form { excluded: HashSet::new(), cursor: 0, on_files: false });
+            self.stage = Stage::Commit(Form { excluded: HashSet::new(), cursor: 0 });
+            self.window.to_first();
             self.message_box.visible(true);
             self.message.focus();
         }
@@ -336,7 +344,7 @@ impl Actions {
     fn form_key(&mut self, app: &App, key: &KeyEvent, reachable: bool) -> (bool, Option<Asked>) {
         let files: Vec<String> =
             self.status().map(|status| status.files.iter().map(|file| file.path.clone()).collect()).unwrap_or_default();
-        let acts = self.acts(reachable);
+        let (acts, on_files) = (self.acts(reachable), self.on_files());
         let Stage::Commit(form) = &mut self.stage else { return (false, None) };
         if key.matches("escape") {
             self.stage = Stage::Menu;
@@ -346,11 +354,10 @@ impl Actions {
             return (true, None);
         }
         if key.matches("tab") {
-            form.on_files = !form.on_files;
-            if form.on_files {
-                app.blur()
-            } else {
+            if on_files {
                 self.message.focus()
+            } else {
+                app.blur()
             }
             return (true, None);
         }
@@ -369,7 +376,7 @@ impl Actions {
             app.blur();
             return (true, self.run(act));
         }
-        if !form.on_files {
+        if !on_files {
             return (false, None);
         }
         let last = files.len().saturating_sub(1);
@@ -389,6 +396,21 @@ impl Actions {
             () => {}
         }
         (true, None)
+    }
+
+    /// Whether the keyboard is on the files of a commit being reviewed, rather than in its message.
+    fn on_files(&self) -> bool {
+        !self.message.is_focused()
+    }
+
+    /// Puts the mark on `row`, if it is one of the files of a commit being reviewed, and the keyboard on the files, as
+    /// a click on it does, which then does what space does there.
+    pub fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
+        let at = self.window.pointed(row)?;
+        let Stage::Commit(form) = &mut self.stage else { return None };
+        form.cursor = at;
+        app.blur();
+        key_named("space").map(Pointed::Press)
     }
 
     /// Draws the view as it stands, for the thread `title`, whose folder shows as `folder`, saying `down` of the link
@@ -414,7 +436,7 @@ impl Actions {
         let mut lines = self.place_lines(app, folder, inside);
         let left = room.saturating_sub(lines.len());
         lines.extend(match &self.stage {
-            Stage::Menu => self.menu_lines(app, inside),
+            Stage::Menu => self.menu_lines(app, inside, left),
             Stage::Commit(form) => self.form_lines(app, form, inside, left),
             Stage::Confirm(pending) => self.confirm_lines(app, pending, inside),
         });
@@ -422,7 +444,7 @@ impl Actions {
             lines.extend([Line::blank(), said]);
         }
         for line in lines.into_iter().take(room) {
-            self.rows.add(&line.view(app));
+            self.rows.add(&line.show(app, &self.window));
         }
         self.keys.set_text(self.named.row(app, self.key_names(reachable), usize::from(width)));
     }
@@ -460,7 +482,9 @@ impl Actions {
         lines
     }
 
-    fn menu_lines(&self, app: &App, inside: usize) -> Vec<Line> {
+    /// The menu's lines, in at most `room` rows, which the files take what is left of. An action that can run now
+    /// takes a click, which presses its key.
+    fn menu_lines(&self, app: &App, inside: usize, room: usize) -> Vec<Line> {
         let theme = &self.theme;
         let status = self.status();
         let busy = self.running.is_some();
@@ -472,15 +496,20 @@ impl Actions {
             Some(_) => (theme.muted, ""),
             None => (theme.muted, quick.hint),
         };
-        lines.push(Line::item(app, "enter", quick.label, hint, color, inside));
+        let item = |key, label, said, color| {
+            let item = Line::item(app, key, label, said, color, inside);
+            if color == theme.foreground { item.pressing(key) } else { item }
+        };
+        lines.push(item("enter", quick.label, hint, color));
         if let Some(status) = status {
             for (key, (label, reason)) in ["c", "p", "r"].into_iter().zip(menu(status)) {
                 let reason = if busy { Some(BUSY) } else { reason };
                 let color = if reason.is_some() || self.reading { theme.muted } else { theme.foreground };
-                lines.push(Line::item(app, key, label, reason.unwrap_or_default(), color, inside));
+                lines.push(item(key, label, reason.unwrap_or_default(), color));
             }
             lines.push(Line::blank());
-            lines.extend(files_lines(app, status, None, inside, usize::MAX, theme));
+            let room = room.saturating_sub(lines.len());
+            lines.extend(files_lines(app, status, None, inside, room, theme, &self.window));
         }
         lines
     }
@@ -491,7 +520,8 @@ impl Actions {
         let said = "Review and confirm your commit. Leave the message blank to auto-generate one.";
         let mut lines = vec![Line::text(cut_end(app, &format!(" {said}"), inside), theme.muted), Line::blank()];
         if let Some(status) = self.status() {
-            lines.extend(files_lines(app, status, Some(form), inside, room.saturating_sub(lines.len()), theme));
+            let (form, room) = (Some((form, self.on_files())), room.saturating_sub(lines.len()));
+            lines.extend(files_lines(app, status, form, inside, room, theme, &self.window));
         }
         lines
     }
@@ -511,11 +541,12 @@ impl Actions {
             lines.push(Line::text(format!(" {line}"), theme.muted));
         }
         lines.push(Line::blank());
-        lines.push(Line::item(app, "enter", &continues, "", theme.foreground, inside));
+        let item = |key, label| Line::item(app, key, label, "", theme.foreground, inside).pressing(key);
+        lines.push(item("enter", &continues));
         if unavailable.is_none() {
-            lines.push(Line::item(app, "f", "Check out feature branch & continue", "", theme.foreground, inside));
+            lines.push(item("f", "Check out feature branch & continue"));
         }
-        lines.push(Line::item(app, "esc", "Abort", "", theme.foreground, inside));
+        lines.push(item("esc", "Abort"));
         lines
     }
 
@@ -554,15 +585,15 @@ impl Actions {
                 .flatten()
                 .collect()
             }
-            Stage::Commit(form) => [
+            Stage::Commit(_) => [
                 idle.then_some(Hint::own("enter", "commit")),
                 idle.then_some(Hint::own("ctrl+n", "commit on new branch")),
-                Some(if form.on_files { Hint::own("tab", "message") } else { Hint::own("tab", "files") }),
-                form.on_files.then_some(Hint::own("space", "include")),
-                form.on_files.then_some(Hint::own("a", "all")),
+                Some(if self.on_files() { Hint::own("tab", "message") } else { Hint::own("tab", "files") }),
+                self.on_files().then_some(Hint::own("space", "include")),
+                self.on_files().then_some(Hint::own("a", "all")),
                 Some(Hint::own("esc", "cancel")),
                 Some(Hint::own("ctrl+c", "quit")),
-                (!form.on_files).then_some(Hint::own("shift+enter", "new line")),
+                (!self.on_files()).then_some(Hint::own("shift+enter", "new line")),
             ]
             .into_iter()
             .flatten()
@@ -595,18 +626,19 @@ fn quick_key(quick: &Quick) -> Hint {
     }
 }
 
-/// The files a commit of everything would hold, each with its lines gained and lost, and the sums of those included;
-/// for a commit being reviewed, `form`, those left out marked so and the one chosen marked, as many as `room` rows
-/// hold around the chosen.
+/// The files a commit of everything would hold, each with its lines gained and lost, and the sums of those included,
+/// as many as `window` shows of them in `room` rows; for a commit being reviewed, `form`, with whether the keyboard is
+/// on its files, those left out marked so, the one chosen marked and kept in view, and each taking a click.
 fn files_lines(
     app: &App,
     status: &GitStatus,
-    form: Option<&Form>,
+    form: Option<(&Form, bool)>,
     inside: usize,
     room: usize,
     theme: &Theme,
+    window: &Window<usize>,
 ) -> Vec<Line> {
-    let excluded = |path: &str| form.is_some_and(|form| form.excluded.contains(path));
+    let excluded = |path: &str| form.is_some_and(|(form, _)| form.excluded.contains(path));
     let included: Vec<_> = status.files.iter().filter(|file| !excluded(&file.path)).collect();
     let (gained, lost) =
         included.iter().fold((0, 0), |(gained, lost), file| (gained + file.insertions, lost + file.deletions));
@@ -620,10 +652,10 @@ fn files_lines(
         lines.push(Line::text("   none", theme.foreground));
         return lines;
     }
-    let cursor = form.filter(|form| form.on_files).map(|form| form.cursor);
-    let shown = room.saturating_sub(1).max(1);
-    let top = cursor.map_or(0, |cursor| (cursor + 1).saturating_sub(shown));
-    for (at, file) in status.files.iter().enumerate().skip(top).take(shown) {
+    let cursor = form.filter(|(_, on_files)| *on_files).map(|(form, _)| form.cursor);
+    let rows = room.saturating_sub(1).max(1);
+    let shown = window.show(status.files.len(), rows, cursor.map(|cursor| (cursor, cursor..cursor + 1)));
+    for (at, file) in status.files.iter().enumerate().skip(shown.start).take(shown.len()) {
         let mark = if cursor == Some(at) { "›" } else { " " };
         let check = match form {
             Some(_) if excluded(&file.path) => "[ ] ",
@@ -639,7 +671,8 @@ fn files_lines(
         let path_room = inside.saturating_sub(columns(app, &lead) + columns(app, &counts) + 2);
         let path = cut_start(app, &one_line(app, &file.path), path_room);
         let color = if excluded(&file.path) { theme.muted } else { theme.foreground };
-        lines.push(Line::text(format!("{lead}{path}"), color).ending(Some(&counts), theme.muted));
+        let line = Line::text(format!("{lead}{path}"), color).ending(Some(&counts), theme.muted);
+        lines.push(if form.is_some() { line.marked(at) } else { line });
     }
     lines
 }
@@ -775,16 +808,26 @@ fn feature_branch_unavailable(pending: &Pending, status: Option<&GitStatus>) -> 
     })
 }
 
-/// A row of the view: text on its left, in a color, and on its right something quieter, if anything.
+/// A row of the view: text on its left, in a color, and on its right something quieter, if anything; and what a
+/// click on it does, if anything.
 pub(crate) struct Line {
     text: String,
     color: Color,
     end: Option<(String, Color)>,
+    does: Option<Does>,
+}
+
+/// What a click on a line does.
+enum Does {
+    /// What pressing the key the line names does.
+    Press(KeyEvent),
+    /// What the key that chooses does with the mark on it, the line being this one of those that take the mark.
+    Mark(usize),
 }
 
 impl Line {
     pub(crate) fn text(text: impl Into<String>, color: Color) -> Self {
-        Self { text: text.into(), color, end: None }
+        Self { text: text.into(), color, end: None, does: None }
     }
 
     pub(crate) fn blank() -> Self {
@@ -801,7 +844,7 @@ impl Line {
         let text = format!(" {key:<7}{label}");
         let room = inside.saturating_sub(columns(app, &text) + 2);
         let said = (!said.is_empty()).then(|| cut_end(app, said, room));
-        Self { text, color, end: said.map(|said| (said, color)) }
+        Self { text, color, end: said.map(|said| (said, color)), does: None }
     }
 
     pub(crate) fn ending(mut self, end: Option<&str>, color: Color) -> Self {
@@ -809,11 +852,29 @@ impl Line {
         self
     }
 
-    pub(crate) fn view(self, app: &App) -> View {
+    /// The line, a click on which presses the key `key` names, which is the key that acts on it.
+    pub(crate) fn pressing(mut self, key: &str) -> Self {
+        self.does = key_named(key).map(Does::Press);
+        self
+    }
+
+    /// The line, a click on which acts with the view's mark on it, as the `at`th of the lines that take the mark.
+    pub(crate) fn marked(mut self, at: usize) -> Self {
+        self.does = Some(Does::Mark(at));
+        self
+    }
+
+    /// The widget that shows the line, a click on which does what the line says, as `window` is told.
+    pub(crate) fn show(self, app: &App, window: &Window<usize>) -> View {
         let view = View::new(app).row().justify(Justify::SpaceBetween).overflow(Overflow::Hidden);
         view.add(&Text::new(app, self.text).fg(self.color).wrap(WrapMode::None));
         if let Some((end, color)) = self.end {
             view.add(&Text::new(app, format!("{end} ")).fg(color).shrink(0.0).wrap(WrapMode::None));
+        }
+        match self.does {
+            Some(Does::Press(key)) => window.key(&view, key),
+            Some(Does::Mark(at)) => window.row(&view, at),
+            None => {}
         }
         view
     }

@@ -19,7 +19,7 @@
 
 use crate::browse::{Browser, NEEDS_PROJECT, Step};
 use crate::chooser::{Drawn, draw_choices};
-use crate::click::{Click, Clicks};
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::ARM_AFTER;
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
@@ -28,6 +28,7 @@ use crate::keys::{Command, Hint, Keys, Place, Pressed, entry_of};
 use crate::keys_line::{self, KeysLine, Shown};
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
+use crate::window::Window;
 use lithium_protocol::{
     ClientMessage, Head, Listed, Organize, Project, ProjectId, PullRequestBadge, PullRequestStanding, Removable,
     Retitled, SendId, ThreadId, ThreadState, ThreadSummary, Uncommitted,
@@ -157,8 +158,6 @@ pub struct List {
     keys_margin: View,
     /// What the keys line names, which the keys view lists whole.
     pub named: KeysLine,
-    /// Where the list says what a click on each of its rows does.
-    clicks: Clicks,
     projects: HashMap<ProjectAt, Project>,
     threads: HashMap<ThreadAt, ThreadSummary>,
     /// The scratch folder of each machine whose daemon offers threads without a project, whose project is the one
@@ -186,14 +185,11 @@ pub struct List {
     covered: bool,
     /// The time by the machine's clock, in seconds since the Unix epoch, for how long ago a thread was archived.
     now: Box<dyn Fn() -> u64>,
-    /// The first of the list's lines shown, its rows and, in the column, the blank lines between its projects.
-    top: usize,
-    /// Whether the wheel has moved the rows since the row kept in view, `kept`, last became another: until it does,
-    /// the rows stay where the wheel left them, though that row is then out of view.
-    wheeled: bool,
-    kept: Option<Spot>,
-    /// The rows the list last drew, in order, which a page up or down moves by as many as, and a click chooses among.
-    drawn: Vec<Spot>,
+    /// Which of the list's lines show, its rows and, in the column, the blank lines between its projects: those that
+    /// keep in view the row chosen, or without the keyboard the open thread's.
+    window: Window<Spot>,
+    /// Which lines show of what the list asks the user to choose among, the machines or the folders under one typed.
+    asked: Window<usize>,
     home: Option<String>,
     machines: Machines,
     /// The word for the link to each machine's daemon that is down, while it is.
@@ -589,13 +585,14 @@ impl List {
         let folders = View::new(app).column().shrink(0.0).visible(false);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let keys_margin = View::new(app).shrink(0.0).child(&keys);
-        let named = KeysLine::new(&bindings);
-        named.clicked_in(clicks, &keys, Shown::Text);
+        let named = KeysLine::new(&bindings, clicks);
+        named.clicked_in(&keys, Shown::Text);
         let foot = View::new(app).column().shrink(0.0).child(&notice).child(&choices).child(&typing).child(&folders);
         let foot = foot.child(&keys_margin);
         // As wide as its room, which the screen gives it.
         let view = View::new(app).column().shrink(0.0).child(&bar).child(&rows).child(&foot);
         view.visible(false);
+        let (window, asked) = (Window::over(clicks, &view), Window::over(clicks, &folders));
         let mut list = Self {
             view,
             room: room.clone(),
@@ -620,7 +617,6 @@ impl List {
             notice,
             keys,
             keys_margin,
-            clicks: clicks.clone(),
             projects: HashMap::new(),
             threads: HashMap::new(),
             scratch: HashMap::new(),
@@ -633,10 +629,8 @@ impl List {
             drafting: None,
             covered: false,
             now: Box::new(now),
-            top: 0,
-            wheeled: false,
-            kept: None,
-            drawn: Vec::new(),
+            window,
+            asked,
             home,
             machines,
             down: HashMap::new(),
@@ -992,7 +986,7 @@ impl List {
     pub fn show(&mut self, behind: bool, here: &Here) {
         self.behind = behind;
         self.keyboard = true;
-        self.wheeled = false;
+        self.window.follow();
         self.take_here(here);
         self.choose_for(here.thread);
     }
@@ -1009,7 +1003,7 @@ impl List {
     /// the archived threads, if it shows them, for the others.
     pub fn hide(&mut self) {
         self.keyboard = false;
-        self.wheeled = false;
+        self.window.follow();
         self.archive = false;
         self.confirming = None;
         self.asking = None;
@@ -1256,7 +1250,7 @@ impl List {
             return self.answered(app, key, asking, here);
         }
         self.said = None;
-        let page = isize::try_from(self.drawn.len()).unwrap_or(1).max(1);
+        let page = isize::try_from(self.window.count()).unwrap_or(1).max(1);
         let moved = match () {
             () if key.matches("up") => Some(-1),
             () if key.matches("down") => Some(1),
@@ -1294,18 +1288,21 @@ impl List {
         }
     }
 
-    /// Puts the mark on the `row`th of the rows drawn, counted from the first, as a click on it does before it does
-    /// what enter does there, and says whether it did: not while the list asks something, which enter would answer.
-    pub fn point(&mut self, row: usize) -> bool {
-        let pointed = self.drawn.get(row).copied().filter(|_| !self.asks_the_user());
-        self.cursor = pointed.or(self.cursor);
-        pointed.is_some()
-    }
-
-    /// Moves the rows `by` lines, down for more, as the wheel does, and leaves the mark where it is.
-    pub fn scroll(&mut self, by: isize) {
-        self.top = self.top.saturating_add_signed(by);
-        self.wheeled = true;
+    /// Puts the mark on `row`, if it is one of the rows drawn, as a click on it does, which then does what enter does
+    /// there. While the list asks something, which enter would answer, the rows it asks the user to choose among take
+    /// the mark, and its threads and projects do not.
+    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+        if let Some(spot) = self.window.pointed(row).filter(|_| !self.asks_the_user()) {
+            self.cursor = Some(spot);
+            return Some(Pointed::enter());
+        }
+        let (at, machines) = (self.asked.pointed(row)?, self.can_add_on());
+        match &mut self.asking {
+            Some(Asking::Machine(on)) => *on = *machines.get(at)?,
+            Some(Asking::Folder(browser)) => browser.highlight(at),
+            _ => return None,
+        }
+        Some(Pointed::enter())
     }
 
     /// The row chosen, which is none where no row fits, since none is drawn.
@@ -1384,7 +1381,7 @@ impl List {
                 self.archive = !self.archive;
                 if self.archive {
                     self.cursor = None;
-                    self.top = 0;
+                    self.window.to_first();
                 } else {
                     self.choose_for(None);
                 }
@@ -1610,6 +1607,7 @@ impl List {
     /// Asks the user for the folder to add as a project of `machine`, starting from `value`, and browses to it.
     fn ask_folder(&mut self, machine: Machine, value: &str, here: &Here) {
         let from = self.start_from(machine, here).map(str::to_owned);
+        self.asked.to_first();
         self.ask(Asking::Folder(Browser::new(machine, from)), value);
     }
 
@@ -1955,7 +1953,6 @@ impl List {
         self.draw_machines(app);
         let room = self.fits(app, keys);
         self.rows.clear();
-        self.drawn.clear();
         let open = self.row_shown(self.here);
         let rows =
             rows(&self.projects, &self.threads, &self.scratch, self.archive, self.settled_open, open, self.drafting);
@@ -1986,28 +1983,25 @@ impl List {
             lines.push(Some(row));
         }
         let kept = if self.keyboard { self.cursor } else { open };
-        self.wheeled &= kept == self.kept;
-        self.kept = kept;
         let at = lines.iter().position(|line| line.is_some_and(|row| Some(row.spot()) == kept) && kept.is_some());
-        if let Some(at) = at.filter(|_| !self.wheeled) {
+        let kept = kept.zip(at).map(|(kept, at)| {
             // A project directly above the thread kept in view comes into view with it.
             let from = match (at.checked_sub(1).and_then(|above| lines[above]), lines[at]) {
                 (Some(Row::Project(..)), Some(Row::Thread { .. })) => at - 1,
                 _ => at,
             };
-            self.top = self.top.min(from).max((at + 1).saturating_sub(room));
-        }
-        self.top = self.top.min(lines.len().saturating_sub(room));
+            (kept, from..at + 1)
+        });
+        let first = self.window.show(lines.len(), room, kept).start;
         // The rows begin with a row, not with the blank line above it.
-        let from = self.top + usize::from(lines.get(self.top).is_some_and(Option::is_none));
+        let from = first + usize::from(lines.get(first).is_some_and(Option::is_none));
         for line in lines.iter().skip(from).take(room) {
             let Some(row) = line else {
                 self.rows.add(&View::new(app).height(1).shrink(0.0));
                 continue;
             };
             let view = View::new(app).row().padding_edge(Edge::Right, 1).overflow(Overflow::Hidden);
-            self.clicks.on(&view, Click::Row(self.drawn.len()));
-            self.drawn.push(row.spot());
+            self.window.row(&view, row.spot());
             let chosen = self.keyboard && Some(row.spot()) == self.cursor;
             let is_open = Some(row.spot()) == open;
             if chosen {
@@ -2148,7 +2142,9 @@ impl List {
             Drawn::Choice { name, description: String::new(), chosen: false, on_cursor: row == place }
         });
         let lines: Vec<Drawn> = std::iter::once(Drawn::Heading("Add project on".to_owned())).chain(named).collect();
-        draw_choices(app, &self.choices, &lines, 0, lines.len(), self.inside(), &self.theme);
+        let inside = self.inside();
+        self.asked.to_first();
+        draw_choices(app, &self.choices, &lines, &self.asked, lines.len(), inside, &self.theme);
         self.choices.visible(true);
     }
 
@@ -2161,12 +2157,8 @@ impl List {
             return;
         };
         let (lines, rows) = (browser.lines(app, &self.input.value()), self.folder_rows(app, browser, room));
-        let (inside, top) = (self.inside(), browser.top);
-        let top = draw_choices(app, &self.folders, &lines, top, rows, inside, &self.theme);
+        draw_choices(app, &self.folders, &lines, &self.asked, rows, self.inside(), &self.theme);
         self.folders.visible(rows > 0);
-        if let Some(Asking::Folder(browser)) = &mut self.asking {
-            browser.top = top;
-        }
     }
 
     /// The keys that work in the list as it stands, but for a confirmation's, the most important first, `here` being

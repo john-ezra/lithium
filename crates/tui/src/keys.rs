@@ -396,9 +396,18 @@ impl Hint {
 
     /// The key it names, for a click on it to press, where it names one key and not several or any.
     pub fn pressed(&self) -> Option<KeyEvent> {
-        let named = shortcut(&self.key)?;
-        Some(KeyEvent::new(named.code(), named.modifiers()))
+        key_named(&self.key)
     }
+}
+
+/// How a question names every key but the one that confirms it.
+const ANY_OTHER_KEY: &str = "any other key";
+
+/// The key `name` names as a keys line names it, where it names one key and not several. Named as any key but the
+/// one that confirms, it is escape, which is one of them.
+pub fn key_named(name: &str) -> Option<KeyEvent> {
+    let named = shortcut(if name == ANY_OTHER_KEY { "escape" } else { name })?;
+    Some(KeyEvent::new(named.code(), named.modifiers()))
 }
 
 impl std::fmt::Display for Hint {

@@ -2,11 +2,13 @@
 //! then the tasks it delegated, newest first, each with where it stands, what it is, and what it runs on. Enter opens
 //! the one chosen, and x stops one that runs, as escape on its own page would.
 
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::KeysLine;
+use crate::keys_line::{KeysLine, Shown};
 use crate::machine::ThreadAt;
+use crate::window::Window;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -45,6 +47,8 @@ pub struct Agents {
     shown: Vec<Agent>,
     /// The row chosen.
     cursor: usize,
+    /// Which of the rows show.
+    window: Window<usize>,
     theme: Theme,
     /// Where it draws.
     room: Room,
@@ -65,7 +69,7 @@ const KEYS: &[Hint] = &[
 ];
 
 impl Agents {
-    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -73,12 +77,15 @@ impl Agents {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&keys);
         view.visible(false);
-        Self { view, title, rows, keys, named, shown: Vec::new(), cursor: 0, theme, room: room.clone() }
+        named.clicked_in(&keys, Shown::Text);
+        let window = Window::over(clicks, &view);
+        Self { view, title, rows, keys, named, shown: Vec::new(), cursor: 0, window, theme, room: room.clone() }
     }
 
     /// Shows the agents of the thread `title`, `agents`, from the first.
     pub fn show(&mut self, app: &App, title: &str, agents: Vec<Agent>) {
         self.cursor = 0;
+        self.window.to_first();
         self.view.visible(true);
         self.draw(app, title, agents);
     }
@@ -106,6 +113,13 @@ impl Agents {
         None
     }
 
+    /// Puts the mark on `row`, if it is one of the rows drawn, as a click on it does, which then does what enter does
+    /// there.
+    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+        self.cursor = self.window.pointed(row)?;
+        Some(Pointed::enter())
+    }
+
     /// Draws the agents of the thread `title`, `agents`, as they stand now, keeping the row chosen where it can.
     pub fn draw(&mut self, app: &App, title: &str, agents: Vec<Agent>) {
         let row = |agent: &Agent| (agent.thread, agent.task);
@@ -120,12 +134,13 @@ impl Agents {
         self.rows.clear();
         let theme = &self.theme;
         let room = usize::from(height).saturating_sub(2);
-        let top = (self.cursor + 1).saturating_sub(room);
+        let shown = self.window.show_with(self.shown.len(), room, self.cursor);
         if self.shown.is_empty() {
             self.rows.add(&Text::new(app, cut_end(app, "  No agents yet.", inside)).fg(theme.muted).padding_x(1));
         }
-        for (at, agent) in self.shown.iter().enumerate().skip(top).take(room) {
+        for (at, agent) in self.shown.iter().enumerate().skip(shown.start).take(shown.len()) {
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
+            self.window.row(&view, at);
             let chosen = at == self.cursor;
             if chosen {
                 view.bg(theme.surface);

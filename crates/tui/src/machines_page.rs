@@ -50,15 +50,17 @@
 //! lost, what it keeps in memory alone, its codes and the links that stand, is said not to be known, as are the other
 //! members' agent links.
 
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{columns, cut_end, one_line, printable_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::KeysLine;
+use crate::keys_line::{KeysLine, Shown};
 use crate::link::{Answered, Disconnected};
 use crate::machines::{
     self, ADDRESS_FAULT, LETS_NO_MACHINE_IN, THIS_MACHINE, can_reach, clock, is_pairing_link, lasting, not_known,
     pairing_link, read_pairing_link,
 };
+use crate::window::Window;
 use lithium_protocol::machines::{
     AgentLink, Held, MachinesAnswer, MachinesRequest, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
 };
@@ -95,6 +97,16 @@ enum Row {
     /// A device on the tailnet not in the group, by the address the daemon dials it at, its first, which is its own
     /// on the tailnet as its name need not be.
     Device(IpAddr),
+}
+
+/// Where a click puts the cursor: on a row of the list, on the box of a machine under Agent links, a member by its
+/// name or this machine where `None`, on a row of a member's view, or on a value of how this machine can be reached.
+#[derive(Clone, PartialEq)]
+enum Mark {
+    Row(Row),
+    Box(Option<String>),
+    Switch(Switch),
+    Choice(ReachableBy),
 }
 
 /// A row of a member's view.
@@ -225,6 +237,8 @@ pub struct MachinesPage {
     /// daemon tells as they change.
     heard: Option<HashMap<String, Heard>>,
     cursor: Option<Row>,
+    /// Which of the page's lines show.
+    window: Window<Mark>,
     /// The machine whose box the cursor is on while it is on the boxes under Agent links: a member by its name, or this
     /// machine where `None`, as it is too where the member named is no longer listed.
     at_box: Option<String>,
@@ -267,7 +281,7 @@ const PAGE_KEYS: &[Hint] = &[Hint::own("p", "pair by code"), Hint::own("a", "mak
 
 impl MachinesPage {
     /// A machines page, hidden, which knows nothing of the machines until the daemon tells it.
-    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "Machines").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -278,6 +292,8 @@ impl MachinesPage {
         let view =
             View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&prompt).child(&keys);
         view.visible(false);
+        named.clicked_in(&keys, Shown::Text);
+        let window = Window::over(clicks, &view);
         Self {
             view,
             rows,
@@ -285,6 +301,7 @@ impl MachinesPage {
             prompt,
             keys,
             named,
+            window,
             members: None,
             dialed_at: Vec::new(),
             codes: Vec::new(),
@@ -682,6 +699,35 @@ impl MachinesPage {
             () => {}
         }
         None
+    }
+
+    /// Puts the cursor where `row` says, if it is one of the rows drawn, as a click on it does, which then does what
+    /// enter does there; not while the page asks for something, which enter would answer. While an agent link is
+    /// being made, only the box of a machine it can be made to takes the click, which puts the arrow's head there.
+    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+        let mark = self.window.pointed(row).filter(|_| self.asking.is_none())?;
+        if let Some((from, _)) = self.linking.clone() {
+            let Mark::Box(to) = mark else { return None };
+            self.linking = self.unlinked(&from).contains(&to).then_some((from, to));
+            return self.linking.as_ref().map(|_| Pointed::enter());
+        }
+        match mark {
+            Mark::Row(row) => self.cursor = Some(row),
+            Mark::Box(machine) => (self.cursor, self.at_box) = (Some(Row::Machines), machine),
+            Mark::Switch(switch) => self.opened = Some((self.opened.take()?.0, switch)),
+            Mark::Choice(by) => self.choosing = Some(by),
+        }
+        Some(Pointed::enter())
+    }
+
+    /// Where the cursor is, as a click would put it there.
+    fn marked(&self) -> Option<Mark> {
+        match (&self.opened, self.choosing, &self.cursor) {
+            (_, Some(by), _) => Some(Mark::Choice(by)),
+            (Some((_, switch)), None, _) => Some(Mark::Switch(*switch)),
+            (None, None, Some(Row::Machines)) => Some(Mark::Box(self.boxed())),
+            (None, None, cursor) => cursor.clone().map(Mark::Row),
+        }
     }
 
     /// Acts on `key` while a member's view shows: escape goes back to the list, on the member, and enter turns the
@@ -1161,7 +1207,7 @@ impl MachinesPage {
             false => self.named.row(app, self.keys_now(), usize::from(width)),
         };
         self.keys.set_text(named);
-        let mut lines = Lines { app, theme, inside, drawn: Vec::new() };
+        let mut lines = Lines { app, theme, inside, drawn: Vec::new(), rows: Vec::new(), parts: Vec::new() };
         match (&self.members, self.shown(), self.choosing) {
             (None, _, _) => lines.said("Asking the daemon which machines are in this machine's group.", 0),
             (Some(_), _, Some(on)) => self.choice_lines(&mut lines, on),
@@ -1172,10 +1218,16 @@ impl MachinesPage {
         let room = usize::from(height).saturating_sub(2 + asked.len() + noticed.len());
         // Every line kept in view with the cursor shows, from the first, where they fit.
         let kept: Vec<usize> = (0..lines.drawn.len()).filter(|at| lines.drawn[*at].0).collect();
-        let (first, last) = (kept.first().copied().unwrap_or(0), kept.last().copied().unwrap_or(0));
-        let top = (last + 1).saturating_sub(room).min(first);
-        for (_, line) in lines.drawn.iter().skip(top).take(room) {
+        let kept = kept.first().zip(kept.last()).map(|(first, last)| *first..last + 1);
+        let shown = self.window.show(lines.drawn.len(), room, self.marked().zip(kept));
+        for (_, line) in &lines.drawn[shown] {
             self.rows.add(line);
+        }
+        for (mark, row) in lines.rows {
+            self.window.row(&row, mark);
+        }
+        for (mark, part) in lines.parts {
+            self.window.row(&part, mark);
         }
     }
 
@@ -1193,6 +1245,7 @@ impl MachinesPage {
                     _ => reachable_by_shortly(*by),
                 };
                 lines.add(chosen, &[(label, None), (value.to_owned(), None)], None);
+                lines.on(Mark::Row(Row::Reachable));
                 let listens = addresses_or(listening, "nowhere");
                 lines.add(None, &[("    Listens for other machines at".to_owned(), muted), (listens, None)], None);
             }
@@ -1208,6 +1261,7 @@ impl MachinesPage {
             let label = pad(app, &format!("Code {} for {}", code.id, one_line(app, &code.name)), LABEL);
             let left = format!("not yet used, expires in {}", lasting(code.expires - self.now));
             lines.add(chosen, &[(label, None), (left, muted)], None);
+            lines.on(Mark::Row(Row::Code(code.id)));
         }
         lines.text("");
         lines.text("Connected devices");
@@ -1226,6 +1280,7 @@ impl MachinesPage {
                 (word + &why.unwrap_or_default(), color),
             ];
             lines.add(Some(chosen), &parts, None);
+            lines.on(Mark::Row(Row::Member(member.name.clone())));
         }
         if reached.is_empty() {
             lines.said("None yet: enter on a device below connects it, and p pairs with one by code.", 4);
@@ -1239,6 +1294,7 @@ impl MachinesPage {
                 let chosen = self.cursor.as_ref() == Some(&Row::Member(member.name.clone()));
                 let parts = [(pad(app, &one_line(app, &member.name), width), None), (self.connected(member), muted)];
                 lines.add(Some(chosen), &parts, None);
+                lines.on(Mark::Row(Row::Member(member.name.clone())));
             }
         }
         if !reached.is_empty() {
@@ -1298,6 +1354,9 @@ impl MachinesPage {
                     let parts =
                         [(pad(app, &one_line(app, &device.name), width), None), (addresses.join(", "), muted), online];
                     lines.add(row.as_ref().map(|row| self.cursor.as_ref() == Some(row)), &parts, None);
+                    if let Some(row) = row {
+                        lines.on(Mark::Row(row));
+                    }
                 }
                 if devices.is_empty() {
                     lines.said("None: every other device signed in to Tailscale as your user is connected.", 4);
@@ -1363,6 +1422,7 @@ impl MachinesPage {
                         .put(" │".to_owned(), None),
                     _ => drawing.put(bottom.clone(), None),
                 };
+                drawing.click(from, Mark::Box(machine.clone()));
                 if boxed.as_ref() == Some(machine) {
                     drawing.mark(from);
                 }
@@ -1400,6 +1460,7 @@ impl MachinesPage {
             let chosen = self.cursor.as_ref() == Some(&Row::Arrow(from.clone(), to.clone()));
             if let Some(drawing) = arrow(from, to, "─", chosen) {
                 lines.drawn(if chosen { Cursor::On } else { Cursor::Off }, drawing);
+                lines.on(Mark::Row(Row::Arrow(from.clone(), to.clone())));
             }
         }
         if let Some((from, to)) = &self.linking
@@ -1441,6 +1502,7 @@ impl MachinesPage {
         for by in CHOICES {
             let mark = if now == Some(by) { "●" } else { "○" };
             lines.add(Some(on == by), &[(format!("{mark} {}", reachable_by(by)), None)], None);
+            lines.on(Mark::Choice(by));
             lines.said(lets_in(by), 6);
             if let Some((_, reason)) = self.refused.as_ref().filter(|(refused, _)| *refused == by) {
                 lines.said_in(&format!("Cannot set it: {reason}"), 6, self.theme.error);
@@ -1495,6 +1557,7 @@ impl MachinesPage {
             parts.push((means.to_owned(), muted));
             let chosen = self.opened.as_ref().is_some_and(|(_, on)| *on == switch);
             lines.add(Some(chosen), &parts, None);
+            lines.on(Mark::Switch(switch));
         }
     }
 
@@ -1526,12 +1589,15 @@ impl MachinesPage {
     }
 }
 
-/// The lines the page draws, each with whether it is kept in view with the cursor, each cut to `inside` columns.
+/// The lines the page draws, each with whether it is kept in view with the cursor, each cut to `inside` columns; and
+/// the lines and the parts of lines a click acts on, each with where it puts the cursor.
 struct Lines<'a> {
     app: &'a App,
     theme: Theme,
     inside: usize,
     drawn: Vec<(bool, View)>,
+    rows: Vec<(Mark, View)>,
+    parts: Vec<(Mark, Text)>,
 }
 
 /// A part of a line: its text, and its color, or else the text's.
@@ -1555,17 +1621,33 @@ impl Lines<'_> {
     /// their end, marked as the cursor's or not where `chosen` is given.
     fn add(&mut self, chosen: Option<bool>, parts: &[Part], right: Option<Part>) {
         let cursor = chosen.map(|chosen| if chosen { Cursor::On } else { Cursor::Off });
-        self.line(cursor, parts, right, 0..0, "   ");
+        self.line(cursor, parts, right, 0..0, "   ", &[]);
+    }
+
+    /// Has a click on the line last added put the cursor at `mark`.
+    fn on(&mut self, mark: Mark) {
+        if let Some((_, line)) = self.drawn.last() {
+            self.rows.push((mark, line.clone()));
+        }
     }
 
     /// Adds a line of `drawing`, its parts abutting, standing to the cursor as `cursor` says.
     fn drawn(&mut self, cursor: Cursor, drawing: Drawing) {
-        self.line(Some(cursor), &drawing.parts, None, drawing.marked, "");
+        self.line(Some(cursor), &drawing.parts, None, drawing.marked, "", &drawing.clicks);
     }
 
     /// Adds a line of `parts`, `gap` between each, with `right` at its right end, standing to the cursor as `cursor`
-    /// says where it is given, the parts in `marked` shown as what the cursor is on within the line.
-    fn line(&mut self, cursor: Option<Cursor>, parts: &[Part], right: Option<Part>, marked: Range<usize>, gap: &str) {
+    /// says where it is given, the parts in `marked` shown as what the cursor is on within the line, and a click on
+    /// the parts `clicks` names putting the cursor where each says.
+    fn line(
+        &mut self,
+        cursor: Option<Cursor>,
+        parts: &[Part],
+        right: Option<Part>,
+        marked: Range<usize>,
+        gap: &str,
+        clicks: &[(Range<usize>, Mark)],
+    ) {
         let app = self.app;
         let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         let mut room = self.inside;
@@ -1594,6 +1676,9 @@ impl Lines<'_> {
             let text = shown(part, *color);
             if marked.contains(&at) {
                 text.fg(self.theme.highlight_fg).bg(self.theme.highlight_bg);
+            }
+            if let Some((_, mark)) = clicks.iter().find(|(parts, _)| parts.contains(&at)) {
+                self.parts.push((mark.clone(), text.clone()));
             }
             view.add(&text);
         }
@@ -1629,11 +1714,13 @@ struct Drawing<'a> {
     end: usize,
     /// The parts shown as what the cursor is on.
     marked: Range<usize>,
+    /// The parts a click on which puts the cursor somewhere, and where.
+    clicks: Vec<(Range<usize>, Mark)>,
 }
 
 impl<'a> Drawing<'a> {
     fn new(app: &'a App) -> Self {
-        Self { app, parts: Vec::new(), end: 0, marked: 0..0 }
+        Self { app, parts: Vec::new(), end: 0, marked: 0..0, clicks: Vec::new() }
     }
 
     /// Takes the line on to `column` with spaces, where it ends short of it, and gives the number of the next part.
@@ -1650,6 +1737,11 @@ impl<'a> Drawing<'a> {
         self.end += columns(self.app, &text);
         self.parts.push((text, color));
         self
+    }
+
+    /// Has a click on the parts from the one numbered `from` to the last put the cursor at `mark`.
+    fn click(&mut self, from: usize, mark: Mark) {
+        self.clicks.push((from..self.parts.len(), mark));
     }
 
     /// Shows the parts from the one numbered `from` to the last as what the cursor is on.
