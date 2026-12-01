@@ -185,7 +185,7 @@ pub use linear::{
     TeamIssues,
 };
 pub use local::{
-    Home, LONGEST_SOCKET_PATH, LocalUser, local_socket_path, refuse_unread_settings, started_as,
+    Home, LONGEST_SOCKET_PATH, LocalUser, RESTART_PENDING, local_socket_path, refuse_unread_settings, started_as,
     temporary_path_for_sockets,
 };
 pub use log::log_panics_by_place_only;

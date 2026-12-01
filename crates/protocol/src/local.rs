@@ -92,6 +92,11 @@ impl Home {
     }
 }
 
+/// The file in the state directory that says the daemon runs an older version of Lithium than is installed, which
+/// `lithium update` leaves where it could not restart the daemon, holding the version installed, and the daemon removes
+/// as it starts, unless it names a version newer than the daemon's own, as T3 Code's service clears its own marker.
+pub const RESTART_PENDING: &str = "restart-pending";
+
 /// Why a program of Lithium's must not go on, where `LITHIUM_STATE_DIR` is set. It named the state directory before
 /// everything Lithium keeps went under its home, and is no longer read: a run that sets it to stay off the user's own
 /// state would, were it passed over, be on the user's own home.
