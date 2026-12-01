@@ -1,8 +1,9 @@
 //! `lithium update`: upgrades Lithium through the mise that installed it, as `mise upgrade` does, and then, as T3
 //! Code's `t3 update` does, restarts the daemon's service, as `lithiumd service restart` does, with the user's consent:
 //! given with `--yes`, or asked at a terminal, since a restart ends every turn under way and every process in the
-//! threads' terminals. A restart it does not make it notes in the state directory's [`RESTART_PENDING`], as T3 Code's
-//! update notes its own, so that a later update asks again though nothing newer is installed then.
+//! threads' terminals. A restart that is due it notes in the state directory's [`RESTART_PENDING`], as T3 Code's
+//! update notes its own, so that a later update asks again, where it was not made, though nothing newer is installed
+//! then.
 
 use crate::drafts::write_whole;
 use crate::fit::printable_line;
@@ -150,7 +151,8 @@ impl Update {
     }
 
     /// Restarts the daemon listening at `socket`, so that it runs `version`, where the user consents, having said
-    /// what a restart ends, and notes where it leaves the daemon running an older version.
+    /// what a restart ends. It first notes that the daemon runs an older version, which the daemon restarted clears,
+    /// so that an update stopped at the question is asked again as one answered no is.
     async fn restart(&self, socket: &Path, version: &str) {
         match Link::connect(socket).await {
             Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
@@ -163,44 +165,33 @@ impl Update {
                 Err(error) => println!("{}", unnamed(&error)),
             },
         }
+        if let Err(error) = self.note_restart_pending(version) {
+            println!("Cannot note that a restart is due, for lithium update to ask again: {error}.");
+        }
         println!("Restarting the daemon ends every turn under way and every process in its threads' terminals.");
         let question = format!("Restart the daemon now, so that it runs {version}?");
-        let restarted = match &self.consent {
-            Consent::Given => self.restarted(version),
-            Consent::Asked(ask) if ask(&question) => self.restarted(version),
-            Consent::Asked(_) => {
-                println!("The daemon was not restarted: the next lithium update asks again.");
-                false
-            }
-            Consent::Withheld => {
-                println!(
-                    "Not a terminal, so the daemon keeps running the version it started with: lithium update --yes \
-                     restarts it now, as lithiumd service restart does."
-                );
-                false
-            }
-        };
-        if !restarted && let Err(error) = self.note_restart_pending(version) {
-            println!("Cannot note that a restart is due, for lithium update to ask again: {error}.");
+        match &self.consent {
+            Consent::Given => self.restart_service(version),
+            Consent::Asked(ask) if ask(&question) => self.restart_service(version),
+            Consent::Asked(_) => println!("The daemon was not restarted: the next lithium update asks again."),
+            Consent::Withheld => println!(
+                "Not a terminal, so the daemon keeps running the version it started with: lithium update --yes \
+                 restarts it now, as lithiumd service restart does."
+            ),
         }
     }
 
-    /// Runs `lithiumd service restart`, so that the daemon runs `version`, says what came of it, and says whether it
-    /// did.
-    fn restarted(&self, version: &str) -> bool {
+    /// Runs `lithiumd service restart`, so that the daemon runs `version`, and says what came of it.
+    fn restart_service(&self, version: &str) {
         let still = "The daemon runs the version it started with until it is restarted.";
         match Command::new(&self.daemon).args(["service", "restart"]).stdin(Stdio::null()).output() {
-            Ok(done) if done.status.success() => {
-                println!("The daemon was restarted, and runs {version}.");
-                return true;
-            }
+            Ok(done) if done.status.success() => println!("The daemon was restarted, and runs {version}."),
             Ok(done) => println!(
                 "lithiumd service restart said: {}. {still}",
                 printable_line(&String::from_utf8_lossy(&done.stderr))
             ),
             Err(error) => println!("Cannot run {}: {error}. {still}", self.daemon.display()),
         }
-        false
     }
 
     /// Notes in the state directory that the daemon runs a version older than `version`, which is installed.
