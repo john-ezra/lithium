@@ -268,9 +268,8 @@ impl Natives {
     fn notified(&mut self, task: &str, status: TaskStatus, summary: String) {
         let Some(native) = self.started.get_mut(task).filter(|native| !native.ended) else { return };
         match (native.forked, native.background) {
-            // As T3 Code, since a forked skill's summary is only its name.
             (true, _) => {
-                native.said = Some((status, String::new()));
+                native.said = Some((status, summary));
                 self.forks.push(task.to_owned());
             }
             (false, true) => native.end(status, summary),
@@ -278,11 +277,14 @@ impl Natives {
         }
     }
 
-    /// Ends each forked skill Claude Code said ended, once its messages are in, coming to its last reply.
+    /// Ends each forked skill Claude Code said ended, once its messages are in, coming to its last reply, as T3 Code
+    /// ends it, since its summary is only its name; or to that summary where Claude Code sent no reply of its, as it
+    /// may not.
     fn forked_ended(&mut self) {
         for task in std::mem::take(&mut self.forks) {
             let Some(native) = self.started.get_mut(&task) else { continue };
-            if let Some((status, result)) = native.said.take() {
+            if let Some((status, summary)) = native.said.take() {
+                let result = if native.replied.trim().is_empty() { summary } else { native.replied.clone() };
                 native.end(status, result);
             }
         }

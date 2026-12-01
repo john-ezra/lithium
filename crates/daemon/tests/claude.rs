@@ -3121,39 +3121,48 @@ async fn an_agent_call_that_starts_no_subagent_shows_as_a_failed_call() {
 
     let thread = converse_in_time(&path.0, &["First"]).await;
 
-    let failed = thread.items.iter().filter(|item| item.kind == ToolCall && item.state == ItemState::Failed);
-    let failed: Vec<_> = failed.flat_map(|item| &item.attachments).collect();
-    assert_eq!(failed, [&Attachment::Inline { media_type: "text/plain".to_owned(), text: why.to_owned() }]);
+    let calls: Vec<_> = thread.items.iter().filter(|item| item.kind == ToolCall).collect();
+    let [call] = &calls[..] else { panic!("{} calls", calls.len()) };
+    assert!(call.state == ItemState::Failed && call.text.starts_with("Agent"), "{call:?}");
+    let says = |attachment: &Attachment| matches!(attachment, Attachment::Inline { text, .. } if text.contains(why));
+    assert!(call.attachments.iter().any(says), "{call:?}");
     assert_eq!(thread.tasks, []);
 }
 
 /// A skill that forks runs as a subagent whose start names no call and whose work comes after Claude Code says it
-/// ended, under a call named for the skill.
+/// ended, under a call named for the skill, and comes to its last reply, or where Claude Code sends none, as it may
+/// not, to what Claude Code said it came to.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forked_skill_runs_as_a_subagent_that_ends_with_its_last_reply() {
-    let fork = Some("forked-command-fork-probe");
-    let lines = vec![
-        json!({"type": "system", "subtype": "task_started", "task_id": "task-fork", "description": "/fork-probe",
-            "prompt": "go", "subagent_type": "general-purpose", "task_type": "local_agent"}),
-        json!({"type": "system", "subtype": "task_notification", "task_id": "task-fork", "status": "completed",
-            "summary": "/fork-probe", "output_file": ""}),
-        said("user", fork, json!([{"type": "text", "text": "go"}])),
-        said(
-            "assistant",
-            fork,
-            json!([{"type": "tool_use", "id": "toolu_bash", "name": "Bash",
-            "input": {"command": "cat hello.txt"}}]),
-        ),
-        said("user", fork, json!([{"type": "tool_result", "tool_use_id": "toolu_bash", "content": "greetings"}])),
-        said("assistant", fork, json!([{"type": "text", "text": "FORK-REPORT greetings"}])),
-    ];
-    let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![turn_of(lines)]], Arc::default()));
-    let thread = converse_in_time(&path.0, &["/fork-probe go"]).await;
+    for (reply, result) in [(true, "FORK-REPORT greetings"), (false, "/fork-probe")] {
+        let fork = Some("forked-command-fork-probe");
+        let mut lines = vec![
+            json!({"type": "system", "subtype": "task_started", "task_id": "task-fork", "description": "/fork-probe",
+                "prompt": "go", "subagent_type": "general-purpose", "task_type": "local_agent"}),
+            json!({"type": "system", "subtype": "task_notification", "task_id": "task-fork", "status": "completed",
+                "summary": "/fork-probe", "output_file": ""}),
+            said("user", fork, json!([{"type": "text", "text": "go"}])),
+            said(
+                "assistant",
+                fork,
+                json!([{"type": "tool_use", "id": "toolu_bash", "name": "Bash",
+                "input": {"command": "cat hello.txt"}}]),
+            ),
+            said("user", fork, json!([{"type": "tool_result", "tool_use_id": "toolu_bash", "content": "greetings"}])),
+        ];
+        if reply {
+            lines.push(said("assistant", fork, json!([{"type": "text", "text": "FORK-REPORT greetings"}])));
+        }
+        let path = SocketPath::new();
+        start_daemon(&path, scripted(vec![vec![turn_of(lines)]], Arc::default()));
+        let thread = converse_in_time(&path.0, &["/fork-probe go"]).await;
 
-    let shown = tokio::time::timeout(Duration::from_secs(5), subagents(&path, &thread)).await.expect("it never ended");
-    let [(task, child)] = &shown[..] else { panic!("{} subagents", shown.len()) };
-    assert_eq!(ending(task), (TaskStatus::Completed, "FORK-REPORT greetings"));
-    let read = conversation(child).iter().any(|(kind, text, _)| *kind == ToolCall && text.contains("cat hello.txt"));
-    assert!(read, "the skill's own call is not in its child: {:?}", conversation(child));
+        let shown =
+            tokio::time::timeout(Duration::from_secs(5), subagents(&path, &thread)).await.expect("it never ended");
+        let [(task, child)] = &shown[..] else { panic!("{} subagents", shown.len()) };
+        assert_eq!(ending(task), (TaskStatus::Completed, result));
+        let read =
+            conversation(child).iter().any(|(kind, text, _)| *kind == ToolCall && text.contains("cat hello.txt"));
+        assert!(read, "the skill's own call is not in its child: {:?}", conversation(child));
+    }
 }

@@ -43,7 +43,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 
 /// The most bytes of results a wake tells whole, past which it points to `task_status`. A result this long or
 /// shorter is kept whole in the parent's file, so that the wake never reads one from elsewhere.
-pub(crate) const WAKE_BUDGET: usize = 16_000;
+const WAKE_BUDGET: usize = 16_000;
 
 /// The longest title a child thread is given, in characters.
 const TITLE_LIMIT: usize = 72;
