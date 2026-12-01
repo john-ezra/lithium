@@ -1012,7 +1012,7 @@ fn page_first(command: Command) -> bool {
 /// theirs, and pass on to the conversation and the message box where they do nothing then.
 fn page_then(command: Command) -> bool {
     use Command::*;
-    matches!(command, Image | Queue | SendNow | EditQueued | Stop | Calls | SendAndNew | SendInBackground)
+    matches!(command, Image | Queue | SendNow | EditQueued | Stop | Steps | SendAndNew | SendInBackground)
 }
 
 /// How what is typed in the message box is sent.
@@ -1519,9 +1519,9 @@ impl Screen {
         if self.edit_key(app, key) {
             return true;
         }
-        // Choosing among the calls has every key until it ends, but the one that ends it.
-        let choosing = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().chooses_calls());
-        let commands: fn(Command) -> bool = if choosing { |command| command == Command::Calls } else { page_then };
+        // Choosing among the steps has every key until it ends, but the one that ends it.
+        let choosing = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().chooses_steps());
+        let commands: fn(Command) -> bool = if choosing { |command| command == Command::Steps } else { page_then };
         if let Pressed::Runs(_) = self.command_key(app, key, commands) {
             return true;
         }
@@ -1688,8 +1688,8 @@ impl Screen {
             Command::Stop => !editing && thread.is_some_and(|conversation| conversation.stopping().is_some()),
             Command::Queue => reachable && thread.is_some() && !editing,
             Command::SendNow | Command::EditQueued => reachable && thread.is_some(),
-            Command::Calls => {
-                thread.is_some_and(|conversation| conversation.has_calls() || conversation.chooses_calls())
+            Command::Steps => {
+                thread.is_some_and(|conversation| conversation.has_steps() || conversation.chooses_steps())
             }
             Command::SendInBackground => reachable && choosing && self.typed_any(),
             Command::SendAndNew => reachable && thread.is_some() && !editing && self.typed_any(),
@@ -1802,9 +1802,9 @@ impl Screen {
                 }
                 self.refresh(app);
             }
-            Command::Calls => {
+            Command::Steps => {
                 let Shown::Thread(conversation) = &self.shown else { return };
-                conversation.borrow_mut().choose_calls(app);
+                conversation.borrow_mut().choose_steps(app);
                 self.refresh(app);
             }
             Command::EditQueued => {
@@ -2058,10 +2058,10 @@ impl Screen {
         // As T3 Code's header names the project of a thread without one, whatever the user has titled it.
         let project = if alone { Some(NO_PROJECT.to_owned()) } else { project };
         let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
-        let (calls, among_calls) = match &self.shown {
+        let (steps, among_steps) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
-                (conversation.has_calls(), conversation.chooses_calls())
+                (conversation.has_steps(), conversation.chooses_steps())
             }
             Shown::New(_) => (false, false),
         };
@@ -2106,8 +2106,8 @@ impl Screen {
         let resumes = held && self.message.text().trim().is_empty() && self.attached.is_empty();
         let bindings = self.keys.borrow();
         let works = |command| self.works(app, command);
-        // Each with whether it gives way first where the row has no room for every key, so that quitting, the tool
-        // calls, and the Git actions stay named on a terminal of 80 columns.
+        // Each with whether it gives way first where the row has no room for every key, so that quitting, the steps,
+        // and the Git actions stay named on a terminal of 80 columns.
         let named = |command: Command, word: &'static str| bindings.hint(command, word, works);
         let key = |command: Command| named(command, keys::entry_of(command).hint);
         let own = |key: &'static str, does: &'static str, yields: bool| {
@@ -2149,7 +2149,7 @@ impl Screen {
                 .flatten(),
             own("ctrl+c", "quit", false),
             views.then(|| key(Command::Terminal)).flatten(),
-            (calls && !editing).then(|| key(Command::Calls)).flatten(),
+            (steps && !editing).then(|| key(Command::Steps)).flatten(),
             git.then(|| key(Command::Git)).flatten(),
             reachable.then(|| key(Command::Issues)).flatten(),
             (!naming && !editing).then(|| key(Command::Image)).flatten(),
@@ -2167,9 +2167,9 @@ impl Screen {
         let hints = hints.into_iter().flatten().filter(|hint| menu.is_none_or(|menu| !menu.takes(&hint.key)));
         let finding = self.find.is_open() && self.shown_id().is_some();
         let quit = Hint::own("ctrl+c", "quit");
-        let hints: Vec<Hint> = match (among_calls, finding) {
+        let hints: Vec<Hint> = match (among_steps, finding) {
             (true, _) => {
-                vec![Hint::own("↑↓", "call"), Hint::own("enter", "open or close"), Hint::own("esc", "back"), quit]
+                vec![Hint::own("↑↓", "step"), Hint::own("enter", "open or close"), Hint::own("esc", "back"), quit]
             }
             (false, true) => {
                 let scroll = scrolls.then(|| Hint::own("pgup pgdn", "scroll").yielding());
@@ -4134,8 +4134,8 @@ impl Screen {
     /// whether it did: enter saves the edit, escape cancels it, and ctrl+x removes the message.
     fn edit_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let Shown::Thread(conversation) = &self.shown else { return false };
-        // Choosing among the calls has every key until it ends.
-        if !self.reachable() || conversation.borrow().chooses_calls() || self.editing().is_none() {
+        // Choosing among the steps has every key until it ends.
+        if !self.reachable() || conversation.borrow().chooses_steps() || self.editing().is_none() {
             return false;
         }
         if key.matches("enter") {

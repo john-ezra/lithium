@@ -1,7 +1,8 @@
 //! The view of one thread's conversation: the conversation and under it the messages that wait, and the permission
-//! request or the questions that ask, pinned under them. It is drawn from the thread alone, as the daemon last told
-//! it, so that a client that opens the thread late draws what one that watched every event come draws. It knows
-//! nothing of other threads, and says what the user's keys asked of the daemon rather than send it.
+//! request or the questions that ask, pinned under them. The agent's steps show gathered into runs, as [`steps`]
+//! gathers them, each run as one line. It is drawn from the thread alone, as the daemon last told it, so that a client
+//! that opens the thread late draws what one that watched every event come draws; only what the user opened is its
+//! own. It knows nothing of other threads, and says what the user's keys asked of the daemon rather than send it.
 
 use crate::find::{self, Look};
 use crate::fit::{
@@ -9,6 +10,7 @@ use crate::fit::{
 };
 use crate::frame::Room;
 use crate::keys::Hint;
+use crate::steps::{self, Run};
 use crate::{attach, input, page};
 use lithium_protocol::{
     Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
@@ -69,12 +71,22 @@ pub struct Conversation {
     items: HashMap<ItemId, Shown>,
     /// How many of the thread's items have been given a way to show, which they are in order.
     drawn: usize,
+    /// Where each item given a way to show is among the thread's items, which only a rewind changes.
+    at: HashMap<ItemId, usize>,
+    /// The runs of the thread's steps, as [`steps::runs`] last gathered them.
+    runs: Vec<Run>,
+    /// The line of each run that shows as a line of its own, by the step that leads it.
+    run_lines: HashMap<ItemId, RunLine>,
+    /// The step that leads the run each step is one of, for each step of a run that shows as a line of its own.
+    gathered: HashMap<ItemId, ItemId>,
     /// The card of each task the thread delegated, by the task's number, under the item it started after.
     cards: HashMap<u32, Card>,
-    /// The call the mark is on while the user chooses among the calls.
-    marked: Option<ItemId>,
-    /// The calls opened, which show what ran whole and all that came of it.
+    /// The line the mark is on while the user chooses among the steps.
+    marked: Option<Mark>,
+    /// The steps opened: a call shows what ran whole and all that came of it, and thinking all it says.
     opened: HashSet<ItemId>,
+    /// The runs opened to their steps, by the step that leads each.
+    opened_runs: HashSet<ItemId>,
     /// The content kept by the daemon that opened calls asked for, by its hash.
     contents: HashMap<ContentHash, Fetched>,
     /// Under the conversation, shown only while a message waits.
@@ -126,9 +138,14 @@ impl Conversation {
                 column,
                 items: HashMap::new(),
                 drawn: 0,
+                at: HashMap::new(),
+                runs: Vec::new(),
+                run_lines: HashMap::new(),
+                gathered: HashMap::new(),
                 cards: HashMap::new(),
                 marked: None,
                 opened: HashSet::new(),
+                opened_runs: HashSet::new(),
                 contents: HashMap::new(),
                 waiting,
                 waiting_messages: Vec::new(),
@@ -274,13 +291,13 @@ impl Conversation {
         }
     }
 
-    /// Draws again, for the room's width, what is cut to it: the rows of calls, of requests, and of questions, in
-    /// one pass over the thread, since a thread may hold thousands of them.
+    /// Draws again, for the room's width, what is cut to it: the rows of steps, of requests, and of questions, and
+    /// the lines of runs, in one pass over the thread, since a thread may hold thousands of them.
     fn refit(&mut self, app: &App) {
         self.width = self.room.width();
         let thread = &self.thread;
-        let drawing = Drawing {
-            room: self.conversation_room(),
+        let mut drawing = Drawing {
+            room: 0,
             asking: asking(thread).map(|request| request.id),
             marked: self.marked,
             opened: &self.opened,
@@ -296,14 +313,18 @@ impl Conversation {
         }
         for item in &thread.items {
             if let Some(Shown::Own {
-                body: body @ (Body::Tool(_) | Body::Request { .. } | Body::Question { .. }),
+                body: body @ (Body::Step(_) | Body::Request { .. } | Body::Question { .. }),
                 ..
             }) = self.items.get(&item.id)
             {
                 #[cfg(test)]
                 self.redrawn.push(item.id);
+                drawing.room = self.step_room(item.id);
                 draw_rows(body, app, item, open.get(&item.id).copied(), &drawing);
             }
+        }
+        for head in self.run_lines.keys() {
+            self.draw_run(app, *head);
         }
     }
 
@@ -312,11 +333,16 @@ impl Conversation {
         self.width = self.room.width();
         self.column.clear();
         self.items.clear();
+        self.at.clear();
+        self.runs.clear();
+        self.run_lines.clear();
+        self.gathered.clear();
         self.cards.clear();
         self.drawn = 0;
         self.waiting.clear();
         self.waiting_messages.clear();
         self.add_new(app);
+        self.lay_out(app);
         self.follow_asking(app);
     }
 
@@ -337,6 +363,7 @@ impl Conversation {
             self.draw_card(app, *task);
         }
         self.follow_asking(app);
+        self.lay_out(app);
     }
 
     /// Shows each item and each waiting message of the thread not yet shown, each waiting message as it now reads,
@@ -392,6 +419,7 @@ impl Conversation {
         while let Some(item) = self.thread.items.get(self.drawn) {
             let (id, shown) = (item.id, self.way_to_show(app, item));
             self.items.insert(id, shown);
+            self.at.insert(id, self.drawn);
             self.drawn += 1;
             self.draw(app, id);
             self.add_cards(app, Some(id));
@@ -441,7 +469,8 @@ impl Conversation {
     fn way_to_show(&self, app: &App, item: &Item) -> Shown {
         let theme = &self.theme;
         if let Some(call) = item.request.as_ref().and_then(|request| request.call)
-            && let Some(Shown::Own { body: Body::Tool(_), .. }) = self.items.get(&call)
+            && let Some(Shown::Own { body: Body::Step(step), .. }) = self.items.get(&call)
+            && step.thought.is_none()
         {
             return Shown::Through(call);
         }
@@ -463,9 +492,16 @@ impl Conversation {
                 column.add(&quote(app, theme.accent, &typed));
                 Body::Plain(typed)
             }
-            ItemKind::AssistantText | ItemKind::Thinking => {
+            ItemKind::AssistantText => {
                 let markdown = Markdown::new(app);
-                if item.kind == ItemKind::Thinking {
+                column.add(&markdown);
+                Body::Markdown(markdown, 0)
+            }
+            ItemKind::ToolCall | ItemKind::Thinking => {
+                let view = View::new(app).column();
+                let lines = Lines::new(app, &view);
+                let thought = (item.kind == ItemKind::Thinking).then(|| {
+                    let markdown = Markdown::new(app);
                     let muted = theme.muted;
                     markdown.colors(MarkdownColors {
                         text: muted,
@@ -473,11 +509,13 @@ impl Conversation {
                         emphasis: muted,
                         ..MarkdownColors::from_theme(theme)
                     });
-                }
-                column.add(&markdown);
-                Body::Markdown(markdown, 0)
+                    let whole = View::new(app).padding_edge(Edge::Left, GLANCE_INDENT).child(&markdown).visible(false);
+                    view.add(&whole);
+                    Thought { whole, markdown, held: 0 }
+                });
+                column.add(&view);
+                Body::Step(Step { view, lines, thought, away: false })
             }
-            ItemKind::ToolCall => Body::Tool(Lines::new(app, &column)),
             ItemKind::PermissionRequest => {
                 let inside = View::new(app).column();
                 let lines = Lines::new(app, &inside);
@@ -515,22 +553,34 @@ impl Conversation {
         Shown::Own { column, body, attached: 0 }
     }
 
-    /// Draws the item `id` as the thread now has it, or, for a request that shows through its call, the call.
+    /// Draws the item `id` as the thread now has it, or, for a request that shows through its call, the call, and the
+    /// line of the run it is one of, if that shows.
     fn draw(&mut self, app: &App, id: ItemId) {
-        let (thread, theme, room) = (&self.thread, &self.theme, self.conversation_room());
-        let Some(item) = item(thread, id) else { return };
-        let (column, body, attached) = match self.items.get_mut(&id) {
-            Some(Shown::Own { column, body, attached }) => {
-                #[cfg(test)]
-                self.redrawn.push(id);
-                (column, body, attached)
-            }
-            Some(Shown::Through(call)) => {
-                let call = *call;
-                return self.draw(app, call);
-            }
-            None => return,
+        let id = match self.items.get(&id) {
+            Some(Shown::Through(call)) => *call,
+            _ => id,
         };
+        self.draw_item(app, id);
+        if let Some(&head) = self.gathered.get(&id) {
+            self.draw_run(app, head);
+        }
+    }
+
+    /// The columns a step's rows have: those of the conversation, but for the indent of a run's list where it is
+    /// one of a run that shows as a line of its own.
+    fn step_room(&self, id: ItemId) -> usize {
+        let indent = if self.gathered.contains_key(&id) { usize::from(GLANCE_INDENT) } else { 0 };
+        self.conversation_room().saturating_sub(indent)
+    }
+
+    /// Draws the item `id`, which shows in widgets of its own, as the thread now has it.
+    fn draw_item(&mut self, app: &App, id: ItemId) {
+        let (thread, theme, room) = (&self.thread, &self.theme, self.step_room(id));
+        let Some(item) = item(thread, id) else { return };
+        let gathered = self.gathered.get(&id).copied();
+        let Some(Shown::Own { column, body, attached }) = self.items.get_mut(&id) else { return };
+        #[cfg(test)]
+        self.redrawn.push(id);
         match body {
             Body::Plain(text) => {
                 text.set_text(item.text.as_str());
@@ -551,7 +601,14 @@ impl Conversation {
                 *held = item.text.len();
                 markdown.streaming(item.state == ItemState::Open);
             }
-            Body::Tool(_) | Body::Request { .. } | Body::Question { .. } => {
+            Body::Step(_) | Body::Request { .. } | Body::Question { .. } => {
+                if let Body::Step(Step { thought: Some(Thought { markdown, held, .. }), .. }) = body {
+                    if let Some(new) = item.text.get(*held..).filter(|new| !new.is_empty()) {
+                        markdown.append(new);
+                    }
+                    *held = item.text.len();
+                    markdown.streaming(item.state == ItemState::Open);
+                }
                 let drawing = Drawing {
                     room,
                     asking: asking(thread).map(|request| request.id),
@@ -570,8 +627,125 @@ impl Conversation {
             }
             *attached = item.attachments.len();
         }
-        // The conversation's gap parts only the items that show, so one with nothing to show must take no place.
-        column.visible(body.shows(item));
+        // The conversation's gap parts only the items that show, so one with nothing to show must take no place. A
+        // step of a run that shows as a line of its own shows in the run's list, and the step leading it holds the
+        // run's line.
+        column.visible(gathered.map_or(body.shows(item), |head| head == id));
+    }
+
+    /// Gathers the thread's steps into runs anew, as [`steps::runs`] says they are, and shows each run that changed:
+    /// one that shows as a line of its own in a line led by its first step, which holds its steps in a list, and one
+    /// that shows as its one step in that step's own place. A thread may hold thousands of items, of which an event
+    /// changes only what is near its end, so only the steps whose place changed are drawn again.
+    fn lay_out(&mut self, app: &App) {
+        let runs = steps::runs(&self.thread);
+        let same = self.runs.iter().zip(&runs).take_while(|(was, is)| was == is).count();
+        let gone: Vec<Run> = self.runs.drain(same..).collect();
+        // What led each step of the runs that changed: a step of none of them is new, or was no step before.
+        let mut led_before: HashMap<ItemId, ItemId> = HashMap::new();
+        for step in gone.iter().flat_map(|run| &run.steps) {
+            if let Some(head) = self.gathered.remove(step) {
+                led_before.insert(*step, head);
+            }
+        }
+        let leads: HashSet<ItemId> = runs[same..].iter().filter(|run| run.gathered()).map(Run::head).collect();
+        for run in gone.iter().filter(|run| run.gathered() && !leads.contains(&run.head())) {
+            if let Some(line) = self.run_lines.remove(&run.head()) {
+                line.view.detach();
+            }
+        }
+        let mut redrawn = Vec::new();
+        for run in runs[same..].iter().filter(|run| run.gathered()) {
+            let head = run.head();
+            let Some(Shown::Own { column, .. }) = self.items.get(&head) else { continue };
+            let line = self.run_lines.entry(head).or_insert_with(|| RunLine::new(app, column, run.clone()));
+            line.run = run.clone();
+            // The list keeps the steps it holds in order up to the first that comes to it, from which each is added
+            // again, in order, at its end.
+            let mut moved = false;
+            for id in &run.steps {
+                self.gathered.insert(*id, head);
+                let Some(Shown::Own { body: Body::Step(step), .. }) = self.items.get_mut(id) else { continue };
+                let came = led_before.get(id) != Some(&head);
+                moved |= came;
+                if moved {
+                    line.list.add(&step.view);
+                }
+                step.away = true;
+                if came {
+                    redrawn.push(*id);
+                }
+            }
+        }
+        let alone = runs[same..].iter().filter(|run| !run.gathered()).flat_map(|run| &run.steps);
+        for id in led_before.keys().chain(alone) {
+            if self.gathered.contains_key(id) {
+                continue;
+            }
+            let Some(Shown::Own { column, body: Body::Step(step), .. }) = self.items.get_mut(id) else { continue };
+            if std::mem::replace(&mut step.away, false) {
+                column.add(&step.view);
+                redrawn.push(*id);
+            }
+        }
+        self.runs = runs;
+        for id in redrawn {
+            self.draw_item(app, id);
+        }
+        // The mark stays on the line that shows what it was on.
+        let marked = match self.marked {
+            Some(Mark::Step(step)) => match self.gathered.get(&step) {
+                Some(&head) if !self.opened_runs.contains(&head) => Some(Mark::Run(head)),
+                _ => Some(Mark::Step(step)),
+            },
+            Some(Mark::Run(head)) if !self.run_lines.contains_key(&head) => Some(Mark::Step(head)),
+            marked => marked,
+        };
+        if marked != self.marked {
+            self.mark(app, marked);
+        }
+        let heads: Vec<ItemId> = self.runs[same..].iter().filter(|run| run.gathered()).map(Run::head).collect();
+        for head in heads {
+            self.draw_run(app, head);
+        }
+    }
+
+    /// Draws the line of the run that `head` leads, if it shows as a line of its own: while the turn runs, the step
+    /// the agent is on, and under it the opening of what it last thought, as T3 Code's live line shows them; once
+    /// it has ended, what it did, as [`steps::summary`] says, marked as opened or closed, and in the colour of a
+    /// failure where its last call failed, as T3 Code marks a group. Opened, its steps show under it.
+    fn draw_run(&self, app: &App, head: ItemId) {
+        let (Some(line), theme) = (self.run_lines.get(&head), &self.theme) else { return };
+        let steps: Vec<&Item> = line.run.steps.iter().filter_map(|step| self.item_at(*step)).collect();
+        let chosen = self.marked == Some(Mark::Run(head));
+        line.lines.row.bg(if chosen { theme.surface } else { Color::TRANSPARENT });
+        let room = line.lines.choose(self.conversation_room(), chosen);
+        let opened = self.opened_runs.contains(&head);
+        line.list.visible(opened);
+        if !line.run.live {
+            let last_call = steps.iter().rfind(|step| step.kind == ItemKind::ToolCall);
+            let failed = last_call.is_some_and(|call| call.state == ItemState::Failed);
+            let mark = if opened { "▾" } else { "▸" };
+            let mark = mark.fg(if failed { theme.error } else { theme.muted });
+            line.lines.show(app, room, mark, &steps::summary(&steps), "", false);
+            line.lines.under.visible(false);
+            return;
+        }
+        let Some(now) = steps::now(&steps) else { return };
+        match now.kind {
+            ItemKind::Thinking => line.lines.show(app, room, THOUGHT.fg(theme.muted), "Thinking", "", false),
+            _ => line.lines.show(app, room, call_mark(now.state, theme), &now.text, "", false),
+        }
+        let thought = steps::last_thought(&steps).filter(|_| !opened);
+        let opening = thought.map(|thought| one_line(app, &steps::first_sentence(&thought.text)));
+        let room = room.saturating_sub(GLANCE_INDENT.into());
+        let rows = opening.map(|opening| wrapped_within(app, &opening, room, THOUGHT_ROWS)).unwrap_or_default();
+        line.lines.under.set_text(rows.join("\n").fg(theme.muted)).visible(!rows.is_empty());
+    }
+
+    /// The item `id` of the thread, found by where it is.
+    fn item_at(&self, id: ItemId) -> Option<&Item> {
+        self.thread.items.get(*self.at.get(&id)?).filter(|item| item.id == id)
     }
 
     /// Follows what asks as it changes: draws what stopped asking and what started, and the panel, and whenever what
@@ -717,7 +891,7 @@ impl Conversation {
         if self.scroll_key(key) {
             return Key::Taken;
         }
-        if let Some(did) = self.calls_key(app, key) {
+        if let Some(did) = self.steps_key(app, key) {
             return did;
         }
         match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
@@ -829,35 +1003,36 @@ impl Conversation {
         true
     }
 
-    /// Starts choosing among the calls, as T3 Code's rows of work are each opened and closed, the mark on the last call
-    /// in sight, or else the last call; or, while the user chooses, ends it.
-    pub fn choose_calls(&mut self, app: &App) {
+    /// Starts choosing among the lines of the steps, as T3 Code's rows of work are each opened and closed, the mark on
+    /// the last in sight, or else the last; or, while the user chooses, ends it.
+    pub fn choose_steps(&mut self, app: &App) {
         if self.marked.is_some() {
             return self.mark(app, None);
         }
-        let calls = self.calls();
-        let in_sight = calls.iter().rev().find(|call| self.in_sight(**call));
-        if let Some(&call) = in_sight.or(calls.last()) {
-            self.mark(app, Some(call));
+        let marks = self.marks();
+        let in_sight = marks.iter().rev().find(|mark| self.in_sight(**mark));
+        if let Some(&mark) = in_sight.or(marks.last()) {
+            self.mark(app, Some(mark));
         }
     }
 
-    /// Acts on `key` while the user chooses among the calls, and says what it did if it took the key: up and down move
-    /// the mark to the call before or after, which they bring into sight; enter and space open the call marked or close
-    /// it; and escape ends choosing. Any other key ends choosing and then acts as it would.
-    fn calls_key(&mut self, app: &App, key: &KeyEvent) -> Option<Key> {
+    /// Acts on `key` while the user chooses among the lines of the steps, and says what it did if it took the key: up
+    /// and down move the mark to the line before or after, which they bring into sight; enter and space open the line
+    /// marked or close it, a run's to its steps and a step's to all of it; and escape ends choosing. Any other key
+    /// ends choosing and then acts as it would.
+    fn steps_key(&mut self, app: &App, key: &KeyEvent) -> Option<Key> {
         let marked = self.marked?;
-        let calls = self.calls();
-        let at = calls.iter().position(|call| *call == marked);
+        let marks = self.marks();
+        let at = marks.iter().position(|mark| *mark == marked);
         match () {
             () if key.matches("up") => {
-                if let Some(&call) = at.and_then(|at| calls.get(at.checked_sub(1)?)) {
-                    self.mark(app, Some(call));
+                if let Some(&mark) = at.and_then(|at| marks.get(at.checked_sub(1)?)) {
+                    self.mark(app, Some(mark));
                 }
             }
             () if key.matches("down") => {
-                if let Some(&call) = at.and_then(|at| calls.get(at + 1)) {
-                    self.mark(app, Some(call));
+                if let Some(&mark) = at.and_then(|at| marks.get(at + 1)) {
+                    self.mark(app, Some(mark));
                 }
             }
             () if key.matches("enter") || key.matches("space") => return Some(self.open_or_close(app, marked)),
@@ -870,36 +1045,79 @@ impl Conversation {
         Some(Key::Taken)
     }
 
-    /// The calls of the thread that show as calls, in the order they ran.
-    fn calls(&self) -> Vec<ItemId> {
-        let shows_as_call =
-            |item: &&Item| matches!(self.items.get(&item.id), Some(Shown::Own { body: Body::Tool(_), .. }));
-        self.thread.items.iter().filter(shows_as_call).map(|item| item.id).collect()
+    /// The lines of the steps that show, in the order they read: each run's that shows as a line of its own, and
+    /// while it is opened its steps', and each step's that shows alone.
+    fn marks(&self) -> Vec<Mark> {
+        let mut marks = Vec::new();
+        for item in &self.thread.items {
+            if let Some(line) = self.run_lines.get(&item.id) {
+                marks.push(Mark::Run(item.id));
+                if self.opened_runs.contains(&item.id) {
+                    marks.extend(line.run.steps.iter().map(|step| Mark::Step(*step)));
+                }
+            } else if !self.gathered.contains_key(&item.id)
+                && let Some(Shown::Own { body: body @ Body::Step(_), .. }) = self.items.get(&item.id)
+                && body.shows(item)
+            {
+                marks.push(Mark::Step(item.id));
+            }
+        }
+        marks
     }
 
-    /// Whether the line of the call `call` is in sight in the conversation, as of the last frame.
-    fn in_sight(&self, call: ItemId) -> bool {
-        let Some(Shown::Own { body: Body::Tool(lines), .. }) = self.items.get(&call) else { return false };
-        let (line, sight) = (lines.line.rect(), self.scroll.rect());
+    /// The line `mark` is on.
+    fn line_of(&self, mark: Mark) -> Option<&Text> {
+        match mark {
+            Mark::Run(head) => self.run_lines.get(&head).map(|line| &line.lines.line),
+            Mark::Step(step) => match self.items.get(&step) {
+                Some(Shown::Own { body: Body::Step(step), .. }) => Some(&step.lines.line),
+                _ => None,
+            },
+        }
+    }
+
+    /// Whether the line `mark` is on is in sight in the conversation, as of the last frame.
+    fn in_sight(&self, mark: Mark) -> bool {
+        let Some(line) = self.line_of(mark) else { return false };
+        let (line, sight) = (line.rect(), self.scroll.rect());
         line.screen_y >= sight.screen_y && line.screen_y < sight.screen_y + f64::from(sight.height)
     }
 
-    /// Puts the mark on the call `call`, bringing its line into sight, or with `None` takes it away, which ends
+    /// Puts the mark on the line `mark` says, bringing it into sight, or with `None` takes it away, which ends
     /// choosing.
-    fn mark(&mut self, app: &App, call: Option<ItemId>) {
-        if let Some(was) = std::mem::replace(&mut self.marked, call) {
-            self.draw(app, was);
+    fn mark(&mut self, app: &App, mark: Option<Mark>) {
+        if let Some(was) = std::mem::replace(&mut self.marked, mark) {
+            self.draw_marked(app, was);
         }
-        let Some(call) = call else { return };
-        self.draw(app, call);
-        if let Some(Shown::Own { body: Body::Tool(lines), .. }) = self.items.get(&call) {
-            self.scroll.scroll_into_view(&lines.line);
+        let Some(mark) = mark else { return };
+        self.draw_marked(app, mark);
+        if let Some(line) = self.line_of(mark) {
+            self.scroll.scroll_into_view(line);
         }
     }
 
-    /// Opens the call `call`, asking the daemon for the whole of each text it keeps of what the call was given and
-    /// of what came of it, and that has not been read, or closes it.
-    fn open_or_close(&mut self, app: &App, call: ItemId) -> Key {
+    /// Draws the line `mark` is on.
+    fn draw_marked(&mut self, app: &App, mark: Mark) {
+        match mark {
+            Mark::Run(head) => self.draw_run(app, head),
+            Mark::Step(step) => self.draw(app, step),
+        }
+    }
+
+    /// Opens what `mark` is on, or closes it: a run to its steps, thinking to all it says, and a call to all of it,
+    /// asking the daemon for the whole of each text it keeps of what the call was given and of what came of it, and
+    /// that has not been read.
+    fn open_or_close(&mut self, app: &App, mark: Mark) -> Key {
+        let call = match mark {
+            Mark::Run(head) => {
+                if !self.opened_runs.remove(&head) {
+                    self.opened_runs.insert(head);
+                }
+                self.draw_run(app, head);
+                return Key::Taken;
+            }
+            Mark::Step(step) => step,
+        };
         let mut asks = Vec::new();
         if self.opened.remove(&call) {
             self.draw(app, call);
@@ -949,14 +1167,14 @@ impl Conversation {
         }
     }
 
-    /// Whether the user is choosing among the calls, which the keys line then names the keys for.
-    pub fn chooses_calls(&self) -> bool {
+    /// Whether the user is choosing among the lines of the steps, which the keys line then names the keys for.
+    pub fn chooses_steps(&self) -> bool {
         self.marked.is_some()
     }
 
-    /// Whether the conversation shows a call, which the user may choose among.
-    pub fn has_calls(&self) -> bool {
-        self.items.values().any(|shown| matches!(shown, Shown::Own { body: Body::Tool(_), .. }))
+    /// Whether the conversation shows a step, which the user may choose among.
+    pub fn has_steps(&self) -> bool {
+        !self.marks().is_empty()
     }
 
     /// Whether questions ask in the panel, which the message box may then reply to in the user's own words.
@@ -1316,41 +1534,42 @@ fn dedup(mut ids: Vec<ItemId>) -> Vec<ItemId> {
     ids
 }
 
-/// What drawing the rows of a call, a request, or questions takes besides the item: the columns they have, what asks
-/// if anything does, the call marked while the user chooses among them, the calls opened, the content read for
+/// What drawing the rows of a step, a request, or questions takes besides the item: the columns they have, what asks
+/// if anything does, the line marked while the user chooses among the steps, the steps opened, the content read for
 /// those, and the thread's folder, which an edit's files are named from.
 struct Drawing<'a> {
     room: usize,
     asking: Option<ItemId>,
-    marked: Option<ItemId>,
+    marked: Option<Mark>,
     opened: &'a HashSet<ItemId>,
     contents: &'a HashMap<ContentHash, Fetched>,
     folder: &'a str,
     theme: &'a Theme,
 }
 
-/// Draws the rows of `item`, as `body` shows it, if it shows as a call, a request, or questions, as `drawing` says:
+/// Draws the rows of `item`, as `body` shows it, if it shows as a step, a request, or questions, as `drawing` says:
 /// `open` is the oldest request still open about it.
 fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: &Drawing) {
     let Drawing { room, asking, theme, .. } = *drawing;
     match body {
-        Body::Tool(lines) => {
-            let chosen = drawing.marked == Some(item.id);
+        Body::Step(Step { lines, thought, .. }) => {
+            let chosen = drawing.marked == Some(Mark::Step(item.id));
             lines.row.bg(if chosen { theme.surface } else { Color::TRANSPARENT });
             let room = lines.choose(room, chosen);
+            let opened = drawing.opened.contains(&item.id);
+            if let Some(thought) = thought {
+                lines.show(app, room, THOUGHT.fg(theme.muted), &steps::opening(&item.text), "", true);
+                thought.whole.visible(opened);
+                return;
+            }
             let Some(request) = open else {
-                let (mark, color) = match item.state {
-                    ItemState::Open => ("○", theme.muted),
-                    ItemState::Complete => ("✓", theme.success),
-                    ItemState::Failed => ("✗", theme.error),
-                };
                 let output = if item.state == ItemState::Failed { theme.error } else { theme.muted };
-                if drawing.opened.contains(&item.id) {
-                    lines.show_whole(app, room, mark.fg(color), &item.text);
+                if opened {
+                    lines.show_whole(app, room, call_mark(item.state, theme), &item.text);
                     lines.unfold(app, room, item, drawing, output);
                 } else {
-                    lines.show(app, room, mark.fg(color), &item.text, "", false);
-                    lines.glance(app, room, &item.attachments, output);
+                    lines.show(app, room, call_mark(item.state, theme), &item.text, "", false);
+                    lines.under.visible(false);
                 }
                 return;
             };
@@ -1367,6 +1586,68 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: 
             rows.set_text(questions_shown(app, room.saturating_sub(QUOTED), item, asks, theme));
         }
         Body::Plain(_) | Body::Note(_) | Body::Wake(_) | Body::Failure(_) | Body::Markdown(..) => {}
+    }
+}
+
+/// The mark a call's line starts with, which says how it stands: running, done, or failed.
+fn call_mark(state: ItemState, theme: &Theme) -> Span<'static> {
+    match state {
+        ItemState::Open => "○".fg(theme.muted),
+        ItemState::Complete => "✓".fg(theme.success),
+        ItemState::Failed => "✗".fg(theme.error),
+    }
+}
+
+/// The mark thinking's line starts with.
+const THOUGHT: &str = "∴";
+
+/// How many rows the opening of what the agent last thought takes, at most, under a live run's line.
+const THOUGHT_ROWS: usize = 2;
+
+/// A line of the steps the user chooses among: a run's own line, by the step that leads it, or a step's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+    Run(ItemId),
+    Step(ItemId),
+}
+
+/// A step of the agent's, a tool call or thinking: its line, and, opened, all of it, in a view that sits in its item's
+/// column while it shows alone, and in its run's list while its run shows as a line of its own.
+struct Step {
+    view: View,
+    lines: Lines,
+    /// Thinking's whole text, which shows only while it is opened; nothing for a call.
+    thought: Option<Thought>,
+    /// Whether the view is in its run's list.
+    away: bool,
+}
+
+/// All that thinking says, as Markdown, in a view that shows it under the thinking's line, and how much of the item's
+/// text the Markdown holds.
+struct Thought {
+    whole: View,
+    markdown: Markdown,
+    held: usize,
+}
+
+/// The line of a run that shows as a line of its own, in the column of the step that leads it, above the list of its
+/// steps, which shows while the run is opened.
+struct RunLine {
+    run: Run,
+    view: View,
+    lines: Lines,
+    list: View,
+}
+
+impl RunLine {
+    /// The line of `run`, first in `column`, its first step's.
+    fn new(app: &App, column: &View, run: Run) -> Self {
+        let view = View::new(app).column();
+        let lines = Lines::new(app, &view);
+        let list = View::new(app).column().padding_edge(Edge::Left, GLANCE_INDENT).visible(false);
+        view.add(&list);
+        column.insert(0, &view);
+        Self { run, view, lines, list }
     }
 }
 
@@ -1657,9 +1938,9 @@ enum Fetched {
 const UNREACHABLE: &str = "the daemon cannot be reached";
 
 /// What a person typed, shown exactly as typed; the turn's own words, why the agent started it by itself or the
-/// daemon's account of an interruption; why a turn failed; agent text and thinking, shown as Markdown, with how much
-/// of the item's text it holds; a tool call; a permission request about no call the screen shows; and questions to the
-/// user, each whole with its reply under it; the last two set off by a line that draws the eye while they ask.
+/// daemon's account of an interruption; why a turn failed; agent text, shown as Markdown, with how much of the item's
+/// text it holds; a step, a tool call or thinking; a permission request about no call the screen shows; and questions
+/// to the user, each whole with its reply under it; the last two set off by a line that draws the eye while they ask.
 enum Body {
     Plain(Text),
     Note(Text),
@@ -1667,7 +1948,7 @@ enum Body {
     Wake(Text),
     Failure(Text),
     Markdown(Markdown, usize),
-    Tool(Lines),
+    Step(Step),
     Request {
         line: View,
         lines: Lines,
@@ -1679,17 +1960,19 @@ enum Body {
 }
 
 impl Body {
-    /// Whether `item`, shown this way, shows anything: agent text or thinking shows nothing until some of its text
-    /// that is not white space, which Markdown draws as nothing, or an attachment comes, which it may never, as when
-    /// its turn fails first; every other way of showing an item draws at least a row of its own.
+    /// Whether `item`, shown this way, shows anything: agent text shows nothing until some of its text that is not
+    /// white space, which Markdown draws as nothing, or an attachment comes, which it may never, as when its turn
+    /// fails first, and thinking nothing until some of its text, as T3 Code leaves empty reasoning out; every other way
+    /// of showing an item draws at least a row of its own.
     fn shows(&self, item: &Item) -> bool {
         match self {
             Body::Markdown(..) => !item.text.trim().is_empty() || !item.attachments.is_empty(),
+            Body::Step(Step { thought: Some(_), .. }) => !item.text.trim().is_empty(),
             Body::Plain(_)
             | Body::Note(_)
             | Body::Wake(_)
             | Body::Failure(_)
-            | Body::Tool(_)
+            | Body::Step(_)
             | Body::Request { .. }
             | Body::Question { .. } => true,
         }
@@ -1739,13 +2022,13 @@ fn wake_line(app: &App, thread: &Thread, message: ItemId) -> Option<String> {
     }
 }
 
-/// How many lines of each thing a tool returned show under its call, each on one row.
+/// How many lines of each thing a request holds show under its line, each on one row.
 const GLANCE_LINES: usize = 4;
 
 /// The columns a glance is indented by under its line.
 const GLANCE_INDENT: u16 = 2;
 
-/// What marks the call chosen while the user chooses among them, as the lists and menus mark the row chosen.
+/// What marks the line chosen while the user chooses among the steps, as the lists and menus mark the row chosen.
 const CHOSEN: &str = "› ";
 
 /// How long a request has asked, unchanged, with no answer key pressed, before the answer keys act on it: long
@@ -1754,11 +2037,12 @@ const CHOSEN: &str = "› ";
 pub const ARM_AFTER: Duration = Duration::from_millis(500);
 
 /// A line of text from a tool after a mark of the screen's own, and indented under it a glance at more of what came
-/// from the tool. Every text from a tool shows through these, as a terminal would leave it to read.
+/// from the tool. Every text from a tool shows through these, as a terminal would leave it to read, and so do the
+/// lines of thinking and of runs of steps.
 struct Lines {
     /// Holds the line, across the conversation, which marks it.
     row: View,
-    /// Before the line of the call chosen while the user chooses among them, its mark, as a list marks its row.
+    /// Before the line chosen while the user chooses among the steps, its mark, as a list marks its row.
     gutter: Text,
     line: Text,
     under: Text,
@@ -1777,7 +2061,7 @@ impl Lines {
         Self { row, gutter, line, under, muted: app.theme().muted }
     }
 
-    /// Marks the line as the call `chosen`, or not, and says the room of `room` that leaves the line.
+    /// Marks the line as the one `chosen`, or not, and says the room of `room` that leaves the line.
     fn choose(&self, room: usize, chosen: bool) -> usize {
         self.gutter.visible(chosen);
         if chosen { room.saturating_sub(CHOSEN.chars().count()) } else { room }
@@ -2540,7 +2824,7 @@ mod tests {
             app.press(key);
         }
 
-        assert_eq!(keys(&frame), "ctrl+t threads · ctrl+c quit · ctrl+x calls · ctrl+v image · alt+k keys");
+        assert_eq!(keys(&frame), "ctrl+t threads · ctrl+c quit · ctrl+x steps · ctrl+v image · alt+k keys");
         assert_eq!(panel(&frame).first(), Some(&format!("? {WRITE}")), "the request no longer shows:\n{frame}");
         assert!(!panel(&frame).iter().any(|row| row.contains("ctrl+")), "the panel offers the keys:\n{frame}");
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
@@ -3132,37 +3416,69 @@ mod tests {
         assert!(frame.lines().next().unwrap().contains("idle"), "the thread still looks busy:\n{frame}");
     }
 
+    /// Neighbouring steps show as one line. While their turn runs, it is the step the agent is on, the one still
+    /// running, with the opening of what it last thought under it, and none of the others; once the turn has ended,
+    /// it counts what they did, as T3 Code counts it: edits by the files they change, commands by how many ran, and
+    /// past the two kinds that say most, how many others. A call alone shows as itself, and a reply ends a run.
     #[test]
-    fn a_tool_call_shows_what_ran_and_then_how_it_ended() {
-        let (app, _) = screen();
-        let proxy = app.proxy();
+    fn neighbouring_steps_show_as_the_step_running_while_their_turn_runs_and_as_what_they_did_once_it_ends() {
+        let (app, _) = screen_of_height(30);
+        let ended = |item: u64| event(ThreadEvent::ItemCompleted { item: ItemId(item) });
+        let given = |item: u64, input: Input| event(ThreadEvent::InputGiven { item: ItemId(item), input });
+        let edits = |path: &str| Input::Edit { paths: vec![format!("/home/someone/project/{path}")] };
+        let runs = |command: &str| Input::Command { command: inline(command) };
         for message in [
-            waiting(1, "Read the notes"),
-            event(ThreadEvent::TurnStarted { message: ItemId(1) }),
-            started(2, ItemKind::Thinking, "Reading the notes first."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
-            started(3, ItemKind::ToolCall, "Read /home/someone/project/notes.txt"),
-            started(4, ItemKind::ToolCall, "Bash rm -rf build"),
+            waiting(2, "Tidy the notes"),
+            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            started(3, ItemKind::Thinking, "**Reading first**\n\nThe notes may be stale."),
+            ended(3),
+            started(4, ItemKind::ToolCall, "Read /home/someone/project/notes.txt"),
+            ended(4),
+            started(5, ItemKind::ToolCall, "Edit /home/someone/project/notes.txt"),
+            given(5, edits("notes.txt")),
+            ended(5),
+            started(6, ItemKind::ToolCall, "Edit /home/someone/project/notes.txt"),
+            given(6, edits("notes.txt")),
+            ended(6),
+            started(7, ItemKind::ToolCall, "Write /home/someone/project/todo.txt"),
+            given(7, edits("todo.txt")),
+            ended(7),
+            started(8, ItemKind::ToolCall, "Bash cargo fmt"),
+            given(8, runs("cargo fmt")),
+            event(ThreadEvent::ItemFailed { item: ItemId(8) }),
+            started(9, ItemKind::Thinking, "Formatting failed. I will run it on the whole workspace."),
+            ended(9),
+            started(10, ItemKind::ToolCall, "Bash cargo fmt --all"),
+            given(10, runs("cargo fmt --all")),
         ] {
-            proxy.send(message).unwrap();
+            app.proxy().send(message).unwrap();
         }
-
-        let running = app.render().text();
+        let running = settled(&app);
         for message in [
-            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
-            attached(4, inline("This command requires approval")),
-            event(ThreadEvent::ItemFailed { item: ItemId(4) }),
+            ended(10),
+            started(11, ItemKind::ToolCall, "mcp__linear__list_issues team"),
+            ended(11),
+            started(12, ItemKind::AssistantText, "Tidied the notes."),
+            ended(12),
+            started(13, ItemKind::ToolCall, "Bash git status"),
+            given(13, runs("git status")),
+            ended(13),
+            started(14, ItemKind::AssistantText, "All clean."),
+            ended(14),
+            event(ThreadEvent::TurnCompleted),
         ] {
-            proxy.send(message).unwrap();
+            app.proxy().send(message).unwrap();
         }
-        let ended = app.render().text();
+        let done = settled(&app);
 
-        assert!(running.contains("Reading the notes first."), "the thinking is not shown:\n{running}");
-        assert!(running.contains("○ Read /home/someone/project/notes.txt"), "not shown running:\n{running}");
-        assert!(running.contains("○ Bash rm -rf build"), "not shown running:\n{running}");
-        assert!(ended.contains("✓ Read /home/someone/project/notes.txt"), "not shown done:\n{ended}");
-        assert!(ended.contains("✗ Bash rm -rf build"), "not shown failed:\n{ended}");
-        assert!(ended.contains("This command requires approval"), "the failure's reason is missing:\n{ended}");
+        assert!(in_order(&running, &["Tidy the notes", "○ Bash cargo fmt --all", "  Formatting failed."]), "{running}");
+        for hidden in ["Read /home", "Edit /home", "✗ Bash cargo fmt", "Reading first", "on the whole workspace"] {
+            assert!(!running.contains(hidden), "{hidden:?} shows beside the step running:\n{running}");
+        }
+        let summary = "▸ Changed 2 files, ran 2 commands, and performed 2 other actions";
+        let order = ["Tidy the notes", summary, "Tidied the notes.", "✓ Bash git status", "All clean."];
+        assert!(in_order(&done, &order), "{done}");
+        assert!(!done.contains("cargo fmt") && !done.contains("mcp__"), "a step of the run shows:\n{done}");
     }
 
     #[test]
@@ -3190,42 +3506,9 @@ mod tests {
         assert_eq!(besides_visits(&sent.borrow()), [message(THREAD, "Ping again")]);
     }
 
-    /// What a tool returned is a glance under the call, not the whole of it, and never the terminal's own codes.
-    #[test]
-    fn a_tool_calls_output_shows_its_opening_lines_indented_under_the_call() {
-        let (app, _) = screen_of_height(30);
-        let output: Vec<String> = (1..=6).map(|n| format!("\x1b[32mline {n}\x1b[0m")).collect();
-        for message in [
-            started(2, ItemKind::ToolCall, "Bash cargo test"),
-            attached(2, inline(&output.join("\n"))),
-            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
-            started(3, ItemKind::ToolCall, "Read /home/someone/project/long.txt"),
-            attached(3, stored("text/plain", 12_000, Some("first\nsecond"))),
-            attached(3, stored("image/png", 2_048, None)),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
-        ] {
-            app.proxy().send(message).unwrap();
-        }
-
-        let frame = app.render().text();
-
-        let order = [
-            "✓ Bash cargo test",
-            "  line 1",
-            "  line 4",
-            "  … 2 more lines",
-            "✓ Read /home/someone/project/long.txt",
-            "  first",
-            "  second",
-            "  … text/plain · 12.0 kB",
-            "  image/png · 2.0 kB",
-        ];
-        assert!(in_order(&frame, &order), "not shown under each call:\n{frame}");
-        assert!(!frame.contains("line 5") && !frame.contains('\x1b'), "shown too much:\n{frame:?}");
-    }
-
-    /// A tool call chosen by its keys opens to what ran, whole, and all that came of it, what the daemon keeps read
-    /// from it, and closes again to its glance; choosing ends without the key that ends it doing anything else.
+    /// A tool call chosen by its keys, in its run opened by them, opens to what ran, whole, and all that came of it,
+    /// what the daemon keeps read from it, and closes again to its line; choosing ends without the key that ends it
+    /// doing anything else.
     #[test]
     fn a_call_chosen_by_its_keys_opens_to_all_its_input_and_output_read_from_the_daemon_and_closes_again() {
         let (app, sent) = screen_of_height(40);
@@ -3249,7 +3532,7 @@ mod tests {
         }
         app.render();
 
-        for key in ["ctrl+x", "up", "enter"] {
+        for key in ["ctrl+x", "enter", "down", "enter"] {
             app.press(key);
         }
         let opened = app.render().text();
@@ -3270,8 +3553,8 @@ mod tests {
         assert_eq!(asked, Some(ClientMessage::Content { sha256 }));
         assert!(reading.contains("  Loading output…"), "not shown as read:\n{reading}");
         assert!(in_order(&read, &read_whole) && !read.contains("first"), "not read:\n{read}");
-        assert!(in_order(&closed, &["  first", "  … text/plain · 12.0 kB"]), "not closed:\n{closed}");
-        assert!(!closed.contains("row 1") && in_order(&closed, &["line 6", "✓ Read"]), "not closed:\n{closed}");
+        assert!(!closed.contains("row 1") && !closed.contains("first"), "not closed:\n{closed}");
+        assert!(in_order(&closed, &["line 6", "✓ Read"]), "not closed:\n{closed}");
         assert!(!closed.contains("offset"), "input shown closed:\n{closed}");
         assert_eq!(sent.borrow().len(), 1, "a key that chose asked for more: {:?}", sent.borrow());
     }

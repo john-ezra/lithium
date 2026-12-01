@@ -45,7 +45,7 @@ pub enum Command {
     Queue,
     SendNow,
     EditQueued,
-    Calls,
+    Steps,
     /// Sends what is typed and then shows a new thread in its project, as T3 Code's send and start new thread does.
     SendAndNew,
     /// Starts the new thread shown and shows another, as T3 Code's start in background does.
@@ -174,7 +174,7 @@ pub const COMMANDS: &[Entry] = &[
     yielding(entry(Command::Settings, "modelPicker.toggle", &["ctrl+p"], Place::Page, "settings", "Choose model and mode", &["model", "mode", "settings"])),
     entry(Command::Worktree, "composer.workspace", &["ctrl+g"], Place::Page, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]),
     yielding(entry(Command::Terminal, "terminal.toggle", &["ctrl+]"], Place::Page, "terminal", "Toggle terminal", &["terminal", "shell"])),
-    entry(Command::Calls, "thread.calls", &["ctrl+x"], Place::Page, "calls", "Choose tool calls", &["calls", "tools"]),
+    entry(Command::Steps, "thread.calls", &["ctrl+x"], Place::Page, "steps", "Choose steps", &["steps", "calls", "tools", "thinking"]),
     entry(Command::Git, "git.actions", &["ctrl+g"], Place::Page, "git", "Git actions", &["git", "commit", "push", "pull request"]),
     yielding(entry(Command::Issues, "issues.open", &["ctrl+l"], Place::Page, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"])),
     yielding(entry(Command::Image, "composer.pasteImage", &["ctrl+v"], Place::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"])),
