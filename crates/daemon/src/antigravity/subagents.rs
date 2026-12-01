@@ -4,8 +4,8 @@
 //! inside Antigravity, which opens it no session of its own and says nothing more of it but its failure, if it fails
 //! to start; what it runs streams as calls of its parent's session, which shows them, as T3 Code's does. So, as T3 Code
 //! holds one, a subagent runs until the turn that started it ends, which Antigravity holds open while its subagents
-//! work, and ends as that turn does: done where it ended well, which T3 Code calls idle, stopped where it was
-//! interrupted, and failed where it failed.
+//! work, and ends as that turn does: done where it ended well, which T3 Code calls idle, failed where it failed, and
+//! stopped where the user stopped it, however the turn then ends.
 
 use crate::subagents::{Started, Subagent, Subagents};
 use lithium_protocol::TaskStatus;
@@ -93,11 +93,13 @@ pub(super) struct Natives {
     told: Subagents,
     /// Each that has yet to end, by the id of the call that started it.
     running: HashMap<String, Subagent>,
+    /// Whether the user stopped the turn.
+    stopped: bool,
 }
 
 impl Natives {
     pub(super) fn new(told: Subagents) -> Self {
-        Self { told, running: HashMap::new() }
+        Self { told, running: HashMap::new(), stopped: false }
     }
 
     /// Tells of the subagents the call `call` started as `launch` says, as one task.
@@ -116,12 +118,29 @@ impl Natives {
         }
     }
 
+    /// The user stopped the turn, so every subagent it started that has yet to end ends stopped, however the turn
+    /// ends, as T3 Code settles them: Antigravity may end the turn as if nothing happened, or never answer, so that
+    /// the daemon ends the turn without it, dropping these.
+    pub(super) fn stop(&mut self) {
+        self.stopped = true;
+    }
+
     /// The turn ended as `status` says, for the reason `why` where it failed, and so does every subagent it started
     /// that has yet to end, as T3 Code ends them with their turn.
     pub(super) fn end(&mut self, status: TaskStatus, why: &str) {
+        let status = if self.stopped { TaskStatus::Interrupted } else { status };
         let result = if status == TaskStatus::Failed { why } else { "" };
         for (_, subagent) in self.running.drain() {
             subagent.end(status, result.to_owned(), false);
+        }
+    }
+}
+
+impl Drop for Natives {
+    fn drop(&mut self) {
+        // Those of a turn the user did not stop end failed as their handles drop, as any the agent stops telling of.
+        if self.stopped {
+            self.end(TaskStatus::Interrupted, "");
         }
     }
 }

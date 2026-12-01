@@ -826,6 +826,7 @@ impl AntigravityAgent {
                     match action {
                         FromUser::Interrupt if !interrupted => {
                             interrupted = true;
+                            natives.stop();
                             let cancel = CancelNotification::new(connection.session.clone());
                             connection.adapter.send(&rpc::notify("session/cancel", cancel));
                             // As the protocol says a client cancelling a turn answers what it was asked.
@@ -907,7 +908,6 @@ impl AntigravityAgent {
                     }
                     match &ended {
                         Ok(()) => natives.end(TaskStatus::Completed, ""),
-                        Err(_) if interrupted => natives.end(TaskStatus::Interrupted, ""),
                         Err(TurnFailed(why)) => natives.end(TaskStatus::Failed, why),
                     }
                     return ended;
