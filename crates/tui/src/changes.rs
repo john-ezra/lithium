@@ -169,7 +169,7 @@ impl Changes {
         view.visible(false);
         named.clicked_in(&keys);
         let (change, listed) = (Window::over(clicks, &view), Window::over(clicks, &files));
-        let colors = DiffColors::from_theme(&crate::theme::painted(&theme));
+        let colors = crate::theme::diff(&theme);
         Self {
             view,
             title,
