@@ -42,6 +42,8 @@ pub enum Command {
     TerminalClose,
     Rewind,
     Settings,
+    /// Shows the chooser on how hard the model reasons, as T3 Code's `composer.effort` opens its picker there.
+    Effort,
     Image,
     Stop,
     Queue,
@@ -177,6 +179,7 @@ pub const COMMANDS: &[Entry] = &[
     yielding(entry(Command::Rewind, "thread.rewind", &["ctrl+e"], Place::Page, "edit from here", "Edit from here", &["rewind", "revert", "undo"])),
     yielding(entry(Command::Agents, "thread.agents", &["ctrl+a"], Place::Page, "agents", "Show agents", &["agents", "tasks", "delegated"])),
     yielding(entry(Command::Settings, "modelPicker.toggle", &["ctrl+p"], Place::Page, "settings", "Choose model and mode", &["model", "mode", "settings"])),
+    yielding(entry(Command::Effort, "composer.effort", &["ctrl+shift+e"], Place::Page, "effort", "Choose reasoning effort", &["effort", "reasoning", "thinking", "model"])),
     entry(Command::Worktree, "composer.workspace", &["ctrl+g"], Place::Page, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]),
     yielding(entry(Command::Terminal, "terminal.toggle", &["ctrl+]"], Place::Page, "terminal", "Toggle terminal", &["terminal", "shell"])),
     unlisted(entry(Command::TerminalClose, "terminal.close", &["ctrl+alt+w"], Place::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),

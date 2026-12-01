@@ -1874,9 +1874,10 @@ pub struct Model {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelList {
     /// In the order the provider gives them, with the options the provider offers beside each, by the model's id, for
-    /// each that has any, and the id of the one a thread runs on where none is chosen, if the provider says. For a
-    /// model the provider lists under a name of its own for it, as Claude lists `haiku`, `resolved` holds, by the
-    /// model's id, the ids the provider says that name stands for, which its program then says it runs on.
+    /// each that has any, how hard the model reasons first where it is offered, and the id of the one a thread runs on
+    /// where none is chosen, if the provider says. For a model the provider lists under a name of its own for it, as
+    /// Claude lists `haiku`, `resolved` holds, by the model's id, the ids the provider says that name stands for,
+    /// which its program then says it runs on.
     Listed {
         models: Vec<Model>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1888,6 +1889,20 @@ pub enum ModelList {
     },
     /// None can be listed now, for this reason, in words for the user.
     Unavailable { reason: String },
+}
+
+impl ModelList {
+    /// The options listed beside the model `model` names, by its id or by an id its provider says a listed name
+    /// stands for, or, where it names none, beside the one a thread runs on where none is chosen.
+    pub fn options_of(&self, model: Option<&str>) -> &[ModelOption] {
+        let Self::Listed { options, default, resolved, .. } = self else { return &[] };
+        let listed = match model {
+            Some(model) if options.contains_key(model) => Some(model),
+            Some(model) => resolved.iter().find(|(_, ids)| ids.iter().any(|id| id == model)).map(|(id, _)| id.as_str()),
+            None => default.as_deref(),
+        };
+        listed.and_then(|id| options.get(id)).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// The commands and skills an agent offers a message, as its provider lists them.

@@ -52,9 +52,10 @@ use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
 use lithium_protocol::{
-    Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, ItemKind, NewWorktree,
-    Organize, Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask,
-    Selection, SendId, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
+    Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, ItemKind, ModelList,
+    NewWorktree, OptionValue, Organize, Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode,
+    ScheduleAct, ScheduledTask, Selection, SendId, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadState,
+    Upload,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -809,6 +810,9 @@ struct Offered {
     writer: Option<(lithium_protocol::Writer, Vec<String>)>,
     /// The daemon's scratch folder, where it offers threads without a project, which are known by starting in it.
     scratch: Option<String>,
+    /// The models each agent lists, as the daemon last said, for the options of the model a thread runs on that the
+    /// session row names, or nothing for an agent whose models are asked for and not yet answered.
+    models: BTreeMap<String, Option<ModelList>>,
 }
 
 impl Offered {
@@ -1091,6 +1095,7 @@ fn page_first(command: Command) -> bool {
             | Terminal
             | Rewind
             | Settings
+            | Effort
             | Find
             | Git
             | Worktree
@@ -1376,6 +1381,7 @@ impl Screen {
                 offered.agent_names.clone_from(agents);
                 offered.choosing.clone_from(choosing);
                 offered.remembered.clone_from(remembered);
+                self.ask_shown_models();
                 self.accounts_listed(app, machine, accounts);
                 let shown = self.shown_id();
                 self.list.replace(machine, projects.clone(), threads.clone(), shown);
@@ -1419,6 +1425,7 @@ impl Screen {
                 let offered = self.offered.entry(machine).or_default();
                 offered.agent_names.clone_from(agents);
                 offered.choosing.clone_from(choosing);
+                self.ask_shown_models();
                 self.accounts_listed(app, machine, accounts);
                 self.refresh(app);
             }
@@ -1520,6 +1527,8 @@ impl Screen {
             }
             DaemonMessage::Terminal { .. } => {}
             DaemonMessage::Models { agent, models } => {
+                self.offered.entry(machine).or_default().models.insert(agent.clone(), Some(models.clone()));
+                self.refresh(app);
                 if machine == self.chooser_on() && self.over == Some(Over::Chooser) {
                     self.chooser.listed(app, agent, models.clone());
                 }
@@ -1615,7 +1624,7 @@ impl Screen {
                     self.message.set_cursor_offset(cell);
                 }
                 if chooser {
-                    self.show_chooser(app);
+                    self.show_chooser(app, false);
                 }
             }
             self.follow_box(app, false);
@@ -1915,7 +1924,7 @@ impl Screen {
             Command::TerminalClose => self.over == Some(Over::Terminal),
             Command::Rewind => self.rewinds(),
             Command::Agents => thread.is_some(),
-            Command::Settings => {
+            Command::Settings | Command::Effort => {
                 let chooses = self.selection().is_some() && self.shown_agent().is_some();
                 reachable && !self.starting() && chooses && !subagent
             }
@@ -2023,7 +2032,8 @@ impl Screen {
             }
             Command::Rewind => self.cover(app, Over::Rewind),
             Command::Agents => self.cover(app, Over::Agents),
-            Command::Settings => self.show_chooser(app),
+            Command::Settings => self.show_chooser(app, false),
+            Command::Effort => self.show_chooser(app, true),
             Command::Find => self.open_find(app, None, None),
             Command::Git => self.show_actions(app),
             Command::Worktree => {
@@ -2535,14 +2545,30 @@ impl Screen {
     /// choice, or is yet to be named.
     fn runs_on(&self, app: &App) -> Option<(String, String)> {
         let shown = |part: Option<&str>| part.map(|part| cut_end(app, &one_line(app, part), SETTING_MOST));
+        let listed = self.shown_agent().and_then(|agent| self.offered(self.on)?.models.get(&agent)?.as_ref());
         // A thread whose agent takes the user's choice shows what a message sent now would run on, with the model the
         // program says it runs on where none is chosen.
         let chosen = |Selection { model, mode, plan, options }: Selection, reported: Option<&str>| {
             let mode = chooser::mode_name(mode);
             let mode = if plan { format!("{mode} · {}", chooser::PLAN) } else { mode.to_owned() };
+            let id = model.as_ref().map(|model| model.id.as_str()).or(reported);
             let model = shown(model.as_ref().map(|model| model.name.as_str()).or(reported)).unwrap_or_default();
-            // As T3 Code names the options beside the model, those chosen otherwise than they would be unchosen.
-            let options = options.values().filter(|value| !value.default).map(|value| shown(Some(&value.label)));
+            // As T3 Code names the options beside the model: how hard it reasons always, as chosen or else as it is
+            // unchosen, and each other only where chosen otherwise than it would be unchosen, which is all that can be
+            // said until the model's options are listed.
+            let values: Vec<&OptionValue> = match listed.map_or(&[][..], |listed| listed.options_of(id)) {
+                [] => options.values().filter(|value| !value.default).collect(),
+                offered => offered
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, option)| {
+                        let value =
+                            options.get(&option.id).or_else(|| option.values.iter().find(|value| value.default));
+                        value.filter(|value| at == 0 || !value.default)
+                    })
+                    .collect(),
+            };
+            let options = values.into_iter().map(|value| shown(Some(&value.label)));
             let model = [Some(model)].into_iter().chain(options).flatten().filter(|part| !part.is_empty());
             (model.collect::<Vec<_>>().join(" · "), mode)
         };
@@ -3150,8 +3176,9 @@ impl Screen {
 
     /// Shows the chooser over the page, if the agent of the thread shown takes the user's choice of what it runs on,
     /// the thread is not starting, and the daemon can be asked: the models of the thread's agent, or, for a thread that
-    /// has not started, of every agent that takes the choice, as T3 Code offers every provider until a thread starts.
-    fn show_chooser(&mut self, app: &App) {
+    /// has not started, of every agent that takes the choice, as T3 Code offers every provider until a thread starts;
+    /// with its cursor on how hard the model reasons if `effort`.
+    fn show_chooser(&mut self, app: &App, effort: bool) {
         let chooses = self.reachable() && !self.starting();
         let (Some(selection), Some(agent)) = (self.selection().filter(|_| chooses), self.shown_agent()) else { return };
         let (agents, reported) = match &self.shown {
@@ -3165,7 +3192,7 @@ impl Screen {
             }
         };
         self.defaults_of = None;
-        self.cover_with_chooser(app, Choosing::Thread { agents, agent, selection, reported });
+        self.cover_with_chooser(app, Choosing::Thread { agents, agent, selection, reported, effort });
     }
 
     /// Shows the chooser over the list, on what the new threads of the project `id` start on, if its daemon can be
@@ -3275,6 +3302,20 @@ impl Screen {
     /// What the daemon of `machine` offers to run threads on, once it has said.
     fn offered(&self, machine: Machine) -> Option<&Offered> {
         self.offered.get(&machine)
+    }
+
+    /// Asks the daemon of the page shown, once, for the models of the page's agent if it takes the user's choice, so
+    /// that the session row can name the options of the model it runs on as they are listed. Only the agent shown is
+    /// asked, as the chooser asks only when it opens, since a provider may start its program to list them.
+    fn ask_shown_models(&mut self) {
+        let Some(agent) = self.shown_agent() else { return };
+        let Some(offered) = self.offered.get_mut(&self.on) else { return };
+        if !offered.choosing.contains(&agent) || offered.models.contains_key(&agent) {
+            return;
+        }
+        if (self.send)(self.on, ClientMessage::Models { agent: agent.clone() }) {
+            offered.models.insert(agent, None);
+        }
     }
 
     /// The agent the new thread `new`, on `machine`, starts on, once its daemon has said which agents there are, in
@@ -3766,6 +3807,7 @@ impl Screen {
             self.menu.forget();
         }
         self.on = machine;
+        self.ask_shown_models();
         // Find is the thread's it was opened on.
         self.find.close();
         self.visited = None;
