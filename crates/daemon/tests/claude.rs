@@ -3124,7 +3124,10 @@ async fn an_agent_call_that_starts_no_subagent_shows_as_a_failed_call() {
     let calls: Vec<_> = thread.items.iter().filter(|item| item.kind == ToolCall).collect();
     let [call] = &calls[..] else { panic!("{} calls", calls.len()) };
     assert!(call.state == ItemState::Failed && call.text.starts_with("Agent"), "{call:?}");
-    let says = |attachment: &Attachment| matches!(attachment, Attachment::Inline { text, .. } if text.contains(why));
+    let says = |attachment: &Attachment| match attachment {
+        Attachment::Inline { text, .. } | Attachment::Stored { preview: Some(text), .. } => text.contains(why),
+        _ => false,
+    };
     assert!(call.attachments.iter().any(says), "{call:?}");
     assert_eq!(thread.tasks, []);
 }
