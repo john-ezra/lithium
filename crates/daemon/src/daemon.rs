@@ -1220,6 +1220,14 @@ impl Daemon {
         })
     }
 
+    /// Ends the terminal of the thread `id`, if one runs, as a client asked: it begins to end as it is dropped, as
+    /// every follower of it is told, and the thread too, once every process in its shell's session has ended.
+    pub(crate) fn close_terminal(&self, id: ThreadId) {
+        if let Some(served) = self.lock().get_mut(&id) {
+            served.terminal = None;
+        }
+    }
+
     /// Asks where the folder of the thread `id` stands now, for a client that shows it again, if the daemon still
     /// has it.
     pub(crate) fn look(&self, id: ThreadId) {

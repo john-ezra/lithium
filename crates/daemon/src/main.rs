@@ -1,4 +1,4 @@
-use lithium_protocol::{Home, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
+use lithium_protocol::{Home, RESTART_PENDING, local_socket_path, log_panics_by_place_only, refuse_unread_settings};
 use lithiumd::{
     Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provided, Provider, SERVICE_COMMAND, Store,
     TOOLS_MODE, Terminals, TestAgent, bridge, claude_writer, codex_writer, serve, service, take_login_environment,
@@ -38,10 +38,10 @@ async fn daemon() -> ExitCode {
         eprintln!("lithiumd: {unread}");
         return ExitCode::FAILURE;
     }
-    let store = match Home::of_this_user().and_then(|home| Ok((Store::open(home.path())?, home))) {
+    let (store, home) = match Home::of_this_user().and_then(|home| Ok((Store::open(home.path())?, home))) {
         Ok((store, home)) => {
             eprintln!("lithiumd: keeping everything in {}", home.path().display());
-            store
+            (store, home)
         }
         Err(error) => {
             eprintln!("lithiumd: cannot open its home: {error}");
@@ -64,6 +64,7 @@ async fn daemon() -> ExitCode {
         }
     };
     eprintln!("lithiumd: listening at {}", path.display());
+    clear_restart_pending(&home.userdata().join(RESTART_PENDING));
     let (Ok(mut interrupt), Ok(mut terminate)) = (signal(SignalKind::interrupt()), signal(SignalKind::terminate()))
     else {
         eprintln!("lithiumd: cannot watch for signals");
@@ -113,6 +114,23 @@ async fn daemon() -> ExitCode {
         // Returning would wait for the runtime's tasks, which are what has not ended.
         Ending::Now => std::process::exit(1),
     }
+}
+
+/// Removes the marker at `marker` that a restart is due, unless it names a version newer than this daemon's.
+fn clear_restart_pending(marker: &Path) {
+    let Ok(awaited) = std::fs::read_to_string(marker) else { return };
+    if newer(awaited.trim(), env!("CARGO_PKG_VERSION")) {
+        return;
+    }
+    if let Err(error) = std::fs::remove_file(marker) {
+        eprintln!("lithiumd: cannot remove {}: {error}", marker.display());
+    }
+}
+
+/// Whether `version` is a version of numbers parted by dots that comes after `than`.
+fn newer(version: &str, than: &str) -> bool {
+    let numbers = |version: &str| version.split('.').map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().ok();
+    matches!((numbers(version), numbers(than)), (Some(version), Some(than)) if version > than)
 }
 
 /// How a daemon that has stopped ends.

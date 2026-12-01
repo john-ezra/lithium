@@ -401,6 +401,11 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         }
                         continue;
                     }
+                    // A connection that follows it goes on following, and so is told it ended, as every other is.
+                    ClientMessage::CloseTerminal { thread: id } => {
+                        daemon.close_terminal(id);
+                        continue;
+                    }
                     // A client may type into a terminal, or resize it, only while it follows it; what comes after it
                     // left, as it left, goes nowhere.
                     ClientMessage::TerminalInput { thread: id, bytes, reply } => {

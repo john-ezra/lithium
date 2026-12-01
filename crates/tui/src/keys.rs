@@ -38,6 +38,8 @@ pub enum Command {
     Kept,
     Changes,
     Terminal,
+    /// Closes the thread's terminal, ending its shell and what it runs, as T3 Code's `terminal.close` does.
+    TerminalClose,
     Rewind,
     Settings,
     Image,
@@ -45,7 +47,7 @@ pub enum Command {
     Queue,
     SendNow,
     EditQueued,
-    Calls,
+    Steps,
     /// Sends what is typed and then shows a new thread in its project, as T3 Code's send and start new thread does.
     SendAndNew,
     /// Starts the new thread shown and shows another, as T3 Code's start in background does.
@@ -56,6 +58,8 @@ pub enum Command {
     /// Opens the thread in this row of the list, counted from 1.
     Jump(u8),
     NewThread,
+    /// Shows a new thread in the project of the thread shown, as T3 Code's new thread in the current project does.
+    NewLocal,
     /// Shows a new thread that has no project, as T3 Code's new thread without a project does.
     NewWithoutProject,
     Rename,
@@ -160,6 +164,7 @@ pub const COMMANDS: &[Entry] = &[
     unlisted(yielding(entry(Command::Palette, "commandPalette.toggle", &["ctrl+k"], Place::Anywhere, "search", "Search commands, projects, and threads", &[]))),
     entry(Command::Threads, "sidebar.toggle", &["ctrl+t"], Place::PageOrList, "threads", "Show threads", &["sidebar", "list"]),
     entry(Command::NewThread, "chat.new", &["n"], Place::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
+    entry(Command::NewLocal, "chat.newLocal", &["alt+n"], Place::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
     yielding(entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], Place::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"])),
     entry(Command::Stop, "thread.stop", &["escape"], Place::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"]),
     entry(Command::Kept, "composer.restoreKept", &["ctrl+r"], Place::Page, "kept", "Put back what was kept", &["kept", "draft", "restore"]),
@@ -174,7 +179,8 @@ pub const COMMANDS: &[Entry] = &[
     yielding(entry(Command::Settings, "modelPicker.toggle", &["ctrl+p"], Place::Page, "settings", "Choose model and mode", &["model", "mode", "settings"])),
     entry(Command::Worktree, "composer.workspace", &["ctrl+g"], Place::Page, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]),
     yielding(entry(Command::Terminal, "terminal.toggle", &["ctrl+]"], Place::Page, "terminal", "Toggle terminal", &["terminal", "shell"])),
-    entry(Command::Calls, "thread.calls", &["ctrl+x"], Place::Page, "calls", "Choose tool calls", &["calls", "tools"]),
+    unlisted(entry(Command::TerminalClose, "terminal.close", &["ctrl+alt+w"], Place::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),
+    entry(Command::Steps, "thread.calls", &["ctrl+x"], Place::Page, "steps", "Choose steps", &["steps", "calls", "tools", "thinking"]),
     entry(Command::Git, "git.actions", &["ctrl+g"], Place::Page, "git", "Git actions", &["git", "commit", "push", "pull request"]),
     yielding(entry(Command::Issues, "issues.open", &["ctrl+l"], Place::Page, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"])),
     yielding(entry(Command::Image, "composer.pasteImage", &["ctrl+v"], Place::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"])),
@@ -386,6 +392,12 @@ impl Hint {
     pub fn yielding(mut self) -> Self {
         self.yields = true;
         self
+    }
+
+    /// The key it names, for a click on it to press, where it names one key and not several or any.
+    pub fn pressed(&self) -> Option<KeyEvent> {
+        let named = shortcut(&self.key)?;
+        Some(KeyEvent::new(named.code(), named.modifiers()))
     }
 }
 

@@ -401,6 +401,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::OpenTerminal { thread, size, following: 3 });
     round_trip(&ClientMessage::FollowTerminal { thread, terminal: TerminalId(u64::MAX), size, following: 4 });
     round_trip(&ClientMessage::LeaveTerminal { thread });
+    round_trip(&ClientMessage::CloseTerminal { thread });
     round_trip(&ClientMessage::TerminalInput { thread, bytes: bytes.clone(), reply: false });
     round_trip(&ClientMessage::TerminalInput { thread, bytes: Bytes(b"\x1b[?62c".to_vec()), reply: true });
     round_trip(&ClientMessage::ResizeTerminal { thread, size });
