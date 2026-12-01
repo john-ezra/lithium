@@ -25,10 +25,11 @@
 //! stops agents of that machine starting more work there and leaves a task delegated there to run to its end. This
 //! machine's row is what its daemon tells of its members. Every other row is what that member said when this machine's
 //! daemon last asked it, which the page has it do for each member apart, so that each row shows as its member answers
-//! and one slow to answer holds up no other: as the page opens, on r, as a member first shows while the page is open,
-//! and as a switch of that row is turned, when the row becomes what the member answered. A member that did not answer,
-//! cannot be dialed, is switched off here, or runs an earlier Lithium has its row said not to be known, and why, with
-//! no switch to turn, as T3 Code says of an environment whose links it cannot read.
+//! and one slow to answer holds up no other: as the page opens, on r, and as a member comes or goes while the page is
+//! open, every member, and as a switch of a row is turned, when the row becomes what the member answered. A row takes
+//! the answer to the latest of these alone, so that one asked before never stands over one asked since. A member that
+//! did not answer, cannot be dialed, is switched off here, or runs an earlier Lithium has its row said not to be
+//! known, and why, with no switch to turn, as T3 Code says of an environment whose links it cannot read.
 //!
 //! Each goes to this machine's daemon, which alone pairs and keeps the group, and knows a machine by its key, and
 //! which tells the interface of every change, by whichever client or member, as
@@ -141,6 +142,19 @@ enum Unshown {
     NotKnown(String),
 }
 
+/// A member's row of agent links, as the page holds it while it is open.
+#[derive(Default)]
+struct Heard {
+    /// The number of the last request the page made of the row, a read of it or a set, whose answer alone it takes, so
+    /// that the answer to one made before never stands over one made since.
+    latest: u64,
+    /// Whether that request is a read yet to be answered.
+    reading: bool,
+    /// The row as the daemon last answered for it, which is as the member said when asked, or why the daemon could
+    /// not ask, once it has answered since the page opened or the member came to be listed.
+    held: Option<Result<Held, String>>,
+}
+
 /// The tailnet as the daemon last listed it: the devices of this machine's user.
 struct Tailnet {
     devices: Vec<TailnetDevice>,
@@ -173,13 +187,11 @@ pub struct MachinesPage {
     /// The number of the request for the tailnet's devices yet to be answered, if any. It waits apart from `waiting`,
     /// as Tailscale may be slow to answer and nothing else on the page waits on it.
     listing: Option<u64>,
-    /// Each member's agent links, by its name, as the daemon last answered for them, which is as that member said when
-    /// it was asked, or why the daemon could not ask, while the page is open, and `None` while it is not, or since the
-    /// daemon was lost. This machine's own row is taken from `members` instead, which the daemon tells as it changes.
-    heard: Option<HashMap<String, Result<Held, String>>>,
-    /// The requests for a member's agent links yet to be answered, by number, each with the member it asks of. Each
-    /// waits apart from `waiting` and from every other, as `listing` does, since a member may be slow to answer.
-    linking: Vec<(u64, String)>,
+    /// Each member's row of agent links, by the member's name, while the page is open, and `None` while it is not, or
+    /// since the daemon was lost. A read of a row waits apart from `waiting` and from every other, as `listing` does,
+    /// since a member may be slow to answer. This machine's own row is taken from `members` instead, which the daemon
+    /// tells as it changes.
+    heard: Option<HashMap<String, Heard>>,
     cursor: Option<Row>,
     /// The machine whose column the cursor is on while it is on a row of the grid: a member by its name, or this
     /// machine where `None`, which gives way to the first switch of the row where the row has none there.
@@ -246,7 +258,6 @@ impl MachinesPage {
             tailnet: None,
             listing: None,
             heard: None,
-            linking: Vec::new(),
             cursor: None,
             column: None,
             opened: None,
@@ -290,8 +301,9 @@ impl MachinesPage {
     /// which is listed as a member now. The code shown goes once the daemon no longer lists it, as it has then been
     /// used or revoked. A member's view closes once it is no longer listed, and a question about a member goes, said to
     /// have, once anything of it the view switches changes, so that what is confirmed is always asked of the member as
-    /// it shows. Each member listed while the page is open that it has yet to ask for its agent links is asked now,
-    /// which this says.
+    /// it shows. Where a member comes or goes while the page is open, every member is asked for its agent links again,
+    /// as the page asks as it opens, since a row may hold a link to the one that came, and a name that went may come
+    /// to name another machine: which this says.
     pub fn listed(
         &mut self,
         members: Vec<Member>,
@@ -316,12 +328,14 @@ impl MachinesPage {
             }
         }
         self.opened.take_if(|(name, _)| listed(name).is_none());
+        let named = |members: &[Member]| members.iter().map(|member| member.name.clone()).collect::<Vec<_>>();
+        let came_or_went = self.members.as_deref().map(named) != Some(named(&members));
         self.keeping_cursor(|page| {
             (page.members, page.dialed_at, page.codes, page.lost) = (Some(members), dialed_at, codes, false);
         });
         self.still_asked();
         (self.listed_since_asked, self.settling) = (true, false);
-        let asks = self.ask_agent_links(false);
+        let asks = if came_or_went { self.ask_agent_links() } else { Vec::new() };
         (!asks.is_empty()).then_some(Chosen::Ask(asks))
     }
 
@@ -349,7 +363,6 @@ impl MachinesPage {
     pub fn daemon_lost(&mut self) {
         (self.reachable, self.choosing, self.refused) = (None, None, None);
         self.keeping_cursor(|page| (page.lost, page.heard) = (true, None));
-        self.linking.clear();
         if matches!(
             self.asking,
             Some((Asking::TurnOff(..) | Asking::StopAgents(..) | Asking::Nobody | Asking::Revoke(..), _))
@@ -374,7 +387,7 @@ impl MachinesPage {
     }
 
     /// Asks the daemon for the tailnet's devices, and to exchange with every member, and for each member's agent
-    /// links, each unless it has yet to answer the last time it was asked.
+    /// links, the tailnet's unless it has yet to answer the last time it was asked.
     fn refresh(&mut self) -> Option<Chosen> {
         let mut asks = Vec::new();
         if self.listing.is_none() {
@@ -383,22 +396,21 @@ impl MachinesPage {
             asks.push((self.asked, MachinesRequest::Refresh));
         }
         self.heard.get_or_insert_default();
-        asks.extend(self.ask_agent_links(true));
+        asks.extend(self.ask_agent_links());
         (!asks.is_empty()).then_some(Chosen::Ask(asks))
     }
 
-    /// The requests for the agent links of each member listed that is not being asked for already, and, unless `again`,
-    /// whose row has not been heard since the page opened, each numbered, if the page is open.
-    fn ask_agent_links(&mut self, again: bool) -> Vec<(u64, MachinesRequest)> {
-        let Some(heard) = &self.heard else { return Vec::new() };
-        let unasked: Vec<String> = (self.members.iter().flatten())
-            .map(|member| member.name.clone())
-            .filter(|name| (again || !heard.contains_key(name)) && !self.linking.iter().any(|(_, of)| of == name))
-            .collect();
+    /// The requests for the agent links of every member listed, each numbered and the latest made of its row, letting
+    /// go of the row of each machine no longer listed, if the page is open.
+    fn ask_agent_links(&mut self) -> Vec<(u64, MachinesRequest)> {
+        let Some(heard) = &mut self.heard else { return Vec::new() };
+        let names: Vec<String> = self.members.iter().flatten().map(|member| member.name.clone()).collect();
+        heard.retain(|name, _| names.contains(name));
         let mut asks = Vec::new();
-        for name in unasked {
+        for name in names {
             self.asked += 1;
-            self.linking.push((self.asked, name.clone()));
+            let row = heard.entry(name.clone()).or_default();
+            (row.latest, row.reading) = (self.asked, true);
             asks.push((self.asked, MachinesRequest::AgentLinks { machine: Some(name) }));
         }
         asks
@@ -417,8 +429,8 @@ impl MachinesPage {
             self.keeping_cursor(|page| page.tailnet = Some(listed));
             return;
         }
-        if let Some(at) = self.linking.iter().position(|(waits_on, _)| *waits_on == request) {
-            let (_, name) = self.linking.remove(at);
+        let read = self.heard.iter().flatten().find(|(_, row)| row.reading && row.latest == request);
+        if let Some(name) = read.map(|(name, _)| name.clone()) {
             let held = match answer {
                 Ok(MachinesAnswer::AgentLinks(row)) if row.machine.as_ref() == Some(&name) => Ok(row.held),
                 Err(reason) | Ok(MachinesAnswer::Refused { reason } | MachinesAnswer::Unreachable { reason }) => {
@@ -426,7 +438,7 @@ impl MachinesPage {
                 }
                 Ok(_) => Err("the daemon answered with what was not asked".to_owned()),
             };
-            self.answered_row(name, held);
+            self.answered_row(request, name, held);
             return;
         }
         let Some((_, asked)) = self.waiting.take_if(|(waits_on, _)| *waits_on == request) else { return };
@@ -479,7 +491,7 @@ impl MachinesPage {
             {
                 let said = machines::agent_link_set(&row, to.as_deref(), on);
                 match row.machine {
-                    Some(name) => self.answered_row(name, Ok(row.held)),
+                    Some(name) => self.answered_row(request, name, Ok(row.held)),
                     // This machine's row shows as the daemon tells its members, which it has yet to do.
                     None => self.settling = !self.listed_since_asked,
                 }
@@ -747,19 +759,25 @@ impl MachinesPage {
         None
     }
 
-    /// Numbers `asked`, and waits on its answer.
+    /// Numbers `asked`, and waits on its answer, which a set of a member's agent link is the latest request of its row.
     fn ask(&mut self, asked: MachinesRequest) -> Chosen {
         self.asked += 1;
+        if let MachinesRequest::SetAgentLink { from: Some(name), .. } = &asked
+            && let Some(row) = self.heard.as_mut().and_then(|heard| heard.get_mut(name))
+        {
+            (row.latest, row.reading) = (self.asked, false);
+        }
         self.waiting = Some((self.asked, asked.clone()));
         (self.listed_since_asked, self.reached_since_asked, self.refused) = (false, false, None);
         Chosen::Ask(vec![(self.asked, asked)])
     }
 
-    /// Takes `held`, the agent links of the member `name` as the daemon answered for them, or why it could not ask, in
-    /// place of what showed of them, while the page is open.
-    fn answered_row(&mut self, name: String, held: Result<Held, String>) {
-        if let Some(heard) = &mut self.heard {
-            heard.insert(name, held);
+    /// Takes `held`, the agent links of the member `name` as the daemon answered `request` for them, or why it could
+    /// not ask, in place of what showed of them, where the page is open and that is the latest request of the row.
+    fn answered_row(&mut self, request: u64, name: String, held: Result<Held, String>) {
+        let row = self.heard.as_mut().and_then(|heard| heard.get_mut(&name));
+        if let Some(row) = row.filter(|row| row.latest == request) {
+            (row.reading, row.held) = (false, Some(held));
         }
         self.still_asked();
     }
@@ -782,12 +800,13 @@ impl MachinesPage {
                 _ => Err(Unshown::NotKnown("not yet told by the daemon".to_owned())),
             };
         };
-        match self.heard.as_ref().and_then(|heard| heard.get(name)) {
-            Some(Ok(Held::Known { links })) => Ok(links.clone()),
-            Some(Ok(Held::NotKnown { why })) => Err(Unshown::NotKnown(not_known(*why).to_owned())),
-            Some(Err(reason)) => Err(Unshown::NotKnown(reason.clone())),
-            None if self.linking.iter().any(|(_, of)| of == name) => Err(Unshown::Asking),
-            None => Err(Unshown::NotKnown("not asked, as r does".to_owned())),
+        let row = self.heard.as_ref().and_then(|heard| heard.get(name));
+        match row.map(|row| (&row.held, row.reading)) {
+            Some((Some(Ok(Held::Known { links })), _)) => Ok(links.clone()),
+            Some((Some(Ok(Held::NotKnown { why })), _)) => Err(Unshown::NotKnown(not_known(*why).to_owned())),
+            Some((Some(Err(reason)), _)) => Err(Unshown::NotKnown(reason.clone())),
+            Some((None, true)) => Err(Unshown::Asking),
+            Some((None, false)) | None => Err(Unshown::NotKnown("not asked, as r does".to_owned())),
         }
     }
 
@@ -1136,7 +1155,7 @@ impl MachinesPage {
     fn grid_lines(&self, lines: &mut Lines) {
         let (app, muted) = (lines.app, Some(self.theme.muted));
         lines.text("");
-        let again = self.linking.iter().any(|(_, of)| self.heard.as_ref().is_some_and(|heard| heard.contains_key(of)));
+        let again = self.heard.iter().flatten().any(|(_, row)| row.reading && row.held.is_some());
         let again = again.then(|| ("asking again".to_owned(), muted));
         let note = "agents of each machine at the left may start work on each one marked Yes".to_owned();
         let heading = [("Agent links".to_owned(), None), (note, muted)].into_iter().chain(again);
@@ -1453,13 +1472,24 @@ fn pad(app: &App, text: &str, width: usize) -> String {
 mod tests {
     use crate::link::{Answered, Disconnected};
     use crate::screen::Start;
-    use crate::testing::{settled, starting};
+    use crate::testing::{machines_asked, settled, starting};
     use lithium_protocol::DaemonMessage;
-    use lithium_protocol::machines::{AgentLink, AgentLinksOf, Held, MachinesAnswer, Member, NotKnown, ReachableBy};
+    use lithium_protocol::machines::{
+        AgentLink, AgentLinksOf, Held, MachinesAnswer, MachinesRequest, Member, NotKnown, ReachableBy,
+    };
+    use opentui::testing::TestApp;
 
     /// The line of `frame` that holds `text`.
     fn line<'a>(frame: &'a str, text: &str) -> &'a str {
         frame.lines().find(|line| line.contains(text)).unwrap_or_else(|| panic!("no {text:?} in\n{frame}"))
+    }
+
+    /// The words after `name` in its row of the grid of agent links in `frame`.
+    fn grid_row(frame: &str, name: &str) -> String {
+        let grid = frame.split("Agent links").nth(1).unwrap_or_else(|| panic!("no grid in\n{frame}"));
+        // Past the heading's own line and the one naming each column.
+        let shown = grid.lines().skip(2).find(|shown| shown.trim_start_matches([' ', '›']).starts_with(name)).unwrap();
+        shown.split_once(name).unwrap().1.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     /// A member named `name`, dialed at an address, switched on, with its agent link off.
@@ -1476,30 +1506,58 @@ mod tests {
         }
     }
 
+    /// The daemon's message listing `members`.
+    fn listed(members: Vec<Member>) -> DaemonMessage {
+        DaemonMessage::Machines { members, dialed_at: Vec::new(), codes: Vec::new() }
+    }
+
+    /// The request for the agent links of the member `name`.
+    fn read(name: &str) -> MachinesRequest {
+        MachinesRequest::AgentLinks { machine: Some(name.to_owned()) }
+    }
+
+    /// The answer that the member `name` holds `links`, each to a member by its name or this machine where `None`.
+    fn links_of(name: &str, links: &[(Option<&str>, bool)]) -> MachinesAnswer {
+        let links = links.iter().map(|(to, on)| AgentLink { to: to.map(str::to_owned), on: *on }).collect();
+        MachinesAnswer::AgentLinks(AgentLinksOf { machine: Some(name.to_owned()), held: Held::Known { links } })
+    }
+
+    /// What the page has asked this machine's daemon, so that each request is answered by what it asks for, whatever
+    /// order the page asks in.
+    struct Asked(Vec<(u64, MachinesRequest)>);
+
+    impl Asked {
+        /// Letting go of what was asked before.
+        fn new() -> Self {
+            machines_asked();
+            Self(Vec::new())
+        }
+
+        /// Answers the latest request the page asked that is `asked` with `answer`.
+        fn answer(&mut self, app: &TestApp, asked: &MachinesRequest, answer: MachinesAnswer) {
+            self.0.extend(machines_asked());
+            let found = self.0.iter().rev().find(|(_, each)| each == asked);
+            let (request, _) = found.unwrap_or_else(|| panic!("the page never asked {asked:?}"));
+            app.proxy().send(Answered { request: *request, answer: Ok(answer) }).unwrap();
+        }
+    }
+
     /// Each switch the page shows is as its machine holds it, and changes as that machine's word does, with no key
     /// pressed: a member's view and this machine's row of agent links as this machine's daemon tells them, and another
     /// member's row of agent links as that member answered, while a row whose member did not answer shows no switch.
     #[test]
     fn each_switch_shows_as_its_machine_holds_it_and_a_row_not_heard_from_shows_none() {
-        let listed = |members| DaemonMessage::Machines { members, dialed_at: Vec::new(), codes: Vec::new() };
-        let link = |to: Option<&str>, on| AgentLink { to: to.map(str::to_owned), on };
         let (app, _) = starting(100, 40, Start::Projects { agent: None });
+        let mut asked = Asked::new();
         app.press("c");
-        let tailnet = MachinesAnswer::Tailnet { devices: Vec::new() };
-        app.proxy().send(Answered { request: 1, answer: Ok(tailnet) }).unwrap();
+        asked.answer(&app, &MachinesRequest::Refresh, MachinesAnswer::Tailnet { devices: Vec::new() });
         let mut members = vec![member("framework"), Member { off: true, ..member("mac-mini") }];
         app.proxy().send(listed(members.clone())).unwrap();
-        // Each member is asked apart as it is first listed, in order, and answers apart.
-        let rows = [
-            AgentLinksOf {
-                machine: Some("framework".to_owned()),
-                held: Held::Known { links: vec![link(None, true), link(Some("mac-mini"), false)] },
-            },
-            AgentLinksOf { machine: Some("mac-mini".to_owned()), held: Held::NotKnown { why: NotKnown::SwitchedOff } },
-        ];
-        for (request, row) in (2..).zip(rows) {
-            app.proxy().send(Answered { request, answer: Ok(MachinesAnswer::AgentLinks(row)) }).unwrap();
-        }
+        settled(&app);
+        asked.answer(&app, &read("framework"), links_of("framework", &[(None, true), (Some("mac-mini"), false)]));
+        let not_known =
+            AgentLinksOf { machine: Some("mac-mini".to_owned()), held: Held::NotKnown { why: NotKnown::SwitchedOff } };
+        asked.answer(&app, &read("mac-mini"), MachinesAnswer::AgentLinks(not_known));
         settled(&app);
         for _ in 0..2 {
             app.press("down");
@@ -1521,23 +1579,43 @@ mod tests {
                 .map(str::trim)
                 .map(|rest| rest.split_whitespace().next().unwrap_or_default().to_owned())
         };
-        // The words after the machine's name in its row of agent links.
-        let row = |frame: &str, name: &str| {
-            let grid = frame.split("Agent links").nth(1).unwrap_or_else(|| panic!("no grid in\n{frame}"));
-            // Past the heading's own line and the one naming each column.
-            let shown =
-                grid.lines().skip(2).find(|shown| shown.trim_start_matches([' ', '›']).starts_with(name)).unwrap();
-            shown.split_once(name).unwrap().1.split_whitespace().collect::<Vec<_>>().join(" ")
-        };
         assert_eq!(switched_on(&opened).as_deref(), Some("No"), "{opened}");
         assert_eq!(switched_on(&changed).as_deref(), Some("Yes"), "{changed}");
         assert_eq!(
-            (row(&before, "This machine"), row(&after, "This machine")),
+            (grid_row(&before, "This machine"), grid_row(&after, "This machine")),
             ("No No".to_owned(), "No Yes".to_owned()),
             "{after}"
         );
-        assert_eq!(row(&after, "framework"), "Yes No", "{after}");
-        assert_eq!(row(&after, "mac-mini"), "not known: switched off here", "{after}");
+        assert_eq!(grid_row(&after, "framework"), "Yes No", "{after}");
+        assert_eq!(grid_row(&after, "mac-mini"), "not known: switched off here", "{after}");
+    }
+
+    /// A member's row shows what the member confirmed last: the answer to a read asked before one of its links was
+    /// turned, coming after the turn's, is let go, rather than showing the link as it stood before beside the word
+    /// that it was turned.
+    #[test]
+    fn a_read_answered_after_a_link_is_turned_leaves_the_row_as_the_turn_confirmed() {
+        let (app, _) = starting(100, 40, Start::Projects { agent: None });
+        let mut asked = Asked::new();
+        app.press("c");
+        app.proxy().send(listed(vec![member("studio")])).unwrap();
+        settled(&app);
+        asked.answer(&app, &read("studio"), links_of("studio", &[(None, false)]));
+        settled(&app);
+        app.press("r");
+        // To studio's row of agent links, its one switch that to this machine.
+        for _ in 0..3 {
+            app.press("down");
+        }
+        app.press("enter");
+        let turned = MachinesRequest::SetAgentLink { from: Some("studio".to_owned()), to: None, on: true };
+        asked.answer(&app, &turned, links_of("studio", &[(None, true)]));
+        settled(&app);
+        asked.answer(&app, &read("studio"), links_of("studio", &[(None, false)]));
+        let frame = settled(&app);
+
+        assert_eq!(grid_row(&frame, "studio"), "Yes", "{frame}");
+        assert!(frame.contains("Agents on studio may work on this machine now."), "{frame}");
     }
 
     /// The row says how this machine can be reached only while the daemon that said it is there: once it is lost the
@@ -1546,8 +1624,7 @@ mod tests {
     fn how_this_machine_can_be_reached_shows_only_while_its_daemon_is_there() {
         let (app, _) = starting(100, 24, Start::Projects { agent: None });
         app.press("c");
-        let members = vec![member("hs420")];
-        app.proxy().send(DaemonMessage::Machines { members, dialed_at: Vec::new(), codes: Vec::new() }).unwrap();
+        app.proxy().send(listed(vec![member("hs420")])).unwrap();
         let said = |by| DaemonMessage::Reachability { by, listening: Vec::new() };
         app.proxy().send(said(ReachableBy::Nobody)).unwrap();
         let told = settled(&app);

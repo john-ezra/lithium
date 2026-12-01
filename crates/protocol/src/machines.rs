@@ -260,7 +260,8 @@ pub enum MachinesRequest {
     /// `from` are not offered `to`, and a delegation, a read of a thread there, or a question of what runs there, from
     /// any of them, is refused; a task already delegated there goes on and is followed to its end. A member's is set by
     /// asking it, once. Answered with [`MachinesAnswer::AgentLinks`], the row of `from`, as it then stands: for a
-    /// member, what it answered, or why it is not known, as where it did not answer and so set nothing; or with
+    /// member, what it answered, or why it is not known, as where it did not answer, which may be because it set
+    /// nothing or because its answer was lost after it set the link; or with
     /// [`MachinesAnswer::Refused`] where either names no member, the two are one machine, or `from` answered and holds
     /// no member `to`.
     SetAgentLink { from: Option<String>, to: Option<String>, on: bool },

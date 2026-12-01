@@ -219,7 +219,8 @@ fn built(
     app
 }
 
-/// The links of a screen these tests build, which link to nothing, and ask nothing.
+/// The links of a screen these tests build, which link to nothing, and ask nothing, keeping what they were to ask for
+/// [`machines_asked`].
 struct NoLinks;
 
 impl Reach for NoLinks {
@@ -227,7 +228,15 @@ impl Reach for NoLinks {
 
     fn unlink(&mut self, _: Machine) {}
 
-    fn ask(&mut self, _: u64, _: MachinesRequest) {}
+    fn ask(&mut self, request: u64, asked: MachinesRequest) {
+        ASKED.with_borrow_mut(|all| all.push((request, asked)));
+    }
+}
+
+/// What the screens of this test's thread have asked this machine's daemon since this was last asked, each by its
+/// number, in order.
+pub(crate) fn machines_asked() -> Vec<(u64, MachinesRequest)> {
+    ASKED.with_borrow_mut(std::mem::take)
 }
 
 thread_local! {
@@ -240,6 +249,8 @@ thread_local! {
     static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(EPOCH) };
     /// What the screens of this test's thread have told the user, as [`told`] gives it.
     static TOLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// What the screens of this test's thread have asked this machine's daemon, as [`machines_asked`] gives it.
+    static ASKED: RefCell<Vec<(u64, MachinesRequest)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A terminal that shows desktop notifications, whose bell and notifications this test's thread records.
