@@ -26,6 +26,7 @@ fn main() -> ExitCode {
             if first.is_some_and(|first| first == LOGIN) {
                 take_login_environment();
             }
+            raise_open_files_limit();
             daemon()
         }
     }
@@ -113,6 +114,31 @@ async fn daemon() -> ExitCode {
         Ending::Failed => ExitCode::FAILURE,
         // Returning would wait for the runtime's tasks, which are what has not ended.
         Ending::Now => std::process::exit(1),
+    }
+}
+
+/// Raises this process's soft limit on open files as far as its hard limit allows, as Node does at start, so that the
+/// agents the daemon starts and the builds they run inherit that room rather than a login's default, which is 256 on
+/// macOS. macOS refuses a soft limit above the kernel's own per-process cap even under an unlimited hard limit, so the
+/// highest value it takes is searched for.
+fn raise_open_files_limit() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit only writes this process's own limit into `limit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    let set = |soft| {
+        let raised = libc::rlimit { rlim_cur: soft, rlim_max: limit.rlim_max };
+        // SAFETY: setrlimit only changes this process's own limit, and refuses a value it does not take.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 }
+    };
+    let (mut taken, mut refused) = (limit.rlim_cur, limit.rlim_max.min(1 << 20));
+    if taken >= refused || set(refused) {
+        return;
+    }
+    while refused - taken > 1 {
+        let tried = taken + (refused - taken) / 2;
+        if set(tried) { taken = tried } else { refused = tried }
     }
 }
 
