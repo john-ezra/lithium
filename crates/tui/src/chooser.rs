@@ -1,9 +1,10 @@
-//! The chooser, which ctrl+p shows as a dialog: the models the thread's agent lists, or, for a thread yet to start,
-//! every agent's, the options its provider offers beside the model chosen, the four permission modes, and Plan, which
-//! overrides the mode while it is on, as T3 Code's composer offers them. Choosing changes what the interface holds for
-//! the thread and goes back to it; the choice goes to the daemon with the next message. The same chooser, from a
-//! project's row in the list, sets what the project's new threads start on, and the mode new threads start in where a
-//! project names none, as T3 Code's settings for new threads do, each choice sent as it is made.
+//! The chooser, which ctrl+p shows as a dialog: the options its provider offers beside the model chosen, the models
+//! the thread's agent lists, or, for a thread yet to start, every agent's, the four permission modes, and Plan, which
+//! overrides the mode while it is on, as T3 Code's composer offers them; ctrl+shift+e shows it on how hard the model
+//! reasons. Choosing changes what the interface holds for the thread and goes back to it; the choice goes to the
+//! daemon with the next message. The same chooser, from a project's row in the list, sets what the project's new
+//! threads start on, and the mode new threads start in where a project names none, as T3 Code's settings for new
+//! threads do, each choice sent as it is made.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
@@ -43,6 +44,9 @@ pub enum Choosing {
         selection: Selection,
         /// The model the agent's program says the thread runs on, by its id, if it has said.
         reported: Option<String>,
+        /// Whether the cursor starts on how hard the model reasons, as T3 Code's `composer.effort` opens its picker,
+        /// rather than on the model.
+        effort: bool,
     },
     /// What the new threads of the project titled `title` start on, on any of `agents`, as T3 Code's project
     /// overrides for new threads set it, and the mode they start in where a project names none.
@@ -133,6 +137,8 @@ pub struct Chooser {
     cursor: Choice,
     /// Whether the cursor has been put on the model in use, or moved by the user, since the chooser showed.
     placed: bool,
+    /// Whether the cursor is to be put on how hard the model in use reasons rather than on the model, once listed.
+    effort: bool,
     /// Which of the chooser's lines show.
     window: Window<usize>,
     theme: Theme,
@@ -166,6 +172,7 @@ impl Chooser {
             names: BTreeMap::new(),
             cursor: Choice::Mode(RuntimeMode::default()),
             placed: false,
+            effort: false,
             window,
             theme,
             room: room.clone(),
@@ -184,14 +191,14 @@ impl Chooser {
         (self.models, self.remembered, self.names) = (BTreeMap::new(), remembered, names);
         self.window.to_first();
         match choosing {
-            Choosing::Thread { agents, agent, selection, reported } => {
+            Choosing::Thread { agents, agent, selection, reported, effort } => {
                 // Until the model in use is listed, as T3 Code's picker opens on it.
-                (self.cursor, self.placed) = (Choice::Mode(selection.mode), false);
+                (self.cursor, self.placed, self.effort) = (Choice::Mode(selection.mode), false, effort);
                 (self.agents, self.agent, self.selection, self.reported) = (agents, Some(agent), selection, reported);
                 self.project = None;
             }
             Choosing::Defaults { title, agents, defaults, mode } => {
-                (self.cursor, self.placed) = (Choice::NoModel, true);
+                (self.cursor, self.placed, self.effort) = (Choice::NoModel, true, false);
                 let (agent, selection) = match defaults.model {
                     Some(DefaultModel { agent, model, options }) => {
                         (Some(agent), Selection { model: Some(model), options, ..Selection::default() })
@@ -221,8 +228,9 @@ impl Chooser {
             self.models.insert(agent.to_owned(), models);
             if let Some((agent, model)) = self.current().filter(|_| !self.placed) {
                 let listed = self.listed_models(&agent).iter().find(|listed| listed.id == model.id).cloned();
-                if let Some(listed) = listed {
-                    (self.cursor, self.placed) = (Choice::Model(agent, listed), true);
+                let reasoning = self.effort.then(|| self.reasoning()).flatten();
+                if let Some(choice) = reasoning.or_else(|| Some(Choice::Model(agent, listed?))) {
+                    (self.cursor, self.placed) = (choice, true);
                 }
             }
             self.draw(app);
@@ -329,9 +337,25 @@ impl Chooser {
         }
     }
 
+    /// How hard the model in use reasons, as chosen, which its provider lists first among its options, if it offers
+    /// it.
+    fn reasoning(&self) -> Option<Choice> {
+        let option = self.offered().first()?;
+        let values = option.values.iter().map(|value| Choice::Value(option.id.clone(), value.clone()));
+        values.into_iter().find(|choice| self.chosen(choice))
+    }
+
     /// The chooser's lines, what it says in place of an agent's models wrapped to `inside` columns.
     fn lines(&self, app: &App, inside: usize) -> Vec<Line> {
-        let mut lines = vec![Line::Heading("Model".to_owned())];
+        // The model's options come before the models, which may be many, so that they show as the chooser opens.
+        let mut lines = Vec::new();
+        for option in self.offered() {
+            lines.push(Line::Heading(one_line(app, &option.label)));
+            lines.extend(
+                option.values.iter().map(|value| Line::Choice(Choice::Value(option.id.clone(), value.clone()))),
+            );
+        }
+        lines.push(Line::Heading("Model".to_owned()));
         if self.project.is_some() {
             lines.push(Line::Choice(Choice::NoModel));
         }
@@ -349,12 +373,6 @@ impl Chooser {
             lines.extend(said.iter().flat_map(|said| wrapped(app, said, inside)).map(Line::Said));
             let models = self.listed_models(agent).iter();
             lines.extend(models.map(|model| Line::Choice(Choice::Model(agent.clone(), model.clone()))));
-        }
-        for option in self.offered() {
-            lines.push(Line::Heading(one_line(app, &option.label)));
-            lines.extend(
-                option.values.iter().map(|value| Line::Choice(Choice::Value(option.id.clone(), value.clone()))),
-            );
         }
         lines.push(Line::Heading("Permission mode".to_owned()));
         match &self.project {
@@ -738,6 +756,7 @@ mod tests {
         let (app, sent) = showing(100, 24, Thread { selection: Some(Selection::default()), ..earlier() });
         app.proxy().send(list(&["test", "other"], PROJECT, Defaults::default())).unwrap();
         settled(&app);
+        sent.borrow_mut().clear();
 
         app.press("ctrl+p");
         app.proxy().send(DaemonMessage::Models { agent: "test".to_owned(), models: listed(Some("first")) }).unwrap();
