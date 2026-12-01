@@ -7,7 +7,7 @@ use lithium_protocol::{
     Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions,
     Remembered, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill,
     Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId,
-    ThreadState, ThreadSummary, Uncommitted, Used, WaitingMessage, WatchWake, Window, decode, encode,
+    ThreadState, ThreadSummary, TurnEnd, Uncommitted, Used, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -212,6 +212,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ],
         delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone(), native: true }),
         turns: vec![ItemId(0), ItemId(7)],
+        turn_ends: vec![TurnEnd { turn: ItemId(0), at: 1_764_547_260_000 }],
         issues: vec![IssueLink {
             project: ProjectId(3),
             team: "ENG".to_owned(),

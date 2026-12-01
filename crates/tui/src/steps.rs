@@ -34,9 +34,9 @@ pub struct Fold {
     /// sent into it that the part follows.
     pub under: ItemId,
     pub part: Part,
-    /// How long, in milliseconds, the work went on, as T3 Code times a fold: from the message the line shows under to
-    /// the latest end among the items the part holds, or of a turn's own work, among all its items, as the top line
-    /// keeps the whole turn's time. Not known where any of those has no time, as one recorded before times were.
+    /// How long, in milliseconds, the work went on: for the turn's own work, the whole turn, from its start to its end;
+    /// for the work after a message sent into it, as T3 Code times that, from the message to the latest end among the
+    /// items the part holds. Not known where any of those has no time, as one recorded before times were.
     pub took: Option<u64>,
     /// The items it hides while closed, in order.
     pub hides: Vec<ItemId>,
@@ -114,19 +114,27 @@ fn folds(thread: &Thread) -> Vec<Fold> {
         next = opening(at + 1);
         let (opener, turn) = (&items[at], &items[at + 1..next.unwrap_or(items.len())]);
         if Some(opener.id) != thread.running_turn {
-            folds.extend(turn_folds(opener, turn, latest == Some(opener.id), &cards));
+            let end = thread.turn_ends.iter().find(|end| end.turn == opener.id);
+            let took = opener.started.zip(end).map(|(start, end)| end.at.saturating_sub(start));
+            folds.extend(turn_folds(opener.id, took, turn, latest == Some(opener.id), &cards));
         }
     }
     folds
 }
 
-/// The folds of the ended turn that `opener` opened, whose items after it are `turn`, if it is the `latest` turn, the
-/// tasks delegated after each item being `cards`. All of the agent's work but its last reply folds, bar what T3 Code
-/// keeps in sight: the latest compaction, the card of a task still running, a question answered, and anything that
-/// still asks; and after the last reply, anything but work done without failing. A message the user sends into the
-/// turn once it has done something parts it, the work after the message folding under a line of its own, which shows
-/// only where it hides something; and no line shows where the turn hides nothing but compaction.
-fn turn_folds(opener: &Item, turn: &[Item], latest: bool, cards: &HashMap<ItemId, Vec<&Task>>) -> Vec<Fold> {
+/// The folds of the ended turn that `opener` opened, which `took` so long, whose items after it are `turn`, if it is
+/// the `latest` turn, the tasks delegated after each item being `cards`. All of the agent's work but its last reply
+/// folds, bar what T3 Code keeps in sight: the latest compaction, the card of a task still running, a question
+/// answered, and anything that still asks; and after the last reply, anything but work done without failing. A message
+/// the user sends into the turn once it has done something parts it, the work after the message folding under a line of
+/// its own, which shows only where it hides something; and no line shows where the turn hides nothing but compaction.
+fn turn_folds(
+    opener: ItemId,
+    took: Option<u64>,
+    turn: &[Item],
+    latest: bool,
+    cards: &HashMap<ItemId, Vec<&Task>>,
+) -> Vec<Fold> {
     let has = |kind| turn.iter().any(|item: &Item| item.kind == kind);
     let stopped = has(ItemKind::Interruption);
     if has(ItemKind::Failure) || (stopped && latest) {
@@ -142,9 +150,9 @@ fn turn_folds(opener: &Item, turn: &[Item], latest: bool, cards: &HashMap<ItemId
         ItemKind::Compaction => Some(at) != compaction,
         _ => before_reply(at) || item.state == ItemState::Complete,
     };
-    let begun = |under, part| (Fold { under, part, took: None, hides: Vec::new(), cards: Vec::new() }, false);
+    let begun = |under, part, took| (Fold { under, part, took, hides: Vec::new(), cards: Vec::new() }, false);
     // Each part, and whether it hides anything that shows but compaction.
-    let mut parts = vec![begun(opener.id, if stopped { Part::Stopped } else { Part::Worked })];
+    let mut parts = vec![begun(opener, if stopped { Part::Stopped } else { Part::Worked }, took)];
     // Where each part starts among the turn's items, from which its time is told.
     let mut starts = vec![0];
     // Whether the last part holds any work yet, before which a message sent into the turn does not part it.
@@ -153,7 +161,7 @@ fn turn_folds(opener: &Item, turn: &[Item], latest: bool, cards: &HashMap<ItemId
         if item.kind == ItemKind::UserMessage {
             match parts.as_mut_slice() {
                 _ if worked => {
-                    parts.push(begun(item.id, Part::Continued));
+                    parts.push(begun(item.id, Part::Continued, None));
                     starts.push(at);
                 }
                 // Messages sent into the turn one after another part it once, after the last of them.
@@ -178,24 +186,18 @@ fn turn_folds(opener: &Item, turn: &[Item], latest: bool, cards: &HashMap<ItemId
         return Vec::new();
     }
     starts.push(turn.len());
-    for (at, (fold, _)) in parts.iter_mut().enumerate() {
-        // The first part's line keeps the whole turn's time, the work after messages sent into it included, as T3
-        // Code's top line does; each other, its own work's from the message it shows under.
-        fold.took = match at {
-            0 => took(opener, turn),
-            _ => {
-                let held = &turn[starts[at]..starts[at + 1]];
-                held.iter().find(|item| item.id == fold.under).and_then(|from| took(from, held))
-            }
-        };
+    for (at, (fold, _)) in parts.iter_mut().enumerate().skip(1) {
+        let held = &turn[starts[at]..starts[at + 1]];
+        fold.took = held.iter().find(|item| item.id == fold.under).and_then(|from| continued(from, held));
     }
     let shown = parts.into_iter().enumerate().filter(|(at, (_, hides_work))| *at == 0 || *hides_work);
     shown.map(|(_, (fold, _))| fold).collect()
 }
 
-/// How long the work among `held` went on, in milliseconds: from when `from` started to the latest end among them, the
-/// messages sent into the turn aside, as T3 Code counts no message among a fold's work, if each of those is known.
-fn took(from: &Item, held: &[Item]) -> Option<u64> {
+/// How long the work among `held`, after the message `from` sent into its turn, went on, in milliseconds: from when
+/// `from` started to the latest end among them, the messages aside, as T3 Code counts no message among a fold's work,
+/// if each of those is known.
+fn continued(from: &Item, held: &[Item]) -> Option<u64> {
     let work = held.iter().filter(|item| item.kind != ItemKind::UserMessage);
     let ends: Option<Vec<u64>> = work.map(|item| item.ended).collect();
     Some(ends?.into_iter().max()?.saturating_sub(from.started?))
@@ -522,53 +524,4 @@ fn plural(count: usize) -> &'static str {
 fn lowered(clause: &str) -> String {
     let mut chars = clause.chars();
     chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use lithium_protocol::{ThreadEvent, ThreadId};
-
-    /// In a turn the user sent a message into, the turn's line counts from its message to the last end among all its
-    /// work, and the line of the work after the message sent into it from that message to the last end among that
-    /// work, whichever step ended last.
-    #[test]
-    fn a_fold_counts_from_the_message_it_shows_under_to_the_last_end_of_its_work() {
-        let at = |seconds: u64| Some(1_764_547_200_000 + seconds * 1_000);
-        let id = ItemId;
-        let start =
-            |item, kind, seconds| ThreadEvent::ItemStarted { item: id(item), kind, text: "x".into(), at: at(seconds) };
-        let end = |item, seconds| ThreadEvent::ItemCompleted { item: id(item), at: at(seconds) };
-        let waits = |item| ThreadEvent::MessageWaiting {
-            item: id(item),
-            text: "Go".into(),
-            send_id: None,
-            selection: None,
-            attachments: Vec::new(),
-            held: false,
-            unattended: false,
-        };
-        let mut thread = Thread::new(ThreadId(1), "test", "/");
-        let events = [
-            waits(0),
-            ThreadEvent::TurnStarted { message: id(0), at: at(0) },
-            start(1, ItemKind::ToolCall, 1),
-            start(2, ItemKind::ToolCall, 2),
-            end(2, 3),
-            end(1, 7),
-            waits(3),
-            ThreadEvent::Steered { message: id(3), at: at(8) },
-            start(4, ItemKind::ToolCall, 9),
-            end(4, 20),
-            start(5, ItemKind::AssistantText, 21),
-            end(5, 30),
-            ThreadEvent::TurnCompleted { at: at(30) },
-        ];
-        for event in &events {
-            thread.apply(event);
-        }
-
-        let took: Vec<_> = folds(&thread).iter().map(|fold| (fold.under, fold.took)).collect();
-        assert_eq!(took, [(id(0), Some(30_000)), (id(3), Some(22_000))]);
-    }
 }

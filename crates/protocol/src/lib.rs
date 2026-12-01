@@ -1559,6 +1559,10 @@ pub struct Thread {
     /// reason for it. The thread's checkpoint numbered `n` is of its folder once its first `n` turns had ended.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<ItemId>,
+    /// When each of [`Self::turns`] that has ended ended, the oldest first: none for one that ended before the daemon
+    /// kept times. A turn starts as the item that opened it does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_ends: Vec<TurnEnd>,
     /// The issues linked to the thread, in the order they were linked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<IssueLink>,
@@ -1592,6 +1596,15 @@ pub struct Thread {
     /// The daemon's messages that told the agent of changes on the pull requests it watches, in the order they came.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch_wakes: Vec<WatchWake>,
+}
+
+/// When a turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEnd {
+    /// The item that opened the turn.
+    pub turn: ItemId,
+    /// When it ended, in milliseconds since the Unix epoch by the daemon's clock.
+    pub at: u64,
 }
 
 /// A message of the daemon's, `item`, that told the thread's agent of changes on the pull requests it watches.
@@ -2320,6 +2333,7 @@ impl Thread {
             tasks: Vec::new(),
             delegated_from: None,
             turns: Vec::new(),
+            turn_ends: Vec::new(),
             issues: Vec::new(),
             ended: None,
             seen: None,
@@ -2405,8 +2419,12 @@ impl Thread {
                 self.turns.push(*item);
                 self.items.push(Item::new(*item, ItemKind::Wake, text.clone(), ItemState::Complete, *at));
             }
-            // The turn's time is told by its items, as T3 Code's fold tells it; its own end is kept in the file alone.
-            ThreadEvent::TurnCompleted { .. } => self.ended = self.running_turn.take().or(self.ended),
+            ThreadEvent::TurnCompleted { at } => {
+                if let (Some(turn), Some(at)) = (self.running_turn, *at) {
+                    self.turn_ends.push(TurnEnd { turn, at });
+                }
+                self.ended = self.running_turn.take().or(self.ended);
+            }
             ThreadEvent::Seen { turn } => self.seen = *turn,
             ThreadEvent::Rewound { message } => {
                 if let Some(turn) = self.turns.iter().position(|turn| turn == message) {
@@ -2416,6 +2434,7 @@ impl Thread {
                     self.items.truncate(at);
                 }
                 // The turns gone take their ends with them, and the user, who rewound, has seen where it now ends.
+                self.turn_ends.retain(|end| self.turns.contains(&end.turn));
                 if self.ended.is_some_and(|ended| !self.turns.contains(&ended)) {
                     self.ended = self.turns.last().copied();
                 }

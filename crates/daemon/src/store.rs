@@ -864,7 +864,7 @@ fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
 pub(crate) mod tests {
     pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
-    use lithium_protocol::{Item, ItemId, ItemKind, ItemState};
+    use lithium_protocol::{Item, ItemId, ItemKind, ItemState, TurnEnd};
 
     use lithium_testing::TestFolder;
 
@@ -946,6 +946,7 @@ pub(crate) mod tests {
             tasks: Vec::new(),
             delegated_from: None,
             turns: vec![ItemId(0)],
+            turn_ends: vec![TurnEnd { turn: ItemId(0), at: 1764547204100 }],
             issues: Vec::new(),
             context: None,
             renamed: None,

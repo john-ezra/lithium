@@ -589,7 +589,8 @@ async fn a_client_that_opens_a_thread_mid_reply_ends_with_the_whole_conversation
         seen.apply(&event);
     }
 
-    assert_eq!(Thread { items: untimed(&seen.items), ..seen }, after_one_exchange(&thread, "Hi there", send_id));
+    let untimed = Thread { items: untimed(&seen.items), turn_ends: Default::default(), ..seen };
+    assert_eq!(untimed, after_one_exchange(&thread, "Hi there", send_id));
 }
 
 #[tokio::test(flavor = "multi_thread")]
