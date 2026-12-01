@@ -1043,6 +1043,17 @@ impl Daemon {
         async move { thread?.rewind(message, files).await }
     }
 
+    /// What stops the subagent that runs as the task `task` of the thread `thread`, as [`Natives::stop`] says. The
+    /// error says, for the user, why it was not stopped.
+    pub(crate) fn stop_subagent(
+        &self,
+        thread: ThreadId,
+        task: u32,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let natives = self.natives.clone();
+        async move { natives.stop(thread, task).await }
+    }
+
     /// What tells `tell` where the folder of the thread `id` stands for its Git actions, as
     /// [`crate::git_actions::tell_status`] tells it, if there is such a thread. Each error told says, for the user,
     /// why Git cannot say.

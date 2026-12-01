@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::process::Command;
+use tokio::sync::mpsc;
 use translate::{Answered, Between, Key, NamelessFailure, Step, Taking, Translator};
 
 /// What Claude is told when the user denies it permission.
@@ -465,12 +466,15 @@ struct Kept {
     background: bool,
     /// Claude's subagents in the adapter's session, as what it has written that the daemon has read tells of them.
     natives: subagents::Natives,
+    /// Claude Code's ids for the subagents the daemon asks the session to stop, which go to the adapter as it is read.
+    stopping: mpsc::UnboundedReceiver<String>,
 }
 
 impl Kept {
     /// The adapter `adapter`, started on `on`, which tells `told` of Claude's subagents, if it runs a thread's session.
     fn new(adapter: Adapter, on: On, told: Option<Subagents>) -> Self {
-        let natives = subagents::Natives::new(told);
+        let (stops, stopping) = mpsc::unbounded_channel();
+        let natives = subagents::Natives::new(told, stops);
         Self {
             adapter,
             on,
@@ -480,7 +484,16 @@ impl Kept {
             notified: Vec::new(),
             background: false,
             natives,
+            stopping,
         }
+    }
+
+    /// Asks Claude Code to stop its task `task`, a subagent, as T3 Code asks it, which Claude Code then says has ended
+    /// as it says of any task. The adapter's answer says no more, and is passed over as late.
+    fn stop_task(&mut self, task: String) {
+        self.natives.stopping(&task);
+        self.calls += 1;
+        self.adapter.send(&json!({"type": "stop_task", "id": self.calls, "task_id": task, "fields": []}));
     }
 
     /// Whether its adapter still runs and has not reported its own failure in what it has written and is yet to be
@@ -618,8 +631,8 @@ impl Kept {
     }
 
     /// The next line: one held, or else the adapter's next, having passed on meanwhile what the user does: an
-    /// interrupt, and the user's answers to what Claude has asked in the turn `reading` reads, by the item that asks
-    /// each; or else a message the user sends into the turn.
+    /// interrupt, the user's answers to what Claude has asked in the turn `reading` reads, by the item that asks
+    /// each, and a stop of a subagent; or else a message the user sends into the turn.
     async fn line(&mut self, turn: &mut Turn, reading: &mut Reading) -> Next {
         if let Some(line) = self.held.pop_front() {
             return Next::Line(line);
@@ -627,6 +640,10 @@ impl Kept {
         loop {
             let line = tokio::select! {
                 line = self.adapter.line() => line,
+                Some(task) = self.stopping.recv() => {
+                    self.stop_task(task);
+                    continue;
+                }
                 action = turn.from_user() => {
                     // The thread hands on an answer only for a request, and replies only for questions.
                     let line = match action {
@@ -1256,7 +1273,8 @@ impl Agent for ClaudeAgent {
     }
 
     /// Reads what the kept adapter writes between turns until Claude starts a turn by itself, leaving that turn's
-    /// first line for the turn to read. An adapter that ends or fails meanwhile is dropped, with all it wrote, and
+    /// first line for the turn to read, and passing on meanwhile each stop of a subagent the user asks for, as one in
+    /// the background runs between turns. An adapter that ends or fails meanwhile is dropped, with all it wrote, and
     /// the next message starts another, which resumes the session. While a message handed to Claude waits for its
     /// turn, that turn reads what Claude writes, so Claude has woken only if it began a turn of its own before taking
     /// the message up, whose lines are held.
@@ -1275,9 +1293,15 @@ impl Agent for ClaudeAgent {
                 if self.handed.is_some() {
                     return std::future::pending().await;
                 }
-                let between = match kept.adapter.peek().await {
-                    Ok(Some(line)) => translate::between(line),
-                    Ok(None) | Err(_) => Between::Failed,
+                let between = tokio::select! {
+                    peeked = kept.adapter.peek() => match peeked {
+                        Ok(Some(line)) => translate::between(line),
+                        Ok(None) | Err(_) => Between::Failed,
+                    },
+                    Some(task) = kept.stopping.recv() => {
+                        kept.stop_task(task);
+                        continue;
+                    }
                 };
                 match between {
                     Between::Turn => return kept.why_woken(),

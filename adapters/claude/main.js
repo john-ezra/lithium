@@ -3,8 +3,9 @@
 // line is {"type":"interrupt"}, which interrupts the query; {"type":"permission_result","id":...,"result":...}, the
 // daemon's answer to a permission request; a call of the query's, {"type":"supported_models","id":...,"fields":...},
 // {"type":"supported_commands","id":...,"fields":...}, {"type":"skills","id":...,"fields":...}, which reloads the
-// skills and lists them, {"type":"set_model","id":...,"model":...,"fields":...}, or
-// {"type":"apply_flag_settings","id":...,"settings":...,"fields":...}, which the adapter answers with
+// skills and lists them, {"type":"set_model","id":...,"model":...,"fields":...},
+// {"type":"apply_flag_settings","id":...,"settings":...,"fields":...}, or
+// {"type":"stop_task","id":...,"task_id":...,"fields":...}, which the adapter answers with
 // {"type":"call_result","id":...,"result":...}, holding only the fields named of what the SDK answered, or with
 // {"type":"call_error","id":...}, which says nothing of why, since what the SDK's error says is free-form and may name
 // the account; or else a user message for its prompt. Every message the SDK yields goes to stdout whole, one line
@@ -134,6 +135,8 @@ async function dispatch(conversation) {
       answer(message.id, message.fields, () => conversation.setModel(message.model));
     } else if (message.type === "apply_flag_settings") {
       answer(message.id, message.fields, () => conversation.applyFlagSettings(message.settings));
+    } else if (message.type === "stop_task") {
+      answer(message.id, message.fields, () => conversation.stopTask(message.task_id));
     } else {
       waiting.push(message);
       wake();
