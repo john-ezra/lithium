@@ -47,7 +47,7 @@ use crate::search::{self, Search};
 use crate::terminal::{TerminalPage, Typed};
 use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
-use lithium_protocol::machines::{Member, UnusedCode};
+use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
 use lithium_protocol::{
     Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, NewWorktree, Organize,
     Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId,
@@ -2679,11 +2679,18 @@ impl Screen {
     fn machines_chose(&mut self, app: &App, chosen: Option<machines_page::Chosen>) {
         match chosen {
             Some(machines_page::Chosen::Back) => self.show_list(app),
-            Some(machines_page::Chosen::Ask { request, asked }) => {
-                self.reach.ask(request, asked);
+            Some(machines_page::Chosen::Ask(asks)) => {
+                self.machines_ask(asks);
                 self.draw_over(app);
             }
             None => self.draw_over(app),
+        }
+    }
+
+    /// Asks this machine's daemon each of `asks`, numbered, for the machines page.
+    fn machines_ask(&mut self, asks: Vec<(u64, MachinesRequest)>) {
+        for (request, asked) in asks {
+            self.reach.ask(request, asked);
         }
     }
 
@@ -2715,7 +2722,11 @@ impl Screen {
         for (machine, name) in came.into_iter().chain(refused) {
             self.reach.link(machine, &name);
         }
-        self.machines_page.listed(members.to_vec(), dialed_at.to_vec(), codes.to_vec());
+        if let Some(machines_page::Chosen::Ask(asks)) =
+            self.machines_page.listed(members.to_vec(), dialed_at.to_vec(), codes.to_vec())
+        {
+            self.machines_ask(asks);
+        }
         self.redraw(app);
     }
 

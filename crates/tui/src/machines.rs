@@ -1,12 +1,14 @@
 //! `lithium pair`: asks the daemon to pair this machine with another, making it a member of this machine's group, or
-//! to show the group or remove a member from it, prints what came of it, and exits. The daemon alone pairs and keeps
-//! the group. Here too is the pairing link, the one
-//! string that carries an address and a code, which the interface's machines page shows and takes as this does.
+//! to show the group or remove a member from it, or to show or set the group's agent links, prints what came of it,
+//! and exits. The daemon alone pairs and keeps the group, and asks each member for its agent links. Here too is the
+//! pairing link, the one string that carries an address and a code, which the interface's machines page shows and
+//! takes as this does, and the words for agent links that the page and this share.
 
 use crate::fit::printable_line;
 use crate::link::Link;
 use lithium_protocol::machines::{
-    MachinesAnswer, MachinesRequest, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
+    AgentLinksOf, Held, MachinesAnswer, MachinesRequest, Member, NotKnown, PairingCode, ReachableBy, TailnetDevice,
+    UnusedCode,
 };
 use std::ffi::OsString;
 use std::net::SocketAddr;
@@ -21,7 +23,8 @@ lithium pair --allow <name>
        lithium pair --list
        lithium pair --forget <name>
        lithium pair (--switch-off | --switch-on) <name>
-       lithium pair (--agents-on | --agents-off) <name>
+       lithium pair --agents
+       lithium pair (--agents-on | --agents-off) (<name> | --here) [--from <name>]
        lithium pair --revoke <number>
        lithium pair --reachable-by (nobody | code | tailscale)";
 
@@ -50,9 +53,13 @@ has left, then how this machine can be reached and where its daemon listens. --f
 group, for every member: each link to it ends, and it keeps a group of itself alone. --switch-off keeps a member, by
 its name, and links nothing here to it: each task delegated there from this machine is told to stop, and it says how
 many, its threads are not shown, and no agent here works there, until --switch-on, with nothing paired anew.
---agents-on turns on the agent link of a member, by its name, which lets this machine's agents work there: delegate
-tasks there, read its threads, and ask what runs there. A machine that comes to be a member has it off. --agents-off
-turns it off, so that agents here start no more work there, and a task delegated there already runs to its end.
+--agents shows the group's agent links, a row for each machine whose agents they are and a column for each machine
+they may start work on: this machine's, and each other member's as that member says when its daemon is asked now,
+or why it is not known. --agents-on turns on the agent link to a member, by its name, or to this machine, --here,
+which lets the agents of the machine that keeps it work there: delegate tasks there, read its threads, and ask what
+runs there. It is this machine's own, or, with --from, that member's, which its daemon is asked to turn. A machine
+that comes to be a member has each of its own off. --agents-off turns it off, so that its agents start no more work
+there, and a task delegated there already runs to its end.
 --revoke takes back the code of that number, so that no machine can pair with it. An interface already open shows
 each change at once.";
 
@@ -99,15 +106,88 @@ pub fn done(request: &MachinesRequest) -> Option<String> {
             printable_line(name)
         )),
         MachinesRequest::Revoke { code } => Some(format!("Revoked code {code}: no machine can pair with it.")),
-        MachinesRequest::SetAgentLink { name, on: true } => {
-            Some(format!("Agents here may work on {} now.", printable_line(name)))
-        }
-        MachinesRequest::SetAgentLink { name, on: false } => Some(format!(
-            "Agents here may no longer start work on {}: a task delegated there already runs to its end.",
-            printable_line(name)
-        )),
         _ => None,
     }
+}
+
+/// What the grid of agent links calls this machine.
+pub const THIS_MACHINE: &str = "This machine";
+
+/// Why a member's agent links are not known, `why`, in words that follow "not known: ".
+pub fn not_known(why: NotKnown) -> &'static str {
+    match why {
+        NotKnown::SwitchedOff => "switched off here",
+        NotKnown::CannotBeDialed => "cannot be dialed",
+        NotKnown::NoAnswer => "did not answer",
+        NotKnown::Earlier => "runs an earlier Lithium",
+    }
+}
+
+/// What came of turning the agent link to `to`, a member by its name or this machine where `None`, on or off, as
+/// `row`, that of the machine that keeps it, answered: how it stands now, or why that is not known.
+pub fn agent_link_set(row: &AgentLinksOf, to: Option<&str>, on: bool) -> Result<String, String> {
+    let from = row.machine.as_deref().map(printable_line);
+    let named = to.map_or_else(|| "this machine".to_owned(), printable_line);
+    let agents = from.as_ref().map_or_else(|| "Agents here".to_owned(), |from| format!("Agents on {from}"));
+    let links = match &row.held {
+        Held::Known { links } => links,
+        Held::NotKnown { why } => {
+            let from = from.unwrap_or_else(|| "this machine".to_owned());
+            return Err(match why {
+                NotKnown::NoAnswer => {
+                    format!("{from} did not answer, so how its agent link stands is not known: ask it again")
+                }
+                NotKnown::Earlier => format!("{from} runs an earlier Lithium, whose agent links are set on it alone"),
+                why => {
+                    format!("{from} was not asked, as it is {}", not_known(*why).replace(" here", " on this machine"))
+                }
+            });
+        }
+    };
+    match links.iter().find(|link| link.to.as_deref() == to).map(|link| link.on) {
+        Some(true) => Ok(format!("{agents} may work on {named} now.")),
+        Some(false) if !on => {
+            Ok(format!("{agents} may no longer start work on {named}: a task delegated there already runs to its end."))
+        }
+        Some(false) => Ok(format!("{agents} still may not work on {named}.")),
+        None => Err("the daemon answered without that agent link".to_owned()),
+    }
+}
+
+/// What `--agents` prints of `machines`, the group's agent links: a header naming each machine, then a row for each,
+/// in columns, its links or why they are not known.
+fn agent_links_listed(machines: &[AgentLinksOf]) -> String {
+    let named = |machine: &Option<String>| machine.as_deref().map_or_else(|| THIS_MACHINE.to_owned(), printable_line);
+    let names: Vec<String> = machines.iter().map(|row| named(&row.machine)).collect();
+    let label = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
+    let widths: Vec<usize> = names.iter().map(|name| name.chars().count().max(3)).collect();
+    let mut header = format!("    {:label$}", "");
+    for (name, width) in names.iter().zip(&widths) {
+        header += &format!("  {name:width$}");
+    }
+    let mut listed = format!(
+        "Agent links: the agents of each machine at the left may start work on each one marked Yes.\n{}",
+        header.trim_end()
+    );
+    for (row, name) in machines.iter().zip(&names) {
+        let mut line = format!("    {name:label$}");
+        match &row.held {
+            Held::Known { links } => {
+                for (to, width) in machines.iter().map(|to| &to.machine).zip(&widths) {
+                    let cell = match links.iter().find(|link| link.to == *to) {
+                        _ if *to == row.machine => "",
+                        Some(link) if link.on => "Yes",
+                        Some(_) => "No",
+                        None => "-",
+                    };
+                    line += &format!("  {cell:width$}");
+                }
+            }
+            Held::NotKnown { why } => line += &format!("  not known: {}", not_known(*why)),
+        }
+        listed += &format!("\n{}", line.trim_end());
+    }
+    listed
 }
 
 /// What came of switching the machine `name` on, or off, which told it to stop `told` tasks delegated there and could
@@ -166,8 +246,8 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
         ["--reachable-by", by] => Ok(MachinesRequest::SetReachability { by: reachable_by(by)? }),
         ["--switch-off", switched] => Ok(MachinesRequest::Switch { name: switched.to_owned(), on: false }),
         ["--switch-on", switched] => Ok(MachinesRequest::Switch { name: switched.to_owned(), on: true }),
-        ["--agents-on", linked] => Ok(MachinesRequest::SetAgentLink { name: linked.to_owned(), on: true }),
-        ["--agents-off", linked] => Ok(MachinesRequest::SetAgentLink { name: linked.to_owned(), on: false }),
+        ["--agents"] => Ok(MachinesRequest::AgentLinks { machine: None }),
+        [turn @ ("--agents-on" | "--agents-off"), ref rest @ ..] => agent_link(turn == "--agents-on", rest),
         ["--revoke", number] => {
             let code = number.parse().map_err(|_| "lithium pair --revoke takes a code's number, as --list shows it")?;
             Ok(MachinesRequest::Revoke { code })
@@ -186,8 +266,8 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
         }
         _ => Err("lithium pair takes --allow and a name, a name, an address, and a code, a name and a pairing link, \
                   --tailscale, --list, --forget and a name, --switch-off or --switch-on \
-                  and a name, --agents-on or --agents-off and a name, --revoke and a code's number, or --reachable-by \
-                  and nobody, code, or tailscale"
+                  and a name, --agents, --agents-on or --agents-off and a name or --here, and --from and a name, if \
+                  any, --revoke and a code's number, or --reachable-by and nobody, code, or tailscale"
             .to_owned()),
     }
 }
@@ -222,6 +302,30 @@ pub fn reachability(by: ReachableBy, listening: &[SocketAddr]) -> String {
              {listens}"
         ),
     }
+}
+
+/// Reads the arguments after `--agents-on`, where `on`, or `--agents-off`: the machine the link is to, by its name or
+/// `--here`, and the member that keeps it, `--from` and its name, or this machine where none is given.
+fn agent_link(on: bool, args: &[&str]) -> Result<MachinesRequest, String> {
+    let once = "lithium pair --agents-on and --agents-off take one machine to link to, and --from once";
+    // The machine the link is to, `None` within for this machine, and the member that keeps it.
+    let (mut to, mut from): (Option<Option<String>>, Option<String>) = (None, None);
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        let again = match arg {
+            "--from" => from.replace(args.next().ok_or("--from needs the name of a member")?.to_string()).is_some(),
+            "--here" => to.replace(None).is_some(),
+            flag if flag.starts_with('-') => {
+                return Err(format!("lithium pair --agents-on and --agents-off take no {flag}"));
+            }
+            name => to.replace(Some(name.to_owned())).is_some(),
+        };
+        if again {
+            return Err(once.to_owned());
+        }
+    }
+    let to = to.ok_or("lithium pair --agents-on and --agents-off take the name of a member, or --here")?;
+    Ok(MachinesRequest::SetAgentLink { from, to, on })
 }
 
 /// Reads the arguments after `--tailscale` that name a device to pair with.
@@ -287,6 +391,19 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
             Ok(reachability(by, &listening))
         }
         (MachinesRequest::Tailnet, MachinesAnswer::Tailnet { devices, .. }) => Ok(tailnet_listed(&devices)),
+        (MachinesRequest::AgentLinks { machine: None }, MachinesAnswer::AgentLinks(here)) if here.machine.is_none() => {
+            let members = match link.ask(&MachinesRequest::List).await.map_err(|error| error.to_string())? {
+                MachinesAnswer::Machines { members, .. } => members,
+                MachinesAnswer::Refused { reason } => return Err(reason),
+                _ => return Err("the daemon answered with what was not asked".to_owned()),
+            };
+            let mut machines = vec![here];
+            machines.extend(members_agent_links(&members, path).await?);
+            Ok(agent_links_listed(&machines))
+        }
+        (MachinesRequest::SetAgentLink { from, to, on }, MachinesAnswer::AgentLinks(row)) if row.machine == from => {
+            agent_link_set(&row, to.as_deref(), on)
+        }
         (MachinesRequest::List, MachinesAnswer::Machines { members, dialed_at, codes }) => {
             match link.ask(&MachinesRequest::Reachability).await.map_err(|error| error.to_string())? {
                 MachinesAnswer::Reachability { by, listening } => {
@@ -300,6 +417,30 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
         }
         _ => Err("the daemon answered with what was not asked".to_owned()),
     }
+}
+
+/// The agent links of each of `members`, in order, as the daemon at `path` answers for each: every member asked at
+/// once, each over a connection of its own, so that one slow to answer holds up no other.
+async fn members_agent_links(members: &[Member], path: &Path) -> Result<Vec<AgentLinksOf>, String> {
+    let mut asking = tokio::task::JoinSet::new();
+    for (at, member) in members.iter().enumerate() {
+        let (path, machine) = (path.to_owned(), Some(member.name.clone()));
+        asking.spawn(async move {
+            let mut link = Link::connect_for_machines(&path).await?;
+            Ok::<_, std::io::Error>((at, link.ask(&MachinesRequest::AgentLinks { machine }).await?))
+        });
+    }
+    let mut rows = vec![None; members.len()];
+    while let Some(asked) = asking.join_next().await {
+        match asked.map_err(|error| error.to_string())?.map_err(|error| error.to_string())? {
+            (at, MachinesAnswer::AgentLinks(row)) if row.machine.as_ref() == Some(&members[at].name) => {
+                rows[at] = Some(row);
+            }
+            (_, MachinesAnswer::Refused { reason }) => return Err(reason),
+            _ => return Err("the daemon answered with what was not asked".to_owned()),
+        }
+    }
+    Ok(rows.into_iter().flatten().collect())
 }
 
 /// What `--list` prints of `members`, one to a line, in columns, and of `dialed_at`, where the group dials this

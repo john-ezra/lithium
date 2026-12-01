@@ -78,9 +78,8 @@ pub(crate) async fn reach(machines: &Arc<Machines>, machine: &str) -> Result<Far
 /// What an agent is told of `machine`, whose agent link is off, in T3 Code's words for an environment not linked.
 fn not_linked(machine: &str) -> String {
     format!(
-        "This machine is not linked to {machine} for its agents, so no agent here works there: the user turns on \
-         Agents here work there in its view on the machines page. environment_links lists the machines agents \
-         here may work on."
+        "This machine is not linked to {machine} for its agents, so no agent here works there: the user turns it \
+         on under Agent links on the machines page. environment_links lists the machines agents here may work on."
     )
 }
 

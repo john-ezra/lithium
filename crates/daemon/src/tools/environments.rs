@@ -21,7 +21,7 @@ pub(super) const TOOL: Tool = Tool {
 
 /// What to do when the machine the user means is not listed.
 const NOT_LISTED: &str = "Not listed: not linked for agents here yet. The user adds a machine to the group with `lithium \
-                          pair`, and turns on Agents here work there in its view on the machines page.";
+                          pair`, and turns on its agent link under Agent links on the machines page.";
 
 fn call(caller: Caller, _arguments: Map<String, Value>) -> Calling {
     Box::pin(async move {

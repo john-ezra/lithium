@@ -136,10 +136,9 @@ async fn the_lists_of_an_earlier_lithium_become_the_group_with_names_switches_an
     std::fs::write(directory.join(files::ALLOWED), &allowed).unwrap();
 
     let members = daemon.list().await;
-    assert_eq!(
-        said_of(&daemon.machines, MachinesRequest::SetAgentLink { name: "hs420".to_owned(), on: false }).await,
-        MachinesAnswer::Done
-    );
+    let off = MachinesRequest::SetAgentLink { from: None, to: Some("hs420".to_owned()), on: false };
+    let turned = said_of(&daemon.machines, off).await;
+    assert!(matches!(turned, MachinesAnswer::AgentLinks { .. }), "{turned:?}");
     let kept = daemon.list().await;
 
     let at = |address: &str| address.parse::<SocketAddr>().unwrap();

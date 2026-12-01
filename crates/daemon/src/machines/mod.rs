@@ -7,9 +7,11 @@
 //! to and from a machine that leaves the group, tells the clients following the list, and exchanges with each member
 //! not yet given the change; the exchanges, as [`exchange`] says; the links, as [`link`] says, with whether one stands
 //! now between each member and this machine; the switching of a member off, which leaves this daemon no link to it;
-//! and how other machines can reach this one, which has the daemon listen or not, and from which this machine's own
-//! entry takes where it listens, as [`reachable`] says.
+//! how other machines can reach this one, which has the daemon listen or not, and from which this machine's own
+//! entry takes where it listens, as [`reachable`] says; and the group's agent links, each machine's kept by it alone and
+//! read of a member, or set on it, only by asking it, as [`agent_links`] says.
 
+mod agent_links;
 mod exchange;
 mod files;
 mod link;
@@ -237,7 +239,10 @@ impl Machines {
                     Err(why) => Err(why),
                 }
             }
-            MachinesRequest::SetAgentLink { name, on } => self.set_agent_link(&name, on).map(|()| MachinesAnswer::Done),
+            MachinesRequest::AgentLinks { machine } => self.agent_links(machine.as_deref()).await,
+            MachinesRequest::SetAgentLink { from, to, on } => {
+                self.set_agent_link(from.as_deref(), to.as_deref(), on).await
+            }
             MachinesRequest::Revoke { code } => self.revoke(code),
         };
         Answered::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
@@ -294,16 +299,6 @@ impl Machines {
             self.cut_links(key);
         }
         Ok(())
-    }
-
-    /// Turns the agent link to the member `name` on or off, and tells of it whether or not that changed anything, so
-    /// that whoever asked hears how it stands. A task delegated there before is left to go on.
-    fn set_agent_link(&self, name: &str, on: bool) -> Result<(), String> {
-        self.change(|roster| {
-            let (_, local) = roster.member_mut(name).ok_or(NOT_A_MEMBER)?;
-            local.agent_link = on;
-            Ok(())
-        })
     }
 
     /// Whether this machine's agents may work on the member `name`, or `None` where no member is named so.

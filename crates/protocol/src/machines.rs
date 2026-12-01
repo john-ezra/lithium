@@ -30,19 +30,26 @@
 //! space and the lowest number from 2 up that names none. A name the user typed is refused where another member has
 //! it here.
 //!
-//! What else this daemon holds of a member is its own and told to no other machine: whether it is switched off, its
-//! agent link, and when it last connected. A member is switched on until [`MachinesRequest::Switch`] switches it off:
+//! What else this daemon holds of a member is its own and copied to no other machine: whether it is switched off, its
+//! agent link, which it says only to a member that asks, as below, and when it last connected. A member is switched on until [`MachinesRequest::Switch`] switches it off:
 //! it stays a member, under its name, and this daemon links nothing to it, for an interface or for an agent, and dials
 //! it for nothing, until it is switched on again, when it links as before with nothing paired anew. Switching it off
 //! first tells that machine to stop each task this daemon's agents delegated there that has yet to end, which is a
 //! request that machine carries out, and then ends every link this daemon holds to it.
 //!
 //! Reaching a member lets this machine's interface show and run its threads. Whether this machine's agents may work
-//! there too is apart, the member's agent link, one way, from this machine to that one, which
-//! [`MachinesRequest::SetAgentLink`] turns on or off. A machine that comes to be a member starts with it off, so that no
-//! agent here works on a machine the user has not let it. Off, the daemon offers the member to no agent of its own, and
-//! refuses each that names it, but follows a task delegated there before to its end. A member switched off has no link
-//! made to it for anything, whatever its agent link says.
+//! there too is apart, the member's agent link, one way, from this machine to that one, kept by this machine alone. A
+//! machine that comes to be a member starts with it off, so that no agent here works on a machine the user has not let
+//! it. Off, the daemon offers the member to no agent of its own, and refuses each that names it, but follows a task
+//! delegated there before to its end. A member switched off has no link made to it for anything, whatever its agent
+//! link says.
+//!
+//! Every member's agent links can be seen and set from any member, as T3 Code's settings ask each environment for its
+//! own links, each on its own: [`MachinesRequest::AgentLinks`] has this daemon ask one member for those it keeps, at
+//! that moment, so that a client asks each member apart and one slow to answer holds up no other, and
+//! [`MachinesRequest::SetAgentLink`] turns one on or off, on this machine or by asking the member that keeps it. Nothing
+//! is copied: each machine's agent links are kept by it alone and only ever read from it, so what is shown of a member
+//! is what that member said when it was last asked, or, where it could not be asked, that it is not known.
 //!
 //! Of each member the daemon says whether a link stands now between the two, either way, and when one last came to
 //! stand where none stood, which it keeps with the member, on this machine alone; and where the group dials it, if
@@ -144,7 +151,7 @@
 //! then at the particular addresses it listens at, whatever else it says of itself: one that says it listens nowhere
 //! is dialed all the same, and refused, so that a pairing that has just reached it always leaves it dialable.
 //!
-//! The one request yet is `{"type":"roster","members":[<entry>,...]}`, the caller's roster whole, or, sent to a machine
+//! The first request is `{"type":"roster","members":[<entry>,...]}`, the caller's roster whole, or, sent to a machine
 //! the caller holds as removed, as the daemon that removed it tells it once, that machine's own entry alone. The target
 //! takes each part of each entry as above, answers `{"type":"roster","members":[<entry>,...]}` with its roster as it
 //! then stands, and the caller takes each part of each of those. A target that holds the caller as removed takes
@@ -152,6 +159,15 @@
 //! no other machine, from which it learns that it was removed. A daemon that learns it was removed, either way, ends
 //! every link to and from the others and keeps a group of itself alone, with no entry, so that only a pairing makes it
 //! a member again.
+//!
+//! Two more ask a member for its agent links and set one, each answered
+//! `{"type":"agent_links","links":[{"to":"<64 hex digits>","on":true},...]}`, the target's agent link to each of its
+//! members, by key, as it keeps them then. `{"type":"agent_links"}` asks for them, and
+//! `{"type":"set_agent_link","to":"<64 hex digits>","on":false}` first turns the target's agent link to the member of
+//! that key on or off, as a request of its own clients does, telling its clients and keeping it, and changes nothing
+//! where it holds no member of that key, which the answer then lacks. Keys cross, never names, as each daemon names the
+//! members itself. A target answers either only to a member of its group, and closes the connection to a machine it
+//! holds as removed.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -159,7 +175,7 @@ use std::net::{IpAddr, SocketAddr};
 
 /// The version of the machines protocol's messages. Any change a peer of the previous version would misread raises
 /// it.
-pub const MACHINES_VERSION: u32 = 7;
+pub const MACHINES_VERSION: u32 = 8;
 
 /// The line a client sends first to speak the machines protocol, and the line the daemon answers it with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,11 +250,20 @@ pub enum MachinesRequest {
     /// to it is refused. Answered with [`MachinesAnswer::Switched`], within seconds, whether or not the machine
     /// answers.
     Switch { name: String, on: bool },
-    /// Turns the agent link to the member `name` on or off, from now on and on every later start of the daemon. Off,
-    /// this machine's agents are not offered it, and a delegation, a read of a thread there, or a question of what
-    /// runs there, from any of them, is refused; a task already delegated there goes on and is followed to its end.
-    /// Answered with [`MachinesAnswer::Done`].
-    SetAgentLink { name: String, on: bool },
+    /// The agent links of `machine`, a member by the name this daemon knows it by, or this machine where `None`: this
+    /// machine's as it keeps them, or a member's as it answers when asked now, once, where it is switched on here and
+    /// can be dialed. Answered with [`MachinesAnswer::AgentLinks`], its row, or with [`MachinesAnswer::Refused`] where
+    /// `machine` names no member.
+    AgentLinks { machine: Option<String> },
+    /// Turns the agent link from `from` to `to` on or off, each a member by the name this daemon knows it by, or this
+    /// machine where `None`, kept by `from` from now on and on every later start of its daemon. Off, the agents of
+    /// `from` are not offered `to`, and a delegation, a read of a thread there, or a question of what runs there, from
+    /// any of them, is refused; a task already delegated there goes on and is followed to its end. A member's is set by
+    /// asking it, once. Answered with [`MachinesAnswer::AgentLinks`], the row of `from`, as it then stands: for a
+    /// member, what it answered, or why it is not known, as where it did not answer and so set nothing; or with
+    /// [`MachinesAnswer::Refused`] where either names no member, the two are one machine, or `from` answered and holds
+    /// no member `to`.
+    SetAgentLink { from: Option<String>, to: Option<String>, on: bool },
     /// Revokes the code numbered `code`, which no machine can pair with from then on. Answered with
     /// [`MachinesAnswer::Done`], or with [`MachinesAnswer::Refused`] where the daemon holds no such code, as one used,
     /// revoked, or run out.
@@ -289,6 +314,9 @@ pub enum MachinesAnswer {
         by: ReachableBy,
         listening: Vec<SocketAddr>,
     },
+    /// The agent links of the machine an [`MachinesRequest::AgentLinks`] or a [`MachinesRequest::SetAgentLink`] named,
+    /// its row of the group's.
+    AgentLinks(AgentLinksOf),
     Done,
     /// A request the daemon will not carry out, or could not, and why, in words for the user.
     Refused {
@@ -345,6 +373,52 @@ impl Member {
     pub fn can_be_dialed(&self) -> bool {
         !self.addresses.is_empty()
     }
+}
+
+/// One machine's agent links, as the daemon that keeps them said when it was asked, or why that is not known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLinksOf {
+    /// The machine whose agents they are: a member, by the name this daemon knows it by, or this machine where `None`.
+    pub machine: Option<String>,
+    #[serde(flatten)]
+    pub held: Held,
+}
+
+/// What a machine said of its agent links, or why nothing was heard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "held", rename_all = "snake_case")]
+pub enum Held {
+    /// Its agent link to each machine it holds as a member that this daemon knows too, in the order this daemon lists
+    /// them, this machine first.
+    Known {
+        links: Vec<AgentLink>,
+    },
+    NotKnown {
+        why: NotKnown,
+    },
+}
+
+/// One agent link: whether the agents of the machine that keeps it may start work on `to`, a member by the name this
+/// daemon knows it by, or this machine where `None`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLink {
+    pub to: Option<String>,
+    pub on: bool,
+}
+
+/// Why a member's agent links are not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotKnown {
+    /// It is switched off here, so this daemon dials it for nothing.
+    SwitchedOff,
+    /// The group knows nowhere to dial it.
+    CannotBeDialed,
+    /// It was dialed and did not answer, as a machine that is off, asleep, or set to be reached by nobody does.
+    NoAnswer,
+    /// It answered that it knows no such request, or closed the connection unanswered, as a daemon of a Lithium
+    /// before this one does.
+    Earlier,
 }
 
 /// A code the daemon made for one machine to pair with this one, which none has used yet.
