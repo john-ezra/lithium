@@ -53,9 +53,9 @@ has left, then how this machine can be reached and where its daemon listens. --f
 group, for every member: each link to it ends, and it keeps a group of itself alone. --switch-off keeps a member, by
 its name, and links nothing here to it: each task delegated there from this machine is told to stop, and it says how
 many, its threads are not shown, and no agent here works there, until --switch-on, with nothing paired anew.
---agents shows the group's agent links, a row for each machine whose agents they are and a column for each machine
-they may start work on: this machine's, and each other member's as that member says when its daemon is asked now,
-or why it is not known. --agents-on turns on the agent link to a member, by its name, or to this machine, --here,
+--agents shows the group's agent links, each that is on as an arrow from the machine whose agents may start work to
+the machine they may start work on: this machine's, and each other member's as that member says when its daemon is
+asked now, or why they are not known. --agents-on turns on the agent link to a member, by its name, or to this machine, --here,
 which lets the agents of the machine that keeps it work there: delegate tasks there, read its threads, and ask what
 runs there. It is this machine's own, or, with --from, that member's, which its daemon is asked to turn. A machine
 that comes to be a member has each of its own off. --agents-off turns it off, so that its agents start no more work
@@ -110,7 +110,7 @@ pub fn done(request: &MachinesRequest) -> Option<String> {
     }
 }
 
-/// What the grid of agent links calls this machine.
+/// What the machines page and `--agents` call this machine.
 pub const THIS_MACHINE: &str = "This machine";
 
 /// Why a member's agent links are not known, `why`, in words that follow "not known: ".
@@ -154,38 +154,31 @@ pub fn agent_link_set(row: &AgentLinksOf, to: Option<&str>, on: bool) -> Result<
     }
 }
 
-/// What `--agents` prints of `machines`, the group's agent links: a header naming each machine, then a row for each,
-/// in columns, its links or why they are not known.
+/// What `--agents` prints of `machines`, the group's agent links, this machine's first: an arrow for each link that
+/// is on, from the machine whose agents start work to the one they may work on, by the first and then by the second
+/// in the order of `machines`, then a line for each machine that links to none, or whose links are not known, and why.
 fn agent_links_listed(machines: &[AgentLinksOf]) -> String {
     let named = |machine: &Option<String>| machine.as_deref().map_or_else(|| THIS_MACHINE.to_owned(), printable_line);
-    let names: Vec<String> = machines.iter().map(|row| named(&row.machine)).collect();
-    let label = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
-    let widths: Vec<usize> = names.iter().map(|name| name.chars().count().max(3)).collect();
-    let mut header = format!("    {:label$}", "");
-    for (name, width) in names.iter().zip(&widths) {
-        header += &format!("  {name:width$}");
-    }
-    let mut listed = format!(
-        "Agent links: the agents of each machine at the left may start work on each one marked Yes.\n{}",
-        header.trim_end()
-    );
-    for (row, name) in machines.iter().zip(&names) {
-        let mut line = format!("    {name:label$}");
-        match &row.held {
-            Held::Known { links } => {
-                for (to, width) in machines.iter().map(|to| &to.machine).zip(&widths) {
-                    let cell = match links.iter().find(|link| link.to == *to) {
-                        _ if *to == row.machine => "",
-                        Some(link) if link.on => "Yes",
-                        Some(_) => "No",
-                        None => "-",
-                    };
-                    line += &format!("  {cell:width$}");
-                }
+    let mut listed =
+        "Agent links: the agents of the machine before an arrow may start work on the machine after it.".to_owned();
+    for row in machines {
+        let Held::Known { links } = &row.held else { continue };
+        for to in machines.iter().map(|to| &to.machine) {
+            if links.iter().any(|link| link.to == *to && link.on) {
+                listed += &format!("\n    {} → {}", named(&row.machine), named(to));
             }
-            Held::NotKnown { why } => line += &format!("  not known: {}", not_known(*why)),
         }
-        listed += &format!("\n{}", line.trim_end());
+    }
+    for row in machines {
+        match &row.held {
+            Held::Known { links } if !links.iter().any(|link| link.on) => {
+                listed += &format!("\n    {} links to no machine.", named(&row.machine));
+            }
+            Held::Known { .. } => {}
+            Held::NotKnown { why } => {
+                listed += &format!("\n    {}'s links are not known: {}.", named(&row.machine), not_known(*why));
+            }
+        }
     }
     listed
 }

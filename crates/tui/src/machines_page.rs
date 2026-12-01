@@ -17,21 +17,26 @@
 //! every member, which T3 Code's "Remove from this device" does for one device alone, since here every member holds
 //! the one group.
 //!
-//! Under Agent links the page shows the group's agent links as a grid, T3 Code's peer links between environments: a
-//! row for each machine whose agents start work, this one first, and a column for each machine they may work on, each
-//! cell a switch of its own, the agent link from the row's machine to the column's, which lets that machine's agents
-//! delegate there, apart from showing its threads here. A machine comes to be a member with each of its own off. The
-//! cursor moves along a row with the left and right arrows. Turning one on asks nothing, and off, which is asked first,
-//! stops agents of that machine starting more work there and leaves a task delegated there to run to its end. This
-//! machine's row is what its daemon tells of its members. Every other row is what that member said when this machine's
-//! daemon last asked it, which the page has it do for each member apart, so that each row shows as its member answers
-//! and one slow to answer holds up no other: as the page opens, on r, and, every member, as one comes or goes, or comes
-//! to be askable or stops being so, while the page is open, and as a switch of a row is turned, when the row becomes
-//! what the member answered. A row has one request out at most, whose answer alone it takes: a turn of one of its
-//! switches takes the place of a read, and no read is made of it while a turn is out, as the turn's answer is the row
-//! as it then stands. A member that did not answer, cannot be dialed, is switched off here, or runs an earlier Lithium
-//! has its row said not to be known, and why, with no switch to turn, as T3 Code says of an environment whose links it
-//! cannot read.
+//! Under Agent links the page draws the group's agent links as T3 Code's settings draw its peer links between
+//! environments, a node for each and an edge for each link: a box for each machine in a row, this one first, saying
+//! how many links it has out, and under the boxes an arrow for each agent link that is on, which lets the agents of
+//! the machine at its tail delegate to the machine at its head, apart from showing its threads here. As in a sequence
+//! diagram, each box has a lifeline hanging from it and each arrow runs along a line of its own between two lifelines,
+//! so that the drawing needs no routing and never crosses itself, whatever the number of machines. A machine comes to
+//! be a member with each of its own off. The cursor moves along the boxes with the left and right arrows, and onto
+//! each arrow as onto any other row. Enter on a box starts a link from its machine, as T3 Code's Link does: an arrow
+//! pending, its head on the first machine the box does not link to, which the left and right arrows move among those
+//! and enter asks for, at once. Enter on an arrow turns its link off, which is asked first, as T3 Code's Forget is, and
+//! stops agents of that machine starting more work there and leaves a task delegated there to run to its end; b on it
+//! turns on the link the other way, as T3 Code's Link back does. This machine's links are what its daemon tells of its
+//! members. Every other machine's are what that member said when this machine's daemon last asked it, which the page
+//! has it do for each member apart, so that each shows as its member answers and one slow to answer holds up no other:
+//! as the page opens, on r, and, every member, as one comes or goes, or comes to be askable or stops being so, while
+//! the page is open, and as one of its links is turned, when its links become what the member answered. A member's
+//! links have one request out at most, whose answer alone they take: a turn of one takes the place of a read, and no
+//! read is made of them while a turn is out, as the turn's answer is the links as they then stand. A member that did
+//! not answer, cannot be dialed, is switched off here, or runs an earlier Lithium has its links said not to be known,
+//! and why, with no arrow drawn from it, as T3 Code says of an environment whose links it cannot read.
 //!
 //! Each goes to this machine's daemon, which alone pairs and keeps the group, and knows a machine by its key, and
 //! which tells the interface of every change, by whichever client or member, as
@@ -41,7 +46,7 @@
 //! lost, what it keeps in memory alone, its codes and the links that stand, is said not to be known, as are the other
 //! members' agent links.
 
-use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
+use crate::fit::{columns, cut_end, one_line, printable_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
@@ -57,6 +62,7 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::Range;
 
 /// What the user chose on the page.
 #[derive(Debug, PartialEq, Eq)]
@@ -76,9 +82,11 @@ enum Row {
     Code(u64),
     /// A member, by the name the daemon knows it by, which no other member has there and which it never changes.
     Member(String),
-    /// A row of the grid of agent links: the machine whose agents they are, a member by its name or this machine where
-    /// `None`.
-    Agents(Option<String>),
+    /// The boxes of the machines under Agent links, one row however many lines they take.
+    Machines,
+    /// An agent link that is on, drawn as an arrow, by the machine whose agents start work and the one they may work
+    /// on, each a member by its name or this machine where `None`.
+    Arrow(Option<String>, Option<String>),
     /// A device on the tailnet not in the group, by the address the daemon dials it at, its first, which is its own
     /// on the tailnet as its name need not be.
     Device(IpAddr),
@@ -96,8 +104,11 @@ enum Switch {
 /// The rows of a member's view, in the order they show.
 const SWITCHES: [Switch; 2] = [Switch::On, Switch::Remove];
 
-/// The most columns a machine's name takes in the grid of agent links, where they all fit.
-const GRID_NAME: usize = 16;
+/// The most columns a machine's name takes in its box under Agent links, where they all fit.
+const BOX_NAME: usize = 16;
+
+/// The columns between two boxes under Agent links.
+const BOX_GAP: usize = 3;
 
 /// How this machine can be reached, each value in the order the choice of it lists them.
 const CHOICES: [ReachableBy; 3] = [ReachableBy::Nobody, ReachableBy::Code, ReachableBy::Tailscale];
@@ -136,7 +147,7 @@ struct Code {
     code: PairingCode,
 }
 
-/// Why a row of the grid of agent links shows no switch.
+/// Why a machine's agent links do not show.
 enum Unshown {
     /// Its machine is being asked, for the first time since the page opened.
     Asking,
@@ -144,19 +155,19 @@ enum Unshown {
     NotKnown(String),
 }
 
-/// A member's row of agent links, as the page holds it while it is open.
+/// A member's agent links, as the page holds them while it is open.
 #[derive(Default)]
 struct Heard {
-    /// The one request of the row yet to be answered, if any, whose answer alone the row takes. A set takes the place
-    /// of a read, and no read is made while a set is out, as the set's answer is the row as it stands after it: so no
+    /// The one request of them yet to be answered, if any, whose answer alone they take. A set takes the place of a
+    /// read, and no read is made while a set is out, as the set's answer is the links as they stand after it: so no
     /// answer from before a set ever stands over the set's, whichever comes first.
     out: Option<Out>,
-    /// The row as the daemon last answered for it, which is as the member said when asked, or why the daemon could
+    /// The links as the daemon last answered for them, which is as the member said when asked, or why the daemon could
     /// not ask, once it has answered since the page opened or the member came to be listed.
     held: Option<Result<Held, String>>,
 }
 
-/// A request of a member's row of agent links, by its number.
+/// A request of a member's agent links, by its number.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Out {
     Read(u64),
@@ -203,15 +214,19 @@ pub struct MachinesPage {
     /// The number of the request for the tailnet's devices yet to be answered, if any. It waits apart from `waiting`,
     /// as Tailscale may be slow to answer and nothing else on the page waits on it.
     listing: Option<u64>,
-    /// Each member's row of agent links, by the member's name, while the page is open, and `None` while it is not, or
-    /// since the daemon was lost. A read of a row waits apart from `waiting` and from every other, as `listing` does,
-    /// since a member may be slow to answer. This machine's own row is taken from `members` instead, which the daemon
-    /// tells as it changes.
+    /// Each member's agent links, by the member's name, while the page is open, and `None` while it is not, or since
+    /// the daemon was lost. A read of a member's links waits apart from `waiting` and from every other, as `listing`
+    /// does, since a member may be slow to answer. This machine's own are taken from `members` instead, which the
+    /// daemon tells as they change.
     heard: Option<HashMap<String, Heard>>,
     cursor: Option<Row>,
-    /// The machine whose column the cursor is on while it is on a row of the grid: a member by its name, or this
-    /// machine where `None`, which gives way to the first switch of the row where the row has none there.
-    column: Option<String>,
+    /// The machine whose box the cursor is on while it is on the boxes under Agent links: a member by its name, or this
+    /// machine where `None`, as it is too where the member named is no longer listed.
+    at_box: Option<String>,
+    /// The agent link being made, as T3 Code's Link picks the machine to link to: from the machine of the box enter was
+    /// pressed on to the machine the head of its arrow is on, each a member by its name or this machine where `None`,
+    /// drawn pending until enter asks for it or escape drops it.
+    linking: Option<(Option<String>, Option<String>)>,
     /// The member whose view shows, by its name, and the row of the view the cursor is on.
     opened: Option<(String, Switch)>,
     /// The value of how this machine can be reached that the cursor is on, while the choice of it shows in the list's
@@ -275,7 +290,8 @@ impl MachinesPage {
             listing: None,
             heard: None,
             cursor: None,
-            column: None,
+            at_box: None,
+            linking: None,
             opened: None,
             choosing: None,
             refused: None,
@@ -297,7 +313,7 @@ impl MachinesPage {
     /// with every member.
     pub fn open(&mut self) -> Option<Chosen> {
         (self.asking, self.code, self.said, self.tailnet, self.opened) = (None, None, None, None, None);
-        (self.choosing, self.refused, self.heard, self.column) = (None, None, None, None);
+        (self.choosing, self.refused, self.heard, self.at_box, self.linking) = (None, None, None, None, None);
         self.cursor = self.rows_in_order().into_iter().next();
         self.view.visible(true);
         self.refresh()
@@ -319,7 +335,7 @@ impl MachinesPage {
     /// have, once anything of it the view switches changes, so that what is confirmed is always asked of the member as
     /// it shows. Where a member comes or goes while the page is open, or comes to be askable or stops being so, switched
     /// on here and dialable, every member is asked for its agent links again, as the page asks as it opens, since a
-    /// row may hold a link to the one that came, a name that went may come to name another machine, and a row not
+    /// member may hold a link to the one that came, a name that went may come to name another machine, and links not
     /// known for want of being askable can now be known: which this says.
     pub fn listed(
         &mut self,
@@ -362,14 +378,20 @@ impl MachinesPage {
         (!asks.is_empty()).then_some(Chosen::Ask(asks))
     }
 
-    /// Lets go of the question whether to turn off an agent link once that link no longer shows as on, saying so, so
-    /// that what is confirmed is always asked of the link as it shows.
+    /// Lets go of the question whether to turn off an agent link once that link no longer shows as on, and of the
+    /// agent link being made once it no longer shows as off, saying so, so that what is asked for is always the link
+    /// as it shows.
     fn still_asked(&mut self) {
+        let said = "That agent link changed meanwhile, so nothing was done: ask again of what shows now.";
         if let Some((Asking::StopAgents(from, to), _)) = &self.asking
             && self.cell(from, to) != Some(true)
         {
-            let said = "That agent link changed meanwhile, so nothing was done: ask again of what shows now.";
             (self.asking, self.said) = (None, Some((said.to_owned(), true)));
+        }
+        if let Some((from, to)) = &self.linking
+            && self.cell(from, to) != Some(false)
+        {
+            (self.linking, self.said) = (None, Some((said.to_owned(), true)));
         }
     }
 
@@ -382,9 +404,9 @@ impl MachinesPage {
 
     /// Takes it that this machine's daemon is lost, so that how this machine can be reached, its codes, the links that
     /// stand, and the group's agent links are not known until a daemon says them again: the choice closes, a question
-    /// to confirm goes, and a request waiting on an answer is given up, said to have been.
+    /// to confirm goes, as does a link being made, and a request waiting on an answer is given up, said to have been.
     pub fn daemon_lost(&mut self) {
-        (self.reachable, self.choosing, self.refused) = (None, None, None);
+        (self.reachable, self.choosing, self.refused, self.linking) = (None, None, None, None);
         self.keeping_cursor(|page| (page.lost, page.heard) = (true, None));
         if matches!(
             self.asking,
@@ -399,13 +421,17 @@ impl MachinesPage {
     }
 
     /// Changes the rows by `change`, keeping the cursor on what it was on where that is still listed, or else at its
-    /// place.
+    /// place, which for an arrow is within the drawing of agent links while that shows, so that turning off its last
+    /// link leaves the cursor on the boxes and not on a device, which enter would add.
     fn keeping_cursor(&mut self, change: impl FnOnce(&mut Self)) {
         let at = self.cursor.as_ref().and_then(|cursor| self.rows_in_order().iter().position(|row| row == cursor));
+        let arrow = matches!(self.cursor, Some(Row::Arrow(..)));
         change(self);
         let rows = self.rows_in_order();
         if !self.cursor.as_ref().is_some_and(|cursor| rows.contains(cursor)) {
-            self.cursor = at.and_then(|at| rows.get(at.min(rows.len().saturating_sub(1)))).or(rows.first()).cloned();
+            let drawing = rows.iter().rposition(|row| matches!(row, Row::Machines | Row::Arrow(..)));
+            let last = drawing.filter(|_| arrow).unwrap_or(rows.len().saturating_sub(1));
+            self.cursor = at.and_then(|at| rows.get(at.min(last))).or(rows.first()).cloned();
         }
     }
 
@@ -423,8 +449,8 @@ impl MachinesPage {
         (!asks.is_empty()).then_some(Chosen::Ask(asks))
     }
 
-    /// The requests for the agent links of every member listed but one whose row has a set out, each numbered and in
-    /// the place of a read out of its row, letting go of the row of each machine no longer listed, if the page is open.
+    /// The requests for the agent links of every member listed but one whose links have a set out, each numbered and
+    /// in the place of a read out of them, letting go of those of each machine no longer listed, if the page is open.
     fn ask_agent_links(&mut self) -> Vec<(u64, MachinesRequest)> {
         let Some(heard) = &mut self.heard else { return Vec::new() };
         let names: Vec<String> = self.members.iter().flatten().map(|member| member.name.clone()).collect();
@@ -463,7 +489,7 @@ impl MachinesPage {
                 }
                 Ok(_) => Err("the daemon answered with what was not asked".to_owned()),
             };
-            self.answered_row(request, name, Some(held));
+            self.answered_links(request, name, Some(held));
             return;
         }
         let Some((_, asked)) = self.waiting.take_if(|(waits_on, _)| *waits_on == request) else { return };
@@ -503,7 +529,7 @@ impl MachinesPage {
                 Ok(MachinesAnswer::AgentLinks(row)) if row.machine.as_ref() == Some(name) => Some(Ok(row.held.clone())),
                 _ => None,
             };
-            self.answered_row(request, name.clone(), held);
+            self.answered_links(request, name.clone(), held);
         }
         let changed = !matches!(asked, MachinesRequest::Allow { .. });
         self.said = match (asked, answer) {
@@ -522,7 +548,7 @@ impl MachinesPage {
                 if row.machine == from =>
             {
                 let said = machines::agent_link_set(&row, to.as_deref(), on);
-                // This machine's row shows as the daemon tells its members, which it has yet to do; a member's row
+                // This machine's links show as the daemon tells its members, which it has yet to do; a member's
                 // took the answer above.
                 if row.machine.is_none() {
                     self.settling = !self.listed_since_asked;
@@ -598,6 +624,9 @@ impl MachinesPage {
         if self.choosing.is_some() {
             return self.choice_key(key);
         }
+        if self.linking.is_some() {
+            return self.link_key(key);
+        }
         let rows = self.rows_in_order();
         let at = self.cursor.as_ref().and_then(|cursor| rows.iter().position(|row| row == cursor)).unwrap_or(0);
         match () {
@@ -609,17 +638,10 @@ impl MachinesPage {
             () if key.matches("up") => self.cursor = rows.get(at.saturating_sub(1)).cloned(),
             () if key.matches("down") => self.cursor = rows.get((at + 1).min(rows.len().saturating_sub(1))).cloned(),
             () if key.matches("left") || key.matches("right") => {
-                if let Some(Row::Agents(from)) = &self.cursor {
-                    let switches = self.switches(from);
-                    let at = self.column_of(from).and_then(|on| switches.iter().position(|to| *to == on));
-                    let to = match (at, key.matches("left")) {
-                        (Some(at), true) => switches.get(at.saturating_sub(1)),
-                        (Some(at), false) => switches.get((at + 1).min(switches.len().saturating_sub(1))),
-                        (None, _) => None,
-                    };
-                    if let Some(to) = to {
-                        self.column = to.clone();
-                    }
+                if self.cursor == Some(Row::Machines)
+                    && let Some(to) = beside(&self.machines(), &self.boxed(), key.matches("left"))
+                {
+                    self.at_box = to;
                 }
             }
             () if key.kind == KeyEventKind::Repeat => {}
@@ -627,6 +649,13 @@ impl MachinesPage {
             () if self.busy() => {}
             () if key.matches("p") => self.asking = Some((Asking::Address, String::new())),
             () if key.matches("a") => self.asking = Some((Asking::Allowed, String::new())),
+            () if key.matches("b") => {
+                if let Some(Row::Arrow(from, to)) = self.cursor.clone()
+                    && self.cell(&to, &from) == Some(false)
+                {
+                    return Some(self.ask(MachinesRequest::SetAgentLink { from: to, to: from, on: true }));
+                }
+            }
             () if key.matches("enter") => match self.cursor.clone() {
                 Some(Row::Reachable) if let Some((by, _)) = self.reachable => {
                     (self.choosing, self.refused) = (Some(by), None);
@@ -636,7 +665,10 @@ impl MachinesPage {
                     self.asking = name.map(|name| (Asking::Revoke(id, name), String::new()));
                 }
                 Some(Row::Member(name)) if self.member(&name).is_some() => self.opened = Some((name, Switch::On)),
-                Some(Row::Agents(from)) => return self.turn_agents(from),
+                Some(Row::Machines) => self.link_from(self.boxed()),
+                Some(Row::Arrow(from, to)) if self.cell(&from, &to) == Some(true) => {
+                    self.asking = Some((Asking::StopAgents(from, to), String::new()));
+                }
                 Some(Row::Device(address)) => {
                     let device = address.to_string();
                     return Some(self.ask(MachinesRequest::PairTailnet { device, name: None, port: None }));
@@ -720,14 +752,43 @@ impl MachinesPage {
         Some(self.ask(request))
     }
 
-    /// Turns the agent link the cursor is on in the row of `from`: on, at once, or off, once confirmed.
-    fn turn_agents(&mut self, from: Option<String>) -> Option<Chosen> {
-        let to = self.column_of(&from)?;
-        if self.cell(&from, &to)? {
-            self.asking = Some((Asking::StopAgents(from, to), String::new()));
-            return None;
+    /// Starts making an agent link from `from`, as T3 Code's Link does, to the first machine it shows no link to, or
+    /// says why none can be made from it.
+    fn link_from(&mut self, from: Option<String>) {
+        let name = from.as_deref().map_or_else(|| THIS_MACHINE.to_owned(), printable_line);
+        let said = match self.agent_links(&from) {
+            Err(Unshown::Asking) => format!("{name}'s links are not known yet: it is being asked for them."),
+            Err(Unshown::NotKnown(why)) => format!("{name}'s links are not known: {}.", why.trim_end_matches('.')),
+            Ok(_) => match self.unlinked(&from).into_iter().next() {
+                Some(to) => {
+                    self.linking = Some((from, to));
+                    return;
+                }
+                None => format!("{name} already links to every other machine."),
+            },
+        };
+        self.said = Some((said, false));
+    }
+
+    /// Acts on `key` while an agent link is being made: the left and right arrows move its head among the machines it
+    /// can be made to, enter asks for it, and escape drops it. No other key acts, so that nothing else is asked for while
+    /// it shows.
+    fn link_key(&mut self, key: &KeyEvent) -> Option<Chosen> {
+        let (from, to) = self.linking.clone()?;
+        match () {
+            () if key.matches("escape") => self.linking = None,
+            () if key.matches("left") || key.matches("right") => {
+                if let Some(to) = beside(&self.unlinked(&from), &to, key.matches("left")) {
+                    self.linking = Some((from, to));
+                }
+            }
+            () if key.matches("enter") && key.kind != KeyEventKind::Repeat => {
+                self.linking = None;
+                return Some(self.ask(MachinesRequest::SetAgentLink { from, to, on: true }));
+            }
+            () => {}
         }
-        Some(self.ask(MachinesRequest::SetAgentLink { from, to, on: true }))
+        None
     }
 
     /// Acts on `key` while the page asks for something: enter takes what was typed, or says why not and asks again,
@@ -791,7 +852,8 @@ impl MachinesPage {
         None
     }
 
-    /// Numbers `asked`, and waits on its answer, which a set of a member's agent link is the one request out of its row.
+    /// Numbers `asked`, and waits on its answer, which a set of a member's agent link is the one request out of its
+    /// links.
     fn ask(&mut self, asked: MachinesRequest) -> Chosen {
         self.asked += 1;
         if let MachinesRequest::SetAgentLink { from: Some(name), .. } = &asked
@@ -804,22 +866,25 @@ impl MachinesPage {
         Chosen::Ask(vec![(self.asked, asked)])
     }
 
-    /// Takes the answer to `request` of the row of the member `name`, where the page is open and that is the request
-    /// out of the row: the row is then out of nothing, and shows `held`, the agent links as the daemon answered for
-    /// them, or why it could not ask, where given, or else, as for a set that failed, what it showed.
-    fn answered_row(&mut self, request: u64, name: String, held: Option<Result<Held, String>>) {
-        let row = self.heard.as_mut().and_then(|heard| heard.get_mut(&name));
-        if let Some(row) = row.filter(|row| row.out.map(Out::number) == Some(request)) {
-            row.out = None;
-            if held.is_some() {
-                row.held = held;
+    /// Takes the answer to `request` of the agent links of the member `name`, where the page is open and that is the
+    /// request out of them: they are then out of nothing, and show `held`, as the daemon answered for them, or why it
+    /// could not ask, where given, or else, as for a set that failed, what they showed. The cursor stays on what it was
+    /// on, as an arrow comes or goes.
+    fn answered_links(&mut self, request: u64, name: String, held: Option<Result<Held, String>>) {
+        self.keeping_cursor(|page| {
+            let heard = page.heard.as_mut().and_then(|heard| heard.get_mut(&name));
+            if let Some(heard) = heard.filter(|heard| heard.out.map(Out::number) == Some(request)) {
+                heard.out = None;
+                if held.is_some() {
+                    heard.held = held;
+                }
             }
-        }
+        });
         self.still_asked();
     }
 
-    /// The machines of the grid of agent links, in the order its rows and its columns show them: this machine, as
-    /// `None`, then each member by its name, as the daemon lists them.
+    /// The machines under Agent links, in the order their boxes show: this machine, as `None`, then each member by its
+    /// name, as the daemon lists them.
     fn machines(&self) -> Vec<Option<String>> {
         let members = self.members.iter().flatten().map(|member| Some(member.name.clone()));
         std::iter::once(None).chain(members).collect()
@@ -836,8 +901,8 @@ impl MachinesPage {
                 _ => Err(Unshown::NotKnown("not yet told by the daemon".to_owned())),
             };
         };
-        let row = self.heard.as_ref().and_then(|heard| heard.get(name));
-        match row.map(|row| (&row.held, matches!(row.out, Some(Out::Read(_))))) {
+        let heard = self.heard.as_ref().and_then(|heard| heard.get(name));
+        match heard.map(|heard| (&heard.held, matches!(heard.out, Some(Out::Read(_))))) {
             Some((Some(Ok(Held::Known { links })), _)) => Ok(links.clone()),
             Some((Some(Ok(Held::NotKnown { why })), _)) => Err(Unshown::NotKnown(not_known(*why).to_owned())),
             Some((Some(Err(reason)), _)) => Err(Unshown::NotKnown(reason.clone())),
@@ -846,21 +911,34 @@ impl MachinesPage {
         }
     }
 
-    /// Whether the agent link from `from` to `to` shows as on, if it shows as a switch at all.
+    /// Whether the agent link from `from` to `to` shows as on, if it shows at all.
     fn cell(&self, from: &Option<String>, to: &Option<String>) -> Option<bool> {
         self.agent_links(from).ok()?.into_iter().find(|link| link.to == *to).map(|link| link.on)
     }
 
-    /// The machines whose column shows a switch in the row of `from`, in the order they show.
-    fn switches(&self, from: &Option<String>) -> Vec<Option<String>> {
-        self.machines().into_iter().filter(|to| self.cell(from, to).is_some()).collect()
+    /// The agent links that show as on, each by the machine whose agents start work and the one they may work on, in
+    /// the order of [`Self::machines`], by the first and then by the second.
+    fn arrows(&self) -> Vec<(Option<String>, Option<String>)> {
+        let machines = self.machines();
+        let mut arrows = Vec::new();
+        for from in &machines {
+            let Ok(links) = self.agent_links(from) else { continue };
+            let on = |to: &&Option<String>| links.iter().any(|link| link.to == **to && link.on);
+            arrows.extend(machines.iter().filter(on).map(|to| (from.clone(), to.clone())));
+        }
+        arrows
     }
 
-    /// The column the cursor is on in the row of `from`: the one it was last moved to, where the row shows a switch
-    /// there, or else the row's first switch, if it has any.
-    fn column_of(&self, from: &Option<String>) -> Option<Option<String>> {
-        let switches = self.switches(from);
-        switches.iter().find(|to| **to == self.column).or(switches.first()).cloned()
+    /// The machines an agent link from `from` can be made to, those it shows as off, in the order of
+    /// [`Self::machines`].
+    fn unlinked(&self, from: &Option<String>) -> Vec<Option<String>> {
+        self.machines().into_iter().filter(|to| self.cell(from, to) == Some(false)).collect()
+    }
+
+    /// The machine whose box the cursor is on while it is on the boxes: the one it was last moved to, while that is
+    /// listed, or else this machine.
+    fn boxed(&self) -> Option<String> {
+        self.at_box.clone().filter(|name| self.member(name).is_some())
     }
 
     /// The member the daemon knows as `name`, if it is listed.
@@ -877,10 +955,12 @@ impl MachinesPage {
     fn rows_in_order(&self) -> Vec<Row> {
         let Some(members) = &self.members else { return Vec::new() };
         let codes = self.unused().map(|code| Row::Code(code.id));
-        let grid = if members.is_empty() { Vec::new() } else { self.machines().into_iter().map(Row::Agents).collect() };
+        let arrows = self.arrows().into_iter().map(|(from, to)| Row::Arrow(from, to));
+        let links =
+            if members.is_empty() { Vec::new() } else { std::iter::once(Row::Machines).chain(arrows).collect() };
         let members = members.iter().map(|member| Row::Member(member.name.clone()));
         let devices = self.outside().filter_map(|device| device.addresses.first().copied().map(Row::Device));
-        [Row::Reachable].into_iter().chain(codes).chain(members).chain(grid).chain(devices).collect()
+        [Row::Reachable].into_iter().chain(codes).chain(members).chain(links).chain(devices).collect()
     }
 
     /// The tailnet's devices as the daemon last listed them, if it could, but those of a member: one the group dials
@@ -929,6 +1009,10 @@ impl MachinesPage {
             }
             None => {}
         }
+        if self.linking.is_some() {
+            let keys = [Hint::own("enter", "link"), Hint::own("←→", "to"), Hint::own("esc", "cancel")];
+            return keys.into_iter().chain([Hint::own("ctrl+c", "quit")]).collect();
+        }
         let mut keys = Vec::new();
         if let Some(on) = self.choosing {
             if !self.busy() && self.reachable.as_ref().is_some_and(|(by, _)| *by != on) {
@@ -952,11 +1036,14 @@ impl MachinesPage {
                     Some(Row::Reachable) => {}
                     Some(Row::Code(_)) => keys.push(Hint::own("enter", "revoke")),
                     Some(Row::Member(_)) => keys.push(Hint::own("enter", "open")),
-                    Some(Row::Agents(from)) => {
-                        let on = self.column_of(from).and_then(|to| self.cell(from, &to));
-                        if let Some(on) = on {
-                            keys.push(Hint::own("enter", if on { "turn off" } else { "turn on" }));
-                            keys.push(Hint::own("←→", "column"));
+                    Some(Row::Machines) => {
+                        keys.push(Hint::own("enter", "link from here"));
+                        keys.push(Hint::own("←→", "machine"));
+                    }
+                    Some(Row::Arrow(from, to)) => {
+                        keys.push(Hint::own("enter", "turn off"));
+                        if self.cell(to, from) == Some(false) {
+                            keys.push(Hint::own("b", "link back"));
                         }
                     }
                     Some(Row::Device(_)) => keys.push(Hint::own("enter", "add")),
@@ -1064,8 +1151,10 @@ impl MachinesPage {
         }
         self.rows.clear();
         let room = usize::from(height).saturating_sub(2 + asked.len() + noticed.len());
-        let at = lines.drawn.iter().position(|(chosen, _)| *chosen).unwrap_or(0);
-        let top = (at + 1).saturating_sub(room);
+        // Every line kept in view with the cursor shows, from the first, where they fit.
+        let kept: Vec<usize> = (0..lines.drawn.len()).filter(|at| lines.drawn[*at].0).collect();
+        let (first, last) = (kept.first().copied().unwrap_or(0), kept.last().copied().unwrap_or(0));
+        let top = (last + 1).saturating_sub(room).min(first);
         for (_, line) in lines.drawn.iter().skip(top).take(room) {
             self.rows.add(line);
         }
@@ -1102,7 +1191,7 @@ impl MachinesPage {
             lines.add(chosen, &[(label, None), (left, muted)], None);
         }
         lines.text("");
-        lines.text("In the group");
+        lines.text("Connected devices");
         let named: Vec<[String; 2]> =
             members.iter().map(|member| [one_line(app, &member.name), addresses_or(&member.addresses, "")]).collect();
         let widths = [0, 1].map(|column| named.iter().map(|cells| columns(app, &cells[column])).max().unwrap_or(0));
@@ -1119,9 +1208,9 @@ impl MachinesPage {
             lines.add(Some(chosen), &parts, None);
         }
         if members.is_empty() {
-            lines.said("None yet: enter on a device below adds it to the group, and p pairs with one by code.", 4);
+            lines.said("None yet: enter on a device below connects it, and p pairs with one by code.", 4);
         } else {
-            self.grid_lines(lines);
+            self.links_lines(lines);
         }
         let made = self.code.as_ref().and_then(|made| Some((made, self.unused().find(|code| code.id == made.id)?)));
         if let Some((code, listed)) = made {
@@ -1157,7 +1246,7 @@ impl MachinesPage {
         lines.text("");
         let again =
             (self.listing.is_some() && self.tailnet.is_some()).then(|| ("asking Tailscale again".to_owned(), muted));
-        let heading = [("On your tailnet, not in the group".to_owned(), None)].into_iter().chain(again);
+        let heading = [("On your tailnet, not connected".to_owned(), None)].into_iter().chain(again);
         lines.add(None, &heading.collect::<Vec<_>>(), None);
         match &self.tailnet {
             None => lines.said("Asking Tailscale for this machine's devices.", 4),
@@ -1179,72 +1268,130 @@ impl MachinesPage {
                     lines.add(row.as_ref().map(|row| self.cursor.as_ref() == Some(row)), &parts, None);
                 }
                 if devices.is_empty() {
-                    lines.said("None: every other device signed in to Tailscale as your user is in the group.", 4);
+                    lines.said("None: every other device signed in to Tailscale as your user is connected.", 4);
                 }
             }
         }
     }
 
-    /// Adds the grid of agent links to `lines`: a heading, a line naming the machine of each column, and a row for each
-    /// machine whose agents they are, its switches, or what it says in their place, and a line saying what a row not
-    /// known means, where one is.
-    fn grid_lines(&self, lines: &mut Lines) {
+    /// Adds the agent links to `lines`, drawn as T3 Code draws its peer links: under a heading, a box for each machine
+    /// in a row, saying how many links it has out, and under the boxes an arrow for each link that is on, and one for
+    /// the link being made, if one is, from the lifeline of the machine whose agents start work to that of the machine
+    /// they may work on; then a line for each machine whose links are not known, saying why, or where every machine's
+    /// are known, none is on, and none is being made, one saying so.
+    fn links_lines(&self, lines: &mut Lines) {
         let (app, muted) = (lines.app, Some(self.theme.muted));
         lines.text("");
-        let again =
-            self.heard.iter().flatten().any(|(_, row)| matches!(row.out, Some(Out::Read(_))) && row.held.is_some());
+        let again = self
+            .heard
+            .iter()
+            .flatten()
+            .any(|(_, heard)| matches!(heard.out, Some(Out::Read(_))) && heard.held.is_some());
         let again = again.then(|| ("asking again".to_owned(), muted));
-        let note = "agents of each machine at the left may start work on each one marked Yes".to_owned();
+        let note = "an arrow lets a machine's agents start work where it points".to_owned();
         let heading = [("Agent links".to_owned(), None), (note, muted)].into_iter().chain(again);
         lines.add(None, &heading.collect::<Vec<_>>(), None);
         let machines = self.machines();
-        // Each name as wide as the most that lets every column fit, and no wider than GRID_NAME.
-        let room = lines.inside.saturating_sub(4 + 3 * machines.len());
-        let widest = (room / (machines.len() + 1)).clamp(3, GRID_NAME);
-        let names: Vec<String> =
-            machines.iter().map(|machine| cut_end(app, &one_line(app, named(machine)), widest)).collect();
-        let label = names.iter().map(|name| columns(app, name)).max().unwrap_or(0);
-        let widths: Vec<usize> = names.iter().map(|name| columns(app, name).max(3)).collect();
-        let header = std::iter::once(pad(app, "", label))
-            .chain(names.iter().zip(&widths).map(|(name, width)| pad(app, name, *width)));
-        lines.add(Some(false), &header.map(|name| (name, muted)).collect::<Vec<_>>(), None);
-        let mut not_known = false;
-        for (from, name) in machines.iter().zip(&names) {
-            let row = Row::Agents(from.clone());
-            let chosen = self.cursor.as_ref() == Some(&row);
-            let mut parts = vec![(pad(app, name, label), None)];
-            let mut marked = None;
-            match self.agent_links(from) {
-                Ok(links) => {
-                    let column = chosen.then(|| self.column_of(from)).flatten();
-                    for (to, width) in machines.iter().zip(&widths) {
-                        let on = links.iter().find(|link| link.to == *to).map(|link| link.on);
-                        let cell = match on {
-                            _ if to == from => ("", None),
-                            Some(true) => ("Yes", None),
-                            Some(false) => ("No", None),
-                            None => ("-", muted),
-                        };
-                        if on.is_some() && column.as_ref() == Some(to) {
-                            marked = Some(parts.len());
-                        }
-                        parts.push((pad(app, cell.0, *width), cell.1));
-                    }
-                }
-                Err(Unshown::Asking) => parts.push(("asking".to_owned(), muted)),
-                Err(Unshown::NotKnown(why)) => {
-                    not_known = true;
-                    parts.push((format!("not known: {why}"), muted));
+        let held: Vec<_> = machines.iter().map(|machine| self.agent_links(machine)).collect();
+        let names: Vec<String> = machines.iter().map(|machine| one_line(app, named(machine))).collect();
+        // Every box is as wide as the longest name, up to BOX_NAME, and the longest state, and narrower where the
+        // boxes would not fit beside the cursor's mark.
+        let fits = lines.inside.saturating_sub(4 + BOX_GAP * (machines.len() - 1)) / machines.len();
+        let longest = names.iter().map(|name| columns(app, name).min(BOX_NAME));
+        let longest = longest.chain(held.iter().map(|held| columns(app, &links_out(held, false)))).max().unwrap_or(0);
+        let inside = longest.min(fits.saturating_sub(columns(app, "│  │"))).max(1);
+        let states: Vec<Part> = held
+            .iter()
+            .map(|held| {
+                let state = Some(links_out(held, false)).filter(|state| columns(app, state) <= inside);
+                (state.unwrap_or_else(|| links_out(held, true)), held.is_err().then_some(self.theme.muted))
+            })
+            .collect();
+        let rule = |glyph: &str, width: usize| glyph.repeat(width / columns(app, glyph).max(1));
+        let left = inside.div_ceil(2);
+        let right = inside + 1 - left;
+        let top = format!("╭{}╮", rule("─", inside + 2));
+        let bottom = format!("╰{}┬{}╯", rule("─", left), rule("─", right));
+        let placed = |machine: usize| machine * (columns(app, &top) + BOX_GAP);
+        let lifeline = columns(app, &format!("╰{}", rule("─", left)));
+        let lifelines: Vec<usize> = (0..machines.len()).map(|machine| placed(machine) + lifeline).collect();
+        let on_boxes = self.cursor == Some(Row::Machines);
+        let boxed = on_boxes.then(|| self.boxed());
+        let filled = |text: &str| pad(app, &cut_end(app, text, inside), inside);
+        for line in 0..4 {
+            let mut drawing = Drawing::new(app);
+            for (at, machine) in machines.iter().enumerate() {
+                let from = drawing.at(placed(at));
+                match line {
+                    0 => drawing.put(top.clone(), None),
+                    1 => drawing.put(format!("│ {} │", filled(&names[at])), None),
+                    2 => drawing
+                        .put("│ ".to_owned(), None)
+                        .put(filled(&states[at].0), states[at].1)
+                        .put(" │".to_owned(), None),
+                    _ => drawing.put(bottom.clone(), None),
+                };
+                if boxed.as_ref() == Some(machine) {
+                    drawing.mark(from);
                 }
             }
-            lines.marked(Some(chosen), &parts, marked);
+            let cursor = match (on_boxes, line) {
+                (false, _) => Cursor::Off,
+                (true, 1) => Cursor::On,
+                (true, _) => Cursor::Beside,
+            };
+            lines.drawn(cursor, drawing);
         }
-        if not_known {
-            lines.said(
-                "A row not known is a machine this one could not ask just now, so no switch of it shows or can be \
-                 turned from here: r asks again.",
-                4,
-            );
+        let arrow = |from: &Option<String>, to: &Option<String>, shaft: &str, marked: bool| {
+            let lifeline_of = |machine| machines.iter().position(|each| each == machine).map(|at| lifelines[at]);
+            let (tail, head) = (lifeline_of(from)?, lifeline_of(to)?);
+            let (start, end) = (tail.min(head), tail.max(head));
+            let shaft = rule(shaft, (end - start).saturating_sub(1));
+            let mut drawing = Drawing::new(app);
+            for lifeline in lifelines.iter().filter(|lifeline| **lifeline < start) {
+                drawing.at(*lifeline);
+                drawing.put("┆".to_owned(), muted);
+            }
+            let from = drawing.at(start);
+            drawing.put(if head > tail { format!("●{shaft}►") } else { format!("◄{shaft}●") }, None);
+            if marked {
+                drawing.mark(from);
+            }
+            for lifeline in lifelines.iter().filter(|lifeline| **lifeline > end) {
+                drawing.at(*lifeline);
+                drawing.put("┆".to_owned(), muted);
+            }
+            Some(drawing)
+        };
+        let arrows = self.arrows();
+        for (from, to) in &arrows {
+            let chosen = self.cursor.as_ref() == Some(&Row::Arrow(from.clone(), to.clone()));
+            if let Some(drawing) = arrow(from, to, "─", chosen) {
+                lines.drawn(if chosen { Cursor::On } else { Cursor::Off }, drawing);
+            }
+        }
+        if let Some((from, to)) = &self.linking
+            && let Some(drawing) = arrow(from, to, "╌", true)
+        {
+            lines.drawn(Cursor::Following, drawing);
+        }
+        let not_known: Vec<String> = machines
+            .iter()
+            .zip(&held)
+            .filter_map(|(machine, held)| match held {
+                Err(Unshown::NotKnown(why)) => {
+                    let why = why.trim_end_matches('.');
+                    Some(format!("{}'s links are not known: {why}.", one_line(app, named(machine))))
+                }
+                _ => None,
+            })
+            .collect();
+        for (at, said) in not_known.iter().enumerate() {
+            let again = if at + 1 == not_known.len() { " r asks again." } else { "" };
+            lines.said(&format!("{said}{again}"), 4);
+        }
+        if arrows.is_empty() && self.linking.is_none() && held.iter().all(Result::is_ok) {
+            lines.said("No links yet: enter on a machine starts one from it.", 4);
         }
     }
 
@@ -1353,7 +1500,7 @@ impl MachinesPage {
     }
 }
 
-/// The lines the page draws, each with whether the cursor is on it, each cut to `inside` columns.
+/// The lines the page draws, each with whether it is kept in view with the cursor, each cut to `inside` columns.
 struct Lines<'a> {
     app: &'a App,
     theme: Theme,
@@ -1364,28 +1511,44 @@ struct Lines<'a> {
 /// A part of a line: its text, and its color, or else the text's.
 type Part = (String, Option<Color>);
 
+/// How a line of a row the cursor can be on stands to the cursor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cursor {
+    /// The cursor is not on its row.
+    Off,
+    /// The line of the cursor's row that bears its mark.
+    On,
+    /// Another line of the cursor's row.
+    Beside,
+    /// A line of what is being done from the cursor's row, kept in view with it, unmarked.
+    Following,
+}
+
 impl Lines<'_> {
     /// Adds a line of `parts`, a gap between each, with `right` at its right end, for which the parts give way from
     /// their end, marked as the cursor's or not where `chosen` is given.
     fn add(&mut self, chosen: Option<bool>, parts: &[Part], right: Option<Part>) {
-        self.line(chosen, parts, right, None);
+        let cursor = chosen.map(|chosen| if chosen { Cursor::On } else { Cursor::Off });
+        self.line(cursor, parts, right, 0..0, "   ");
     }
 
-    /// Adds a line of `parts` as [`Self::add`] does, with no right end, the part at `marked`, if any, shown as the one
-    /// the cursor is on within the line.
-    fn marked(&mut self, chosen: Option<bool>, parts: &[Part], marked: Option<usize>) {
-        self.line(chosen, parts, None, marked);
+    /// Adds a line of `drawing`, its parts abutting, standing to the cursor as `cursor` says.
+    fn drawn(&mut self, cursor: Cursor, drawing: Drawing) {
+        self.line(Some(cursor), &drawing.parts, None, drawing.marked, "");
     }
 
-    fn line(&mut self, chosen: Option<bool>, parts: &[Part], right: Option<Part>, marked: Option<usize>) {
+    /// Adds a line of `parts`, `gap` between each, with `right` at its right end, standing to the cursor as `cursor`
+    /// says where it is given, the parts in `marked` shown as what the cursor is on within the line.
+    fn line(&mut self, cursor: Option<Cursor>, parts: &[Part], right: Option<Part>, marked: Range<usize>, gap: &str) {
         let app = self.app;
         let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         let mut room = self.inside;
-        if let Some(chosen) = chosen {
-            if chosen {
+        if let Some(cursor) = cursor {
+            if matches!(cursor, Cursor::On | Cursor::Beside) {
                 view.bg(self.theme.surface);
             }
-            view.add(&Text::new(app, if chosen { "  › " } else { "    " }).shrink(0.0).wrap(WrapMode::None));
+            let mark = if cursor == Cursor::On { "  › " } else { "    " };
+            view.add(&Text::new(app, mark).shrink(0.0).wrap(WrapMode::None));
             room = room.saturating_sub(4);
         }
         let kept = right.as_ref().map_or(0, |(right, _)| columns(app, right) + 3);
@@ -1395,23 +1558,23 @@ impl Lines<'_> {
             color.map_or(text.clone(), |color| text.fg(color))
         };
         for (at, (part, color)) in parts.iter().enumerate() {
-            if at > 0 {
-                let gap = cut_end(app, "   ", room);
+            if at > 0 && !gap.is_empty() {
+                let gap = cut_end(app, gap, room);
                 room = room.saturating_sub(columns(app, &gap));
                 view.add(&shown(gap, None));
             }
             let part = cut_end(app, part, room);
             room = room.saturating_sub(columns(app, &part));
             let text = shown(part, *color);
-            if marked == Some(at) {
-                text.fg(self.theme.highlight_fg).bg(self.theme.highlight_bg).bold();
+            if marked.contains(&at) {
+                text.fg(self.theme.highlight_fg).bg(self.theme.highlight_bg);
             }
             view.add(&text);
         }
         if let Some((right, color)) = right {
             view.add(&shown(format!("{}{right}", " ".repeat(room + kept - columns(app, &right))), color));
         }
-        self.drawn.push((chosen == Some(true), view));
+        self.drawn.push((matches!(cursor, Some(Cursor::On | Cursor::Beside | Cursor::Following)), view));
     }
 
     /// Adds a line of `text`.
@@ -1429,6 +1592,43 @@ impl Lines<'_> {
         for piece in wrapped(self.app, said, self.inside.saturating_sub(indent)) {
             self.add(None, &[(format!("{}{piece}", " ".repeat(indent)), Some(color))], None);
         }
+    }
+}
+
+/// A line of a drawing as it is made: its parts, abutting, each put at a column, with the spaces between them.
+struct Drawing<'a> {
+    app: &'a App,
+    parts: Vec<Part>,
+    /// The column the line so far ends at.
+    end: usize,
+    /// The parts shown as what the cursor is on.
+    marked: Range<usize>,
+}
+
+impl<'a> Drawing<'a> {
+    fn new(app: &'a App) -> Self {
+        Self { app, parts: Vec::new(), end: 0, marked: 0..0 }
+    }
+
+    /// Takes the line on to `column` with spaces, where it ends short of it, and gives the number of the next part.
+    fn at(&mut self, column: usize) -> usize {
+        if column > self.end {
+            self.parts.push((" ".repeat(column - self.end), None));
+            self.end = column;
+        }
+        self.parts.len()
+    }
+
+    /// Adds `text` in `color` where the line ends.
+    fn put(&mut self, text: String, color: Option<Color>) -> &mut Self {
+        self.end += columns(self.app, &text);
+        self.parts.push((text, color));
+        self
+    }
+
+    /// Shows the parts from the one numbered `from` to the last as what the cursor is on.
+    fn mark(&mut self, from: usize) {
+        self.marked = from..self.parts.len();
     }
 }
 
@@ -1482,9 +1682,33 @@ fn lets_in(by: ReachableBy) -> &'static str {
     }
 }
 
-/// What a row of the grid of agent links calls `machine`: a member by its name, or this machine.
+/// What a box under Agent links says of its machine's links, `held`: how many are on, or why that is not known, in
+/// fewer words where `shortly`, for a narrow terminal.
+fn links_out(held: &Result<Vec<AgentLink>, Unshown>, shortly: bool) -> String {
+    let on = |links: &[AgentLink]| links.iter().filter(|link| link.on).count();
+    match (held, shortly) {
+        (Ok(links), false) if on(links) == 0 => "no links out".to_owned(),
+        (Ok(links), false) if on(links) == 1 => "1 link out".to_owned(),
+        (Ok(links), false) => format!("{} links out", on(links)),
+        (Ok(links), true) if on(links) == 0 => "none out".to_owned(),
+        (Ok(links), true) => format!("{} out", on(links)),
+        (Err(Unshown::Asking), _) => "asking".to_owned(),
+        (Err(Unshown::NotKnown(_)), false) => "not known".to_owned(),
+        (Err(Unshown::NotKnown(_)), true) => "unknown".to_owned(),
+    }
+}
+
+/// What the page calls `machine`: a member by its name, or this machine.
 fn named(machine: &Option<String>) -> &str {
     machine.as_deref().unwrap_or(THIS_MACHINE)
+}
+
+/// The one of `among` beside `from`, on its left where `left` and else on its right, or `from` itself at that end, if
+/// `from` is among them.
+fn beside<T: Clone + PartialEq>(among: &[T], from: &T, left: bool) -> Option<T> {
+    let at = among.iter().position(|each| each == from)?;
+    let to = if left { at.saturating_sub(1) } else { (at + 1).min(among.len() - 1) };
+    among.get(to).cloned()
 }
 
 /// Whether `switch` of `member` is on, as the daemon told it.
@@ -1521,12 +1745,45 @@ mod tests {
         frame.lines().find(|line| line.contains(text)).unwrap_or_else(|| panic!("no {text:?} in\n{frame}"))
     }
 
-    /// The words after `name` in its row of the grid of agent links in `frame`.
-    fn grid_row(frame: &str, name: &str) -> String {
-        let grid = frame.split("Agent links").nth(1).unwrap_or_else(|| panic!("no grid in\n{frame}"));
-        // Past the heading's own line and the one naming each column.
-        let shown = grid.lines().skip(2).find(|shown| shown.trim_start_matches([' ', '›']).starts_with(name)).unwrap();
-        shown.split_once(name).unwrap().1.split_whitespace().collect::<Vec<_>>().join(" ")
+    /// Pairs of names, or of a name and what is said of it.
+    type Pairs = Vec<(String, String)>;
+
+    /// The agent links drawn in `frame`: what the box of each machine says, by its name, and each arrow drawn, from
+    /// the machine at its tail to the one at its head, each machine known by which box's lifeline it ends on.
+    fn drawn(frame: &str) -> (Pairs, Pairs) {
+        let lines: Vec<Vec<char>> = frame.lines().map(|line| line.chars().collect()).collect();
+        let heading = lines.iter().position(|line| line.iter().collect::<String>().contains("Agent links")).unwrap();
+        let top = heading + 1;
+        let starts: Vec<usize> = (0..lines[top].len()).filter(|at| lines[top][*at] == '╭').collect();
+        let ends: Vec<usize> = (0..lines[top].len()).filter(|at| lines[top][*at] == '╮').collect();
+        let inside = |line: usize, at: usize| -> String {
+            lines[line][starts[at] + 1..ends[at]].iter().collect::<String>().trim().to_owned()
+        };
+        let boxes = (0..starts.len()).map(|at| (inside(top + 1, at), inside(top + 2, at))).collect();
+        let lifelines: Vec<usize> = starts
+            .iter()
+            .zip(&ends)
+            .map(|(start, end)| (*start..*end).find(|at| lines[top + 3][*at] == '┬').unwrap())
+            .collect();
+        let named = |column: usize| inside(top + 1, lifelines.iter().position(|at| *at == column).unwrap());
+        let mut arrows = Vec::new();
+        for line in lines[top + 4..].iter().take_while(|line| line.contains(&'●')) {
+            let at = |glyphs: &[char]| line.iter().position(|glyph| glyphs.contains(glyph)).unwrap();
+            if !line.contains(&'╌') {
+                arrows.push((named(at(&['●'])), named(at(&['►', '◄']))));
+            }
+        }
+        (boxes, arrows)
+    }
+
+    /// The arrows drawn in `frame`, each from the machine at its tail to the one at its head.
+    fn arrows(frame: &str) -> Pairs {
+        drawn(frame).1
+    }
+
+    /// Each arrow named, from the machine named first to the one named second.
+    fn pairs(named: &[(&str, &str)]) -> Pairs {
+        named.iter().map(|(from, to)| ((*from).to_owned(), (*to).to_owned())).collect()
     }
 
     /// A member named `name`, dialed at an address, switched on, with its agent link off.
@@ -1579,11 +1836,12 @@ mod tests {
         }
     }
 
-    /// Each switch the page shows is as its machine holds it, and changes as that machine's word does, with no key
-    /// pressed: a member's view and this machine's row of agent links as this machine's daemon tells them, and another
-    /// member's row of agent links as that member answered, while a row whose member did not answer shows no switch.
+    /// Each switch and agent link the page shows is as its machine holds it, and changes as that machine's word does,
+    /// with no key pressed: a member's view and this machine's agent links as this machine's daemon tells them, and
+    /// another member's agent links as that member answered, while a member that did not answer has none drawn and is
+    /// said not to be known.
     #[test]
-    fn each_switch_shows_as_its_machine_holds_it_and_a_row_not_heard_from_shows_none() {
+    fn each_link_shows_as_its_machine_holds_it_and_a_machine_not_heard_from_shows_none() {
         let (app, _) = starting(100, 40, Start::Projects { agent: None });
         let mut asked = Asked::new();
         app.press("c");
@@ -1618,20 +1876,17 @@ mod tests {
         };
         assert_eq!(switched_on(&opened).as_deref(), Some("No"), "{opened}");
         assert_eq!(switched_on(&changed).as_deref(), Some("Yes"), "{changed}");
-        assert_eq!(
-            (grid_row(&before, "This machine"), grid_row(&after, "This machine")),
-            ("No No".to_owned(), "No Yes".to_owned()),
-            "{after}"
-        );
-        assert_eq!(grid_row(&after, "framework"), "Yes No", "{after}");
-        assert_eq!(grid_row(&after, "mac-mini"), "not known: switched off here", "{after}");
+        assert_eq!(arrows(&before), pairs(&[("framework", "This machine")]), "{before}");
+        assert_eq!(arrows(&after), pairs(&[("This machine", "mac-mini"), ("framework", "This machine")]), "{after}");
+        let (boxes, _) = drawn(&after);
+        assert_eq!(boxes[2], ("mac-mini".to_owned(), "not known".to_owned()), "{after}");
     }
 
-    /// A member's row shows what turning one of its links confirmed, whichever answer comes first, rather than the link
-    /// as it stood before beside the word that it was turned: a read asked before the turn and answered after it is let
-    /// go, and r pressed while the turn is out asks nothing more of the row.
+    /// A member's agent links show what turning one of them confirmed, whichever answer comes first, rather than the
+    /// link as it stood before beside the word that it was turned: a read asked before the turn and answered after it
+    /// is let go, and r pressed while the turn is out asks nothing more of the member.
     #[test]
-    fn a_row_shows_what_turning_its_link_confirmed_whichever_answer_comes_first() {
+    fn a_link_shows_what_turning_it_confirmed_whichever_answer_comes_first() {
         let (app, _) = starting(100, 40, Start::Projects { agent: None });
         let mut asked = Asked::new();
         app.press("c");
@@ -1640,10 +1895,12 @@ mod tests {
         asked.answer(&app, &read("studio"), links_of("studio", &[(None, false)]));
         settled(&app);
         app.press("r");
-        // To studio's row of agent links, its one switch that to this machine.
-        for _ in 0..3 {
+        // To studio's box, and its link to this machine, the one it does not have.
+        for _ in 0..2 {
             app.press("down");
         }
+        app.press("right");
+        app.press("enter");
         app.press("enter");
         let turned = MachinesRequest::SetAgentLink { from: Some("studio".to_owned()), to: None, on: true };
         asked.answer(&app, &turned, links_of("studio", &[(None, true)]));
@@ -1651,8 +1908,9 @@ mod tests {
         asked.answer(&app, &read("studio"), links_of("studio", &[(None, false)]));
         let frame = settled(&app);
 
-        // And the other way about: r pressed while a turn is out, the turn answered, then any read answered with the
-        // link as it stood before the turn.
+        // And the other way about, from the arrow: r pressed while a turn is out, the turn answered, then any read
+        // answered with the link as it stood before the turn.
+        app.press("down");
         app.press("enter");
         app.press("ctrl+y");
         app.press("r");
@@ -1662,9 +1920,9 @@ mod tests {
         asked.answer(&app, &read("studio"), links_of("studio", &[(None, true)]));
         let again = settled(&app);
 
-        assert_eq!(grid_row(&frame, "studio"), "Yes", "{frame}");
+        assert_eq!(arrows(&frame), pairs(&[("studio", "This machine")]), "{frame}");
         assert!(frame.contains("Agents on studio may work on this machine now."), "{frame}");
-        assert_eq!(grid_row(&again, "studio"), "No", "{again}");
+        assert_eq!(arrows(&again), pairs(&[]), "{again}");
         assert!(again.contains("Agents on studio may no longer start work on this machine"), "{again}");
     }
 
