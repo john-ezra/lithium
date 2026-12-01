@@ -879,7 +879,11 @@ impl Conversation {
                 let choices = choices_shown(app, room, question, mark, &choosing.picked, &self.typed, theme);
                 for (at, choice) in choices.into_iter().enumerate() {
                     let choice = Text::new(app, choice).wrap(WrapMode::None);
-                    panel.rows.row(&choice, at);
+                    // Until the choices act they take no click, so that a press made before then is no click on
+                    // the choice drawn in its place once they do.
+                    if asking.armed {
+                        panel.rows.row(&choice, at);
+                    }
                     panel.choices.add(&choice);
                 }
                 (question_line(question, at, count), &[][..], QUESTION_HINTS)

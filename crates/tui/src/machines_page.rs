@@ -708,8 +708,11 @@ impl MachinesPage {
         let mark = self.window.pointed(row).filter(|_| self.asking.is_none())?;
         if let Some((from, _)) = self.linking.clone() {
             let Mark::Box(to) = mark else { return None };
-            self.linking = self.unlinked(&from).contains(&to).then_some((from, to));
-            return self.linking.as_ref().map(|_| Pointed::enter());
+            if !self.unlinked(&from).contains(&to) {
+                return None;
+            }
+            self.linking = Some((from, to));
+            return Some(Pointed::enter());
         }
         match mark {
             Mark::Row(row) => self.cursor = Some(row),

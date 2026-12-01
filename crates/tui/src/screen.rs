@@ -7530,20 +7530,27 @@ mod tests {
         assert!(keys.contains("Search keys"), "{keys}");
     }
 
-    /// The button let go is told to the widget it went down on, wherever the pointer is by then, so a press on a
-    /// choice dragged off it would reply to the question, which the agent then acts on, were that taken for a click.
+    /// A reply is acted on by the agent and cannot be taken back, so only a click on a choice replies: a press let
+    /// go off the choice does not, though the button let go is told to the widget it went down on wherever the
+    /// pointer is by then; and neither does a press made before the choices act, let go once they do.
     #[test]
-    fn a_press_on_a_choice_let_go_off_it_replies_nothing() {
-        let (app, sent) = questioned(80, 30, vec![library()]);
+    fn a_choice_replies_only_to_a_click_made_once_it_acts_and_let_go_on_it() {
+        let (app, sent) = questioned_unarmed(80, 30, vec![library()]);
         sent.borrow_mut().clear();
         let frame = settled(&app);
         let row = frame.lines().position(|line| line.contains("Luxon")).unwrap() as u16;
 
         app.mouse(MouseEventKind::Down(MouseButton::Left), 70, row);
+        app.advance(ARM_AFTER);
+        settled(&app);
+        app.mouse(MouseEventKind::Up(MouseButton::Left), 70, row);
+        let early = unnamed(&sent.borrow());
+        app.mouse(MouseEventKind::Down(MouseButton::Left), 70, row);
         app.mouse(MouseEventKind::Up(MouseButton::Left), 70, row - 8);
         let dragged = unnamed(&sent.borrow());
         app.click(70, row);
 
+        assert_eq!(early, Vec::new(), "a press made before the choices act replied");
         assert_eq!(dragged, Vec::new(), "a press let go elsewhere replied");
         let reply = Reply::Chose(vec![1]);
         assert_eq!(
