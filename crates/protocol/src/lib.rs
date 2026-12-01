@@ -207,7 +207,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 64;
+pub const PROTOCOL_VERSION: u32 = 65;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1207,11 +1207,20 @@ pub enum ThreadEvent {
     TaskStarted {
         task: Box<Task>,
     },
-    /// The child of the task numbered `task` has settled, as [`Task::ended`] says, with what it came to.
+    /// The child of the task numbered `task` has settled, as [`Task::ended`] says, with what it came to, at `at`, as
+    /// [`TaskEnd::at`] says.
     TaskEnded {
         task: u32,
         status: TaskStatus,
         result: Attachment,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+    },
+    /// The subagent the agent's provider runs as the task numbered `task`, which has yet to end, runs on `selection`,
+    /// as the provider reports the model it replies with, as T3 Code refines a subagent's model.
+    TaskSelected {
+        task: u32,
+        selection: Selection,
     },
     /// The subagent the agent's provider runs as the task numbered `task` says what it is doing now, as
     /// [`Task::progress`], which the daemon does not keep.
@@ -1391,12 +1400,26 @@ pub struct Task {
     /// What the provider last said its subagent is doing, while it runs, in a line for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<String>,
+    /// When it started, in milliseconds since the Unix epoch, by the daemon's clock; none for a task kept before
+    /// tasks held their times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
 }
 
 impl Task {
     /// Whether the agent's provider runs it by itself, as [`Self::native`] says.
     pub fn is_native(&self) -> bool {
         self.native.is_some()
+    }
+
+    /// How long it has run, in milliseconds, at `now`, in milliseconds since the Unix epoch: while it runs, up to
+    /// `now`, and once it has ended, up to its end; or none where its times are not known, as T3 Code counts it.
+    pub fn ran_for(&self, now: u64) -> Option<u64> {
+        let end = match &self.ended {
+            None => now,
+            Some(ended) => ended.at?,
+        };
+        Some(end.saturating_sub(self.started?))
     }
 }
 
@@ -1406,6 +1429,10 @@ pub struct TaskEnd {
     pub status: TaskStatus,
     /// What it came to, as text for the agent: the child's last reply, or why it failed.
     pub result: Attachment,
+    /// When it ended, in milliseconds since the Unix epoch, by the daemon's clock; none for a task that ended before
+    /// tasks held their times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2371,10 +2398,15 @@ impl Thread {
                 self.selection = Some(selection.clone());
             }
             ThreadEvent::TaskStarted { task } => self.tasks.push(Task::clone(task)),
-            ThreadEvent::TaskEnded { task, status, result } => {
+            ThreadEvent::TaskEnded { task, status, result, at } => {
                 if let Some(task) = self.task_mut(*task) {
-                    task.ended = Some(TaskEnd { status: *status, result: result.clone() });
+                    task.ended = Some(TaskEnd { status: *status, result: result.clone(), at: *at });
                     task.progress = None;
+                }
+            }
+            ThreadEvent::TaskSelected { task, selection } => {
+                if let Some(task) = self.task_mut(*task) {
+                    task.selection = Some(selection.clone());
                 }
             }
             ThreadEvent::TaskProgressed { task, progress } => {

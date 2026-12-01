@@ -1357,6 +1357,23 @@ impl Daemon {
         crate::delegation::model(self.held_models(agent), id)
     }
 
+    /// The model the agent named `agent` lists that its provider's program says it runs on as `id`: the one listed
+    /// under that id, or else the one whose name the provider says stands for it, as Claude's `haiku` stands for a
+    /// dated id, but for the one a thread runs on where none is chosen, which names no model of its own; or else one
+    /// known by its id alone.
+    pub(crate) fn reported_model(&self, agent: &str, id: String) -> Model {
+        let models = self.models.lock().expect("the models are consistent");
+        let Some(ModelList::Listed { models, resolved, default, .. }) = models.get(agent) else {
+            return crate::delegation::model(None, id);
+        };
+        let named = |model: &&Model| {
+            let stands_for = || resolved.get(&model.id).is_some_and(|ids| ids.contains(&id));
+            Some(&model.id) != default.as_ref() && stands_for()
+        };
+        let found = models.iter().find(|model| model.id == id).or_else(|| models.iter().find(named));
+        found.cloned().unwrap_or_else(|| crate::delegation::model(None, id))
+    }
+
     /// The daemon's state.
     pub(crate) fn store(&self) -> &Store {
         &self.store

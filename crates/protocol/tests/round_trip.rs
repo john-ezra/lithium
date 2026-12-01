@@ -96,8 +96,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         delivered: None,
         native: None,
         progress: None,
+        started: None,
     };
-    let ended = Some(TaskEnd { status: TaskStatus::Interrupted, result: attachments[0].clone() });
+    let ended = Some(TaskEnd { status: TaskStatus::Interrupted, result: attachments[0].clone(), at: None });
     let link = PullRequestLink {
         host: "github.com".to_owned(),
         repository: "owner/name".to_owned(),
@@ -207,6 +208,11 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             task.clone(),
             Task { ended: ended.clone(), delivered: Some(Delivery::Wake(ItemId(6))), ..task.clone() },
             Task { native: Some(text.clone()), progress: Some(text.clone()), ..task.clone() },
+            Task {
+                started: Some(1_700_000_000_000),
+                ended: Some(TaskEnd { at: Some(1_700_000_004_000), ..ended.clone().unwrap() }),
+                ..task.clone()
+            },
         ],
         delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone(), native: true }),
         turns: vec![ItemId(0), ItemId(7)],
@@ -599,7 +605,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Selected { selection: selections[0].clone() },
         ThreadEvent::ContextChanged { context: Context { used: 999, size: None } },
         ThreadEvent::TaskStarted { task: Box::new(task.clone()) },
-        ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone() },
+        ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone(), at: None },
+        ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone(), at: Some(9) },
+        ThreadEvent::TaskSelected { task: 1, selection: selections[0].clone() },
         ThreadEvent::TaskProgressed { task: 1, progress: text.clone() },
         ThreadEvent::TaskDelivered { task: 1 },
         ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: vec![1, 2], news: None, held: false },

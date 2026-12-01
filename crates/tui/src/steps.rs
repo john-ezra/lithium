@@ -89,10 +89,10 @@ fn folds(thread: &Thread) -> Vec<Fold> {
 
 /// The folds of the ended turn that `opener` opened, whose items after it are `turn`, if it is the `latest` turn, the
 /// tasks delegated after each item being `cards`. All of the agent's work but its last reply folds, bar what T3 Code
-/// keeps in sight: the latest compaction, the card of a task still running, a question answered, and anything that
-/// still asks; and after the last reply, anything but work done without failing. A message the user sends into the
-/// turn once it has done something parts it, the work after the message folding under a line of its own, which shows
-/// only where it hides something; and no line shows where the turn hides nothing but compaction.
+/// keeps in sight: the latest compaction, the cards after an item while any of them runs, a question answered, and
+/// anything that still asks; and after the last reply, anything but work done without failing. A message the user
+/// sends into the turn once it has done something parts it, the work after the message folding under a line of its
+/// own, which shows only where it hides something; and no line shows where the turn hides nothing but compaction.
 fn turn_folds(opener: ItemId, turn: &[Item], latest: bool, cards: &HashMap<ItemId, Vec<&Task>>) -> Vec<Fold> {
     let has = |kind| turn.iter().any(|item: &Item| item.kind == kind);
     let stopped = has(ItemKind::Interruption);
@@ -110,10 +110,20 @@ fn turn_folds(opener: ItemId, turn: &[Item], latest: bool, cards: &HashMap<ItemI
         _ => before_reply(at) || item.state == ItemState::Complete,
     };
     let begun = |under, part| (Fold { under, part, hides: Vec::new(), cards: Vec::new() }, false);
+    // The cards after an item show as one group, which folds once all of them have ended, as T3 Code keeps a run's
+    // subagents that come one after another in sight while any of them runs.
+    let fold_group = |after: ItemId, (fold, hides_work): &mut (Fold, bool)| {
+        let group = cards.get(&after).map_or(&[][..], Vec::as_slice);
+        if !group.is_empty() && group.iter().all(|task| task.ended.is_some()) {
+            fold.cards.extend(group.iter().map(|task| task.id));
+            *hides_work = true;
+        }
+    };
     // Each part, and whether it hides anything that shows but compaction.
     let mut parts = vec![begun(opener, if stopped { Part::Stopped } else { Part::Worked })];
+    fold_group(opener, &mut parts[0]);
     // Whether the last part holds any work yet, before which a message sent into the turn does not part it.
-    let mut worked = false;
+    let mut worked = cards.contains_key(&opener);
     for (at, item) in turn.iter().enumerate() {
         if item.kind == ItemKind::UserMessage {
             match parts.as_mut_slice() {
@@ -123,16 +133,13 @@ fn turn_folds(opener: ItemId, turn: &[Item], latest: bool, cards: &HashMap<ItemI
                 _ => {}
             }
         }
-        let Some((fold, hides_work)) = parts.last_mut() else { continue };
+        let Some(part) = parts.last_mut() else { continue };
         if hidden(at, item) {
-            fold.hides.push(item.id);
-            *hides_work |= item.kind != ItemKind::Compaction && shows(item);
+            part.0.hides.push(item.id);
+            part.1 |= item.kind != ItemKind::Compaction && shows(item);
         }
-        for task in cards.get(&item.id).into_iter().flatten() {
-            if task.ended.is_some() && before_reply(at) {
-                fold.cards.push(task.id);
-                *hides_work = true;
-            }
+        if before_reply(at) {
+            fold_group(item.id, part);
         }
         worked = (worked && item.kind != ItemKind::UserMessage) || is_work(item) || cards.contains_key(&item.id);
     }

@@ -5,6 +5,7 @@
 //! event come draws; only what the user opened is its own. It knows nothing of other threads, and says what the
 //! user's keys asked of the daemon rather than send it.
 
+use crate::agents::elapsed;
 use crate::click::{Clicked, Clicks};
 use crate::find::{self, Look};
 use crate::fit::{
@@ -97,8 +98,14 @@ pub struct Conversation {
     folded_cards: HashMap<u32, ItemId>,
     /// The folds opened, by the message each shows under.
     opened_folds: HashSet<ItemId>,
-    /// The card of each task the thread delegated, by the task's number, under the item it started after.
+    /// The card of each task the thread delegated, by the task's number, in the group of those after the same item.
     cards: HashMap<u32, Card>,
+    /// The groups of the cards, each of the tasks started after one item, in the order they came.
+    groups: Vec<CardGroup>,
+    /// The groups opened to their cards, by the first task of each.
+    opened_groups: HashSet<u32>,
+    /// The time, in seconds since the Unix epoch, by which a task that runs is said to have run so long.
+    now: Rc<dyn Fn() -> u64>,
     /// The line the mark is on while the user chooses among the steps.
     marked: Option<Mark>,
     /// The steps opened: a call shows what ran whole and all that came of it, and thinking all it says.
@@ -133,7 +140,14 @@ impl Conversation {
     /// `reachable`. It is not yet on screen, as [`Conversation::set_showing`] says it is, nor given rows, as
     /// [`Conversation::fit`] gives them, and its answer keys act only once the request that asks has been on screen
     /// with them for a moment, whatever showed before.
-    pub fn new(app: &App, room: &Room, thread: Thread, reachable: bool, clicks: &Clicks) -> Rc<RefCell<Self>> {
+    pub fn new(
+        app: &App,
+        room: &Room,
+        thread: Thread,
+        reachable: bool,
+        clicks: &Clicks,
+        now: Rc<dyn Fn() -> u64>,
+    ) -> Rc<RefCell<Self>> {
         let column = View::new(app).column().gap(1);
         let waiting = View::new(app).column().gap(1).visible(false);
         // Never focused, so that a click in the conversation leaves the keyboard with the message box.
@@ -170,6 +184,9 @@ impl Conversation {
                 folded_cards: HashMap::new(),
                 opened_folds: HashSet::new(),
                 cards: HashMap::new(),
+                groups: Vec::new(),
+                opened_groups: HashSet::new(),
+                now,
                 marked: None,
                 opened: HashSet::new(),
                 opened_runs: HashSet::new(),
@@ -364,6 +381,9 @@ impl Conversation {
         for under in self.fold_lines.keys() {
             self.draw_fold(app, *under);
         }
+        for group in 0..self.groups.len() {
+            self.draw_group(app, group);
+        }
     }
 
     /// Draws the thread afresh, in new widgets, for the room's width.
@@ -382,6 +402,7 @@ impl Conversation {
         self.folded.clear();
         self.folded_cards.clear();
         self.cards.clear();
+        self.groups.clear();
         self.drawn = 0;
         self.waiting.clear();
         self.waiting_messages.clear();
@@ -403,7 +424,10 @@ impl Conversation {
         if let Some(item) = changed_by(event) {
             self.draw(app, item);
         }
-        if let ThreadEvent::TaskEnded { task, .. } | ThreadEvent::TaskProgressed { task, .. } = event {
+        if let ThreadEvent::TaskEnded { task, .. }
+        | ThreadEvent::TaskProgressed { task, .. }
+        | ThreadEvent::TaskSelected { task, .. } = event
+        {
             self.draw_card(app, *task);
         }
         self.follow_asking(app);
@@ -476,27 +500,39 @@ impl Conversation {
     }
 
     /// Shows the card of each task the thread delegated after the item `after` that has none yet, or, with `None`, of
-    /// every task that has none yet, at the conversation's end.
+    /// every task that has none yet, at the conversation's end, each in the group of the tasks started after the same
+    /// item, which comes where the first of them did.
     fn add_cards(&mut self, app: &App, after: Option<ItemId>) {
         let new = |task: &&Task| !self.cards.contains_key(&task.id) && (after.is_none() || task.after == after);
-        let tasks: Vec<u32> = self.thread.tasks.iter().filter(new).map(|task| task.id).collect();
-        for task in tasks {
+        let tasks: Vec<(u32, Option<ItemId>)> =
+            self.thread.tasks.iter().filter(new).map(|task| (task.id, task.after)).collect();
+        for (task, after) in tasks {
             let (heading, result) = (Text::new(app, ""), Text::new(app, "").fg(self.theme.muted));
             let inside = View::new(app).column().child(&heading).child(&result);
-            let quoted = quote(app, self.theme.muted, &inside);
-            let view = View::new(app).column().padding_edge(Edge::Left, INDENT).child(&quoted);
-            self.column.add(&view);
+            let view = View::new(app).column().child(&quote(app, self.theme.muted, &inside));
+            let group = match self.groups.iter().position(|group| group.after == after) {
+                Some(group) => group,
+                None => {
+                    let group = CardGroup::new(app, &self.column, after);
+                    self.steps.row(&group.lines.row, Mark::Group(task));
+                    self.groups.push(group);
+                    self.groups.len() - 1
+                }
+            };
+            self.groups[group].members.add(&view);
+            self.groups[group].tasks.push(task);
             self.cards.insert(task, Card { view, heading, result });
             self.draw_card(app, task);
         }
     }
 
-    /// Draws the card of the task `id` as the thread now has it: where it stands, what it is, what it runs on, and
-    /// the opening of what it came to once it has ended, or while it runs, what its provider last said it was doing,
-    /// as T3 Code's card shows either; or hides it behind a closed fold.
+    /// Draws the card of the task `id` as the thread now has it: where it stands, how long it has run, or ran, what it
+    /// is, what it runs on, and the opening of what it came to once it has ended, or while it runs, what its provider
+    /// last said it was doing, as T3 Code's card shows either; or hides it behind a closed fold. Its group is drawn
+    /// again, as what the group says of it changes with it.
     fn draw_card(&self, app: &App, id: u32) {
         let (Some(card), Some(task)) = (self.cards.get(&id), self.thread.task(id)) else { return };
-        card.view.visible(!self.folded_cards.get(&id).is_some_and(|under| !self.opened_folds.contains(under)));
+        card.view.visible(!self.card_folded(id));
         let kind = if task.is_native() { "Subagent" } else { "Delegated task" };
         let state = task.ended.as_ref().map_or("running", |ended| outcome(ended.status));
         let on = match &task.selection {
@@ -507,7 +543,8 @@ impl Conversation {
         if let Some(machine) = &task.machine {
             runs_on = format!("{runs_on} · on {}", one_line(app, machine));
         }
-        let lines = [format!("{kind} · {state}"), one_line(app, &task.title), runs_on];
+        let ran = task.ran_for(self.now_ms()).map(|ran| format!(" · {}", elapsed(ran))).unwrap_or_default();
+        let lines = [format!("{kind} · {state}{ran}"), one_line(app, &task.title), runs_on];
         card.heading.set_text(lines.join("\n"));
         let result = task.ended.as_ref().map(|ended| match &ended.result {
             Attachment::Inline { text, .. } => printable(text),
@@ -518,6 +555,67 @@ impl Conversation {
         let detail = result.or(progress);
         let opening: Vec<&str> = detail.iter().flat_map(|detail| detail.lines()).take(RESULT_LINES).collect();
         card.result.set_text(opening.join("\n")).visible(!opening.is_empty());
+        if let Some(group) = self.groups.iter().position(|group| group.tasks.contains(&id)) {
+            self.draw_group(app, group);
+        }
+    }
+
+    /// The time, in milliseconds since the Unix epoch.
+    fn now_ms(&self) -> u64 {
+        (self.now)().saturating_mul(1000)
+    }
+
+    /// Whether a closed fold hides the card of the task `id`.
+    fn card_folded(&self, id: u32) -> bool {
+        self.folded_cards.get(&id).is_some_and(|under| !self.opened_folds.contains(under))
+    }
+
+    /// Draws the group of cards at `at` among the groups: one card alone shows as itself; several show, as T3 Code
+    /// merges a run's subagents, as a line saying how many there are, with their agents, how long they ran together,
+    /// and under it how they stand, which opens to their cards. A group whose cards a closed fold hides shows nothing.
+    fn draw_group(&self, app: &App, at: usize) {
+        let (Some(group), theme) = (self.groups.get(at), &self.theme) else { return };
+        let tasks: Vec<&Task> = group.tasks.iter().filter_map(|id| self.thread.task(*id)).collect();
+        group.view.visible(!group.tasks.iter().all(|id| self.card_folded(*id)));
+        let together = tasks.len() > 1;
+        let opened = !together || self.opened_groups.contains(&group.lead());
+        group.head.visible(together);
+        group.members.visible(opened).padding_edge(Edge::Left, if together { GLANCE_INDENT } else { 0 });
+        if !together {
+            return;
+        }
+        let chosen = self.marked == Some(Mark::Group(group.lead()));
+        group.lines.row.bg(if chosen { theme.surface } else { Color::TRANSPARENT });
+        let room = group.lines.choose(self.conversation_room().saturating_sub(QUOTED), chosen);
+        let active = tasks.iter().any(|task| task.ended.is_none());
+        let failed =
+            tasks.iter().any(|task| task.ended.as_ref().is_some_and(|ended| ended.status == TaskStatus::Failed));
+        let mut agents: Vec<&str> = Vec::new();
+        for task in &tasks {
+            if !agents.contains(&task.agent.as_str()) {
+                agents.push(&task.agent);
+            }
+        }
+        let what = format!("{} subagents · {}", tasks.len(), agents.join(", "));
+        let ran = ran_together(&tasks, self.now_ms()).map(elapsed).unwrap_or_default();
+        let mark = (if opened { "▾" } else { "▸" }).fg(theme.muted);
+        group.lines.show(app, room, mark, &what, &ran, !opened && !active);
+        let color = match (active, failed) {
+            (true, _) => theme.accent,
+            (false, true) => theme.error,
+            (false, false) => theme.muted,
+        };
+        let stands = cut_end(app, &standing(&tasks), room.saturating_sub(GLANCE_INDENT.into()));
+        group.lines.under.set_text(stands.fg(color)).visible(true);
+    }
+
+    /// Says again how long each task that runs has run, as time passes, on its card and its group's line.
+    pub fn tick(&self, app: &App) {
+        let running: Vec<u32> =
+            self.thread.tasks.iter().filter(|task| task.ended.is_none()).map(|task| task.id).collect();
+        for task in running {
+            self.draw_card(app, task);
+        }
     }
 
     /// The way to show `item`, which joins the end of the conversation.
@@ -1311,8 +1409,23 @@ impl Conversation {
             if self.fold_lines.contains_key(&item.id) {
                 marks.push(Mark::Fold(item.id));
             }
+            marks.extend(self.group_marks(Some(item.id)));
         }
+        marks.extend(self.group_marks(None));
         marks
+    }
+
+    /// The lines of the groups of cards of the tasks started after the item `after` that show as lines.
+    fn group_marks(&self, after: Option<ItemId>) -> impl Iterator<Item = Mark> + '_ {
+        let shows = move |group: &&CardGroup| {
+            group.after == after && group.tasks.len() > 1 && !group.tasks.iter().all(|id| self.card_folded(*id))
+        };
+        self.groups.iter().filter(shows).map(|group| Mark::Group(group.lead()))
+    }
+
+    /// The group of cards whose first task is `lead`, by its place among the groups.
+    fn group_led_by(&self, lead: u32) -> Option<usize> {
+        self.groups.iter().position(|group| group.lead() == lead)
     }
 
     /// The line `mark` is on.
@@ -1320,6 +1433,7 @@ impl Conversation {
         match mark {
             Mark::Fold(under) => self.fold_lines.get(&under).map(|line| &line.lines.line),
             Mark::Run(head) => self.run_lines.get(&head).map(|line| &line.lines.line),
+            Mark::Group(lead) => self.group_led_by(lead).map(|at| &self.groups[at].lines.line),
             Mark::Step(step) => match self.items.get(&step) {
                 Some(Shown::Own { body: Body::Step(step), .. }) => Some(&step.lines.line),
                 _ => None,
@@ -1364,6 +1478,11 @@ impl Conversation {
             Mark::Fold(under) => self.draw_fold(app, under),
             Mark::Run(head) => self.draw_run(app, head),
             Mark::Step(step) => self.draw(app, step),
+            Mark::Group(lead) => {
+                if let Some(at) = self.group_led_by(lead) {
+                    self.draw_group(app, at);
+                }
+            }
         }
     }
 
@@ -1405,6 +1524,15 @@ impl Conversation {
                     self.opened_runs.insert(head);
                 }
                 self.draw_run(app, head);
+                return Key::Taken;
+            }
+            Mark::Group(lead) => {
+                if !self.opened_groups.remove(&lead) {
+                    self.opened_groups.insert(lead);
+                }
+                if let Some(at) = self.group_led_by(lead) {
+                    self.draw_group(app, at);
+                }
                 return Key::Taken;
             }
             Mark::Step(step) => step,
@@ -1908,6 +2036,8 @@ enum Mark {
     Fold(ItemId),
     Run(ItemId),
     Step(ItemId),
+    /// The line of a group of cards, by its first task.
+    Group(u32),
 }
 
 /// How many of `was` are the same as `is` at their start, and then how many more at their end.
@@ -2317,6 +2447,69 @@ struct Card {
     result: Text,
 }
 
+/// The cards of the tasks started after one item, which show together, as T3 Code merges the subagents of a run that
+/// come one after another: in a column in the conversation's, the line of the group, which shows only while it holds
+/// more than one, and under it their cards, which show while it is opened, or holds one.
+struct CardGroup {
+    after: Option<ItemId>,
+    tasks: Vec<u32>,
+    view: View,
+    head: View,
+    lines: Lines,
+    members: View,
+}
+
+impl CardGroup {
+    /// The group of the tasks started after `after`, last in `column`, with none yet.
+    fn new(app: &App, column: &View, after: Option<ItemId>) -> Self {
+        let inside = View::new(app).column();
+        let lines = Lines::new(app, &inside);
+        let head = quote(app, app.theme().muted, &inside).visible(false);
+        let members = View::new(app).column().gap(1);
+        let view = View::new(app).column().gap(1).padding_edge(Edge::Left, INDENT).child(&head).child(&members);
+        column.add(&view);
+        Self { after, tasks: Vec::new(), view, head, lines, members }
+    }
+
+    /// Its first task, by which it is known.
+    fn lead(&self) -> u32 {
+        self.tasks[0]
+    }
+}
+
+/// How long `tasks` ran together, at `now`, in milliseconds since the Unix epoch, as T3 Code times a group of them:
+/// from the first start while any runs, and up to the last end once all have ended, where their times are known.
+fn ran_together(tasks: &[&Task], now: u64) -> Option<u64> {
+    let start = tasks.iter().filter_map(|task| task.started).min()?;
+    let end = match tasks.iter().any(|task| task.ended.is_none()) {
+        true => now,
+        false => tasks
+            .iter()
+            .map(|task| task.ended.as_ref().and_then(|ended| ended.at))
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .max()?,
+    };
+    Some(end.saturating_sub(start))
+}
+
+/// How `tasks` stand, as T3 Code sums up a group of subagents: how many work, are done, failed, and stopped, as
+/// "2 done · 1 failed".
+fn standing(tasks: &[&Task]) -> String {
+    let mut counts = [("working", 0), ("done", 0), ("failed", 0), ("stopped", 0)];
+    for task in tasks {
+        let at = match task.ended.as_ref().map(|ended| ended.status) {
+            None => 0,
+            Some(TaskStatus::Completed) => 1,
+            Some(TaskStatus::Failed) => 2,
+            Some(TaskStatus::Cancelled | TaskStatus::Interrupted) => 3,
+        };
+        counts[at].1 += 1;
+    }
+    let counted = counts.iter().filter(|(_, count)| *count > 0);
+    counted.map(|(word, count)| format!("{count} {word}")).collect::<Vec<_>>().join(" · ")
+}
+
 /// How many lines of a delegated task's result its card shows.
 const RESULT_LINES: usize = 3;
 
@@ -2655,6 +2848,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::TaskStarted { .. }
         | ThreadEvent::TaskEnded { .. }
         | ThreadEvent::TaskProgressed { .. }
+        | ThreadEvent::TaskSelected { .. }
         | ThreadEvent::TaskDelivered { .. }
         | ThreadEvent::WakeWaiting { .. }
         | ThreadEvent::Held { .. }
@@ -2947,6 +3141,7 @@ mod tests {
             delivered: None,
             native: None,
             progress: None,
+            started: None,
         };
         for message in [waiting(2, "Get a review"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
             app.proxy().send(message).unwrap();
@@ -2957,7 +3152,7 @@ mod tests {
         let result = inline("First line\nSecond line\nThird line\nFourth line");
         let wake = "Delegated task 1 (Review the diff) in child thread 7 [completed]:\nFirst line";
         for message in [
-            event(ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Completed, result }),
+            event(ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Completed, result, at: None }),
             event(ThreadEvent::WakeWaiting {
                 item: ItemId(4),
                 text: wake.to_owned(),
@@ -3831,6 +4026,7 @@ mod tests {
             delivered: None,
             native: None,
             progress: None,
+            started: None,
         };
         for message in [
             waiting(2, "Get it reviewed"),

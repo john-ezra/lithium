@@ -26,6 +26,9 @@ const EARLY_MESSAGES: usize = 256;
 /// The model a subagent is asked to run on where it is to run on its parent's.
 const INHERIT: &str = "inherit";
 
+/// What Claude Code names as the model of a message it wrote itself, which names no model a subagent runs on.
+const SYNTHETIC: &str = "<synthetic>";
+
 /// Claude's subagents in one session, as one adapter's lines tell of them.
 pub(super) struct Natives {
     /// Where they are told of, for an adapter that runs a thread's session; none for one that only answers a question.
@@ -87,7 +90,8 @@ impl Natives {
             return;
         }
         let Ok(mut heard) = serde_json::from_str::<Line>(line) else { return };
-        let blocks = heard.message.take().and_then(|message| message.content).unwrap_or_default();
+        let (blocks, model) = heard.message.take().map_or((None, None), |message| (message.content, message.model));
+        let blocks = blocks.unwrap_or_default();
         let owner = heard.parent_tool_use_id.take();
         let message = matches!(heard.kind.as_str(), "assistant" | "user");
         // A forked skill's messages all come before Claude's own turn goes on, or ends.
@@ -102,6 +106,9 @@ impl Natives {
                     {
                         self.launch(id, input, owner.as_deref());
                     }
+                }
+                if let (Some(owner), Some(model)) = (&owner, model) {
+                    self.replied_on(owner, model);
                 }
             }
             ("user", _) => {
@@ -148,6 +155,28 @@ impl Natives {
         let model = asked.map(str::to_owned).or_else(owners);
         let background = input["run_in_background"].as_bool() == Some(true);
         self.launches.insert(id.to_owned(), Launch { model, background, owner: owner.map(str::to_owned) });
+    }
+
+    /// Hears that the subagent the call `owner` started replied on the model `model`, which it runs on from then, as
+    /// T3 Code refines a subagent's model while it runs: where it has yet to start, as the model its call asked for,
+    /// unless that asked for one.
+    fn replied_on(&mut self, owner: &str, model: String) {
+        let model = model.trim();
+        if model.is_empty() || model == SYNTHETIC {
+            return;
+        }
+        match self.calls.get(owner).and_then(|task| self.started.get_mut(task)) {
+            Some(native) if !native.ended && native.model.as_deref() != Some(model) => {
+                native.model = Some(model.to_owned());
+                native.told.ran_on(model.to_owned());
+            }
+            Some(_) => {}
+            None => {
+                if let Some(launch) = self.launches.get_mut(owner) {
+                    launch.model.get_or_insert_with(|| model.to_owned());
+                }
+            }
+        }
     }
 
     /// Hears that Claude Code started the subagent `heard` tells of, or ran one that had ended again.
@@ -468,6 +497,9 @@ struct Line {
 struct Message {
     #[serde(default, deserialize_with = "lenient")]
     content: Option<Vec<Block>>,
+    /// The model that wrote it, for a message of Claude's.
+    #[serde(default, deserialize_with = "lenient")]
+    model: Option<String>,
 }
 
 #[derive(Deserialize)]

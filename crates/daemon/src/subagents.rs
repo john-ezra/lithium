@@ -101,6 +101,10 @@ pub(crate) enum Said {
         key: u64,
         progress: String,
     },
+    RanOn {
+        key: u64,
+        model: String,
+    },
     Shown {
         key: u64,
         step: Step,
@@ -182,6 +186,11 @@ impl Subagent {
         self.say(Said::Progressed { key: self.key, progress });
     }
 
+    /// The subagent runs on the model its provider names `model`, as its replies report it.
+    pub fn ran_on(&self, model: String) {
+        self.say(Said::RanOn { key: self.key, model });
+    }
+
     /// The subagent ended as `status` says, coming to `result`, which its child shows, a failure's as why.
     pub fn end(&self, status: TaskStatus, result: String) {
         self.say(Said::Ended { key: self.key, status, result });
@@ -216,6 +225,8 @@ pub enum Step {
 /// What a child's relay hands its turn.
 enum Relayed {
     Step(Step),
+    /// The subagent runs on what this says, as its provider reports.
+    Selected(Selection),
     /// The subagent's run ended as the status says, coming to the result given, which says why where it failed.
     End(TaskStatus, String),
 }
@@ -252,6 +263,10 @@ impl Agent for Relay {
             loop {
                 let step = match relayed.recv().await {
                     Some(Relayed::Step(step)) => step,
+                    Some(Relayed::Selected(selection)) => {
+                        turn.select(selection);
+                        continue;
+                    }
                     Some(Relayed::End(status, result)) => return ended(turn, status, result),
                     None => {
                         self.relayed = None;
@@ -353,6 +368,11 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
                     parent.progress(*task, progress);
                 }
             }
+            Said::RanOn { key, model } => {
+                if let Some(Running { parent, task, relaying, .. }) = running.get(&key) {
+                    ran_on(&daemon, parent, *task, relaying, model);
+                }
+            }
             Said::Shown { key, step } => {
                 if let Some(running) = running.get(&key) {
                     let _ = running.relaying.send(Relayed::Step(step));
@@ -408,7 +428,7 @@ async fn start(daemon: &Daemon, parent: Arc<Thread>, after: Option<ItemId>, star
     let held = parent.selection();
     // As T3 Code, the model asked for, or else the thread's, with the options chosen for it.
     let selection = held.map(|held| match model {
-        Some(id) => Selection { model: Some(daemon.model_named(&agent, id)), options: Options::new(), ..held },
+        Some(id) => Selection { model: Some(daemon.reported_model(&agent, id)), options: Options::new(), ..held },
         None => held,
     });
     let child = match daemon.store().reserve() {
@@ -432,6 +452,7 @@ async fn start(daemon: &Daemon, parent: Arc<Thread>, after: Option<ItemId>, star
         delivered: None,
         native: Some(native.clone()),
         progress: None,
+        started: None,
     });
     let task = match begun {
         Ok(Begun::New(task)) => task,
@@ -453,6 +474,22 @@ async fn start(daemon: &Daemon, parent: Arc<Thread>, after: Option<ItemId>, star
             None
         }
     }
+}
+
+/// Has the task `task` of `parent`, while it runs, and its child, through `relaying`, run on the model the subagent's
+/// provider reports by the id `model`, where that is not the one held, as T3 Code refines a subagent's model from what
+/// its replies report: one asked for none runs on its parent's, which may be the provider's default, whose model this
+/// names. The child takes it in its turn, after the message that turn hands over, which would run on the one asked.
+fn ran_on(daemon: &Daemon, parent: &Thread, task: u32, relaying: &mpsc::UnboundedSender<Relayed>, model: String) {
+    let Some(task) = parent.task(task).filter(|task| task.ended.is_none()) else { return };
+    let Some(held) = task.selection else { return };
+    let model = daemon.reported_model(&task.agent, model);
+    if held.model.as_ref().is_some_and(|held| held.id == model.id) {
+        return;
+    }
+    let selection = Selection { model: Some(model), options: Options::new(), ..held };
+    parent.select_task(task.id, selection.clone());
+    let _ = relaying.send(Relayed::Selected(selection));
 }
 
 /// Runs the subagent `running` follows again, as a new task of its parent's by the call `call`, showing after the item

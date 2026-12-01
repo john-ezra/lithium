@@ -2064,9 +2064,11 @@ impl List {
                     };
                     // Outside its folder a row names its project, as T3 Code's row does, first after the title.
                     let project = project.map(|title| one_line(app, title)).filter(|title| shows(title));
+                    // As T3 Code's row counts its subagents that run.
                     let running = match self.running_children(at) {
                         0 => String::new(),
-                        count => format!("{count} running"),
+                        1 => "1 subagent running".to_owned(),
+                        count => format!("{count} subagents running"),
                     };
                     let shows_running = !running.is_empty() && shows(&running);
                     let kept = match thread.place.archived {

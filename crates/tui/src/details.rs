@@ -6,7 +6,7 @@
 //! it says all of that, the page leaves the row out; and where it has too few rows for all of that, it leaves all of
 //! it to the row, so that nothing is said twice.
 
-use crate::agents::Agent;
+use crate::agents::{self, Agent, Lineage};
 use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
 use crate::limits::{self, Fill, Gauge, Gauged, NOT_YET_KNOWN};
@@ -24,7 +24,7 @@ pub struct Said<'a> {
     /// it, if the page says either.
     pub runs_on: Option<(String, String)>,
     /// The thread's agents, as the agents' view lists them.
-    pub agents: Vec<Agent>,
+    pub agents: Lineage,
     /// The time, in seconds since the Unix epoch.
     pub now: u64,
 }
@@ -51,9 +51,6 @@ const MODEL_ROWS: usize = 2;
 /// button, which the column has no key for.
 const PULL_REQUESTS_MOST: usize = 3;
 
-/// The most agents that show before the rest are counted, as T3 Code's lineage shows six.
-const AGENTS_MOST: usize = 6;
-
 /// The columns of an agent's mark, and the gap after it.
 const MARK_COLUMNS: usize = 2;
 
@@ -69,6 +66,8 @@ struct Section {
     entries: Vec<Vec<Line>>,
     most: usize,
     indent: usize,
+    /// The rows that show whole after the list, or not at all.
+    tail: Vec<Line>,
     /// Whether the session row says it too.
     in_session: bool,
 }
@@ -106,14 +105,15 @@ impl Details {
 impl Section {
     /// A section that shows whole, or not at all.
     fn whole(head: Vec<Line>, in_session: bool) -> Self {
-        Self { head, entries: Vec::new(), most: 0, indent: 0, in_session }
+        Self { head, entries: Vec::new(), most: 0, indent: 0, tail: Vec::new(), in_session }
     }
 
     /// The rows it shows in `room` rows, if it shows in so few.
     fn within(&self, pen: &Pen, room: usize) -> Option<Vec<Line>> {
-        let room = room.checked_sub(self.head.len())?;
+        let room = room.checked_sub(self.head.len() + self.tail.len())?;
         let mut lines = self.head.clone();
         if self.entries.is_empty() {
+            lines.extend(self.tail.iter().cloned());
             return Some(lines);
         }
         let fits = |shown: &usize| {
@@ -126,6 +126,7 @@ impl Section {
         if rest > 0 {
             lines.push(pen.muted(&format!("{:indent$}{rest} more", "", indent = self.indent)));
         }
+        lines.extend(self.tail.iter().cloned());
         Some(lines)
     }
 }
@@ -228,11 +229,19 @@ impl Pen<'_> {
         };
         let entries: Vec<Vec<Line>> = thread.shown_pull_requests().iter().map(entry).collect();
         let head = vec![self.heading("Pull requests", None)];
-        let listed = Section { head, entries, most: PULL_REQUESTS_MOST, indent: 0, in_session: false };
+        let listed =
+            Section { head, entries, most: PULL_REQUESTS_MOST, indent: 0, tail: Vec::new(), in_session: false };
         (!listed.entries.is_empty()).then_some(listed)
     }
 
-    fn agents(&self, agents: &[Agent]) -> Option<Section> {
+    /// The thread's agents, as T3 Code's lineage lists them: its heading, saying how many run, the thread it was
+    /// delegated from and its children that have yet to end, six at most, and then a line for those that ended, which
+    /// the column only counts, since it takes no key to open them. Where there is nothing but that line, it names
+    /// itself, with no heading, as T3 Code's does.
+    fn agents(&self, lineage: &Lineage) -> Option<Section> {
+        if lineage.is_empty() {
+            return None;
+        }
         let theme = self.theme;
         let room = self.inside.saturating_sub(MARK_COLUMNS);
         let entry = |agent: &Agent| {
@@ -244,18 +253,44 @@ impl Pen<'_> {
                 _ => Stands::In(ThreadState::Idle),
             };
             let mark = format!("{:MARK_COLUMNS$}", stands.mark()).fg(stands.word(theme).1);
-            let title = cut_end(self.app, &one_line(self.app, &agent.title), room).fg(theme.foreground);
+            // As T3 Code's row ends: how long it ran, or where it failed, that it did.
+            let end = match agent.ran_for() {
+                Some(ran) => ran.fg(theme.muted),
+                None if agent.state == "failed" => agent.state.fg(theme.error),
+                None => "".into(),
+            };
+            let beside = columns(self.app, &end.content);
+            let title = cut_end(self.app, &one_line(self.app, &agent.title), room.saturating_sub(beside + 1));
+            let gap = room.saturating_sub(columns(self.app, &title) + beside);
+            let first = vec![mark, title.fg(theme.foreground), " ".repeat(gap).into(), end];
             // The thread delegated from is told from the tasks by the word the agents' view gives it.
             let parent = (agent.state == "parent").then_some(agent.state);
             let runs_on = one_line(self.app, &agent.runs_on);
             let under = parent.into_iter().chain([runs_on.as_str()]).filter(|part| !part.is_empty());
             let under = cut_end(self.app, &under.collect::<Vec<_>>().join(" · "), room);
-            vec![vec![mark, title], vec![format!("{:MARK_COLUMNS$}{under}", "").fg(theme.muted)]]
+            vec![first, vec![format!("{:MARK_COLUMNS$}{under}", "").fg(theme.muted)]]
         };
-        let entries: Vec<Vec<Line>> = agents.iter().map(entry).collect();
-        let head = vec![self.heading("Agents", None)];
-        let listed = Section { head, entries, most: AGENTS_MOST, indent: MARK_COLUMNS, in_session: false };
-        (!listed.entries.is_empty()).then_some(listed)
+        let shown = lineage.related.iter().chain(&lineage.active);
+        let entries: Vec<Vec<Line>> = shown.map(entry).collect();
+        let lone = entries.is_empty() && lineage.running() == 0;
+        let head =
+            if lone { Vec::new() } else { vec![self.spread(lineage.heading().fg(theme.foreground).bold(), None)] };
+        let tail = match lineage.previous.len() {
+            0 => Vec::new(),
+            count => {
+                let failed = lineage.failed();
+                let failed = (failed > 0).then(|| format!("{failed} failed").fg(theme.error));
+                let count = format!("{count}").fg(theme.muted);
+                let right: Line = failed.into_iter().flat_map(|failed| [failed, " ".into()]).chain([count]).collect();
+                let beside: usize = right.iter().map(|span| columns(self.app, &span.content)).sum();
+                let name =
+                    cut_end(self.app, &format!("▸ {}", agents::PREVIOUS), self.inside.saturating_sub(beside + 1));
+                let gap = self.inside.saturating_sub(columns(self.app, &name) + beside);
+                vec![[name.fg(theme.muted), " ".repeat(gap).into()].into_iter().chain(right).collect()]
+            }
+        };
+        let most = lineage.related.len() + agents::FIRST_SHOWN;
+        Some(Section { head, entries, most, indent: MARK_COLUMNS, tail, in_session: false })
     }
 
     /// A section's heading, `name`, with `right` at the row's end.
