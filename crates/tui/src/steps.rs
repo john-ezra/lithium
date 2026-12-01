@@ -1,13 +1,15 @@
 //! The agent's steps in a thread, its tool calls and its thinking, and the runs they gather into, as T3 Code's
 //! timeline gathers its work log: steps with nothing else shown between them are one run, which the conversation
-//! shows as one line that says what was done, or, at the end of a turn that runs, as one live line of what the agent
+//! shows as one line that says what was done, or, while the agent is still at it, as one live line of what the agent
 //! does now. A step alone shows as itself. Everything here is drawn from the thread alone, so a client that opens a
 //! thread late gathers what one that watched it gathers.
 
 use lithium_protocol::{Input, Item, ItemId, ItemKind, ItemState, Thread};
 use std::collections::HashSet;
 
-/// Neighbouring steps of a thread, in order, and whether they are the steps at the end of the turn that runs.
+/// Neighbouring steps of a thread, in order, and whether the agent is still at them: they are the steps at the end
+/// of the turn that runs, or one of them still runs in it though something shown since has ended the run, as T3 Code
+/// keeps a group live while a call of it runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
     pub steps: Vec<ItemId>,
@@ -49,8 +51,16 @@ pub fn runs(thread: &Thread) -> Vec<Run> {
         .filter_map(|item| item.request.as_ref()?.call)
         .collect();
     let cards: HashSet<ItemId> = thread.tasks.iter().filter_map(|task| task.after).collect();
+    let running = thread.running_turn.is_some();
     let mut calls = HashSet::new();
-    let (mut runs, mut steps) = (Vec::new(), Vec::new());
+    let (mut runs, mut steps, mut open) = (Vec::new(), Vec::new(), false);
+    let mut end = |steps: &mut Vec<ItemId>, open: &mut bool, last: bool| {
+        if !steps.is_empty() {
+            let live = running && (last || *open);
+            runs.push(Run { steps: std::mem::take(steps), live });
+        }
+        *open = false;
+    };
     for item in &thread.items {
         let says = !item.text.trim().is_empty();
         let place = match item.kind {
@@ -70,17 +80,18 @@ pub fn runs(thread: &Thread) -> Vec<Run> {
             calls.insert(item.id);
         }
         match place {
-            Place::Step => steps.push(item.id),
-            Place::Ends if !steps.is_empty() => runs.push(Run { steps: std::mem::take(&mut steps), live: false }),
-            Place::Ends | Place::Nothing => {}
+            Place::Step => {
+                steps.push(item.id);
+                open |= item.state == ItemState::Open;
+            }
+            Place::Ends => end(&mut steps, &mut open, false),
+            Place::Nothing => {}
         }
-        if cards.contains(&item.id) && !steps.is_empty() {
-            runs.push(Run { steps: std::mem::take(&mut steps), live: false });
+        if cards.contains(&item.id) {
+            end(&mut steps, &mut open, false);
         }
     }
-    if !steps.is_empty() {
-        runs.push(Run { steps, live: thread.running_turn.is_some() });
-    }
+    end(&mut steps, &mut open, true);
     runs
 }
 
