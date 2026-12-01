@@ -44,7 +44,7 @@ use crate::recall::{self, Direction};
 use crate::rewind::{self, Rewind};
 use crate::schedules::{self, Schedules};
 use crate::search::{self, Search};
-use crate::terminal::{TerminalPage, Typed};
+use crate::terminal::{BarKeys, TerminalPage, Typed};
 use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
@@ -1565,13 +1565,27 @@ impl Screen {
     /// Acts on `key` in the view `over`, which shows in the page's place, and says whether it did, as each view does
     /// every key but the app's own, ctrl+c, and the terminal those its shell takes. The key of the command that shows a
     /// view is handed to it as such, for it to give the page back by, as it does by escape; in what has changed, the
-    /// keys of the list and the terminal show those in its place; and in the list, the keys that hide and show a
-    /// column do, whatever the list asks.
+    /// keys of the list and the terminal show those in its place; in the terminal, the key that closes it asks whether
+    /// to, and the question then has every key; and in the list, the keys that hide and show a column do, whatever the
+    /// list asks.
     fn over_key(&mut self, app: &App, over: Over, key: &KeyEvent) -> bool {
+        if over == Over::Terminal
+            && let Some(closes) = self.terminal.answer(key)
+        {
+            let thread = self.terminal.thread().filter(|_| closes);
+            // The daemon ends it, and tells every client of the thread once it has; the page goes at once, as T3
+            // Code's drawer does.
+            match thread.is_some_and(|thread| (self.send)(self.on, ClientMessage::CloseTerminal { thread })) {
+                true => self.reveal(app),
+                false => self.draw_terminal(app),
+            }
+            return true;
+        }
         let shown_by = shown_by(over);
         let others: &[Command] = match over {
             Over::Changes => &[Command::Threads, Command::Terminal],
             Over::List => &[Command::ThreadsColumn, Command::DetailsColumn],
+            Over::Terminal => &[Command::TerminalClose],
             _ => &[],
         };
         let commands: Vec<Command> = shown_by.into_iter().chain(others.iter().copied()).collect();
@@ -1675,6 +1689,7 @@ impl Screen {
             Command::Kept => !self.kept.is_empty(),
             Command::Changes => views && !self.alone(),
             Command::Terminal => views,
+            Command::TerminalClose => self.over == Some(Over::Terminal),
             Command::Rewind => self.rewinds(),
             Command::Agents => thread.is_some(),
             Command::Settings => {
@@ -1770,6 +1785,14 @@ impl Screen {
                 }
             }
             Command::Terminal => self.show_terminal(app),
+            // As T3 Code asks before it closes one. One that no longer runs has nothing to close but its page.
+            Command::TerminalClose if !self.terminal.may_run() => self.reveal(app),
+            Command::TerminalClose => {
+                if self.reachable() {
+                    self.terminal.ask_to_close(app);
+                    self.draw_terminal(app);
+                }
+            }
             Command::Rewind => self.cover(app, Over::Rewind),
             Command::Agents => self.cover(app, Over::Agents),
             Command::Settings => self.show_chooser(app),
@@ -3390,7 +3413,7 @@ impl Screen {
             }
             Over::Terminal => {
                 self.terminal.view.visible(false);
-                if let Some(leave) = self.terminal.close().filter(|_| self.up(self.on)) {
+                if let Some(leave) = self.terminal.leave().filter(|_| self.up(self.on)) {
                     (self.send)(self.on, leave);
                 }
             }
@@ -3484,7 +3507,12 @@ impl Screen {
             let conversation = conversation.borrow();
             let thread = conversation.thread();
             let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
-            self.terminal.draw(app, &folder, thread.state(), self.disconnected.get(&self.on).map(down_word));
+            let (bindings, works) = (self.keys.borrow(), |command| self.works(app, command));
+            let keys = BarKeys {
+                back: bindings.key_of(Command::Terminal, works),
+                close: bindings.key_of(Command::TerminalClose, works),
+            };
+            self.terminal.draw(app, &folder, thread.state(), self.disconnected.get(&self.on).map(down_word), &keys);
         }
     }
 
