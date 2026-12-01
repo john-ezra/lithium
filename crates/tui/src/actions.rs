@@ -428,13 +428,15 @@ impl Actions {
         self.rows.clear();
         let room = usize::from(height).saturating_sub(2 + if self.message_box.is_visible() { 5 } else { 0 });
         let mut lines = self.place_lines(app, folder, inside);
-        let left = room.saturating_sub(lines.len());
+        // What an action came to keeps its rows under the rest, and the files give way to it.
+        let said = self.said_line(app, inside);
+        let left = room.saturating_sub(lines.len() + if said.is_some() { 2 } else { 0 });
         lines.extend(match &self.stage {
             Stage::Menu => self.menu_lines(app, inside, left),
             Stage::Commit(form) => self.form_lines(app, form, inside, left),
             Stage::Confirm(pending) => self.confirm_lines(app, pending, inside),
         });
-        if let Some(said) = self.said_line(app, inside) {
+        if let Some(said) = said {
             lines.extend([Line::blank(), said]);
         }
         for line in lines.into_iter().take(room) {

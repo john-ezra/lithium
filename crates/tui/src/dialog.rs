@@ -26,8 +26,8 @@ const SIDES: u16 = 2;
 /// the gap over its keys.
 const SPACING: u16 = 4;
 
-/// The rows the panel keeps clear under it.
-const UNDER: u16 = 1;
+/// The rows the panel keeps clear above it and under it.
+const CLEAR: u16 = 1;
 
 /// The rows a dialog has at least, where the terminal has them, which a form such as a commit's review fills: on a
 /// terminal too short to give it them a quarter of the way down, the panel rises toward the top.
@@ -73,10 +73,10 @@ impl Layer {
     /// Fits the panel to a terminal `width` columns by `height` rows, and gives the room to the dialogs.
     pub fn fit(&self, width: u16, height: u16) {
         let panel = WIDTH.min(width.saturating_sub(2 * MARGIN));
-        let top = (height / 4).min(height.saturating_sub(LEAST + SPACING + UNDER));
+        let top = (height / 4).min(height.saturating_sub(LEAST + SPACING + CLEAR)).max(CLEAR);
         self.panel.width(panel);
         self.view.padding_edge(Edge::Top, top);
-        self.room.set(panel.saturating_sub(2 * SIDES), height.saturating_sub(top + SPACING + UNDER));
+        self.room.set(panel.saturating_sub(2 * SIDES), height.saturating_sub(top + SPACING + CLEAR));
     }
 }
 
