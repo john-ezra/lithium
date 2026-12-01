@@ -2015,14 +2015,15 @@ enum Body {
 impl Body {
     /// Whether `item`, shown this way, shows anything: agent text shows nothing until some of its text that is not
     /// white space, which Markdown draws as nothing, or an attachment comes, which it may never, as when its turn
-    /// fails first, and thinking nothing until some of its text, as T3 Code leaves empty reasoning out; every other way
-    /// of showing an item draws at least a row of its own.
+    /// fails first, and thinking nothing until some of its text, as T3 Code leaves empty reasoning out; a message
+    /// that holds nothing, as the first of a subagent's child whose provider gave it no prompt, shows nothing, as T3
+    /// Code shows no prompt there; every other way of showing an item draws at least a row of its own.
     fn shows(&self, item: &Item) -> bool {
         match self {
             Body::Markdown(..) => !item.text.trim().is_empty() || !item.attachments.is_empty(),
             Body::Step(Step { thought: Some(_), .. }) => !item.text.trim().is_empty(),
-            Body::Plain(_)
-            | Body::Note(_)
+            Body::Plain(_) => !item.text.is_empty() || !item.attachments.is_empty(),
+            Body::Note(_)
             | Body::Wake(_)
             | Body::Failure(_)
             | Body::Step(_)

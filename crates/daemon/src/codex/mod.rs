@@ -10,6 +10,7 @@ mod ask;
 mod commands;
 mod options;
 mod protocol;
+mod subagents;
 mod translate;
 
 use crate::accounts::{Launching, Setup};
@@ -21,6 +22,7 @@ use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use crate::guidance::{Guidance, Tools};
+use crate::subagents::Subagents;
 use crate::tools::{self, Bridge, Issued};
 use ask::{Allowed, Asked, Question};
 use commands::GoalCommand;
@@ -46,6 +48,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use subagents::Natives;
 use tokio::process::Command;
 use translate::{Step, Translator};
 
@@ -270,6 +273,7 @@ impl Codex {
             allowed: Allowed::default(),
             thread: None,
             turns: Vec::new(),
+            subagents: None,
         }
     }
 }
@@ -288,6 +292,8 @@ pub struct CodexAgent {
     /// The turns this agent has run, by the item that opened each, oldest first, with Codex's id for the first turn
     /// of its own each started, if Codex took the message up.
     turns: Vec<(ItemId, Option<String>)>,
+    /// Where Codex's subagents are told of, once a turn of the thread has run here.
+    subagents: Option<Subagents>,
 }
 
 /// An app-server that has a conversation loaded.
@@ -305,6 +311,8 @@ struct Server {
     next: i64,
     /// Where the conversation's goal stands, as Codex last said, or `None` while it has none.
     goal: Option<GoalStatus>,
+    /// The subagents Codex runs in the app-server, which run no more once it is dropped.
+    natives: Natives,
 }
 
 /// What starts a turn of Codex's.
@@ -516,12 +524,14 @@ fn late() -> TurnFailed {
 
 impl Codex {
     /// A new app-server for `thread`, with the thread's conversation loaded: `conversation` resumed, if Codex has
-    /// one, or else one started in `folder`; and what Codex says the conversation runs on.
+    /// one, or else one started in `folder`; and what Codex says the conversation runs on. Codex's subagents in it
+    /// are told of through `subagents`.
     async fn connect(
         &self,
         thread: ThreadId,
         folder: &Path,
         conversation: Option<&str>,
+        subagents: Option<Subagents>,
     ) -> Result<(Server, Settings), String> {
         let issued = self.bridge.as_ref().map(|bridge| bridge.issue(thread)).transpose();
         let (bridged, held) = issued.map_err(|error| format!("Codex would not start: {error}"))?.unzip();
@@ -590,7 +600,10 @@ impl Codex {
         let settings = translate::settings(&loaded);
         let model = loaded.model.clone();
         let tools = bridged.is_some();
-        Ok((Server { adapter, conversation: loaded.thread.id, version, model, tools, next: 3, goal: None }, settings))
+        let natives = Natives::new(subagents);
+        let server =
+            Server { adapter, conversation: loaded.thread.id, version, model, tools, next: 3, goal: None, natives };
+        Ok((server, settings))
     }
 }
 
@@ -676,7 +689,8 @@ impl CodexAgent {
 
     /// A new app-server for the thread, with its conversation loaded, or `None` if the user interrupts the turn first.
     async fn connect(&mut self, turn: &mut Turn) -> Result<Option<Server>, TurnFailed> {
-        let connecting = self.codex.connect(turn.thread(), &self.folder, self.conversation.as_deref());
+        let connecting =
+            self.codex.connect(turn.thread(), &self.folder, self.conversation.as_deref(), self.subagents.clone());
         let Some(connected) = until_interrupted(turn, connecting).await else {
             return Ok(None);
         };
@@ -792,7 +806,7 @@ impl CodexAgent {
             Some(server) => server,
             None => {
                 self.codex
-                    .connect(thread, &self.folder, self.conversation.as_deref())
+                    .connect(thread, &self.folder, self.conversation.as_deref(), self.subagents.clone())
                     .await
                     .map_err(NotRewound::Failed)?
                     .0
@@ -1080,7 +1094,7 @@ impl Following<'_> {
                 None
             }
             Incoming::Request { id, kind, message } => match self.whose(&message.about, kind.place()) {
-                Whose::Ours => {
+                Whose::Ours | Whose::Subagent => {
                     self.ask(id, kind, &message).await;
                     None
                 }
@@ -1105,6 +1119,10 @@ impl Following<'_> {
                     self.held.push_back(Incoming::Notification { kind, message });
                     None
                 }
+                Whose::Subagent => {
+                    self.tell_of_subagent(kind, &message);
+                    None
+                }
                 Whose::Another => {
                     eprintln!("lithiumd: passed over what Codex wrote of another turn or conversation");
                     None
@@ -1115,8 +1133,15 @@ impl Following<'_> {
 
     /// Whose a message is that Codex says is `about` what it names, naming its turn at `place`.
     fn whose(&self, about: &About, place: Place) -> Whose {
-        if about.conversation.as_deref() != Some(self.server.conversation.as_str()) {
-            return Whose::Another;
+        let Some(conversation) = about.conversation.as_deref() else { return Whose::Another };
+        if conversation != self.server.conversation {
+            // What the turn's subagents ask waits until the turn is named, as what the turn asks does.
+            let subagents = self.server.natives.knows(conversation) || place == Place::Turn;
+            return match (subagents, &self.translator) {
+                (true, Some(_)) => Whose::Subagent,
+                (true, None) => Whose::Unnamed,
+                (false, _) => Whose::Another,
+            };
         }
         let Some(translator) = &self.translator else { return Whose::Unnamed };
         match (place, about.turn.as_deref()) {
@@ -1136,6 +1161,7 @@ impl Following<'_> {
                 return Some(self.unfollowable());
             }
         };
+        self.server.natives.hear_own(&notification);
         let steps = self.translator.as_mut()?.read(notification);
         for step in steps {
             if let Some(outcome) = self.take(step).await {
@@ -1143,6 +1169,21 @@ impl Following<'_> {
             }
         }
         None
+    }
+
+    /// Reads the whole of `message`, a notification of the kind `kind` of a subagent's conversation, or of one that may
+    /// be, and takes what it tells. One Lithium cannot read is passed over, and the turn goes on.
+    fn tell_of_subagent(&mut self, kind: Telling, message: &Unread) {
+        let notification = match kind.read(message) {
+            Ok(notification) => notification,
+            Err(error) => return eprintln!("lithiumd: skipped what Codex said of a subagent, which is {error}"),
+        };
+        for id in self.server.natives.hear(&message.about, notification) {
+            // Codex has moved on without the answer, so the request is no longer open.
+            if let Some((item, _)) = self.asked.remove(&id) {
+                self.turn.fail(item);
+            }
+        }
     }
 
     /// Reads the whole of `message`, a notification of the kind `kind` about the account Codex runs under, and passes
@@ -1348,14 +1389,21 @@ impl Following<'_> {
             Ok(request) => request,
             Err(error) => return refuse_unreadable(&mut self.server.adapter, &id, &error),
         };
-        let Some(translator) = self.translator.as_ref().filter(|_| !self.interrupted) else {
+        let Some(own) = self.translator.as_ref().filter(|_| !self.interrupted) else {
             return turn_away(&mut self.server.adapter, &id, Some(kind));
+        };
+        // A subagent's request is put to the user in this turn, as T3 Code puts it in the top-level parent's.
+        let conversation = message.about.conversation.as_deref().unwrap_or_default();
+        let translator = match conversation == self.server.conversation {
+            true => Some(own),
+            false => self.server.natives.translator(conversation),
         };
         let mode = self.turn.selection().mode;
         if let Some(answer) = ask::unasked(&request, mode).or_else(|| self.allowed.unasked(kind, mode)) {
             return self.server.adapter.send(&protocol::answer(&id, &answer));
         }
         let Question { call, text, detail, asked } = ask::question(translator, &request);
+        let call = call.filter(|_| conversation == self.server.conversation);
         let detail = detail.join("\n");
         let call = call.and_then(|call| self.items.get(&call));
         let input = (!detail.is_empty()).then_some(detail.as_str());
@@ -1368,6 +1416,9 @@ impl Following<'_> {
 enum Whose {
     /// This turn's.
     Ours,
+    /// Of a subagent's conversation, or of a turn starting in a conversation that may be one's, once Codex has named
+    /// the turn.
+    Subagent,
     /// Of this conversation, before Codex has named the turn, so that it may be this turn's or another's.
     Unnamed,
     /// Another turn's or another conversation's.
@@ -1411,6 +1462,7 @@ impl Agent for CodexAgent {
                 return Ok(());
             };
             self.thread = Some(turn.thread());
+            self.subagents = Some(turn.subagents());
             self.turns.push((turn.opening(), None));
             // A message that attaches files is an ordinary prompt, as T3 Code reads one.
             let bare = turn.attachments().is_empty();
@@ -1424,7 +1476,7 @@ impl Agent for CodexAgent {
 
     /// Reads what the kept app-server writes between turns, turning away what Codex asks, until it ends, when it is
     /// dropped, and the next message starts another, which resumes the conversation. A turn Codex starts by itself
-    /// between turns is passed over.
+    /// between turns is passed over, but what Codex says of its subagents, which go on, is heard.
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(async move {
             loop {
@@ -1447,8 +1499,25 @@ impl Agent for CodexAgent {
                         eprintln!("lithiumd: turned away a request Codex made while no turn ran");
                         turn_away(&mut server.adapter, &id, None);
                     }
+                    // Codex's subagents go on between the thread's turns.
+                    Ok(Incoming::Notification { kind, message })
+                        if message.about.conversation.as_ref().is_some_and(|of| *of != server.conversation) =>
+                    {
+                        match kind.read(&message) {
+                            Ok(notification) => drop(server.natives.hear(&message.about, notification)),
+                            Err(_) => eprintln!("lithiumd: skipped what Codex said of a subagent between turns"),
+                        }
+                    }
                     Ok(Incoming::Notification { kind: Telling::TurnStarted, .. }) => {
                         eprintln!("lithiumd: passed over a turn Codex started by itself");
+                    }
+                    Ok(Incoming::Notification {
+                        kind: kind @ (Telling::ItemStarted | Telling::ItemCompleted),
+                        message,
+                    }) => {
+                        if let Ok(notification) = kind.read(&message) {
+                            server.natives.hear_own(&notification);
+                        }
                     }
                     Ok(Incoming::Notification {
                         kind: kind @ (Telling::GoalUpdated | Telling::GoalCleared),
@@ -1759,7 +1828,7 @@ mod tests {
         let gone = std::env::temp_dir().join("lithium-no-such-folder-for-codex");
         let codex = Codex::spawning(|| Command::new("pwd"), [("PATH".into(), std::env::var_os("PATH").unwrap())]);
 
-        let Err(why) = codex.connect(ThreadId(1), &gone, None).await else { panic!("Codex started") };
+        let Err(why) = codex.connect(ThreadId(1), &gone, None, None).await else { panic!("Codex started") };
 
         let expected =
             format!("Codex would not start in this thread's folder, {}, which is not there.", gone.display());

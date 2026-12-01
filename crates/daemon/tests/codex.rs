@@ -8,7 +8,7 @@ use ItemKind::{AssistantText, Failure, Interruption, Notice, PermissionRequest, 
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::{
     Answer, Attachment, ClientMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Model, OptionValue, Request,
-    RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread, Used, Window,
+    RuntimeMode, Selection, SendId, Setting, Settings, Takes, Task, TaskStatus, Thread, ThreadId, Used, Window,
 };
 use lithiumd::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -208,9 +208,13 @@ impl Recording {
     /// Replays the recording as [`replay`](Self::replay) does, sending `prompts`, as for a recording in which no
     /// prompt reached Codex.
     async fn replay_sending(self, prompts: &[&str]) -> (Thread, Vec<Vec<Value>>) {
-        let path = SocketPath::new();
+        self.replay_at(&SocketPath::new(), prompts).await
+    }
+
+    /// Replays the recording as [`replay_sending`](Self::replay_sending) does, through a daemon serving at `path`.
+    async fn replay_at(self, path: &SocketPath, prompts: &[&str]) -> (Thread, Vec<Vec<Value>>) {
         let given = Arc::new(Mutex::new(Vec::new()));
-        start_daemon(&path, scripted(self.processes, given.clone()));
+        start_daemon(path, scripted(self.processes, given.clone()));
 
         let thread = tokio::time::timeout(Duration::from_secs(20), converse(&path.0, prompts)).await.unwrap();
 
@@ -1345,7 +1349,7 @@ async fn a_request_lithium_cannot_read_is_refused_and_the_turn_goes_on() {
 async fn a_recorded_command_the_user_allows_runs() {
     let recording = Recording::read("t3code/tool_call_read_only_on_request/codex_transcript.ndjson");
     let prompt = recording.prompts().remove(0);
-    let (thread, given) = answering_recorded(recording, Answer::Allow).await;
+    let (thread, given) = answering_recorded(&SocketPath::new(), recording, Answer::Allow).await;
 
     let command = "Run printf '%s' 'codex app-server approval fixture' > .codex-probe-write-action.txt";
     let kinds: Vec<_> =
@@ -1374,7 +1378,7 @@ async fn a_recorded_command_the_user_allows_runs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_edit_the_user_allows_shows_the_change_and_is_made() {
     let recording = Recording::read("t3code/tool_call_restricted_granular/codex_transcript.ndjson");
-    let (thread, given) = answering_recorded(recording, Answer::Allow).await;
+    let (thread, given) = answering_recorded(&SocketPath::new(), recording, Answer::Allow).await;
 
     let edit = "Edit /home/replay-user/t3code/packages/effect-codex-app-server/.codex-probe-write-action.txt";
     let calls: Vec<_> =
@@ -1613,12 +1617,12 @@ async fn a_codex_with_someone_signed_in_or_needing_no_sign_in_is_sent_the_messag
     }
 }
 
-/// Replays a recording of one turn in which Codex asked once, answering as `answer`.
-async fn answering_recorded(recording: Recording, answer: Answer) -> (Thread, Vec<Vec<Value>>) {
+/// Replays a recording of one turn in which Codex asked once, answering as `answer`, through a daemon serving at
+/// `path`.
+async fn answering_recorded(path: &SocketPath, recording: Recording, answer: Answer) -> (Thread, Vec<Vec<Value>>) {
     let prompt = recording.prompts().remove(0);
     let given = Arc::new(Mutex::new(Vec::new()));
-    let path = SocketPath::new();
-    start_daemon(&path, scripted(recording.processes, given.clone()));
+    start_daemon(path, scripted(recording.processes, given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
     client
@@ -2073,4 +2077,133 @@ fn a_daemon_that_stops_ends_its_app_servers_and_the_processes_they_started() {
 
     let checking = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     assert!(checking.block_on(emptied(started.group)), "the app-server's group was left with a process in it");
+}
+
+/// Replays the recording at `path`, under the fixtures, as [`answering_recorded`] does where it asks once, allowing
+/// it, and else as [`Recording::replay`] does, through a daemon serving at `at`.
+async fn replayed_at(at: &SocketPath, path: &str) -> Thread {
+    let recording = Recording::read(path);
+    let asks = recording.processes.iter().flatten().any(|exchange| exchange.sent.get("method").is_none());
+    if asks {
+        return answering_recorded(at, recording, Answer::Allow).await.0;
+    }
+    let prompts = recording.prompts();
+    recording.replay_at(at, &prompts.iter().map(String::as_str).collect::<Vec<_>>()).await.0
+}
+
+/// The tasks of the thread `thread`, once each has ended and been delivered, each with its child as it shows then.
+async fn subagents(path: &SocketPath, thread: ThreadId) -> Vec<(Task, Thread)> {
+    let mut client = Client::join(&path.0).await;
+    let mut parent = client.open(thread).await;
+    let ended = |thread: &Thread| thread.tasks.iter().all(|task| task.ended.is_some() && task.delivered.is_some());
+    client.follow_until(&mut parent, ended).await;
+    let mut shown = Vec::new();
+    for task in parent.tasks.clone() {
+        let mut client = Client::join(&path.0).await;
+        let mut child = client.open(task.child).await;
+        client.settle(&mut child).await;
+        shown.push((task, child));
+    }
+    shown
+}
+
+/// How `task` ended, its result as text.
+fn ending(task: &Task) -> (TaskStatus, &str) {
+    let ended = task.ended.as_ref().expect("the task ended");
+    let Attachment::Inline { text, .. } = &ended.result else { panic!("{:?} kept its result in a file", task.title) };
+    (ended.status, text)
+}
+
+/// Codex's subagents are no calls in its conversation: each runs as a child of the thread, holding what it was asked
+/// and what it did there, and comes to its answer as the result of the thread's task.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_of_codexs_runs_as_a_child_whose_answer_ends_its_task() {
+    let path = SocketPath::new();
+    let thread = replayed_at(&path, "t3code/subagent/codex_transcript.ndjson").await;
+
+    let kinds: Vec<_> = conversation(&thread).into_iter().map(|(kind, ..)| kind).collect();
+    assert!(!kinds.contains(&ToolCall), "a subagent showed as a call: {thread:#?}");
+    let subagents = subagents(&path, thread.id).await;
+    assert_eq!(subagents.len(), 2);
+    for ((task, child), file) in subagents.iter().zip(["package.json", "tsconfig.json"]) {
+        let shown = conversation(child);
+        assert!(shown[0].0 == UserMessage && shown[0].1.starts_with(&format!("Read {file} ")), "{shown:?}");
+        assert!(task.title.starts_with(&format!("Read {file} ")), "{task:?}");
+        let read = |text: &str| text.starts_with("Run sed ") && text.ends_with(file);
+        assert!(shown.iter().any(|(kind, text, _)| *kind == ToolCall && read(text)), "{shown:?}");
+        // The recording's anonymized paths differ between what Codex streamed and its whole answer, which is the
+        // result.
+        let (kind, answer, _) = shown.last().unwrap();
+        let (status, result) = ending(task);
+        assert_eq!(
+            (*kind, status, result.lines().next()),
+            (AssistantText, TaskStatus::Completed, answer.lines().next())
+        );
+        assert!(task.native.is_some() && child.delegated_from.as_ref().is_some_and(|from| from.native));
+    }
+}
+
+/// A subagent Codex sends more to runs again as a new task of the thread on the same child, which shows what it was
+/// sent, and comes to its new answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_codex_sends_more_runs_again_as_a_new_task_on_its_child() {
+    let path = SocketPath::new();
+    let thread = replayed_at(&path, "t3code/subagent_continue/codex_transcript.ndjson").await;
+
+    let subagents = subagents(&path, thread.id).await;
+    let [(first, child), (again, _)] = &subagents[..] else { panic!("{subagents:#?}") };
+    assert_eq!(first.child, again.child);
+    assert_eq!(ending(first), (TaskStatus::Completed, "initial subagent response"));
+    assert_eq!(ending(again), (TaskStatus::Completed, "continued subagent response"));
+    assert_eq!(
+        conversation(child),
+        [
+            (UserMessage, "Reply exactly: initial subagent response", false),
+            (AssistantText, "initial subagent response", false),
+            (UserMessage, "Reply exactly: continued subagent response", false),
+            (AssistantText, "continued subagent response", false),
+        ]
+    );
+}
+
+/// A subagent a subagent starts is a task of the child of the one that started it, as T3 Code shows it, after what
+/// that child showed as it started.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagents_own_subagent_is_a_task_of_its_child_after_what_the_child_showed() {
+    let path = SocketPath::new();
+    let mut thread = replayed_at(&path, "t3code/subagent_v2_nested/codex_transcript.ndjson").await;
+
+    let mut paths = Vec::new();
+    for _ in 0..3 {
+        let subagents = subagents(&path, thread.id).await;
+        let [(task, child)] = &subagents[..] else { panic!("{subagents:#?}") };
+        assert_eq!(ending(task), (TaskStatus::Completed, "Hello."));
+        let after = task.after.map(|after| thread.items.iter().find(|item| item.id == after).unwrap().text.as_str());
+        paths.push((task.title.clone(), after.map(str::to_owned)));
+        thread = child.clone();
+    }
+    assert!(thread.tasks.is_empty());
+    let asked = "Spawn one subagent and tell it to spawn its own subagent";
+    assert!(paths[0].1.as_ref().is_some_and(|after| after.starts_with(asked)), "{paths:?}");
+    assert_eq!(paths[1], ("/root/chain_level_1/chain_level_2".to_owned(), Some(String::new())));
+    assert_eq!(paths[2], ("/root/chain_level_1/chain_level_2/say_hello".to_owned(), Some("Run pwd".to_owned())));
+}
+
+/// What a subagent's subagent asks is asked in the thread's turn, as T3 Code asks it in the top-level parent's, and
+/// the answer goes to Codex; the subagent that asked runs the command in its own child.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_subagents_subagent_asks_is_asked_in_the_threads_turn() {
+    let path = SocketPath::new();
+    let thread = replayed_at(&path, "t3code/subagent_v2_nested_approval/codex_transcript.ndjson").await;
+
+    let command = "Run printf 'nested approval fixture' > nested-approval.txt";
+    let asked: Vec<_> = conversation(&thread).into_iter().filter(|(kind, ..)| *kind == PermissionRequest).collect();
+    assert_eq!(asked, [(PermissionRequest, command, false)]);
+    let relays = subagents(&path, thread.id).await;
+    let [(_, relay)] = &relays[..] else { panic!("{relays:#?}") };
+    let nested = subagents(&path, relay.id).await;
+    let [(task, writer)] = &nested[..] else { panic!("{nested:#?}") };
+    assert_eq!(ending(task), (TaskStatus::Completed, "Written."));
+    assert_eq!(conversation(writer)[1], (ToolCall, command, false));
+    assert!(!conversation(writer).iter().any(|(kind, ..)| *kind == PermissionRequest));
 }
