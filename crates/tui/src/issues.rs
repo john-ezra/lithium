@@ -6,10 +6,13 @@
 //! thread can be started from it, in the project bound to its team, with the issue in its box.
 
 use crate::actions::Line;
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::KeysLine;
+use crate::keys::key_named;
+use crate::keys_line::{KeysLine, Shown};
+use crate::window::Window;
 use lithium_protocol::{
     IssueLink, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, ProjectId, TeamIssues, ThreadId,
 };
@@ -73,6 +76,8 @@ pub struct Issues {
     listed: Option<Vec<TeamIssues>>,
     /// The issue chosen, counted through every team's.
     cursor: usize,
+    /// Which lines show of those under the summary: the issues, or the teams.
+    window: Window<usize>,
     /// The key being typed, which nothing draws but as dots, and which goes once it is sent.
     typed: String,
     requests: u64,
@@ -87,7 +92,7 @@ pub struct Issues {
 }
 
 impl Issues {
-    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -102,6 +107,8 @@ impl Issues {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&keys);
         view.visible(false);
+        named.clicked_in(&keys, Shown::Text);
+        let window = Window::over(clicks, &view);
         Self {
             view,
             title,
@@ -115,6 +122,7 @@ impl Issues {
             said: None,
             listed: None,
             cursor: 0,
+            window,
             typed: String::new(),
             requests: 0,
             asked: 0,
@@ -313,6 +321,7 @@ impl Issues {
             () if key.matches("x") && connected => return Some(self.status_ask(LinearAsk::Disconnect)),
             () if key.matches("t") && self.connected() && here.project.is_some() => {
                 self.stage = Stage::Teams { cursor: 0 };
+                self.window.to_first();
             }
             () if key.matches("l") => return self.link(here),
             () if key.matches("n") => {
@@ -339,6 +348,22 @@ impl Issues {
         Some(asked)
     }
 
+    /// Puts the mark on `row`, if it is one of the issues or the teams drawn, as a click on it does: on an issue and no
+    /// more, since each of the keys named does something else with it, and on a team before doing what space does
+    /// there.
+    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+        let at = self.window.pointed(row)?;
+        match self.stage {
+            Stage::Issues => self.cursor = at,
+            Stage::Teams { .. } => {
+                self.stage = Stage::Teams { cursor: at };
+                return key_named("space").map(Pointed::Press);
+            }
+            Stage::Key => return None,
+        }
+        Some(Pointed::Marked)
+    }
+
     /// Draws the view as it stands, from `here`, saying `down` of the link while it is down.
     pub fn draw(&mut self, app: &App, here: &Here, down: Option<&str>, reachable: bool) {
         let (width, height) = self.room.size();
@@ -360,20 +385,25 @@ impl Issues {
             lines.push(Line::text(cut_end(app, &format!(" {}", shown_reason(app, failed)), inside), self.theme.error));
         }
         lines.push(Line::blank());
-        let (body, chosen) = match self.stage {
-            Stage::Issues => self.issue_lines(app, here, inside),
-            Stage::Key => (self.key_lines(app, inside), None),
-            Stage::Teams { cursor } => self.team_lines(app, here, cursor, inside),
+        let (body, chosen, mark) = match self.stage {
+            Stage::Issues => {
+                let (body, chosen) = self.issue_lines(app, here, inside);
+                (body, chosen, self.cursor)
+            }
+            Stage::Key => (self.key_lines(app, inside), None, 0),
+            Stage::Teams { cursor } => {
+                let (body, chosen) = self.team_lines(app, here, cursor, inside);
+                (body, chosen, cursor)
+            }
         };
         let room = usize::from(height).saturating_sub(2);
-        let top = lines.len();
         // The lines above the body stay, and the body scrolls to keep the line chosen in view.
-        let shown = room.saturating_sub(top).max(1);
-        let skip = chosen.map_or(0, |chosen| (chosen + 1).saturating_sub(shown));
-        lines.extend(body.into_iter().skip(skip));
+        let rows = room.saturating_sub(lines.len()).max(1);
+        let shown = self.window.show(body.len(), rows, chosen.map(|chosen| (mark, chosen..chosen + 1)));
+        lines.extend(body.into_iter().skip(shown.start).take(shown.len()));
         self.rows.clear();
         for line in lines.into_iter().take(room) {
-            self.rows.add(&line.view(app));
+            self.rows.add(&line.show(app, &self.window));
         }
         self.keys.set_text(self.named.row(app, self.key_names(here, reachable), usize::from(width)));
     }
@@ -435,7 +465,7 @@ impl Issues {
                 let room = inside.saturating_sub(columns(app, &lead) + columns(app, &end) + 2);
                 let text = format!("{lead}{}", cut_end(app, &one_line(app, &issue.title), room));
                 let color = if issue.closed { theme.muted } else { theme.foreground };
-                lines.push(Line::text(text, color).ending(Some(&end), theme.muted));
+                lines.push(Line::text(text, color).ending(Some(&end), theme.muted).marked(at));
                 at += 1;
             }
             lines.push(Line::blank());
@@ -488,7 +518,7 @@ impl Issues {
             let mark = if at == cursor { "›" } else { " " };
             let check = if bound.iter().any(|held| held.eq_ignore_ascii_case(&team.key)) { "[x]" } else { "[ ]" };
             let text = format!("   {mark} {check} {} ({})", one_line(app, &team.name), team.key);
-            lines.push(Line::text(cut_end(app, &text, inside), theme.foreground));
+            lines.push(Line::text(cut_end(app, &text, inside), theme.foreground).marked(at));
         }
         (lines, Some(chosen))
     }

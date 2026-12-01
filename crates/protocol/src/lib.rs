@@ -64,7 +64,9 @@
 //! holds where it came from as [`Thread::delegated_from`], and its summary names its parent. Once a task ends untold
 //! and the parent runs no turn, the daemon wakes the parent with a message of its own, [`ThreadEvent::WakeWaiting`],
 //! which [`Thread::woken_by`] tells from the user's; a task read through `task_status` instead is told with
-//! [`ThreadEvent::TaskDelivered`].
+//! [`ThreadEvent::TaskDelivered`]. A subagent the agent's provider runs by itself, as Claude's do, is held the same
+//! way, as a [`Task`] whose [`Task::native`] names it, with a child thread that shows what it does and takes no
+//! messages; its end is delivered as it ends, since the agent heard it from its provider.
 //!
 //! A [`ClientMessage::Linear`] asks something of the daemon's connection to Linear, a [`LinearAsk`]: how it stands,
 //! to connect with the user's personal API key or to forget it, which teams a project's issues come from, the issues
@@ -205,7 +207,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 62;
+pub const PROTOCOL_VERSION: u32 = 63;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1198,6 +1200,12 @@ pub enum ThreadEvent {
         status: TaskStatus,
         result: Attachment,
     },
+    /// The subagent the agent's provider runs as the task numbered `task` says what it is doing now, as
+    /// [`Task::progress`], which the daemon does not keep.
+    TaskProgressed {
+        task: u32,
+        progress: String,
+    },
     /// The agent read what the task numbered `task` came to, or is not to be told of it, as once the thread is stopped
     /// or its agent cancels the task, which is then not woken for, whether or not it has ended yet.
     TaskDelivered {
@@ -1363,6 +1371,20 @@ pub struct Task {
     /// How its end reached the thread's agent, once it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered: Option<Delivery>,
+    /// The provider's own name for the task, for a subagent the agent's provider runs by itself, which the daemon
+    /// shows as a child thread that takes no messages; none for a task delegated through the daemon's tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<String>,
+    /// What the provider last said its subagent is doing, while it runs, in a line for the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+}
+
+impl Task {
+    /// Whether the agent's provider runs it by itself, as [`Self::native`] says.
+    pub fn is_native(&self) -> bool {
+        self.native.is_some()
+    }
 }
 
 /// How a [`Task`] ended.
@@ -1403,6 +1425,10 @@ pub struct DelegatedFrom {
     pub task: u32,
     /// The task's title, which is the child's.
     pub title: String,
+    /// Whether the parent's provider runs the child by itself, as a subagent of its own, as [`Task::native`] says,
+    /// so that the child shows what the subagent does and takes no messages.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2335,6 +2361,12 @@ impl Thread {
             ThreadEvent::TaskEnded { task, status, result } => {
                 if let Some(task) = self.task_mut(*task) {
                     task.ended = Some(TaskEnd { status: *status, result: result.clone() });
+                    task.progress = None;
+                }
+            }
+            ThreadEvent::TaskProgressed { task, progress } => {
+                if let Some(task) = self.task_mut(*task).filter(|task| task.ended.is_none()) {
+                    task.progress = Some(progress.clone());
                 }
             }
             ThreadEvent::TaskDelivered { task } => {

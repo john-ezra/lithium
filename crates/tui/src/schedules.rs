@@ -2,11 +2,14 @@
 //! each with its title, when it runs and when next, how its last run went, and its prompt, or why that run failed.
 //! The user adds a task, runs one now, pauses or resumes one, and deletes one, which asks to be confirmed first.
 
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::ARM_AFTER;
 use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::KeysLine;
+use crate::keys::key_named;
+use crate::keys_line::{KeysLine, Shown};
+use crate::window::Window;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
@@ -103,6 +106,10 @@ pub struct Schedules {
     /// Whether the daemon has told of its tasks on this connection.
     told: bool,
     cursor: usize,
+    /// Which of the tasks show.
+    window: Window<usize>,
+    /// The rows of the form of a new task, and its days, which stay as they were made.
+    form_rows: Window<FormRow>,
     adding: Option<Form>,
     confirming: Option<Confirming>,
     /// What the view says, until the next key: why something was not done.
@@ -113,6 +120,13 @@ pub struct Schedules {
     theme: Theme,
     /// Where it draws.
     room: Room,
+}
+
+/// A row of the form of a new task that a click acts on: a field, or one of its days.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormRow {
+    Field(Field),
+    Day(usize),
 }
 
 const KEYS: &[Hint] = &[
@@ -158,7 +172,7 @@ const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const WHEN_FORMAT: &str = "%Y-%m-%d %H:%M";
 
 impl Schedules {
-    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let zone_text = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -176,6 +190,10 @@ impl Schedules {
         let form = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).visible(false);
         let day_texts: Vec<Text> =
             WEEKDAYS.iter().map(|day| Text::new(app, format!(" {day} ")).wrap(WrapMode::None)).collect();
+        let form_rows = Window::new(clicks);
+        for (day, text) in day_texts.iter().enumerate() {
+            form_rows.row(text, FormRow::Day(day));
+        }
         let field_rows: Vec<FieldRow> = ALL_FIELDS
             .iter()
             .map(|&field| {
@@ -194,6 +212,7 @@ impl Schedules {
                     Field::Days => day_texts.iter().fold(row.clone(), |row, day| row.add(day)),
                     Field::Project | Field::Workspace | Field::Repeats => row.add(&value),
                 };
+                form_rows.row(&row, FormRow::Field(field));
                 form.add(&row);
                 FieldRow { field, row, mark, label, value }
             })
@@ -203,6 +222,8 @@ impl Schedules {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&form).child(&notice).child(&keys);
         view.visible(false);
+        named.clicked_in(&keys, Shown::Text);
+        let window = Window::over(clicks, &view);
         Self {
             view,
             title,
@@ -224,6 +245,8 @@ impl Schedules {
             zone: TimeZone::UTC,
             told: false,
             cursor: 0,
+            window,
+            form_rows,
             adding: None,
             confirming: None,
             said: None,
@@ -353,6 +376,31 @@ impl Schedules {
             () => {}
         }
         None
+    }
+
+    /// Puts the mark on `row`, if it is one drawn, as a click on it does. A task takes the mark and no more, since each
+    /// of the keys named does something else with it, and not while a deletion asks to be confirmed. A field of a new
+    /// task takes the keyboard: one that is typed in and no more, one that is chosen with what the right arrow does
+    /// there, and a day with what space does.
+    pub fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
+        let Some(pointed) = self.form_rows.pointed(row) else {
+            let idle = self.adding.is_none() && self.confirming.is_none();
+            self.cursor = self.window.pointed(row).filter(|_| idle)?;
+            return Some(Pointed::Marked);
+        };
+        let form = self.adding.as_mut().filter(|form| form.sent.is_none())?;
+        let press = match pointed {
+            FormRow::Field(field) => {
+                form.field = field;
+                matches!(field, Field::Project | Field::Workspace | Field::Repeats).then_some("right")
+            }
+            FormRow::Day(day) => {
+                (form.field, form.day) = (Field::Days, day);
+                Some("space")
+            }
+        };
+        self.focus(app);
+        Some(press.and_then(key_named).map_or(Pointed::Marked, Pointed::Press))
     }
 
     /// Takes it that the view shows again, having been covered, so that a deletion it asks to be confirmed is confirmed
@@ -608,8 +656,8 @@ impl Schedules {
         }
         let per_task = 2;
         let fit = (room / per_task).max(1);
-        let top = (self.cursor + 1).saturating_sub(fit);
-        for (at, task) in self.tasks.iter().enumerate().skip(top).take(fit) {
+        let shown = self.window.show_with(self.tasks.len(), fit, self.cursor);
+        for (at, task) in self.tasks.iter().enumerate().skip(shown.start).take(shown.len()) {
             let chosen = at == self.cursor;
             let (state, color) = match task.last_run_status {
                 RunStatus::Never => ("", theme.muted),
@@ -641,6 +689,8 @@ impl Schedules {
             };
             below.add(&Text::new(app, " ".repeat(2 + STATE_COLUMNS)).shrink(0.0).wrap(WrapMode::None));
             below.add(&Text::new(app, cut_end(app, &one_line(app, said), rest)).fg(said_color).wrap(WrapMode::None));
+            self.window.row(&line, at);
+            self.window.row(&below, at);
             self.rows.add(&line);
             self.rows.add(&below);
         }

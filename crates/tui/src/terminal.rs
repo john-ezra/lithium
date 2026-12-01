@@ -14,9 +14,12 @@
 //! whose room the terminal takes. Once the terminal no longer runs, the emulator takes nothing at all, and nothing can
 //! give it focus.
 
+use crate::click::Clicks;
 use crate::conversation::ARM_AFTER;
 use crate::fit::{columns, cut_end, cut_start, one_line};
 use crate::frame::Room;
+use crate::keys::key_named;
+use crate::keys_line::{self, Line, Named};
 use lithium_protocol::{Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalSize, ThreadId, ThreadState};
 use opentui::input::KeyEventKind;
 use opentui::native::WrapMode;
@@ -58,7 +61,7 @@ const OPENING_DROPPED: &str = "the link to the daemon dropped before it opened";
 
 /// What the bar asks before the terminal is closed, in place of what it names, and the keys that answer it.
 const CLOSE_ASKED: &str = "Close terminal? This stops what runs in it.";
-const CLOSE_KEYS: &str = "ctrl+y close · any other key keeps it";
+const CLOSE_KEYS: [(&str, &str); 2] = [("ctrl+y close", "ctrl+y"), ("any other key keeps it", "escape")];
 
 /// The page that shows a thread's terminal in the thread's place, hidden until it does.
 pub struct TerminalPage {
@@ -66,6 +69,8 @@ pub struct TerminalPage {
     bar: View,
     title: Text,
     status: Text,
+    /// The keys the status names, which a click presses.
+    named: Named,
     /// Under the bar, where the terminal is drawn, or what is said in its place.
     area: View,
     said: Text,
@@ -143,10 +148,12 @@ impl Held {
 }
 
 impl TerminalPage {
-    pub fn new(app: &App, room: &Room) -> Self {
+    pub fn new(app: &App, room: &Room, clicks: &Clicks) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
+        let named = Named::new(clicks);
+        named.clicked_in(&status, keys_line::Shown::Text);
         let bar =
             View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
         let said = Text::new(app, "").padding_x(1).wrap(WrapMode::Word);
@@ -157,6 +164,7 @@ impl TerminalPage {
             bar,
             title,
             status,
+            named,
             area,
             said,
             theme,
@@ -372,6 +380,7 @@ impl TerminalPage {
             (_, None) => crate::list::state_word(state, &self.theme).0.to_owned(),
         };
         let close = keys.close.as_ref().filter(|_| shown.may_run() && down.is_none());
+        // What the status says, each part with the key it names, if it names one.
         let named = |plain: bool| {
             let back = match (asking, plain) {
                 (true, true) => "answer in thread",
@@ -379,24 +388,33 @@ impl TerminalPage {
                 (false, true) => "back to thread",
                 (false, false) => "thread",
             };
-            let back = keys.back.as_ref().map(|key| format!("{key} {back}"));
-            let close = close.map(|key| format!("{key} {}", if plain { "close terminal" } else { "close" }));
-            [Some(word.clone()), back, close].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+            let back = keys.back.as_ref().map(|key| (format!("{key} {back}"), Some(key)));
+            let close =
+                close.map(|key| (format!("{key} {}", if plain { "close terminal" } else { "close" }), Some(key)));
+            [Some((word.clone(), None)), back, close].into_iter().flatten().collect::<Vec<_>>()
+        };
+        let said = |parts: &[(String, Option<&String>)]| {
+            parts.iter().map(|(part, _)| part.as_str()).collect::<Vec<_>>().join(" · ")
         };
         let width = usize::from(self.room.width());
         // The keys in plain words while the word that names the page fits beside them, with the bar's margins and a
         // gap, and else in a word each.
-        let plain = Some(named(true)).filter(|status| columns(app, status) + columns(app, "terminal") + 4 <= width);
-        let status = match closing {
-            true => CLOSE_KEYS.to_owned(),
+        let plain =
+            Some(named(true)).filter(|parts| columns(app, &said(parts)) + columns(app, "terminal") + 4 <= width);
+        let asked = CLOSE_KEYS.map(|(part, key)| (part.to_owned(), key.to_owned()));
+        let parts = match closing {
+            true => asked.iter().map(|(part, key)| (part.clone(), Some(key))).collect(),
             false => plain.unwrap_or_else(|| named(false)),
         };
+        let status = said(&parts);
         let (background, foreground) = match asking || closing {
             true => (self.theme.warning, crate::theme::painted(&self.theme).background),
             false => (self.theme.highlight_bg, self.theme.highlight_fg),
         };
         // The bar's margins, and a gap before the status.
         let status = cut_end(app, &status, width.saturating_sub(2));
+        let pressed = parts.iter().map(|(part, key)| (part.as_str(), key.and_then(|key| key_named(key))));
+        self.named.show(vec![Line::of(app, 0, pressed, columns(app, &status))]);
         let room = width.saturating_sub(4 + columns(app, &status));
         let folder = one_line(app, folder);
         // The folder, cut from its start, beside the word that names the page, while a column of it and the ellipsis

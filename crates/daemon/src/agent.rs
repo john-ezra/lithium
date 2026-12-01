@@ -3,6 +3,7 @@
 use crate::account::Account;
 use crate::attachments::Attached;
 use crate::store::Store;
+use crate::subagents::Subagents;
 use crate::thread::Record;
 use lithium_protocol::{
     Answer, Attachment, Command, CommandList, Context, Input, ItemId, ItemKind, Limit, ModelList, Question, Reply,
@@ -442,6 +443,12 @@ impl Turn {
     /// none for a turn the agent started by itself.
     pub fn attachments(&self) -> &[Attached] {
         &self.attached
+    }
+
+    /// How the agent tells the daemon of the subagents its provider runs for the thread, during this turn and after
+    /// it, as [`Subagents`] says.
+    pub fn subagents(&self) -> Subagents {
+        Subagents::of(self.record.clone())
     }
 
     /// The thread the turn is in.

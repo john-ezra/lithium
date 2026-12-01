@@ -119,6 +119,8 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
             after,
             ended: None,
             delivered: None,
+            native: None,
+            progress: None,
         })
         .map_err(not_kept)?;
     let task = match begun {
@@ -158,8 +160,11 @@ async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: 
 
 /// Stops `thread`, as the user's stop does, and T3 Code's: the messages that wait are held, its pull request watches
 /// end, each task it delegated that has yet to end is stopped as [`cancel`] stops it, down the tree, and the turn that
-/// runs, if one does, is interrupted.
+/// runs, if one does, is interrupted. A subagent's child, which its provider runs, is left as it is.
 pub(crate) fn stop(daemon: &Daemon, thread: &Thread) {
+    if thread.delegated_from().is_some_and(|from| from.native) {
+        return;
+    }
     // Before the turn is interrupted, so that the next message is not given to its agent as the turn ends.
     thread.hold_waiting();
     thread.end_watches();
@@ -171,8 +176,12 @@ pub(crate) fn stop(daemon: &Daemon, thread: &Thread) {
 
 /// Cancels `task` of `parent`: its end wakes nothing, and its child, if it has yet to end, never starts, if it is
 /// still being made, or else has what waits in it withdrawn and is stopped as [`stop`] says, so that its own children
-/// are too. A task that has ended keeps what it came to.
+/// are too. A task that has ended keeps what it came to. A subagent the agent's provider runs is the provider's to
+/// stop, as the turn it runs in is interrupted.
 pub(crate) fn cancel(daemon: &Daemon, parent: &Thread, task: &Task) {
+    if task.is_native() {
+        return;
+    }
     if task.machine.is_some() {
         if let Some(parent) = daemon.thread(parent.id()) {
             remote::cancel(daemon.machines.clone(), parent, task, None);
@@ -313,7 +322,7 @@ async fn result(
 
 /// `text` as the parent `thread` keeps it: whole in its file up to [`WAKE_BUDGET`], and else once among the stored
 /// content, or whole after all where it cannot be stored.
-async fn kept(store: &Store, thread: ThreadId, text: String) -> Attachment {
+pub(crate) async fn kept(store: &Store, thread: ThreadId, text: String) -> Attachment {
     if text.len() <= WAKE_BUDGET {
         return inline(text);
     }
@@ -328,7 +337,7 @@ async fn kept(store: &Store, thread: ThreadId, text: String) -> Attachment {
 /// What a task's result is.
 const MEDIA_TYPE: &str = "text/markdown";
 
-fn inline(text: String) -> Attachment {
+pub(crate) fn inline(text: String) -> Attachment {
     Attachment::Inline { media_type: MEDIA_TYPE.to_owned(), text }
 }
 
@@ -406,7 +415,7 @@ async fn changed(events: &mut Option<broadcast::Receiver<ThreadEvent>>) -> Resul
 }
 
 /// The task's title: the one asked for, or the task's first line, cut to [`TITLE_LIMIT`] characters.
-fn title(asked: Option<&str>, task: &str) -> String {
+pub(crate) fn title(asked: Option<&str>, task: &str) -> String {
     let line = asked.map(str::trim).filter(|title| !title.is_empty());
     let line = line.or_else(|| task.lines().map(str::trim).find(|line| !line.is_empty())).unwrap_or("Delegated task");
     match line.char_indices().nth(TITLE_LIMIT) {

@@ -5,11 +5,13 @@
 //! question has shown, its message chosen and unchanged, for [`ARM_AFTER`], as the list's question to delete does, and
 //! acts only while the keys line has room to name it, which leaves ctrl+w off first.
 
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::ARM_AFTER;
 use crate::fit::{cut_end, one_line, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::KeysLine;
+use crate::keys_line::{KeysLine, Shown};
+use crate::window::Window;
 use lithium_protocol::{ItemId, ItemKind, Thread, ThreadId};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -51,6 +53,8 @@ pub struct Rewind {
     messages: Vec<(ItemId, String)>,
     /// The message chosen.
     cursor: usize,
+    /// Which of the messages show.
+    window: Window<usize>,
     /// Whether the thread is in a worktree the daemon made, where the files may be reverted too.
     worktree: bool,
     /// Whether the question, as it shows now, has shown for long enough that its keys act; a new one for each showing:
@@ -63,7 +67,7 @@ pub struct Rewind {
 }
 
 impl Rewind {
-    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
         let title = Text::new(app, TITLE).fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -72,6 +76,8 @@ impl Rewind {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&said).child(&rows).child(&keys);
         view.visible(false);
+        named.clicked_in(&keys, Shown::Text);
+        let window = Window::over(clicks, &view);
         let armed = Rc::default();
         let messages = Vec::new();
         Self {
@@ -83,6 +89,7 @@ impl Rewind {
             thread: None,
             messages,
             cursor: 0,
+            window,
             worktree: false,
             armed,
             showing: None,
@@ -143,6 +150,13 @@ impl Rewind {
         None
     }
 
+    /// Puts the mark on `row`, if it is one of the messages drawn, as a click on it does, and no more: the keys that
+    /// rewind to before it say which way, and act once it has shown so for [`ARM_AFTER`].
+    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+        self.cursor = self.window.pointed(row)?;
+        Some(Pointed::Marked)
+    }
+
     /// Draws the question as it stands, its keys acting once it has shown so for [`ARM_AFTER`].
     pub fn draw(&mut self, app: &App) {
         let (width, height) = self.room.size();
@@ -157,10 +171,11 @@ impl Rewind {
         self.keys.set_text(self.keys_line(app));
         self.rows.clear();
         let room = usize::from(height).saturating_sub(3 + said.len());
-        let top = (self.cursor + 1).saturating_sub(room);
-        for (at, (_, text)) in self.messages.iter().enumerate().skip(top).take(room) {
+        let shown = self.window.show_with(self.messages.len(), room, self.cursor);
+        for (at, (_, text)) in self.messages.iter().enumerate().skip(shown.start).take(shown.len()) {
             let chosen = at == self.cursor;
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
+            self.window.row(&view, at);
             if chosen {
                 view.bg(self.theme.surface);
             }

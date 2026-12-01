@@ -16,6 +16,13 @@ use std::num::NonZeroU32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Key(u64);
 
+impl Key {
+    /// The number it names its item by.
+    pub fn number(self) -> u64 {
+        self.0
+    }
+}
+
 /// One change to the turn, in the order the lines call for them.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
@@ -460,6 +467,9 @@ const QUESTION_TOOL: &str = "AskUserQuestion";
 /// The tool Claude asks to leave plan mode with, proposing its plan.
 const PLAN_EXIT_TOOL: &str = "ExitPlanMode";
 
+/// The tool Claude starts a subagent with, which shows as a task of the thread's, as T3 Code shows it, not as a call.
+pub const SUBAGENT_TOOL: &str = "Agent";
+
 /// What the turn says of a message sent into it that Claude Code dropped from its queue unread.
 const DROPPED: &str =
     "Claude did not take the message sent into this turn, so it has not read it. Send it again to have it answered.";
@@ -489,9 +499,9 @@ pub struct Translator {
     streaming: Option<Streaming>,
     /// The turn's tool calls, by the id their results name.
     tools: HashMap<String, Key>,
-    /// The turn's calls of the question tool, which are shown as the questions they ask, by the id their results
-    /// name, and what each would show as a call: one that fails shows as a call, since then no question shows what
-    /// came of it.
+    /// The turn's calls of the question tool, which are shown as the questions they ask, and of the Agent tool, which
+    /// are shown as the subagents they start, by the id their results name, and what each would show as a call: one
+    /// that fails shows as a call, since then no question shows what came of it, nor any subagent, unless one started.
     unshown: HashMap<String, String>,
     /// The turn's permission requests, by the adapter's id for each, and the id of the call each is about, if the
     /// turn holds that call.
@@ -765,6 +775,9 @@ impl Translator {
                     steps.push(Step::Settings { said, mode: Some(mode) });
                 }
             }
+            Message::System { subtype, tool_use_id: Some(call), .. } if subtype == "task_started" => {
+                self.subagent_started(&call);
+            }
             Message::System { subtype, tasks, .. } if subtype == "background_tasks_changed" => {
                 steps.push(Step::Background(works(tasks)));
             }
@@ -777,28 +790,7 @@ impl Translator {
                 message: UserMessage { content: UserContent::Blocks(blocks) },
                 parent_tool_use_id: None,
                 tool_result_meta,
-            } => {
-                let stopped: Vec<String> = tool_result_meta
-                    .into_iter()
-                    .flat_map(|meta| meta.0)
-                    .filter_map(|meta| match meta {
-                        Maybe::Expected(meta) if meta.non_execution_kind.as_deref() == Some(STOPPED_BY_USER) => {
-                            Some(meta.id)
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                for (_, block) in blocks.read("block", "a user message", &mut steps) {
-                    if let UserBlock::ToolResult { tool_use_id, is_error, content } = block {
-                        let ended = match (is_error == Some(true), stopped.contains(&tool_use_id)) {
-                            (true, true) => Ended::Stopped,
-                            (true, false) => Ended::Failed,
-                            (false, _) => Ended::Done,
-                        };
-                        self.tool_result(&tool_use_id, ended, content, &mut steps);
-                    }
-                }
-            }
+            } => self.tool_results(blocks, tool_result_meta, None, &mut steps),
             // A result that names no message ends no turn that answers one: it may be Claude Code's account of its
             // own failure, which is why the turn failed should the adapter stop before the turn's own result.
             Message::Result { subtype, is_error, result, errors, startup_failure_reason, .. }
@@ -879,6 +871,61 @@ impl Translator {
             _ => {}
         }
         Ok(steps)
+    }
+
+    /// Hears that the call `call` started a subagent, which shows what came of the call from now on, so that the call
+    /// never shows, as T3 Code settles such a call's result on its subagent.
+    pub fn subagent_started(&mut self, call: &str) {
+        self.unshown.remove(call);
+    }
+
+    /// The steps a message of a subagent's own, `line`, calls for in the subagent's conversation, as the same message of
+    /// Claude's calls for in a turn: its replies, its thinking, and its calls and what they returned, each whole, since
+    /// Claude Code streams nothing of a subagent's. Any other line calls for nothing.
+    pub fn subagent(&mut self, line: &str) -> Vec<Step> {
+        let mut steps = Vec::new();
+        match decode(line) {
+            Ok(Message::Assistant { message, parent_tool_use_id: Some(_), .. }) => self.whole(message, &mut steps),
+            Ok(Message::User {
+                message: UserMessage { content: UserContent::Blocks(blocks) },
+                parent_tool_use_id: Some(own),
+                tool_result_meta,
+            }) => self.tool_results(blocks, tool_result_meta, Some(&own), &mut steps),
+            _ => {}
+        }
+        steps
+    }
+
+    /// Ends each call whose result `blocks` hold, as [`Self::tool_result`] says, by how Claude Code says beside them,
+    /// in `meta`, that each ended; but for a result for the call `own`, the subagent's own, as T3 Code passes it over.
+    fn tool_results(
+        &mut self,
+        blocks: Each<UserBlock>,
+        meta: Option<Each<CallMeta>>,
+        own: Option<&str>,
+        steps: &mut Vec<Step>,
+    ) {
+        let stopped: Vec<String> = meta
+            .into_iter()
+            .flat_map(|meta| meta.0)
+            .filter_map(|meta| match meta {
+                Maybe::Expected(meta) if meta.non_execution_kind.as_deref() == Some(STOPPED_BY_USER) => Some(meta.id),
+                _ => None,
+            })
+            .collect();
+        for (_, block) in blocks.read("block", "a user message", steps) {
+            if let UserBlock::ToolResult { tool_use_id, is_error, content } = block {
+                if own == Some(tool_use_id.as_str()) {
+                    continue;
+                }
+                let ended = match (is_error == Some(true), stopped.contains(&tool_use_id)) {
+                    (true, true) => Ended::Stopped,
+                    (true, false) => Ended::Failed,
+                    (false, _) => Ended::Done,
+                };
+                self.tool_result(&tool_use_id, ended, content, steps);
+            }
+        }
     }
 
     /// Shows how a compaction of the context ended, as `message` says, as T3 Code shows it: done at the boundary
@@ -967,6 +1014,10 @@ impl Translator {
                 }
                 // Its plan shows as Claude proposes it, and the call, which is always denied, is no failure.
                 ContentBlock::ToolUse { name, .. } if name == PLAN_EXIT_TOOL => continue,
+                ContentBlock::ToolUse { id, name, input } if name == SUBAGENT_TOOL => {
+                    self.unshown.insert(id, input.summary(name));
+                    continue;
+                }
                 ContentBlock::ToolUse { id, name, input } => {
                     let key = self.keys.next();
                     self.tools.insert(id, key);
@@ -1055,6 +1106,9 @@ enum Message {
         permission_mode: Option<String>,
         #[serde(default, deserialize_with = "lenient")]
         tasks: Option<Vec<Task>>,
+        /// The call a task that `task_started` says started answers.
+        #[serde(default, deserialize_with = "lenient")]
+        tool_use_id: Option<String>,
         /// What `status` says Claude Code is doing, such as compacting the context.
         #[serde(default, deserialize_with = "lenient")]
         status: Option<String>,

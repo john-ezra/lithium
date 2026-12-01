@@ -7,6 +7,7 @@ use crate::delegation;
 use crate::naming::{Said, TitledFrom, Titling};
 use crate::settle;
 use crate::store::{Journal, Settling, Store, StoredThread, Unrecorded};
+use crate::subagents::Natives;
 use crate::watch::{self, WatchRead};
 use lithium_protocol::{
     Answer, Attachment, CommandList, Context, DelegatedFrom, Head, Input, IssueLink, Item, ItemId, ItemKind, ItemState,
@@ -128,10 +129,11 @@ impl Thread {
         list: Listing,
         account: Account,
     ) -> Self {
-        Self::start_with(stored, store, agent, list, account, None)
+        Self::start_with(stored, store, agent, list, account, None, Natives::none())
     }
 
-    /// Starts the thread as [`Self::start`] does, keeping `checkpoints` of its folder at each turn, if given.
+    /// Starts the thread as [`Self::start`] does, keeping `checkpoints` of its folder at each turn, if given, and
+    /// telling `natives` what its agent says of the subagents its provider runs.
     pub(crate) fn start_with(
         stored: StoredThread,
         store: Store,
@@ -139,9 +141,10 @@ impl Thread {
         list: Listing,
         account: Account,
         checkpoints: Option<Checkpoints>,
+        natives: Natives,
     ) -> Self {
         let (id, handed, started_by) = (stored.thread.id, stored.handed, stored.thread.started_by);
-        let record = Arc::new(Record::open(stored, list));
+        let record = Arc::new(Record { natives, ..Record::open(stored, list) });
         let limits = account.follow(&record);
         if let Some(turn) = Turn::left_running(record.clone(), store.clone(), account.clone()) {
             turn.finish(Ending::Failed(TurnFailed(
@@ -272,6 +275,12 @@ impl Thread {
     /// Records that the agent read what the task `task` came to, if it has ended and was not delivered before.
     pub(crate) fn deliver(&self, task: u32) {
         self.record.deliver(task);
+    }
+
+    /// Tells the thread's clients what the subagent the task `task` runs as says it is doing now, as
+    /// [`Task::progress`] says, if the task has yet to end.
+    pub(crate) fn progress(&self, task: u32, progress: String) {
+        self.record.progress(task, progress);
     }
 
     /// Records that the agent is not to be told what the task `task` comes to, unless it was told already, so that
@@ -1032,6 +1041,8 @@ impl HeldSummary<'_> {
 /// events it then receives never overlap or leave a gap.
 pub(crate) struct Record {
     state: Mutex<State>,
+    /// Where the agent's word of the subagents its provider runs goes.
+    natives: Natives,
 }
 
 struct State {
@@ -1114,6 +1125,7 @@ impl Record {
                 notice: None,
                 settling,
             }),
+            natives: Natives::none(),
         }
     }
 
@@ -1124,6 +1136,16 @@ impl Record {
     fn lock(&self) -> MutexGuard<'_, State> {
         // Nothing panics while the lock is held except on a bug that already corrupted the thread.
         self.state.lock().expect("the thread record is consistent")
+    }
+
+    /// Where the agent's word of the subagents its provider runs goes.
+    pub(crate) fn natives(&self) -> &Natives {
+        &self.natives
+    }
+
+    /// The thread's latest item, if it has any.
+    pub(crate) fn latest_item(&self) -> Option<ItemId> {
+        self.lock().thread.items.last().map(|item| item.id)
     }
 
     /// The item that opened the running turn, if a turn is running.
@@ -1282,14 +1304,28 @@ impl Record {
     }
 
     /// Records that the task `task` ended as `status` says, with `result`, unless it ended already, and says whether a
-    /// wake was queued for it then, as one is when no turn runs.
+    /// wake was queued for it then, as one is when no turn runs. A subagent the agent's provider ran is delivered as it
+    /// ends, since the agent heard of its end from its provider.
     fn end_task(&self, task: u32, status: TaskStatus, result: Attachment) -> bool {
         let mut state = self.lock();
-        if state.thread.task(task).is_none_or(|task| task.ended.is_some()) {
+        let Some(native) = state.thread.task(task).filter(|task| task.ended.is_none()).map(Task::is_native) else {
+            return false;
+        };
+        Self::publish_locked(&mut state, ThreadEvent::TaskEnded { task, status, result });
+        if native {
+            Self::publish_locked(&mut state, ThreadEvent::TaskDelivered { task });
             return false;
         }
-        Self::publish_locked(&mut state, ThreadEvent::TaskEnded { task, status, result });
         state.turn.is_none() && Self::wake_locked(&mut state)
+    }
+
+    /// Tells the thread's clients what the subagent the task `task` runs as says it is doing now, if it has yet to
+    /// end, which the file does not keep.
+    fn progress(&self, task: u32, progress: String) {
+        let mut state = self.lock();
+        if state.thread.task(task).is_some_and(|task| task.ended.is_none()) {
+            Self::tell_locked(&mut state, ThreadEvent::TaskProgressed { task, progress });
+        }
     }
 
     /// Records that the agent read what the task `task` came to, if it has ended and was not delivered before.
@@ -1375,9 +1411,14 @@ impl Record {
 
     /// Records that the user interrupted the turn that the item `turn` opened, or with `None` the turn that runs, if
     /// that turn is running, taken up or not, and has not been interrupted already, and tells its agent, first
-    /// holding every message that waits if `hold`. The requests and questions still open end unanswered then.
+    /// holding every message that waits if `hold`. The requests and questions still open end unanswered then. A
+    /// subagent's child is not interrupted.
     fn interrupt(&self, turn: Option<ItemId>, hold: bool) {
         let mut state = self.lock();
+        // A subagent's child shows what its provider runs, which the user does not interrupt from here.
+        if state.thread.delegated_from.as_ref().is_some_and(|from| from.native) {
+            return;
+        }
         let pending = state.turn.as_ref().and_then(|running| running.pending);
         if turn.is_some_and(|turn| state.thread.running_turn != Some(turn) && pending != Some(turn)) {
             return;

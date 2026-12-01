@@ -5,13 +5,16 @@
 //! event come draws; only what the user opened is its own. It knows nothing of other threads, and says what the
 //! user's keys asked of the daemon rather than send it.
 
+use crate::click::{Clicked, Clicks};
 use crate::find::{self, Look};
 use crate::fit::{
     broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
 };
 use crate::frame::Room;
-use crate::keys::Hint;
+use crate::keys::{Hint, key_named};
+use crate::keys_line::{self, Line, Named};
 use crate::steps::{self, Fold, Run};
+use crate::window::Window;
 use crate::{attach, input, page};
 use lithium_protocol::{
     Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
@@ -101,6 +104,8 @@ pub struct Conversation {
     opened: HashSet<ItemId>,
     /// The runs opened to their steps, by the step that leads each.
     opened_runs: HashSet<ItemId>,
+    /// The line of each step and of each run, which a click opens or closes.
+    steps: Window<Mark>,
     /// The content kept by the daemon that opened calls asked for, by its hash.
     contents: HashMap<ContentHash, Fetched>,
     /// Under the conversation, shown only while a message waits.
@@ -125,7 +130,7 @@ impl Conversation {
     /// `reachable`. It is not yet on screen, as [`Conversation::set_showing`] says it is, nor given rows, as
     /// [`Conversation::fit`] gives them, and its answer keys act only once the request that asks has been on screen
     /// with them for a moment, whatever showed before.
-    pub fn new(app: &App, room: &Room, thread: Thread, reachable: bool) -> Rc<RefCell<Self>> {
+    pub fn new(app: &App, room: &Room, thread: Thread, reachable: bool, clicks: &Clicks) -> Rc<RefCell<Self>> {
         let column = View::new(app).column().gap(1);
         let waiting = View::new(app).column().gap(1).visible(false);
         // Never focused, so that a click in the conversation leaves the keyboard with the message box.
@@ -133,7 +138,7 @@ impl Conversation {
         // The content's own margin on the right, which sets it off from the scrollbar at the terminal's edge.
         scroll.content_view().padding_edge(Edge::Right, 1);
         scroll.add(&column).add(&waiting);
-        let panel = Panel::new(app);
+        let panel = Panel::new(app, clicks);
         let view = View::new(app).column().child(&scroll).child(&panel.view);
         let conversation = Rc::new_cyclic(|me| {
             RefCell::new(Self {
@@ -166,6 +171,7 @@ impl Conversation {
                 marked: None,
                 opened: HashSet::new(),
                 opened_runs: HashSet::new(),
+                steps: Window::new(clicks),
                 contents: HashMap::new(),
                 waiting,
                 waiting_messages: Vec::new(),
@@ -355,6 +361,7 @@ impl Conversation {
     fn draw_afresh(&mut self, app: &App) {
         self.width = self.room.width();
         self.column.clear();
+        self.steps.afresh();
         self.items.clear();
         self.at.clear();
         self.runs.clear();
@@ -387,7 +394,7 @@ impl Conversation {
         if let Some(item) = changed_by(event) {
             self.draw(app, item);
         }
-        if let ThreadEvent::TaskEnded { task, .. } = event {
+        if let ThreadEvent::TaskEnded { task, .. } | ThreadEvent::TaskProgressed { task, .. } = event {
             self.draw_card(app, *task);
         }
         self.follow_asking(app);
@@ -476,10 +483,12 @@ impl Conversation {
     }
 
     /// Draws the card of the task `id` as the thread now has it: where it stands, what it is, what it runs on, and
-    /// once it has ended, the opening of what it came to; or hides it behind a closed fold.
+    /// the opening of what it came to once it has ended, or while it runs, what its provider last said it was doing,
+    /// as T3 Code's card shows either; or hides it behind a closed fold.
     fn draw_card(&self, app: &App, id: u32) {
         let (Some(card), Some(task)) = (self.cards.get(&id), self.thread.task(id)) else { return };
         card.view.visible(!self.folded_cards.get(&id).is_some_and(|under| !self.opened_folds.contains(under)));
+        let kind = if task.is_native() { "Subagent" } else { "Delegated task" };
         let state = task.ended.as_ref().map_or("running", |ended| outcome(ended.status));
         let on = match &task.selection {
             Some(selection) => selection.model.as_ref().map_or("its default model", |model| model.name.as_str()),
@@ -489,14 +498,16 @@ impl Conversation {
         if let Some(machine) = &task.machine {
             runs_on = format!("{runs_on} · on {}", one_line(app, machine));
         }
-        let lines = [format!("Delegated task · {state}"), one_line(app, &task.title), runs_on];
+        let lines = [format!("{kind} · {state}"), one_line(app, &task.title), runs_on];
         card.heading.set_text(lines.join("\n"));
         let result = task.ended.as_ref().map(|ended| match &ended.result {
             Attachment::Inline { text, .. } => printable(text),
             Attachment::Stored { preview, .. } => preview.as_deref().map(printable).unwrap_or_default(),
             Attachment::File { .. } => String::new(),
         });
-        let opening: Vec<&str> = result.iter().flat_map(|result| result.lines()).take(RESULT_LINES).collect();
+        let progress = task.progress.as_deref().map(|progress| one_line(app, progress));
+        let detail = result.or(progress);
+        let opening: Vec<&str> = detail.iter().flat_map(|detail| detail.lines()).take(RESULT_LINES).collect();
         card.result.set_text(opening.join("\n")).visible(!opening.is_empty());
     }
 
@@ -535,6 +546,7 @@ impl Conversation {
             ItemKind::ToolCall | ItemKind::Thinking => {
                 let view = View::new(app).column();
                 let lines = Lines::new(app, &view);
+                self.steps.row(&lines.row, Mark::Step(item.id));
                 let thought = (item.kind == ItemKind::Thinking).then(|| {
                     let markdown = Markdown::new(app);
                     let muted = theme.muted;
@@ -748,7 +760,11 @@ impl Conversation {
             self.folded.extend(fold.hides.iter().map(|id| (*id, fold.under)));
             self.folded_cards.extend(fold.cards.iter().map(|task| (*task, fold.under)));
             let Some(under) = self.under.get(&fold.under) else { continue };
-            let line = self.fold_lines.entry(fold.under).or_insert_with(|| FoldLine::new(app, under, fold.clone()));
+            let line = self.fold_lines.entry(fold.under).or_insert_with(|| {
+                let line = FoldLine::new(app, under, fold.clone());
+                self.steps.row(&line.lines.row, Mark::Fold(fold.under));
+                line
+            });
             line.fold = fold.clone();
             under.visible(true);
         }
@@ -856,7 +872,11 @@ impl Conversation {
         for run in runs[changed.clone()].iter().filter(|run| run.gathered()) {
             let head = run.head();
             let Some(Shown::Own { column, .. }) = self.items.get(&head) else { continue };
-            let line = self.run_lines.entry(head).or_insert_with(|| RunLine::new(app, column, run.clone()));
+            let line = self.run_lines.entry(head).or_insert_with(|| {
+                let line = RunLine::new(app, column, run.clone());
+                self.steps.row(&line.lines.row, Mark::Run(head));
+                line
+            });
             line.run = run.clone();
             // The list keeps the steps it holds in order up to the first that comes to it, from which each is added
             // again, in order, at its end.
@@ -1040,34 +1060,45 @@ impl Conversation {
             return;
         };
         let room = self.panel_room();
-        // Until the keys act their rows are kept, so that nothing moves as they come.
-        let named = |hints, acts| {
-            let named = hint_rows(hints, room);
-            if acts { named.join("\n") } else { vec![" "; named.len()].join("\n") }
-        };
-        let (line, attachments, keys) = match &asking.answering {
-            Answering::Request => {
-                let keys = vec![named(request_hints(item), asking.armed).into()];
-                (request_line(item), &item.attachments[..], keys)
-            }
+        panel.choices.clear();
+        panel.rows.afresh();
+        let (line, attachments, hints) = match &asking.answering {
+            Answering::Request => (request_line(item), &item.attachments[..], request_hints(item)),
             Answering::Question(choosing) => {
                 let Some((at, question, count)) = shown_question(item) else {
                     panel.view.visible(false);
                     return;
                 };
                 let mark = asking.armed.then_some(choosing.mark);
-                let mut keys = choices_shown(app, room, question, mark, &choosing.picked, &self.typed, theme);
-                keys.extend(["\n".into(), named(QUESTION_HINTS, asking.armed).into()]);
-                (question_line(question, at, count), &[][..], keys)
+                let choices = choices_shown(app, room, question, mark, &choosing.picked, &self.typed, theme);
+                for (at, choice) in choices.into_iter().enumerate() {
+                    let choice = Text::new(app, choice).wrap(WrapMode::None);
+                    // Until the choices act they take no click, so that a press made before then is no click on
+                    // the choice drawn in its place once they do.
+                    if asking.armed {
+                        panel.rows.row(&choice, at);
+                    }
+                    panel.choices.add(&choice);
+                }
+                (question_line(question, at, count), &[][..], QUESTION_HINTS)
             }
         };
+        // Until the keys act their rows are kept, so that nothing moves as they come, and name nothing to click.
+        let named = hint_rows(hints, room);
+        let keys = match asking.armed {
+            true => named.iter().map(|row| joined(row)).collect::<Vec<_>>().join("\n"),
+            false => vec![" "; named.len()].join("\n"),
+        };
+        let lines = named.iter().map(|row| Line::naming(app, 0, row, room)).filter(|_| asking.armed);
+        panel.named.show(lines.collect());
         let line = self.led(app, asking, line);
         let line = wrapped_within(app, &line, room, usize::from(rows.line)).join("\n");
         let rest = line.strip_prefix('?').unwrap_or(&line).to_owned();
         panel.lines.line.set_text(vec!["?".fg(theme.warning).bold(), rest.into()]).height(rows.line);
         panel.lines.glance(app, room, attachments, theme.muted);
         panel.lines.under.height(rows.glance).visible(rows.glance > 0);
-        panel.keys.set_text(keys).height(rows.keys).visible(rows.keys > 0);
+        panel.keys.set_text(keys);
+        panel.answers.height(rows.keys).visible(rows.keys > 0);
         panel.view.visible(true);
     }
 
@@ -1165,6 +1196,21 @@ impl Conversation {
             return Key::Taken;
         };
         Key::Sends(vec![ClientMessage::Reply { thread: asking.thread, item: asking.item, question: at, reply }])
+    }
+
+    /// Acts on a click on `row`, if it is one of the conversation's, and says what it did: on the line of a step, of
+    /// a run, or of a fold, it opens it or closes it, as the key that chooses does among them; on a choice of the question
+    /// shown, it puts the mark there and does what ctrl+y then does.
+    pub fn point(&mut self, app: &App, row: Clicked) -> Option<Key> {
+        if let Some(mark) = self.steps.pointed(row) {
+            return Some(self.open_or_close(app, mark));
+        }
+        let at = self.panel.rows.pointed(row)?;
+        let asking = self.asking.as_mut().filter(|_| self.reachable)?;
+        if let (true, Answering::Question(choosing)) = (asking.armed, &mut asking.answering) {
+            choosing.mark = at;
+        }
+        key_named("ctrl+y").map(|choose| self.questions_key(app, &choose))
     }
 
     /// Scrolls the conversation as `key` asks, if it is a key that scrolls it and the conversation has rows on screen,
@@ -1687,9 +1733,10 @@ impl Conversation {
 
     /// Whether a stop stops the thread now, rather than interrupt its turn: a task it delegated has yet to end, which
     /// the stop ends, down the tree, with the turn, or it watches a pull request, whose watch the stop ends, as T3
-    /// Code's stop does.
+    /// Code's stop does. A subagent's task is its provider's to stop, and so no stop's.
     pub fn stops(&self) -> bool {
-        self.thread.tasks.iter().any(|task| task.ended.is_none()) || self.thread.watched().next().is_some()
+        let running = self.thread.tasks.iter().any(|task| !task.is_native() && task.ended.is_none());
+        running || self.thread.watched().next().is_some()
     }
 }
 
@@ -2003,7 +2050,7 @@ fn choices_shown(
     picked: &[u32],
     typed: &str,
     theme: &Theme,
-) -> Vec<Span<'static>> {
+) -> Vec<Vec<Span<'static>>> {
     let mut shown = Vec::new();
     for (at, kind) in choice_rows(question).into_iter().enumerate() {
         let marked = mark == Some(at);
@@ -2030,11 +2077,8 @@ fn choices_shown(
             0 => String::new(),
             left => format!(" {}", cut_end(app, &words, left)),
         };
-        if !shown.is_empty() {
-            shown.push("\n".into());
-        }
         let color = if marked { theme.foreground } else { theme.muted };
-        shown.extend([if marked { mark.fg(theme.warning).bold() } else { mark.fg(color) }, rest.fg(color)]);
+        shown.push(vec![if marked { mark.fg(theme.warning).bold() } else { mark.fg(color) }, rest.fg(color)]);
     }
     shown
 }
@@ -2114,25 +2158,36 @@ fn reply_words(app: &App, question: &Question, reply: &Reply) -> String {
 struct Panel {
     view: View,
     lines: Lines,
+    /// Holds the choices and the keys, in the rows given them.
+    answers: View,
+    /// The choices of the question shown, a row each, and what a click on each chooses, by its place.
+    choices: View,
+    rows: Window<usize>,
     keys: Text,
+    /// The keys the panel names, which a click presses.
+    named: Named,
 }
 
 /// The most rows the request's line takes in the panel.
 const LINE_ROWS: usize = 3;
 
 impl Panel {
-    fn new(app: &App) -> Self {
+    fn new(app: &App, clicks: &Clicks) -> Self {
         let theme = app.theme();
         let inside = View::new(app).column();
         let lines = Lines::new(app, &inside);
         // Broken into the rows given it before it is shown.
         lines.line.wrap(WrapMode::None);
         lines.under.overflow(Overflow::Hidden);
+        let choices = View::new(app).column().shrink(0.0);
         let keys = Text::new(app, "").fg(theme.muted);
-        inside.add(&keys);
+        let named = Named::new(clicks);
+        named.clicked_in(&keys, keys_line::Shown::Text);
+        let answers = View::new(app).column().overflow(Overflow::Hidden).child(&choices).child(&keys);
+        inside.add(&answers);
         let view = View::new(app).padding_x(1).child(&quote(app, theme.warning, &inside));
         view.visible(false);
-        Self { view, lines, keys }
+        Self { view, lines, answers, choices, rows: Window::new(clicks), keys, named }
     }
 }
 
@@ -2156,19 +2211,21 @@ fn request_hints(request: &Item) -> &'static [Hint] {
 }
 
 /// `hints` in rows of at most `width` columns, as many to a row as fit.
-fn hint_rows(hints: &[Hint], width: usize) -> Vec<String> {
-    let mut rows: Vec<String> = Vec::new();
-    for hint in hints.iter().map(Hint::to_string) {
+fn hint_rows(hints: &[Hint], width: usize) -> Vec<Vec<&Hint>> {
+    let mut rows: Vec<Vec<&Hint>> = Vec::new();
+    for hint in hints {
         match rows.last_mut() {
             // Every hint is of characters one column wide.
-            Some(row) if row.chars().count() + 3 + hint.chars().count() <= width => {
-                row.push_str(" · ");
-                row.push_str(&hint);
-            }
-            _ => rows.push(hint),
+            Some(row) if joined(row).chars().count() + 3 + hint.to_string().chars().count() <= width => row.push(hint),
+            _ => rows.push(vec![hint]),
         }
     }
     rows
+}
+
+/// The hints of a row as it names them, with ` · ` between.
+fn joined(row: &[&Hint]) -> String {
+    row.iter().map(|hint| hint.to_string()).collect::<Vec<_>>().join(" · ")
 }
 
 /// How an item shows.
@@ -2580,6 +2637,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Selected { .. }
         | ThreadEvent::TaskStarted { .. }
         | ThreadEvent::TaskEnded { .. }
+        | ThreadEvent::TaskProgressed { .. }
         | ThreadEvent::TaskDelivered { .. }
         | ThreadEvent::WakeWaiting { .. }
         | ThreadEvent::Held { .. }
@@ -2853,6 +2911,8 @@ mod tests {
             after: Some(ItemId(2)),
             ended: None,
             delivered: None,
+            native: None,
+            progress: None,
         };
         for message in [waiting(2, "Get a review"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
             app.proxy().send(message).unwrap();
@@ -3745,6 +3805,8 @@ mod tests {
             after: Some(ItemId(3)),
             ended: None,
             delivered: None,
+            native: None,
+            progress: None,
         };
         for message in [
             waiting(2, "Get it reviewed"),
