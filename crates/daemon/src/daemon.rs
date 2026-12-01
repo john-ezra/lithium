@@ -15,6 +15,7 @@ use crate::schedules::Schedules;
 use crate::scratch::{self, Scratch};
 use crate::search::{Found, Searching};
 use crate::store::{Origin, Store, StoredThread, Worktree};
+use crate::subagents::{Natives, Relay, Said};
 use crate::sync::Syncing;
 use crate::terminal::{Feed, Following, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Sent, Thread};
@@ -286,6 +287,10 @@ pub(crate) struct Daemon {
     scratch: Scratch,
     /// What asks for linked pull requests to be read at once, which each thread's moments tell.
     syncing: Arc<Syncing>,
+    /// Where each thread's agent says what its provider's subagents do, and where that is heard, until it is taken to
+    /// be done, as [`crate::subagents::run`] does it.
+    natives: Natives,
+    heard: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Said>>>,
 }
 
 /// A thread to start, as an agent's launch and a scheduled task's run start one: on `agent`, in `folder` or with
@@ -412,12 +417,14 @@ struct Served {
 }
 
 /// What is the daemon's own of all that a thread is served with: where its threads are kept, what is told of their
-/// changes, the `git` it runs for their folders, and what is asked to read their pull requests.
+/// changes, the `git` it runs for their folders, what is asked to read their pull requests, and where their agents'
+/// subagents are told of.
 struct Serving<'a> {
     store: &'a Store,
     list: &'a Listing,
     git: &'a Git,
     syncing: &'a Arc<Syncing>,
+    natives: &'a Natives,
 }
 
 impl Served {
@@ -430,7 +437,7 @@ impl Served {
         account: Account,
         serving: Serving<'_>,
     ) -> Self {
-        let Serving { store, list, git, syncing } = serving;
+        let Serving { store, list, git, syncing, natives } = serving;
         // A thread whose file holds no choice runs on the defaults, if its agent takes one.
         let held = stored.thread.selection.take();
         stored.thread.selection = chooses.then(|| held.unwrap_or_default());
@@ -443,6 +450,7 @@ impl Served {
             list.clone(),
             account,
             Some(checkpoints.clone()),
+            natives.clone(),
         ));
         crate::sync::follow(&thread, syncing);
         Self { head: Heads::follow(&thread, git.clone()), thread, origin, terminal: None, checkpoints }
@@ -465,6 +473,7 @@ impl Daemon {
         }
         let schedules = Schedules::open(store.schedules().to_owned())?;
         let syncing = Arc::default();
+        let (natives, heard) = Natives::channel();
         let mut stored = Vec::new();
         store.load_threads(|loaded| {
             let loaded = match loaded {
@@ -488,11 +497,15 @@ impl Daemon {
             .map_err(|error| io::Error::new(error.kind(), format!("the projects cannot be kept: {error}")))?;
         for mut stored in stored {
             let constructor = agents.constructor(&stored.thread.agent).expect("only a thread of an agent is loaded");
-            let agent = constructor(Path::new(&stored.thread.folder), stored.kept.take());
+            // A subagent's child shows what its provider ran, which no daemon that starts runs any more.
+            let agent: Box<dyn Agent> = match stored.thread.delegated_from.as_ref().is_some_and(|from| from.native) {
+                true => Box::new(Relay::closed()),
+                false => constructor(Path::new(&stored.thread.folder), stored.kept.take()),
+            };
             let chooses = agents.chooses(&stored.thread.agent);
             let account = limits.of(&stored.thread.agent, agent.as_ref(), agents.launching(&stored.thread.agent));
             let id = stored.thread.id;
-            let serving = Serving { store: &store, list: &list, git: &git, syncing: &syncing };
+            let serving = Serving { store: &store, list: &list, git: &git, syncing: &syncing, natives: &natives };
             threads.insert(id, Served::taken_up(stored, agent, chooses, account, serving));
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &Served| served.thread.clone()).collect();
@@ -522,7 +535,15 @@ impl Daemon {
             models,
             schedules,
             syncing,
+            natives,
+            heard: Mutex::new(Some(heard)),
         })
+    }
+
+    /// Where each thread's agent says what its provider's subagents do, the first time it is asked, for that to be
+    /// done.
+    pub(crate) fn take_subagents(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Said>> {
+        self.heard.lock().expect("the subagents' feed is taken once").take()
     }
 
     /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
@@ -691,6 +712,31 @@ impl Daemon {
         let Some(constructor) = self.agents.constructor(&task.agent) else {
             return Err(format!("this daemon has no agent named \"{}\"", task.agent));
         };
+        self.make_child(parent, task, worktree, prompt, |folder| constructor(Path::new(folder), None)).await
+    }
+
+    /// Starts the child thread of `task`, a subagent `parent`'s provider runs, in the parent's folder, waiting on
+    /// `prompt`, its first message, and shown by `relay`. The error says why there is none.
+    pub(crate) async fn start_subagent(
+        &self,
+        parent: &Thread,
+        task: &Task,
+        prompt: String,
+        relay: Relay,
+    ) -> Result<Arc<Thread>, String> {
+        let made = self.make_child(parent, task, None, prompt, move |_| Box::new(relay)).await?;
+        made.ok_or_else(|| "the task was stopped before its child thread started".to_owned())
+    }
+
+    /// Makes the child thread of `task`, as [`Self::start_child`] says, its agent made by `agent` of its folder.
+    async fn make_child(
+        &self,
+        parent: &Thread,
+        task: &Task,
+        worktree: Option<&NewWorktree>,
+        prompt: String,
+        agent: impl FnOnce(&str) -> Box<dyn Agent>,
+    ) -> Result<Option<Arc<Thread>>, String> {
         let (chooses, launching) = (self.agents.chooses(&task.agent), self.agents.launching(&task.agent));
         let ids = SendId::new().and_then(|start| Ok((start, SendId::new()?)));
         let (start, message) = ids.map_err(|error| format!("the daemon cannot name the child's start: {error}"))?;
@@ -700,7 +746,7 @@ impl Daemon {
             self.unplaced(made, String::new()).await;
             return Ok(None);
         }
-        let agent = constructor(Path::new(&folder), None);
+        let agent = agent(&folder);
         let first = ThreadEvent::MessageWaiting {
             item: ItemId(0),
             text: prompt,
@@ -710,7 +756,8 @@ impl Daemon {
             held: false,
             unattended: true,
         };
-        let from = DelegatedFrom { thread: parent.id(), task: task.id, title: task.title.clone() };
+        let native = task.is_native();
+        let from = DelegatedFrom { thread: parent.id(), task: task.id, title: task.title.clone(), native };
         let (store, id, name) = (self.store.clone(), task.child, task.agent.clone());
         let created =
             tokio::task::spawn_blocking(move || store.create_child(id, &name, &folder, &origin, start, from, &first))
@@ -1020,7 +1067,7 @@ impl Daemon {
     }
 
     fn serving(&self) -> Serving<'_> {
-        Serving { store: &self.store, list: &self.list, git: &self.git, syncing: &self.syncing }
+        Serving { store: &self.store, list: &self.list, git: &self.git, syncing: &self.syncing, natives: &self.natives }
     }
 
     /// Who writes the text Lithium has written for the user, as the user chose.
@@ -1810,7 +1857,7 @@ mod tests {
         store.create("test", &plain, &Origin::default(), send_id()).unwrap();
         let parent = store.create("test", &format!("{worktree}/sub"), &in_worktree, send_id()).unwrap().thread.id;
         let child = store.reserve().unwrap();
-        let from = DelegatedFrom { thread: parent, task: 0, title: "Check it".to_owned() };
+        let from = DelegatedFrom { thread: parent, task: 0, title: "Check it".to_owned(), native: false };
         let first = ThreadEvent::MessageWaiting {
             attachments: Vec::new(),
             item: ItemId(0),

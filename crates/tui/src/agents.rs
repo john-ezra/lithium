@@ -1,6 +1,7 @@
 //! The agents of a thread, which ctrl+a shows in its page's place: the thread it was delegated from, if it was, and
-//! then the tasks it delegated, newest first, each with where it stands, what it is, and what it runs on. Enter opens
-//! the one chosen, and x stops one that runs, as escape on its own page would.
+//! then the tasks it delegated and its agent's subagents, newest first, each with where it stands, what it is, and
+//! what it runs on. Enter opens the one chosen, and x stops one that runs, as escape on its own page would, but for a
+//! subagent, which its provider runs.
 
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
@@ -20,8 +21,8 @@ pub struct Agent {
     pub task: Option<u32>,
     /// Where it stands: "parent" for the thread delegated from, and else how its task stands.
     pub state: &'static str,
-    /// Whether it runs, so that x stops it.
-    pub runs: bool,
+    /// Whether x stops it: it runs, and is no subagent, which its provider runs.
+    pub stops: bool,
     pub title: String,
     /// Its agent, and what that runs on, as far as it is known.
     pub runs_on: String,
@@ -98,7 +99,7 @@ impl Agents {
                 return self.shown.get(self.cursor).and_then(|agent| agent.thread).map(Chosen::Open);
             }
             () if key.matches("x") => {
-                let chosen = self.shown.get(self.cursor).filter(|agent| agent.runs);
+                let chosen = self.shown.get(self.cursor).filter(|agent| agent.stops);
                 return chosen.and_then(|agent| agent.thread).map(Chosen::Stop);
             }
             () => {}

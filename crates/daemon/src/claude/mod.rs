@@ -6,6 +6,7 @@ mod attach;
 mod commands;
 pub(crate) mod launch;
 mod options;
+mod subagents;
 mod translate;
 
 pub use translate::takes_up;
@@ -19,6 +20,7 @@ use crate::attachments;
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
 use crate::guidance::{Guidance, Tools};
+use crate::subagents::Subagents;
 use crate::tools::{Bridge, Issued, Server};
 use lithium_protocol::{
     Answer, CommandList, Context, ItemId, ItemKind, ModelList, RuntimeMode, Selection, Takes, ThreadId,
@@ -345,7 +347,7 @@ impl Claude {
                 let Ok(adapter) = (claude.launch)(None, None).await else {
                     return unlisted("Claude's adapter would not start to say which models Claude offers.");
                 };
-                let mut kept = Kept::new(adapter, On::default());
+                let mut kept = Kept::new(adapter, On::default(), None);
                 kept.adapter.send(&options);
                 let call = json!({"type": "supported_models", "fields": options::MODEL_FIELDS});
                 match kept.call(call).await {
@@ -374,7 +376,7 @@ impl Claude {
                     let reason = "Claude's adapter would not start to say which commands Claude offers.";
                     return CommandList::Unavailable { reason: reason.to_owned() };
                 };
-                let mut kept = Kept::new(adapter, On::default());
+                let mut kept = Kept::new(adapter, On::default(), None);
                 kept.adapter.send(&options);
                 let commands = kept.listed("supported_commands", &commands::COMMAND_FIELDS).await;
                 let skills = kept.listed("skills", &commands::SKILL_FIELDS).await;
@@ -461,11 +463,24 @@ struct Kept {
     notified: Vec<String>,
     /// Whether Claude runs work of its own in the background, as Claude Code last said.
     background: bool,
+    /// Claude's subagents in the adapter's session, as what it has written that the daemon has read tells of them.
+    natives: subagents::Natives,
 }
 
 impl Kept {
-    fn new(adapter: Adapter, on: On) -> Self {
-        Self { adapter, on, said: None, calls: 0, held: VecDeque::new(), notified: Vec::new(), background: false }
+    /// The adapter `adapter`, started on `on`, which tells `told` of Claude's subagents, if it runs a thread's session.
+    fn new(adapter: Adapter, on: On, told: Option<Subagents>) -> Self {
+        let natives = subagents::Natives::new(told);
+        Self {
+            adapter,
+            on,
+            said: None,
+            calls: 0,
+            held: VecDeque::new(),
+            notified: Vec::new(),
+            background: false,
+            natives,
+        }
     }
 
     /// Whether its adapter still runs and has not reported its own failure in what it has written and is yet to be
@@ -563,7 +578,10 @@ impl Kept {
             let line = match self.adapter.awaiting(Some(&owed)).await {
                 Awaited::Line(line) => match translate::answer(&line, id) {
                     Some(answered) => return Some(answered),
-                    None => line,
+                    None => {
+                        self.natives.hear(&line);
+                        line
+                    }
                 },
                 Awaited::Ended | Awaited::Late => return None,
             };
@@ -644,7 +662,10 @@ impl Kept {
                 }
             };
             return match line {
-                Ok(Some(line)) => Next::Line(line),
+                Ok(Some(line)) => {
+                    self.natives.hear(&line);
+                    Next::Line(line)
+                }
                 Ok(None) | Err(_) => Next::Ended,
             };
         }
@@ -850,7 +871,7 @@ impl ClaudeAgent {
         let options = self.options(&on, tools.as_ref()).map_err(TurnFailed)?;
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&options);
-        let mut kept = Kept::new(adapter, on);
+        let mut kept = Kept::new(adapter, on, Some(turn.subagents()));
         let content = kept.content(prompt).await;
         let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
         turn.handing_over()?;
@@ -1265,6 +1286,9 @@ impl Agent for ClaudeAgent {
                         continue;
                     }
                     between => {
+                        if let Ok(Some(line)) = kept.adapter.peek().await {
+                            kept.natives.hear(line);
+                        }
                         kept.adapter.skip();
                         kept.hear(between);
                     }

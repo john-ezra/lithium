@@ -333,7 +333,7 @@ impl Conversation {
         if let Some(item) = changed_by(event) {
             self.draw(app, item);
         }
-        if let ThreadEvent::TaskEnded { task, .. } = event {
+        if let ThreadEvent::TaskEnded { task, .. } | ThreadEvent::TaskProgressed { task, .. } = event {
             self.draw_card(app, *task);
         }
         self.follow_asking(app);
@@ -414,9 +414,11 @@ impl Conversation {
     }
 
     /// Draws the card of the task `id` as the thread now has it: where it stands, what it is, what it runs on, and
-    /// once it has ended, the opening of what it came to.
+    /// the opening of what it came to once it has ended, or while it runs, what its provider last said it was doing,
+    /// as T3 Code's card shows either.
     fn draw_card(&self, app: &App, id: u32) {
         let (Some(card), Some(task)) = (self.cards.get(&id), self.thread.task(id)) else { return };
+        let kind = if task.is_native() { "Subagent" } else { "Delegated task" };
         let state = task.ended.as_ref().map_or("running", |ended| outcome(ended.status));
         let on = match &task.selection {
             Some(selection) => selection.model.as_ref().map_or("its default model", |model| model.name.as_str()),
@@ -426,14 +428,16 @@ impl Conversation {
         if let Some(machine) = &task.machine {
             runs_on = format!("{runs_on} · on {}", one_line(app, machine));
         }
-        let lines = [format!("Delegated task · {state}"), one_line(app, &task.title), runs_on];
+        let lines = [format!("{kind} · {state}"), one_line(app, &task.title), runs_on];
         card.heading.set_text(lines.join("\n"));
         let result = task.ended.as_ref().map(|ended| match &ended.result {
             Attachment::Inline { text, .. } => printable(text),
             Attachment::Stored { preview, .. } => preview.as_deref().map(printable).unwrap_or_default(),
             Attachment::File { .. } => String::new(),
         });
-        let opening: Vec<&str> = result.iter().flat_map(|result| result.lines()).take(RESULT_LINES).collect();
+        let progress = task.progress.as_deref().map(|progress| one_line(app, progress));
+        let detail = result.or(progress);
+        let opening: Vec<&str> = detail.iter().flat_map(|detail| detail.lines()).take(RESULT_LINES).collect();
         card.result.set_text(opening.join("\n")).visible(!opening.is_empty());
     }
 
@@ -1235,9 +1239,10 @@ impl Conversation {
 
     /// Whether a stop stops the thread now, rather than interrupt its turn: a task it delegated has yet to end, which
     /// the stop ends, down the tree, with the turn, or it watches a pull request, whose watch the stop ends, as T3
-    /// Code's stop does.
+    /// Code's stop does. A subagent's task is its provider's to stop, and so no stop's.
     pub fn stops(&self) -> bool {
-        self.thread.tasks.iter().any(|task| task.ended.is_none()) || self.thread.watched().next().is_some()
+        let running = self.thread.tasks.iter().any(|task| !task.is_native() && task.ended.is_none());
+        running || self.thread.watched().next().is_some()
     }
 }
 
@@ -2039,6 +2044,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Selected { .. }
         | ThreadEvent::TaskStarted { .. }
         | ThreadEvent::TaskEnded { .. }
+        | ThreadEvent::TaskProgressed { .. }
         | ThreadEvent::TaskDelivered { .. }
         | ThreadEvent::WakeWaiting { .. }
         | ThreadEvent::Held { .. }
@@ -2312,6 +2318,8 @@ mod tests {
             after: Some(ItemId(1)),
             ended: None,
             delivered: None,
+            native: None,
+            progress: None,
         };
         app.proxy().send(event(ThreadEvent::TaskStarted { task: Box::new(task) })).unwrap();
         app.proxy().send(started(3, ItemKind::AssistantText, "Asked a reviewer.")).unwrap();

@@ -41,6 +41,7 @@ mod service;
 mod settle;
 mod socket;
 mod store;
+mod subagents;
 mod sync;
 mod tailscale;
 mod terminal;
@@ -108,6 +109,9 @@ pub async fn serve(
     let mut watching = tokio::task::JoinSet::new();
     watching.spawn(watch::run(daemon.clone()));
     watching.spawn(sync::run(daemon.clone()));
+    if let Some(heard) = daemon.take_subagents() {
+        watching.spawn(subagents::run(daemon.clone(), heard));
+    }
     loop {
         tokio::select! {
             accepted = socket.accept() => match accepted {

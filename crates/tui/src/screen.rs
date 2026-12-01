@@ -49,9 +49,9 @@ use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
 use lithium_protocol::{
-    Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, NewWorktree, Organize,
-    Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId,
-    Task, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
+    Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, ItemId, ItemKind, NewWorktree,
+    Organize, Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask,
+    Selection, SendId, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -132,13 +132,23 @@ pub fn build(
         .bind("alt+enter", EditorAction::Newline);
     // Above the text, the files attached to the message, cut to fit, so that it is a row.
     let tray = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None).visible(false);
+    // In place of the text, on the page of a subagent's child, as T3 Code's bar in place of its composer: what the
+    // subagent runs on and where it stands, cut to fit, and at the row's end, that it runs on its own.
+    let subagent_lead = Text::new(app, "").wrap(WrapMode::None);
+    let subagent_bar = View::new(app)
+        .row()
+        .justify(Justify::SpaceBetween)
+        .child(&subagent_lead)
+        .child(&Text::new(app, RUNS_ALONE).fg(theme.muted).wrap(WrapMode::None))
+        .visible(false);
     let message_box = View::new(app)
         .border(BorderStyle::Rounded)
         .border_color(theme.border)
         .bottom_title_alignment(Alignment::Right)
         .padding_x(1)
         .child(&tray)
-        .child(&message);
+        .child(&message)
+        .child(&subagent_bar);
     let others = Text::new(app, "").fg(theme.warning).padding_x(2).wrap(WrapMode::None).visible(false);
     let choice = Choice::new(app, &room, &message);
     let find = FindLine::new(app, &room);
@@ -259,6 +269,8 @@ pub fn build(
         detailed: Cell::new(false),
         now: Box::new(move || now()),
         message_box,
+        subagent_bar,
+        subagent_lead,
         message: message.clone(),
         attached: Vec::new(),
         tray,
@@ -919,6 +931,10 @@ struct Screen {
     attached: Vec<Upload>,
     /// Above the text in the message box, what `attached` holds.
     tray: Text,
+    /// In the message box of a subagent's child, which takes no message, in its text's place: what the subagent runs
+    /// on and where it stands, the lead, and that it runs on its own.
+    subagent_bar: View,
+    subagent_lead: Text,
     /// Above the message box, while other threads ask the user's permission: how many, and the key to see them.
     others: Text,
     /// Above the message box of a new thread, whether it is to start in a new worktree.
@@ -1086,6 +1102,9 @@ const MESSAGE_LINES: u16 = 8;
 /// What the message box says to type while it is empty.
 const PLACEHOLDER: &str = "Message the agent";
 
+/// What the message box of a subagent's child says in place of taking a message, as T3 Code's says.
+const RUNS_ALONE: &str = "Runs on its own";
+
 /// What the message box says to type while it is empty and a request asks that enter denies with the words typed.
 const WORDS_PLACEHOLDER: &str = "Send feedback to deny this request";
 
@@ -1094,6 +1113,19 @@ const PROJECT_LEAST: usize = 12;
 
 /// The least of the title the bar shows, cut, rather than none of it, and beside a project, rather than no project.
 const TITLE_LEAST: usize = 2;
+
+/// Where the subagent whose child `thread` is stands, as its bar says, in the words its task's card uses: running
+/// while its child's turn runs, and once it ends, how, as that turn ended, as T3 Code's bar takes it from the child's
+/// last turn.
+fn ran(thread: &Thread) -> &'static str {
+    let stopped = thread.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
+    match thread.state() {
+        ThreadState::Working | ThreadState::Asking => "running",
+        ThreadState::Failed => conversation::outcome(TaskStatus::Failed),
+        ThreadState::Idle if stopped => conversation::outcome(TaskStatus::Cancelled),
+        ThreadState::Idle => conversation::outcome(TaskStatus::Completed),
+    }
+}
 
 /// The thread's `title`, the title of its `project`, its `branch`, and its `agent`, for a bar with `room` columns for
 /// them, as many as fit in that order of importance: the agent gives way first; then the project is cut, down to the
@@ -1525,6 +1557,12 @@ impl Screen {
         if let Pressed::Runs(_) = self.command_key(app, key, commands) {
             return true;
         }
+        if let Some(parent) = self.subagent_parent()
+            && key.matches("enter")
+        {
+            self.open(app, parent);
+            return true;
+        }
         let conversation = match &self.shown {
             Shown::Thread(conversation) => conversation,
             Shown::New(New { stage: Stage::Starting(_), .. }) => return false,
@@ -1548,7 +1586,9 @@ impl Screen {
             () if key.matches("down") => Some(Direction::Forward),
             () => None,
         };
-        let recalled = did == Key::Passed && direction.is_some_and(|direction| self.recall(direction));
+        // A subagent's child takes no message, to recall one into.
+        let recalls = did == Key::Passed && self.subagent_parent().is_none();
+        let recalled = recalls && direction.is_some_and(|direction| self.recall(direction));
         self.refresh(app);
         match did {
             Key::Passed => recalled,
@@ -1662,6 +1702,8 @@ impl Screen {
         let views = reachable && thread.is_some();
         let editing = thread.as_ref().is_some_and(|conversation| conversation.editing().is_some());
         let choosing = matches!(&self.shown, Shown::New(New { stage, .. }) if !matches!(stage, Stage::Starting(_)));
+        // A subagent's child takes no message, and runs only as its provider has it.
+        let subagent = thread.is_some() && self.subagent_parent().is_some();
         if self.lists(command) {
             let (folder, agent, project) = self.here();
             return self.list.works(app, command, &self.list_here(&folder, agent.as_deref(), project));
@@ -1678,16 +1720,20 @@ impl Screen {
             Command::Rewind => self.rewinds(),
             Command::Agents => thread.is_some(),
             Command::Settings => {
-                reachable && !self.starting() && self.selection().is_some() && self.shown_agent().is_some()
+                let chooses = self.selection().is_some() && self.shown_agent().is_some();
+                reachable && !self.starting() && chooses && !subagent
             }
             Command::Find => thread.is_some(),
             Command::Git => thread.is_some() && !self.alone(),
             Command::Worktree => choosing && !self.alone(),
             Command::Issues => reachable,
             Command::Image => self.attaching(),
-            Command::Stop => !editing && thread.is_some_and(|conversation| conversation.stopping().is_some()),
-            Command::Queue => reachable && thread.is_some() && !editing,
-            Command::SendNow | Command::EditQueued => reachable && thread.is_some(),
+            Command::Stop => {
+                let stops = thread.is_some_and(|conversation| conversation.stopping().is_some());
+                !editing && stops && !subagent
+            }
+            Command::Queue => reachable && thread.is_some() && !editing && !subagent,
+            Command::SendNow | Command::EditQueued => reachable && thread.is_some() && !subagent,
             Command::Calls => {
                 thread.is_some_and(|conversation| conversation.has_calls() || conversation.chooses_calls())
             }
@@ -2099,9 +2145,11 @@ impl Screen {
         let views = reachable && self.shown_id().is_some();
         let git = views && !alone;
         let Queue { turn, waits, editing, held } = queue;
-        let queue = reachable && !editing;
+        // As T3 Code's page of a subagent's child has a bar in place of its composer, which opens the parent.
+        let subagent = self.subagent_parent().is_some();
+        let queue = reachable && !editing && !subagent;
         // As T3 Code's composer takes no message while a rewind runs.
-        let sends = reachable && !naming && !self.rewinding_shown();
+        let sends = reachable && !naming && !self.rewinding_shown() && !subagent;
         // As T3 Code's send button turns to Resume thread while the queue is held and the composer has nothing to send.
         let resumes = held && self.message.text().trim().is_empty() && self.attached.is_empty();
         let bindings = self.keys.borrow();
@@ -2127,6 +2175,7 @@ impl Screen {
                     () => own("enter", "send", false),
                 })
                 .flatten(),
+            subagent.then(|| own("enter", "open parent", false)).flatten(),
             (reachable && editing).then(|| own("ctrl+x", "remove", false)).flatten(),
             // While a turn runs, the ways to send into it matter more than the help that gives way after them.
             (queue && turn).then(|| key(Command::Queue)).flatten(),
@@ -2137,7 +2186,7 @@ impl Screen {
             git.then(|| key(Command::Changes)).flatten(),
             self.rewinds().then(|| key(Command::Rewind)).flatten(),
             (views && self.has_agents()).then(|| key(Command::Agents)).flatten(),
-            (reachable && !self.starting() && self.selection().is_some()).then(|| key(Command::Settings)).flatten(),
+            works(Command::Settings).then(|| key(Command::Settings)).flatten(),
             naming.then(|| own("tab", "message", false)).flatten(),
             (worktree && !naming).then(|| own("tab", "branch", false)).flatten(),
             (choosing && !alone)
@@ -2153,7 +2202,7 @@ impl Screen {
             git.then(|| key(Command::Git)).flatten(),
             reachable.then(|| key(Command::Issues)).flatten(),
             (!naming && !editing).then(|| key(Command::Image)).flatten(),
-            (!naming).then(|| own("shift+enter", "new line", true)).flatten(),
+            (!naming && !subagent).then(|| own("shift+enter", "new line", true)).flatten(),
             scrolls.then(|| own("pgup pgdn", "scroll", true)).flatten(),
             self.shown_id().is_some().then(|| key(Command::Find)).flatten(),
             self.up(self.on).then(|| key(Command::Palette)).flatten(),
@@ -2184,6 +2233,18 @@ impl Screen {
         }
         // The page's keys are named only while it has the keyboard, as they act only then.
         let hints = if self.over.is_none() { hints } else { Vec::new() };
+        if let Shown::Thread(conversation) = &self.shown
+            && subagent
+        {
+            let conversation = conversation.borrow();
+            let thread = conversation.thread();
+            let model = thread.selection.as_ref().and_then(|selection| selection.model.as_ref());
+            let lead =
+                format!("{} · {}", one_line(app, model.map_or("default model", |model| &model.name)), ran(thread));
+            // The box's border and margins, and a gap before the words at the row's end.
+            let room = width.saturating_sub(5 + columns(app, RUNS_ALONE));
+            self.subagent_lead.set_text(cut_end(app, &lead, room));
+        }
         // The border's two corners, and a stretch of it on each side of the title.
         self.message_box.bottom_title(self.named.row(app, hints, width.saturating_sub(4)));
         let others = self.list.asking_besides(self.shown_id());
@@ -2389,7 +2450,9 @@ impl Screen {
         let placeholder = if words { WORDS_PLACEHOLDER } else { PLACEHOLDER };
         self.message.placeholder(cut_end(app, placeholder, usize::from(inside)));
         let typed = self.message.view().measure(u32::from(inside), u32::from(MESSAGE_LINES));
-        let tray = u16::from(!self.attached.is_empty() && self.editing().is_none());
+        // A subagent's child takes no message, and its box holds its one row of the bar in the text's place.
+        let subagent = self.subagent_parent().is_some();
+        let tray = u16::from(!subagent && !self.attached.is_empty() && self.editing().is_none());
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
         let wants = page::Wants {
             session,
@@ -2398,10 +2461,13 @@ impl Screen {
             notice,
             menu: self.menu.wants(),
             choice: u16::from(if conversation.is_none() { self.choice.is_on() } else { self.find.is_open() }),
-            message: typed
-                .map_or(1, |(typed, _)| u16::try_from(typed).unwrap_or(MESSAGE_LINES))
-                .clamp(1, MESSAGE_LINES)
-                + tray,
+            message: match subagent {
+                true => 1,
+                false => {
+                    typed.map_or(1, |(typed, _)| u16::try_from(typed).unwrap_or(MESSAGE_LINES)).clamp(1, MESSAGE_LINES)
+                        + tray
+                }
+            },
         };
         let given = page::share(height, wants);
         self.session_room.set(page::has_room_for_session(given));
@@ -2423,12 +2489,14 @@ impl Screen {
         let labels: Vec<String> = self.attached.iter().map(attach::upload_label).collect();
         let labels: Vec<String> = labels.iter().map(|label| format!("[{label}]")).collect();
         self.tray.set_text(cut_end(app, &labels.join(" "), usize::from(inside))).visible(tray > 0);
-        self.message.height(given.message - tray);
+        self.message.height(given.message - tray).visible(!subagent);
+        self.subagent_bar.visible(subagent);
         self.message_box.height(given.message + 2).visible(given.message > 0);
         // A widget hidden loses the keyboard, which the message box has whenever the page has it but while the branch
-        // of a worktree is typed, or find is open.
+        // of a worktree is typed, or find is open, or the page is a subagent's child, which takes no message.
         let naming = self.choice.has_keyboard();
-        if given.message > 0 && self.over.is_none() && !self.message.is_focused() && !naming && !self.find.is_open() {
+        let takes = !naming && !self.find.is_open() && !subagent;
+        if given.message > 0 && self.over.is_none() && !self.message.is_focused() && takes {
             self.message.focus();
         }
     }
@@ -3016,7 +3084,9 @@ impl Screen {
         let conversation = conversation.borrow();
         let thread = conversation.thread();
         let idle = thread.running_turn.is_none() && thread.waiting.is_empty();
-        self.reachable() && idle && !Rewind::messages(thread).is_empty() && !self.rewinding_shown()
+        // As T3 Code rewinds no subagent's child, whose conversation is its provider's.
+        let own = self.subagent_parent().is_none();
+        self.reachable() && idle && own && !Rewind::messages(thread).is_empty() && !self.rewinding_shown()
     }
 
     /// Whether a rewind asked here of the thread shown has yet to be answered, while which T3 Code's composer takes no
@@ -3240,7 +3310,8 @@ impl Screen {
     }
 
     /// The title of the thread shown, and its agents, for the agents' view: the thread it was delegated from, while
-    /// the daemon has it, and then the tasks it delegated, newest first.
+    /// the daemon has it, and then the tasks it delegated and its agent's subagents together, newest first, as T3 Code
+    /// lists both.
     fn agents_of(&self) -> Option<(String, Vec<Agent>)> {
         let Shown::Thread(conversation) = &self.shown else { return None };
         let conversation = conversation.borrow();
@@ -3249,7 +3320,7 @@ impl Screen {
             let summary = self.list.summary(At::new(self.on, from.thread))?;
             let (title, runs_on) = (summary.title.clone(), summary.agent.clone());
             let thread = Some(At::new(self.on, from.thread));
-            Some(Agent { thread, task: None, state: "parent", runs: false, title, runs_on })
+            Some(Agent { thread, task: None, state: "parent", stops: false, title, runs_on })
         });
         let tasks = thread.tasks.iter().rev().map(|task| {
             let at = self.child_of(task);
@@ -3265,7 +3336,8 @@ impl Screen {
             if let Some(machine) = &task.machine {
                 runs_on = format!("{runs_on} · on {machine}");
             }
-            Agent { thread: at, task: Some(task.id), state, runs, title: task.title.clone(), runs_on }
+            let stops = runs && !task.is_native();
+            Agent { thread: at, task: Some(task.id), state, stops, title: task.title.clone(), runs_on }
         });
         Some((thread.title().into_owned(), parent.into_iter().chain(tasks).collect()))
     }
@@ -3281,6 +3353,14 @@ impl Screen {
             }
             Some(_) => None,
         }
+    }
+
+    /// The thread the thread shown is the child of a subagent of, which its provider runs and which takes no message,
+    /// if it is one.
+    fn subagent_parent(&self) -> Option<ThreadAt> {
+        let Shown::Thread(conversation) = &self.shown else { return None };
+        let from = conversation.borrow().thread().delegated_from.clone()?;
+        from.native.then(|| At::new(self.on, from.thread))
     }
 
     /// Whether the thread shown was delegated from another, or has delegated a task, so that its agents' view has
@@ -6891,10 +6971,16 @@ mod tests {
             after: Some(ItemId(1)),
             ended: None,
             delivered: None,
+            native: None,
+            progress: None,
         });
         let mut child = notes(5);
-        child.delegated_from =
-            Some(lithium_protocol::DelegatedFrom { thread: THREAD, task: 1, title: "Write the notes".to_owned() });
+        child.delegated_from = Some(lithium_protocol::DelegatedFrom {
+            thread: THREAD,
+            task: 1,
+            title: "Write the notes".to_owned(),
+            native: false,
+        });
         let mut listed = summary(5, PROJECT, "Write the notes", ThreadState::Asking);
         listed.parent = Some(THREAD);
         let threads = vec![summary(THREAD.0, PROJECT, "Earlier question", ThreadState::Working), listed];

@@ -545,8 +545,12 @@ mod tests {
     fn threads_are_found_by_title_and_branch_and_then_by_the_text_of_their_messages() {
         use ItemKind::{AssistantText, UserMessage};
         let mut child = thread(5, None, &[(UserMessage, "Fix the sidebar overflow")]);
-        child.delegated_from =
-            Some(DelegatedFrom { thread: ThreadId(1), task: 1, title: "Fix the sidebar overflow".to_owned() });
+        child.delegated_from = Some(DelegatedFrom {
+            thread: ThreadId(1),
+            task: 1,
+            title: "Fix the sidebar overflow".to_owned(),
+            native: false,
+        });
         let threads = [
             thread(1, Some("main"), &[(UserMessage, "Tidy the README"), (AssistantText, "The sidebar is fine.")]),
             thread(2, Some("sidebar-fixes"), &[(UserMessage, "Look at the layout")]),

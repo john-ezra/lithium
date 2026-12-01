@@ -9,15 +9,21 @@ use crate::thread::{Begun, Sent, Thread};
 use lithium_protocol::{Selection, Task, ThreadId};
 use std::sync::Arc;
 
+/// Why a message to a subagent's child is refused: its provider runs it, as T3 Code's composer is read-only there.
+const TAKES_NO_MESSAGES: &str = "This subagent runs on its own and takes no messages.";
+
 /// Sends `sent` to `thread`, as [`Thread::send`] says, from the thread `sender`, or else from the user, and returns
 /// `None` where the thread held the message already, as one sent again, and otherwise the task it is part of, as
-/// [`task_of`] says. The error is the send's.
+/// [`task_of`] says. The error is the send's, or says that a subagent's child takes no messages.
 pub(crate) fn send(
     daemon: &Daemon,
     thread: &Arc<Thread>,
     sent: Sent,
     sender: Option<ThreadId>,
 ) -> Result<Option<Option<u32>>, String> {
+    if thread.delegated_from().is_some_and(|from| from.native) {
+        return Err(TAKES_NO_MESSAGES.to_owned());
+    }
     let selection = sent.selection.clone();
     if !thread.send(sent)? {
         return Ok(None);
@@ -55,6 +61,8 @@ fn task_of(
         after,
         ended: None,
         delivered: None,
+        native: None,
+        progress: None,
     });
     let task = match begun {
         Ok(Begun::New(task) | Begun::Again(task)) => task,

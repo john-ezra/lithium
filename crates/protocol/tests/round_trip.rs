@@ -94,6 +94,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         after: Some(ItemId(2)),
         ended: None,
         delivered: None,
+        native: None,
+        progress: None,
     };
     let ended = Some(TaskEnd { status: TaskStatus::Interrupted, result: attachments[0].clone() });
     let link = PullRequestLink {
@@ -204,8 +206,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         tasks: vec![
             task.clone(),
             Task { ended: ended.clone(), delivered: Some(Delivery::Wake(ItemId(6))), ..task.clone() },
+            Task { native: Some(text.clone()), progress: Some(text.clone()), ..task.clone() },
         ],
-        delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone() }),
+        delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone(), native: true }),
         turns: vec![ItemId(0), ItemId(7)],
         issues: vec![IssueLink {
             project: ProjectId(3),
@@ -594,6 +597,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::ContextChanged { context: Context { used: 999, size: None } },
         ThreadEvent::TaskStarted { task: Box::new(task.clone()) },
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone() },
+        ThreadEvent::TaskProgressed { task: 1, progress: text.clone() },
         ThreadEvent::TaskDelivered { task: 1 },
         ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: vec![1, 2], news: None, held: false },
         ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: Vec::new(), news: Some(text.clone()), held: false },

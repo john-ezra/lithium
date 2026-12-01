@@ -305,6 +305,8 @@ pub(crate) async fn delegate(
         after,
         ended: None,
         delivered: None,
+        native: None,
+        progress: None,
     });
     let task = match begun {
         Ok(Begun::New(task)) => task,
