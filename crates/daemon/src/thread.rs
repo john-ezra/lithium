@@ -1176,7 +1176,7 @@ impl Record {
             Opening::Message(message) => (message.id, Some(message.id)),
             Opening::Woke(text) => {
                 let item = state.next_id();
-                if !Self::publish_locked(&mut state, ThreadEvent::Woke { item, text: text.clone() }) {
+                if !Self::publish_locked(&mut state, ThreadEvent::Woke { item, text: text.clone(), at: None }) {
                     return None;
                 }
                 (item, None)
@@ -1193,11 +1193,12 @@ impl Record {
         let mut state = self.lock();
         if let Some(message) = state.turn.as_mut().and_then(|turn| turn.pending.take()) {
             state.handed = state.handed.filter(|handed| *handed != message);
-            Self::publish_locked(&mut state, ThreadEvent::TurnStarted { message });
+            Self::publish_locked(&mut state, ThreadEvent::TurnStarted { message, at: None });
             if let Some(text) = state.notice.take() {
                 let item = state.next_id();
-                Self::publish_locked(&mut state, ThreadEvent::ItemStarted { item, kind: ItemKind::Notice, text });
-                Self::publish_locked(&mut state, ThreadEvent::ItemCompleted { item });
+                let notice = ThreadEvent::ItemStarted { item, kind: ItemKind::Notice, text, at: None };
+                Self::publish_locked(&mut state, notice);
+                Self::publish_locked(&mut state, ThreadEvent::ItemCompleted { item, at: None });
             }
         }
     }
@@ -1274,7 +1275,7 @@ impl Record {
     pub(crate) fn end_turn(&self) {
         let mut state = self.lock();
         state.turn = None;
-        Self::publish_locked(&mut state, ThreadEvent::TurnCompleted);
+        Self::publish_locked(&mut state, ThreadEvent::TurnCompleted { at: None });
         Self::wake_locked(&mut state);
     }
 
@@ -1430,7 +1431,7 @@ impl Record {
             return;
         };
         for item in Self::open_asking(&state) {
-            Self::publish_locked(&mut state, ThreadEvent::ItemFailed { item });
+            Self::publish_locked(&mut state, ThreadEvent::ItemFailed { item, at: None });
         }
         // An agent whose turn is ending as this comes no longer listens, and its turn ends as it would have.
         let _ = interrupt.send(());
@@ -1444,7 +1445,7 @@ impl Record {
         let fits = Self::answerable(&state, item)
             .and_then(|item| item.request.as_ref())
             .is_some_and(|request| answer.fits(request));
-        if fits && Self::publish_locked(&mut state, ThreadEvent::Answered { item, answer: answer.clone() }) {
+        if fits && Self::publish_locked(&mut state, ThreadEvent::Answered { item, answer: answer.clone(), at: None }) {
             Self::tell_agent(&state, FromUser::Answer { request: item, answer });
         }
     }
@@ -1458,7 +1459,7 @@ impl Record {
         let mut replies = questions.replies.clone();
         let last = replies.len() + 1 == questions.asked.len();
         if !questions.takes(question, &reply)
-            || !Self::publish_locked(&mut state, ThreadEvent::Replied { item, reply: reply.clone() })
+            || !Self::publish_locked(&mut state, ThreadEvent::Replied { item, reply: reply.clone(), at: None })
         {
             return;
         }
@@ -1489,7 +1490,7 @@ impl Record {
     pub(crate) fn ask(&self, text: String, call: Option<ItemId>, input: Option<Attachment>, takes: Takes) -> ItemId {
         let mut state = self.lock();
         let item = state.next_id();
-        Self::publish_locked(&mut state, ThreadEvent::Asked { item, text, call, input, takes });
+        Self::publish_locked(&mut state, ThreadEvent::Asked { item, text, call, input, takes, at: None });
         Self::fail_if_interrupted(&mut state, item);
         item
     }
@@ -1498,7 +1499,7 @@ impl Record {
     pub(crate) fn ask_questions(&self, questions: Vec<Question>) -> ItemId {
         let mut state = self.lock();
         let item = state.next_id();
-        Self::publish_locked(&mut state, ThreadEvent::Questioned { item, questions });
+        Self::publish_locked(&mut state, ThreadEvent::Questioned { item, questions, at: None });
         Self::fail_if_interrupted(&mut state, item);
         item
     }
@@ -1506,7 +1507,7 @@ impl Record {
     /// Fails `item`, which asks the user, if the user has interrupted its turn, and so will answer nothing more.
     fn fail_if_interrupted(state: &mut State, item: ItemId) {
         if Self::interrupted(state) {
-            Self::publish_locked(state, ThreadEvent::ItemFailed { item });
+            Self::publish_locked(state, ThreadEvent::ItemFailed { item, at: None });
         }
     }
 
@@ -1894,7 +1895,7 @@ impl Record {
             return None;
         }
         let waiting = Self::users_waiting(&state, message)?.clone();
-        let steered = ThreadEvent::Steered { message };
+        let steered = timed(ThreadEvent::Steered { message, at: None });
         state.journal.record_whole(&steered).ok()?;
         Self::tell_locked(&mut state, steered);
         Some(waiting)
@@ -1967,6 +1968,7 @@ impl Record {
     }
 
     fn publish_locked(state: &mut State, event: ThreadEvent) -> bool {
+        let event = timed(event);
         // Recorded before any client hears of it, so a client never sees a change the file lacks, bar appended
         // text the journal is still holding back. Once the store has closed, a change goes nowhere.
         if !state.journal.record(&event) {
@@ -2000,6 +2002,16 @@ impl Record {
         // No subscribers is not a failure: the record still holds the change.
         let _ = events.send(event);
     }
+}
+
+/// `event`, as it happens now, holding when, by the daemon's clock, if it is a change that holds a time. The clock is
+/// read here alone, as the change is recorded, so that the thread's file keeps the time and a thread read back from it
+/// holds the same.
+fn timed(mut event: ThreadEvent) -> ThreadEvent {
+    if let Some(at) = event.at_mut() {
+        *at = Some(crate::projects::now());
+    }
+    event
 }
 
 #[cfg(test)]
@@ -2088,7 +2100,7 @@ mod tests {
 
         let asked = Instant::now();
         thread.interrupt(ItemId(0));
-        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
         let ended = asked.elapsed();
 
         assert_eq!(ended, STOP_WITHIN - Duration::from_secs(1), "the turn did not end when the agent stopped");
@@ -2126,9 +2138,9 @@ mod tests {
         let asked = Instant::now();
         thread.interrupt(ItemId(0));
         let turns_end = async {
-            while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
             let ended = asked.elapsed();
-            while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
             ended
         };
         let ended = tokio::time::timeout(STOP_WITHIN * 2, turns_end).await.expect("the stuck turn never ended");
@@ -2162,11 +2174,12 @@ mod tests {
         let (_, mut events) = record.subscribe().unwrap();
 
         store.close();
-        record.publish(ThreadEvent::TurnCompleted);
+        record.publish(ThreadEvent::TurnCompleted { at: None });
         record.start(|item| ThreadEvent::ItemStarted {
             item,
             kind: ItemKind::AssistantText,
             text: "Too late".to_owned(),
+            at: None,
         });
 
         let unchanged = Snapshot { started_by: Some(send_id), ..Snapshot::new(ThreadId(1), "test", "/") };
@@ -2407,7 +2420,7 @@ mod tests {
             let three_turns = async {
                 let mut completed = 0;
                 while completed < 3 {
-                    completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
+                    completed += usize::from(matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }));
                 }
             };
             let ended = tokio::time::timeout(Duration::from_secs(5), three_turns).await;
@@ -2504,7 +2517,7 @@ mod tests {
         let before = asked_at_least(1).await;
         thread.send(Sent::typed("First".to_owned())).unwrap();
         let answered = async {
-            while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
             asked_at_least(2).await
         };
         let after = tokio::time::timeout(Duration::from_secs(5), answered).await;
@@ -2554,7 +2567,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         thread.send(Sent::typed("First".to_owned())).unwrap();
-        let answered = async { while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {} };
+        let answered = async { while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {} };
 
         assert!(tokio::time::timeout(Duration::from_secs(5), answered).await.is_ok(), "the message was never answered");
     }
@@ -2602,7 +2615,7 @@ mod tests {
         let mut turn = None;
         loop {
             match events.recv().await.unwrap() {
-                ThreadEvent::TurnStarted { message } => turn = Some(message),
+                ThreadEvent::TurnStarted { message, .. } => turn = Some(message),
                 ThreadEvent::ItemStarted { .. } => break,
                 _ => {}
             }
@@ -2615,8 +2628,8 @@ mod tests {
         let mut started = Vec::new();
         loop {
             match events.recv().await.unwrap() {
-                ThreadEvent::TurnStarted { message } => started.push(message),
-                ThreadEvent::TurnCompleted => return started,
+                ThreadEvent::TurnStarted { message, .. } => started.push(message),
+                ThreadEvent::TurnCompleted { .. } => return started,
                 _ => {}
             }
         }
@@ -2689,7 +2702,7 @@ mod tests {
         let next = match next {
             Some(next) => next,
             None => loop {
-                if let ThreadEvent::TurnStarted { message } = events.recv().await.unwrap() {
+                if let ThreadEvent::TurnStarted { message, .. } = events.recv().await.unwrap() {
                     break message;
                 }
             },
@@ -2762,7 +2775,7 @@ mod tests {
             let (mut turn, mut request) = (None, None);
             while request.is_none() {
                 match events.recv().await.unwrap() {
-                    ThreadEvent::TurnStarted { message } => turn = Some(message),
+                    ThreadEvent::TurnStarted { message, .. } => turn = Some(message),
                     ThreadEvent::Asked { item, .. } => request = Some(item),
                     _ => {}
                 }
@@ -2780,7 +2793,7 @@ mod tests {
             barrier.wait();
             thread.interrupt(turn);
             answering.join().unwrap();
-            while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
 
             let items = thread.subscribe().unwrap().0.items;
             let answered = items.iter().any(|item| item.id == request && item.state == ItemState::Complete);
@@ -2862,11 +2875,11 @@ mod tests {
         // A second reply that would fit, to a question replied to already.
         thread.reply(questions, 0, Reply::Chose(vec![0]));
         thread.interrupt(ItemId(0));
-        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
         thread.send(Sent::typed("Second".to_owned())).unwrap();
         asked(&mut events).await;
         thread.interrupt(ItemId(4));
-        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
 
         assert_eq!(open, 2, "something the user did not mean was answered");
         let replied = FromUser::Reply { questions, replies: vec![Reply::Chose(vec![1])] };
@@ -2908,7 +2921,7 @@ mod tests {
             thread.interrupt(second);
             let mut completed = 0;
             while completed < 2 {
-                completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
+                completed += usize::from(matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }));
             }
 
             let items = thread.subscribe().unwrap().0.items;
@@ -3105,7 +3118,7 @@ mod tests {
         gate.notify_one();
         let mut completed = 0;
         while completed < 2 {
-            completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
+            completed += usize::from(matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }));
         }
 
         assert_eq!(waiting.iter().map(|message| message.text.as_str()).collect::<Vec<_>>(), ["First"]);
@@ -3132,7 +3145,7 @@ mod tests {
 
         thread.interrupt(ItemId(0));
         gate.notify_one();
-        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
 
         assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#]);
         assert_eq!(
@@ -3159,7 +3172,7 @@ mod tests {
         gate.notify_one();
         let mut completed = 0;
         while completed < 2 {
-            completed += usize::from(events.recv().await.unwrap() == ThreadEvent::TurnCompleted);
+            completed += usize::from(matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }));
         }
 
         assert_eq!(*opened.lock().unwrap(), [r#"Message("First")"#, "Woke", r#"Message("First")"#]);
@@ -3214,7 +3227,7 @@ mod tests {
             let reopened = Thread::start(stored, store.clone(), Box::new(agent), unlisted(), Account::new(false));
             let (_, mut events) = reopened.subscribe().unwrap();
             gate.notify_one();
-            while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
 
             assert_eq!(*opened.lock().unwrap(), [r#"Message("Second")"#], "the message handed over was given again");
             assert_eq!(
@@ -3263,7 +3276,7 @@ mod tests {
     async fn exchange(thread: &Thread, text: &str) {
         let mut events = thread.events().unwrap();
         thread.send(Sent::typed(text.to_owned())).unwrap();
-        while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
     }
 
     fn settings(model: &str, mode: &str) -> Settings {

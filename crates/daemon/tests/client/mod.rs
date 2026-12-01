@@ -380,7 +380,7 @@ impl Client {
     /// The thread's events until its turn completes, the completion included.
     pub async fn events_until_turn_completes(&mut self, thread: ThreadId) -> Vec<ThreadEvent> {
         let mut events = Vec::new();
-        while events.last() != Some(&ThreadEvent::TurnCompleted) {
+        while !matches!(events.last(), Some(ThreadEvent::TurnCompleted { .. })) {
             match self.message().await {
                 Some(DaemonMessage::Event { thread: id, event }) if id == thread => events.push(event),
                 other => panic!("expected an event of thread {thread:?}, got {other:?}"),

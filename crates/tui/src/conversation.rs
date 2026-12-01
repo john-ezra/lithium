@@ -845,7 +845,7 @@ impl Conversation {
         line.lines.row.bg(if chosen { theme.surface } else { Color::TRANSPARENT });
         let room = line.lines.choose(self.conversation_room(), chosen);
         let mark = if self.opened_folds.contains(&under) { "▾" } else { "▸" };
-        line.lines.show(app, room, mark.fg(theme.muted), line.fold.label(), "", true);
+        line.lines.show(app, room, mark.fg(theme.muted), &line.fold.label(), "", true);
     }
 
     /// Takes `runs` as the runs of the thread's steps, and shows each run that changed: one that shows as a line of
@@ -2603,8 +2603,8 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         ThreadEvent::TextAppended { item, .. }
         | ThreadEvent::AttachmentAdded { item, .. }
         | ThreadEvent::InputGiven { item, .. }
-        | ThreadEvent::ItemCompleted { item }
-        | ThreadEvent::ItemFailed { item }
+        | ThreadEvent::ItemCompleted { item, .. }
+        | ThreadEvent::ItemFailed { item, .. }
         | ThreadEvent::Answered { item, .. }
         | ThreadEvent::Replied { item, .. } => Some(*item),
         ThreadEvent::MessageWaiting { .. }
@@ -2625,7 +2625,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::Unarchived
         | ThreadEvent::ProjectChanged { .. }
         | ThreadEvent::Woke { .. }
-        | ThreadEvent::TurnCompleted
+        | ThreadEvent::TurnCompleted { .. }
         | ThreadEvent::ItemStarted { .. }
         | ThreadEvent::Asked { .. }
         | ThreadEvent::Questioned { .. }
@@ -2692,8 +2692,13 @@ mod tests {
         let proxy = app.proxy();
         for message in [
             waiting(2, "Ping"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
-            event(ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::AssistantText, text: String::new() }),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
+            event(ThreadEvent::ItemStarted {
+                item: ItemId(3),
+                kind: ItemKind::AssistantText,
+                text: String::new(),
+                at: None,
+            }),
             event(ThreadEvent::TextAppended { item: ItemId(3), text: "Pong, ".to_owned() }),
         ] {
             proxy.send(message).unwrap();
@@ -2717,8 +2722,8 @@ mod tests {
         let typed = ["[docs]: https://example.com", "*stars* and `ticks` stay"];
         for (id, text) in (2..).zip(typed) {
             app.proxy().send(waiting(id, text)).unwrap();
-            app.proxy().send(event(ThreadEvent::TurnStarted { message: ItemId(id) })).unwrap();
-            app.proxy().send(event(ThreadEvent::TurnCompleted)).unwrap();
+            app.proxy().send(event(ThreadEvent::TurnStarted { message: ItemId(id), at: None })).unwrap();
+            app.proxy().send(event(ThreadEvent::TurnCompleted { at: None })).unwrap();
         }
 
         let frame = app.render().text();
@@ -2735,7 +2740,7 @@ mod tests {
     #[test]
     fn a_message_goes_into_the_running_turn_or_waits_and_one_waiting_is_edited_removed_or_sent_now() {
         let (app, sent) = showing(100, 24, earlier());
-        for message in [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
+        for message in [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })] {
             app.proxy().send(message).unwrap();
         }
         app.proxy().send(started(3, ItemKind::AssistantText, "Pong")).unwrap();
@@ -2758,7 +2763,7 @@ mod tests {
         app.press("ctrl+shift+enter");
         app.press("ctrl+q");
         app.type_text(" again");
-        app.proxy().send(event(ThreadEvent::Steered { message: ItemId(5) })).unwrap();
+        app.proxy().send(event(ThreadEvent::Steered { message: ItemId(5), at: None })).unwrap();
         let gone = settled(&app);
 
         let edited =
@@ -2788,7 +2793,7 @@ mod tests {
         let (app, _) = screen_of_height(30);
         for message in [
             waiting(2, "Ping"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             started(3, ItemKind::AssistantText, "Pong"),
             waiting(4, "Second question"),
             event(ThreadEvent::TextAppended { item: ItemId(3), text: ", streamed.".to_owned() }),
@@ -2798,9 +2803,9 @@ mod tests {
 
         let waits = app.render().text();
         for message in [
-            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
-            event(ThreadEvent::TurnCompleted),
-            event(ThreadEvent::TurnStarted { message: ItemId(4) }),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
+            event(ThreadEvent::TurnCompleted { at: None }),
+            event(ThreadEvent::TurnStarted { message: ItemId(4), at: None }),
             started(5, ItemKind::AssistantText, "Second answer"),
         ] {
             app.proxy().send(message).unwrap();
@@ -2826,7 +2831,7 @@ mod tests {
                 held: false,
                 unattended: false,
             },
-            ThreadEvent::TurnStarted { message: ItemId(0) },
+            ThreadEvent::TurnStarted { message: ItemId(0), at: None },
             ThreadEvent::MessageWaiting {
                 item: ItemId(1),
                 text: "Next".to_owned(),
@@ -2860,7 +2865,7 @@ mod tests {
         app.proxy().send(waiting(2, "Ping")).unwrap();
         let being_given = app.render().text();
         app.press("escape");
-        app.proxy().send(event(ThreadEvent::TurnStarted { message: ItemId(2) })).unwrap();
+        app.proxy().send(event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })).unwrap();
         let running = app.render().text();
         app.press("escape");
 
@@ -2879,7 +2884,7 @@ mod tests {
         let (app, sent) = screen();
         let why = "Background command \"Wait\" completed (exit code 0)";
         for message in [
-            event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned() }),
+            event(ThreadEvent::Woke { item: ItemId(2), text: why.to_owned(), at: None }),
             started(3, ItemKind::AssistantText, "The command printed marker-done."),
         ] {
             app.proxy().send(message).unwrap();
@@ -2914,7 +2919,7 @@ mod tests {
             native: None,
             progress: None,
         };
-        for message in [waiting(2, "Get a review"), event(ThreadEvent::TurnStarted { message: ItemId(2) })] {
+        for message in [waiting(2, "Get a review"), event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })] {
             app.proxy().send(message).unwrap();
         }
         app.proxy().send(event(ThreadEvent::TaskStarted { task: Box::new(task) })).unwrap();
@@ -3037,7 +3042,7 @@ mod tests {
             app.proxy().send(message).unwrap();
         }
         let two = settled(&app);
-        app.proxy().send(event(ThreadEvent::ItemFailed { item: ItemId(4) })).unwrap();
+        app.proxy().send(event(ThreadEvent::ItemFailed { item: ItemId(4), at: None })).unwrap();
         let next = settled(&app);
         app.press("ctrl+y");
         let sent_at_once = sent.borrow().clone();
@@ -3093,13 +3098,13 @@ mod tests {
                 held: false,
                 unattended: false,
             });
-            thread.apply(&ThreadEvent::TurnStarted { message: ItemId(id) });
-            thread.apply(&ThreadEvent::TurnCompleted);
+            thread.apply(&ThreadEvent::TurnStarted { message: ItemId(id), at: None });
+            thread.apply(&ThreadEvent::TurnCompleted { at: None });
         }
         let (app, sent) = showing(80, 16, thread);
         for message in [
             waiting(30, "Take notes"),
-            event(ThreadEvent::TurnStarted { message: ItemId(30) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(30), at: None }),
             started(31, ItemKind::ToolCall, WRITE),
             asks(32, WRITE, Some(ItemId(31))),
             attached(32, inline(INPUT)),
@@ -3161,8 +3166,8 @@ mod tests {
                 app.press(key);
             }
             let ended = match &answered {
-                Some(answer) => ThreadEvent::Answered { item: ItemId(4), answer: answer.clone() },
-                None => ThreadEvent::ItemFailed { item: ItemId(4) },
+                Some(answer) => ThreadEvent::Answered { item: ItemId(4), answer: answer.clone(), at: None },
+                None => ThreadEvent::ItemFailed { item: ItemId(4), at: None },
             };
             app.proxy().send(event(ended)).unwrap();
             let frame = settled(&app);
@@ -3184,7 +3189,7 @@ mod tests {
             let (app, _) = asked_with(call);
 
             let pending = app.render().text();
-            app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Deny })).unwrap();
+            app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Deny, at: None })).unwrap();
             let answered = settled(&app);
 
             let order = [&format!("○ {WRITE}") as &str, &format!("? {WRITE}"), "  content: Two"];
@@ -3199,7 +3204,7 @@ mod tests {
     }
 
     fn replied(item: u64, reply: Reply) -> DaemonMessage {
-        event(ThreadEvent::Replied { item: ItemId(item), reply })
+        event(ThreadEvent::Replied { item: ItemId(item), reply, at: None })
     }
 
     const CHOOSE: &str = "tab next · shift+tab back · ctrl+y choose";
@@ -3449,8 +3454,8 @@ mod tests {
         for message in [
             replied(3, Reply::Chose(vec![0, 2])),
             replied(3, Reply::Wrote("Neither, try\nTemporal".to_owned())),
-            event(ThreadEvent::Questioned { item: ItemId(4), questions: vec![library()] }),
-            event(ThreadEvent::ItemFailed { item: ItemId(4) }),
+            event(ThreadEvent::Questioned { item: ItemId(4), questions: vec![library()], at: None }),
+            event(ThreadEvent::ItemFailed { item: ItemId(4), at: None }),
         ] {
             app.proxy().send(message).unwrap();
         }
@@ -3503,11 +3508,11 @@ mod tests {
             let wrote = settled(&app);
 
             let (app, _) = questioned(width, 40, vec![long_question()]);
-            app.proxy().send(event(ThreadEvent::ItemFailed { item: ItemId(3) })).unwrap();
+            app.proxy().send(event(ThreadEvent::ItemFailed { item: ItemId(3), at: None })).unwrap();
             let ended = settled(&app);
 
             let (app, _) = questioned(width, 40, vec![library()]);
-            let behind = ThreadEvent::Questioned { item: ItemId(4), questions: vec![long_question()] };
+            let behind = ThreadEvent::Questioned { item: ItemId(4), questions: vec![long_question()], at: None };
             app.proxy().send(event(behind)).unwrap();
             let waits = settled(&app);
 
@@ -3529,10 +3534,12 @@ mod tests {
     #[test]
     fn questions_behind_a_request_wait_their_turn_and_ask_once_it_is_answered() {
         let (app, sent) = asked();
-        app.proxy().send(event(ThreadEvent::Questioned { item: ItemId(5), questions: vec![library()] })).unwrap();
+        app.proxy()
+            .send(event(ThreadEvent::Questioned { item: ItemId(5), questions: vec![library()], at: None }))
+            .unwrap();
         let waits = settled(&app);
         app.press("ctrl+y");
-        app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow })).unwrap();
+        app.proxy().send(event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow, at: None })).unwrap();
         app.advance(ARM_AFTER);
         let asks = settled(&app);
         app.press("ctrl+y");
@@ -3586,6 +3593,7 @@ mod tests {
             call,
             input: None,
             takes: Takes::default(),
+            at: None,
         };
         let input = |id, text: &str| ThreadEvent::AttachmentAdded { item: ItemId(id), attachment: inline(text) };
         let events = [
@@ -3598,7 +3606,7 @@ mod tests {
                 held: false,
                 unattended: false,
             },
-            ThreadEvent::TurnStarted { message: item(2) },
+            ThreadEvent::TurnStarted { message: item(2), at: None },
             ThreadEvent::MessageWaiting {
                 item: item(3),
                 text: text("And then?"),
@@ -3608,59 +3616,84 @@ mod tests {
                 held: false,
                 unattended: false,
             },
-            ThreadEvent::ItemStarted { item: item(4), kind: ItemKind::Thinking, text: text("Planning") },
+            ThreadEvent::ItemStarted { item: item(4), kind: ItemKind::Thinking, text: text("Planning"), at: None },
             ThreadEvent::TextAppended { item: item(4), text: text(" the notes.") },
-            ThreadEvent::ItemCompleted { item: item(4) },
-            ThreadEvent::ItemStarted { item: item(5), kind: ItemKind::ToolCall, text: text("Write a.txt") },
+            ThreadEvent::ItemCompleted { item: item(4), at: None },
+            ThreadEvent::ItemStarted { item: item(5), kind: ItemKind::ToolCall, text: text("Write a.txt"), at: None },
             asked(6, "Write a.txt", Some(item(5))),
             input(6, "file_path: a.txt"),
-            ThreadEvent::Answered { item: item(6), answer: Answer::Allow },
+            ThreadEvent::Answered { item: item(6), answer: Answer::Allow, at: None },
             input(5, "wrote a.txt"),
-            ThreadEvent::ItemCompleted { item: item(5) },
-            ThreadEvent::ItemStarted { item: item(7), kind: ItemKind::ToolCall, text: text("Bash rm -rf build") },
+            ThreadEvent::ItemCompleted { item: item(5), at: None },
+            ThreadEvent::ItemStarted {
+                item: item(7),
+                kind: ItemKind::ToolCall,
+                text: text("Bash rm -rf build"),
+                at: None,
+            },
             asked(8, "Run rm -rf build", Some(item(7))),
             input(8, "command: rm -rf build"),
             asked(9, "Fetch example.com", None),
             input(9, "url: https://example.com"),
             asked(10, "Search the web", Some(item(99))),
             input(10, "query: notes"),
-            ThreadEvent::Answered { item: item(8), answer: Answer::Deny },
-            ThreadEvent::ItemFailed { item: item(7) },
-            ThreadEvent::Answered { item: item(9), answer: Answer::Allow },
-            ThreadEvent::ItemFailed { item: item(10) },
-            ThreadEvent::ItemStarted { item: item(11), kind: ItemKind::ToolCall, text: text("Read b.txt") },
+            ThreadEvent::Answered { item: item(8), answer: Answer::Deny, at: None },
+            ThreadEvent::ItemFailed { item: item(7), at: None },
+            ThreadEvent::Answered { item: item(9), answer: Answer::Allow, at: None },
+            ThreadEvent::ItemFailed { item: item(10), at: None },
+            ThreadEvent::ItemStarted { item: item(11), kind: ItemKind::ToolCall, text: text("Read b.txt"), at: None },
             asked(12, "Read b.txt", Some(item(11))),
-            ThreadEvent::ItemFailed { item: item(12) },
-            ThreadEvent::ItemFailed { item: item(11) },
-            ThreadEvent::ItemStarted { item: item(13), kind: ItemKind::AssistantText, text: text("Done") },
+            ThreadEvent::ItemFailed { item: item(12), at: None },
+            ThreadEvent::ItemFailed { item: item(11), at: None },
+            ThreadEvent::ItemStarted { item: item(13), kind: ItemKind::AssistantText, text: text("Done"), at: None },
             ThreadEvent::TextAppended { item: item(13), text: text(" with **notes**.") },
             input(13, "exit 0"),
-            ThreadEvent::ItemCompleted { item: item(13) },
-            ThreadEvent::Questioned { item: item(21), questions: vec![features(), library()] },
-            ThreadEvent::Replied { item: item(21), reply: Reply::Chose(vec![0, 2]) },
-            ThreadEvent::Replied { item: item(21), reply: Reply::Wrote(text("No")) },
-            ThreadEvent::Questioned { item: item(22), questions: vec![library()] },
-            ThreadEvent::ItemStarted { item: item(14), kind: ItemKind::ToolCall, text: text("Bash sleep 60") },
+            ThreadEvent::ItemCompleted { item: item(13), at: None },
+            ThreadEvent::Questioned { item: item(21), questions: vec![features(), library()], at: None },
+            ThreadEvent::Replied { item: item(21), reply: Reply::Chose(vec![0, 2]), at: None },
+            ThreadEvent::Replied { item: item(21), reply: Reply::Wrote(text("No")), at: None },
+            ThreadEvent::Questioned { item: item(22), questions: vec![library()], at: None },
+            ThreadEvent::ItemStarted {
+                item: item(14),
+                kind: ItemKind::ToolCall,
+                text: text("Bash sleep 60"),
+                at: None,
+            },
             asked(15, "Run sleep 60", Some(item(14))),
             asked(16, "Write c.txt", None),
             input(16, "file_path: c.txt"),
-            ThreadEvent::Questioned { item: item(23), questions: vec![features()] },
-            ThreadEvent::ItemFailed { item: item(22) },
-            ThreadEvent::ItemFailed { item: item(15) },
-            ThreadEvent::ItemFailed { item: item(16) },
-            ThreadEvent::ItemFailed { item: item(23) },
-            ThreadEvent::ItemFailed { item: item(14) },
-            ThreadEvent::ItemStarted { item: item(17), kind: ItemKind::Interruption, text: text("You interrupted.") },
-            ThreadEvent::ItemCompleted { item: item(17) },
-            ThreadEvent::TurnCompleted,
-            ThreadEvent::TurnStarted { message: item(3) },
-            ThreadEvent::ItemStarted { item: item(18), kind: ItemKind::Failure, text: text("It \x1b[31mbroke\x1b[0m") },
-            ThreadEvent::ItemCompleted { item: item(18) },
-            ThreadEvent::TurnCompleted,
-            ThreadEvent::Woke { item: item(19), text: text("A background task finished.") },
-            ThreadEvent::ItemStarted { item: item(20), kind: ItemKind::AssistantText, text: text("It passed.") },
-            ThreadEvent::ItemCompleted { item: item(20) },
-            ThreadEvent::TurnCompleted,
+            ThreadEvent::Questioned { item: item(23), questions: vec![features()], at: None },
+            ThreadEvent::ItemFailed { item: item(22), at: None },
+            ThreadEvent::ItemFailed { item: item(15), at: None },
+            ThreadEvent::ItemFailed { item: item(16), at: None },
+            ThreadEvent::ItemFailed { item: item(23), at: None },
+            ThreadEvent::ItemFailed { item: item(14), at: None },
+            ThreadEvent::ItemStarted {
+                item: item(17),
+                kind: ItemKind::Interruption,
+                text: text("You interrupted."),
+                at: None,
+            },
+            ThreadEvent::ItemCompleted { item: item(17), at: None },
+            ThreadEvent::TurnCompleted { at: None },
+            ThreadEvent::TurnStarted { message: item(3), at: None },
+            ThreadEvent::ItemStarted {
+                item: item(18),
+                kind: ItemKind::Failure,
+                text: text("It \x1b[31mbroke\x1b[0m"),
+                at: None,
+            },
+            ThreadEvent::ItemCompleted { item: item(18), at: None },
+            ThreadEvent::TurnCompleted { at: None },
+            ThreadEvent::Woke { item: item(19), text: text("A background task finished."), at: None },
+            ThreadEvent::ItemStarted {
+                item: item(20),
+                kind: ItemKind::AssistantText,
+                text: text("It passed."),
+                at: None,
+            },
+            ThreadEvent::ItemCompleted { item: item(20), at: None },
+            ThreadEvent::TurnCompleted { at: None },
         ];
         let mut thread = earlier();
         let (watching, _) = showing(80, 120, thread.clone());
@@ -3686,7 +3719,7 @@ mod tests {
         let (app, _) = screen_of_height(30);
         for message in [
             waiting(2, "List"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             started(3, ItemKind::ToolCall, "Bash \x1b[1mls\x1b[0m"),
             asks(4, "Run \x1b]0;title\x07ls", Some(ItemId(3))),
             attached(4, inline("command: \x1b[32mls\x1b[0m")),
@@ -3697,9 +3730,9 @@ mod tests {
         }
         let asking = settled(&app);
         for message in [
-            event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow }),
-            event(ThreadEvent::Answered { item: ItemId(5), answer: Answer::Allow }),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+            event(ThreadEvent::Answered { item: ItemId(4), answer: Answer::Allow, at: None }),
+            event(ThreadEvent::Answered { item: ItemId(5), answer: Answer::Allow, at: None }),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
             started(6, ItemKind::Failure, "\x1b[31mexit 1\x1b[0m"),
         ] {
             app.proxy().send(message).unwrap();
@@ -3720,12 +3753,12 @@ mod tests {
         let (app, _) = screen();
         for message in [
             waiting(2, "Sleep a minute"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             started(3, ItemKind::ToolCall, "Bash sleep 60"),
-            event(ThreadEvent::ItemFailed { item: ItemId(3) }),
+            event(ThreadEvent::ItemFailed { item: ItemId(3), at: None }),
             started(4, ItemKind::Interruption, "You interrupted this turn."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(4) }),
-            event(ThreadEvent::TurnCompleted),
+            event(ThreadEvent::ItemCompleted { item: ItemId(4), at: None }),
+            event(ThreadEvent::TurnCompleted { at: None }),
         ] {
             app.proxy().send(message).unwrap();
         }
@@ -3744,9 +3777,9 @@ mod tests {
         let (app, _) = screen_of_height(30);
         for message in [
             waiting(2, "Tidy the notes"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             started(3, ItemKind::Thinking, "The notes may be stale."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
             started(4, ItemKind::ToolCall, "Bash rustfmt"),
         ] {
             app.proxy().send(message).unwrap();
@@ -3754,7 +3787,7 @@ mod tests {
         let last = settled(&app);
         for message in [
             started(5, ItemKind::Notice, "The agent runs in another mode."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(5) }),
+            event(ThreadEvent::ItemCompleted { item: ItemId(5), at: None }),
         ] {
             app.proxy().send(message).unwrap();
         }
@@ -3770,12 +3803,12 @@ mod tests {
         let proxy = app.proxy();
         for message in [
             waiting(2, "Ping"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             started(3, ItemKind::AssistantText, "Po"),
-            event(ThreadEvent::ItemFailed { item: ItemId(3) }),
+            event(ThreadEvent::ItemFailed { item: ItemId(3), at: None }),
             started(4, ItemKind::Failure, "The agent's program stopped before the turn finished."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(4) }),
-            event(ThreadEvent::TurnCompleted),
+            event(ThreadEvent::ItemCompleted { item: ItemId(4), at: None }),
+            event(ThreadEvent::TurnCompleted { at: None }),
         ] {
             proxy.send(message).unwrap();
         }
@@ -3810,20 +3843,20 @@ mod tests {
         };
         for message in [
             waiting(2, "Get it reviewed"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             started(3, ItemKind::ToolCall, "Bash git diff"),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
             event(ThreadEvent::TaskStarted { task: Box::new(task) }),
             started(4, ItemKind::AssistantText, "A reviewer has it."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(4) }),
-            event(ThreadEvent::TurnCompleted),
+            event(ThreadEvent::ItemCompleted { item: ItemId(4), at: None }),
+            event(ThreadEvent::TurnCompleted { at: None }),
             waiting(5, "Build it"),
-            event(ThreadEvent::TurnStarted { message: ItemId(5) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(5), at: None }),
             started(6, ItemKind::ToolCall, "Bash cargo build"),
-            event(ThreadEvent::ItemFailed { item: ItemId(6) }),
+            event(ThreadEvent::ItemFailed { item: ItemId(6), at: None }),
             started(7, ItemKind::Failure, "The agent's program stopped."),
-            event(ThreadEvent::ItemCompleted { item: ItemId(7) }),
-            event(ThreadEvent::TurnCompleted),
+            event(ThreadEvent::ItemCompleted { item: ItemId(7), at: None }),
+            event(ThreadEvent::TurnCompleted { at: None }),
         ] {
             app.proxy().send(message).unwrap();
         }
@@ -3849,15 +3882,15 @@ mod tests {
         let Attachment::Stored { sha256, .. } = kept else { unreachable!("stored") };
         for message in [
             waiting(4, "Test it"),
-            event(ThreadEvent::TurnStarted { message: ItemId(4) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(4), at: None }),
             started(2, ItemKind::ToolCall, "Bash cargo test"),
             given(2, command),
             attached(2, inline(&output.join("\n"))),
-            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
+            event(ThreadEvent::ItemCompleted { item: ItemId(2), at: None }),
             started(3, ItemKind::ToolCall, "Read /home/someone/project/long.txt"),
             given(3, read_input),
             attached(3, kept),
-            event(ThreadEvent::ItemCompleted { item: ItemId(3) }),
+            event(ThreadEvent::ItemCompleted { item: ItemId(3), at: None }),
             started(5, ItemKind::AssistantText, "Tested."),
         ] {
             app.proxy().send(message).unwrap();
@@ -3907,7 +3940,7 @@ mod tests {
             let (app, _) = showing(width, 20, earlier());
             for message in [
                 waiting(2, "Run it"),
-                event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+                event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
                 started(3, ItemKind::ToolCall, "Bash ls"),
                 asks(4, text, Some(ItemId(3))),
             ] {
@@ -3925,7 +3958,7 @@ mod tests {
         let (app, _) = showing(40, 20, earlier());
         for message in [
             waiting(2, "Run it"),
-            event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
             asks(4, "Run it", None),
             asks(5, "\x07", None),
         ] {
@@ -3945,17 +3978,23 @@ mod tests {
         let (app, _) = screen();
         for message in [
             waiting(4, "Run it"),
-            event(ThreadEvent::TurnStarted { message: ItemId(4) }),
+            event(ThreadEvent::TurnStarted { message: ItemId(4), at: None }),
             event(ThreadEvent::ItemStarted {
                 item: ItemId(2),
                 kind: ItemKind::AssistantText,
                 text: "Ran it.".to_owned(),
+                at: None,
             }),
             attached(2, inline("exit 0")),
             attached(2, stored("text/plain", 48_213, Some("running 12 tests"))),
             attached(2, stored("image/png", 2_048, None)),
-            event(ThreadEvent::ItemCompleted { item: ItemId(2) }),
-            event(ThreadEvent::ItemStarted { item: ItemId(3), kind: ItemKind::UserMessage, text: "Thanks".to_owned() }),
+            event(ThreadEvent::ItemCompleted { item: ItemId(2), at: None }),
+            event(ThreadEvent::ItemStarted {
+                item: ItemId(3),
+                kind: ItemKind::UserMessage,
+                text: "Thanks".to_owned(),
+                at: None,
+            }),
             attached(1, inline("a late note")),
         ] {
             app.proxy().send(message).unwrap();
@@ -3981,9 +4020,14 @@ mod tests {
         let (app, _) = screen();
         let mut thread = Thread::new(THREAD, "test", "/home/someone/project");
         for event in [
-            ThreadEvent::ItemStarted { item: ItemId(0), kind: ItemKind::AssistantText, text: "Look:".to_owned() },
+            ThreadEvent::ItemStarted {
+                item: ItemId(0),
+                kind: ItemKind::AssistantText,
+                text: "Look:".to_owned(),
+                at: None,
+            },
             ThreadEvent::AttachmentAdded { item: ItemId(0), attachment: stored("image/png", 999, None) },
-            ThreadEvent::ItemCompleted { item: ItemId(0) },
+            ThreadEvent::ItemCompleted { item: ItemId(0), at: None },
         ] {
             thread.apply(&event);
         }

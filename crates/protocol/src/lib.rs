@@ -1072,6 +1072,10 @@ pub const TITLE_LIMIT: usize = 200;
 
 /// A change to a thread. The user's message waits, and its turn starts, or the agent starts a turn by itself; items
 /// start, receive appended text and attachments, and complete, fail, or are answered; and the turn completes.
+///
+/// A change that starts or ends a turn or an item, as [`Self::at_mut`] names them, holds `at`, when it happened, in
+/// milliseconds since the Unix epoch by the daemon's clock, which the daemon sets as it records the change, and which
+/// one recorded before the daemon kept times lacks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadEvent {
@@ -1100,6 +1104,8 @@ pub enum ThreadEvent {
     /// joins the conversation.
     TurnStarted {
         message: ItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     /// The agent starts a turn by itself, answering no message, for the reason `text` gives, which joins the
     /// conversation complete as the [`ItemKind::Wake`] `item`. The item names the turn, as a message names the turn
@@ -1107,11 +1113,15 @@ pub enum ThreadEvent {
     Woke {
         item: ItemId,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     ItemStarted {
         item: ItemId,
         kind: ItemKind,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     TextAppended {
         item: ItemId,
@@ -1128,9 +1138,13 @@ pub enum ThreadEvent {
     },
     ItemCompleted {
         item: ItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     ItemFailed {
         item: ItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     /// The agent asks the user's permission to use a tool, as the [`ItemKind::PermissionRequest`] `item`, which
     /// starts open. See [`Request`] for `call` and `takes`. `input`, the input the tool would run with, is the
@@ -1143,6 +1157,8 @@ pub enum ThreadEvent {
         input: Option<Attachment>,
         #[serde(default)]
         takes: Takes,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     /// The user answered the permission request `item`, which completes with the answer. It is what the user
     /// answered, not what came of it: the agent may have withdrawn the request just as the answer reached it, and
@@ -1150,19 +1166,28 @@ pub enum ThreadEvent {
     Answered {
         item: ItemId,
         answer: Answer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     /// The agent asks the user `questions` at once, as the [`ItemKind::Question`] `item`, which starts open.
     Questioned {
         item: ItemId,
         questions: Vec<Question>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     /// The user replied to the first of the questions `item` asks without a reply, and the item completes once each
     /// has one. As with [`ThreadEvent::Answered`], it is what the user replied, not what came of it.
     Replied {
         item: ItemId,
         reply: Reply,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
-    TurnCompleted,
+    TurnCompleted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+    },
     /// Git now says the thread's folder stands at `head`, or says nothing of it, as of a folder in no repository.
     HeadChanged {
         head: Option<Head>,
@@ -1238,6 +1263,8 @@ pub enum ThreadEvent {
     /// joins the conversation here, complete, as a [`ItemKind::UserMessage`] among the turn's items.
     Steered {
         message: ItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     /// The user put `text` in place of the text of the waiting message `item`.
     WaitingEdited {
@@ -1337,6 +1364,27 @@ pub enum ThreadEvent {
     PullRequestFound {
         found: Option<Box<PullRequestLink>>,
     },
+}
+
+impl ThreadEvent {
+    /// When the change happened, for a change that starts or ends a turn or an item of the conversation; nothing for
+    /// any other.
+    pub fn at_mut(&mut self) -> Option<&mut Option<u64>> {
+        match self {
+            Self::TurnStarted { at, .. }
+            | Self::Woke { at, .. }
+            | Self::Steered { at, .. }
+            | Self::ItemStarted { at, .. }
+            | Self::Asked { at, .. }
+            | Self::Questioned { at, .. }
+            | Self::ItemCompleted { at, .. }
+            | Self::ItemFailed { at, .. }
+            | Self::Answered { at, .. }
+            | Self::Replied { at, .. }
+            | Self::TurnCompleted { at } => Some(at),
+            _ => None,
+        }
+    }
 }
 
 /// A task a thread's agent delegated to another thread, its child, as the delegating thread holds it.
@@ -2068,6 +2116,35 @@ pub struct Item {
     /// kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_id: Option<SendId>,
+    /// When it started, as the change that started it says, in milliseconds since the Unix epoch by the daemon's
+    /// clock: nothing for an item kept before times were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
+    /// When it completed or failed, as `started` is given: nothing while it is open. An item that joins the
+    /// conversation complete, as a message does, ends as it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<u64>,
+}
+
+impl Item {
+    /// The item `id` of `kind`, holding `text` and nothing else, which starts at `at` as `state` says: open, or
+    /// complete as it joins the conversation, when it ends as it starts.
+    fn new(id: ItemId, kind: ItemKind, text: String, state: ItemState, at: Option<u64>) -> Self {
+        let ended = at.filter(|_| state != ItemState::Open);
+        Self {
+            id,
+            kind,
+            text,
+            attachments: Vec::new(),
+            input: None,
+            state,
+            request: None,
+            questions: None,
+            send_id: None,
+            started: at,
+            ended,
+        }
+    }
 }
 
 /// The questions an agent asks the user at once, and the user's replies so far.
@@ -2262,12 +2339,12 @@ impl Thread {
             }
             ThreadEvent::Held { items } => self.hold(items, true),
             ThreadEvent::Released { items } => self.hold(items, false),
-            ThreadEvent::TurnStarted { message } => {
+            ThreadEvent::TurnStarted { message, at } => {
                 self.running_turn = Some(*message);
                 self.turns.push(*message);
-                self.join(*message);
+                self.join(*message, *at);
             }
-            ThreadEvent::Steered { message } => self.join(*message),
+            ThreadEvent::Steered { message, at } => self.join(*message, *at),
             ThreadEvent::WaitingEdited { item, text } => {
                 if let Some(waiting) = self.waiting.iter_mut().find(|waiting| waiting.id == *item) {
                     waiting.text.clone_from(text);
@@ -2310,22 +2387,13 @@ impl Thread {
                 }
             }
             ThreadEvent::PullRequestFound { found } => self.branch_pull_request = found.as_deref().cloned(),
-            ThreadEvent::Woke { item, text } => {
+            ThreadEvent::Woke { item, text, at } => {
                 self.running_turn = Some(*item);
                 self.turns.push(*item);
-                self.items.push(Item {
-                    id: *item,
-                    kind: ItemKind::Wake,
-                    text: text.clone(),
-                    attachments: Vec::new(),
-                    input: None,
-                    state: ItemState::Complete,
-                    request: None,
-                    questions: None,
-                    send_id: None,
-                });
+                self.items.push(Item::new(*item, ItemKind::Wake, text.clone(), ItemState::Complete, *at));
             }
-            ThreadEvent::TurnCompleted => self.ended = self.running_turn.take().or(self.ended),
+            // The turn's time is told by its items, as T3 Code's fold tells it; its own end is kept in the file alone.
+            ThreadEvent::TurnCompleted { .. } => self.ended = self.running_turn.take().or(self.ended),
             ThreadEvent::Seen { turn } => self.seen = *turn,
             ThreadEvent::Rewound { message } => {
                 if let Some(turn) = self.turns.iter().position(|turn| turn == message) {
@@ -2394,30 +2462,14 @@ impl Thread {
                     }
                 }
             }
-            ThreadEvent::ItemStarted { item, kind, text } => {
-                self.items.push(Item {
-                    id: *item,
-                    kind: *kind,
-                    text: text.clone(),
-                    attachments: Vec::new(),
-                    input: None,
-                    state: ItemState::Open,
-                    request: None,
-                    questions: None,
-                    send_id: None,
-                });
+            ThreadEvent::ItemStarted { item, kind, text, at } => {
+                self.items.push(Item::new(*item, *kind, text.clone(), ItemState::Open, *at));
             }
-            ThreadEvent::Asked { item, text, call, input, takes } => {
+            ThreadEvent::Asked { item, text, call, input, takes, at } => {
                 self.items.push(Item {
-                    id: *item,
-                    kind: ItemKind::PermissionRequest,
-                    text: text.clone(),
                     attachments: input.iter().cloned().collect(),
-                    input: None,
-                    state: ItemState::Open,
                     request: Some(Request { call: *call, answer: None, takes: *takes }),
-                    questions: None,
-                    send_id: None,
+                    ..Item::new(*item, ItemKind::PermissionRequest, text.clone(), ItemState::Open, *at)
                 });
             }
             ThreadEvent::TextAppended { item, text } => {
@@ -2435,65 +2487,49 @@ impl Thread {
                     item.input = Some(input.clone());
                 }
             }
-            ThreadEvent::ItemCompleted { item } => {
+            ThreadEvent::ItemCompleted { item, at } => {
                 if let Some(item) = self.item_mut(*item) {
-                    item.state = ItemState::Complete;
+                    (item.state, item.ended) = (ItemState::Complete, *at);
                 }
             }
-            ThreadEvent::ItemFailed { item } => {
+            ThreadEvent::ItemFailed { item, at } => {
                 if let Some(item) = self.item_mut(*item) {
-                    item.state = ItemState::Failed;
+                    (item.state, item.ended) = (ItemState::Failed, *at);
                 }
             }
-            ThreadEvent::Answered { item, answer } => {
+            ThreadEvent::Answered { item, answer, at } => {
                 if let Some(item) = self.item_mut(*item) {
-                    item.state = ItemState::Complete;
+                    (item.state, item.ended) = (ItemState::Complete, *at);
                     if let Some(request) = &mut item.request {
                         request.answer = Some(answer.clone());
                     }
                 }
             }
-            ThreadEvent::Questioned { item, questions } => {
+            ThreadEvent::Questioned { item, questions, at } => {
                 self.items.push(Item {
-                    id: *item,
-                    kind: ItemKind::Question,
-                    text: String::new(),
-                    attachments: Vec::new(),
-                    input: None,
-                    state: ItemState::Open,
-                    request: None,
                     questions: Some(Questions { asked: questions.clone(), replies: Vec::new() }),
-                    send_id: None,
+                    ..Item::new(*item, ItemKind::Question, String::new(), ItemState::Open, *at)
                 });
             }
-            ThreadEvent::Replied { item, reply } => {
+            ThreadEvent::Replied { item, reply, at } => {
                 if let Some(item) = self.item_mut(*item)
                     && let Some(questions) = &mut item.questions
                 {
                     questions.replies.push(reply.clone());
                     if questions.next().is_none() {
-                        item.state = ItemState::Complete;
+                        (item.state, item.ended) = (ItemState::Complete, *at);
                     }
                 }
             }
         }
     }
 
-    /// Moves the waiting message `message`, if it waits, into the conversation, after every item so far.
-    fn join(&mut self, message: ItemId) {
+    /// Moves the waiting message `message`, if it waits, into the conversation at `at`, after every item so far.
+    fn join(&mut self, message: ItemId, at: Option<u64>) {
         let Some(position) = self.waiting.iter().position(|waiting| waiting.id == message) else { return };
         let WaitingMessage { id, text, send_id, attachments, .. } = self.waiting.remove(position);
-        self.items.push(Item {
-            id,
-            kind: ItemKind::UserMessage,
-            text,
-            attachments,
-            input: None,
-            state: ItemState::Complete,
-            request: None,
-            questions: None,
-            send_id,
-        });
+        let joined = Item::new(id, ItemKind::UserMessage, text, ItemState::Complete, at);
+        self.items.push(Item { attachments, send_id, ..joined });
     }
 
     /// Holds each of the waiting messages `items`, if `held`, or else releases it.
@@ -2700,11 +2736,11 @@ mod tests {
     }
 
     fn turn(message: u64) -> ThreadEvent {
-        ThreadEvent::TurnStarted { message: ItemId(message) }
+        ThreadEvent::TurnStarted { message: ItemId(message), at: None }
     }
 
     fn started(item: u64, kind: ItemKind) -> ThreadEvent {
-        ThreadEvent::ItemStarted { item: ItemId(item), kind, text: "Why".to_owned() }
+        ThreadEvent::ItemStarted { item: ItemId(item), kind, text: "Why".to_owned(), at: None }
     }
 
     fn asks(item: u64) -> ThreadEvent {
@@ -2714,6 +2750,7 @@ mod tests {
             call: None,
             input: None,
             takes: Takes::default(),
+            at: None,
         }
     }
 
@@ -2755,9 +2792,10 @@ mod tests {
     #[test]
     fn a_thread_is_working_while_a_turn_runs_or_waits_asking_while_a_request_is_open_and_failed_after_a_failure() {
         use ThreadState::{Asking, Failed, Idle, Working};
-        let answered = ThreadEvent::Answered { item: ItemId(1), answer: Answer::Allow };
-        let failure = [waits(0, "Hi"), turn(0), started(1, ItemKind::Failure), ThreadEvent::TurnCompleted];
-        let interrupted = [waits(0, "Hi"), turn(0), started(1, ItemKind::Interruption), ThreadEvent::TurnCompleted];
+        let answered = ThreadEvent::Answered { item: ItemId(1), answer: Answer::Allow, at: None };
+        let failure = [waits(0, "Hi"), turn(0), started(1, ItemKind::Failure), ThreadEvent::TurnCompleted { at: None }];
+        let interrupted =
+            [waits(0, "Hi"), turn(0), started(1, ItemKind::Interruption), ThreadEvent::TurnCompleted { at: None }];
 
         assert_eq!(thread(&[]).state(), Idle);
         assert_eq!(thread(&[waits(0, "Hi")]).state(), Working);
@@ -2773,7 +2811,7 @@ mod tests {
     /// interrupted is not, as T3 Code counts only a run that completed or failed.
     #[test]
     fn a_thread_is_unseen_once_a_turn_completes_or_fails_until_seen_but_not_once_interrupted() {
-        let ended = |kind| [waits(0, "Hi"), turn(0), started(1, kind), ThreadEvent::TurnCompleted];
+        let ended = |kind| [waits(0, "Hi"), turn(0), started(1, kind), ThreadEvent::TurnCompleted { at: None }];
         let done_then = |more: &[ThreadEvent]| thread(&[&ended(ItemKind::AssistantText)[..], more].concat());
         let (seen, unread) = (ThreadEvent::Seen { turn: Some(ItemId(0)) }, ThreadEvent::Seen { turn: None });
 
@@ -2800,8 +2838,12 @@ mod tests {
     /// one at a time.
     #[test]
     fn a_thread_is_asking_while_questions_are_open_and_a_reply_to_each_completes_them() {
-        let asked = ThreadEvent::Questioned { item: ItemId(1), questions: vec![question(2, false), question(2, true)] };
-        let replied = |reply| ThreadEvent::Replied { item: ItemId(1), reply };
+        let asked = ThreadEvent::Questioned {
+            item: ItemId(1),
+            questions: vec![question(2, false), question(2, true)],
+            at: None,
+        };
+        let replied = |reply| ThreadEvent::Replied { item: ItemId(1), reply, at: None };
         let first = replied(Reply::Chose(vec![1]));
         let second = replied(Reply::Wrote("Both".to_owned()));
 

@@ -268,6 +268,8 @@ fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
         request: None,
         questions: None,
         send_id: None,
+        started: None,
+        ended: None,
     }
 }
 
@@ -282,10 +284,15 @@ fn said(id: u64, text: &str, send_id: SendId) -> Item {
     Item { send_id: Some(send_id), ..item(id, ItemKind::UserMessage, text, Complete) }
 }
 
+/// `items` without when each started and ended, which the daemon's clock says and a test does not know.
+fn untimed(items: &[Item]) -> Vec<Item> {
+    items.iter().map(|item| Item { started: None, ended: None, ..item.clone() }).collect()
+}
+
 /// `items` without what their messages were named by, which a test that sent them by [`Client::exchange`] does not
-/// know.
+/// know, or when each started and ended.
 fn unnamed(items: &[Item]) -> Vec<Item> {
-    items.iter().map(|item| Item { send_id: None, ..item.clone() }).collect()
+    untimed(items).into_iter().map(|item| Item { send_id: None, ..item }).collect()
 }
 
 /// The thread after one exchange: the user's message, named `send_id`, and the test agent's reply in full.
@@ -317,7 +324,13 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
             attachments: Vec::new(),
         })
         .await;
-    let events = client.events_until_turn_completes(thread.id).await;
+    let mut events = client.events_until_turn_completes(thread.id).await;
+    // When each change happened is the daemon's clock's to say, which a test does not know.
+    for event in &mut events {
+        if let Some(at) = event.at_mut() {
+            *at = None;
+        }
+    }
 
     let [waiting, first, reply_started, pieces @ .., reply_completed, last] = &events[..] else {
         panic!("too few events: {events:?}");
@@ -334,10 +347,10 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
                 held: false,
                 unattended: false,
             },
-            &ThreadEvent::TurnStarted { message: ItemId(0) },
-            &ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: String::new() },
-            &ThreadEvent::ItemCompleted { item: ItemId(1) },
-            &ThreadEvent::TurnCompleted,
+            &ThreadEvent::TurnStarted { message: ItemId(0), at: None },
+            &ThreadEvent::ItemStarted { item: ItemId(1), kind: ItemKind::AssistantText, text: String::new(), at: None },
+            &ThreadEvent::ItemCompleted { item: ItemId(1), at: None },
+            &ThreadEvent::TurnCompleted { at: None },
         ]
     );
     let appended: Vec<&str> = pieces
@@ -576,7 +589,7 @@ async fn a_client_that_opens_a_thread_mid_reply_ends_with_the_whole_conversation
         seen.apply(&event);
     }
 
-    assert_eq!(seen, after_one_exchange(&thread, "Hi there", send_id));
+    assert_eq!(Thread { items: untimed(&seen.items), ..seen }, after_one_exchange(&thread, "Hi there", send_id));
 }
 
 #[tokio::test(flavor = "multi_thread")]

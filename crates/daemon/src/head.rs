@@ -56,7 +56,7 @@ async fn read<F: Future<Output = Option<Head>>>(
             },
             event = events.recv() => match event {
                 // A reader that fell behind may have missed the end of a turn.
-                Ok(ThreadEvent::TurnCompleted) | Err(RecvError::Lagged(_)) => {}
+                Ok(ThreadEvent::TurnCompleted { .. }) | Err(RecvError::Lagged(_)) => {}
                 Ok(_) => continue,
                 Err(RecvError::Closed) => return,
             },
@@ -122,7 +122,7 @@ mod tests {
 
         for text in ["One", "Two", "Three"] {
             thread.send(Sent::typed(text.to_owned())).unwrap();
-            while events.recv().await.unwrap() != ThreadEvent::TurnCompleted {}
+            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
             heads.read();
         }
         gate.add_permits(10);

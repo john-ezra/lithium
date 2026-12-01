@@ -169,7 +169,7 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
                         let reply = Reply::Chose(if next.several { vec![0, 1] } else { vec![0] });
                         ClientMessage::Reply { thread: thread.id, item, question, reply }
                     }
-                    ThreadEvent::TurnCompleted => return Ok(()),
+                    ThreadEvent::TurnCompleted { .. } => return Ok(()),
                     _ => continue,
                 };
                 writer.write_all(&encode(&answer)).await.map_err(failed)?;

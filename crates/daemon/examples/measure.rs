@@ -218,7 +218,7 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
             match decode(&next().await?)? {
                 DaemonMessage::Event { event, .. } => {
                     thread.apply(&event);
-                    if event == ThreadEvent::TurnCompleted {
+                    if matches!(event, ThreadEvent::TurnCompleted { .. }) {
                         break;
                     }
                 }

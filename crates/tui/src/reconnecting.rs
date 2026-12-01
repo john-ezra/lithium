@@ -578,7 +578,8 @@ impl Client {
         })
         .await;
         loop {
-            if let DaemonMessage::Event { thread: changed, event: ThreadEvent::TurnCompleted } = self.message().await
+            if let DaemonMessage::Event { thread: changed, event: ThreadEvent::TurnCompleted { .. } } =
+                self.message().await
                 && changed == thread
             {
                 return;

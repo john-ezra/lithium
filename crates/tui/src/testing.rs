@@ -110,6 +110,8 @@ pub(crate) fn earlier() -> Thread {
                 request: None,
                 questions: None,
                 send_id: None,
+                started: None,
+                ended: None,
             },
             Item {
                 id: ItemId(1),
@@ -121,6 +123,8 @@ pub(crate) fn earlier() -> Thread {
                 request: None,
                 questions: None,
                 send_id: None,
+                started: None,
+                ended: None,
             },
         ],
         waiting: Vec::new(),
@@ -329,7 +333,7 @@ pub(crate) fn waiting(id: u64, text: &str) -> DaemonMessage {
 }
 
 pub(crate) fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {
-    event(ThreadEvent::ItemStarted { item: ItemId(id), kind, text: text.to_owned() })
+    event(ThreadEvent::ItemStarted { item: ItemId(id), kind, text: text.to_owned(), at: None })
 }
 
 /// The keys named in the message box's lower border, which is the last thing on the screen.
@@ -356,7 +360,7 @@ pub(crate) fn asked_unarmed_with(call: Option<ItemId>) -> (TestApp, Rc<RefCell<V
     let (app, sent) = screen_of_height(30);
     for message in [
         waiting(2, "Take notes"),
-        event(ThreadEvent::TurnStarted { message: ItemId(2) }),
+        event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
         started(3, ItemKind::ToolCall, WRITE),
         asks(4, WRITE, call),
         attached(4, inline(INPUT)),
@@ -368,7 +372,14 @@ pub(crate) fn asked_unarmed_with(call: Option<ItemId>) -> (TestApp, Rc<RefCell<V
 }
 
 pub(crate) fn asks(item: u64, text: &str, call: Option<ItemId>) -> DaemonMessage {
-    event(ThreadEvent::Asked { item: ItemId(item), text: text.to_owned(), call, input: None, takes: Takes::default() })
+    event(ThreadEvent::Asked {
+        item: ItemId(item),
+        text: text.to_owned(),
+        call,
+        input: None,
+        takes: Takes::default(),
+        at: None,
+    })
 }
 
 /// A screen whose running turn asks permission to write notes, as the item 4, about the call it shows as the
@@ -410,8 +421,8 @@ pub(crate) fn questioned_unarmed(
     let (app, sent) = showing(width, height, earlier());
     for message in [
         waiting(2, "Pick a date library"),
-        event(ThreadEvent::TurnStarted { message: ItemId(2) }),
-        event(ThreadEvent::Questioned { item: ItemId(3), questions }),
+        event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
+        event(ThreadEvent::Questioned { item: ItemId(3), questions, at: None }),
     ] {
         app.proxy().send(message).unwrap();
     }

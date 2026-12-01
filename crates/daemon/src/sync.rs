@@ -164,13 +164,13 @@ async fn followed(thread: Weak<Thread>, mut events: broadcast::Receiver<ThreadEv
             ThreadEvent::PullRequestLinked { link } if link.snapshot.is_none() => {
                 syncing.request(&link.host, &link.repository, link.number);
             }
-            ThreadEvent::ItemCompleted { item } | ThreadEvent::ItemFailed { item }
+            ThreadEvent::ItemCompleted { item, .. } | ThreadEvent::ItemFailed { item, .. }
                 if thread.command(item).is_some_and(|command| closes_any(&command)) =>
             {
                 closing = true;
                 syncing.request_unmerged(&thread);
             }
-            ThreadEvent::TurnCompleted => {
+            ThreadEvent::TurnCompleted { .. } => {
                 if std::mem::take(&mut closing) {
                     syncing.request_unmerged(&thread);
                 }
