@@ -9,7 +9,7 @@ use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::{
     Answer, Attachment, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits, Model,
-    OptionValue, Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread,
+    OptionValue, Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, TaskStatus, Thread,
 };
 use lithiumd::{Adapter, Agents, Antigravity, Bridge};
 use serde_json::{Value, json};
@@ -448,6 +448,37 @@ async fn a_recorded_schedule_runs_within_the_turn_that_asked_for_it() {
     assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
 }
 
+/// Antigravity's subagents are no calls in its conversation: each runs as a child of the thread holding what it was
+/// asked, and, since Antigravity tells nothing more of one, ends as the turn that started it ends, as T3 Code ends
+/// them, so that none still shows as running once that turn has ended well.
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravitys_subagents_run_as_children_that_end_with_the_turn_that_started_them() {
+    let process = recorded("subagents_in_parallel.jsonl").remove(0);
+    let prompts = prompts(&process);
+    let (antigravity, _) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+    client.exchange(&mut thread, &prompts[0]).await;
+    let ended = |thread: &Thread| thread.tasks.len() == 2 && thread.tasks.iter().all(|task| task.ended.is_some());
+    client.follow_until(&mut thread, ended).await;
+
+    assert!(conversation(&thread).iter().all(|(kind, ..)| *kind != ToolCall), "{thread:#?}");
+    let mut asked = Vec::new();
+    for task in &thread.tasks {
+        assert_eq!(task.ended.as_ref().map(|ended| ended.status), Some(TaskStatus::Completed), "{task:#?}");
+        let mut client = Client::join(&path.0).await;
+        let mut child = client.open(task.child).await;
+        client.settle(&mut child).await;
+        let [(UserMessage, prompt, false)] = conversation(&child)[..] else { panic!("{child:#?}") };
+        asked.push(prompt.to_owned());
+    }
+    asked.sort();
+    let prompt = |file| format!("Read the file {}/{file} and report back its single word.", temp_folder());
+    assert_eq!(asked, [prompt("a.txt"), prompt("b.txt")]);
+}
+
 // Scripted processes, for what no recording shows. Their session is "s".
 
 const SESSION: &str = "s";
@@ -767,6 +798,40 @@ async fn what_agy_writes_that_lithium_does_not_know_is_passed_over_and_an_unknow
     assert_eq!(sent[3], json!({"jsonrpc": "2.0", "id": 9, "error": {"code": -32601, "message": "Method not found"}}));
     assert_eq!(sent[4], json!({"jsonrpc": "2.0", "id": "p", "result": {"outcome": {"outcome": "cancelled"}}}));
     assert_eq!(given.lock().unwrap().len(), 1, "another agy was started");
+}
+
+/// A subagent still running when the user stops its turn ends stopped, as T3 Code settles it, whether Antigravity then
+/// ends the turn as if nothing happened or never answers the cancel, so that the daemon ends the turn without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_running_as_the_user_stops_its_turn_ends_stopped() {
+    let launch = update(
+        SESSION,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "l", "title": "Run invoke_subagent", "kind": "other",
+            "status": "completed", "rawInput": {"Role": "Reader", "Prompt": "Read a.txt"}}),
+    );
+    for answer in [Vec::new(), vec![Step::Write(ended(2, "end_turn"))]] {
+        let process = [ready(false), vec![Step::Take, Step::Write(launch.clone()), Step::Take], answer].concat();
+        let (antigravity, _) = scripted(vec![process]);
+        let path = SocketPath::new();
+        client::start_daemon(&path, agents(&antigravity));
+        let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+
+        client
+            .send(ClientMessage::Send {
+                steer: None,
+                thread: thread.id,
+                text: "First".to_owned(),
+                send_id: SendId::new().unwrap(),
+                selection: supervised(),
+                attachments: Vec::new(),
+            })
+            .await;
+        client.follow_until(&mut thread, |thread| !thread.tasks.is_empty()).await;
+        client.send(ClientMessage::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
+        client.follow_until(&mut thread, |thread| thread.tasks[0].ended.is_some()).await;
+
+        assert_eq!(thread.tasks[0].ended.as_ref().map(|ended| ended.status), Some(TaskStatus::Interrupted));
+    }
 }
 
 /// A request open as the user interrupts is answered as cancelled, after the turn is cancelled, as the protocol says.

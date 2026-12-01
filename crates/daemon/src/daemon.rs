@@ -507,9 +507,9 @@ impl Daemon {
             .map_err(|error| io::Error::new(error.kind(), format!("the projects cannot be kept: {error}")))?;
         for mut stored in stored {
             let constructor = agents.constructor(&stored.thread.agent).expect("only a thread of an agent is loaded");
-            // A subagent's child shows what its provider ran, which no daemon that starts runs any more.
+            // A subagent's child shows what its provider ran, and nothing more unless the subagent runs again.
             let agent: Box<dyn Agent> = match stored.thread.delegated_from.as_ref().is_some_and(|from| from.native) {
-                true => Box::new(Relay::closed()),
+                true => Box::new(Relay::default()),
                 false => constructor(Path::new(&stored.thread.folder), stored.kept.take()),
             };
             let chooses = agents.chooses(&stored.thread.agent);
@@ -548,6 +548,11 @@ impl Daemon {
             natives,
             heard: Mutex::new(Some(heard)),
         })
+    }
+
+    /// Where each thread's agent says what its provider's subagents do.
+    pub(crate) fn natives(&self) -> &Natives {
+        &self.natives
     }
 
     /// Where each thread's agent says what its provider's subagents do, the first time it is asked, for that to be

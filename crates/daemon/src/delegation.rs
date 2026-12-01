@@ -213,9 +213,9 @@ pub(crate) fn within(held: &Selection, mode: RuntimeMode, plan: bool) -> Result<
     Ok(())
 }
 
-/// Follows each task of each thread among `threads` that has not ended, as a daemon that comes back does: one whose
-/// child is there, or on another machine, is followed until the child settles, and one whose child was never made
-/// ends failed. `models` lists the models of an agent of this daemon's, by its name.
+/// Follows each task of each thread among `threads` that has not ended, as a daemon that comes back does: a subagent's
+/// is cut short, as [`crate::subagents::cut_short`] says, one whose child is there, or on another machine, is followed
+/// until the child settles, and one whose child was never made ends failed. `models` lists the models of an agent of this daemon's, by its name.
 pub(crate) fn resume(
     store: &Store,
     machines: &Arc<Machines>,
@@ -223,6 +223,7 @@ pub(crate) fn resume(
     models: &dyn Fn(String) -> ListFuture,
 ) {
     for parent in threads {
+        crate::subagents::cut_short(parent);
         let Some((snapshot, _)) = parent.subscribe() else { continue };
         for task in snapshot.tasks.iter().filter(|task| task.ended.is_none()) {
             if task.machine.is_some() {
