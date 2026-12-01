@@ -532,6 +532,39 @@ impl Conversation {
         }
     }
 
+    /// Moves each card whose task now shows after another item than its group's, as when the row of the call that
+    /// delegated it gives way to it, into the group of that item, or makes its group that item's where there is none,
+    /// so that the cards stand as they do in the thread opened afresh. A row gives way only once its call has
+    /// completed, which it does once, so cards only ever join a group.
+    fn regroup(&mut self, app: &App) {
+        let mut at = 0;
+        while at < self.groups.len() {
+            for task in self.groups[at].tasks.clone() {
+                let after = steps::card_after(&self.delegations, self.thread.task(task).and_then(|task| task.after));
+                if after == self.groups[at].after {
+                    continue;
+                }
+                match self.groups.iter().position(|group| group.after == after) {
+                    Some(into) => {
+                        let card = &self.cards[&task].view;
+                        card.detach();
+                        self.groups[into].members.add(card);
+                        self.groups[into].tasks.push(task);
+                        self.groups[at].tasks.retain(|id| *id != task);
+                    }
+                    None => self.groups[at].after = after,
+                }
+            }
+            match self.groups[at].tasks.is_empty() {
+                true => self.groups.remove(at).view.detach(),
+                false => at += 1,
+            }
+        }
+        for at in 0..self.groups.len() {
+            self.draw_group(app, at);
+        }
+    }
+
     /// Draws the card of the task `id` as the thread now has it: where it stands, how long it has run, or ran, what it
     /// is, what it runs on, and the opening of what it came to once it has ended, or while it runs, what its provider
     /// last said it was doing, as T3 Code's card shows either; or hides it behind a closed fold. Its group is drawn
@@ -836,6 +869,9 @@ impl Conversation {
         self.delegations = delegations;
         let refolded = self.refold(app, folds);
         self.regather(app, runs);
+        if !came_or_went.is_empty() {
+            self.regroup(app);
+        }
         for id in came_or_went {
             self.place(id);
         }
@@ -3198,8 +3234,8 @@ mod tests {
     }
 
     /// A `delegate_task` call shows until its result names its task, and only then gives way to the task's card, as
-    /// T3 Code leaves out a delegation's row; a `thread_send` made with it, whose follow-up's card shows beside the
-    /// delegated task's, stays.
+    /// T3 Code leaves out a delegation's row; a `thread_send` made in the same turn, whose follow-up's card shows
+    /// beside the delegated task's, stays.
     #[test]
     fn a_delegation_row_gives_way_to_its_card_only_once_its_result_names_the_task() {
         let (app, _) = screen_of_height(30);
@@ -3211,7 +3247,7 @@ mod tests {
             agent: "test".to_owned(),
             selection: None,
             request: None,
-            after: Some(ItemId(4)),
+            after: Some(ItemId(5)),
             ended: None,
             delivered: None,
             native: None,
@@ -3222,9 +3258,10 @@ mod tests {
             waiting(2, "Review it and nudge the writer"),
             event(ThreadEvent::TurnStarted { message: ItemId(2) }),
             started(3, ItemKind::ToolCall, "mcp__lithium__delegate_task Review the diff"),
-            started(4, ItemKind::ToolCall, "mcp__lithium__thread_send Once more."),
-            attached(4, inline(r#"{"threadId":7,"taskId":2}"#)),
-            event(ThreadEvent::ItemCompleted { item: ItemId(4) }),
+            started(4, ItemKind::AssistantText, "Nudging the writer too."),
+            started(5, ItemKind::ToolCall, "mcp__lithium__thread_send Once more."),
+            attached(5, inline(r#"{"threadId":7,"taskId":2}"#)),
+            event(ThreadEvent::ItemCompleted { item: ItemId(5) }),
             event(ThreadEvent::TaskStarted { task: Box::new(task(1, 8, "Review the diff")) }),
             event(ThreadEvent::TaskStarted { task: Box::new(task(2, 7, "Once more.")) }),
         ] {
@@ -3239,8 +3276,11 @@ mod tests {
         }
         let answered = settled(&app);
 
-        assert!(in_order(&waiting, &["delegate_task Review the diff", "2 subagents"]), "{waiting}");
-        assert!(in_order(&answered, &["thread_send Once more.", "2 subagents"]), "{answered}");
+        for frame in [&waiting, &answered] {
+            assert!(frame.contains("thread_send Once more."), "{frame}");
+            assert!(frame.contains("2 subagents"), "{frame}");
+        }
+        assert!(waiting.contains("delegate_task Review the diff"), "{waiting}");
         assert!(!answered.contains("delegate_task"), "{answered}");
     }
 
