@@ -2,8 +2,9 @@
 //! request or the questions that ask, pinned under them. The agent's steps show gathered into runs, each run as one
 //! line, and each ended turn's work folded behind one line, as [`steps`] lays them out. It is drawn from the thread
 //! alone, as the daemon last told it, so that a client that opens the thread late draws what one that watched every
-//! event come draws; only what the user opened is its own. It knows nothing of other threads, and says what the
-//! user's keys asked of the daemon rather than send it.
+//! event come draws; only what the user opened is its own. Of other threads it knows only where its tasks' children
+//! are, which their cards open, and it says what the user's keys asked of the daemon, or which child they open,
+//! rather than act on it.
 
 use crate::agents::elapsed;
 use crate::click::{Clicked, Clicks};
@@ -14,6 +15,7 @@ use crate::fit::{
 use crate::frame::Room;
 use crate::keys::{Hint, key_named};
 use crate::keys_line::{self, Line, Named};
+use crate::machine::{Children, ThreadAt};
 use crate::steps::{self, Fold, Run};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::window::Window;
@@ -41,6 +43,8 @@ pub enum Key {
     Taken,
     /// Taken, asking the daemon for these.
     Sends(Vec<ClientMessage>),
+    /// Taken, opening this thread, the child of a task's card, in the page's place.
+    Opens(ThreadAt),
 }
 
 /// Said by the conversation shown when it comes to be scrolled away from its end, or back to it, or to be longer than
@@ -106,6 +110,8 @@ pub struct Conversation {
     groups: Vec<CardGroup>,
     /// The groups opened to their cards, by the first task of each.
     opened_groups: HashSet<u32>,
+    /// Where the children of the thread's tasks are, which their cards open.
+    children: Children,
     /// The time, in seconds since the Unix epoch, by which a task that runs is said to have run so long.
     now: Rc<dyn Fn() -> u64>,
     /// The line the mark is on while the user chooses among the steps.
@@ -139,14 +145,15 @@ pub struct Conversation {
 
 impl Conversation {
     /// The view of `thread`'s conversation, scrolled to its end, whose keys ask nothing of the daemon unless it is
-    /// `reachable`. It is not yet on screen, as [`Conversation::set_showing`] says it is, nor given rows, as
-    /// [`Conversation::fit`] gives them, and its answer keys act only once the request that asks has been on screen
-    /// with them for a moment, whatever showed before.
+    /// `reachable`, and whose tasks' children are where `children` says. It is not yet on screen, as
+    /// [`Conversation::set_showing`] says it is, nor given rows, as [`Conversation::fit`] gives them, and its answer
+    /// keys act only once the request that asks has been on screen with them for a moment, whatever showed before.
     pub fn new(
         app: &App,
         room: &Room,
         thread: Thread,
         reachable: bool,
+        children: Children,
         clicks: &Clicks,
         now: Rc<dyn Fn() -> u64>,
     ) -> Rc<RefCell<Self>> {
@@ -189,6 +196,7 @@ impl Conversation {
                 cards: HashMap::new(),
                 groups: Vec::new(),
                 opened_groups: HashSet::new(),
+                children,
                 now,
                 marked: None,
                 opened: HashSet::new(),
@@ -245,6 +253,23 @@ impl Conversation {
     pub fn set_reachable(&mut self, app: &App, reachable: bool) {
         self.reachable = reachable;
         self.draw_panel(app);
+    }
+
+    /// Takes the children of the thread's tasks to be where `children` says, as the machines linked to change, and
+    /// draws again each card, which says whether it opens its child.
+    pub fn set_children(&mut self, app: &App, children: Children) {
+        self.children = children;
+        if self.marked.is_some_and(|mark| !self.marks().contains(&mark)) {
+            self.mark(app, None);
+        }
+        for task in self.cards.keys().copied().collect::<Vec<_>>() {
+            self.draw_card(app, task);
+        }
+    }
+
+    /// The child of the task `id`'s, if it is known, which its card opens.
+    fn child(&self, id: u32) -> Option<ThreadAt> {
+        self.children.of(self.thread.task(id)?)
     }
 
     /// The columns inside the panel: the room's width but for what a block across the page takes.
@@ -513,9 +538,8 @@ impl Conversation {
         let delegations = if tasks.is_empty() { HashMap::new() } else { steps::delegations(&self.thread) };
         for (task, after) in tasks {
             let after = steps::card_after(&delegations, after);
-            let (heading, result) = (Text::new(app, ""), Text::new(app, "").fg(self.theme.muted));
-            let inside = View::new(app).column().child(&heading).child(&result);
-            let view = View::new(app).column().child(&quote(app, self.theme.muted, &inside));
+            let card = Card::new(app, &self.theme);
+            self.steps.row(&card.row, Mark::Card(task));
             let group = match self.groups.iter().position(|group| group.after == after) {
                 Some(group) => group,
                 None => {
@@ -525,9 +549,9 @@ impl Conversation {
                     self.groups.len() - 1
                 }
             };
-            self.groups[group].members.add(&view);
+            self.groups[group].members.add(&card.view);
             self.groups[group].tasks.push(task);
-            self.cards.insert(task, Card { view, heading, result });
+            self.cards.insert(task, card);
             self.draw_card(app, task);
         }
     }
@@ -567,11 +591,16 @@ impl Conversation {
 
     /// Draws the card of the task `id` as the thread now has it: where it stands, how long it has run, or ran, what it
     /// is, what it runs on, and the opening of what it came to once it has ended, or while it runs, what its provider
-    /// last said it was doing, as T3 Code's card shows either; or hides it behind a closed fold. Its group is drawn
-    /// again, as what the group says of it changes with it.
+    /// last said it was doing, as T3 Code's card shows either; or hides it behind a closed fold. A card whose child
+    /// is known ends its first line in a chevron, as T3 Code's card does that opens its child, and is marked while it
+    /// is the line chosen. Its group is drawn again, as what the group says of it changes with it.
     fn draw_card(&self, app: &App, id: u32) {
         let (Some(card), Some(task)) = (self.cards.get(&id), self.thread.task(id)) else { return };
         card.view.visible(!self.card_folded(id));
+        let chosen = self.marked == Some(Mark::Card(id));
+        card.row.bg(if chosen { self.theme.highlight_bg } else { Color::TRANSPARENT });
+        card.gutter.visible(chosen);
+        card.chevron.visible(self.child(id).is_some());
         let kind = if task.is_native() { "Subagent" } else { "Delegated task" };
         let state = task.ended.as_ref().map_or("running", |ended| outcome(ended.status));
         let on = match &task.selection {
@@ -583,8 +612,8 @@ impl Conversation {
             runs_on = format!("{runs_on} · on {}", one_line(app, machine));
         }
         let ran = task.ran_for(self.now_ms()).map(|ran| format!(" · {}", elapsed(ran))).unwrap_or_default();
-        let lines = [format!("{kind} · {state}{ran}"), one_line(app, &task.title), runs_on];
-        card.heading.set_text(lines.join("\n"));
+        card.standing.set_text(format!("{kind} · {state}{ran}"));
+        card.heading.set_text([one_line(app, &task.title), runs_on].join("\n"));
         let result = task.ended.as_ref().map(|ended| match &ended.result {
             Attachment::Inline { text, .. } => printable(text),
             Attachment::Stored { preview, .. } => preview.as_deref().map(printable).unwrap_or_default(),
@@ -892,6 +921,15 @@ impl Conversation {
                 _ => Some(Mark::Step(step)),
             },
             Some(Mark::Run(head)) if !self.run_lines.contains_key(&head) => Some(Mark::Step(head)),
+            Some(Mark::Card(task)) if self.card_folded(task) => {
+                self.folded_cards.get(&task).map(|&under| Mark::Fold(under))
+            }
+            Some(Mark::Card(task)) => match self.groups.iter().find(|group| group.tasks.contains(&task)) {
+                Some(group) if group.tasks.len() > 1 && !self.opened_groups.contains(&group.lead()) => {
+                    Some(Mark::Group(group.lead()))
+                }
+                _ => Some(Mark::Card(task)),
+            },
             marked => marked,
         };
         if marked != self.marked {
@@ -1370,8 +1408,9 @@ impl Conversation {
     }
 
     /// Acts on a click on `row`, if it is one of the conversation's, and says what it did: on the line of a step, of
-    /// a run, or of a fold, it opens it or closes it, as the key that chooses does among them; on a choice of the question
-    /// shown, it puts the mark there and does what ctrl+y then does.
+    /// a run, of a fold, or of a group of cards, it opens it or closes it, and on a card it opens its child, as the
+    /// key that chooses does among them; on a choice of the question shown, it puts the mark there and does what
+    /// ctrl+y then does.
     pub fn point(&mut self, app: &App, row: Clicked) -> Option<Key> {
         if let Some(mark) = self.steps.pointed(row) {
             return Some(self.open_or_close(app, mark));
@@ -1421,8 +1460,8 @@ impl Conversation {
 
     /// Acts on `key` while the user chooses among the lines of the steps, and says what it did if it took the key: up
     /// and down move the mark to the line before or after, which they bring into sight; enter and space open the line
-    /// marked or close it, a run's to its steps and a step's to all of it; and escape ends choosing. Any other key
-    /// ends choosing and then acts as it would.
+    /// marked or close it, a run's to its steps and a step's to all of it, or open a card's child; and escape ends
+    /// choosing. Any other key ends choosing and then acts as it would.
     fn steps_key(&mut self, app: &App, key: &KeyEvent) -> Option<Key> {
         let marked = self.marked?;
         let marks = self.marks();
@@ -1469,18 +1508,29 @@ impl Conversation {
             if self.fold_lines.contains_key(&item.id) {
                 marks.push(Mark::Fold(item.id));
             }
-            marks.extend(self.group_marks(Some(item.id)));
+            marks.extend(self.card_marks(Some(item.id)));
         }
-        marks.extend(self.group_marks(None));
+        marks.extend(self.card_marks(None));
         marks
     }
 
-    /// The lines of the groups of cards of the tasks started after the item `after` that show as lines.
-    fn group_marks(&self, after: Option<ItemId>) -> impl Iterator<Item = Mark> + '_ {
-        let shows = move |group: &&CardGroup| {
-            group.after == after && group.tasks.len() > 1 && !group.tasks.iter().all(|id| self.card_folded(*id))
-        };
-        self.groups.iter().filter(shows).map(|group| Mark::Group(group.lead()))
+    /// The lines of the cards of the tasks started after the item `after` that show: the line of each group of them
+    /// that shows as a line, and while it is opened, or holds one card, each card that opens its child, as T3 Code's
+    /// card is a button only where it has a child to open.
+    fn card_marks(&self, after: Option<ItemId>) -> Vec<Mark> {
+        let mut marks = Vec::new();
+        let shows = |group: &&CardGroup| group.after == after && !group.tasks.iter().all(|id| self.card_folded(*id));
+        for group in self.groups.iter().filter(shows) {
+            let together = group.tasks.len() > 1;
+            if together {
+                marks.push(Mark::Group(group.lead()));
+            }
+            if !together || self.opened_groups.contains(&group.lead()) {
+                let opens = |id: &&u32| !self.card_folded(**id) && self.child(**id).is_some();
+                marks.extend(group.tasks.iter().filter(opens).map(|id| Mark::Card(*id)));
+            }
+        }
+        marks
     }
 
     /// The group of cards whose first task is `lead`, by its place among the groups.
@@ -1494,6 +1544,7 @@ impl Conversation {
             Mark::Fold(under) => self.fold_lines.get(&under).map(|line| &line.lines.line),
             Mark::Run(head) => self.run_lines.get(&head).map(|line| &line.lines.line),
             Mark::Group(lead) => self.group_led_by(lead).map(|at| &self.groups[at].lines.line),
+            Mark::Card(task) => self.cards.get(&task).map(|card| &card.standing),
             Mark::Step(step) => match self.items.get(&step) {
                 Some(Shown::Own { body: Body::Step(step), .. }) => Some(&step.lines.line),
                 _ => None,
@@ -1543,6 +1594,7 @@ impl Conversation {
                     self.draw_group(app, at);
                 }
             }
+            Mark::Card(task) => self.draw_card(app, task),
         }
     }
 
@@ -1570,9 +1622,10 @@ impl Conversation {
         changed
     }
 
-    /// Opens what `mark` is on, or closes it: a fold to its turn's work, a run to its steps, thinking to all it says,
-    /// and a call to all of it, asking the daemon for the whole of each text it keeps of what the call was given and of
-    /// what came of it, and that has not been read.
+    /// Opens what `mark` is on, or closes it: a fold to its turn's work, a run to its steps, a group of cards to its
+    /// cards, thinking to all it says, and a call to all of it, asking the daemon for the whole of each text it keeps
+    /// of what the call was given and of what came of it, and that has not been read. A card opens its child, where it
+    /// is known, in the page's place, as T3 Code's "Open in main view" opens it.
     fn toggle(&mut self, app: &App, mark: Mark) -> Key {
         let call = match mark {
             Mark::Fold(under) => {
@@ -1596,6 +1649,7 @@ impl Conversation {
                 return Key::Taken;
             }
             Mark::Step(step) => step,
+            Mark::Card(task) => return self.child(task).map_or(Key::Taken, Key::Opens),
         };
         let mut asks = Vec::new();
         if self.opened.remove(&call) {
@@ -1656,7 +1710,16 @@ impl Conversation {
         self.marked.is_some()
     }
 
-    /// Whether the conversation shows a step or a fold's line, which the user may choose among.
+    /// What enter does to the line marked while the user chooses among the steps: opens a card's child, and opens or
+    /// closes any other line.
+    pub fn enter_does(&self) -> &'static str {
+        match self.marked {
+            Some(Mark::Card(_)) => "open",
+            _ => "open or close",
+        }
+    }
+
+    /// Whether the conversation shows a line the user may choose among: a step's, a fold's, or a card's that opens.
     pub fn has_steps(&self) -> bool {
         !self.marks().is_empty()
     }
@@ -2098,6 +2161,8 @@ enum Mark {
     Step(ItemId),
     /// The line of a group of cards, by its first task.
     Group(u32),
+    /// A task's card, by its task.
+    Card(u32),
 }
 
 /// How many of `was` are the same as `is` at their start, and then how many more at their end.
@@ -2503,8 +2568,31 @@ impl Body {
 /// came to.
 struct Card {
     view: View,
+    /// Holds all it says, across the card, which marks it.
+    row: View,
+    /// Before what it says while it is the line chosen, the mark, as a step's line has it.
+    gutter: Text,
+    /// Where it stands, on its first line.
+    standing: Text,
+    /// At the end of its first line where its child is known, which it opens.
+    chevron: Text,
+    /// What it is and what it runs on.
     heading: Text,
     result: Text,
+}
+
+impl Card {
+    fn new(app: &App, theme: &Theme) -> Self {
+        let standing = Text::new(app, "").grow(1.0);
+        let chevron = Text::new(app, OPENS.fg(theme.muted)).shrink(0.0).wrap(WrapMode::None);
+        let first = View::new(app).row().child(&standing).child(&chevron);
+        let (heading, result) = (Text::new(app, ""), Text::new(app, "").fg(theme.muted));
+        let inside = View::new(app).column().grow(1.0).child(&first).child(&heading).child(&result);
+        let gutter = Text::new(app, CHOSEN).shrink(0.0).wrap(WrapMode::None).visible(false);
+        let row = View::new(app).row().child(&gutter).child(&inside);
+        let view = View::new(app).column().child(&quote(app, theme.muted, &row));
+        Self { view, row, gutter, standing, chevron, heading, result }
+    }
 }
 
 /// The cards of the tasks started after one item, which show together, as T3 Code merges the subagents of a run that
@@ -2619,6 +2707,9 @@ const GLANCE_INDENT: u16 = 2;
 
 /// What marks the line chosen while the user chooses among the steps, as the lists and menus mark the row chosen.
 const CHOSEN: &str = "› ";
+
+/// What ends the first line of a card that opens its child, as T3 Code's chevron does.
+const OPENS: &str = " ›";
 
 /// How long a request has asked, unchanged, with no answer key pressed, before the answer keys act on it: long
 /// enough that a key meant for something else, or held down, as the request comes is not taken for an answer, and

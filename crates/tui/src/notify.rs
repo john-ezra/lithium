@@ -115,7 +115,8 @@ impl Why {
 
     /// Why a thread that was `before` and is `now` tells the user, if it does.
     fn between(before: Watched, now: Watched) -> Option<Self> {
-        let ran = matches!(before.state, ThreadState::Working | ThreadState::Asking);
+        // A thread its tasks held is told of once they end, as T3 Code announces a run only once nothing holds it.
+        let ran = crate::list::runs(before.state);
         match () {
             () if now.asks && !before.asks => Some(Why::Input),
             () if now.state == ThreadState::Failed && before.state != ThreadState::Failed => Some(Why::Failed),

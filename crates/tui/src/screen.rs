@@ -37,7 +37,7 @@ use crate::keys_line::KeysLine;
 use crate::limits::{self, Form, Said};
 use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
 use crate::list::{Chosen, Here, List, branch_shown, organizing, standing_word, state_word};
-use crate::machine::{self, At, Changed, Machine, Machines, ProjectAt, ThreadAt};
+use crate::machine::{self, At, Changed, Children, Machine, Machines, ProjectAt, ThreadAt};
 use crate::machines_page::{self, MachinesPage};
 use crate::menu::{self, Keyed, Menu};
 use crate::notify::{Notifications, Watched};
@@ -218,7 +218,15 @@ pub fn build(
     let shown = match start {
         Start::Thread(thread) => {
             following.insert(At::new(on, thread.id));
-            Shown::Thread(Conversation::new(app, &room, *thread, true, &clicks, now.clone()))
+            Shown::Thread(Conversation::new(
+                app,
+                &room,
+                *thread,
+                true,
+                Children::new(on, machines.clone()),
+                &clicks,
+                now.clone(),
+            ))
         }
         Start::New { agent, folder } => Shown::New(New::named(agent, folder)),
         Start::Projects { agent } => Shown::New(New::named(agent, String::new())),
@@ -1203,7 +1211,7 @@ const TITLE_LEAST: usize = 2;
 fn ran(thread: &Thread) -> &'static str {
     let stopped = thread.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
     match thread.state() {
-        ThreadState::Working | ThreadState::Asking => "running",
+        ThreadState::Working | ThreadState::Asking | ThreadState::Waiting => "running",
         ThreadState::Failed => conversation::outcome(TaskStatus::Failed),
         ThreadState::Idle if stopped => conversation::outcome(TaskStatus::Cancelled),
         ThreadState::Idle => conversation::outcome(TaskStatus::Completed),
@@ -1656,7 +1664,7 @@ impl Screen {
         if let Pressed::Runs(_) = self.command_key(app, key, commands) {
             return true;
         }
-        if let Some(parent) = self.subagent_parent()
+        if let Some(parent) = self.subagent_parent().filter(|_| !choosing)
             && key.matches("enter")
         {
             self.open(app, parent);
@@ -1696,6 +1704,10 @@ impl Screen {
                 for message in messages {
                     (self.send)(self.on, message);
                 }
+                true
+            }
+            Key::Opens(thread) => {
+                self.open(app, thread);
                 true
             }
         }
@@ -1787,10 +1799,14 @@ impl Screen {
         }
         let Shown::Thread(conversation) = &self.shown else { return None };
         let did = conversation.borrow_mut().point(app, row)?;
-        if let Key::Sends(messages) = did {
-            for message in messages {
-                (self.send)(self.on, message);
+        match did {
+            Key::Sends(messages) => {
+                for message in messages {
+                    (self.send)(self.on, message);
+                }
             }
+            Key::Opens(thread) => self.open(app, thread),
+            Key::Passed | Key::Taken => {}
         }
         Some(Pointed::Marked)
     }
@@ -2259,8 +2275,9 @@ impl Screen {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let settled = matches!(thread.state(), ThreadState::Idle | ThreadState::Failed);
-                let compacts = settled && !thread.items.is_empty();
+                // As T3 Code's, while no turn works, whatever its tasks do.
+                let at_rest = thread.running_turn.is_none() && thread.state() != ThreadState::Working;
+                let compacts = at_rest && !thread.items.is_empty();
                 menu::Context { agent: Some(thread.agent.clone()), folder: thread.folder.clone(), chooses, compacts }
             }
             Shown::New(new) => {
@@ -2326,9 +2343,9 @@ impl Screen {
         let (steps, among_steps) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
-                (conversation.has_steps(), conversation.chooses_steps())
+                (conversation.has_steps(), conversation.chooses_steps().then(|| conversation.enter_does()))
             }
-            Shown::New(_) => (false, false),
+            Shown::New(_) => (false, None),
         };
         // In the color the list gives where the thread stands, and a link that is down in a warning's.
         let status_color = match (&self.shown, self.disconnected.contains_key(&self.on)) {
@@ -2445,16 +2462,16 @@ impl Screen {
         let finding = self.find.is_open() && self.shown_id().is_some();
         let quit = Hint::own("ctrl+c", "quit");
         let hints: Vec<Hint> = match (among_steps, finding) {
-            (true, _) => {
-                vec![Hint::own("↑↓", "step"), Hint::own("enter", "open or close"), Hint::own("esc", "back"), quit]
+            (Some(enter), _) => {
+                vec![Hint::own("↑↓", "step"), Hint::own("enter", enter), Hint::own("esc", "back"), quit]
             }
-            (false, true) => {
+            (None, true) => {
                 let scroll = scrolls.then(|| Hint::own("pgup pgdn", "scroll").yielding());
                 let find =
                     [Hint::own("enter", "next"), Hint::own("shift+enter", "previous"), Hint::own("esc", "close")];
                 find.into_iter().chain(scroll).chain([quit]).collect()
             }
-            (false, false) => menu.map_or(&[][..], Menu::hints).iter().cloned().chain(hints).collect(),
+            (None, false) => menu.map_or(&[][..], Menu::hints).iter().cloned().chain(hints).collect(),
         };
         if let Shown::Thread(conversation) = &self.shown {
             self.find.show_count(conversation.borrow().found());
@@ -2802,7 +2819,9 @@ impl Screen {
         // A conversation of its own, so that a request of the thread before cannot pass for one of this thread's, nor
         // its answer keys act here before this thread's own moment.
         let reachable = self.following.contains(&At::new(machine, thread.id));
-        let conversation = Conversation::new(app, &self.room, thread, reachable, &self.clicks, self.now.clone());
+        let children = Children::new(machine, self.machines.clone());
+        let conversation =
+            Conversation::new(app, &self.room, thread, reachable, children, &self.clicks, self.now.clone());
         self.show_page(app, machine, Shown::Thread(conversation));
     }
 
@@ -3094,6 +3113,9 @@ impl Screen {
         }
         self.machines = machines;
         self.list.set_machines(self.machines.clone());
+        if let Shown::Thread(conversation) = &self.shown {
+            conversation.borrow_mut().set_children(app, self.children());
+        }
         let refused = self.machines.all().filter(|machine| {
             *machine != Machine::HERE && self.disconnected.get(machine).is_some_and(|down| !down.retrying)
         });
@@ -3680,8 +3702,9 @@ impl Screen {
             }
         }
         let now = (self.now)().saturating_mul(1000);
+        let reached = self.children();
         let children = children.into_iter().rev().map(|task| {
-            let at = self.child_of(task);
+            let at = reached.of(task);
             let child = at.and_then(|at| self.list.summary(at)).map(|child| child.state);
             let (state, runs) = match (&task.ended, child) {
                 (Some(ended), _) => (conversation::outcome(ended.status), false),
@@ -3700,17 +3723,9 @@ impl Screen {
         Some((thread.title().into_owned(), Lineage::new(parent.into_iter().collect(), children.collect())))
     }
 
-    /// The child of `task`, a task of a thread of the machine of the page shown: a thread of that machine, or, for a task
-    /// delegated to another machine, of that machine as its daemon named it, which is known here only where that daemon
-    /// is this machine's.
-    fn child_of(&self, task: &Task) -> Option<ThreadAt> {
-        match &task.machine {
-            None => Some(At::new(self.on, task.child)),
-            Some(name) if self.on == Machine::HERE => {
-                self.machines.named(name).map(|machine| At::new(machine, task.child))
-            }
-            Some(_) => None,
-        }
+    /// Where the children of the tasks of a thread of the machine of the page shown are.
+    fn children(&self) -> Children {
+        Children::new(self.on, self.machines.clone())
     }
 
     /// The thread the thread shown is the child of a subagent of, which its provider runs and which takes no message,
@@ -4203,7 +4218,9 @@ impl Screen {
                 // The choice was the new thread's, which is now started.
                 self.choice.reset();
                 let agent = thread.agent.clone();
-                let conversation = Conversation::new(app, &self.room, thread, true, &self.clicks, self.now.clone());
+                let children = Children::new(machine, self.machines.clone());
+                let conversation =
+                    Conversation::new(app, &self.room, thread, true, children, &self.clicks, self.now.clone());
                 self.body.add(&conversation.borrow().view);
                 let (Starting { first, files, first_id, selection, then_new, .. }, folder) =
                     match self.replace_shown(app, machine, Shown::Thread(conversation)) {

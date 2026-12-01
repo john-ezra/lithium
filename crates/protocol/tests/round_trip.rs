@@ -428,8 +428,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&DaemonMessage::Opened { thread: snapshot.clone() });
     round_trip(&DaemonMessage::Refused { reason: text.clone() });
     round_trip(&ClientMessage::List);
-    let summaries = [ThreadState::Idle, ThreadState::Working, ThreadState::Asking, ThreadState::Failed].map(|state| {
-        ThreadSummary { state, title: text.clone(), unseen: state == ThreadState::Idle, ..snapshot.summary() }
+    let states =
+        [ThreadState::Idle, ThreadState::Working, ThreadState::Asking, ThreadState::Failed, ThreadState::Waiting];
+    let summaries = states.map(|state| ThreadSummary {
+        state,
+        title: text.clone(),
+        unseen: state == ThreadState::Idle,
+        ..snapshot.summary()
     });
     let agents = vec!["claude".to_owned(), "test".to_owned()];
     let choosing = vec!["claude".to_owned()];
