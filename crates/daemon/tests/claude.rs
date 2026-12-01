@@ -3002,33 +3002,26 @@ async fn a_subagent_of_claudes_runs_as_a_child_whose_reply_ends_its_task() {
     let path = SocketPath::new();
     let (thread, _, _) = Recording::read("t3code/subagent/claude_transcript.ndjson").replay_at(&path).await;
 
-    let kinds: Vec<_> = conversation(&thread).into_iter().map(|(kind, _, _)| kind).collect();
-    assert_eq!(kinds, [UserMessage, Thinking, AssistantText, AssistantText]);
+    let calls: Vec<_> = conversation(&thread).into_iter().filter(|(kind, _, _)| *kind == ToolCall).collect();
+    assert_eq!(calls, [], "a subagent showed as a call");
     let subagents = subagents(&path, &thread).await;
     let titles: Vec<_> = subagents.iter().map(|(task, _)| task.title.as_str()).collect();
     assert_eq!(titles, ["Read package.json", "Read tsconfig.json"]);
     for (task, child) in &subagents {
         let file = task.title.trim_start_matches("Read ");
         let shown = conversation(child);
-        assert_eq!(
-            shown[0],
-            (
-                UserMessage,
-                &*format!("Read the file `{file}` in the current working directory and return its full contents."),
-                false
-            )
-        );
-        assert_eq!(shown[1].0, ToolCall);
-        assert!(shown[1].1.ends_with(&format!("/{file}")), "{shown:?}");
-        assert_eq!(shown[2].0, AssistantText);
-        assert_eq!(shown.len(), 3, "{shown:?}");
-        assert_eq!(ending(task), (TaskStatus::Completed, shown[2].1));
+        let asked = format!("Read the file `{file}` in the current working directory and return its full contents.");
+        assert_eq!(shown[0], (UserMessage, asked.as_str(), false));
+        let read = shown.iter().any(|(kind, text, _)| *kind == ToolCall && text.ends_with(&format!("/{file}")));
+        assert!(read, "the subagent's own call is not in its child: {shown:?}");
+        let last = shown.iter().rfind(|(kind, _, _)| *kind == AssistantText).expect("the subagent replied");
+        assert_eq!(ending(task), (TaskStatus::Completed, last.1));
         assert!(child.delegated_from.as_ref().is_some_and(|from| from.native && from.task == task.id));
     }
 }
 
 /// A subagent a subagent starts is another of the thread's, taking the model of the one that started it when it
-/// asks for none.
+/// asks for none, and its call shows in no conversation.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagents_own_subagent_is_the_threads_and_takes_its_model() {
     let path = SocketPath::new();
@@ -3042,21 +3035,20 @@ async fn a_subagents_own_subagent_is_the_threads_and_takes_its_model() {
             let model = task.selection.as_ref().and_then(|selection| Some(selection.model.as_ref()?.id.as_str()));
             let runs_on = child.selection.as_ref().and_then(|selection| Some(selection.model.as_ref()?.id.as_str()));
             assert_eq!(runs_on, model, "the child of {:?} runs on another model than its task's", task.title);
-            (task.title.as_str(), model, ending(task), conversation(child)[1..].to_vec())
+            let calls = conversation(child).iter().filter(|(kind, _, _)| *kind == ToolCall).count();
+            (task.title.as_str(), model, ending(task), calls)
         })
         .collect();
     let leaf = (TaskStatus::Completed, "NESTED_LEAF_OK");
     assert_eq!(
         shown,
-        [
-            ("Nested subagent test", Some("haiku"), leaf, vec![(AssistantText, "NESTED_LEAF_OK", false)]),
-            ("Test nested agent response", Some("haiku"), leaf, vec![(AssistantText, "NESTED_LEAF_OK", false)]),
-        ]
+        [("Nested subagent test", Some("haiku"), leaf, 0), ("Test nested agent response", Some("haiku"), leaf, 0),]
     );
 }
 
 /// A subagent in the background runs on once its launch returns, ends as Claude Code reports it, its child saying it
-/// was stopped where it was, and runs again in another of the thread's tasks when Claude sends it a message.
+/// was stopped where it was, and runs again in another of the thread's tasks when Claude sends it a message, its card
+/// where Claude sent it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_in_the_background_ends_as_reported_and_runs_again_when_sent_a_message() {
     let path = SocketPath::new();
@@ -3064,36 +3056,104 @@ async fn a_subagent_in_the_background_ends_as_reported_and_runs_again_when_sent_
     let (thread, _, _) = recording.replay_at(&path).await;
 
     let subagents = subagents(&path, &thread).await;
-    // The item of the thread's each task comes after, where its card stands.
-    let after = |task: &lithium_protocol::Task| {
-        let item = thread.items.iter().find(|item| Some(item.id) == task.after).expect("the task follows an item");
-        (item.kind, item.text.as_str())
-    };
-    let shown: Vec<_> =
-        subagents.iter().map(|(task, _)| (task.title.as_str(), task.child, ending(task), after(task))).collect();
+    let shown: Vec<_> = subagents.iter().map(|(task, _)| (task.title.as_str(), task.child, ending(task))).collect();
     let (a, b) = (subagents[0].1.id, subagents[1].1.id);
-    let launched = (
-        Thinking,
-        "The user wants me to launch two background agents simultaneously, then reply with LAUNCHED. Let me do that now.",
-    );
     assert_eq!(
         shown,
         [
-            ("Agent A", a, (TaskStatus::Completed, "A_FIRST"), launched),
-            ("Agent B", b, (TaskStatus::Cancelled, "Agent B"), launched),
-            ("Agent A", a, (TaskStatus::Completed, "A_SECOND"), (ToolCall, "SendMessage a1a715b7d0bdfefea")),
+            ("Agent A", a, (TaskStatus::Completed, "A_FIRST")),
+            ("Agent B", b, (TaskStatus::Cancelled, "Agent B")),
+            ("Agent A", a, (TaskStatus::Completed, "A_SECOND")),
         ]
     );
+    let position = |id| thread.items.iter().position(|item| Some(item.id) == id).expect("the card follows an item");
+    let launched = thread.items.iter().position(|item| item.text == "LAUNCHED").unwrap();
+    assert!(position(subagents[0].0.after) < launched && position(subagents[1].0.after) < launched);
+    let sent = &thread.items[position(subagents[2].0.after)];
+    assert!(sent.kind == ToolCall && sent.text.starts_with("SendMessage"), "{sent:?}");
     let stopped = conversation(&subagents[1].1).last().copied();
     assert_eq!(stopped, Some((Interruption, "This subagent was stopped before it finished.", false)));
-    let replies: Vec<_> = conversation(&subagents[2].1).into_iter().filter(|(kind, _, _)| *kind != Thinking).collect();
-    assert_eq!(
-        replies,
-        [
-            (UserMessage, "Reply with exactly: A_FIRST", false),
-            (AssistantText, "A_FIRST", false),
-            (UserMessage, "Reply with exactly: A_SECOND", false),
-            (AssistantText, "A_SECOND", false),
-        ]
-    );
+    let said: Vec<_> = conversation(&subagents[2].1)
+        .into_iter()
+        .filter(|(kind, _, _)| matches!(kind, UserMessage | AssistantText))
+        .map(|(_, text, _)| text)
+        .collect();
+    assert_eq!(said, ["Reply with exactly: A_FIRST", "A_FIRST", "Reply with exactly: A_SECOND", "A_SECOND"]);
+}
+
+/// The lines of a turn that answers the message last sent: those Claude Code begins and ends it with, and `lines`
+/// between.
+fn turn_of(lines: Vec<Value>) -> Vec<String> {
+    let ended = named(json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done"}));
+    [begins()].into_iter().chain(lines).chain([ended]).map(|line| line.to_string()).collect()
+}
+
+/// A message of Claude's, or with `parent` of the subagent that call started, holding `content`.
+fn said(kind: &str, parent: Option<&str>, content: Value) -> Value {
+    let message = match kind {
+        "assistant" => json!({"id": content.to_string(), "content": content}),
+        _ => json!({"role": "user", "content": content}),
+    };
+    json!({"type": kind, "parent_tool_use_id": parent, "message": message})
+}
+
+/// An Agent call Claude Code refuses before any subagent starts, as for a subagent type it does not have, shows as
+/// a failed call, saying why, as T3 Code shows it, rather than vanishing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_call_that_starts_no_subagent_shows_as_a_failed_call() {
+    let why = "Agent type 'nope' not found.";
+    let lines = vec![
+        said(
+            "assistant",
+            None,
+            json!([{"type": "tool_use", "id": "toolu_a", "name": "Agent",
+            "input": {"description": "Look around", "prompt": "Look around", "subagent_type": "nope"}}]),
+        ),
+        said(
+            "user",
+            None,
+            json!([{"type": "tool_result", "tool_use_id": "toolu_a", "is_error": true,
+            "content": format!("<tool_use_error>{why}</tool_use_error>")}]),
+        ),
+    ];
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![turn_of(lines)]], Arc::default()));
+
+    let thread = converse_in_time(&path.0, &["First"]).await;
+
+    let failed = thread.items.iter().filter(|item| item.kind == ToolCall && item.state == ItemState::Failed);
+    let failed: Vec<_> = failed.flat_map(|item| &item.attachments).collect();
+    assert_eq!(failed, [&Attachment::Inline { media_type: "text/plain".to_owned(), text: why.to_owned() }]);
+    assert_eq!(thread.tasks, []);
+}
+
+/// A skill that forks runs as a subagent whose start names no call and whose work comes after Claude Code says it
+/// ended, under a call named for the skill.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forked_skill_runs_as_a_subagent_that_ends_with_its_last_reply() {
+    let fork = Some("forked-command-fork-probe");
+    let lines = vec![
+        json!({"type": "system", "subtype": "task_started", "task_id": "task-fork", "description": "/fork-probe",
+            "prompt": "go", "subagent_type": "general-purpose", "task_type": "local_agent"}),
+        json!({"type": "system", "subtype": "task_notification", "task_id": "task-fork", "status": "completed",
+            "summary": "/fork-probe", "output_file": ""}),
+        said("user", fork, json!([{"type": "text", "text": "go"}])),
+        said(
+            "assistant",
+            fork,
+            json!([{"type": "tool_use", "id": "toolu_bash", "name": "Bash",
+            "input": {"command": "cat hello.txt"}}]),
+        ),
+        said("user", fork, json!([{"type": "tool_result", "tool_use_id": "toolu_bash", "content": "greetings"}])),
+        said("assistant", fork, json!([{"type": "text", "text": "FORK-REPORT greetings"}])),
+    ];
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![turn_of(lines)]], Arc::default()));
+    let thread = converse_in_time(&path.0, &["/fork-probe go"]).await;
+
+    let shown = tokio::time::timeout(Duration::from_secs(5), subagents(&path, &thread)).await.expect("it never ended");
+    let [(task, child)] = &shown[..] else { panic!("{} subagents", shown.len()) };
+    assert_eq!(ending(task), (TaskStatus::Completed, "FORK-REPORT greetings"));
+    let read = conversation(child).iter().any(|(kind, text, _)| *kind == ToolCall && text.contains("cat hello.txt"));
+    assert!(read, "the skill's own call is not in its child: {:?}", conversation(child));
 }

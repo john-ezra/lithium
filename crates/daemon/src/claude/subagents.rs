@@ -38,6 +38,8 @@ pub(super) struct Natives {
     calls: HashMap<String, String>,
     /// The messages of subagents Claude Code is yet to say started, by the call each names, oldest first.
     early: Vec<(String, Vec<String>)>,
+    /// The forked skills Claude Code has said ended, by its id for each, whose messages are yet to come.
+    forks: Vec<String>,
 }
 
 /// A call that starts a subagent, as far as it says how.
@@ -45,6 +47,8 @@ struct Launch {
     /// The model it asks for, or else the subagent's parent's.
     model: Option<String>,
     background: bool,
+    /// The call that started the subagent that made it, if a subagent did.
+    owner: Option<String>,
 }
 
 /// A subagent that started.
@@ -56,6 +60,9 @@ struct Native {
     model: Option<String>,
     /// Whether it runs in the background, so that only Claude Code's word of how it ended ends it.
     background: bool,
+    /// Whether it is a forked skill, whose messages come only after Claude Code says how it ended, and whose last
+    /// reply is its report.
+    forked: bool,
     /// How Claude Code said it ended, for one in the foreground, until its call has its result.
     said: Option<(TaskStatus, String)>,
     ended: bool,
@@ -65,7 +72,8 @@ struct Native {
 
 impl Natives {
     pub(super) fn new(told: Option<Subagents>) -> Self {
-        Self { told, launches: HashMap::new(), started: HashMap::new(), calls: HashMap::new(), early: Vec::new() }
+        let (launches, started, calls) = (HashMap::new(), HashMap::new(), HashMap::new());
+        Self { told, launches, started, calls, early: Vec::new(), forks: Vec::new() }
     }
 
     /// Hears `line`, which the adapter wrote.
@@ -77,6 +85,10 @@ impl Natives {
         let blocks = heard.message.take().and_then(|message| message.content).unwrap_or_default();
         let owner = heard.parent_tool_use_id.take();
         let message = matches!(heard.kind.as_str(), "assistant" | "user");
+        // A forked skill's messages all come before Claude's own turn goes on, or ends.
+        if heard.kind == "result" || (message && owner.is_none()) {
+            self.forked_ended();
+        }
         match (heard.kind.as_str(), heard.subtype.as_deref()) {
             ("assistant", _) => {
                 for block in &blocks {
@@ -130,13 +142,14 @@ impl Natives {
         let owners = || owner.and_then(|owner| self.started.get(self.calls.get(owner)?)?.model.clone());
         let model = asked.map(str::to_owned).or_else(owners);
         let background = input["run_in_background"].as_bool() == Some(true);
-        self.launches.insert(id.to_owned(), Launch { model, background });
+        self.launches.insert(id.to_owned(), Launch { model, background, owner: owner.map(str::to_owned) });
     }
 
     /// Hears that Claude Code started the subagent `heard` tells of, or ran one that had ended again.
     fn started(&mut self, heard: Line) {
+        let forked = heard.tool_use_id.is_none().then(|| forked_skill(&heard)).flatten();
         let (Some(told), Some(task)) = (&self.told, heard.task_id) else { return };
-        let call = heard.tool_use_id;
+        let call = heard.tool_use_id.or_else(|| forked.clone());
         if let Some(native) = self.started.get_mut(&task) {
             // Run again by a message Claude sent it, which Claude Code says as it says a start.
             let resumed = call.filter(|call| self.calls.get(call) != Some(&task));
@@ -148,7 +161,13 @@ impl Natives {
             return;
         }
         let launch = call.as_ref().and_then(|call| self.launches.remove(call));
-        let (model, background) = launch.map_or((None, false), |launch| (launch.model, launch.background));
+        let (model, background, owner) =
+            launch.map_or((None, false, None), |launch| (launch.model, launch.background, launch.owner));
+        // The call of a subagent's own shows in its conversation only if it starts none.
+        let owner = owner.and_then(|owner| self.started.get_mut(self.calls.get(&owner)?));
+        if let (Some(owner), Some(call)) = (owner, &call) {
+            owner.translator.subagent_started(call);
+        }
         let prompt = heard.prompt.unwrap_or_default();
         let title = heard.description.unwrap_or_default();
         let request = call.clone().unwrap_or_else(|| task.clone());
@@ -158,6 +177,7 @@ impl Natives {
             translator: Translator::default(),
             model,
             background: background || heard.is_backgrounded == Some(true),
+            forked: forked.is_some(),
             said: None,
             ended: false,
             replied: String::new(),
@@ -216,6 +236,8 @@ impl Natives {
     /// subagent in the foreground, it ends the subagent with its report, as T3 Code ends it, but for one that only
     /// `acknowledges` the start of a subagent in the background, which ends as Claude Code says.
     fn returned(&mut self, call: &str, failed: bool, acknowledges: bool, content: &Value) {
+        // A call that started no subagent shows as a call, in the translation of its turn's lines.
+        self.launches.remove(call);
         let Some(native) = self.calls.get(call).and_then(|task| self.started.get_mut(task)) else { return };
         if native.ended {
             return;
@@ -245,9 +267,24 @@ impl Natives {
     /// the background, and one in the foreground once its call has its result.
     fn notified(&mut self, task: &str, status: TaskStatus, summary: String) {
         let Some(native) = self.started.get_mut(task).filter(|native| !native.ended) else { return };
-        match native.background {
-            true => native.end(status, summary),
-            false => native.said = Some((status, summary)),
+        match (native.forked, native.background) {
+            // As T3 Code, since a forked skill's summary is only its name.
+            (true, _) => {
+                native.said = Some((status, String::new()));
+                self.forks.push(task.to_owned());
+            }
+            (false, true) => native.end(status, summary),
+            (false, false) => native.said = Some((status, summary)),
+        }
+    }
+
+    /// Ends each forked skill Claude Code said ended, once its messages are in, coming to its last reply.
+    fn forked_ended(&mut self) {
+        for task in std::mem::take(&mut self.forks) {
+            let Some(native) = self.started.get_mut(&task) else { continue };
+            if let Some((status, result)) = native.said.take() {
+                native.end(status, result);
+            }
         }
     }
 }
@@ -271,6 +308,15 @@ impl Native {
         };
         self.told.end(status, result);
     }
+}
+
+/// The call the messages of the forked skill whose start `heard` tells of name, if it is one, as T3 Code names it: a
+/// skill that forks starts a subagent of Claude's own, named for the skill, under no call.
+fn forked_skill(heard: &Line) -> Option<String> {
+    let skill = heard.description.as_deref()?.trim();
+    let own = heard.task_type.as_deref() == Some("local_agent") && heard.spawn_depth.unwrap_or(1) <= 1;
+    let name = skill.strip_prefix('/').filter(|name| !name.is_empty())?;
+    own.then(|| format!("forked-command-{name}"))
 }
 
 /// Whether `one` and `other` say the same, whitespace aside, as T3 Code compares a subagent's result with its reply.
@@ -385,6 +431,9 @@ struct Line {
     prompt: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     is_backgrounded: Option<bool>,
+    /// How deep among subagents a task runs, Claude's own being 1.
+    #[serde(default, deserialize_with = "lenient")]
+    spawn_depth: Option<u64>,
     #[serde(default, deserialize_with = "lenient")]
     status: Option<String>,
     #[serde(default, deserialize_with = "lenient")]

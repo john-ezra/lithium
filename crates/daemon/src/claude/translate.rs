@@ -499,9 +499,9 @@ pub struct Translator {
     streaming: Option<Streaming>,
     /// The turn's tool calls, by the id their results name.
     tools: HashMap<String, Key>,
-    /// The turn's calls of the question tool, which are shown as the questions they ask, by the id their results
-    /// name, and what each would show as a call: one that fails shows as a call, since then no question shows what
-    /// came of it.
+    /// The turn's calls of the question tool, which are shown as the questions they ask, and of the Agent tool, which
+    /// are shown as the subagents they start, by the id their results name, and what each would show as a call: one
+    /// that fails shows as a call, since then no question shows what came of it, nor any subagent, unless one started.
     unshown: HashMap<String, String>,
     /// The turn's permission requests, by the adapter's id for each, and the id of the call each is about, if the
     /// turn holds that call.
@@ -775,6 +775,9 @@ impl Translator {
                     steps.push(Step::Settings { said, mode: Some(mode) });
                 }
             }
+            Message::System { subtype, tool_use_id: Some(call), .. } if subtype == "task_started" => {
+                self.subagent_started(&call);
+            }
             Message::System { subtype, tasks, .. } if subtype == "background_tasks_changed" => {
                 steps.push(Step::Background(works(tasks)));
             }
@@ -868,6 +871,12 @@ impl Translator {
             _ => {}
         }
         Ok(steps)
+    }
+
+    /// Hears that the call `call` started a subagent, which shows what came of the call from now on, so that the call
+    /// never shows, as T3 Code settles such a call's result on its subagent.
+    pub fn subagent_started(&mut self, call: &str) {
+        self.unshown.remove(call);
     }
 
     /// The steps a message of a subagent's own, `line`, calls for in the subagent's conversation, as the same message of
@@ -1005,7 +1014,10 @@ impl Translator {
                 }
                 // Its plan shows as Claude proposes it, and the call, which is always denied, is no failure.
                 ContentBlock::ToolUse { name, .. } if name == PLAN_EXIT_TOOL => continue,
-                ContentBlock::ToolUse { name, .. } if name == SUBAGENT_TOOL => continue,
+                ContentBlock::ToolUse { id, name, input } if name == SUBAGENT_TOOL => {
+                    self.unshown.insert(id, input.summary(name));
+                    continue;
+                }
                 ContentBlock::ToolUse { id, name, input } => {
                     let key = self.keys.next();
                     self.tools.insert(id, key);
@@ -1094,6 +1106,9 @@ enum Message {
         permission_mode: Option<String>,
         #[serde(default, deserialize_with = "lenient")]
         tasks: Option<Vec<Task>>,
+        /// The call a task that `task_started` says started answers.
+        #[serde(default, deserialize_with = "lenient")]
+        tool_use_id: Option<String>,
         /// What `status` says Claude Code is doing, such as compacting the context.
         #[serde(default, deserialize_with = "lenient")]
         status: Option<String>,

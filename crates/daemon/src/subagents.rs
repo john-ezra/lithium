@@ -297,9 +297,8 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
                 }
             }
             Said::Ended { key, status, result } => {
-                if let Some(Running { parent, task, relaying, .. }) = running.get(&key) {
-                    let kept = delegation::kept(daemon.store(), parent.id(), result.clone()).await;
-                    parent.end_task(*task, status, kept);
+                if let Some(Running { parent, task, child, relaying }) = running.get(&key) {
+                    parent.end_task(*task, status, kept(&result, child.id()));
                     let _ = relaying.send(Relayed::End(status, result));
                 }
             }
@@ -311,6 +310,26 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
             }
         }
     }
+}
+
+/// The most of a long result of a subagent's that its parent keeps, as the opening of what its child keeps whole.
+const OPENING: usize = 512;
+
+/// The result of a subagent's task, `result`, as its parent keeps it: whole where it is short, as a delegated task's
+/// is, and else its opening and where the whole of it is, in the conversation of the subagent's child, `child`, which
+/// keeps it as the subagent's last reply or why it failed, so that it is kept once.
+fn kept(result: &str, child: ThreadId) -> lithium_protocol::Attachment {
+    if result.len() <= delegation::WAKE_BUDGET {
+        return delegation::inline(result.to_owned());
+    }
+    let end = (0..=OPENING).rev().find(|end| result.is_char_boundary(*end)).unwrap_or(0);
+    let opening = result[..end].trim_end();
+    delegation::inline(format!(
+        "{opening}…
+
+The whole of it is in the subagent's thread, thread {}.",
+        child.0
+    ))
 }
 
 /// Records the task of the subagent that `started` in `parent`, showing after the item `after`, and makes its child,
