@@ -7431,4 +7431,26 @@ mod tests {
         assert_eq!((on, unnamed(&[last])), (b, vec![message(THREAD, "Hello")]));
         assert!(moved.contains("Fix the site"), "{moved}");
     }
+
+    /// The cells a named key takes are reckoned apart from the text of its line, in the message box's border and in
+    /// a line of a view's own, so a line laid out otherwise would leave a click pressing the key beside it.
+    #[test]
+    fn a_click_on_a_key_named_in_a_keys_line_presses_that_key() {
+        let (app, _) = listing(80, 24, threads());
+        let click = |named: &str, cell: usize| {
+            let frame = settled(&app);
+            let (row, line) = frame.lines().enumerate().find(|(_, line)| line.contains(named)).unwrap();
+            let column = line[..line.find(named).unwrap()].chars().count() + cell;
+            app.click(column as u16, row as u16);
+            settled(&app)
+        };
+
+        let threads = click("ctrl+t threads", 0);
+        let page = click("esc back", "esc back".len() - 1);
+        let keys = click("alt+k keys", 0);
+
+        assert!(lists(&threads), "{threads}");
+        assert!(!lists(&page), "{page}");
+        assert!(keys.contains("Search keys"), "{keys}");
+    }
 }
