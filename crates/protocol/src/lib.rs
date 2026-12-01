@@ -63,12 +63,11 @@
 //! as a [`Task`], from [`ThreadEvent::TaskStarted`] to [`ThreadEvent::TaskEnded`], which carries the result; the child
 //! holds where it came from as [`Thread::delegated_from`], and its summary names its parent. A child on another
 //! machine is an ordinary thread of that machine's daemon, so it is the parent's summary that names it, as a
-//! [`RemoteChild`]. Once a task ends untold
-//! and the parent runs no turn, the daemon wakes the parent with a message of its own, [`ThreadEvent::WakeWaiting`],
-//! which [`Thread::woken_by`] tells from the user's; a task read through `task_status` instead is told with
-//! [`ThreadEvent::TaskDelivered`]. A subagent the agent's provider runs by itself, as Claude's do, is held the same
-//! way, as a [`Task`] whose [`Task::native`] names it, with a child thread that shows what it does and takes no
-//! messages; its end is delivered as it ends, since the agent heard it from its provider.
+//! [`RemoteChild`]. Once a task ends untold and the parent runs no turn, the daemon wakes the parent with a message of
+//! its own, [`ThreadEvent::WakeWaiting`], which [`Thread::woken_by`] tells from the user's; a task read through
+//! `task_status` instead is told with [`ThreadEvent::TaskDelivered`]. A subagent the agent's provider runs by itself,
+//! as Claude's do, is held the same way, as a [`Task`] whose [`Task::native`] names it, with a child thread that shows
+//! what it does and takes no messages; its end is delivered as it ends, since the agent heard it from its provider.
 //!
 //! A [`ClientMessage::Linear`] asks something of the daemon's connection to Linear, a [`LinearAsk`]: how it stands,
 //! to connect with the user's personal API key or to forget it, which teams a project's issues come from, the issues
