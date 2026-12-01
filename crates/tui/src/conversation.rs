@@ -1308,19 +1308,27 @@ impl Conversation {
     }
 
     /// Opens what `mark` is on, or closes it, as [`Conversation::toggle`] does, and keeps its line where it shows, as
-    /// T3 Code holds the row toggled: a conversation at its end would otherwise follow what opened to its new end,
-    /// and take the line opened out of sight.
+    /// T3 Code holds the row toggled.
     fn open_or_close(&mut self, app: &App, mark: Mark) -> Key {
-        let below = self.line_of(mark).map(|line| line.rect().screen_y - self.scroll.rect().screen_y);
-        let key = self.toggle(app, mark);
-        if let Some(below) = below {
+        self.holding_mark(app, Some(mark), |conversation, app| conversation.toggle(app, mark))
+    }
+
+    /// Makes `change`, and keeps the line `mark` is on where it showed once the next frame has laid out what changed:
+    /// a conversation at its end would otherwise follow what grew to its new end, and take the line out of sight.
+    fn holding_mark<R>(&mut self, app: &App, mark: Option<Mark>, change: impl FnOnce(&mut Self, &App) -> R) -> R {
+        let held = mark.and_then(|mark| {
+            let line = self.line_of(mark)?;
+            Some((mark, line.rect().screen_y - self.scroll.rect().screen_y))
+        });
+        let changed = change(self, app);
+        if let Some((mark, below)) = held {
             self.once_laid_out(app, move |conversation, _| {
                 let Some(line) = conversation.line_of(mark) else { return };
                 let top = conversation.scroll.content_view().rect().screen_y;
                 conversation.scroll.scroll_to(0.0, (line.rect().screen_y - top - below).max(0.0).floor());
             });
         }
-        key
+        changed
     }
 
     /// Opens what `mark` is on, or closes it: a fold to its turn's work, a run to its steps, thinking to all it says,
@@ -1385,9 +1393,12 @@ impl Conversation {
         };
         let calls: Vec<ItemId> =
             self.opened.iter().copied().filter(|call| item(&self.thread, *call).is_some_and(holds)).collect();
-        for call in calls {
-            self.draw(app, call);
-        }
+        // What a call opened was waiting for comes after the frame that held its line, so the line is held again.
+        self.holding_mark(app, self.marked, |conversation, app| {
+            for call in calls {
+                conversation.draw(app, call);
+            }
+        });
     }
 
     /// Whether the user is choosing among the lines of the steps, which the keys line then names the keys for.
