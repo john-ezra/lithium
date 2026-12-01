@@ -1,23 +1,21 @@
-//! Which threads the list shows under which. A thread a task was delegated to is a child of the thread that delegated
-//! it, and shows under it, its own children under it in turn, so that a thread and everything under it, its family,
-//! show together wherever the thread at its top shows. A child of the parent's own machine names its parent itself. A
+//! Which threads the list holds under which, as T3 Code's sidebar does: a thread a task was delegated to is a child of
+//! the thread that delegated it, and has no row of its own while that thread is listed beside it, the parent's row
+//! standing for it, as for its own children in turn. A child of the parent's own machine names its parent itself. A
 //! child on another machine is an ordinary thread of that machine's daemon, which knows nothing of the parent, so the
-//! parent names it, by the name its own daemon gives that machine, which is the interface's name for the machine where
-//! the parent is on this one. Where the names differ, as they can where the parent is on another machine, the child
-//! is no one's, as T3 Code lists a task whose parent it does not list in a row of its own.
+//! parent names it, by the name its own daemon gives that machine, which the interface knows only for a parent on
+//! this machine, as [`Children`] does. A child the interface cannot find so is no one's, and keeps a row of its own,
+//! as T3 Code lists a task whose parent it does not list, so that it is never hidden where the parent's view of its
+//! agents cannot open it.
 
-use crate::machine::{At, Machines, ThreadAt};
+use crate::machine::{At, Children, Machines, ThreadAt};
 use lithium_protocol::ThreadSummary;
-use std::cmp::Reverse;
 use std::collections::HashMap;
 
 /// The children of every thread the list holds, of every machine, each under one parent. A child is under its parent
-/// only while both are archived or neither is, so that each shows where the other does, as T3 Code gives a task whose
-/// parent is archived a row of its own.
+/// only while both are archived or neither is, so that it is hidden only where its parent shows, as T3 Code gives a
+/// task whose parent is archived a row of its own.
 pub struct Family {
     parents: HashMap<ThreadAt, ThreadAt>,
-    /// Each parent's children, each machine's together, this machine's first, and each machine's newest first, as a
-    /// thread's number says which is newer only among its own daemon's.
     children: HashMap<ThreadAt, Vec<ThreadAt>>,
 }
 
@@ -36,10 +34,10 @@ impl Family {
             })
             .collect();
         // A child that names its parent is that parent's, whatever another thread names.
-        for (at, thread) in threads {
+        for (at, thread) in threads.iter().filter(|(_, thread)| !thread.remote_children.is_empty()) {
+            let children = Children::new(at.machine, machines.clone());
             for child in &thread.remote_children {
-                let Some(machine) = machines.named(&child.machine) else { continue };
-                let child = At::new(machine, child.thread);
+                let Some(child) = children.elsewhere(&child.machine, child.thread) else { continue };
                 if beside(&child, thread) {
                     parents.entry(child).or_insert(*at);
                 }
@@ -49,23 +47,20 @@ impl Family {
         for (child, parent) in &parents {
             children.entry(*parent).or_default().push(*child);
         }
-        for under in children.values_mut() {
-            under.sort_unstable_by_key(|child| (child.machine, Reverse(child.id.0)));
-        }
         Self { parents, children }
     }
 
-    /// The thread `at` shows under, if it shows under one.
+    /// The thread `at` is under, if it is under one.
     pub fn parent(&self, at: ThreadAt) -> Option<ThreadAt> {
         self.parents.get(&at).copied()
     }
 
-    /// The threads that show directly under `at`.
+    /// The threads directly under `at`.
     pub fn children(&self, at: ThreadAt) -> &[ThreadAt] {
         self.children.get(&at).map_or(&[], Vec::as_slice)
     }
 
-    /// The thread at the top of the family `at` is of, which is `at` where it shows under none.
+    /// The thread at the top of the family `at` is of, whose row stands for it, which is `at` where it is under none.
     pub fn top(&self, mut at: ThreadAt) -> ThreadAt {
         while let Some(parent) = self.parent(at) {
             at = parent;
@@ -73,13 +68,12 @@ impl Family {
         at
     }
 
-    /// The family under `top` and `top` itself, in the order their rows show: each thread above its children, and each
-    /// with how deep under `top` it is.
-    pub fn members(&self, top: ThreadAt) -> Vec<(ThreadAt, usize)> {
-        let (mut members, mut next) = (Vec::new(), vec![(top, 0)]);
-        while let Some((at, depth)) = next.pop() {
-            members.push((at, depth));
-            next.extend(self.children(at).iter().rev().map(|child| (*child, depth + 1)));
+    /// `top` and every thread under it.
+    pub fn members(&self, top: ThreadAt) -> Vec<ThreadAt> {
+        let (mut members, mut next) = (Vec::new(), vec![top]);
+        while let Some(at) = next.pop() {
+            members.push(at);
+            next.extend(self.children(at));
         }
         members
     }

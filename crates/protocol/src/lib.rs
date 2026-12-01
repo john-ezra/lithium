@@ -515,9 +515,10 @@ pub enum ClientMessage {
     /// to what was sent after it.
     Schedule { request: u64, act: ScheduleAct },
     /// Asks which repository the folder of each of the daemon's projects is a clone of, as another machine's daemon
-    /// asks to find the project there of the repository a task it delegates works in. The daemon reads it from Git
-    /// now, asking no remote, and answers with a [`DaemonMessage::Repositories`] naming `request`, which may come after
-    /// the answers to what was sent after it.
+    /// asks to find the project there of the repository a task it delegates works in, and as an interface asks to show
+    /// the projects of one repository on every machine as one. The daemon reads it from Git now, asking no remote, and
+    /// answers with a [`DaemonMessage::Repositories`] naming `request`, which may come after the answers to what was
+    /// sent after it.
     Repositories { request: u64 },
 }
 

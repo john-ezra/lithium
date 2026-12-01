@@ -63,11 +63,15 @@ impl Children {
     pub fn of(&self, task: &Task) -> Option<ThreadAt> {
         match &task.machine {
             None => Some(At::new(self.on, task.child)),
-            Some(name) if self.on == Machine::HERE => {
-                self.machines.named(name).map(|machine| At::new(machine, task.child))
-            }
-            Some(_) => None,
+            Some(name) => self.elsewhere(name, task.child),
         }
+    }
+
+    /// The thread `child` of the machine `on`'s daemon named `machine`, for a task delegated there, as [`Self::of`]
+    /// knows it.
+    pub fn elsewhere(&self, machine: &str, child: ThreadId) -> Option<ThreadAt> {
+        let machine = self.machines.named(machine).filter(|_| self.on == Machine::HERE)?;
+        Some(At::new(machine, child))
     }
 }
 
