@@ -5329,8 +5329,8 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::Bytes;
     use lithium_protocol::{
-        Answer, FileEntry, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Question, Reply, Setting,
-        Settings, Takes, ThreadEvent, ThreadState, Used, Window,
+        Answer, FileEntry, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Place, Question,
+        RemoteChild, Reply, Setting, Settings, Takes, ThreadEvent, ThreadState, ThreadSummary, Used, Window,
     };
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
@@ -7638,6 +7638,58 @@ mod tests {
         assert!(rows(&far_page)[0].ends_with("on mini · idle"), "{far_page}");
         assert_eq!(rows(&one_down)[0], "mini reconnecting · 1 asking", "{one_down}");
         assert_eq!(sent.borrow().last(), Some(&(Machine::HERE, ClientMessage::Open { thread: ThreadId(2) })));
+    }
+
+    /// A thread a task was delegated to shows directly under the thread that delegated it, set in further, whether it
+    /// runs on this machine or on another, and in no other row; its row names the other machine; and a thread whose
+    /// parent does not show beside it, as an archived parent does not, keeps a row of its own, as T3 Code lists it.
+    #[test]
+    fn each_child_shows_under_its_parent_on_any_machine_and_one_whose_parent_is_not_listed_keeps_its_own_row() {
+        const APP: &str = "/Users/someone/app";
+        let (app, machines, _) = among(100, 24, Start::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
+        let mini = machines.named("mini").unwrap();
+        let list = |threads: Vec<ThreadSummary>| {
+            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+            let projects = projects_of(&threads);
+            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+        };
+        let on_mini = |thread| vec![RemoteChild { machine: "mini".to_owned(), thread: ThreadId(thread) }];
+        let parent = summary(2, PROJECT, "Plan the release", ThreadState::Working);
+        let local = summary(5, PROJECT, "Write the notes", ThreadState::Idle);
+        let archived = summary(7, PROJECT, "Old plan", ThreadState::Idle);
+        let here = vec![
+            summary(1, PROJECT, "Earlier question", ThreadState::Idle),
+            ThreadSummary { remote_children: on_mini(1), ..parent },
+            ThreadSummary { parent: Some(ThreadId(2)), ..local },
+            ThreadSummary {
+                remote_children: on_mini(2),
+                place: Place { archived: Some(1), ..Place::default() },
+                ..archived
+            },
+        ];
+        let far = vec![
+            summary(1, APP, "Port the app", ThreadState::Working),
+            summary(2, APP, "Review the port", ThreadState::Idle),
+        ];
+        app.proxy().send(list(here)).unwrap();
+        app.proxy().send(On { machine: mini, said: list(far) }).unwrap();
+        app.press("ctrl+t");
+        let shown = settled(&app);
+
+        let lines: Vec<&str> = shown.lines().collect();
+        let holding = |title: &str| {
+            let at: Vec<usize> = (0..lines.len()).filter(|at| lines[*at].contains(title)).collect();
+            assert_eq!(at.len(), 1, "{title} is not in one row:\n{shown}");
+            (at[0], lines[at[0]].find(title).unwrap())
+        };
+        let (parent, parent_column) = holding("Plan the release");
+        let children = [holding("Write the notes"), holding("Port the app")];
+        let mut under: Vec<usize> = children.iter().map(|(at, _)| *at).collect();
+        under.sort_unstable();
+        assert_eq!(under, [parent + 1, parent + 2], "{shown}");
+        assert!(children.iter().all(|(_, column)| *column > parent_column), "{shown}");
+        assert!(lines[children[1].0].trim_end().ends_with("mini"), "{shown}");
+        holding("Review the port");
     }
 
     /// Every machine's "No project" shows as one group, holding each machine's threads, and what is done in it goes

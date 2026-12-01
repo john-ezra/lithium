@@ -61,7 +61,9 @@
 //!
 //! An agent may delegate a task to a child thread through the daemon's tools. The parent holds each task it delegated
 //! as a [`Task`], from [`ThreadEvent::TaskStarted`] to [`ThreadEvent::TaskEnded`], which carries the result; the child
-//! holds where it came from as [`Thread::delegated_from`], and its summary names its parent. Once a task ends untold
+//! holds where it came from as [`Thread::delegated_from`], and its summary names its parent. A child on another
+//! machine is an ordinary thread of that machine's daemon, so it is the parent's summary that names it, as a
+//! [`RemoteChild`]. Once a task ends untold
 //! and the parent runs no turn, the daemon wakes the parent with a message of its own, [`ThreadEvent::WakeWaiting`],
 //! which [`Thread::woken_by`] tells from the user's; a task read through `task_status` instead is told with
 //! [`ThreadEvent::TaskDelivered`]. A subagent the agent's provider runs by itself, as Claude's do, is held the same
@@ -207,7 +209,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 66;
+pub const PROTOCOL_VERSION: u32 = 67;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1044,6 +1046,19 @@ pub struct ThreadSummary {
     /// As [`Thread::tasks_running`] gives it.
     #[serde(default)]
     pub tasks_running: u32,
+    /// As [`Thread::remote_children`] gives them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_children: Vec<RemoteChild>,
+}
+
+/// A thread on another machine that a task was delegated to, which that machine's daemon keeps as an ordinary thread
+/// of its own, with no parent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteChild {
+    /// The machine, by the name the parent's daemon paired with it under, as [`Task::machine`] names it.
+    pub machine: String,
+    /// The thread, by that machine's daemon's number.
+    pub thread: ThreadId,
 }
 
 /// Where a thread is kept among its project's, as the user organized it: pinned above the others, settled below them,
@@ -2684,6 +2699,12 @@ impl Thread {
         u32::try_from(running).unwrap_or(u32::MAX)
     }
 
+    /// Each thread on another machine that one of its tasks was delegated to, by that machine's name and that daemon's
+    /// number, in the order the tasks started.
+    pub fn remote_children(&self) -> impl Iterator<Item = (&str, ThreadId)> {
+        self.tasks.iter().filter_map(|task| Some((task.machine.as_deref()?, task.child)))
+    }
+
     /// What a list says of the thread's pull requests, if it shows any.
     pub fn pull_request_badge(&self) -> Option<PullRequestBadge> {
         use PullRequestStanding::{Closed, Draft, Merged, Open};
@@ -2798,6 +2819,10 @@ impl Thread {
             titling: self.titling,
             pull_request: self.pull_request_badge(),
             tasks_running: self.tasks_running(),
+            remote_children: self
+                .remote_children()
+                .map(|(machine, thread)| RemoteChild { machine: machine.to_owned(), thread })
+                .collect(),
         }
     }
 }

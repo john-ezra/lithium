@@ -531,6 +531,7 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
         titling,
         pull_request: None,
         tasks_running: 0,
+        remote_children: Vec::new(),
     }
 }
 

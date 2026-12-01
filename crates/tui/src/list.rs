@@ -5,7 +5,9 @@
 //! settled, and archived from here, as T3 Code's menu of a thread has them. The list is laid out as T3 Code's sidebar
 //! that groups threads by project: the pinned threads first, above every project; then each project that has active
 //! threads, in a folder of them; then the settled threads, under a row that opens to show them. The archived threads
-//! show apart, in a list of their own, from which they are unarchived or deleted.
+//! show apart, in a list of their own, from which they are unarchived or deleted. A thread a task was delegated to, on
+//! this machine or on another, shows in a row set in under the thread that delegated it, wherever that thread shows,
+//! as its [family](Family) does, and in no other row.
 //!
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
@@ -25,6 +27,7 @@ use crate::chooser::{Drawn, draw_choices};
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::ARM_AFTER;
 use crate::dialog::{self, Layer};
+use crate::family::Family;
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::group::{self, Group, Key};
@@ -320,12 +323,16 @@ const ADD_FROM: &str = "~/";
 enum Row<'a> {
     Project(Group<'a>),
     /// A thread of `machine`, with whether its group [spans machines](Group::spans_machines), and the title of that
-    /// group where the thread shows outside its folder, as a pinned or a settled thread does.
+    /// group where the thread shows outside its folder, as a pinned or a settled thread does; how deep it shows under
+    /// the thread at the top of its [family](Family); and whether that family is on more than one machine, so that
+    /// each of its rows names its machine, this one's too.
     Thread {
         machine: Machine,
         thread: &'a ThreadSummary,
         among: bool,
         project: Option<&'a str>,
+        depth: usize,
+        mixed: bool,
     },
     /// The settled threads, `count` of them, which show under it while it is `open`.
     Settled {
@@ -383,6 +390,9 @@ const MARK_COLUMNS: usize = 2;
 
 /// What leads the count of a thread's tasks that run, in a narrow list, where T3 Code's row shows a robot.
 const RUNNING_MARK: &str = "↳";
+
+/// What leads the title of a thread that shows under another, the mark of a thread's running tasks.
+const UNDER_MARK: &str = "↳ ";
 
 /// The fewest columns inside a list in which a thread's row says where it stands in a word. In a narrower list a mark
 /// says it, so that the title keeps the room, and what the list asks for is typed in a row of its own under the
@@ -514,8 +524,8 @@ impl<'a> OnMachine<'a> {
         self.list.row_word(self.machine, thread)
     }
 
-    /// The summary of each thread that shows in a row of its own and is not archived, as the daemon last told it, in
-    /// no order.
+    /// The summary of each thread that shows under no other and is not archived, as the daemon last told it, in no
+    /// order.
     pub fn listed(&self) -> impl Iterator<Item = &'a ThreadSummary> + use<'a> {
         let machine = self.machine;
         self.list.row_threads().filter(move |(at, ..)| at.machine == machine).map(|(_, thread, _)| thread)
@@ -813,8 +823,10 @@ impl List {
         let held = self.threads.get(&id).map(|held| held.place);
         self.threads.insert(id, thread);
         let Some(cursor) = self.cursor else { return };
-        let after = self.order();
+        let (after, family) = (self.order(), self.family());
+        // A thread under another moves only with the thread at the top of its family.
         let parked = cursor == Spot::Thread(id)
+            && family.parent(id).is_none()
             && held.is_some_and(|held| {
                 (held.settled.is_none() && place.settled.is_some())
                     || (held.archived.is_none() && place.archived.is_some())
@@ -829,7 +841,10 @@ impl List {
             return;
         }
         let in_section = |row: &&Spot| matches!(row, Spot::Thread(_));
-        let active = |row: &&Spot| matches!(row, Spot::Thread(other) if self.threads[other].place.settled.is_none());
+        let active = |row: &&Spot| match row {
+            Spot::Thread(other) => self.threads[&family.top(*other)].place.settled.is_none(),
+            _ => false,
+        };
         let next = before[at + 1..].iter().take_while(in_section).filter(shown).find(active);
         self.cursor = next.or_else(|| before[..at].iter().rev().find(shown)).copied();
     }
@@ -871,19 +886,19 @@ impl List {
         }
     }
 
-    /// How many of the list's rows but `besides` ask the user's permission, a thread or one under it, but for
+    /// How many of the list's families ask the user's permission, the thread at the top or one under it, but for
     /// `besides` itself, on a machine whose daemon can be reached to answer.
     pub fn asking_besides(&self, besides: Option<ThreadAt>) -> usize {
-        let asks =
-            |at: &ThreadAt| Some(*at) != besides && !self.down.contains_key(&at.machine) && self.asks(*at, besides);
-        let rows = self.threads.iter().filter(|(at, thread)| !self.under_parent(at.machine, thread));
-        rows.map(|(at, _)| *at).filter(asks).count()
+        let family = self.family();
+        let asks = |at: &&ThreadAt| {
+            Some(**at) != besides && !self.down.contains_key(&at.machine) && self.asks(&family, **at, besides)
+        };
+        self.threads.keys().filter(|at| family.parent(**at).is_none()).filter(asks).count()
     }
 
-    /// Whether `thread`, of `machine`, shows under its parent, not in a row of its own, as it does while its parent is
-    /// there.
-    fn under_parent(&self, machine: Machine, thread: &ThreadSummary) -> bool {
-        thread.parent.is_some_and(|parent| self.threads.contains_key(&At::new(machine, parent)))
+    /// Which of the threads the list holds show under which.
+    fn family(&self) -> Family {
+        Family::of(&self.threads, &self.machines)
     }
 
     /// The summary of the thread `id`, row or not, as its daemon last told it.
@@ -944,13 +959,13 @@ impl List {
         first.map(|(at, project)| (at.machine, project))
     }
 
-    /// The newest thread of the project `id` that shows in a row of its own and is not archived, as T3 Code finds a
+    /// The newest thread of the project `id` that shows under no other and is not archived, as T3 Code finds a
     /// project's latest.
     pub fn newest_in(&self, id: ProjectAt) -> Option<ThreadAt> {
         self.newest_where(id, |_| true)
     }
 
-    /// The newest thread of the project `id` that shows in a row of its own and is neither settled nor archived, as
+    /// The newest thread of the project `id` that shows under no other and is neither settled nor archived, as
     /// T3 Code's palette opens a project at its latest. T3 Code takes the latest by the user's last message, then by
     /// the thread's id; a thread's summary holds no time of its messages, so the newer thread is taken.
     pub fn newest_open_in(&self, id: ProjectAt) -> Option<ThreadAt> {
@@ -961,39 +976,32 @@ impl List {
         let listed = |(at, thread): &(&ThreadAt, &ThreadSummary)| {
             at.machine == id.machine && thread.project == id.id && thread.place.archived.is_none() && keep(thread)
         };
-        let own = self.threads.iter().filter(|(at, thread)| !self.under_parent(at.machine, thread));
+        let family = self.family();
+        let own = self.threads.iter().filter(|(at, _)| family.parent(**at).is_none());
         own.filter(listed).map(|(at, _)| *at).max_by_key(|at| at.id.0)
     }
 
-    /// The threads a task of `id` was delegated to, each on the same machine.
-    fn children(&self, id: ThreadAt) -> impl Iterator<Item = ThreadAt> + '_ {
-        let of = move |(at, thread): (&ThreadAt, &ThreadSummary)| {
-            (at.machine == id.machine && thread.parent == Some(id.id)).then_some(*at)
-        };
-        self.threads.iter().filter_map(of)
-    }
-
-    /// Whether the thread `id`, unless it is `besides`, or one under it, a task of it or of one under it was
-    /// delegated to, asks the user's permission, so that its row asks for them.
-    fn asks(&self, id: ThreadAt, besides: Option<ThreadAt>) -> bool {
+    /// Whether the thread `id`, unless it is `besides`, or one under it in `family`, asks the user's permission, so
+    /// that its row asks for them, as T3 Code's row of a thread asks for its subagents' requests.
+    fn asks(&self, family: &Family, id: ThreadAt, besides: Option<ThreadAt>) -> bool {
         let own =
             Some(id) != besides && self.threads.get(&id).is_some_and(|thread| thread.state == ThreadState::Asking);
-        own || self.children(id).any(|child| self.asks(child, besides))
+        own || family.children(id).iter().any(|child| self.asks(family, *child, besides))
     }
 
     /// The word for `thread`'s state, as its row shows it, and as the search shows it, and its color: deleting while
     /// its deletion awaits the daemon; asking while it or a thread under it asks; done once it has finished unseen; and
     /// failed only until its failure is seen, as T3 Code's rows show them.
     fn row_word(&self, machine: Machine, thread: &ThreadSummary) -> (&'static str, Color) {
-        self.row_stands(machine, thread).word(&self.theme)
+        self.row_stands(&self.family(), machine, thread).word(&self.theme)
     }
 
-    /// Where `thread` stands, as [`Self::row_word`] says it.
-    fn row_stands(&self, machine: Machine, thread: &ThreadSummary) -> Stands {
+    /// Where `thread` stands, as [`Self::row_word`] says it, with `family` as the list holds it.
+    fn row_stands(&self, family: &Family, machine: Machine, thread: &ThreadSummary) -> Stands {
         let at = At::new(machine, thread.id);
         match thread.state {
             _ if self.deleting.contains_key(&at) => Stands::Deleting,
-            _ if self.asks(at, None) => Stands::In(ThreadState::Asking),
+            _ if self.asks(family, at, None) => Stands::In(ThreadState::Asking),
             ThreadState::Idle if thread.unseen => Stands::Done,
             ThreadState::Failed if !thread.unseen => Stands::In(ThreadState::Idle),
             state => Stands::In(state),
@@ -1002,21 +1010,8 @@ impl List {
 
     /// How many threads a task of `id` was delegated to still run.
     fn running_children(&self, id: ThreadAt) -> usize {
-        let runs = |child: &ThreadAt| {
-            self.threads
-                .get(child)
-                .is_some_and(|child| matches!(child.state, ThreadState::Working | ThreadState::Asking))
-        };
-        self.children(id).filter(runs).count()
-    }
-
-    /// The row the thread `id` shows in: its own, or, for one a task was delegated to, its parent's.
-    fn row_of(&self, id: ThreadAt) -> ThreadAt {
-        let parent = self.threads.get(&id).and_then(|thread| thread.parent).map(|parent| At::new(id.machine, parent));
-        match parent.filter(|parent| self.threads.contains_key(parent)) {
-            Some(parent) => self.row_of(parent),
-            None => id,
-        }
+        let running = |child: &&ThreadAt| self.threads.get(child).is_some_and(|child| runs(child.state));
+        self.family().children(id).iter().filter(running).count()
     }
 
     /// Gives the list the keyboard, a page `behind` it or none, choosing the first thread that asks, but the thread
@@ -1188,8 +1183,7 @@ impl List {
     /// The thread in the `row`th row of threads, counted from 1, that the list shows but its archive, as T3 Code
     /// counts the rows its thread jumps reach.
     pub fn nth_thread(&self, row: u8, here: Option<ThreadAt>) -> Option<ThreadAt> {
-        let here = self.row_shown(here);
-        let rows = rows(&self.projects, &self.threads, &self.scratch, false, self.settled_open, here, self.drafting);
+        let rows = rows(self, &self.family(), false, self.row_shown(here));
         let mut threads = rows.iter().filter_map(|row| match row.spot() {
             Spot::Thread(thread) => Some(thread),
             _ => None,
@@ -1199,23 +1193,23 @@ impl List {
 
     /// The rows the list shows, as [`rows`] gives them.
     fn rows(&self) -> Vec<Row<'_>> {
-        let here = self.row_shown(self.here);
-        rows(&self.projects, &self.threads, &self.scratch, self.archive, self.settled_open, here, self.drafting)
+        rows(self, &self.family(), self.archive, self.row_shown(self.here))
     }
 
-    /// The row `here`, the thread the screen shows, is in, if the list has it.
+    /// `here`, the thread the screen shows, if the list has it.
     fn row_shown(&self, here: Option<ThreadAt>) -> Option<ThreadAt> {
-        here.filter(|here| self.threads.contains_key(here)).map(|here| self.row_of(here))
+        here.filter(|here| self.threads.contains_key(here))
     }
 
     /// Chooses the first thread that asks, but `shown`, the thread the screen shows; else `shown`; else the row
     /// chosen before; else the first.
     fn choose_for(&mut self, shown: Option<ThreadAt>) {
-        let shown = shown.filter(|shown| self.threads.contains_key(shown)).map(|shown| self.row_of(shown));
-        let shown = shown.map(Spot::Thread);
+        let shown = self.row_shown(shown).map(Spot::Thread);
         let rows = self.rows();
+        // The thread that asks itself, rather than the one above it that asks for it.
+        let asks = |at: ThreadAt| self.threads.get(&at).is_some_and(|thread| thread.state == ThreadState::Asking);
         let asking = rows.iter().find_map(|row| match row.spot() {
-            Spot::Thread(at) if Some(Spot::Thread(at)) != shown && self.asks(at, None) => Some(Spot::Thread(at)),
+            Spot::Thread(at) if Some(Spot::Thread(at)) != shown && asks(at) => Some(Spot::Thread(at)),
             _ => None,
         });
         let before = self.cursor.filter(|cursor| rows.iter().any(|row| row.spot() == *cursor));
@@ -1249,12 +1243,14 @@ impl List {
         self.notifying = word;
     }
 
-    /// Each thread in a row of its own but those archived, as T3 Code tells nothing of an archived thread, with
+    /// Each thread that shows under no other but those archived, as T3 Code tells nothing of an archived thread, with
     /// whether it, or one under it, asks the user.
     pub fn row_threads(&self) -> impl Iterator<Item = (ThreadAt, &ThreadSummary, bool)> {
-        let own = self.threads.iter();
-        let own = own.filter(|(at, thread)| !self.under_parent(at.machine, thread) && thread.place.archived.is_none());
-        own.map(|(at, thread)| (*at, thread, self.asks(*at, None)))
+        let family = self.family();
+        self.threads.iter().filter_map(move |(at, thread)| {
+            let top = family.parent(*at).is_none() && thread.place.archived.is_none();
+            top.then(|| (*at, thread, self.asks(&family, *at, None)))
+        })
     }
 
     /// Whether the list asks something, to be typed or confirmed, and so runs none of its commands meanwhile.
@@ -1860,9 +1856,9 @@ impl List {
     fn removal(&self, app: &App, id: ProjectAt) -> Option<Asked> {
         let (inside, muted) = (self.asked_inside(), self.theme.muted);
         let project = self.projects.get(&id)?;
-        // Every thread of it, settled and archived among them, as each goes with it.
-        let own = self.threads.iter().filter(|(at, thread)| !self.under_parent(at.machine, thread));
-        let count = own.filter(|(at, thread)| at.machine == id.machine && thread.project == id.id).count();
+        // Every thread of it, settled, archived, and delegated to among them, as each goes with it.
+        let count =
+            self.threads.iter().filter(|(at, thread)| at.machine == id.machine && thread.project == id.id).count();
         let (title, on) = self.project_named(app, id)?;
         let after = match count {
             0 => format!("”{on}?"),
@@ -1947,9 +1943,8 @@ impl List {
         self.title.fg(heading).set_text(title);
         let room = self.fits(app, keys);
         self.rows.clear();
-        let open = self.row_shown(self.here);
-        let rows =
-            rows(&self.projects, &self.threads, &self.scratch, self.archive, self.settled_open, open, self.drafting);
+        let (open, family) = (self.row_shown(self.here), self.family());
+        let rows = rows(self, &family, self.archive, open);
         let empty = match () {
             () if self.archive && rows.is_empty() => Some(&NO_ARCHIVED[..]),
             () if self.projects.is_empty() && !self.archive && here.alone => Some(&NO_PROJECT_OR_ALONE[..]),
@@ -2030,14 +2025,20 @@ impl List {
                     let shelf = cut_end(app, &shelf, across);
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
-                Row::Thread { machine, thread, among, project } => {
-                    let stands = self.row_stands(*machine, thread);
+                Row::Thread { machine, thread, among, project, depth, mixed } => {
+                    let stands = self.row_stands(&family, *machine, thread);
                     let (word, color) = stands.word(theme);
                     let (state, state_columns) = match narrow {
                         true => (stands.mark(), MARK_COLUMNS),
                         false => (word, STATE_COLUMNS),
                     };
-                    let mut room = across.saturating_sub(state_columns);
+                    // A thread under another is set in under it, by two columns for each thread above it but the
+                    // top, and marked as one delegated to.
+                    let under = match depth {
+                        0 => String::new(),
+                        depth => format!("{}{UNDER_MARK}", "  ".repeat(depth - 1)),
+                    };
+                    let mut room = across.saturating_sub(state_columns + columns(app, &under));
                     // As T3 Code's row counts the subagents that run, in a badge it keeps room for before anything
                     // else the row says, the title giving way to it: in words where the row says where its thread
                     // stands in a word, and else by a mark.
@@ -2054,10 +2055,15 @@ impl List {
                     }
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
                     // As T3 Code's row names the machine it is on. Among another machine's threads under one group
-                    // nothing else tells it from them, so there the title gives way to the name, in a list of any
-                    // width; anywhere else the name comes last, and gives way first.
-                    let machine_name = self.machines.paired_name(*machine).map(|name| one_line(app, name));
-                    let apart = machine_name.as_ref().filter(|_| *among);
+                    // nothing else tells it from them, nor in a family on more than one machine, where this machine
+                    // is named too, so there the title gives way to the name, in a list of any width; anywhere else
+                    // the name comes last, and gives way first.
+                    let machine_name = match mixed {
+                        true => Some(self.machines.name(*machine)),
+                        false => self.machines.paired_name(*machine),
+                    };
+                    let machine_name = machine_name.map(|name| one_line(app, name));
+                    let apart = machine_name.as_ref().filter(|_| *among || *mixed);
                     let apart = apart.map(|name| cut_end(app, name, room.saturating_sub(TITLE_LEAST + 2)));
                     let apart = apart.filter(|name| !name.is_empty());
                     room -= apart.as_ref().map_or(0, |name| 2 + columns(app, name));
@@ -2095,7 +2101,7 @@ impl List {
                         "" => cut_end(app, "new thread", room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),
                     };
-                    let title = Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None);
+                    let title = Text::new(app, vec![under.fg(theme.muted), title]).grow(1.0).wrap(WrapMode::None);
                     if is_open {
                         title.bold();
                     }
@@ -2456,39 +2462,45 @@ pub(crate) fn runs(state: ThreadState) -> bool {
     matches!(state, ThreadState::Working | ThreadState::Asking)
 }
 
-/// The rows of a list of `projects` and their `threads`, laid out as T3 Code's sidebar that groups threads by project:
+/// The rows of `list`, of its projects and their threads, laid out as T3 Code's sidebar that groups threads by project:
 /// the pinned threads first, the most recently pinned first; then each group of projects, as [`group::groups`] has
-/// them where `scratch` holds each machine's scratch folder, that has active threads, or holds `drafting`, the
-/// project of the new thread the screen shows, above its active threads, newest first; and then the row of the settled
-/// threads, if there are any, under which they show, the most recently settled first, while they are `open`, and
-/// under which `here`, the thread the screen shows, shows alone while they are not, as T3 Code's shut shelf keeps the
-/// thread that is open. A pinned or settled thread names its group, as it shows outside it. With `archive`, the
-/// archived threads alone, under the groups that have any, the most recently archived first, as T3 Code's archive
-/// lists them.
+/// them, that has active threads, or holds the project of the new thread the screen shows, above its active threads,
+/// newest first; and then the row of the settled threads, if there are any, under which they show, the most recently
+/// settled first, while their row is open, and under which the family of `here`, the thread the screen shows, shows
+/// alone while they are not, as T3 Code's shut shelf keeps the thread that is open. A pinned or settled thread names
+/// its group, as it shows outside it. With `archive`, the archived threads alone, under the groups that have any, the
+/// most recently archived first, as T3 Code's archive lists them.
+/// Each of these is a thread at the top of its `family`, whose rows follow its own: a thread under another shows only
+/// there.
 /// The projects of every machine show together, in that order, as T3 Code's sidebar shows every environment's, those
 /// of this machine first where two are even.
-fn rows<'a>(
-    projects: &'a HashMap<ProjectAt, Project>,
-    threads: &'a HashMap<ThreadAt, ThreadSummary>,
-    scratch: &HashMap<Machine, String>,
-    archive: bool,
-    open: bool,
-    here: Option<ThreadAt>,
-    drafting: Option<ProjectAt>,
-) -> Vec<Row<'a>> {
-    // A child thread shows under its parent, not in a row of its own, while its parent is there.
-    let shown = |(at, thread): &(&ThreadAt, &ThreadSummary)| {
-        !thread.parent.is_some_and(|parent| threads.contains_key(&At::new(at.machine, parent)))
-    };
+fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadAt>) -> Vec<Row<'a>> {
+    let (projects, threads, scratch) = (&list.projects, &list.threads, &list.scratch);
+    let (open, drafting) = (list.settled_open, list.drafting);
     let mut under: HashMap<ProjectAt, Vec<(Machine, &ThreadSummary)>> = HashMap::new();
-    for (at, thread) in threads.iter().filter(shown).filter(|(_, thread)| thread.place.archived.is_some() == archive) {
+    let tops = threads.iter().filter(|(at, _)| family.parent(**at).is_none());
+    for (at, thread) in tops.filter(|(_, thread)| thread.place.archived.is_some() == archive) {
         under.entry(At::new(at.machine, thread.project)).or_default().push((at.machine, thread));
     }
+    // The rows of the family at whose top is `thread`, of `machine`, in a group that spans machines if `among`, the
+    // top's naming `project`.
+    let family_rows = |(machine, thread, among, project): (Machine, &'a ThreadSummary, bool, Option<&'a str>)| {
+        let members = family.members(At::new(machine, thread.id));
+        let mixed = members.iter().any(|(at, _)| at.machine != machine);
+        members.into_iter().map(move |(at, depth)| Row::Thread {
+            machine: at.machine,
+            thread: &threads[&at],
+            among,
+            project: project.filter(|_| depth == 0),
+            depth,
+            mixed,
+        })
+    };
     let mut folders = Vec::with_capacity(projects.len() + threads.len());
     let (mut pinned, mut settled) = (Vec::new(), Vec::new());
     for group in group::groups(projects, scratch) {
         let (among, title) = (group.spans_machines(), group.title());
-        let in_folder = |(machine, thread)| Row::Thread { machine, thread, among, project: None };
+        let in_folder = |(machine, thread)| family_rows((machine, thread, among, None));
         let own = group.members().iter().filter_map(|(at, _)| under.remove(at));
         let mut threads: Vec<(Machine, &ThreadSummary)> = own.flatten().collect();
         if archive {
@@ -2497,13 +2509,13 @@ fn rows<'a>(
                 threads.sort_unstable_by_key(|(machine, thread)| {
                     (std::cmp::Reverse((thread.place.archived, thread.id.0)), *machine)
                 });
-                folders.extend(threads.into_iter().map(in_folder));
+                folders.extend(threads.into_iter().flat_map(in_folder));
             }
             continue;
         }
         let mut active = Vec::new();
         for (machine, thread) in threads {
-            let apart = (machine, thread, among, title);
+            let apart = (machine, thread, among, Some(title));
             match thread.place {
                 place if place.settled.is_some() => settled.push(apart),
                 place if place.pinned.is_some() => pinned.push(apart),
@@ -2517,25 +2529,20 @@ fn rows<'a>(
         folders.push(Row::Project(group));
         // A thread's number says which is newer only among its own daemon's, so each machine's show together.
         active.sort_unstable_by_key(|(machine, thread)| (*machine, std::cmp::Reverse(thread.id.0)));
-        folders.extend(active.into_iter().map(in_folder));
+        folders.extend(active.into_iter().flat_map(in_folder));
     }
-    let apart = |(machine, thread, among, title): (Machine, &'a ThreadSummary, bool, &'a str)| Row::Thread {
-        machine,
-        thread,
-        among,
-        project: Some(title),
-    };
     pinned.sort_unstable_by_key(|(machine, thread, ..)| {
         (std::cmp::Reverse((thread.place.pinned, thread.id.0)), *machine)
     });
-    let mut rows: Vec<Row> = pinned.into_iter().map(apart).chain(folders).collect();
+    let mut rows: Vec<Row> = pinned.into_iter().flat_map(family_rows).chain(folders).collect();
     if !settled.is_empty() {
         rows.push(Row::Settled { count: settled.len(), open });
         settled.sort_unstable_by_key(|(machine, thread, ..)| {
             (std::cmp::Reverse((thread.place.settled, thread.id.0)), *machine)
         });
+        let here = here.map(|here| family.top(here));
         settled.retain(|(machine, thread, ..)| open || Some(At::new(*machine, thread.id)) == here);
-        rows.extend(settled.into_iter().map(apart));
+        rows.extend(settled.into_iter().flat_map(family_rows));
     }
     rows
 }

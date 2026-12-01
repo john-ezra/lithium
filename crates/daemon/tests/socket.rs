@@ -1075,6 +1075,7 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         titling: false,
         pull_request: None,
         tasks_running: 0,
+        remote_children: Vec::new(),
     }
 }
 

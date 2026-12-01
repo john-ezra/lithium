@@ -11,7 +11,7 @@ use lithium_protocol::machines::{Held, MachinesAnswer, MachinesRequest, PairingC
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
     Attachment, ClientMessage, DaemonMessage, Delivery, ItemKind, LinearAnswer, LinearAsk, ModelList, Project,
-    RuntimeMode, Selection, SendId, TaskStatus, Thread, ThreadId, encode,
+    RemoteChild, RuntimeMode, Selection, SendId, TaskStatus, Thread, ThreadId, encode,
 };
 use lithiumd::{Agents, Antigravity, Bridge, Claude, Codex, REPLY, TestAgent};
 use repository::{folder_beside, git, repository, text};
@@ -743,8 +743,9 @@ async fn switching_a_machine_off_tells_the_task_delegated_there_to_stop_and_refu
 }
 
 /// A task delegated to a paired machine runs there as an ordinary thread of that machine's daemon, on its agent and
-/// in its project, and nothing of it is kept here but the task; once it has replied, its reply ends the task in the
-/// parent's record and wakes the parent, as a child of its own would.
+/// in its project, and nothing of it is kept here but the task, which the parent's summary names, so that a list
+/// shows that thread under the parent; once it has replied, its reply ends the task in the parent's record and wakes
+/// the parent, as a child of its own would.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_the_parent() {
     let (path, far) = (SocketPath::new(), SocketPath::new());
@@ -771,6 +772,8 @@ async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_th
     assert_eq!(first, Some((ItemKind::UserMessage, "Say hello.")));
     let here = Client::join(&path.0).await.list().await;
     assert!(here.iter().all(|listed| listed.id == thread.id), "a thread of the task is kept here");
+    let named = RemoteChild { machine: "Mac mini".to_owned(), thread: child.id };
+    assert_eq!(here[0].remote_children, [named]);
 }
 
 /// A paired machine's address, which the user gave Lithium to reach it, is in nothing an agent reads, since that goes

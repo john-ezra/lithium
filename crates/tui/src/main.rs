@@ -11,6 +11,7 @@ mod conversation;
 mod details;
 mod dialog;
 mod drafts;
+mod family;
 mod find;
 mod fit;
 mod frame;

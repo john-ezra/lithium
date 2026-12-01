@@ -2076,6 +2076,10 @@ impl Record {
             || state.thread.titling != summary.titling
             || state.thread.pull_request_badge() != summary.pull_request
             || state.thread.tasks_running() != summary.tasks_running
+            || !state
+                .thread
+                .remote_children()
+                .eq(summary.remote_children.iter().map(|child| (&*child.machine, child.thread)))
         {
             state.summary = state.thread.summary();
             // Before the thread's clients, any of whom may change another thread the moment they hear of this.
