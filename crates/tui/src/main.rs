@@ -181,12 +181,11 @@ fn update(args: impl Iterator<Item = OsString>) -> ExitCode {
         eprintln!("{}\n\n{}", failure(&error), usage());
         return ExitCode::FAILURE;
     }
-    let done =
-        Update::of_this_program().map_err(|error| format!("cannot find this program: {error}")).and_then(|update| {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
-            let runtime = runtime.map_err(|error| error.to_string())?;
-            runtime.block_on(update.run(&local_socket_path()))
-        });
+    let done = Update::of_this_program().and_then(|update| {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        let runtime = runtime.map_err(|error| error.to_string())?;
+        runtime.block_on(update.run(&local_socket_path()))
+    });
     match done {
         Ok(said) => {
             println!("{said}");
