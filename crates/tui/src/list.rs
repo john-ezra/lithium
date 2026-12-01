@@ -1994,6 +1994,11 @@ impl List {
                 self.rows.add(&View::new(app).height(1).shrink(0.0));
                 continue;
             };
+            // As T3 Code's settled shelf, which takes the room its sidebar's rows leave, so that it rests at the foot
+            // of a list shorter than the room and follows the last row of one that fills it.
+            if let Row::Settled { .. } = row {
+                self.rows.add(&View::new(app).grow(1.0));
+            }
             let view = View::new(app).row().padding_edge(Edge::Right, 1).overflow(Overflow::Hidden);
             self.window.row(&view, row.spot());
             let chosen = self.keyboard && Some(row.spot()) == self.cursor;
