@@ -720,7 +720,8 @@ impl Conversation {
             marked => marked,
         };
         if marked != self.marked {
-            self.mark(app, marked);
+            self.put_mark(app, marked);
+            self.once_laid_out(app, |conversation, _| conversation.mark_in_sight());
         }
     }
 
@@ -781,13 +782,7 @@ impl Conversation {
     /// Keeps the conversation's place `held` once the next frame has laid it out: the item held, as far below the top
     /// of what shows as it was, or where a closed fold now hides it, the fold's line at the top.
     fn hold_place(&self, app: &App, (id, below): (ItemId, f64)) {
-        let (me, asked) = (self.me.clone(), app.frame_number());
-        app.animate(move |cx, _| {
-            if cx.app().frame_number() <= asked {
-                return true;
-            }
-            let Some(conversation) = me.upgrade() else { return false };
-            let Ok(conversation) = conversation.try_borrow() else { return true };
+        self.once_laid_out(app, move |conversation, _| {
             let top = conversation.scroll.content_view().rect().screen_y;
             let row = match conversation.folded.get(&id).filter(|_| conversation.hidden(id)) {
                 Some(under) => conversation.fold_lines.get(under).map(|line| (line.lines.row.rect().screen_y, 0.0)),
@@ -799,6 +794,20 @@ impl Conversation {
             if let Some((at, below)) = row {
                 conversation.scroll.scroll_to(0.0, (at - top - below).max(0.0).floor());
             }
+        });
+    }
+
+    /// Has `then` act on the conversation once the next frame has laid it out as it now stands, which until then
+    /// shows where its widgets were.
+    fn once_laid_out(&self, app: &App, then: impl Fn(&Self, &App) + 'static) {
+        let (me, asked) = (self.me.clone(), app.frame_number());
+        app.animate(move |cx, _| {
+            if cx.app().frame_number() <= asked {
+                return true;
+            }
+            let Some(conversation) = me.upgrade() else { return false };
+            let Ok(conversation) = conversation.try_borrow() else { return true };
+            then(&conversation, cx.app());
             false
         });
     }
@@ -1268,12 +1277,23 @@ impl Conversation {
     /// Puts the mark on the line `mark` says, bringing it into sight, or with `None` takes it away, which ends
     /// choosing.
     fn mark(&mut self, app: &App, mark: Option<Mark>) {
+        self.put_mark(app, mark);
+        self.mark_in_sight();
+    }
+
+    /// Puts the mark on the line `mark` says, or with `None` takes it away, and draws the lines it left and came to.
+    fn put_mark(&mut self, app: &App, mark: Option<Mark>) {
         if let Some(was) = std::mem::replace(&mut self.marked, mark) {
             self.draw_marked(app, was);
         }
-        let Some(mark) = mark else { return };
-        self.draw_marked(app, mark);
-        if let Some(line) = self.line_of(mark) {
+        if let Some(mark) = mark {
+            self.draw_marked(app, mark);
+        }
+    }
+
+    /// Brings the line the mark is on into sight, as the last frame laid it out.
+    fn mark_in_sight(&self) {
+        if let Some(line) = self.marked.and_then(|mark| self.line_of(mark)) {
             self.scroll.scroll_into_view(line);
         }
     }
@@ -1550,17 +1570,7 @@ impl Conversation {
             self.mark_found(was);
         }
         self.mark_found(now);
-        // Laid out as it now stands only by the next frame, which the scroll then follows.
-        let (me, asked) = (self.me.clone(), app.frame_number());
-        app.animate(move |cx, _| {
-            if cx.app().frame_number() <= asked {
-                return true;
-            }
-            let Some(conversation) = me.upgrade() else { return false };
-            let Ok(conversation) = conversation.try_borrow() else { return true };
-            conversation.scroll_to_found(cx.app());
-            false
-        });
+        self.once_laid_out(app, Self::scroll_to_found);
     }
 
     /// Marks the matches find found in the item `id`, the one stepped to more strongly.
