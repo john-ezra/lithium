@@ -1041,6 +1041,9 @@ pub struct ThreadSummary {
     /// As [`Thread::pull_request_badge`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<PullRequestBadge>,
+    /// As [`Thread::tasks_running`] gives it.
+    #[serde(default)]
+    pub tasks_running: u32,
 }
 
 /// Where a thread is kept among its project's, as the user organized it: pinned above the others, settled below them,
@@ -2603,6 +2606,13 @@ impl Thread {
         }
     }
 
+    /// How many of its tasks have yet to end, delegated or its agent's subagents, on any machine, as T3 Code counts a
+    /// thread's pending background tasks.
+    pub fn tasks_running(&self) -> u32 {
+        let running = self.tasks.iter().filter(|task| task.ended.is_none()).count();
+        u32::try_from(running).unwrap_or(u32::MAX)
+    }
+
     /// What a list says of the thread's pull requests, if it shows any.
     pub fn pull_request_badge(&self) -> Option<PullRequestBadge> {
         use PullRequestStanding::{Closed, Draft, Merged, Open};
@@ -2716,6 +2726,7 @@ impl Thread {
             place: self.place,
             titling: self.titling,
             pull_request: self.pull_request_badge(),
+            tasks_running: self.tasks_running(),
         }
     }
 }

@@ -96,6 +96,8 @@ pub struct Conversation {
     folded: HashMap<ItemId, ItemId>,
     /// The fold, by the message it shows under, that hides each task's card it hides while closed.
     folded_cards: HashMap<u32, ItemId>,
+    /// The calls the cards stand for, as [`steps::layout`] last laid them out, which show nothing of their own.
+    delegations: steps::Delegations,
     /// The folds opened, by the message each shows under.
     opened_folds: HashSet<ItemId>,
     /// The card of each task the thread delegated, by the task's number, in the group of those after the same item.
@@ -182,6 +184,7 @@ impl Conversation {
                 under: HashMap::new(),
                 folded: HashMap::new(),
                 folded_cards: HashMap::new(),
+                delegations: HashMap::new(),
                 opened_folds: HashSet::new(),
                 cards: HashMap::new(),
                 groups: Vec::new(),
@@ -401,6 +404,7 @@ impl Conversation {
         self.under.clear();
         self.folded.clear();
         self.folded_cards.clear();
+        self.delegations.clear();
         self.cards.clear();
         self.groups.clear();
         self.drawn = 0;
@@ -500,13 +504,15 @@ impl Conversation {
     }
 
     /// Shows the card of each task the thread delegated after the item `after` that has none yet, or, with `None`, of
-    /// every task that has none yet, at the conversation's end, each in the group of the tasks started after the same
-    /// item, which comes where the first of them did.
+    /// every task that has none yet, at the conversation's end, each in the group of the tasks whose cards show after
+    /// the same item, which comes where the first of them did.
     fn add_cards(&mut self, app: &App, after: Option<ItemId>) {
         let new = |task: &&Task| !self.cards.contains_key(&task.id) && (after.is_none() || task.after == after);
         let tasks: Vec<(u32, Option<ItemId>)> =
             self.thread.tasks.iter().filter(new).map(|task| (task.id, task.after)).collect();
+        let delegations = if tasks.is_empty() { HashMap::new() } else { steps::delegations(&self.thread) };
         for (task, after) in tasks {
+            let after = steps::card_after(&delegations, after);
             let (heading, result) = (Text::new(app, ""), Text::new(app, "").fg(self.theme.muted));
             let inside = View::new(app).column().child(&heading).child(&result);
             let view = View::new(app).column().child(&quote(app, self.theme.muted, &inside));
@@ -797,7 +803,7 @@ impl Conversation {
             return;
         };
         let shows = self.gathered.get(&id).map_or(body.shows(item), |head| *head == id);
-        column.visible(shows && !self.hidden(id));
+        column.visible(shows && !self.hidden(id) && !self.delegations.contains_key(&id));
     }
 
     /// Whether a closed fold hides the item `id`.
@@ -820,10 +826,19 @@ impl Conversation {
     /// or a key changes only a few, so only the folds and runs that changed are drawn again, and only the items whose
     /// place changed.
     fn lay_out(&mut self, app: &App) {
-        let steps::Layout { folds, runs } = steps::layout(&self.thread, &self.opened_folds);
+        let steps::Layout { folds, runs, delegations } = steps::layout(&self.thread, &self.opened_folds);
         let held = self.place_held(&folds);
+        let came_or_went: Vec<ItemId> = (self.delegations.keys())
+            .filter(|id| !delegations.contains_key(id))
+            .chain(delegations.keys().filter(|id| !self.delegations.contains_key(id)))
+            .copied()
+            .collect();
+        self.delegations = delegations;
         let refolded = self.refold(app, folds);
         self.regather(app, runs);
+        for id in came_or_went {
+            self.place(id);
+        }
         for fold in &refolded {
             self.place_fold(app, fold);
         }
@@ -1401,6 +1416,7 @@ impl Conversation {
                 }
             } else if !self.gathered.contains_key(&item.id)
                 && !self.hidden(item.id)
+                && !self.delegations.contains_key(&item.id)
                 && let Some(Shown::Own { body: body @ Body::Step(_), .. }) = self.items.get(&item.id)
                 && body.shows(item)
             {

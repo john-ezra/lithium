@@ -3022,7 +3022,8 @@ async fn a_subagent_of_claudes_runs_as_a_child_whose_reply_ends_its_task() {
 
 /// A subagent a subagent starts is another of the thread's, taking the model of the one that started it when it
 /// asks for none, and its call shows in no conversation; and a subagent whose replies report the model they ran on
-/// runs on that one from then, its child too, here by its id alone, as no list of Claude's models is held.
+/// takes that model from then, in its task and in the thread it runs as, here by the model's id alone, as no list of
+/// Claude's models is held.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagents_own_subagent_is_the_threads_and_takes_its_model() {
     let path = SocketPath::new();

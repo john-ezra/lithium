@@ -355,6 +355,9 @@ const STATE_COLUMNS: usize = 9;
 /// The columns a thread's state takes in a narrow list, its mark and a gap.
 const MARK_COLUMNS: usize = 2;
 
+/// What leads the count of a thread's tasks that run, in a narrow list, where T3 Code's row shows a robot.
+const RUNNING_MARK: &str = "↳";
+
 /// The fewest columns inside a list in which a thread's row says where it stands in a word. In a narrower list a mark
 /// says it, so that the title keeps the room, and what the list asks for is typed in a row of its own under the
 /// question.
@@ -2034,7 +2037,6 @@ impl List {
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
                 Row::Thread { machine, thread, among, project } => {
-                    let at = At::new(*machine, thread.id);
                     let stands = self.row_stands(*machine, thread);
                     let (word, color) = stands.word(theme);
                     let (state, state_columns) = match narrow {
@@ -2051,6 +2053,19 @@ impl List {
                     let apart = apart.map(|name| cut_end(app, name, room.saturating_sub(TITLE_LEAST + 2)));
                     let apart = apart.filter(|name| !name.is_empty());
                     room -= apart.as_ref().map_or(0, |name| 2 + columns(app, name));
+                    // As T3 Code's row counts the subagents that run, in a badge it keeps room for, the title giving
+                    // way to it: in words where the row says where its thread stands in a word, and else by a mark.
+                    let running = match (thread.tasks_running, narrow) {
+                        (0, _) => String::new(),
+                        (count, true) => format!("{RUNNING_MARK}{count}"),
+                        (1, false) => "1 subagent running".to_owned(),
+                        (count, false) => format!("{count} subagents running"),
+                    };
+                    let running_wants = 2 + columns(app, &running);
+                    let shows_running = !running.is_empty() && room >= TITLE_LEAST + running_wants;
+                    if shows_running {
+                        room -= running_wants;
+                    }
                     // Each shows whole beside the least of the title, which in a narrow list is all of it, or not at
                     // all, and the agent only where the branch does, which it gives way to.
                     let least = if narrow { columns(app, &title).max(TITLE_LEAST) } else { TITLE_LEAST };
@@ -2064,13 +2079,6 @@ impl List {
                     };
                     // Outside its folder a row names its project, as T3 Code's row does, first after the title.
                     let project = project.map(|title| one_line(app, title)).filter(|title| shows(title));
-                    // As T3 Code's row counts its subagents that run.
-                    let running = match self.running_children(at) {
-                        0 => String::new(),
-                        1 => "1 subagent running".to_owned(),
-                        count => format!("{count} subagents running"),
-                    };
-                    let shows_running = !running.is_empty() && shows(&running);
                     let kept = match thread.place.archived {
                         Some(at) => match (self.now)().saturating_sub(at / 1000) {
                             // As T3 Code says it of a time less than a minute ago.

@@ -1060,6 +1060,7 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
         place: Default::default(),
         titling: false,
         pull_request: None,
+        tasks_running: 0,
     }
 }
 
