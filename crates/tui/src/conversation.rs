@@ -1307,10 +1307,26 @@ impl Conversation {
         }
     }
 
+    /// Opens what `mark` is on, or closes it, as [`Conversation::toggle`] does, and keeps its line where it shows, as
+    /// T3 Code holds the row toggled: a conversation at its end would otherwise follow what opened to its new end,
+    /// and take the line opened out of sight.
+    fn open_or_close(&mut self, app: &App, mark: Mark) -> Key {
+        let below = self.line_of(mark).map(|line| line.rect().screen_y - self.scroll.rect().screen_y);
+        let key = self.toggle(app, mark);
+        if let Some(below) = below {
+            self.once_laid_out(app, move |conversation, _| {
+                let Some(line) = conversation.line_of(mark) else { return };
+                let top = conversation.scroll.content_view().rect().screen_y;
+                conversation.scroll.scroll_to(0.0, (line.rect().screen_y - top - below).max(0.0).floor());
+            });
+        }
+        key
+    }
+
     /// Opens what `mark` is on, or closes it: a fold to its turn's work, a run to its steps, thinking to all it says,
     /// and a call to all of it, asking the daemon for the whole of each text it keeps of what the call was given and of
     /// what came of it, and that has not been read.
-    fn open_or_close(&mut self, app: &App, mark: Mark) -> Key {
+    fn toggle(&mut self, app: &App, mark: Mark) -> Key {
         let call = match mark {
             Mark::Fold(under) => {
                 self.open_fold(app, under, !self.opened_folds.contains(&under));
