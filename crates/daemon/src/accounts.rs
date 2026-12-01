@@ -43,7 +43,7 @@ const HIDDEN_FROM: usize = 8;
 pub struct Provider {
     /// The provider's name for the user, which its first account is called by until the user renames it.
     pub name: String,
-    /// Whether its program tells of the user's usage limits during turns.
+    /// Whether its program tells of the user's usage limits, during turns or as asked after them.
     pub hears_limits: bool,
     /// Whether its program takes launch arguments from the user, as T3 Code's settings of it do.
     pub takes_arguments: bool,

@@ -1,9 +1,9 @@
 //! The user's account with an agent's provider, as far as the daemon hears of it: its usage limits, which the
-//! provider's own program tells of during the turns the user starts. They are the account's and not a thread's, so the
-//! daemon holds one copy for each agent, which every thread of that agent shows. It holds them in memory alone, and
-//! asks the provider for none: after the daemon restarts they are not yet known until a turn hears of them again. It
-//! knows how the account's program is started, so that none of the account's values reaches a thread through what that
-//! program says of why it failed.
+//! provider's own program tells of during the turns the user starts, or, where the agent asks it, as one ends. They
+//! are the account's and not a thread's, so the daemon holds one copy for each agent, which every thread of that agent
+//! shows. It holds them in memory alone, and asks for none at any other time: after the daemon restarts they are not
+//! yet known until a turn hears of them again. It knows how the account's program is started, so that none of the
+//! account's values reaches a thread through what that program says of why it failed.
 
 use crate::accounts::Launching;
 use crate::thread::{ListChange, Listing, Record};
@@ -39,8 +39,8 @@ impl Drop for Following {
 }
 
 impl Account {
-    /// The account of an agent whose provider tells of its limits during turns if `told`, which are not yet known,
-    /// or else of one with no source for them.
+    /// The account of an agent whose provider tells of its limits if `told`, which are not yet known, or else of one
+    /// with no source for them.
     pub(crate) fn new(told: bool) -> Self {
         let limits = if told { Limits::NotYetKnown } else { Limits::NoSource };
         let launching = Launching::default();

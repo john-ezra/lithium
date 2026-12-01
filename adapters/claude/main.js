@@ -4,8 +4,9 @@
 // daemon's answer to a permission request; a call of the query's, {"type":"supported_models","id":...,"fields":...},
 // {"type":"supported_commands","id":...,"fields":...}, {"type":"skills","id":...,"fields":...}, which reloads the
 // skills and lists them, {"type":"set_model","id":...,"model":...,"fields":...},
-// {"type":"apply_flag_settings","id":...,"settings":...,"fields":...}, or
-// {"type":"stop_task","id":...,"task_id":...,"fields":...}, which the adapter answers with
+// {"type":"apply_flag_settings","id":...,"settings":...,"fields":...},
+// {"type":"stop_task","id":...,"task_id":...,"fields":...}, or {"type":"usage","id":...,"fields":...}, which asks for
+// the plan's usage limits without the SDK's scan of local transcripts, which the adapter answers with
 // {"type":"call_result","id":...,"result":...}, holding only the fields named of what the SDK answered, or with
 // {"type":"call_error","id":...}, which says nothing of why, since what the SDK's error says is free-form and may name
 // the account; or else a user message for its prompt. Every message the SDK yields goes to stdout whole, one line
@@ -95,11 +96,19 @@ function canUseTool(toolName, input, { signal, ...options }) {
   return new Promise((resolve) => asking.set(id, resolve));
 }
 
-/** `value` with only `fields` of each object it is, or holds as a list, and nothing that is not asked for. */
+/**
+ * `value` with only `fields` of each object it is, or holds as a list, and nothing that is not asked for. A field is
+ * a name, kept whole, or an object whose every name is kept with only the fields it maps to, the same way.
+ */
 function only(value, fields) {
   if (Array.isArray(value)) return value.map((each) => only(each, fields));
   if (value === null || typeof value !== "object") return null;
-  return Object.fromEntries(fields.filter((field) => Object.hasOwn(value, field)).map((field) => [field, value[field]]));
+  const named = fields.flatMap((field) => (typeof field === "string" ? [[field, null]] : Object.entries(field)));
+  return Object.fromEntries(
+    named
+      .filter(([name]) => Object.hasOwn(value, name))
+      .map(([name, inner]) => [name, inner === null ? value[name] : only(value[name], inner)]),
+  );
 }
 
 /** Answers the daemon's call `id` with what `calling` comes to, with only `fields` of it, or else that it failed. */
@@ -137,6 +146,11 @@ async function dispatch(conversation) {
       answer(message.id, message.fields, () => conversation.applyFlagSettings(message.settings));
     } else if (message.type === "stop_task") {
       answer(message.id, message.fields, () => conversation.stopTask(message.task_id));
+    } else if (message.type === "usage") {
+      // Without skipBehaviors, Claude Code reads every transcript of the last seven days to fill a part not asked for.
+      answer(message.id, message.fields, () =>
+        conversation.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }),
+      );
     } else {
       waiting.push(message);
       wake();

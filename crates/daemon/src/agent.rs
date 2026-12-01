@@ -48,8 +48,9 @@ pub trait Agent: Send + 'static {
         Box::pin(std::future::pending())
     }
 
-    /// Whether the agent's provider tells of the user's usage limits on its account during turns, which the agent
-    /// passes on with [`Turn::limits`]. By default it does not, and its threads say there is no source for them.
+    /// Whether the agent's provider tells of the user's usage limits on its account, during turns, which the agent
+    /// passes on with [`Turn::limits`], or as asked after one, to the [`Turn::account`]. By default it does not, and its
+    /// threads say there is no source for them.
     fn hears_limits(&self) -> bool {
         false
     }
@@ -544,6 +545,12 @@ impl Turn {
     /// them. The daemon keeps them only while it runs.
     pub fn limits(&mut self, limits: Vec<Limit>) {
         self.account.hear(limits);
+    }
+
+    /// The account the agent runs under, for an agent that asks its program for the limits on it after the turn, whose
+    /// answer may come once the turn has ended.
+    pub(crate) fn account(&self) -> &Account {
+        &self.account
     }
 
     /// The agent's program says how full its model's context window is now, which every client of the thread is told
