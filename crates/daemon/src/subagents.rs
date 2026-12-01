@@ -363,10 +363,9 @@ impl Agent for Relay {
                         let _ = latest.send(turn.subagents().record.latest_item());
                         continue;
                     }
-                    None => {
-                        self.relayed = None;
-                        return Err(TurnFailed(GONE.to_owned()));
-                    }
+                    // Its feed closes with nothing said only as the daemon stops serving: the turn is left running,
+                    // so that the daemon, starting again, says it cut the subagent short.
+                    None => return std::future::pending().await,
                 };
                 match step {
                     Step::Start { item, kind, text } => drop(items.insert(item, turn.start_item(kind, &text))),
@@ -523,9 +522,12 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
                     subagent.stopped();
                 }
             }
-            // Its relay's turn, if one runs, fails as the relay closes.
+            // A relay showing it is told, since its feed closing says only that the daemon stops.
             Said::Gone { key } => {
                 if let Some(mut subagent) = running.remove(&key) {
+                    if subagent.showing {
+                        let _ = subagent.relaying.send(Relayed::End(TaskStatus::Failed, GONE.to_owned()));
+                    }
                     let failed = delegation::inline(GONE_RESULT.to_owned());
                     subagent.parent.end_task(subagent.task, TaskStatus::Failed, failed);
                     subagent.stopped();
