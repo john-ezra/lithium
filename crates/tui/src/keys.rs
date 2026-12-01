@@ -393,6 +393,12 @@ impl Hint {
         self.yields = true;
         self
     }
+
+    /// The key it names, for a click on it to press, where it names one key and not several or any.
+    pub fn pressed(&self) -> Option<KeyEvent> {
+        let named = shortcut(&self.key)?;
+        Some(KeyEvent::new(named.code(), named.modifiers()))
+    }
 }
 
 impl std::fmt::Display for Hint {

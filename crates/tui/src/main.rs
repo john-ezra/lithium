@@ -6,6 +6,7 @@ mod browse;
 mod catch_up;
 mod changes;
 mod chooser;
+mod click;
 mod conversation;
 mod details;
 mod drafts;
@@ -40,6 +41,7 @@ mod terminal;
 mod testing;
 mod theme;
 mod thread_command;
+mod update;
 mod worktree;
 mod writer;
 
@@ -59,6 +61,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
+use update::Update;
 
 const SYNOPSIS: &str = "\
 usage: lithium [--on <machine>] [--agent <name>] [<folder>]
@@ -77,8 +80,9 @@ absolute path.";
 
 /// Every way `lithium` is run, then what each does.
 fn usage() -> String {
-    let (machines, threads) = (machines::SYNOPSIS, thread_command::SYNOPSIS);
-    format!("{SYNOPSIS}\n{machines}\n{threads}\n\n{ABOUT}\n\n{}\n\n{}", machines::ABOUT, thread_command::ABOUT)
+    let (machines, threads, update) = (machines::SYNOPSIS, thread_command::SYNOPSIS, update::SYNOPSIS);
+    let abouts = [ABOUT, machines::ABOUT, thread_command::ABOUT, update::ABOUT];
+    format!("{SYNOPSIS}\n{machines}\n{threads}\n{update}\n\n{}", abouts.join("\n\n"))
 }
 
 fn main() -> ExitCode {
@@ -94,6 +98,9 @@ fn main() -> ExitCode {
     }
     if args.next_if(|first| first == "thread").is_some() {
         return thread(args);
+    }
+    if args.next_if(|first| first == "update").is_some() {
+        return update(args);
     }
     let (on, request) = match Request::from_args(args) {
         Ok(Some(request)) => request,
@@ -166,6 +173,29 @@ fn thread(args: impl Iterator<Item = OsString>) -> ExitCode {
         Some((code, why)) => {
             eprintln!("{}", failure(&why));
             ExitCode::from(code)
+        }
+    }
+}
+
+/// Carries out `lithium update` as the arguments after it say.
+fn update(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let yes = match update::command(args) {
+        Ok(yes) => yes,
+        Err(error) => {
+            eprintln!("{}\n\n{}", failure(&error), usage());
+            return ExitCode::FAILURE;
+        }
+    };
+    let done = Update::of_this_program(yes).and_then(|update| {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        let runtime = runtime.map_err(|error| error.to_string())?;
+        runtime.block_on(update.run(&local_socket_path()))
+    });
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", failure(&error));
+            ExitCode::FAILURE
         }
     }
 }

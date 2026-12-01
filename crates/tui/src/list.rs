@@ -19,12 +19,13 @@
 
 use crate::browse::{Browser, NEEDS_PROJECT, Step};
 use crate::chooser::{Drawn, draw_choices};
+use crate::click::{Click, Clicks};
 use crate::conversation::ARM_AFTER;
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::group::{self, Group, Key};
 use crate::keys::{Command, Hint, Keys, Place, Pressed, entry_of};
-use crate::keys_line::{self, KeysLine};
+use crate::keys_line::{self, KeysLine, Shown};
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
 use lithium_protocol::{
@@ -152,8 +153,12 @@ pub struct List {
     requests: u64,
     notice: Text,
     keys: Text,
+    /// What holds the keys, and sets them in from the list's left edge.
+    keys_margin: View,
     /// What the keys line names, which the keys view lists whole.
     pub named: KeysLine,
+    /// Where the list says what a click on each of its rows does.
+    clicks: Clicks,
     projects: HashMap<ProjectAt, Project>,
     threads: HashMap<ThreadAt, ThreadSummary>,
     /// The scratch folder of each machine whose daemon offers threads without a project, whose project is the one
@@ -183,8 +188,12 @@ pub struct List {
     now: Box<dyn Fn() -> u64>,
     /// The first of the list's lines shown, its rows and, in the column, the blank lines between its projects.
     top: usize,
-    /// How many of its rows the list last drew, which a page up or down moves by.
-    drawn: usize,
+    /// Whether the wheel has moved the rows since the row kept in view, `kept`, last became another: until it does,
+    /// the rows stay where the wheel left them, though that row is then out of view.
+    wheeled: bool,
+    kept: Option<Spot>,
+    /// The rows the list last drew, in order, which a page up or down moves by as many as, and a click chooses among.
+    drawn: Vec<Spot>,
     home: Option<String>,
     machines: Machines,
     /// The word for the link to each machine's daemon that is down, while it is.
@@ -560,6 +569,7 @@ impl List {
         home: Option<String>,
         machines: Machines,
         bindings: Rc<RefCell<Keys>>,
+        clicks: &Clicks,
         now: impl Fn() -> u64 + 'static,
     ) -> Self {
         let theme = app.theme();
@@ -578,8 +588,11 @@ impl List {
         let choices = View::new(app).column().shrink(0.0).visible(false);
         let folders = View::new(app).column().shrink(0.0).visible(false);
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let keys_margin = View::new(app).shrink(0.0).child(&keys);
+        let named = KeysLine::new(&bindings);
+        named.clicked_in(clicks, &keys, Shown::Text);
         let foot = View::new(app).column().shrink(0.0).child(&notice).child(&choices).child(&typing).child(&folders);
-        let foot = foot.child(&keys);
+        let foot = foot.child(&keys_margin);
         // As wide as its room, which the screen gives it.
         let view = View::new(app).column().shrink(0.0).child(&bar).child(&rows).child(&foot);
         view.visible(false);
@@ -606,6 +619,8 @@ impl List {
             requests: 0,
             notice,
             keys,
+            keys_margin,
+            clicks: clicks.clone(),
             projects: HashMap::new(),
             threads: HashMap::new(),
             scratch: HashMap::new(),
@@ -619,12 +634,14 @@ impl List {
             covered: false,
             now: Box::new(now),
             top: 0,
-            drawn: 0,
+            wheeled: false,
+            kept: None,
+            drawn: Vec::new(),
             home,
             machines,
             down: HashMap::new(),
             notifying: entry_of(Command::Notify).hint,
-            named: KeysLine::new(&bindings),
+            named,
             bindings,
             theme,
         };
@@ -647,7 +664,7 @@ impl List {
         self.choices.padding_edge(Edge::Left, left - 1);
         self.folders.padding_edge(Edge::Left, left - 1);
         // Each line of the keys begins with a column of its own.
-        self.keys.padding_edge(Edge::Left, left - 1);
+        self.keys_margin.padding_edge(Edge::Left, left - 1);
     }
 
     /// The columns before what the list's head and its foot say: in the column those before what its rows say, so
@@ -975,6 +992,7 @@ impl List {
     pub fn show(&mut self, behind: bool, here: &Here) {
         self.behind = behind;
         self.keyboard = true;
+        self.wheeled = false;
         self.take_here(here);
         self.choose_for(here.thread);
     }
@@ -991,6 +1009,7 @@ impl List {
     /// the archived threads, if it shows them, for the others.
     pub fn hide(&mut self) {
         self.keyboard = false;
+        self.wheeled = false;
         self.archive = false;
         self.confirming = None;
         self.asking = None;
@@ -1237,7 +1256,7 @@ impl List {
             return self.answered(app, key, asking, here);
         }
         self.said = None;
-        let page = isize::try_from(self.drawn).unwrap_or(1).max(1);
+        let page = isize::try_from(self.drawn.len()).unwrap_or(1).max(1);
         let moved = match () {
             () if key.matches("up") => Some(-1),
             () if key.matches("down") => Some(1),
@@ -1273,6 +1292,20 @@ impl List {
             Pressed::Runs(command) => self.run(app, command, here),
             Pressed::Idle | Pressed::Unbound => None,
         }
+    }
+
+    /// Puts the mark on the `row`th of the rows drawn, counted from the first, as a click on it does before it does
+    /// what enter does there, and says whether it did: not while the list asks something, which enter would answer.
+    pub fn point(&mut self, row: usize) -> bool {
+        let pointed = self.drawn.get(row).copied().filter(|_| !self.asks_the_user());
+        self.cursor = pointed.or(self.cursor);
+        pointed.is_some()
+    }
+
+    /// Moves the rows `by` lines, down for more, as the wheel does, and leaves the mark where it is.
+    pub fn scroll(&mut self, by: isize) {
+        self.top = self.top.saturating_add_signed(by);
+        self.wheeled = true;
     }
 
     /// The row chosen, which is none where no row fits, since none is drawn.
@@ -1662,11 +1695,11 @@ impl List {
     /// then say so.
     fn arm(&self, app: &App, showing: &Showing, named: &'static [Hint]) {
         let (armed, keys): (Weak<Cell<bool>>, Text) = (Rc::downgrade(&showing.armed), self.keys.clone());
-        let (room, column) = (self.room.clone(), self.column);
+        let (room, column, line) = (self.room.clone(), self.column, self.named.clone());
         app.set_timeout(ARM_AFTER, move |cx| {
             if let Some(armed) = armed.upgrade() {
                 armed.set(true);
-                keys.set_text(keys_lines(cx.app(), named, room.width(), column, usize::MAX).join("\n"));
+                keys.set_text(name_keys(cx.app(), &line, named, room.width(), column).join("\n"));
             }
         });
     }
@@ -1922,7 +1955,7 @@ impl List {
         self.draw_machines(app);
         let room = self.fits(app, keys);
         self.rows.clear();
-        self.drawn = 0;
+        self.drawn.clear();
         let open = self.row_shown(self.here);
         let rows =
             rows(&self.projects, &self.threads, &self.scratch, self.archive, self.settled_open, open, self.drafting);
@@ -1953,8 +1986,10 @@ impl List {
             lines.push(Some(row));
         }
         let kept = if self.keyboard { self.cursor } else { open };
+        self.wheeled &= kept == self.kept;
+        self.kept = kept;
         let at = lines.iter().position(|line| line.is_some_and(|row| Some(row.spot()) == kept) && kept.is_some());
-        if let Some(at) = at {
+        if let Some(at) = at.filter(|_| !self.wheeled) {
             // A project directly above the thread kept in view comes into view with it.
             let from = match (at.checked_sub(1).and_then(|above| lines[above]), lines[at]) {
                 (Some(Row::Project(..)), Some(Row::Thread { .. })) => at - 1,
@@ -1970,8 +2005,9 @@ impl List {
                 self.rows.add(&View::new(app).height(1).shrink(0.0));
                 continue;
             };
-            self.drawn += 1;
             let view = View::new(app).row().padding_edge(Edge::Right, 1).overflow(Overflow::Hidden);
+            self.clicks.on(&view, Click::Row(self.drawn.len()));
+            self.drawn.push(row.spot());
             let chosen = self.keyboard && Some(row.spot()) == self.cursor;
             let is_open = Some(row.spot()) == open;
             if chosen {
@@ -2224,7 +2260,6 @@ impl List {
         self.notice.set_text(lines.join("\n"));
         let confirming = self.confirming.as_mut().expect("a confirmation is asked");
         let named = confirming.keys();
-        self.named.take(named.to_vec());
         if matches!(confirming.offer, Offer::Asking) {
             confirming.showing = None;
         } else if confirming.showing.as_ref().map(|showing| &showing.lines) != Some(&lines) {
@@ -2234,9 +2269,15 @@ impl List {
         }
         let armed = self.confirming.as_ref().and_then(|confirming| confirming.showing.as_ref());
         let armed = armed.is_some_and(|showing| showing.armed.get());
-        let keys = self.keys_lines(app, named, usize::MAX);
-        // Until the key acts its rows are kept, so that nothing moves as it comes.
-        self.keys.visible(true).set_text(if armed { keys.join("\n") } else { vec![" "; keys.len()].join("\n") });
+        // Until the key acts its rows are kept, so that nothing moves as it comes, and name no key to click.
+        let keys = match armed {
+            true => name_keys(app, &self.named, named, self.room.width(), self.column),
+            false => {
+                self.named.take(named.to_vec());
+                vec![" ".to_owned(); self.keys_lines(app, named, usize::MAX).len()]
+            }
+        };
+        self.keys.visible(true).set_text(keys.join("\n"));
         keys.len()
     }
 }
@@ -2327,6 +2368,14 @@ fn keys_lines(app: &App, keys: &[Hint], width: u16, column: bool, rows: usize) -
     }
 }
 
+/// Every line of [`keys_lines`], given by `line`, the list's keys line, which then has a click on a key press it.
+fn name_keys(app: &App, line: &KeysLine, keys: &[Hint], width: u16, column: bool) -> Vec<String> {
+    match column {
+        true => line.asked_in_lines(app, keys, usize::from(width.saturating_sub(GUTTER - 1))),
+        false => vec![line.asked(app, keys.to_vec(), usize::from(width))],
+    }
+}
+
 /// `projects` in the order the list shows them, as T3 Code orders its projects: the one last at work first, one that
 /// has never been by when it was added, and by title where that leaves two even.
 pub fn projects_in_order<'a>(projects: impl IntoIterator<Item = &'a Project>) -> Vec<&'a Project> {
@@ -2367,7 +2416,7 @@ fn capitalized(word: &str) -> String {
 }
 
 /// Whether a thread that stands so runs, a turn or a message waiting for one.
-fn runs(state: ThreadState) -> bool {
+pub(crate) fn runs(state: ThreadState) -> bool {
     matches!(state, ThreadState::Working | ThreadState::Asking)
 }
 
