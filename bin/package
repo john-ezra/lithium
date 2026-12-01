@@ -9,6 +9,11 @@
 #
 # The build names each part's folder relative to the folder its program is in, so nothing needs to be set to run it;
 # node, claude, and every other program Lithium runs are still taken from PATH. Nothing is published.
+#
+# On macOS it signs the library and the two programs, the programs as lithiumd and lithium with the entitlements in
+# bin/package.entitlements: with the hardened runtime under LITHIUM_MAC_SIGN_IDENTITY, or ad hoc where that is unset.
+# Under a Developer ID, with LITHIUM_MAC_NOTARY_PROFILE naming a notarytool keychain profile, it has Apple notarize
+# them, and makes no archive unless Apple accepts them.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -54,6 +59,47 @@ cp "$adapter/main.js" "$adapter/package.json" "$adapter/package-lock.json" "$ada
 (cd "$work/adapter" && npm ci --no-audit --no-fund --no-update-notifier)
 cp "$work/adapter/main.js" "$work/adapter/package.json" "$root/lib/claude/"
 mv "$work/adapter/node_modules" "$root/lib/claude/"
+
+# macOS keeps a permission, such as reaching ~/Documents, against a program's signing identity. The linker's ad hoc
+# signature names each program by a hash of its build, so every upgrade would be a stranger to it.
+if [ "$platform" = macos-arm64 ]; then
+    dylib="$root/lib/opentui/$library"
+    if [ -n "${LITHIUM_MAC_SIGN_IDENTITY:-}" ]; then
+        set -- --sign "$LITHIUM_MAC_SIGN_IDENTITY" --options runtime --timestamp
+    else
+        echo "package: LITHIUM_MAC_SIGN_IDENTITY is not set, so the programs are signed ad hoc" >&2
+        set -- --sign -
+    fi
+    codesign --force "$@" "$dylib"
+    for program in lithiumd lithium; do
+        codesign --force "$@" --identifier "$program" --entitlements bin/package.entitlements "$root/bin/$program"
+    done
+
+    profile=${LITHIUM_MAC_NOTARY_PROFILE:-}
+    if ! codesign -dvv "$root/bin/lithiumd" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+        if [ -n "$profile" ]; then
+            echo "package: the identity is not a Developer ID, so nothing is notarized" >&2
+        fi
+    elif [ -z "$profile" ]; then
+        echo "package: signed with a Developer ID but not notarized, as LITHIUM_MAC_NOTARY_PROFILE is not set" >&2
+    else
+        # Bare programs cannot be stapled, so macOS fetches their ticket from Apple when it first checks them.
+        mkdir "$work/notarize"
+        cp "$root/bin/lithiumd" "$root/bin/lithium" "$dylib" "$work/notarize/"
+        ditto -c -k "$work/notarize" "$work/notarize.zip"
+        result=$(xcrun notarytool submit "$work/notarize.zip" --keychain-profile "$profile" --wait \
+            --output-format json) || true
+        status=$(printf '%s' "$result" | plutil -extract status raw -o - - 2>/dev/null) || status=
+        if [ "$status" != Accepted ]; then
+            echo "package: notarization ended ${status:-without a status}, so no archive is made: $result" >&2
+            if id=$(printf '%s' "$result" | plutil -extract id raw -o - - 2>/dev/null); then
+                xcrun notarytool log "$id" --keychain-profile "$profile" >&2
+            fi
+            exit 1
+        fi
+        echo "package: notarized, submission $(printf '%s' "$result" | plutil -extract id raw -o - -)" >&2
+    fi
+fi
 
 # Owners by number, as this machine's user means nothing where the archive is unpacked. BSD tar, which macOS has,
 # would otherwise also add a ._ entry for each file with extended attributes.
