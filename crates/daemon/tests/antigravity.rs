@@ -9,7 +9,7 @@ use agent_client_protocol_schema::v1::InitializeRequest;
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::{
     Answer, Attachment, ClientMessage, CommandList, DaemonMessage, ItemId, ItemKind, ItemState, Limits, Model,
-    OptionValue, Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Thread,
+    OptionValue, Options, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, TaskStatus, Thread,
 };
 use lithiumd::{Adapter, Agents, Antigravity, Bridge};
 use serde_json::{Value, json};
@@ -446,6 +446,33 @@ async fn a_recorded_schedule_runs_within_the_turn_that_asked_for_it() {
         ]
     );
     assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
+}
+
+/// Antigravity's subagents are no calls in its conversation: each runs as a child of the thread holding what it was
+/// asked, and, since Antigravity tells nothing more of one, ends as the turn that started it ends, as T3 Code ends
+/// them, so that none still shows as running once that turn has ended well.
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravitys_subagents_run_as_children_that_end_with_the_turn_that_started_them() {
+    let process = recorded("subagents_in_parallel.jsonl").remove(0);
+    let prompts = prompts(&process);
+    let (antigravity, _) = scripted(vec![process]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+
+    let (mut client, mut thread) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+    client.exchange(&mut thread, &prompts[0]).await;
+    let ended = |thread: &Thread| thread.tasks.len() == 2 && thread.tasks.iter().all(|task| task.ended.is_some());
+    client.follow_until(&mut thread, ended).await;
+
+    assert!(conversation(&thread).iter().all(|(kind, ..)| *kind != ToolCall), "{thread:#?}");
+    for (task, file) in thread.tasks.iter().zip(["a.txt", "b.txt"]) {
+        assert_eq!(task.ended.as_ref().map(|ended| ended.status), Some(TaskStatus::Completed), "{task:#?}");
+        let mut client = Client::join(&path.0).await;
+        let mut child = client.open(task.child).await;
+        client.settle(&mut child).await;
+        let asked = format!("Read the file {}/{file} and report back its single word.", temp_folder());
+        assert_eq!(conversation(&child), [(UserMessage, asked.as_str(), false)]);
+    }
 }
 
 // Scripted processes, for what no recording shows. Their session is "s".
