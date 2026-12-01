@@ -38,6 +38,8 @@ pub enum Command {
     Kept,
     Changes,
     Terminal,
+    /// Closes the thread's terminal, ending its shell and what it runs, as T3 Code's `terminal.close` does.
+    TerminalClose,
     Rewind,
     Settings,
     Image,
@@ -177,6 +179,7 @@ pub const COMMANDS: &[Entry] = &[
     yielding(entry(Command::Settings, "modelPicker.toggle", &["ctrl+p"], Place::Page, "settings", "Choose model and mode", &["model", "mode", "settings"])),
     entry(Command::Worktree, "composer.workspace", &["ctrl+g"], Place::Page, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]),
     yielding(entry(Command::Terminal, "terminal.toggle", &["ctrl+]"], Place::Page, "terminal", "Toggle terminal", &["terminal", "shell"])),
+    unlisted(entry(Command::TerminalClose, "terminal.close", &["ctrl+alt+w"], Place::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),
     entry(Command::Calls, "thread.calls", &["ctrl+x"], Place::Page, "calls", "Choose tool calls", &["calls", "tools"]),
     entry(Command::Git, "git.actions", &["ctrl+g"], Place::Page, "git", "Git actions", &["git", "commit", "push", "pull request"]),
     yielding(entry(Command::Issues, "issues.open", &["ctrl+l"], Place::Page, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"])),

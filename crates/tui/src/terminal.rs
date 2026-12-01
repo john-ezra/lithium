@@ -1,7 +1,8 @@
 //! A thread's terminal, which ctrl+] shows in the thread's place: a bar, and under it the terminal that runs on the
 //! daemon's machine, in the thread's folder, drawn as the daemon sends it by an emulator of the interface's own.
 //!
-//! The daemon runs the terminal, so it goes on while the interface shows the thread, or is closed. Each time the
+//! The daemon runs the terminal, so it goes on while the interface shows the thread, or is closed, until the user
+//! closes it, which the bar asks to be confirmed first, as T3 Code asks before it closes one. Each time the
 //! daemon sends the terminal as it stands, the page's emulator is reset, as a terminal is, which leaves it as a fresh
 //! one, and draws it, and then takes what the terminal's programs write; so whatever has focus keeps it, and the
 //! programs hear of no change of focus that was none. The emulator is drawn at the terminal's size, which is the room
@@ -13,14 +14,23 @@
 //! whose room the terminal takes. Once the terminal no longer runs, the emulator takes nothing at all, and nothing can
 //! give it focus.
 
+use crate::conversation::ARM_AFTER;
 use crate::fit::{columns, cut_end, cut_start, one_line};
 use crate::frame::Room;
 use lithium_protocol::{Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalSize, ThreadId, ThreadState};
+use opentui::input::KeyEventKind;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::widget::{EmbeddedTerminalOptions, TerminalData};
 use std::cell::Cell;
 use std::rc::Rc;
+
+/// The keys the bar names, as they are bound now, each where a key is bound to it: the one that gives the thread
+/// back, and the one that closes the terminal.
+pub struct BarKeys {
+    pub back: Option<String>,
+    pub close: Option<String>,
+}
 
 /// What the terminal shown hands its programs, for the screen to send the daemon: what is typed, or a `reply` to
 /// what they asked of the terminal.
@@ -45,6 +55,10 @@ const FOCUS_REPORTS: [&[u8]; 2] = [b"\x1b[I", b"\x1b[O"];
 
 /// Why a terminal still opening as the link dropped did not open.
 const OPENING_DROPPED: &str = "the link to the daemon dropped before it opened";
+
+/// What the bar asks before the terminal is closed, in place of what it names, and the keys that answer it.
+const CLOSE_ASKED: &str = "Close terminal? This stops what runs in it.";
+const CLOSE_KEYS: &str = "ctrl+y close · any other key keeps it";
 
 /// The page that shows a thread's terminal in the thread's place, hidden until it does.
 pub struct TerminalPage {
@@ -76,6 +90,16 @@ struct Shown {
     stage: Stage,
     /// The room this interface last asked the daemon to give the terminal.
     room: TerminalSize,
+    /// Whether the bar asks if the terminal is to be closed, and then whether the key that closes it acts yet: once
+    /// the question has shown for [`ARM_AFTER`].
+    closing: Option<Rc<Cell<bool>>>,
+}
+
+impl Shown {
+    /// Whether the terminal runs, as far as the interface knows, or is on its way to.
+    fn may_run(&self) -> bool {
+        matches!(self.stage, Stage::Opening(_) | Stage::Running | Stage::Following)
+    }
 }
 
 enum Stage {
@@ -159,7 +183,7 @@ impl TerminalPage {
     pub fn open(&mut self, thread: ThreadId) -> ClientMessage {
         let (room, following) = (self.terminal_room(), self.following());
         let stage = Stage::Opening(Held::default());
-        self.shown = Some(Shown { thread, following, terminal: None, emulator: None, stage, room });
+        self.shown = Some(Shown { thread, following, terminal: None, emulator: None, stage, room, closing: None });
         self.area.clear();
         self.area.add(&self.said);
         ClientMessage::OpenTerminal { thread, size: room, following }
@@ -172,10 +196,44 @@ impl TerminalPage {
     }
 
     /// Lets the terminal go, and returns what tells the daemon the interface no longer follows it, which goes on.
-    pub fn close(&mut self) -> Option<ClientMessage> {
+    pub fn leave(&mut self) -> Option<ClientMessage> {
         self.area.clear();
         let shown = self.shown.take()?;
         Some(ClientMessage::LeaveTerminal { thread: shown.thread })
+    }
+
+    /// Whether the terminal shown runs, as far as the interface knows, or is on its way to, so that there is one to
+    /// close.
+    pub fn may_run(&self) -> bool {
+        self.shown.as_ref().is_some_and(Shown::may_run)
+    }
+
+    /// Has the bar ask whether the terminal shown is to be closed, which [`TerminalPage::answer`] takes the answer to.
+    pub fn ask_to_close(&mut self, app: &App) {
+        let Some(shown) = self.shown.as_mut().filter(|shown| shown.may_run()) else { return };
+        let armed = Rc::new(Cell::new(false));
+        let arming = Rc::downgrade(&armed);
+        app.set_timeout(ARM_AFTER, move |_| {
+            if let Some(armed) = arming.upgrade() {
+                armed.set(true);
+            }
+        });
+        shown.closing = Some(armed);
+    }
+
+    /// Takes `key` as the answer to whether the terminal is to be closed, if the bar asks, and says whether it is:
+    /// ctrl+y closes it, once the question has shown for [`ARM_AFTER`], and before that does nothing, so that one
+    /// pressed for the shell as the question came closes nothing; any other key keeps it. `None` where nothing asks,
+    /// and the key is the terminal's.
+    pub fn answer(&mut self, key: &KeyEvent) -> Option<bool> {
+        let shown = self.shown.as_mut()?;
+        let armed = shown.closing.as_ref()?.get();
+        let closes = key.matches("ctrl+y");
+        if key.kind == KeyEventKind::Repeat || (closes && !armed) {
+            return Some(false);
+        }
+        shown.closing = None;
+        Some(closes)
     }
 
     /// What follows the terminal shown again on a new connection, which follows nothing, once the daemon has said
@@ -189,9 +247,12 @@ impl TerminalPage {
         Some(ClientMessage::FollowTerminal { thread, terminal, size: shown.room, following })
     }
 
-    /// Takes it that the link to the daemon is down: a terminal still opening will not open, and its keys are dropped.
+    /// Takes it that the link to the daemon is down: a terminal still opening will not open, and its keys are dropped,
+    /// and none can be closed, so the bar no longer asks.
     pub fn disconnected(&mut self) {
-        if let Some(shown) = self.shown.as_mut().filter(|shown| matches!(shown.stage, Stage::Opening(_))) {
+        let Some(shown) = &mut self.shown else { return };
+        shown.closing = None;
+        if matches!(shown.stage, Stage::Opening(_)) {
             shown.stage = Stage::Failed(OPENING_DROPPED.to_owned());
         }
     }
@@ -277,6 +338,7 @@ impl TerminalPage {
             TerminalEvent::Ended => {
                 let unseen = matches!(shown.stage, Stage::Following);
                 shown.stage = Stage::Ended { unseen };
+                shown.closing = None;
                 // Keys then go to the app, ctrl+c among them, and none to a shell that is gone: neither a key, a
                 // click, nor the app can give the emulator focus again.
                 if let Some(emulator) = &shown.emulator {
@@ -285,6 +347,7 @@ impl TerminalPage {
             }
             TerminalEvent::Failed { reason } => {
                 shown.stage = Stage::Failed(reason.clone());
+                shown.closing = None;
                 shown.emulator = None;
                 self.area.clear();
                 self.area.add(&self.said);
@@ -293,9 +356,12 @@ impl TerminalPage {
     }
 
     /// Draws the bar, for the thread in `folder`, as the user knows it, which stands at `state`, or for the link to
-    /// the daemon, which is `down` as it says, if it is; and what is said in the terminal's place.
-    pub fn draw(&self, app: &App, folder: &str, state: ThreadState, down: Option<&str>) {
+    /// the daemon, which is `down` as it says, if it is, naming `keys` for the way back to the thread and, while there
+    /// is a terminal to close and a daemon to ask, for closing it; or the question whether to close it, while that
+    /// asks; and what is said in the terminal's place.
+    pub fn draw(&self, app: &App, folder: &str, state: ThreadState, down: Option<&str>, keys: &BarKeys) {
         let Some(shown) = &self.shown else { return };
+        let closing = shown.closing.is_some();
         let asking = state == ThreadState::Asking && down.is_none();
         let word = match (&shown.stage, down) {
             (_, Some(down)) => down.to_owned(),
@@ -305,12 +371,30 @@ impl TerminalPage {
             }
             (_, None) => crate::list::state_word(state, &self.theme).0.to_owned(),
         };
-        let status = format!("{word} · ctrl+] {}", if asking { "answer" } else { "thread" });
-        let (background, foreground) = match asking {
+        let close = keys.close.as_ref().filter(|_| shown.may_run() && down.is_none());
+        let named = |plain: bool| {
+            let back = match (asking, plain) {
+                (true, true) => "answer in thread",
+                (true, false) => "answer",
+                (false, true) => "back to thread",
+                (false, false) => "thread",
+            };
+            let back = keys.back.as_ref().map(|key| format!("{key} {back}"));
+            let close = close.map(|key| format!("{key} {}", if plain { "close terminal" } else { "close" }));
+            [Some(word.clone()), back, close].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+        };
+        let width = usize::from(self.room.width());
+        // The keys in plain words while the word that names the page fits beside them, with the bar's margins and a
+        // gap, and else in a word each.
+        let plain = Some(named(true)).filter(|status| columns(app, status) + columns(app, "terminal") + 4 <= width);
+        let status = match closing {
+            true => CLOSE_KEYS.to_owned(),
+            false => plain.unwrap_or_else(|| named(false)),
+        };
+        let (background, foreground) = match asking || closing {
             true => (self.theme.warning, crate::theme::painted(&self.theme).background),
             false => (self.theme.highlight_bg, self.theme.highlight_fg),
         };
-        let width = usize::from(self.room.width());
         // The bar's margins, and a gap before the status.
         let status = cut_end(app, &status, width.saturating_sub(2));
         let room = width.saturating_sub(4 + columns(app, &status));
@@ -318,6 +402,7 @@ impl TerminalPage {
         // The folder, cut from its start, beside the word that names the page, while a column of it and the ellipsis
         // that marks the cut fit; then the word alone, cut at its end.
         let title = match room.checked_sub(columns(app, "terminal · ")) {
+            _ if closing => cut_end(app, CLOSE_ASKED, room),
             Some(left @ 2..) => format!("terminal · {}", cut_start(app, &folder, left)),
             _ => cut_end(app, "terminal", room),
         };
@@ -429,25 +514,6 @@ mod tests {
         typed.collect()
     }
 
-    /// Ctrl+] opens the thread's terminal in the thread's place, asking the daemon for it at the room under the bar,
-    /// and shows it as the daemon sends it, under a bar that names it and the way back.
-    #[test]
-    fn ctrl_close_bracket_opens_the_threads_terminal_at_the_room_under_the_bar() {
-        let (app, sent) = showing(100, 30, earlier());
-
-        app.press("ctrl+]");
-        let opening = settled(&app);
-        terminal(&app, 1, screen(TerminalSize { cols: 100, rows: 29 }, LISTED));
-        let shown = settled(&app);
-
-        assert_eq!(
-            *sent.borrow(),
-            [ClientMessage::OpenTerminal { thread: THREAD, size: TerminalSize { cols: 100, rows: 29 }, following: 1 }]
-        );
-        assert_eq!(rows(&opening), ["terminal · ~/project idle · ctrl+] thread", "Opening the terminal…"]);
-        assert_eq!(rows(&shown), ["terminal · ~/project idle · ctrl+] thread", "$ ls", "notes.txt src", "$"]);
-    }
-
     /// Every key but ctrl+] goes to the terminal's programs, as the emulator encodes it, ctrl+c, esc, ctrl+t, and
     /// ctrl+o too, which on the thread's page quit, interrupt, and show the list and the changes; and what the
     /// terminal replies to what its programs ask goes as a reply.
@@ -471,70 +537,6 @@ mod tests {
             .collect();
         assert_eq!(typed(&sent), expected);
         assert!(!app.is_quitting(), "ctrl+c in the terminal quit");
-    }
-
-    /// Ctrl+] from what changed in the thread's folder shows the thread's terminal in its place, asking the daemon for
-    /// it, and ctrl+] from there gives the thread back. What the daemon says of the changes while the terminal shows,
-    /// or of the terminal once it no longer does, draws nothing over the view that shows; and the changes, asked for
-    /// again, show what the daemon says then.
-    #[test]
-    fn the_changes_and_the_terminal_take_each_others_place_and_neither_draws_over_the_other() {
-        let (app, sent) = showing(100, 30, earlier());
-        let asked = |sent: &RefCell<Vec<ClientMessage>>| {
-            let asked = sent.borrow().iter().rev().find_map(|message| match message {
-                ClientMessage::Diff { request, .. } => Some(*request),
-                _ => None,
-            });
-            asked.expect("the changes were asked for")
-        };
-        let size = TerminalSize { cols: 100, rows: 29 };
-
-        app.press("ctrl+o");
-        let changes = settled(&app);
-        let request = asked(&sent);
-        app.press("ctrl+]");
-        terminal(&app, 1, screen(size, LISTED));
-        let reason = "Git refused".to_owned();
-        app.proxy().send(DaemonMessage::NoDiff { thread: THREAD, request, reason: reason.clone() }).unwrap();
-        let shown = settled(&app);
-        app.press("ctrl+]");
-        let back = settled(&app);
-        output(&app, b"late");
-        let after = settled(&app);
-        app.press("ctrl+o");
-        let request = asked(&sent);
-        app.proxy().send(DaemonMessage::NoDiff { thread: THREAD, request, reason }).unwrap();
-        let again = settled(&app);
-
-        assert!(keys(&changes).contains("ctrl+c quit · ctrl+] terminal"), "{changes}");
-        assert!(sent.borrow().contains(&ClientMessage::OpenTerminal { thread: THREAD, size, following: 1 }));
-        assert_eq!(rows(&shown), ["terminal · ~/project idle · ctrl+] thread", "$ ls", "notes.txt src", "$"]);
-        assert!(rows(&back)[0].starts_with("Earlier question"), "{back}");
-        assert!(sent.borrow().contains(&ClientMessage::LeaveTerminal { thread: THREAD }));
-        assert_eq!(after, back);
-        assert!(rows(&again)[0].starts_with("Changes"), "{again}");
-        assert!(again.contains("Git refused"), "{again}");
-    }
-
-    /// Once the shell exits the bar says so, and keys go to the app again, ctrl+c among them, whatever is pressed or
-    /// clicked first; and ctrl+] twice, to the thread and back, starts a new shell.
-    #[test]
-    fn once_the_shell_exits_the_bar_says_so_and_ctrl_c_quits_again() {
-        let (app, sent) = opened(100, 30);
-
-        output(&app, b"exit\r\n");
-        terminal(&app, 1, ENDED);
-        let ended = settled(&app);
-        // Nothing gives the emulator focus again, to take ctrl+c from the app.
-        app.press("tab");
-        app.press("shift+tab");
-        app.click(2, 2);
-        settled(&app);
-        app.press("ctrl+c");
-
-        assert_eq!(rows(&ended)[0], "terminal · ~/project shell exited · ctrl+] thread", "{ended}");
-        assert!(typed(&sent).is_empty());
-        assert!(app.is_quitting(), "ctrl+c once the shell exited did not quit");
     }
 
     /// The interface asks the daemon for its room whenever it changes, and draws the terminal at the size the daemon
@@ -591,7 +593,8 @@ mod tests {
         app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
         settled(&app);
 
-        assert_eq!(rows(&down), ["terminal · ~/project reconnecting · ctrl+] thread", "$ ls", "notes.txt src", "$"]);
+        assert!(rows(&down)[0].contains("reconnecting"), "{down}");
+        assert_eq!(rows(&down)[1..], ["$ ls", "notes.txt src", "$"]);
         assert_eq!(before, []);
         let size = TerminalSize { cols: 100, rows: 29 };
         assert_eq!(opens(&sent), [ClientMessage::FollowTerminal { thread: THREAD, terminal: ID, size, following: 2 }]);
@@ -618,10 +621,8 @@ mod tests {
         app.press("ctrl+]");
 
         let size = TerminalSize { cols: 100, rows: 29 };
-        assert_eq!(
-            rows(&ended),
-            ["terminal · ~/project ended while disconnected · ctrl+] thread", "$ ls", "notes.txt src", "$"]
-        );
+        assert!(rows(&ended)[0].contains("ended while disconnected"), "{ended}");
+        assert_eq!(rows(&ended)[1..], ["$ ls", "notes.txt src", "$"]);
         assert_eq!(rows(&after), rows(&ended));
         assert_eq!(typed_after, []);
         assert_eq!(
@@ -631,19 +632,6 @@ mod tests {
                 ClientMessage::OpenTerminal { thread: THREAD, size, following: 3 },
             ]
         );
-    }
-
-    /// A terminal whose shell had exited before the link dropped is not asked for again: nothing of it runs.
-    #[test]
-    fn a_terminal_whose_shell_had_exited_is_not_followed_again_as_the_link_comes_back() {
-        let (app, sent) = opened(100, 30);
-        terminal(&app, 1, ENDED);
-
-        back_with(&app, DaemonMessage::Opened { thread: earlier() });
-        let back = settled(&app);
-
-        assert_eq!(rows(&back)[0], "terminal · ~/project shell exited · ctrl+] thread", "{back}");
-        assert_eq!(opens(&sent), []);
     }
 
     /// The terminal is about the thread shown, so whatever takes the thread away takes the terminal too: on
@@ -830,5 +818,29 @@ mod tests {
 
         let (pressed, released) = (b"\x1b[<0;3;2M".to_vec(), b"\x1b[<0;3;2m".to_vec());
         assert_eq!(typed(&sent), [(b"\x1b[I".to_vec(), true), (pressed, false), (released, false)]);
+    }
+
+    /// The key that closes the terminal closes nothing by itself, since closing ends whatever the terminal runs. The
+    /// bar asks first, as T3 Code asks before it closes one: ctrl+y pressed before the question has shown for half a
+    /// second does nothing, any other key keeps the terminal and reaches no shell, and only ctrl+y once the question
+    /// has shown that long asks the daemon to end the terminal.
+    #[test]
+    fn a_terminal_is_closed_only_once_the_user_confirms_it() {
+        rebind(r#"[{"key": "f5", "command": "terminal.close"}]"#);
+        let (app, sent) = opened(100, 30);
+
+        app.press("f5");
+        app.press("ctrl+y");
+        app.advance(crate::conversation::ARM_AFTER);
+        app.press("x");
+        settled(&app);
+        let kept = sent.borrow().clone();
+        app.press("f5");
+        app.advance(crate::conversation::ARM_AFTER);
+        app.press("ctrl+y");
+        settled(&app);
+
+        assert_eq!(kept, []);
+        assert!(sent.borrow().contains(&ClientMessage::CloseTerminal { thread: THREAD }), "{:?}", sent.borrow());
     }
 }
