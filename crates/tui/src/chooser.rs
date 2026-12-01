@@ -5,10 +5,12 @@
 //! chooser, from a project's row in the list, sets what the project's new threads start on, and the mode new threads
 //! start in where a project names none, as T3 Code's settings for new threads do, each choice sent as it is made.
 
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::KeysLine;
+use crate::keys_line::{KeysLine, Shown};
+use crate::window::Window;
 use lithium_protocol::{
     DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, Remembered, RuntimeMode, Selection,
 };
@@ -130,8 +132,8 @@ pub struct Chooser {
     cursor: Choice,
     /// Whether the cursor has been put on the model in use, or moved by the user, since the chooser showed.
     placed: bool,
-    /// The first of the chooser's lines shown.
-    top: usize,
+    /// Which of the chooser's lines show.
+    window: Window<usize>,
     theme: Theme,
     /// Where it draws.
     room: Room,
@@ -139,7 +141,7 @@ pub struct Chooser {
 
 impl Chooser {
     /// A chooser, hidden.
-    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -147,6 +149,8 @@ impl Chooser {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&keys);
         view.visible(false);
+        named.clicked_in(&keys, Shown::Text);
+        let window = Window::over(clicks, &view);
         Self {
             view,
             title,
@@ -163,7 +167,7 @@ impl Chooser {
             names: BTreeMap::new(),
             cursor: Choice::Mode(RuntimeMode::default()),
             placed: false,
-            top: 0,
+            window,
             theme,
             room: room.clone(),
         }
@@ -178,7 +182,8 @@ impl Chooser {
         remembered: BTreeMap<String, Remembered>,
         names: BTreeMap<String, String>,
     ) {
-        (self.top, self.models, self.remembered, self.names) = (0, BTreeMap::new(), remembered, names);
+        (self.models, self.remembered, self.names) = (BTreeMap::new(), remembered, names);
+        self.window.to_first();
         match choosing {
             Choosing::Thread { agents, agent, selection, reported } => {
                 // Until the model in use is listed, as T3 Code's picker opens on it.
@@ -243,6 +248,14 @@ impl Chooser {
         (self.cursor, self.placed) = (choices[at.saturating_add_signed(by).min(choices.len() - 1)].clone(), true);
         self.draw(app);
         None
+    }
+
+    /// Puts the cursor on `row`, if it is one of the choices drawn, as a click on it does, which then does what enter
+    /// does there.
+    pub fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
+        let choice = self.window.pointed(row).and_then(|at| self.choices(app).into_iter().nth(at))?;
+        (self.cursor, self.placed) = (choice, true);
+        Some(Pointed::enter())
     }
 
     /// Takes `choice`, and says what that comes to.
@@ -427,7 +440,7 @@ impl Chooser {
             })
             .collect();
         let room = usize::from(height).saturating_sub(2);
-        self.top = draw_choices(app, &self.rows, &lines, self.top, room, inside, &self.theme);
+        draw_choices(app, &self.rows, &lines, &self.window, room, inside, &self.theme);
     }
 }
 
@@ -438,33 +451,34 @@ pub(crate) enum Drawn {
     Choice { name: String, description: String, chosen: bool, on_cursor: bool },
 }
 
-/// Draws `room` of `lines` into `rows`, within `inside` columns, from the first at `top`, or from where the line under
-/// the cursor is in view, and returns the first drawn.
+/// Draws `room` of `lines` into `rows`, within `inside` columns, those `window` gives, which keep the line under the
+/// cursor in view, with what is said directly above it. A click on a choice acts with the mark on it, which `window`
+/// has as its number among the choices.
 pub(crate) fn draw_choices(
     app: &App,
     rows: &View,
     lines: &[Drawn],
-    top: usize,
+    window: &Window<usize>,
     room: usize,
     inside: usize,
     theme: &Theme,
-) -> usize {
-    let mut top = top;
-    if let Some(at) = lines.iter().position(|line| matches!(line, Drawn::Choice { on_cursor: true, .. })) {
+) {
+    let choice = |line: &Drawn| matches!(line, Drawn::Choice { .. });
+    let mark = lines.iter().position(|line| matches!(line, Drawn::Choice { on_cursor: true, .. })).map(|at| {
         // What is said directly above the choice, its section's headings among it, comes into view with it.
-        let said = lines[..at].iter().rev().take_while(|line| !matches!(line, Drawn::Choice { .. })).count();
-        let from = at - said;
-        top = top.min(from).max((at + 1).saturating_sub(room));
-    }
-    top = top.min(lines.len().saturating_sub(room));
+        let said = lines[..at].iter().rev().take_while(|line| !choice(line)).count();
+        (lines[..at].iter().filter(|line| choice(line)).count(), at - said..at + 1)
+    });
+    let shown = window.show(lines.len(), room, mark);
     // The names line up, as wide as the widest, so that their descriptions do too.
     let widest = lines.iter().filter_map(|line| match line {
         Drawn::Choice { name, .. } => Some(columns(app, name)),
         _ => None,
     });
     let widest = widest.max().unwrap_or(0).min(inside.saturating_sub(MARKS));
+    let mut number = lines[..shown.start].iter().filter(|line| choice(line)).count();
     rows.clear();
-    for line in lines.iter().skip(top).take(room) {
+    for line in &lines[shown] {
         let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         match line {
             Drawn::Heading(heading) => {
@@ -485,11 +499,12 @@ pub(crate) fn draw_choices(
                     let description = format!("  {}", cut_end(app, description, beside));
                     view.add(&Text::new(app, description).fg(theme.muted).wrap(WrapMode::None));
                 }
+                window.row(&view, number);
+                number += 1;
             }
         }
         rows.add(&view);
     }
-    top
 }
 
 #[cfg(test)]

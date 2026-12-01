@@ -3,11 +3,13 @@
 //! its program is started with, its launch arguments, and how it signs in, which the view's keys change. The value of a
 //! variable and an API key are typed in as dots and never drawn: the view says only that one is set.
 
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::KeysLine;
+use crate::keys_line::{KeysLine, Shown};
 use crate::limits;
+use crate::window::Window;
 use lithium_protocol::{Account, AccountChange, SignIn};
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use opentui::native::WrapMode;
@@ -105,6 +107,8 @@ pub struct Accounts {
     /// The name of the machine whose accounts show, where the interface links to more than one.
     machine: Option<String>,
     cursor: Row,
+    /// Which of the lines show.
+    window: Window<Row>,
     /// What the user is asked to type, if anything, and what they have typed.
     asking: Option<(Asking, String)>,
     /// The time by the machine's clock, in seconds since the Unix epoch, for how long ago limits were heard.
@@ -115,7 +119,7 @@ pub struct Accounts {
 }
 
 impl Accounts {
-    pub fn new(app: &App, room: &Room, named: KeysLine, now: Box<dyn Fn() -> u64>) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks, now: Box<dyn Fn() -> u64>) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -126,6 +130,8 @@ impl Accounts {
         let view =
             View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&notice).child(&prompt).child(&keys);
         view.visible(false);
+        named.clicked_in(&keys, Shown::Text);
+        let window = Window::over(clicks, &view);
         let (accounts, cursor, asking) = (Vec::new(), Row::Account(0), None);
         Self {
             view,
@@ -138,6 +144,7 @@ impl Accounts {
             accounts,
             machine: None,
             cursor,
+            window,
             asking,
             now,
             theme,
@@ -238,6 +245,13 @@ impl Accounts {
         }
         self.draw(app);
         None
+    }
+
+    /// Puts the cursor on `row`, if it is one of the rows drawn, as a click on it does, which then does what enter does
+    /// there; not while the view asks for something, which enter would answer.
+    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+        self.cursor = self.window.pointed(row).filter(|_| self.asking.is_none())?;
+        Some(Pointed::enter())
     }
 
     /// Acts on `key` while the view asks for something: enter takes what was typed, escape stops asking, and other keys
@@ -394,8 +408,11 @@ impl Accounts {
         }
         let room = usize::from(height).saturating_sub(2 + usize::from(asked.is_some()));
         let at = lines.iter().position(|(row, _)| *row == Some(self.cursor)).unwrap_or(0);
-        let top = (at + 1).saturating_sub(room);
-        for (_, line) in lines.iter().skip(top).take(room) {
+        let shown = self.window.show(lines.len(), room, Some((self.cursor, at..at + 1)));
+        for (row, line) in &lines[shown] {
+            if let Some(row) = row {
+                self.window.row(line, *row);
+            }
             self.rows.add(line);
         }
     }

@@ -5,10 +5,12 @@
 //! made, as T3 Code saves a setting as it changes.
 
 use crate::chooser::{Drawn, draw_choices};
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
-use crate::keys_line::KeysLine;
+use crate::keys_line::{KeysLine, Shown};
+use crate::window::Window;
 use lithium_protocol::{Account, Model, ModelList, OptionValue, Options, Writer};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -53,8 +55,8 @@ pub struct WriterPage {
     /// The name of the machine whose writer shows, where the interface links to more than one.
     machine: Option<String>,
     cursor: Option<Choice>,
-    /// The first of the writer's lines shown.
-    top: usize,
+    /// Which of the writer's lines show.
+    window: Window<usize>,
     theme: Theme,
     /// Where it draws.
     room: Room,
@@ -75,7 +77,7 @@ fn provider_default(provider: &str, agent: &str) -> Writer {
 
 impl WriterPage {
     /// A writer, hidden.
-    pub fn new(app: &App, room: &Room, named: KeysLine) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let bar = View::new(app).row().padding_x(1).bg(theme.highlight_bg).child(&title);
@@ -83,7 +85,9 @@ impl WriterPage {
         let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
         let view = View::new(app).column().grow(1.0).child(&bar).child(&rows).child(&keys);
         view.visible(false);
-        let (writer, writers, models, cursor, top) = (None, Vec::new(), HashMap::new(), None, 0);
+        named.clicked_in(&keys, Shown::Text);
+        let window = Window::over(clicks, &view);
+        let (writer, writers, models, cursor) = (None, Vec::new(), HashMap::new(), None);
         let (accounts, machine) = (Vec::new(), None);
         Self {
             view,
@@ -97,7 +101,7 @@ impl WriterPage {
             accounts,
             machine,
             cursor,
-            top,
+            window,
             theme,
             room: room.clone(),
         }
@@ -121,7 +125,8 @@ impl WriterPage {
         (self.writer, self.writers, self.accounts, self.machine) =
             (writer, writers.unwrap_or_default(), accounts, machine);
         self.models.clear();
-        (self.cursor, self.top) = (self.writer.as_ref().map(|writer| Choice::Agent(writer.agent.clone())), 0);
+        self.cursor = self.writer.as_ref().map(|writer| Choice::Agent(writer.agent.clone()));
+        self.window.to_first();
         self.view.visible(true);
         self.draw(app);
     }
@@ -177,6 +182,14 @@ impl WriterPage {
         }
         self.draw(app);
         None
+    }
+
+    /// Puts the cursor on `row`, if it is one of the choices drawn, as a click on it does, which then does what enter
+    /// does there.
+    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+        let choice = self.window.pointed(row).and_then(|at| self.choices().into_iter().nth(at))?;
+        self.cursor = Some(choice);
+        Some(Pointed::enter())
     }
 
     /// Who writes once `choice` is taken, if anything changes.
@@ -272,7 +285,7 @@ impl WriterPage {
             }
         }
         let room = usize::from(height).saturating_sub(2);
-        self.top = draw_choices(app, &self.rows, &lines, self.top, room, inside, &self.theme);
+        draw_choices(app, &self.rows, &lines, &self.window, room, inside, &self.theme);
     }
 }
 

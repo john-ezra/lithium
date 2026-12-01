@@ -12,11 +12,13 @@
 //! after `>`, only the commands are matched. Enter runs the command chosen, opens the project chosen at its latest
 //! thread, or opens the thread chosen, at its match where a message matched, which find then looks for.
 
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line};
 use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
-use crate::keys_line::{self, KeysLine};
+use crate::keys_line::{KeysLine, Shown};
 use crate::list::{OnMachine, branch_shown};
+use crate::window::Window;
 use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
 use lithium_protocol::{
     ClientMessage, FoundMessage, FoundThread, Head, HintField, ItemId, Marked, ProjectId, ThreadId,
@@ -193,8 +195,8 @@ pub struct Search {
     offered: Vec<Offered>,
     /// The row chosen.
     chosen: Option<ChoiceKey>,
-    /// The first row of what fits.
-    top: usize,
+    /// Which of the lines show.
+    window: Window<ChoiceKey>,
     /// The home directory, which a project's folder shows from as `~`.
     home: Option<String>,
     theme: Theme,
@@ -204,7 +206,7 @@ pub struct Search {
 
 impl Search {
     /// A palette not shown, hidden, which shows folders in `home`, the home directory, from a `~`.
-    pub fn new(app: &App, room: &Room, named: KeysLine, home: Option<String>) -> Self {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks, home: Option<String>) -> Self {
         let theme = app.theme();
         let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
         let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
@@ -223,6 +225,8 @@ impl Search {
         let view =
             View::new(app).column().grow(1.0).child(&bar).child(&typing).child(&rows).child(&notice).child(&keys);
         view.visible(false);
+        named.clicked_in(&keys, Shown::Text);
+        let window = Window::over(clicks, &view);
         Self {
             view,
             title,
@@ -241,7 +245,7 @@ impl Search {
             shown: None,
             offered: Vec::new(),
             chosen: None,
-            top: 0,
+            window,
             home,
             theme,
             room: room.clone(),
@@ -276,7 +280,7 @@ impl Search {
         self.answer = None;
         self.said = None;
         self.chosen = None;
-        self.top = 0;
+        self.window.to_first();
         self.view.visible(true);
         self.input.focus();
     }
@@ -369,6 +373,12 @@ impl Search {
             () => return None,
         };
         Some(chosen)
+    }
+
+    /// Chooses `row`, if it is one of the rows drawn, as a click on it does, which then does what enter does there.
+    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+        self.chosen = Some(self.window.pointed(row)?);
+        Some(Pointed::enter())
     }
 
     /// What tells `choice` from every other row.
@@ -532,7 +542,7 @@ impl Search {
         let said = self.said.clone().unwrap_or_default();
         self.notice.visible(!said.is_empty()).set_text(cut_end(app, &one_line(app, &said), inside));
         let keys = match self.listed {
-            Some(_) => keys_line::row(app, KEYS_VIEW_KEYS, None, usize::from(width)),
+            Some(_) => self.named.beside(app, KEYS_VIEW_KEYS, usize::from(width)),
             None => self.named.row(app, KEYS.to_vec(), usize::from(width)),
         };
         self.keys.set_text(keys);
@@ -543,16 +553,17 @@ impl Search {
         // The bar, the row typed in, the keys, and the notice while it shows.
         let room = usize::from(height).saturating_sub(3 + usize::from(!said.is_empty()));
         self.rows.clear();
-        let mut lines: Vec<(View, bool)> = Vec::new();
+        let mut lines: Vec<(View, bool, Option<ChoiceKey>)> = Vec::new();
         for (heading, choices) in sections.iter().filter(|(_, choices)| !choices.is_empty()) {
             let heading = Text::new(app, cut_end(app, heading, inside)).fg(theme.muted).padding_x(1);
-            lines.push((View::new(app).row().child(&heading.wrap(WrapMode::None)), false));
+            lines.push((View::new(app).row().child(&heading.wrap(WrapMode::None)), false, None));
             for choice in choices {
-                let chosen = Some(self.choice_key(choice)) == self.chosen;
+                let key = self.choice_key(choice);
+                let chosen = Some(&key) == self.chosen.as_ref();
                 let choice_lines = self.choice_lines(app, list, choice, chosen);
                 let last = choice_lines.len().saturating_sub(1);
                 for (at, line) in choice_lines.into_iter().enumerate() {
-                    lines.push((line, chosen && at == last));
+                    lines.push((line, chosen && at == last, Some(key)));
                 }
             }
         }
@@ -568,12 +579,14 @@ impl Search {
             self.rows.add(&none.wrap(WrapMode::None));
             return;
         }
-        // The last line of the row chosen is the last that must show.
-        if let Some(last) = lines.iter().position(|(_, last)| *last) {
-            self.top = self.top.min(last.saturating_sub(1)).max((last + 1).saturating_sub(room));
-        }
-        self.top = self.top.min(lines.len().saturating_sub(room));
-        for (line, _) in lines.iter().skip(self.top).take(room) {
+        // The last line of the row chosen is the last that must show, and the line before it shows where it fits.
+        let last = lines.iter().position(|(_, last, _)| *last);
+        let mark = self.chosen.zip(last).map(|(chosen, last)| (chosen, last.saturating_sub(1)..last + 1));
+        let shown = self.window.show(lines.len(), room, mark);
+        for (line, _, key) in &lines[shown] {
+            if let Some(key) = key {
+                self.window.row(line, *key);
+            }
             self.rows.add(line);
         }
     }

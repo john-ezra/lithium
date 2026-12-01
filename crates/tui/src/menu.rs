@@ -2,9 +2,11 @@
 //! `$` for skills, and `@` for the files and folders in the thread's folder. Each opens on the word the cursor ends,
 //! narrows as more is typed, and puts what is chosen in place of that word.
 
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::Hint;
+use crate::window::Window;
 use lithium_protocol::{ClientMessage, Command, CommandList, FileEntry, Skill};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -153,13 +155,16 @@ pub struct Menu {
     requests: u64,
     /// The entries the menu shows, as last worked out.
     entries: Vec<Entry>,
+    /// The entries that show, by their places.
+    window: Window<usize>,
 }
 
 impl Menu {
-    pub fn new(app: &App, room: &Room) -> Self {
+    pub fn new(app: &App, room: &Room, clicks: &Clicks) -> Self {
         let view = View::new(app).column().overflow(Overflow::Hidden);
         view.visible(false);
         Self {
+            window: Window::over(clicks, &view),
             view,
             theme: app.theme(),
             room: room.clone(),
@@ -456,6 +461,12 @@ impl Menu {
         Some(Keyed::Chose { text, cursor: open.start + replacement.len(), chooser })
     }
 
+    /// Puts the mark on the entry drawn on `row`, if it is one of the menu's, which enter then chooses.
+    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+        self.marked = Some(self.window.pointed(row)?);
+        Some(Pointed::enter())
+    }
+
     /// Draws the menu in `rows` rows, none hiding it, its entries from the one that keeps the mark in view.
     pub fn lay_out(&self, app: &App, rows: u16) {
         self.view.clear();
@@ -469,12 +480,12 @@ impl Menu {
             self.view.add(&View::new(app).row().padding_x(2).child(&said));
             return;
         }
-        let (mark, rows) = (self.mark(), usize::from(rows));
-        let top = (mark + 1).saturating_sub(rows);
+        let mark = self.mark();
+        let shown = self.window.show_with(self.entries.len(), usize::from(rows), mark);
         // The labels line up, so that their descriptions do too, and leave the descriptions at least half the row.
-        let widest = self.entries.iter().skip(top).take(rows).map(|entry| columns(app, &one_line(app, &entry.label)));
+        let widest = self.entries[shown.clone()].iter().map(|entry| columns(app, &one_line(app, &entry.label)));
         let widest = widest.max().unwrap_or(0).min(inside / 2);
-        for (at, entry) in self.entries.iter().enumerate().skip(top).take(rows) {
+        for (at, entry) in self.entries.iter().enumerate().skip(shown.start).take(shown.len()) {
             let row = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             if at == mark {
                 row.bg(self.theme.surface);
@@ -488,6 +499,7 @@ impl Menu {
                 let description = format!("  {}", cut_end(app, &one_line(app, &entry.description), beside));
                 row.add(&Text::new(app, description).fg(self.theme.muted).wrap(WrapMode::None));
             }
+            self.window.row(&row, at);
             self.view.add(&row);
         }
     }

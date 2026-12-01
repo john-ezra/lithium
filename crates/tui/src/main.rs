@@ -42,6 +42,7 @@ mod testing;
 mod theme;
 mod thread_command;
 mod update;
+mod window;
 mod worktree;
 mod writer;
 

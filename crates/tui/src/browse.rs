@@ -43,8 +43,6 @@ pub struct Browser {
     listed: Option<Listed>,
     /// The row highlighted, counting `..` where it shows, if one is, as none is until Up or Down is pressed.
     highlighted: Option<usize>,
-    /// The first line of the listing drawn, which keeps the row highlighted in view.
-    pub top: usize,
 }
 
 /// What a key does to what is typed.
@@ -72,7 +70,7 @@ struct Typed<'a> {
 
 impl Browser {
     pub fn new(machine: Machine, from: Option<String>) -> Self {
-        Self { machine, from, asked: None, listed: None, highlighted: None, top: 0 }
+        Self { machine, from, asked: None, listed: None, highlighted: None }
     }
 
     pub fn machine(&self) -> Machine {
@@ -116,6 +114,12 @@ impl Browser {
         self.listed = Some(listed);
         self.highlighted = None;
         true
+    }
+
+    /// Highlights the `row`th of the rows, counting `..` where it shows, as a click on it does before it does what
+    /// Enter does there.
+    pub fn highlight(&mut self, row: usize) {
+        self.highlighted = Some(row);
     }
 
     /// Takes it that what is typed changed, which leaves no row highlighted, as T3 Code clears it as the user types.
