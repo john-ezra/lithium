@@ -48,7 +48,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use subagents::Natives;
+use subagents::{Heard, Natives};
 use tokio::process::Command;
 use translate::{Step, Translator};
 
@@ -406,11 +406,27 @@ impl Server {
         RequestId::Number(id)
     }
 
-    fn interrupt(&mut self, turn: &str) -> RequestId {
-        let params = TurnInterruptParams { thread_id: self.conversation.clone(), turn_id: turn.to_owned() };
+    /// Interrupts the turn Codex named `turn` of the conversation `conversation`, and returns the request's id.
+    fn interrupt(&mut self, conversation: String, turn: String) -> RequestId {
+        let params = TurnInterruptParams { thread_id: conversation, turn_id: turn };
         let id = self.next_id();
         self.adapter.send(&protocol::request(id, ClientRequest::TurnInterrupt(params)));
         RequestId::Number(id)
+    }
+
+    /// Hears `notification`, of the conversation `about` names, which is not the thread's own, interrupting a turn of
+    /// a subagent's that comes too late, as [`Natives::hear`] says, and returns Codex's ids for the requests it says
+    /// Codex no longer waits on.
+    fn hear_of_subagent(&mut self, about: &About, notification: Notification) -> Vec<RequestId> {
+        match self.natives.hear(about, notification) {
+            Heard::Resolved(resolved) => resolved,
+            Heard::Late(turn) => {
+                if let Some(conversation) = about.conversation.clone() {
+                    self.interrupt(conversation, turn);
+                }
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -1051,6 +1067,7 @@ impl Following<'_> {
             Incoming::Notification { kind: Telling::TurnStarted, message }
                 if self.named_by_start && self.translator.is_none() && ours(&message.about) =>
             {
+                self.server.natives.hear_own(&message.about, &Notification::TurnStarted);
                 let turn = message.about.turn?;
                 self.continuing = None;
                 self.name(turn, conversation);
@@ -1161,7 +1178,7 @@ impl Following<'_> {
                 return Some(self.unfollowable());
             }
         };
-        self.server.natives.hear_own(&notification);
+        self.server.natives.hear_own(&message.about, &notification);
         let steps = self.translator.as_mut()?.read(notification);
         for step in steps {
             if let Some(outcome) = self.take(step).await {
@@ -1178,7 +1195,7 @@ impl Following<'_> {
             Ok(notification) => notification,
             Err(error) => return eprintln!("lithiumd: skipped what Codex said of a subagent, which is {error}"),
         };
-        for id in self.server.natives.hear(&message.about, notification) {
+        for id in self.server.hear_of_subagent(&message.about, notification) {
             // Codex has moved on without the answer, so the request is no longer open.
             if let Some((item, _)) = self.asked.remove(&id) {
                 self.turn.fail(item);
@@ -1282,7 +1299,13 @@ impl Following<'_> {
                     return Some(Ending { well: self.continuing.is_some(), outcome: Ok(()) });
                 };
                 self.interrupted = true;
-                self.interrupt = Some(self.server.interrupt(&turn));
+                // As T3 Code stops them with it, since Codex goes on with them.
+                let under = self.server.natives.running_under(&turn);
+                let conversation = self.server.conversation.clone();
+                self.interrupt = Some(self.server.interrupt(conversation, turn));
+                for (conversation, turn) in under {
+                    self.server.interrupt(conversation, turn);
+                }
                 for (id, (_, asked)) in self.asked.drain() {
                     self.server.adapter.send(&protocol::answer(&id, &asked.result(&Answer::Deny)));
                 }
@@ -1504,7 +1527,7 @@ impl Agent for CodexAgent {
                         if message.about.conversation.as_ref().is_some_and(|of| *of != server.conversation) =>
                     {
                         match kind.read(&message) {
-                            Ok(notification) => drop(server.natives.hear(&message.about, notification)),
+                            Ok(notification) => drop(server.hear_of_subagent(&message.about, notification)),
                             Err(_) => eprintln!("lithiumd: skipped what Codex said of a subagent between turns"),
                         }
                     }
@@ -1516,7 +1539,7 @@ impl Agent for CodexAgent {
                         message,
                     }) => {
                         if let Ok(notification) = kind.read(&message) {
-                            server.natives.hear_own(&notification);
+                            server.natives.hear_own(&message.about, &notification);
                         }
                     }
                     Ok(Incoming::Notification {

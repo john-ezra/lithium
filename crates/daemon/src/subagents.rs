@@ -8,8 +8,10 @@
 //! What an agent says of its subagents reaches the daemon in the order said, which [`run`] keeps: it records each
 //! task, makes its child, and hands the child what the subagent does, through a [`Relay`], the child's agent, which
 //! shows it as the child's turns. A task ends as the provider says, and its end is delivered then, since the agent
-//! heard it from its provider. A subagent its agent stops telling of before it ends, as when the provider's program
-//! stops, ends failed, and so does one a daemon that stops leaves running, as every turn left running does.
+//! heard it from its provider, unless the agent says its provider leaves it unread, when the daemon tells the agent of
+//! it as it tells of a delegated task's. A subagent its agent stops telling of before it ends, as when the
+//! provider's program stops, ends failed, and so does one a daemon that stops leaves running, as every turn left
+//! running does.
 
 use crate::agent::{Agent, Given, OpenItem, Start, Turn, TurnFailed, TurnFuture};
 use crate::daemon::Daemon;
@@ -70,6 +72,7 @@ pub(crate) enum Said {
         key: u64,
         status: TaskStatus,
         result: String,
+        unread: bool,
     },
     /// The agent tells of the subagent no more.
     Gone {
@@ -162,9 +165,10 @@ impl Subagent {
         self.say(Said::Progressed { key: self.key, progress });
     }
 
-    /// The subagent ended as `status` says, coming to `result`, which its child shows, a failure's as why.
-    pub fn end(&self, status: TaskStatus, result: String) {
-        self.say(Said::Ended { key: self.key, status, result });
+    /// The subagent ended as `status` says, coming to `result`, which its child shows, a failure's as why. Where its
+    /// provider leaves its end `unread` by the agent, the agent is told of it as of a delegated task's.
+    pub fn end(&self, status: TaskStatus, result: String, unread: bool) {
+        self.say(Said::Ended { key: self.key, status, result, unread });
     }
 
     /// The subagent, which ended, runs again, by the call `call`, asked to do `prompt`, which its child shows as a
@@ -362,10 +366,13 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut heard: mpsc::UnboundedReceiver<
                     let _ = running.relaying.send(Relayed::Step(step));
                 }
             }
-            Said::Ended { key, status, result } => {
+            Said::Ended { key, status, result, unread } => {
                 if let Some(Running { parent, task, relaying, showing, .. }) = running.get_mut(&key) {
                     let kept = delegation::kept(daemon.store(), parent.id(), result.clone()).await;
-                    parent.end_task(*task, status, kept);
+                    match unread {
+                        true => parent.end_unread(*task, status, kept),
+                        false => parent.end_task(*task, status, kept),
+                    }
                     let _ = relaying.send(Relayed::End(status, result));
                     *showing = false;
                 }

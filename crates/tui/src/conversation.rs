@@ -2327,12 +2327,17 @@ fn wake_line(app: &App, thread: &Thread, message: ItemId) -> Option<String> {
         () if statuses().any(|status| outcome(status) == "stopped") => "stopped",
         () => "finished",
     };
+    // A subagent its provider ran is named as T3 Code names it.
+    let (one, many) = match tasks.iter().all(|task| task.is_native()) {
+        true => ("Subagent", "subagents"),
+        false => ("Delegated task", "delegated tasks"),
+    };
     match &tasks[..] {
         [] => None,
-        [task] => Some(format!("Delegated task \"{}\" {verb}", one_line(app, &task.title))),
+        [task] => Some(format!("{one} \"{}\" {verb}", one_line(app, &task.title))),
         tasks => {
             let titles: Vec<String> = tasks.iter().map(|task| one_line(app, &task.title)).collect();
-            Some(format!("{} delegated tasks {verb}: {}", tasks.len(), titles.join(", ")))
+            Some(format!("{} {many} {verb}: {}", tasks.len(), titles.join(", ")))
         }
     }
 }

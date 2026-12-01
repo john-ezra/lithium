@@ -8,6 +8,11 @@
 //!
 //! Every notification of a subagent's conversation is heard here, whatever turn of the parent's it falls in, since a
 //! subagent goes on between them, in the order the daemon reads them, each once.
+//!
+//! As T3 Code, Codex leaves unread what a subagent of the thread's own comes to once the turn that asked it has
+//! completed, so that subagent's end is told the thread's agent where no turn of the thread's runs then. The user's
+//! interrupt of the thread's turn interrupts every subagent's turn that runs under it, which Codex goes on with
+//! otherwise, and a turn of a subagent's that starts after a turn it descends from was stopped is interrupted too.
 
 use super::protocol::{
     About, ActivityKind, AgentState, AgentStatus, CollabTool, ItemNotification, MessagePhase, Notification, RequestId,
@@ -16,7 +21,7 @@ use super::protocol::{
 use super::translate::{Step as Translated, Translator, command_title, first_line};
 use crate::subagents::{Started, Step, Subagent, Subagents};
 use lithium_protocol::TaskStatus;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The most turns remembered of conversations Codex is yet to say are a subagent's, as T3 Code remembers them, so
 /// that conversations that never turn out to be one's cannot add up.
@@ -30,13 +35,47 @@ pub(super) struct Natives {
     agents: HashMap<String, Native>,
     /// The turns that started in conversations Codex is yet to say are a subagent's, by conversation, oldest first.
     early: VecDeque<(String, String)>,
+    turns: Turns,
+}
+
+/// What the app-server's turns have come to, as T3 Code keeps it.
+#[derive(Default)]
+struct Turns {
+    /// The turn of the thread's own conversation that runs now, as Codex named it.
+    own: Option<String>,
+    /// The turns, of any conversation here, that ended without completing.
+    stopped: HashSet<String>,
+}
+
+impl Turns {
+    /// The turn `turn` ended as `status` says.
+    fn ended(&mut self, turn: Option<&String>, status: TurnStatus) {
+        if let Some(turn) = turn.filter(|_| matches!(status, TurnStatus::Interrupted | TurnStatus::Failed)) {
+            self.stopped.insert(turn.clone());
+        }
+    }
+}
+
+/// What a notification of a subagent's conversation comes to.
+pub(super) enum Heard {
+    /// Codex no longer waits on the requests it names.
+    Resolved(Vec<RequestId>),
+    /// The turn it names started after a turn the subagent descends from was stopped, and is to be interrupted.
+    Late(String),
 }
 
 /// A subagent that started.
 struct Native {
     told: Subagent,
+    /// The conversation of the subagent that started it, or none where the thread's own did.
+    within: Option<String>,
+    /// The turn of that conversation it was started in, or that ran as its latest turn started, as T3 Code holds the
+    /// parent's turn of a subagent.
+    asked_in: Option<String>,
     /// The translation of its conversation's latest turn, once one has started.
     translator: Option<Translator>,
+    /// Whether that turn runs.
+    running: bool,
     /// Whether its latest turn, not its first, runs it again and is yet to say so, which the turn's first item, or its
     /// end, does, with what the parent sent it where the item is that.
     again: bool,
@@ -49,7 +88,7 @@ struct Native {
 
 impl Natives {
     pub(super) fn new(told: Option<Subagents>) -> Self {
-        Self { told, agents: HashMap::new(), early: VecDeque::new() }
+        Self { told, agents: HashMap::new(), early: VecDeque::new(), turns: Turns::default() }
     }
 
     /// Whether `conversation` is a subagent's.
@@ -62,42 +101,97 @@ impl Natives {
         self.agents.get(conversation)?.translator.as_ref()
     }
 
-    /// Hears `notification`, of the thread's own conversation.
-    pub(super) fn hear_own(&mut self, notification: &Notification) {
-        self.lifecycle(None, notification);
-    }
-
-    /// Hears `notification`, of the conversation `about` names, which is not the thread's own, returning Codex's ids
-    /// for the requests it says Codex no longer waits on.
-    pub(super) fn hear(&mut self, about: &About, notification: Notification) -> Vec<RequestId> {
-        let Some(conversation) = about.conversation.as_deref() else { return Vec::new() };
-        if self.told.is_none() || self.lifecycle(Some(conversation), &notification) {
-            return Vec::new();
-        }
-        let Some(native) = self.agents.get_mut(conversation) else {
-            if let (Notification::TurnStarted, Some(turn)) = (&notification, &about.turn) {
-                if self.early.len() == EARLY_TURNS {
-                    self.early.pop_front();
-                }
-                self.early.push_back((conversation.to_owned(), turn.clone()));
-            }
-            return Vec::new();
-        };
+    /// Hears `notification`, of the thread's own conversation, and of the turn `about` names, if it names one.
+    pub(super) fn hear_own(&mut self, about: &About, notification: &Notification) {
         match notification {
-            Notification::TurnStarted => {
-                if let Some(turn) = &about.turn {
-                    native.begin(turn.clone());
-                }
-                Vec::new()
+            Notification::TurnStarted => self.turns.own.clone_from(&about.turn),
+            Notification::TurnCompleted(completed) => {
+                self.turns.ended(about.turn.as_ref(), completed.turn.status);
+                self.turns.own.take_if(|own| about.turn.as_ref() == Some(own));
             }
-            notification => native.hear(about.turn.as_deref(), notification),
+            notification => drop(self.lifecycle(None, about.turn.as_deref(), notification)),
         }
     }
 
-    /// Takes what `notification`, of the conversation `within`, or else of the thread's own, says of the subagents
-    /// the conversation started, returning whether it said anything of them. Codex's word of how one stands holds
-    /// whichever turn it comes in, since a subagent outlives the turn that started it.
-    fn lifecycle(&mut self, within: Option<&str>, notification: &Notification) -> bool {
+    /// Hears `notification`, of the conversation `about` names, which is not the thread's own.
+    pub(super) fn hear(&mut self, about: &About, notification: Notification) -> Heard {
+        let Some(conversation) = about.conversation.as_deref() else { return Heard::Resolved(Vec::new()) };
+        if let Notification::TurnCompleted(completed) = &notification {
+            self.turns.ended(about.turn.as_ref(), completed.turn.status);
+        }
+        if self.told.is_none() || self.lifecycle(Some(conversation), about.turn.as_deref(), &notification) {
+            return Heard::Resolved(Vec::new());
+        }
+        let (Notification::TurnStarted, Some(turn)) = (&notification, &about.turn) else {
+            let Some(native) = self.agents.get_mut(conversation) else { return Heard::Resolved(Vec::new()) };
+            return Heard::Resolved(native.hear(about.turn.as_deref(), notification, &self.turns));
+        };
+        if !self.agents.contains_key(conversation) {
+            if self.early.len() == EARLY_TURNS {
+                self.early.pop_front();
+            }
+            self.early.push_back((conversation.to_owned(), turn.clone()));
+            return Heard::Resolved(Vec::new());
+        }
+        self.begin(conversation, turn.clone())
+    }
+
+    /// A turn of the subagent's whose conversation is `conversation` began, which Codex named `turn`: it runs it, or,
+    /// where it comes after a turn it descends from was stopped, it is interrupted, ending the subagent if it has yet
+    /// to end, as its turn does.
+    fn begin(&mut self, conversation: &str, turn: String) -> Heard {
+        let parent = |native: &Native| match &native.within {
+            None => self.turns.own.clone(),
+            Some(within) => self.agents.get(within).and_then(Native::running_turn).map(str::to_owned),
+        };
+        // As T3 Code holds it, the turn of its parent's that runs as its turn starts, if one does, is what asked it.
+        let parent = self.agents.get(conversation).and_then(parent);
+        if let (Some(parent), Some(native)) = (parent, self.agents.get_mut(conversation)) {
+            native.asked_in = Some(parent);
+        }
+        let late = self.after_stopped(conversation);
+        let Some(native) = self.agents.get_mut(conversation) else { return Heard::Resolved(Vec::new()) };
+        if late {
+            let result = native.replied.clone();
+            native.end(TaskStatus::Interrupted, result, &self.turns);
+            return Heard::Late(turn);
+        }
+        native.begin(turn);
+        Heard::Resolved(Vec::new())
+    }
+
+    /// The turns of subagents' that run now and descend from the thread's own turn `turn`, each with its
+    /// conversation, which T3 Code interrupts with that turn.
+    pub(super) fn running_under(&self, turn: &str) -> Vec<(String, String)> {
+        let running = self.agents.iter().filter_map(|(conversation, native)| {
+            let running = native.running_turn()?;
+            self.descends(conversation, |asked_in| asked_in == turn).then(|| (conversation.clone(), running.to_owned()))
+        });
+        running.collect()
+    }
+
+    /// Whether a turn the subagent whose conversation is `conversation` descends from ended without completing.
+    fn after_stopped(&self, conversation: &str) -> bool {
+        self.descends(conversation, |turn| self.turns.stopped.contains(turn))
+    }
+
+    /// Whether the subagent whose conversation is `conversation` descends from a turn that is `from`: the turn it was
+    /// asked in, or one that the subagent that started it descends from, as T3 Code walks its ancestry.
+    fn descends(&self, conversation: &str, from: impl Fn(&str) -> bool) -> bool {
+        let mut at = self.agents.get(conversation);
+        while let Some(native) = at {
+            if native.asked_in.as_deref().is_some_and(&from) {
+                return true;
+            }
+            at = native.within.as_deref().and_then(|within| self.agents.get(within));
+        }
+        false
+    }
+
+    /// Takes what `notification`, of the conversation `within`, or else of the thread's own, and of its turn `turn`,
+    /// says of the subagents the conversation started, returning whether it said anything of them. Codex's word of how
+    /// one stands holds whichever turn it comes in, since a subagent outlives the turn that started it.
+    fn lifecycle(&mut self, within: Option<&str>, turn: Option<&str>, notification: &Notification) -> bool {
         let (item, completed) = match notification {
             Notification::ItemStarted(ItemNotification { item }) => (item, false),
             Notification::ItemCompleted(ItemNotification { item }) => (item, true),
@@ -122,7 +216,7 @@ impl Natives {
                             prompt: prompt.clone().unwrap_or_default(),
                             model: model.clone().filter(|model| !model.trim().is_empty()),
                         };
-                        self.start(within, conversation, started);
+                        self.start(within, turn, conversation, started);
                     }
                 }
             }
@@ -132,7 +226,7 @@ impl Natives {
                         continue;
                     };
                     let result = message.clone().unwrap_or_else(|| native.replied.clone());
-                    native.end(status, result);
+                    native.end(status, result, &self.turns);
                 }
             }
             ThreadItem::SubAgentActivity { id, kind: ActivityKind::Started, agent_thread_id, agent_path, model } => {
@@ -143,7 +237,7 @@ impl Natives {
                     prompt: String::new(),
                     model: model.clone().filter(|model| !model.trim().is_empty()),
                 };
-                self.start(within, agent_thread_id, started);
+                self.start(within, turn, agent_thread_id, started);
             }
             ThreadItem::SubAgentActivity { kind, agent_thread_id, .. } => {
                 let status = match kind {
@@ -153,7 +247,7 @@ impl Natives {
                 };
                 if let Some(native) = self.agents.get_mut(agent_thread_id).filter(|_| completed) {
                     let result = native.replied.clone();
-                    native.end(status, result);
+                    native.end(status, result, &self.turns);
                 }
             }
             _ => return false,
@@ -162,8 +256,8 @@ impl Natives {
     }
 
     /// Tells of the subagent that `started` in `conversation`, which the conversation `within` started, or else the
-    /// thread's own, and goes on with the turns its conversation started before then.
-    fn start(&mut self, within: Option<&str>, conversation: &str, started: Started) {
+    /// thread's own, in its turn `turn`, and goes on with the turns its conversation started before then.
+    fn start(&mut self, within: Option<&str>, turn: Option<&str>, conversation: &str, started: Started) {
         if self.agents.contains_key(conversation) {
             return;
         }
@@ -174,7 +268,10 @@ impl Natives {
         let Some(told) = told else { return };
         let mut native = Native {
             told,
+            within: within.map(str::to_owned),
+            asked_in: turn.map(str::to_owned),
             translator: None,
+            running: false,
             again: false,
             numbers: HashMap::new(),
             ended: false,
@@ -193,12 +290,19 @@ impl Native {
     fn begin(&mut self, turn: String) {
         self.again = self.translator.is_some();
         self.translator = Some(Translator::new(turn));
+        self.running = true;
         self.replied.clear();
     }
 
-    /// Hears `notification`, of the subagent's conversation, and of the turn `turn` if it names one, returning
-    /// Codex's ids for the requests it says Codex no longer waits on.
-    fn hear(&mut self, turn: Option<&str>, notification: Notification) -> Vec<RequestId> {
+    /// Codex's name for the subagent's turn that runs now, if one does.
+    fn running_turn(&self) -> Option<&str> {
+        self.translator.as_ref().filter(|_| self.running).map(Translator::turn)
+    }
+
+    /// Hears `notification`, of the subagent's conversation, and of the turn `turn` if it names one, where the
+    /// app-server's turns stand as `turns` says, returning Codex's ids for the requests it says Codex no longer waits
+    /// on.
+    fn hear(&mut self, turn: Option<&str>, notification: Notification, turns: &Turns) -> Vec<RequestId> {
         let Some(translator) = &mut self.translator else { return Vec::new() };
         if turn.is_some_and(|turn| turn != translator.turn()) {
             return Vec::new();
@@ -234,6 +338,9 @@ impl Native {
         }
         let interrupted = matches!(&notification, Notification::TurnCompleted(completed)
             if completed.turn.status == TurnStatus::Interrupted);
+        if let Notification::TurnCompleted(_) = notification {
+            self.running = false;
+        }
         let mut resolved = Vec::new();
         for step in translator.read(notification) {
             let step = match step {
@@ -256,7 +363,7 @@ impl Native {
                         Err(_) if interrupted => (TaskStatus::Interrupted, self.replied.clone()),
                         Err(why) => (TaskStatus::Failed, why),
                     };
-                    self.end(status, result);
+                    self.end(status, result, turns);
                     continue;
                 }
                 // What the subagent's conversation runs on, and how full its context is, are not its parent's.
@@ -276,11 +383,19 @@ impl Native {
         *self.numbers.entry(key).or_insert(next)
     }
 
-    /// The subagent ended as `status` says, coming to `result`, unless it ended already.
-    fn end(&mut self, status: TaskStatus, result: String) {
-        if !std::mem::replace(&mut self.ended, true) {
-            self.told.end(status, result);
+    /// The subagent ended as `status` says, coming to `result`, unless it ended already, where the app-server's turns
+    /// stand as `turns` says.
+    fn end(&mut self, status: TaskStatus, result: String, turns: &Turns) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
         }
+        // As T3 Code wakes the thread: for a subagent of its own that finished or failed while no turn of its own runs,
+        // which would hear of it from Codex, unless the turn that asked it was stopped.
+        let unread = self.within.is_none()
+            && matches!(status, TaskStatus::Completed | TaskStatus::Failed)
+            && turns.own.is_none()
+            && self.asked_in.as_ref().is_none_or(|turn| !turns.stopped.contains(turn));
+        self.told.end(status, result, unread);
     }
 }
 

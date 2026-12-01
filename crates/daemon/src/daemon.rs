@@ -26,7 +26,7 @@ use lithium_protocol::{
     ModelList, NewWorktree, Project, ProjectId, ProjectRepository, Remembered, Removable, RuntimeMode, Selection,
     SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
@@ -392,16 +392,26 @@ const SHARED_WORKSPACE: &str = "File restore requires an isolated worktree. This
      no longer need.";
 
 /// Whether the thread `id` among `threads` works in a worktree the daemon made for it, that no other thread works in,
-/// inside, or around, but its own children that have ended and have nothing to answer.
+/// inside, or around, but its own descendants, its children and theirs, that have ended and have nothing to answer,
+/// as T3 Code walks a thread's ancestry to find them.
 fn restorable(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> bool {
     let Some(served) = threads.get(&id).filter(|served| served.origin.worktree.is_some()) else { return false };
     let folder = PathBuf::from(served.thread.folder());
+    let descends = |thread: &Thread| {
+        let mut from = thread.delegated_from().map(|from| from.thread);
+        let mut seen = HashSet::new();
+        while let Some(parent) = from.filter(|parent| seen.insert(*parent)) {
+            if parent == id {
+                return true;
+            }
+            from = threads.get(&parent).and_then(|served| served.thread.delegated_from()).map(|from| from.thread);
+        }
+        false
+    };
     threads.iter().filter(|(other, _)| **other != id).all(|(_, other)| {
         let theirs = PathBuf::from(other.thread.folder());
         let apart = !theirs.starts_with(&folder) && !folder.starts_with(&theirs);
-        let settled_child =
-            other.thread.delegated_from().is_some_and(|from| from.thread == id) && other.thread.settled();
-        apart || settled_child
+        apart || (other.thread.settled() && descends(&other.thread))
     })
 }
 
@@ -1024,8 +1034,8 @@ impl Daemon {
 
     /// What rewinds the conversation of the thread `id` to before the user's message `message`, and with `files` puts
     /// its folder back as it was then, as [`Thread::rewind`] says; which, as in T3 Code, puts back only the folder of
-    /// a thread in a worktree the daemon made for it that no other thread works in, inside, or around, but a child of
-    /// its own that has ended and has nothing to answer. The error says, for the user, why it was not done.
+    /// a thread in a worktree the daemon made for it that no other thread works in, inside, or around, but a
+    /// descendant of its own that has ended and has nothing to answer. The error says, for the user, why it was not done.
     pub(crate) fn rewind(
         &self,
         id: ThreadId,

@@ -2091,11 +2091,14 @@ async fn replayed_at(at: &SocketPath, path: &str) -> Thread {
     recording.replay_at(at, &prompts.iter().map(String::as_str).collect::<Vec<_>>()).await.0
 }
 
-/// The tasks of the thread `thread`, once each has ended and been delivered, each with its child as it shows then.
-async fn subagents(path: &SocketPath, thread: ThreadId) -> Vec<(Task, Thread)> {
+/// The `count` tasks of the thread `thread`, once there are that many and each has ended and been delivered, each
+/// with its child as it shows then.
+async fn subagents(path: &SocketPath, thread: ThreadId, count: usize) -> Vec<(Task, Thread)> {
     let mut client = Client::join(&path.0).await;
     let mut parent = client.open(thread).await;
-    let ended = |thread: &Thread| thread.tasks.iter().all(|task| task.ended.is_some() && task.delivered.is_some());
+    let ended = |thread: &Thread| {
+        thread.tasks.len() == count && thread.tasks.iter().all(|task| task.ended.is_some() && task.delivered.is_some())
+    };
     client.follow_until(&mut parent, ended).await;
     let mut shown = Vec::new();
     for task in parent.tasks.clone() {
@@ -2123,8 +2126,7 @@ async fn a_subagent_of_codexs_runs_as_a_child_whose_answer_ends_its_task() {
 
     let kinds: Vec<_> = conversation(&thread).into_iter().map(|(kind, ..)| kind).collect();
     assert!(!kinds.contains(&ToolCall), "a subagent showed as a call: {thread:#?}");
-    let subagents = subagents(&path, thread.id).await;
-    assert_eq!(subagents.len(), 2);
+    let subagents = subagents(&path, thread.id, 2).await;
     for ((task, child), file) in subagents.iter().zip(["package.json", "tsconfig.json"]) {
         let shown = conversation(child);
         assert!(shown[0].0 == UserMessage && shown[0].1.starts_with(&format!("Read {file} ")), "{shown:?}");
@@ -2150,7 +2152,7 @@ async fn a_subagent_codex_sends_more_runs_again_as_a_new_task_on_its_child() {
     let path = SocketPath::new();
     let thread = replayed_at(&path, "t3code/subagent_continue/codex_transcript.ndjson").await;
 
-    let subagents = subagents(&path, thread.id).await;
+    let subagents = subagents(&path, thread.id, 2).await;
     let [(first, child), (again, _)] = &subagents[..] else { panic!("{subagents:#?}") };
     assert_eq!(first.child, again.child);
     assert_eq!(ending(first), (TaskStatus::Completed, "initial subagent response"));
@@ -2166,27 +2168,25 @@ async fn a_subagent_codex_sends_more_runs_again_as_a_new_task_on_its_child() {
     );
 }
 
-/// A subagent a subagent starts is a task of the child of the one that started it, as T3 Code shows it, after what
-/// that child showed as it started.
+/// A subagent a subagent starts is a task of the child of the one that started it, as T3 Code shows it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_subagents_own_subagent_is_a_task_of_its_child_after_what_the_child_showed() {
+async fn a_subagents_own_subagent_is_a_task_of_its_child() {
     let path = SocketPath::new();
     let mut thread = replayed_at(&path, "t3code/subagent_v2_nested/codex_transcript.ndjson").await;
 
-    let mut paths = Vec::new();
+    let mut titles = Vec::new();
     for _ in 0..3 {
-        let subagents = subagents(&path, thread.id).await;
+        let subagents = subagents(&path, thread.id, 1).await;
         let [(task, child)] = &subagents[..] else { panic!("{subagents:#?}") };
         assert_eq!(ending(task), (TaskStatus::Completed, "Hello."));
-        let after = task.after.map(|after| thread.items.iter().find(|item| item.id == after).unwrap().text.as_str());
-        paths.push((task.title.clone(), after.map(str::to_owned)));
+        assert_eq!(child.delegated_from.as_ref().map(|from| from.thread), Some(thread.id));
+        titles.push(task.title.clone());
         thread = child.clone();
     }
     assert!(thread.tasks.is_empty());
-    let asked = "Spawn one subagent and tell it to spawn its own subagent";
-    assert!(paths[0].1.as_ref().is_some_and(|after| after.starts_with(asked)), "{paths:?}");
-    assert_eq!(paths[1], ("/root/chain_level_1/chain_level_2".to_owned(), Some(String::new())));
-    assert_eq!(paths[2], ("/root/chain_level_1/chain_level_2/say_hello".to_owned(), Some("Run pwd".to_owned())));
+    let expected =
+        ["/root/chain_level_1", "/root/chain_level_1/chain_level_2", "/root/chain_level_1/chain_level_2/say_hello"];
+    assert_eq!(titles, expected);
 }
 
 /// What a subagent's subagent asks is asked in the thread's turn, as T3 Code asks it in the top-level parent's, and
@@ -2199,11 +2199,42 @@ async fn what_a_subagents_subagent_asks_is_asked_in_the_threads_turn() {
     let command = "Run printf 'nested approval fixture' > nested-approval.txt";
     let asked: Vec<_> = conversation(&thread).into_iter().filter(|(kind, ..)| *kind == PermissionRequest).collect();
     assert_eq!(asked, [(PermissionRequest, command, false)]);
-    let relays = subagents(&path, thread.id).await;
+    let relays = subagents(&path, thread.id, 1).await;
     let [(_, relay)] = &relays[..] else { panic!("{relays:#?}") };
-    let nested = subagents(&path, relay.id).await;
+    let nested = subagents(&path, relay.id, 1).await;
     let [(task, writer)] = &nested[..] else { panic!("{nested:#?}") };
     assert_eq!(ending(task), (TaskStatus::Completed, "Written."));
     assert_eq!(conversation(writer)[1], (ToolCall, command, false));
     assert!(!conversation(writer).iter().any(|(kind, ..)| *kind == PermissionRequest));
+}
+
+/// A subagent of the thread's own that finishes once the thread's turn has ended, which Codex leaves unread, wakes the
+/// thread's agent with its answer, as T3 Code wakes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_that_finishes_after_its_parents_turn_wakes_the_parent_with_its_answer() {
+    let mut recording = Recording::read("t3code/subagent_continue/codex_transcript.ndjson");
+    let prompt = recording.prompts().remove(0);
+    // The turn waits on the subagent no more, and the subagent answers after the turn ends.
+    let first = recording.processes[0].iter_mut().find(|exchange| exchange.sent["method"] == "turn/start").unwrap();
+    let thread_own = first.sent["params"]["threadId"].clone();
+    let read = |line: &String| serde_json::from_str::<Value>(line).unwrap();
+    let unwaited = first.written.drain(..).filter(|line| read(line)["params"]["item"]["tool"] != "wait");
+    let (late, kept): (Vec<String>, Vec<String>) = unwaited.partition(|line| {
+        let line = read(line);
+        let of = &line["params"]["threadId"];
+        of.is_string() && *of != thread_own && line["method"] != "turn/started"
+    });
+    first.written = kept.into_iter().chain(late).collect();
+    let path = SocketPath::new();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+
+    let thread = tokio::time::timeout(Duration::from_secs(20), converse(&path.0, &[&prompt])).await.unwrap();
+    // The recording's next turn answers the wake, running the subagent again.
+    let woken = tokio::time::timeout(Duration::from_secs(20), subagents(&path, thread.id, 2)).await;
+    assert!(woken.is_ok(), "the thread's agent was not woken");
+    let given = given.lock().unwrap();
+    let wake = given[0].iter().filter(|line| line["method"] == "turn/start").nth(1).unwrap();
+    let text = wake["params"]["input"][0]["text"].as_str().unwrap();
+    assert!(text.lines().any(|line| line == "initial subagent response"), "{text}");
 }
