@@ -2,10 +2,10 @@
 //! branch, and its agent. A project is added from here by typing its folder's path, renamed, removed, and given its
 //! own defaults for new threads, as T3 Code's sidebar of a folder for each project has them; where more than one
 //! machine can take a project, the list asks which first, as T3 Code's palette does. A thread is renamed, pinned,
-//! settled, and archived from here, as T3 Code's menu of a thread has them: within each project the pinned threads
-//! come first, then the active, and then the settled, under a row that opens to show them, as T3 Code's sidebar has
-//! its sections; and the archived threads show apart, in a list of their own, from which they are unarchived or
-//! deleted.
+//! settled, and archived from here, as T3 Code's menu of a thread has them. The list is laid out as T3 Code's sidebar
+//! that groups threads by project: the pinned threads first, above every project; then each project that has active
+//! threads, in a folder of them; then the settled threads, under a row that opens to show them. The archived threads
+//! show apart, in a list of their own, from which they are unarchived or deleted.
 //!
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
@@ -97,14 +97,13 @@ pub enum Chosen {
     TurnIntoProject(ThreadAt, String),
 }
 
-/// A row the cursor may be on: a group's, which is a project's or that of the projects that show as one, or a
-/// thread's.
+/// A row the cursor may be on: a group's, which is a project's or that of the projects that show as one, a thread's,
+/// or the row of the settled threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Spot {
     Project(Key),
     Thread(ThreadAt),
-    /// The row of a group's settled threads.
-    Settled(Key),
+    Settled,
 }
 
 /// What the list asks the user, at its foot: to choose, or to type in the row under its question.
@@ -170,11 +169,14 @@ pub struct List {
     behind: bool,
     /// Whether the list shows the archived threads, in place of the others.
     archive: bool,
-    /// The groups whose settled threads show, as their row was opened to show them.
-    open_settled: HashSet<Key>,
+    /// Whether the settled threads show, as their row was opened to show them.
+    settled_open: bool,
     /// The thread the screen shows, as the list was told when it last drew or took the keyboard: its row shows though
-    /// it is settled and its project's settled threads do not.
+    /// it is settled and the settled threads do not.
     here: Option<ThreadAt>,
+    /// The project of the new thread the screen shows, as the list was told when it last drew or took the keyboard,
+    /// whose folder shows though it has no active thread, as T3 Code's sidebar shows a draft with its project.
+    drafting: Option<ProjectAt>,
     /// Whether the palette covers the list, which then draws as it does without the keyboard.
     covered: bool,
     /// The time by the machine's clock, in seconds since the Unix epoch, for how long ago a thread was archived.
@@ -283,14 +285,19 @@ const REMOVE_KEYS: &[Hint] = &[Hint::own("ctrl+y", "remove"), Hint::own("any oth
 /// What the list asks of a folder to add, as T3 Code's palette begins it, in the home directory.
 const ADD_FROM: &str = "~/";
 
-/// A row of the list: a group of projects, above their threads, a thread, or the row of a group's settled threads.
+/// A row of the list: a group of projects, above their threads, a thread, or the row of the settled threads.
 enum Row<'a> {
     Project(Group<'a>),
-    /// A thread of the machine, and whether its group [spans machines](Group::spans_machines).
-    Thread(Machine, &'a ThreadSummary, bool),
-    /// The group's settled threads, `count` of them, which show under it while it is `open`.
+    /// A thread of `machine`, with whether its group [spans machines](Group::spans_machines), and the title of that
+    /// group where the thread shows outside its folder, as a pinned or a settled thread does.
+    Thread {
+        machine: Machine,
+        thread: &'a ThreadSummary,
+        among: bool,
+        project: Option<&'a str>,
+    },
+    /// The settled threads, `count` of them, which show under it while it is `open`.
     Settled {
-        group: Key,
         count: usize,
         open: bool,
     },
@@ -300,8 +307,8 @@ impl Row<'_> {
     fn spot(&self) -> Spot {
         match self {
             Row::Project(group) => Spot::Project(group.key),
-            Row::Thread(machine, thread, _) => Spot::Thread(At::new(*machine, thread.id)),
-            Row::Settled { group, .. } => Spot::Settled(*group),
+            Row::Thread { machine, thread, .. } => Spot::Thread(At::new(*machine, thread.id)),
+            Row::Settled { .. } => Spot::Settled,
         }
     }
 }
@@ -440,6 +447,9 @@ const RENAME_KEYS: &[Named] = &[Own("enter", "rename"), Own("esc", "cancel")];
 /// What the list of archived threads says while it has none, as T3 Code's archive does.
 const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
 
+/// What the list says where it has projects but no row to show, as T3 Code's sidebar does.
+const NO_THREADS: &[&str] = &["No threads yet"];
+
 /// What a [`List`] holds of one machine's, by its daemon's numbers.
 #[derive(Clone, Copy)]
 pub struct OnMachine<'a> {
@@ -555,7 +565,9 @@ impl List {
         let theme = app.theme();
         // Each line of the list is one row, cut to fit rather than wrapped, so that it takes the one row counted for
         // it, and the row chosen is always one drawn.
-        let title = Text::new(app, "").bold().wrap(WrapMode::None);
+        // The bar keeps its row while it says nothing, as it does wherever the list shows neither the archived threads
+        // nor any status, so that the rows under it never move as a status comes and goes.
+        let title = Text::new(app, "").bold().height(1).wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let bar = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&status);
         let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
@@ -601,8 +613,9 @@ impl List {
             cursor: None,
             behind: false,
             archive: false,
-            open_settled: HashSet::new(),
+            settled_open: false,
             here: None,
+            drafting: None,
             covered: false,
             now: Box::new(now),
             top: 0,
@@ -742,9 +755,9 @@ impl List {
     }
 
     /// Takes `thread`'s summary, of `machine`, in place of any the list holds. A thread chosen that this settles or
-    /// archives leaves chosen the next thread of its project after it that is not settled, as T3 Code goes on to it,
-    /// or else the row above it. Any other row chosen that this takes out of the rows leaves the row after it chosen,
-    /// or else the one before.
+    /// archives leaves chosen the next thread after it in its folder, or among the pinned, that is not settled, as T3
+    /// Code goes on to it, or else the row above it. Any other row chosen that this takes out of the rows leaves the
+    /// row after it chosen, or else the one before.
     pub fn update(&mut self, machine: Machine, thread: ThreadSummary) {
         let before = self.order();
         let (id, place) = (At::new(machine, thread.id), thread.place);
@@ -766,9 +779,9 @@ impl List {
             self.cursor = before[at + 1..].iter().chain(before[..at].iter().rev()).find(shown).copied();
             return;
         }
-        let in_project = |row: &&Spot| !matches!(row, Spot::Project(_));
+        let in_section = |row: &&Spot| matches!(row, Spot::Thread(_));
         let active = |row: &&Spot| matches!(row, Spot::Thread(other) if self.threads[other].place.settled.is_none());
-        let next = before[at + 1..].iter().take_while(in_project).filter(shown).find(active);
+        let next = before[at + 1..].iter().take_while(in_section).filter(shown).find(active);
         self.cursor = next.or_else(|| before[..at].iter().rev().find(shown)).copied();
     }
 
@@ -957,13 +970,21 @@ impl List {
         }
     }
 
-    /// Gives the list the keyboard, a page `behind` it or none, choosing the first thread that asks, but `shown`, the
-    /// thread the screen shows; else `shown`; else the row chosen before.
-    pub fn show(&mut self, behind: bool, shown: Option<ThreadAt>) {
+    /// Gives the list the keyboard, a page `behind` it or none, choosing the first thread that asks, but the thread
+    /// the screen shows, `here`; else that thread; else the row chosen before.
+    pub fn show(&mut self, behind: bool, here: &Here) {
         self.behind = behind;
         self.keyboard = true;
-        self.here = shown;
-        self.choose_for(shown);
+        self.take_here(here);
+        self.choose_for(here.thread);
+    }
+
+    /// Takes where the page the screen shows is, `here`: the thread it shows, or else the project of the new thread it
+    /// does.
+    fn take_here(&mut self, here: &Here) {
+        self.here = here.thread;
+        let drafting = here.thread.is_none().then(|| self.project_in(here.machine, here.folder)).flatten();
+        self.drafting = drafting.map(|project| At::new(here.machine, project.id));
     }
 
     /// Takes the keyboard from the list, which ends a confirmation it asks, and what it asks to be typed, and leaves
@@ -1119,7 +1140,8 @@ impl List {
     /// The thread in the `row`th row of threads, counted from 1, that the list shows but its archive, as T3 Code
     /// counts the rows its thread jumps reach.
     pub fn nth_thread(&self, row: u8, here: Option<ThreadAt>) -> Option<ThreadAt> {
-        let rows = rows(&self.projects, &self.threads, &self.scratch, false, &self.open_settled, self.row_shown(here));
+        let here = self.row_shown(here);
+        let rows = rows(&self.projects, &self.threads, &self.scratch, false, self.settled_open, here, self.drafting);
         let mut threads = rows.iter().filter_map(|row| match row.spot() {
             Spot::Thread(thread) => Some(thread),
             _ => None,
@@ -1130,7 +1152,7 @@ impl List {
     /// The rows the list shows, as [`rows`] gives them.
     fn rows(&self) -> Vec<Row<'_>> {
         let here = self.row_shown(self.here);
-        rows(&self.projects, &self.threads, &self.scratch, self.archive, &self.open_settled, here)
+        rows(&self.projects, &self.threads, &self.scratch, self.archive, self.settled_open, here, self.drafting)
     }
 
     /// The row `here`, the thread the screen shows, is in, if the list has it.
@@ -1237,10 +1259,8 @@ impl List {
             return match self.chosen(app) {
                 Some(Spot::Thread(id)) => Some(Chosen::Open(id)),
                 Some(Spot::Project(_)) => self.run(app, Command::NewThread, here),
-                Some(Spot::Settled(group)) => {
-                    if !self.open_settled.remove(&group) {
-                        self.open_settled.insert(group);
-                    }
+                Some(Spot::Settled) => {
+                    self.settled_open = !self.settled_open;
                     None
                 }
                 None => None,
@@ -1822,7 +1842,7 @@ impl List {
     /// machine's daemon that is down, and, while it has the keyboard, the row chosen and the keys that work there.
     /// Its rows show from the one that keeps the row chosen in view, or without the keyboard the open thread's.
     pub fn draw(&mut self, app: &App, here: &Here) {
-        self.here = here.thread;
+        self.take_here(here);
         if !self.covered {
             return self.draw_now(app, here);
         }
@@ -1866,7 +1886,8 @@ impl List {
             }
             status.push(said);
         }
-        let title = if self.archive { "Archived threads" } else { "Threads" };
+        // As T3 Code's sidebar has no title, the list's says only that it shows the archived threads, where it does.
+        let title = if self.archive { "Archived threads" } else { "" };
         let title = cut_end(app, title, inside);
         // The status shows whole, a column clear of the title, or not at all.
         let wide: usize = status.iter().map(|said| columns(app, &said.content)).sum();
@@ -1903,11 +1924,13 @@ impl List {
         self.rows.clear();
         self.drawn = 0;
         let open = self.row_shown(self.here);
-        let rows = rows(&self.projects, &self.threads, &self.scratch, self.archive, &self.open_settled, open);
+        let rows =
+            rows(&self.projects, &self.threads, &self.scratch, self.archive, self.settled_open, open, self.drafting);
         let empty = match () {
-            () if self.archive && rows.is_empty() => Some(NO_ARCHIVED),
-            () if self.projects.is_empty() && !self.archive && here.alone => Some(NO_PROJECT_OR_ALONE),
-            () if self.projects.is_empty() && !self.archive => Some(NO_PROJECT),
+            () if self.archive && rows.is_empty() => Some(&NO_ARCHIVED[..]),
+            () if self.projects.is_empty() && !self.archive && here.alone => Some(&NO_PROJECT_OR_ALONE[..]),
+            () if self.projects.is_empty() && !self.archive => Some(&NO_PROJECT[..]),
+            () if rows.is_empty() => Some(NO_THREADS),
             () => None,
         };
         if let Some(empty) = empty {
@@ -1921,10 +1944,10 @@ impl List {
             return;
         }
         let open = open.map(Spot::Thread);
-        // In the column a blank line sets each project off from what is above it.
+        // In the column a blank line sets each project, and the settled threads, off from what is above them.
         let mut lines: Vec<Option<&Row>> = Vec::new();
         for row in &rows {
-            if self.column && matches!(row, Row::Project(..)) && !lines.is_empty() {
+            if self.column && matches!(row, Row::Project(..) | Row::Settled { .. }) && !lines.is_empty() {
                 lines.push(None);
             }
             lines.push(Some(row));
@@ -1934,7 +1957,7 @@ impl List {
         if let Some(at) = at {
             // A project directly above the thread kept in view comes into view with it.
             let from = match (at.checked_sub(1).and_then(|above| lines[above]), lines[at]) {
-                (Some(Row::Project(..)), Some(Row::Thread(..))) => at - 1,
+                (Some(Row::Project(..)), Some(Row::Thread { .. })) => at - 1,
                 _ => at,
             };
             self.top = self.top.min(from).max((at + 1).saturating_sub(room));
@@ -1982,7 +2005,7 @@ impl List {
                     let shelf = cut_end(app, &shelf, across);
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
-                Row::Thread(machine, thread, among) => {
+                Row::Thread { machine, thread, among, project } => {
                     let at = At::new(*machine, thread.id);
                     let stands = self.row_stands(*machine, thread);
                     let (word, color) = stands.word(theme);
@@ -2011,6 +2034,8 @@ impl List {
                         }
                         shows
                     };
+                    // Outside its folder a row names its project, as T3 Code's row does, first after the title.
+                    let project = project.map(|title| one_line(app, title)).filter(|title| shows(title));
                     let running = match self.running_children(at) {
                         0 => String::new(),
                         count => format!("{count} running"),
@@ -2043,6 +2068,9 @@ impl List {
                     }
                     view.add(&Text::new(app, state).fg(color).width(state_columns as u16).wrap(WrapMode::None));
                     view.add(&title);
+                    if let Some(project) = project {
+                        view.add(&Text::new(app, format!("  {project}")).fg(theme.muted).wrap(WrapMode::None));
+                    }
                     if shows_running {
                         view.add(&Text::new(app, format!("  {running}")).fg(theme.muted).wrap(WrapMode::None));
                     }
@@ -2117,8 +2145,8 @@ impl List {
             (None, _) if self.archive => ARCHIVE_KEYS,
             (None, _) if self.projects.is_empty() => NO_PROJECT_KEYS,
             (None, Some(Spot::Project(_))) => PROJECT_KEYS,
-            (None, Some(Spot::Settled(group))) if self.open_settled.contains(&group) => OPEN_KEYS,
-            (None, Some(Spot::Settled(_))) => SHUT_KEYS,
+            (None, Some(Spot::Settled)) if self.settled_open => OPEN_KEYS,
+            (None, Some(Spot::Settled)) => SHUT_KEYS,
             (None, _) => THREAD_KEYS,
         };
         let place = self.chosen_thread(app).map(|(_, thread)| thread.place).unwrap_or_default();
@@ -2315,7 +2343,7 @@ fn comes_before(one: &Project, other: &Project) -> Ordering {
 
 /// The row chosen where none was: the first thread's, or else the first project's.
 fn first(rows: &[Row]) -> Option<Spot> {
-    let thread = rows.iter().find(|row| matches!(row, Row::Thread(..)));
+    let thread = rows.iter().find(|row| matches!(row, Row::Thread { .. }));
     thread.or(rows.first()).map(Row::spot)
 }
 
@@ -2343,13 +2371,15 @@ fn runs(state: ThreadState) -> bool {
     matches!(state, ThreadState::Working | ThreadState::Asking)
 }
 
-/// The rows of a list of `projects` and their `threads`: each group of projects, as [`group::groups`] has them where
-/// `scratch` holds each machine's scratch folder, above the threads of them all, in T3 Code's sections: those pinned
-/// and then the active, each newest first, and then the row of its settled threads, if it has any, under which they
-/// show, the most recently settled first, while the group is among those `open`, and under which `here`, the thread
-/// the screen shows, shows alone while it is not, as T3 Code's shut shelf keeps the thread that is open. With
-/// `archive`, the archived threads alone, under the groups that have any, the most recently archived first, as T3
-/// Code's archive lists them.
+/// The rows of a list of `projects` and their `threads`, laid out as T3 Code's sidebar that groups threads by project:
+/// the pinned threads first, the most recently pinned first; then each group of projects, as [`group::groups`] has
+/// them where `scratch` holds each machine's scratch folder, that has active threads, or holds `drafting`, the
+/// project of the new thread the screen shows, above its active threads, newest first; and then the row of the settled
+/// threads, if there are any, under which they show, the most recently settled first, while they are `open`, and
+/// under which `here`, the thread the screen shows, shows alone while they are not, as T3 Code's shut shelf keeps the
+/// thread that is open. A pinned or settled thread names its group, as it shows outside it. With `archive`, the
+/// archived threads alone, under the groups that have any, the most recently archived first, as T3 Code's archive
+/// lists them.
 /// The projects of every machine show together, in that order, as T3 Code's sidebar shows every environment's, those
 /// of this machine first where two are even.
 fn rows<'a>(
@@ -2357,8 +2387,9 @@ fn rows<'a>(
     threads: &'a HashMap<ThreadAt, ThreadSummary>,
     scratch: &HashMap<Machine, String>,
     archive: bool,
-    open: &HashSet<Key>,
+    open: bool,
     here: Option<ThreadAt>,
+    drafting: Option<ProjectAt>,
 ) -> Vec<Row<'a>> {
     // A child thread shows under its parent, not in a row of its own, while its parent is there.
     let shown = |(at, thread): &(&ThreadAt, &ThreadSummary)| {
@@ -2368,37 +2399,58 @@ fn rows<'a>(
     for (at, thread) in threads.iter().filter(shown).filter(|(_, thread)| thread.place.archived.is_some() == archive) {
         under.entry(At::new(at.machine, thread.project)).or_default().push((at.machine, thread));
     }
-    let mut rows = Vec::with_capacity(projects.len() + threads.len());
+    let mut folders = Vec::with_capacity(projects.len() + threads.len());
+    let (mut pinned, mut settled) = (Vec::new(), Vec::new());
     for group in group::groups(projects, scratch) {
-        let (key, among) = (group.key, group.spans_machines());
-        let thread_row = |(machine, thread)| Row::Thread(machine, thread, among);
+        let (among, title) = (group.spans_machines(), group.title());
+        let in_folder = |(machine, thread)| Row::Thread { machine, thread, among, project: None };
         let own = group.members().iter().filter_map(|(at, _)| under.remove(at));
         let mut threads: Vec<(Machine, &ThreadSummary)> = own.flatten().collect();
         if archive {
             if !threads.is_empty() {
-                rows.push(Row::Project(group));
+                folders.push(Row::Project(group));
                 threads.sort_unstable_by_key(|(machine, thread)| {
                     (std::cmp::Reverse((thread.place.archived, thread.id.0)), *machine)
                 });
-                rows.extend(threads.into_iter().map(thread_row));
+                folders.extend(threads.into_iter().map(in_folder));
             }
             continue;
         }
-        rows.push(Row::Project(group));
-        // A thread's number says which is newer only among its own daemon's, so each machine's show together.
-        threads.sort_unstable_by_key(|(machine, thread)| (*machine, std::cmp::Reverse(thread.id.0)));
-        let (mut settled, listed): (Vec<_>, Vec<_>) =
-            threads.into_iter().partition(|(_, thread)| thread.place.settled.is_some());
-        let (pinned, active): (Vec<_>, Vec<_>) =
-            listed.into_iter().partition(|(_, thread)| thread.place.pinned.is_some());
-        rows.extend(pinned.into_iter().chain(active).map(thread_row));
-        if !settled.is_empty() {
-            let open = open.contains(&key);
-            rows.push(Row::Settled { group: key, count: settled.len(), open });
-            settled.sort_by_key(|(machine, thread)| (std::cmp::Reverse((thread.place.settled, thread.id.0)), *machine));
-            settled.retain(|(machine, thread)| open || Some(At::new(*machine, thread.id)) == here);
-            rows.extend(settled.into_iter().map(thread_row));
+        let mut active = Vec::new();
+        for (machine, thread) in threads {
+            let apart = (machine, thread, among, title);
+            match thread.place {
+                place if place.settled.is_some() => settled.push(apart),
+                place if place.pinned.is_some() => pinned.push(apart),
+                _ => active.push((machine, thread)),
+            }
         }
+        let drafted = group.members().iter().any(|(at, _)| Some(*at) == drafting);
+        if active.is_empty() && !drafted {
+            continue;
+        }
+        folders.push(Row::Project(group));
+        // A thread's number says which is newer only among its own daemon's, so each machine's show together.
+        active.sort_unstable_by_key(|(machine, thread)| (*machine, std::cmp::Reverse(thread.id.0)));
+        folders.extend(active.into_iter().map(in_folder));
+    }
+    let apart = |(machine, thread, among, title): (Machine, &'a ThreadSummary, bool, &'a str)| Row::Thread {
+        machine,
+        thread,
+        among,
+        project: Some(title),
+    };
+    pinned.sort_unstable_by_key(|(machine, thread, ..)| {
+        (std::cmp::Reverse((thread.place.pinned, thread.id.0)), *machine)
+    });
+    let mut rows: Vec<Row> = pinned.into_iter().map(apart).chain(folders).collect();
+    if !settled.is_empty() {
+        rows.push(Row::Settled { count: settled.len(), open });
+        settled.sort_unstable_by_key(|(machine, thread, ..)| {
+            (std::cmp::Reverse((thread.place.settled, thread.id.0)), *machine)
+        });
+        settled.retain(|(machine, thread, ..)| open || Some(At::new(*machine, thread.id)) == here);
+        rows.extend(settled.into_iter().map(apart));
     }
     rows
 }
@@ -2428,7 +2480,7 @@ mod tests {
         let changed = settled(&app);
 
         let expected = [
-            "Threads 1 asking",
+            "1 asking",
             "project",
             "› asking Write the notes test",
             "working Fix the flaky test test",
@@ -2438,7 +2490,7 @@ mod tests {
         ];
         assert_eq!(rows(&listed_first)[..7], expected, "{listed_first}");
         let expected = [
-            "Threads 2 asking",
+            "2 asking",
             "site",
             "asking Plan the release test",
             "failed Deploy the site test",
@@ -2450,22 +2502,24 @@ mod tests {
         assert_eq!(rows(&changed)[..8], expected, "{changed}");
     }
 
-    /// Within each project the pinned threads come first, then the active, and then the settled, under a row of their
-    /// own that enter opens to show them, as T3 Code's sections have them; an archived thread shows only among the
-    /// archived threads, which v shows in place of the others.
+    /// Every thread shows, as T3 Code's sidebar that groups by project lays them out: the pinned above every project,
+    /// each active one in its project's folder, and the settled under a row of their own that enter opens, each
+    /// outside its folder naming its project. A project with no active thread has no folder, and its pinned and
+    /// settled threads show all the same. An archived thread shows only among the archived, which v shows in place
+    /// of the others.
     #[test]
-    fn each_project_lists_its_pinned_then_active_then_settled_threads_and_its_archived_ones_apart() {
+    fn every_thread_shows_pinned_above_the_projects_active_in_its_folder_and_settled_under_their_row() {
         let mut threads = threads();
-        let kept = |id, title, place| ThreadSummary { place, ..summary(id, PROJECT, title, ThreadState::Idle) };
-        threads.push(kept(5, "Pinned work", Place { pinned: Some(1), ..Place::default() }));
-        threads.push(kept(6, "Settled work", Place { settled: Some(1), ..Place::default() }));
-        threads.push(kept(7, "Archived work", Place { archived: Some(1), settled: Some(1), pinned: None }));
+        let kept = |id, folder, title, place| ThreadSummary { place, ..summary(id, folder, title, ThreadState::Idle) };
+        threads.push(kept(5, PROJECT, "Pinned work", Place { pinned: Some(1), ..Place::default() }));
+        threads.push(kept(6, PROJECT, "Settled work", Place { settled: Some(1), ..Place::default() }));
+        threads.push(kept(7, PROJECT, "Archived work", Place { archived: Some(1), settled: Some(1), pinned: None }));
+        threads.push(kept(8, "/srv/quiet", "Pinned aside", Place { pinned: Some(2), ..Place::default() }));
+        threads.push(kept(9, "/srv/quiet", "Settled aside", Place { settled: Some(2), ..Place::default() }));
         let (app, _) = listing(100, 24, threads);
         app.press("ctrl+t");
         let listed = settled(&app);
-        for _ in 0..3 {
-            app.press("down");
-        }
+        app.press("pagedown");
         app.press("enter");
         let opened = settled(&app);
         app.press("v");
@@ -2473,10 +2527,18 @@ mod tests {
         app.press("escape");
         let back = settled(&app);
 
-        let sections = ["Pinned work", "Write the notes", "Fix the flaky test", "Earlier question", "Settled", "site"];
-        assert!(in_order(&listed, &sections), "{listed}");
+        let pinned = ["Pinned aside quiet pinned test", "Pinned work project pinned test"];
+        let folders =
+            ["project", "Write the notes", "Fix the flaky test", "Earlier question", "site", "Deploy the site"];
+        let order: Vec<&str> = pinned.iter().chain(&folders).copied().chain(["▸ Settled 2"]).collect();
+        assert!(in_order(&rows(&listed).join("\n"), &order), "{listed}");
+        assert!(
+            !rows(&listed).contains(&"quiet".to_owned()),
+            "a project with no active thread has a folder:\n{listed}"
+        );
         assert!(!listed.contains("Settled work") && !listed.contains("Archived work"), "{listed}");
-        assert!(in_order(&opened, &["Earlier question", "Settled", "Settled work", "site"]), "{opened}");
+        let settled = ["▾ Settled 2", "Settled aside quiet test", "Settled work project test"];
+        assert!(in_order(&rows(&opened).join("\n"), &settled), "{opened}");
         assert!(archived.contains("Archived work") && !archived.contains("Write the notes"), "{archived}");
         assert!(back.contains("Write the notes") && !back.contains("Archived work"), "{back}");
     }
@@ -2603,7 +2665,7 @@ mod tests {
         let pressed_disconnected = settled(&app);
 
         let shown = ["project", "› working Fix the flaky test test", "▎ idle Earlier question test", "site"];
-        assert_eq!(rows(&unlisted)[1..5], shown);
+        assert_eq!(rows(&unlisted)[..4], shown);
         assert!(!unlisted.contains("Delete “"), "{unlisted}");
         assert!(before.contains("That thread has been deleted."), "{before}");
         assert!(before.contains("› site"), "the cursor did not take the row after:\n{before}");
@@ -2753,59 +2815,6 @@ mod tests {
         assert!(!said.contains("Write the notes worktree test"), "{said}");
     }
 
-    /// With no project, the list shows in place of any page, asking for one, which escape does not leave; a folder
-    /// typed after a adds its project, which then shows a new thread in it.
-    #[test]
-    fn with_no_project_the_list_asks_for_one_and_the_project_added_shows_a_new_thread_in_it() {
-        let (app, sent) = starting(80, 24, crate::screen::Start::Projects { agent: Some("test".to_owned()) });
-        app.proxy()
-            .send(DaemonMessage::List {
-                agents: vec!["test".to_owned()],
-                projects: Vec::new(),
-                remembered: Default::default(),
-                threads: Vec::new(),
-                choosing: Vec::new(),
-                accounts: Vec::new(),
-            })
-            .unwrap();
-        app.press("escape");
-        let asking = settled(&app);
-        app.press("a");
-        app.type_text("work/app");
-        app.press("enter");
-        let sent_then = adds(&sent.borrow());
-        app.proxy().send(DaemonMessage::Project { project: project("/home/someone/work/app") }).unwrap();
-        let added = settled(&app);
-
-        assert!(in_order(&asking, &["Threads", "What should we work on?", "a add project"]), "{asking}");
-        assert_eq!(sent_then, [ClientMessage::AddProject { folder: "~/work/app".to_owned() }]);
-        assert_eq!(rows(&added)[0], "new thread · app · test idle", "{added}");
-    }
-
-    /// What of `sent` adds a project, without the folders asked for as the path was typed.
-    fn adds(sent: &[ClientMessage]) -> Vec<ClientMessage> {
-        sent.iter().filter(|sent| matches!(sent, ClientMessage::AddProject { .. })).cloned().collect()
-    }
-
-    /// A project with no threads is listed still, and a path from `.` typed to add a project starts from the folder
-    /// of the project shown.
-    #[test]
-    fn a_project_with_no_threads_is_listed_and_a_path_from_here_is_added_from_the_project_shown() {
-        let (app, sent) = listing(80, 24, threads());
-        app.proxy().send(DaemonMessage::ProjectListed { project: project("/srv/empty") }).unwrap();
-        app.press("ctrl+t");
-        let listed = settled(&app);
-        app.press("a");
-        for _ in 0..2 {
-            app.press("backspace");
-        }
-        app.type_text("./docs");
-        app.press("enter");
-
-        assert!(rows(&listed).contains(&"empty".to_owned()), "{listed}");
-        assert_eq!(adds(&sent.borrow()), [ClientMessage::AddProject { folder: format!("{PROJECT}/./docs") }]);
-    }
-
     /// D on a project asks to confirm its removal, saying how many of its threads go with it, and only ctrl+y, once
     /// the question has shown for half a second, removes it, which the list then says.
     #[test]
@@ -2832,6 +2841,6 @@ mod tests {
         assert!(sent_early.is_empty(), "removed before the confirmation had shown for half a second");
         assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject { project: id }]);
         assert!(removed.contains("Removed “project”."), "{removed}");
-        assert_eq!(rows(&removed)[1..3], ["› site", "failed Deploy the site test"], "{removed}");
+        assert_eq!(rows(&removed)[..2], ["site", "› failed Deploy the site test"], "{removed}");
     }
 }
