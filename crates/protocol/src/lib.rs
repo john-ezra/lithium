@@ -123,7 +123,9 @@
 //! asks, and a [`ClientMessage::FollowTerminal`] follows again one the client showed, and no other; the daemon answers
 //! with the terminal's screen as it stands, then what its programs write, each as a [`DaemonMessage::Terminal`]; what a
 //! client types reaches it as [`ClientMessage::TerminalInput`]. Whether a terminal runs is part of the thread,
-//! [`Thread::terminal`], so every client of the thread knows, following it or not.
+//! [`Thread::terminal`], so every client of the thread knows, following it or not. A
+//! [`ClientMessage::CloseTerminal`] ends it, as the user asks: its shell and what it runs end, as they do when the
+//! thread is deleted.
 //!
 //! A [`ClientMessage::Delete`] deletes a thread: its agent is stopped, its terminal ended, its checkpoints let go of,
 //! and its record removed from disk, with the stored content no other thread refers to. The provider's own transcript
@@ -203,7 +205,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 61;
+pub const PROTOCOL_VERSION: u32 = 62;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,6 +410,12 @@ pub enum ClientMessage {
     FollowTerminal { thread: ThreadId, terminal: TerminalId, size: TerminalSize, following: u64 },
     /// Stops following the terminal of `thread`, which goes on running.
     LeaveTerminal { thread: ThreadId },
+    /// Ends the terminal of `thread` that runs, as the user asks, whether or not this connection follows it: every
+    /// process in its shell's session is asked to end, and then killed. Each connection that follows it is told as
+    /// for a terminal whose shell exited, with its last screen and [`TerminalEvent::Ended`], and the thread says none
+    /// runs once they have all gone. It has no answer of its own, and does nothing for a thread that has no terminal
+    /// running, or that the daemon does not have.
+    CloseTerminal { thread: ThreadId },
     /// Hands `bytes` to the programs in the terminal of `thread` that this connection follows, as if typed: the keys
     /// the user pressed, encoded as the terminal's programs asked, and what the user pasted. Typing makes the
     /// connection the one whose room the terminal takes. With `reply`, the bytes are instead what the connection's
@@ -1157,7 +1165,7 @@ pub enum ThreadEvent {
     HeadChanged {
         head: Option<Head>,
     },
-    /// A terminal started for the thread, or the shell of the one that ran exited.
+    /// A terminal started for the thread, or the one that ran ended, its shell having exited or a client closed it.
     Terminal {
         running: bool,
     },
@@ -1436,8 +1444,9 @@ pub struct Thread {
     pub head: Option<Head>,
     /// Whether the folder is in a worktree the daemon made for the thread when it started.
     pub worktree: bool,
-    /// Whether a terminal runs for the thread, on the daemon's machine. It runs as long as its shell does, which no
-    /// daemon that stops leaves running, so a thread the daemon has just come back with has none.
+    /// Whether a terminal runs for the thread, on the daemon's machine. It runs as long as its shell does, or until a
+    /// client closes it, and no daemon that stops leaves one running, so a thread the daemon has just come back with
+    /// has none.
     pub terminal: bool,
     /// What the thread's agent runs on, as its provider last said, which the thread keeps: after the daemon restarts,
     /// what it last ran on until the provider says otherwise.
