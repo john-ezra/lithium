@@ -7662,13 +7662,14 @@ mod tests {
     }
 
     /// A thread delegated to on another machine has no row of its own while the thread that delegated it is listed,
-    /// whose row stands for it, as T3 Code's sidebar lists no subagent; and it has one where that thread is not listed,
-    /// as one archived or deleted is not.
+    /// whose row stands for it, as T3 Code's sidebar lists no subagent, though neither is on this machine; and it has
+    /// one where that thread is not listed, as one archived or deleted is not.
     #[test]
     fn a_child_on_another_machine_has_no_row_while_its_parent_is_listed_and_one_once_it_is_not() {
         const APP: &str = "/Users/someone/app";
-        let (app, machines, _) = among(100, 24, Start::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
-        let mini = machines.named("mini").unwrap();
+        let machines = &["studio", "mini"];
+        let (app, machines, _) = among(100, 24, Start::Thread(Box::new(earlier())), machines, |_| Machine::HERE);
+        let (studio, mini) = (machines.named("studio").unwrap(), machines.named("mini").unwrap());
         let list = |threads: Vec<ThreadSummary>| {
             let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
             let projects = projects_of(&threads);
@@ -7690,11 +7691,12 @@ mod tests {
             summary(1, APP, "Port the app", ThreadState::Working),
             summary(2, APP, "Review the port", ThreadState::Idle),
         ];
-        app.proxy().send(list(here)).unwrap();
+        app.proxy().send(On { machine: studio, said: list(here) }).unwrap();
         app.proxy().send(On { machine: mini, said: list(far) }).unwrap();
         app.press("ctrl+t");
         let listed = settled(&app);
-        app.proxy().send(DaemonMessage::Unlisted { thread: ThreadId(2) }).unwrap();
+        let unlisted = DaemonMessage::Unlisted { thread: ThreadId(2) };
+        app.proxy().send(On { machine: studio, said: unlisted }).unwrap();
         let unlisted = settled(&app);
 
         assert!(listed.contains("Plan the release") && !listed.contains("Port the app"), "{listed}");

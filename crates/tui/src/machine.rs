@@ -59,7 +59,7 @@ impl Children {
     }
 
     /// The child of `task`: a thread of `on`, or, for a task delegated to another machine, of that machine as its
-    /// daemon named it, which is known here only where that daemon is this machine's; none where it is not known.
+    /// daemon named it; none where it is not known.
     pub fn of(&self, task: &Task) -> Option<ThreadAt> {
         match &task.machine {
             None => Some(At::new(self.on, task.child)),
@@ -68,10 +68,11 @@ impl Children {
     }
 
     /// The thread `child` of the machine `on`'s daemon named `machine`, for a task delegated there, as [`Self::of`]
-    /// knows it.
+    /// knows it. A daemon's name for a member it learned of through the group is the group's name for it, so the name
+    /// is this machine's daemon's for the same machine wherever `on` is; this machine itself, which its daemon names
+    /// for no client, is not found so.
     pub fn elsewhere(&self, machine: &str, child: ThreadId) -> Option<ThreadAt> {
-        let machine = self.machines.named(machine).filter(|_| self.on == Machine::HERE)?;
-        Some(At::new(machine, child))
+        Some(At::new(self.machines.named(machine)?, child))
     }
 }
 

@@ -2,8 +2,7 @@
 //! the thread that delegated it, and has no row of its own while that thread is listed beside it, the parent's row
 //! standing for it, as for its own children in turn. A child of the parent's own machine names its parent itself. A
 //! child on another machine is an ordinary thread of that machine's daemon, which knows nothing of the parent, so the
-//! parent names it, by the name its own daemon gives that machine, which the interface knows only for a parent on
-//! this machine, as [`Children`] does. A child the interface cannot find so is no one's, and keeps a row of its own,
+//! parent names it, by the name its own daemon gives that machine, which the interface finds as [`Children`] does. A child the interface cannot find so is no one's, and keeps a row of its own,
 //! as T3 Code lists a task whose parent it does not list, so that it is never hidden where the parent's view of its
 //! agents cannot open it.
 
