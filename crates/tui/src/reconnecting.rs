@@ -6,7 +6,7 @@
 use crate::link::Link;
 use crate::machine::{Machine, Machines};
 use crate::screen::Start;
-use crate::testing::{TestDirectory, rows, settled};
+use crate::testing::{TestDirectory, lists, rows, settled};
 use lithium_protocol::{
     ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, SendId, Thread, ThreadEvent, ThreadId, decode,
     encode,
@@ -266,8 +266,7 @@ impl Interface {
     fn list(&self, titles: &[&str]) -> String {
         self.app.press("ctrl+t");
         self.once(&format!("the list of {titles:?}"), |frame| {
-            rows(frame).first().is_some_and(|bar| bar.starts_with("Threads"))
-                && titles.iter().all(|title| frame.contains(title))
+            lists(frame) && titles.iter().all(|title| frame.contains(title))
         })
     }
 
