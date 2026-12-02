@@ -2864,14 +2864,17 @@ impl Screen {
         let labels: Vec<String> = self.attached.iter().map(attach::upload_label).collect();
         let labels: Vec<String> = labels.iter().map(|label| format!("[{label}]")).collect();
         self.tray.set_text(cut_end(app, &labels.join(" "), usize::from(inside))).visible(tray > 0);
-        self.message.height(given.message - tray).visible(!subagent);
+        // As T3 Code's home shows no composer until it knows where its draft starts, a new thread with no folder yet
+        // takes no message.
+        let unplaced = self.unplaced();
+        self.message.height(given.message - tray).visible(!subagent && !unplaced);
         self.subagent_bar.visible(subagent);
         self.message_box.height(given.message + 2);
-        self.composer.visible(given.message > 0);
+        self.composer.visible(given.message > 0 && !unplaced);
         // A widget hidden loses the keyboard, which the message box has whenever the page has it but while the branch
         // of a worktree is typed, or find is open, or the page is a subagent's child, which takes no message.
         let naming = self.choice.has_keyboard();
-        let takes = !naming && !self.find.is_open() && !subagent;
+        let takes = !naming && !self.find.is_open() && !subagent && !unplaced;
         if given.message > 0 && self.over.is_none() && !self.message.is_focused() && takes {
             self.message.focus();
         }
@@ -4251,6 +4254,7 @@ impl Screen {
         }
         self.refresh(app);
         self.visit();
+        self.find_home(app);
     }
 
     /// Tells the daemon the user has seen how the last turn of the thread shown ended, as T3 Code records a visit, if
@@ -4632,10 +4636,12 @@ impl Screen {
     /// to where T3 Code's home starts its draft: the project first in the list, as soon as any machine lists one, and
     /// else, once every machine reached has listed none, a thread without a project, on the machine that would start
     /// one. As T3 Code's home waits for every machine before it says there is no project, the page asks nothing until
-    /// then. A page without a project moves on to a project listed later, and one in a project stays.
+    /// then. A page without a project moves on to a project listed later, and one in a project stays. Nothing moves
+    /// while a view shows in the page's place or over it.
     fn find_home(&mut self, app: &App) {
         let Shown::New(New { named, carried, folder, stage: Stage::Typing, .. }) = &self.shown else { return };
-        if !self.homing || !self.message.text().is_empty() || !self.attached.is_empty() {
+        // As T3 Code starts its draft only while its home still shows, a view over the page holds it until it goes.
+        if !self.homing || self.over.is_some() || !self.message.text().is_empty() || !self.attached.is_empty() {
             return;
         }
         let project = self.list.home(None).map(|(machine, project)| (machine, project.folder.clone()));
