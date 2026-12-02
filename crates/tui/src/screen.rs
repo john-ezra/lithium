@@ -1247,6 +1247,11 @@ fn column_said(column: Column, shows: bool) -> String {
     }
 }
 
+/// What the page says of a first message sent while the folder of its new thread moves to `branch`.
+fn still_switching(branch: &str) -> String {
+    format!("The folder is still switching to {branch}; send once it has.")
+}
+
 /// Whether `command` is of the page's commands whose keys act before find's and the menu's, and are the message box's
 /// at no time, which take their keys even where they do nothing then.
 fn page_first(command: Command) -> bool {
@@ -1767,8 +1772,10 @@ impl Screen {
             }
             DaemonMessage::Switched { folder, refused, .. } => {
                 let at = (machine, folder.clone());
-                if self.switching.as_ref().is_some_and(|(machine, folder, _)| (*machine, folder) == (at.0, &at.1)) {
-                    self.switching = None;
+                if self.switching.as_ref().is_some_and(|(machine, folder, _)| (*machine, folder) == (at.0, &at.1))
+                    && let Some((_, _, branch)) = self.switching.take()
+                {
+                    self.notes.retain(|note| *note != still_switching(&branch));
                 }
                 if machine == self.on && self.shown_folder().as_ref() == Some(folder) {
                     // Which branch is the folder's own has changed, and so may what a new worktree starts from.
@@ -3015,6 +3022,14 @@ impl Screen {
             return Some(format!("From {from}"));
         }
         Some(self.switching_of(new).map_or_else(|| branch_shown(app, Some(head), false), str::to_owned))
+    }
+
+    /// Why the first message of the new thread shown cannot start it now, in words for the user, if it cannot: while
+    /// its folder is moving to another branch, as T3 Code's draft takes a branch only once Git has checked it out, the
+    /// thread would start in the checkout as it was, and have it change under it.
+    fn start_waits(&self) -> Option<String> {
+        let Shown::New(new) = &self.shown else { return None };
+        self.switching_of(new).map(still_switching)
     }
 
     /// Whether the new thread shown may choose its branch, as T3 Code's branch selector offers it: where it may choose
@@ -5362,6 +5377,10 @@ impl Screen {
         }
         if self.editing().is_some() {
             return self.end_edit(app, Edited::Saved);
+        }
+        if let Some(why) = self.start_waits() {
+            self.note(why);
+            return self.refresh(app);
         }
         let worktree = match &self.shown {
             Shown::New(new) => self.choice.wanted().map(|wanted| NewWorktree { base: self.base_of(new), ..wanted }),
