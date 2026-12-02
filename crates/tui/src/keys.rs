@@ -387,11 +387,6 @@ impl Hint {
         Self { key: Cow::Borrowed(key), does, command: None, yields: false }
     }
 
-    pub fn yielding(mut self) -> Self {
-        self.yields = true;
-        self
-    }
-
     /// The key it names, for a click on it to press, where it names one key and not several or any.
     pub fn pressed(&self) -> Option<KeyEvent> {
         key_named(&self.key)

@@ -1,5 +1,5 @@
-//! A view's keys line. A view says once which keys work in it now, as [`Hint`]s, the most useful first; its line
-//! names as many as fit on one row, and last the key that shows the rest: the keys view, which lists every hint the
+//! A view's keys line. A view says once which keys work in it now, as [`Hint`]s, the most useful first; its line, where
+//! it has one, names as many as fit on one row, and last the key that shows the rest: the keys view, which lists every hint the
 //! line was given, so that the two cannot say different things. A click on a key the line names presses it, so every
 //! key a view names is within reach of the mouse too.
 //!

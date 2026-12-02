@@ -377,11 +377,6 @@ pub(crate) fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {
     event(ThreadEvent::ItemStarted { item: ItemId(id), kind, text: text.to_owned(), at: None })
 }
 
-/// The keys named under the message box, which is the last thing on the screen.
-pub(crate) fn keys(frame: &str) -> &str {
-    frame.lines().rfind(|line| !line.trim().is_empty()).unwrap().trim()
-}
-
 /// What `row` holds behind the line down its left side, if it has one.
 fn behind_line(row: &str) -> Option<&str> {
     row.split_once('┃').map(|(_, held)| held.trim())

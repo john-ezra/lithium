@@ -48,7 +48,7 @@ pub enum Key {
 }
 
 /// Said by the conversation shown when it comes to be scrolled away from its end, or back to it, or to be longer than
-/// its rows, or no longer, which the keys line follows.
+/// its rows, or no longer, which the page's keys follow.
 pub struct Scrolled;
 
 /// A thread's conversation, and the widgets that show it.
@@ -222,7 +222,7 @@ impl Conversation {
         });
         conversation.borrow_mut().draw_afresh(app);
         scroll.scroll_to_bottom();
-        // The keys line names the keys that scroll, and the one back to the end, only while they would move it.
+        // The page's keys hold those that scroll, and the one back to the end, only while they would move it.
         let (me, proxy, told) = (Rc::downgrade(&conversation), app.proxy(), Cell::new((false, false)));
         scroll.on_scroll(move |_, _| {
             let Some(conversation) = me.upgrade() else { return };
@@ -1720,7 +1720,7 @@ impl Conversation {
         });
     }
 
-    /// Whether the user is choosing among the lines of the steps, which the keys line then names the keys for.
+    /// Whether the user is choosing among the lines of the steps, which the page then names the keys for.
     pub fn chooses_steps(&self) -> bool {
         self.marked.is_some()
     }
@@ -3252,27 +3252,22 @@ mod tests {
         assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");
     }
 
-    /// Escape stops the running turn, and only then does it do anything, so the keys offer it only while a turn runs.
-    /// A message's turn runs from the moment the daemon begins to give the message to the agent, while the message
+    /// Escape stops the running turn, and only then does it do anything. A message's turn runs from the moment the daemon begins to give the message to the agent, while the message
     /// still waits, so escape interrupts a message that waits while no turn shows as running, by naming it.
     #[test]
-    fn escape_interrupts_the_running_turn_and_the_keys_offer_it_only_while_a_turn_runs() {
+    fn escape_interrupts_the_running_turn_and_nothing_while_none_runs() {
         let (app, sent) = screen();
-        let idle = app.render().text();
         app.press("escape");
         let sent_while_idle = sent.borrow().clone();
 
         app.proxy().send(waiting(2, "Ping")).unwrap();
-        let being_given = app.render().text();
+        app.render();
         app.press("escape");
         app.proxy().send(event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })).unwrap();
-        let running = app.render().text();
+        app.render();
         app.press("escape");
 
-        assert!(!keys(&idle).contains("esc"), "offered with no turn running:\n{idle}");
         assert!(sent_while_idle.is_empty(), "escape sent {sent_while_idle:?} with no turn running");
-        assert!(keys(&being_given).contains("esc interrupt"), "not offered as the message is given:\n{being_given}");
-        assert!(keys(&running).contains("esc interrupt"), "not offered while a turn runs:\n{running}");
         let interrupt = ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) };
         assert_eq!(unnamed(&sent.borrow()), [interrupt.clone(), interrupt]);
     }
@@ -3295,7 +3290,6 @@ mod tests {
 
         assert!(in_order(&frame, &["Earlier answer", why, "The command printed marker-done."]), "{frame}");
         assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");
-        assert!(keys(&frame).contains("esc interrupt"), "no interrupt is offered:\n{frame}");
         assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
     }
 
@@ -3578,9 +3572,9 @@ mod tests {
         assert_eq!(rows[rows.len() - 2..], ["ctrl+y allow", "ctrl+n deny"], "{frame}");
     }
 
-    /// Once the daemon cannot be reached, the keys offer nothing that needs it, and those keys do nothing.
+    /// Once the daemon cannot be reached, the request offers no answer, and neither its keys nor escape do anything.
     #[test]
-    fn once_the_daemon_is_gone_the_keys_offer_no_send_interrupt_or_answer() {
+    fn once_the_daemon_is_gone_the_request_offers_no_answer_and_no_key_answers_or_interrupts() {
         let (app, sent) = asked();
         app.proxy().send(dropped()).unwrap();
 
@@ -3589,8 +3583,6 @@ mod tests {
             app.press(key);
         }
 
-        let offered = ["enter", "esc", "ctrl+y", "ctrl+n"].iter().any(|key| keys(&frame).contains(key));
-        assert!(!offered, "the keys offer what needs the daemon:\n{frame}");
         assert_eq!(panel(&frame).first(), Some(&format!("? {WRITE}")), "the request no longer shows:\n{frame}");
         assert!(!panel(&frame).iter().any(|row| row.contains("ctrl+")), "the panel offers the keys:\n{frame}");
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
@@ -3617,7 +3609,6 @@ mod tests {
             assert!(frame.contains(&format!("○ {WRITE}")), "the call does not show as a call:\n{frame}");
             assert_eq!(frame.matches(WRITE).count(), 1, "the request still shows:\n{frame}");
             assert!(!frame.contains("content: Two"), "the request's input still shows:\n{frame}");
-            assert!(!keys(&frame).contains("allow"), "still offered:\n{frame}");
         }
     }
 
@@ -3651,7 +3642,7 @@ mod tests {
 
     /// A question is pinned above the message box: its line, a row for each choice with what it says of it, a row
     /// for the user's own words, and the keys that choose, the first choice marked. In the conversation it is marked
-    /// as asking, and the keys under the message box are the ones they always are.
+    /// as asking.
     #[test]
     fn a_question_is_pinned_above_the_message_box_with_its_choices_and_the_keys_that_choose() {
         for width in [100, 60] {
@@ -3668,7 +3659,6 @@ mod tests {
             ];
             assert_eq!(panel(&frame), shown, "{frame}");
             assert!(frame.contains("? Which library? · asking"), "the question is not marked as asking:\n{frame}");
-            assert!(keys(&frame).starts_with("esc interrupt · ctrl+t threads"), "{frame}");
         }
     }
 
@@ -4012,9 +4002,9 @@ mod tests {
     /// that no key chooses among choices that do not show.
     #[test]
     fn on_a_short_terminal_a_questions_choices_and_keys_show_whole_or_not_at_all() {
-        let (app, _) = questioned(80, 12, vec![features()]);
+        let (app, _) = questioned(80, 11, vec![features()]);
         let whole = settled(&app);
-        app.resize(80, 11);
+        app.resize(80, 10);
         let none = settled(&app);
 
         assert_eq!(panel(&whole).len(), 7, "{whole}");
