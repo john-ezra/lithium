@@ -1,6 +1,8 @@
 //! The Linear issues of the teams the user's projects are bound to, which ctrl+l shows as a dialog, grouped by team, as
-//! T3 Code's issues page lists them, with what its settings say of the connection: the personal API key, taken here and
-//! shown only as dots while it is typed, and the teams the project shown reads its issues from.
+//! T3 Code's issues page lists them, with what its settings say of the connection and the teams the project shown
+//! reads its issues from. The same view, as Settings' Source control & issues, takes the personal API key, shown only
+//! as dots while it is typed, as T3 Code's settings take it; the issues of a daemon with no key say to add one there,
+//! as T3 Code's issues page lists nothing of a tracker not connected.
 //!
 //! An issue chosen is linked to the thread shown, or unlinked, as T3 Code's "Link to this thread" does, and a new
 //! thread can be started from it, in the project bound to its team, with the issue in its box.
@@ -126,13 +128,27 @@ impl Issues {
         }
     }
 
-    /// Shows the view, and gives what to ask the daemon: how the connection stands, after which the issues are
+    /// Shows the issues, and gives what to ask the daemon: how the connection stands, after which the issues are
     /// listed again.
     pub fn show(&mut self) -> Asked {
+        self.shown(Stage::Issues)
+    }
+
+    /// Shows the connection, to take a personal API key, and gives what to ask the daemon: how the connection stands.
+    pub fn show_key(&mut self) -> Asked {
+        self.shown(Stage::Key)
+    }
+
+    fn shown(&mut self, stage: Stage) -> Asked {
         self.view.visible(true);
-        self.stage = Stage::Issues;
+        self.stage = stage;
         self.failed = None;
         self.status_ask(LinearAsk::Status)
+    }
+
+    /// Whether the view shows the connection, rather than the issues.
+    pub fn shows_key(&self) -> bool {
+        self.stage == Stage::Key
     }
 
     pub fn hide(&mut self) {
@@ -170,11 +186,6 @@ impl Issues {
             LinearAnswer::Status { status } if request == self.asked => {
                 self.said = Some(status.clone());
                 self.failed = None;
-                match () {
-                    () if !status.connected => self.stage = Stage::Key,
-                    () if self.stage == Stage::Key => self.stage = Stage::Issues,
-                    () => {}
-                }
                 if status.account.is_some() && !status.bindings.is_empty() {
                     let asked = self.ask(LinearAsk::Issues { state: IssueListState::Open });
                     self.listing = self.requests;
@@ -235,11 +246,7 @@ impl Issues {
     fn key_typed(&mut self, key: &KeyEvent, reachable: bool) -> Option<Asked> {
         if key.matches("escape") {
             self.typed.clear();
-            if !self.said.as_ref().is_some_and(|said| said.connected) {
-                return Some(Asked::Back);
-            }
-            self.stage = Stage::Issues;
-            return None;
+            return Some(Asked::Back);
         }
         if key.matches("enter") {
             if !reachable || self.typed.trim().is_empty() {
@@ -309,7 +316,6 @@ impl Issues {
         }
         let connected = self.said.as_ref().is_some_and(|said| said.connected);
         match () {
-            () if key.matches("k") => self.stage = Stage::Key,
             () if key.matches("r") => return Some(self.status_ask(LinearAsk::Status)),
             () if key.matches("x") && connected => return Some(self.status_ask(LinearAsk::Disconnect)),
             () if key.matches("t") && self.connected() && here.project.is_some() => {
@@ -407,7 +413,8 @@ impl Issues {
         let Some(said) = &self.said else { return Line::text(" Linear", theme.muted) };
         let workspace = said.workspace.as_deref().map(|workspace| format!(" · {}", one_line(app, workspace)));
         let summary = match (&said.account, said.connected) {
-            (_, false) => "Not connected. Add a personal api key to list its issues.".to_owned(),
+            (_, false) if self.stage == Stage::Key => "Not connected.".to_owned(),
+            (_, false) => "Not connected. Add a key in Settings · Source control & issues.".to_owned(),
             (None, true) => said.detail.clone().unwrap_or_else(|| "The saved credential was rejected.".to_owned()),
             (Some(account), true) => {
                 let account = one_line(app, account);
@@ -523,7 +530,7 @@ impl Issues {
         match self.stage {
             Stage::Key => [
                 (reachable && !self.typed.is_empty()).then_some(Hint::own("enter", "connect")),
-                Some(if connected { Hint::own("esc", "cancel") } else { Hint::own("esc", "back") }),
+                Some(Hint::own("esc", "back")),
                 Some(Hint::own("ctrl+c", "quit")),
             ]
             .into_iter()
@@ -551,7 +558,6 @@ impl Issues {
                     (reachable && chosen.is_some()).then_some(Hint::own("n", "new thread")),
                     (reachable && self.connected() && here.project.is_some()).then_some(Hint::own("t", "teams")),
                     reachable.then_some(Hint::own("r", "refresh")),
-                    reachable.then_some(if connected { Hint::own("k", "replace key") } else { Hint::own("k", "key") }),
                     (reachable && connected).then_some(Hint::own("x", "disconnect")),
                     Some(Hint::own("esc", "back")),
                     Some(Hint::own("ctrl+c", "quit")),
@@ -603,8 +609,7 @@ mod tests {
     #[test]
     fn the_key_shows_only_as_dots_and_an_issue_chosen_links_to_the_thread_shown() {
         let (app, sent) = listing(100, 24, threads());
-        app.press("ctrl+l");
-        settled(&app);
+        in_settings(&app, &["Source control & issues"]);
         assert_eq!(asked(&sent), LinearAsk::Status);
         answer(&app, &sent, LinearAnswer::Status { status: LinearStatus::default() });
         app.paste(KEY);
@@ -612,6 +617,10 @@ mod tests {
         assert!(typed.contains(&"•".repeat(KEY.len())) && !typed.contains(KEY), "{typed}");
         app.press("enter");
         assert_eq!(asked(&sent), LinearAsk::Connect { key: KEY.to_owned() });
+        (0..2).for_each(|_| app.press("escape"));
+        app.press("ctrl+l");
+        settled(&app);
+        assert_eq!(asked(&sent), LinearAsk::Status);
         let project = project_of(PROJECT);
         let status = LinearStatus {
             connected: true,

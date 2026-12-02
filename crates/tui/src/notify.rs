@@ -31,6 +31,9 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// Every way, in the order T3 Code's setting offers them.
+    pub const ALL: [Mode; 4] = [Mode::Off, Mode::Notifications, Mode::Sound, Mode::NotificationsWithSound];
+
     /// The word the choice is kept by, T3 Code's own.
     fn word(self) -> &'static str {
         match self {
@@ -42,38 +45,16 @@ impl Mode {
     }
 
     fn from_word(word: &str) -> Self {
-        [Mode::Notifications, Mode::Sound, Mode::NotificationsWithSound]
-            .into_iter()
-            .find(|mode| mode.word() == word)
-            .unwrap_or_default()
+        Mode::ALL.into_iter().find(|mode| mode.word() == word).unwrap_or_default()
     }
 
     /// What T3 Code calls it.
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Mode::Off => "Off",
             Mode::Notifications => "Notifications only",
             Mode::Sound => "Sound only",
             Mode::NotificationsWithSound => "Notifications with sound",
-        }
-    }
-
-    /// What the list's keys call the command that chooses the next, after its key.
-    pub fn hint(self) -> &'static str {
-        match self {
-            Mode::Off => "notify off",
-            Mode::Notifications => "notify desktop",
-            Mode::Sound => "notify sound",
-            Mode::NotificationsWithSound => "notify both",
-        }
-    }
-
-    fn next(self) -> Self {
-        match self {
-            Mode::Off => Mode::Notifications,
-            Mode::Notifications => Mode::Sound,
-            Mode::Sound => Mode::NotificationsWithSound,
-            Mode::NotificationsWithSound => Mode::Off,
         }
     }
 
@@ -179,25 +160,18 @@ impl Notifications {
         self.mode
     }
 
-    /// Chooses the next way of telling the user, but one with desktop notifications where the terminal says it shows
-    /// none, as T3 Code will not choose those where the browser cannot show them, and keeps it; and says what is
-    /// chosen.
-    pub fn choose_next(&mut self, app: &App) -> String {
-        let mut next = self.mode.next();
-        let skipped = next.desktop() && !self.tell.shows(app);
-        while next.desktop() && !self.tell.shows(app) {
-            next = next.next();
+    /// Chooses `mode`, and keeps it; but not one with desktop notifications where the terminal says it shows none, as
+    /// T3 Code will not choose those where the browser cannot show them, and then says why not.
+    pub fn choose(&mut self, app: &App, mode: Mode) -> Option<&'static str> {
+        if mode.desktop() && !self.tell.shows(app) {
+            return Some("This terminal shows no desktop notifications. Sound only is still available.");
         }
-        self.mode = next;
+        self.mode = mode;
         if let Some(file) = &self.file {
             // As T3 Code's storage drops a write it cannot make, the choice holds until the interface ends.
-            let _ = keep(file, next.word());
+            let _ = keep(file, mode.word());
         }
-        let chosen = format!("Thread notifications: {}.", next.label());
-        match skipped {
-            true => format!("{chosen} This terminal shows no desktop notifications. Sound only is still available."),
-            false => chosen,
-        }
+        None
     }
 
     /// Notes each row's thread as `rows` now give it, by its machine and id, its title, and how it stands, and tells the user of

@@ -37,6 +37,7 @@ mod rewind;
 mod schedules;
 mod screen;
 mod search;
+mod settings;
 mod steps;
 mod terminal;
 #[cfg(test)]

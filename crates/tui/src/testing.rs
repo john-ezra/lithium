@@ -327,6 +327,31 @@ pub(crate) fn settled(app: &TestApp) -> String {
     frame
 }
 
+/// Opens Settings by their key, and goes along `path`, a section and the choices on from it, each by its name, as the
+/// user does with the arrows and enter.
+pub(crate) fn in_settings(app: &TestApp, path: &[&str]) {
+    app.press("alt+,");
+    for name in path {
+        mark(app, name);
+        app.press("enter");
+    }
+}
+
+/// Moves the mark among the choices shown onto the one named `name`.
+pub(crate) fn mark(app: &TestApp, name: &str) {
+    let marked = |frame: &str| {
+        let marked = frame.lines().filter_map(|line| line.split_once('›').map(|(_, rest)| rest));
+        marked.map(|rest| rest.trim_start_matches([' ', '●'])).any(|rest| rest.starts_with(name))
+    };
+    for key in std::iter::repeat_n("up", 16).chain(std::iter::repeat_n("down", 32)) {
+        if marked(&settled(app)) {
+            return;
+        }
+        app.press(key);
+    }
+    panic!("no choice is named {name:?}:\n{}", settled(app));
+}
+
 /// The link's word that its connection to the daemon ended, and that it is bringing the link back.
 pub(crate) fn dropped() -> Disconnected {
     Disconnected { reason: "the daemon closed the connection".to_owned(), retrying: true }

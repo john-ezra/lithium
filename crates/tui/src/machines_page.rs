@@ -1,12 +1,12 @@
-//! The machines page, which c in the list shows as a dialog, as T3 Code's settings show the machines it links with:
-//! this machine, how other machines can reach it, which enter there chooses among three, where its daemon listens for
-//! them and where the group dials it, and each code it made that no machine has used yet, with the time it has left,
-//! which enter there revokes, as T3 Code lists its pairing links not yet used; each other machine of its group that
-//! this machine can reach, once, with its addresses and how its link stands; under a heading of its own each member
-//! that lets no machine in, which only reaches in, with when a link from it stands or last stood, as T3 Code shows a
-//! machine whose network access is off only as a session that reaches it; and the devices on the tailnet signed in to
-//! Tailscale as this machine's user that are not in the group, which the daemon reads from this machine's Tailscale as
-//! the page opens and again on r, as it exchanges with every member of the group.
+//! The machines page, which Settings' Environments shows as a dialog, as T3 Code's settings show the machines it links
+//! with: this machine, how other machines can reach it, which enter there chooses among three, where its daemon listens
+//! for them and where the group dials it, and each code it made that no machine has used yet, with the time it has
+//! left, which enter there revokes, as T3 Code lists its pairing links not yet used; each other machine of its group
+//! that this machine can reach, once, with its addresses and how its link stands; under a heading of its own each
+//! member that lets no machine in, which only reaches in, with when a link from it stands or last stood, as T3 Code
+//! shows a machine whose network access is off only as a session that reaches it; and the devices on the tailnet signed
+//! in to Tailscale as this machine's user that are not in the group, which the daemon reads from this machine's
+//! Tailscale as the page opens and again on r, as it exchanges with every member of the group.
 //!
 //! The group is one, which every member holds alike: enter on a device adds it to the group with no code, and pairing
 //! by code stays, for a machine not on the tailnet: p pairs with one by its address and code, or by a pairing link,
@@ -1852,7 +1852,7 @@ fn pad(app: &App, text: &str, width: usize) -> String {
 mod tests {
     use crate::link::{Answered, Disconnected};
     use crate::screen::Start;
-    use crate::testing::{machines_asked, settled, starting};
+    use crate::testing::{in_settings, machines_asked, settled, starting};
     use lithium_protocol::DaemonMessage;
     use lithium_protocol::machines::{
         AgentLink, AgentLinksOf, Held, MachinesAnswer, MachinesRequest, Member, NotKnown, ReachableBy,
@@ -1963,7 +1963,7 @@ mod tests {
     fn each_link_shows_as_its_machine_holds_it_and_a_machine_not_heard_from_shows_none() {
         let (app, _) = starting(100, 40, Start::Projects { agent: None });
         let mut asked = Asked::new();
-        app.press("c");
+        in_settings(&app, &["Environments"]);
         asked.answer(&app, &MachinesRequest::Refresh, MachinesAnswer::Tailnet { devices: Vec::new() });
         let mut members = vec![member("framework"), Member { off: true, ..member("mac-mini") }];
         app.proxy().send(listed(members.clone())).unwrap();
@@ -2008,7 +2008,7 @@ mod tests {
     fn a_link_shows_what_turning_it_confirmed_whichever_answer_comes_first() {
         let (app, _) = starting(100, 40, Start::Projects { agent: None });
         let mut asked = Asked::new();
-        app.press("c");
+        in_settings(&app, &["Environments"]);
         app.proxy().send(listed(vec![member("studio")])).unwrap();
         settled(&app);
         asked.answer(&app, &read("studio"), links_of("studio", &[(None, false)]));
@@ -2051,7 +2051,7 @@ mod tests {
     #[test]
     fn a_member_this_machine_cannot_reach_is_not_shown_as_connected() {
         let (app, _) = starting(100, 40, Start::Projects { agent: None });
-        app.press("c");
+        in_settings(&app, &["Environments"]);
         let hs420 = Member { listens_nowhere: true, ..member("hs420") };
         let nas = Member { addresses: Vec::new(), agent_link: true, ..member("nas") };
         app.proxy().send(listed(vec![hs420, member("mac-mini"), nas])).unwrap();
@@ -2082,7 +2082,7 @@ mod tests {
     #[test]
     fn how_this_machine_can_be_reached_shows_only_while_its_daemon_is_there() {
         let (app, _) = starting(100, 24, Start::Projects { agent: None });
-        app.press("c");
+        in_settings(&app, &["Environments"]);
         app.proxy().send(listed(vec![member("hs420")])).unwrap();
         let said = |by| DaemonMessage::Reachability { by, listening: Vec::new() };
         app.proxy().send(said(ReachableBy::Nobody)).unwrap();
