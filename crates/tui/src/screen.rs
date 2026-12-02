@@ -748,7 +748,7 @@ enum Stage {
     Typing,
     /// The daemon is starting it, or is to be asked again once the link is back. The thread shows until the daemon
     /// answers.
-    Starting(Starting),
+    Starting(Box<Starting>),
 }
 
 /// A new thread's start, as it was sent, and its first message, which the thread is sent once started.
@@ -4778,7 +4778,7 @@ impl Screen {
                 self.body.add(&conversation.borrow().view);
                 let (Starting { first, files, first_id, selection, then_new, .. }, folder) =
                     match self.replace_shown(app, machine, Shown::Thread(conversation)) {
-                        Shown::New(New { stage: Stage::Starting(starting), folder, .. }) => (starting, folder),
+                        Shown::New(New { stage: Stage::Starting(starting), folder, .. }) => (*starting, folder),
                         _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
                     };
                 self.reveal(app);
@@ -5069,9 +5069,10 @@ impl Screen {
         let Shown::New(New { stage, .. }) = &mut self.shown else {
             unreachable!("a thread starts only from the new thread shown, which shows until it has")
         };
-        let Stage::Starting(Starting { first, files, .. }) = std::mem::replace(stage, Stage::Typing) else {
+        let Stage::Starting(starting) = std::mem::replace(stage, Stage::Typing) else {
             unreachable!("a thread is started only once it has a first message")
         };
+        let Starting { first, files, .. } = *starting;
         self.put_in_box(None, vec![first], files);
         self.note(note);
         self.refresh(app);
@@ -5160,7 +5161,7 @@ impl Screen {
                     if (self.send)(self.on, starting.message(folder)) {
                         self.opening.entry(self.on).or_default().push_back(Opening::Start);
                     }
-                    *stage = Stage::Starting(starting);
+                    *stage = Stage::Starting(Box::new(starting));
                 })
             }
             Shown::Thread(conversation) => {
