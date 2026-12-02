@@ -356,6 +356,14 @@ impl AccountLimits {
         accounts.entry(name.to_owned()).or_insert_with(|| Account::telling(true, self.1.clone())).clone()
     }
 
+    /// Forgets what was heard of the limits of the account of the agent named `name`, if there is one, as
+    /// [`Account::forget`] says.
+    fn forget(&self, name: &str) {
+        if let Some(account) = self.0.lock().expect("the accounts are consistent").get(name) {
+            account.forget();
+        }
+    }
+
     /// The limits of the account of the agent named `name`, once a thread of it has started or it has been asked.
     fn limits(&self, name: &str) -> Option<lithium_protocol::Limits> {
         self.0.lock().expect("the accounts are consistent").get(name).map(Account::limits)
@@ -1452,11 +1460,16 @@ impl Daemon {
 
     /// Carries out `change` to the accounts, as [`Accounts::change`] says, and tells the list, returning the id of
     /// the account changed. The models an account offers are asked of its program again after a change, which may
-    /// have changed them.
+    /// have changed them, and so are its limits, after any change but a new name.
     pub(crate) fn change_account(&self, change: lithium_protocol::AccountChange) -> Result<String, String> {
+        // Every change but a new name has the account's program start otherwise, which may sign it in to another
+        // account of the provider's, as T3 Code takes a new snapshot of an instance whose settings changed.
+        let starts_otherwise = !matches!(change, lithium_protocol::AccountChange::Rename { .. });
         let id = self.accounts.change(&self.agents, change)?;
         self.models.lock().expect("the models are consistent").remove(&id);
-        self.asking.afresh(&id);
+        if starts_otherwise {
+            self.asking.afresh(&id, || self.limits.forget(&id));
+        }
         for (agent, commander, changed) in self.agents.take_changing() {
             tokio::spawn(tell_commands(agent, commander, changed, self.list.downgrade()));
         }

@@ -34,14 +34,12 @@ impl<'a> Daemon<'a> {
         let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
         std::fs::write(path.state().join("writer.json"), serde_json::to_vec(&writer).unwrap()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_lithiumd"));
-        if let Some(tailscale) = tailscale {
-            let rest = std::env::var_os("PATH").unwrap_or_default();
-            command.env(
-                "PATH",
-                std::env::join_paths(std::iter::once(tailscale.to_owned()).chain(std::env::split_paths(&rest)))
-                    .unwrap(),
-            );
-        }
+        let rest = path.without_providers();
+        command.env(
+            "PATH",
+            std::env::join_paths(tailscale.map(Path::to_owned).into_iter().chain(std::env::split_paths(&rest)))
+                .unwrap(),
+        );
         let child = command
             .env("LITHIUM_HOME", path.home())
             .env("LITHIUM_SOCKET", &path.0)

@@ -129,6 +129,16 @@ impl Account {
         held.tell();
     }
 
+    /// Forgets what was heard of the limits, as of an account whose program now starts otherwise, and so may be
+    /// signed in to another account of the provider's: they are not yet known until it is asked again.
+    pub(crate) fn forget(&self) {
+        let mut held = self.lock();
+        if matches!(held.limits, Limits::Heard { .. } | Limits::Unavailable) {
+            held.limits = Limits::NotYetKnown;
+            held.tell();
+        }
+    }
+
     /// Takes it that the provider's program, asked, said none of the limits. What was heard of them before is kept,
     /// as a report that may since have changed, whose age says so.
     pub(crate) fn none_said(&self) {

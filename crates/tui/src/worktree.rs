@@ -3,7 +3,7 @@
 
 use crate::fit::columns;
 use crate::frame::Room;
-use crate::theme::{LEFT, RIGHT};
+use crate::theme::{LEFT, RIGHT, Themed};
 use lithium_protocol::NewWorktree;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -27,8 +27,7 @@ pub struct Choice {
 impl Choice {
     /// A choice not made, hidden, whose branch hands the keyboard to `message` on enter.
     pub fn new(app: &App, room: &Room, message: &Textarea) -> Self {
-        let theme = app.theme();
-        let says = Text::new(app, SAYS[0]).fg(theme.muted).shrink(0.0).wrap(WrapMode::None);
+        let says = Text::new(app, SAYS[0]).shrink(0.0).wrap(WrapMode::None);
         let branch = Input::new(app).placeholder("named by the daemon").grow(1.0);
         branch.on_submit({
             let message = message.clone();
@@ -80,8 +79,12 @@ impl Choice {
         self.view.visible(false);
     }
 
-    /// Shows the row in `rows` rows, none hiding it, saying as much before the branch as leaves the branch its room.
+    /// Shows the row in `rows` rows, none hiding it, saying as much before the branch as leaves the branch its room, in
+    /// the theme in force.
     pub fn lay_out(&self, app: &App, rows: u16) {
+        let theme = app.theme();
+        self.says.fg(theme.muted);
+        self.branch.in_theme(&theme);
         // The row's margins.
         let room = usize::from(self.room.width().saturating_sub(LEFT + RIGHT));
         let says = SAYS.into_iter().find(|says| columns(app, says) + BRANCH_LEAST <= room).unwrap_or_default();

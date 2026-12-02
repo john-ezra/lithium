@@ -45,6 +45,8 @@ enum State {
 
 pub struct Changes {
     pub view: View,
+    /// Along the top, what the changes are of and where reading them stands.
+    bar: View,
     title: Text,
     status: Text,
     notes: Text,
@@ -76,10 +78,8 @@ pub struct Changes {
     side_by_side: bool,
     /// The rows of the file chosen, as last laid out, for the width and the way they were laid out for.
     laid: Option<Laid>,
-    theme: Theme,
     /// Where it draws.
     room: Room,
-    colors: DiffColors,
 }
 
 /// How many rows of the page each part of the view gets, but the bar, the notes, and the keys.
@@ -142,21 +142,14 @@ enum Hunked<'a> {
 impl Changes {
     /// A view of no changes, hidden.
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let theme = app.theme();
-        let title = Text::new(app, "").fg(theme.highlight_fg).bold().wrap(WrapMode::None);
-        let status = Text::new(app, "").fg(theme.highlight_fg).wrap(WrapMode::None);
-        let bar = View::new(app)
-            .row()
-            .justify(Justify::SpaceBetween)
-            .padding_x(1)
-            .bg(theme.highlight_bg)
-            .child(&title)
-            .child(&status);
-        let notes = Text::new(app, "").fg(theme.warning).padding_x(1).wrap(WrapMode::None).visible(false);
+        let title = Text::new(app, "").bold().wrap(WrapMode::None);
+        let status = Text::new(app, "").wrap(WrapMode::None);
+        let bar = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&status);
+        let notes = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let files = View::new(app).column().overflow(Overflow::Hidden);
-        let rule = Text::new(app, "").fg(theme.border).wrap(WrapMode::None);
+        let rule = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
-        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
         let view = View::new(app)
             .column()
             .grow(1.0)
@@ -169,9 +162,9 @@ impl Changes {
         view.visible(false);
         named.clicked_in(&keys);
         let (change, listed) = (Window::over(clicks, &view), Window::over(clicks, &files));
-        let colors = crate::theme::diff(&theme);
         Self {
             view,
+            bar,
             title,
             status,
             notes,
@@ -192,9 +185,7 @@ impl Changes {
             listed,
             side_by_side: false,
             laid: None,
-            theme,
             room: room.clone(),
-            colors,
         }
     }
 
@@ -429,6 +420,13 @@ impl Changes {
         reachable: bool,
         (threads, terminal): (Option<Hint>, Option<Hint>),
     ) {
+        let theme = app.theme();
+        self.bar.bg(theme.highlight_bg);
+        self.title.fg(theme.highlight_fg);
+        self.status.fg(theme.highlight_fg);
+        self.notes.fg(theme.warning);
+        self.rule.fg(theme.border);
+        self.keys.fg(theme.muted);
         let (width, _) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let (title, status) = match &self.state {
@@ -469,15 +467,15 @@ impl Changes {
         self.files.clear();
         self.rows.clear();
         let said = match &self.state {
-            State::Reading => Some(("Reading the changes…".to_owned(), self.theme.muted)),
-            State::Refused(why) => Some((why.clone(), self.theme.error)),
+            State::Reading => Some(("Reading the changes…".to_owned(), theme.muted)),
+            State::Refused(why) => Some((why.clone(), theme.error)),
             State::Read(diff) if diff.files.is_empty() => {
                 let since = match diff.since {
                     Since::Started(_) => "Nothing has changed since the thread started.",
                     Since::Now(_) => "Nothing has changed since that commit.",
                     Since::Turn(_) => "Nothing changed in this turn.",
                 };
-                Some((since.to_owned(), self.theme.muted))
+                Some((since.to_owned(), theme.muted))
             }
             State::Read(_) => None,
         };
@@ -505,6 +503,7 @@ impl Changes {
 
     /// Draws the list of files in `room` rows, from the one that keeps the file chosen in view.
     fn draw_files(&mut self, app: &App, room: usize) {
+        let theme = app.theme();
         let State::Read(diff) = &self.state else { return };
         let inside = usize::from(self.room.width()).saturating_sub(2);
         let shown = self.listed.show_with(diff.files.len(), room, self.chosen);
@@ -514,19 +513,19 @@ impl Changes {
             let row = View::new(app).row().padding_x(1).overflow(Overflow::Hidden).height(1);
             self.listed.row(&row, number);
             if chosen {
-                row.bg(self.theme.surface);
+                row.bg(theme.surface);
             }
             let counted = counts(file);
             // The mark, the letter and the gap after it, and a gap before the counts.
             let room = inside.saturating_sub(4 + columns(app, &counted) + usize::from(!counted.is_empty()));
             let path = cut_start(app, &path_shown(file), room);
             let mark = Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None);
-            let (letter, color) = letter(file.change, &self.theme, &self.colors);
+            let (letter, color) = letter(file.change, &theme, &crate::theme::diff(&theme));
             row.add(&mark);
             row.add(&Text::new(app, format!("{letter} ")).fg(color).shrink(0.0).wrap(WrapMode::None));
             row.add(&Text::new(app, path).grow(1.0).wrap(WrapMode::None));
             if !counted.is_empty() {
-                row.add(&Text::new(app, format!(" {counted}")).fg(self.theme.muted).shrink(0.0).wrap(WrapMode::None));
+                row.add(&Text::new(app, format!(" {counted}")).fg(theme.muted).shrink(0.0).wrap(WrapMode::None));
             }
             self.files.add(&row);
         }
@@ -562,7 +561,9 @@ impl Changes {
 
     /// The widget that shows `row` of `laid`.
     fn drawn(&self, app: &App, laid: &Laid, row: &Row) -> View {
-        let (theme, colors) = (&self.theme, &self.colors);
+        let theme = app.theme();
+        let colors = &crate::theme::diff(&theme);
+        let theme = &theme;
         let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden).height(1);
         match row {
             Row::Whole(text, tone) => {
@@ -598,7 +599,8 @@ impl Changes {
 
     /// The widget that shows one side of a row side by side, `width` columns wide: `half` of a line, or nothing.
     fn pane(&self, app: &App, laid: &Laid, half: Option<&Half>, width: usize) -> View {
-        let colors = &self.colors;
+        let theme = app.theme();
+        let colors = &crate::theme::diff(&theme);
         let pane = View::new(app).row().width(u16::try_from(width).unwrap_or(u16::MAX)).overflow(Overflow::Hidden);
         if let Some(Half { number, kind, text }) = half {
             pane.bg(background(*kind, colors));
@@ -609,7 +611,7 @@ impl Changes {
             let spans: Vec<Span<'static>> = vec![
                 shown.fg(colors.line_number),
                 sign(*kind, number.is_some(), colors),
-                text_span(text, *kind, &self.theme),
+                text_span(text, *kind, &theme),
             ];
             pane.add(&Text::new(app, spans).wrap(WrapMode::None));
         }

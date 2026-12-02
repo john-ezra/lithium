@@ -207,6 +207,7 @@ struct Tailnet {
 
 pub struct MachinesPage {
     pub view: View,
+    title: Text,
     rows: View,
     notice: Text,
     prompt: Text,
@@ -271,7 +272,6 @@ pub struct MachinesPage {
     asked: u64,
     /// What the page says of what was done, or why it was not, until the next key.
     said: Option<(String, bool)>,
-    theme: Theme,
     room: Room,
 }
 
@@ -283,18 +283,18 @@ const PAGE_KEYS: &[Hint] = &[Hint::own("p", "pair by code"), Hint::own("a", "mak
 impl MachinesPage {
     /// A machines page, hidden, which knows nothing of the machines until the daemon tells it.
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let theme = app.theme();
         let title = Text::new(app, "Machines").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let prompt = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
-        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
         let body = View::new(app).column().child(&rows).child(&notice).child(&prompt);
         let view = dialog::content(app, &title, None, &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
             view,
+            title,
             rows,
             notice,
             prompt,
@@ -324,7 +324,6 @@ impl MachinesPage {
             settling: false,
             asked: 0,
             said: None,
-            theme,
             room: room.clone(),
         }
     }
@@ -1179,6 +1178,10 @@ impl MachinesPage {
     /// Draws the page as it stands at `now`, in seconds since the Unix epoch, `down` saying why the link to each
     /// machine reached, by its name, is down, while it is.
     pub fn draw<'a>(&mut self, app: &App, now: u64, down: impl Fn(&str) -> Option<&'a Disconnected>) {
+        let theme = app.theme();
+        dialog::dress(app, &self.title, None, &self.keys);
+        self.notice.fg(theme.muted);
+        self.prompt.fg(theme.foreground);
         self.at(now);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
@@ -1197,7 +1200,6 @@ impl MachinesPage {
             (None, true) => Some(("Asking the daemon.".to_owned(), false)),
             (None, false) => None,
         };
-        let theme = self.theme;
         // A reason from the daemon can be long, so it is broken into lines rather than cut.
         let noticed = said.as_ref().map_or(Vec::new(), |(said, _)| wrapped(app, said, inside));
         self.notice.visible(!noticed.is_empty()).set_text(noticed.join("\n"));
@@ -1235,7 +1237,7 @@ impl MachinesPage {
 
     /// Adds the lines of the list to `lines`.
     fn list_lines<'a>(&self, lines: &mut Lines, members: &[Member], down: &impl Fn(&str) -> Option<&'a Disconnected>) {
-        let (app, muted) = (lines.app, Some(self.theme.muted));
+        let (app, muted) = (lines.app, Some(lines.theme.muted));
         lines.text("This machine");
         let chosen = Some(self.cursor == Some(Row::Reachable));
         let label = pad(app, "Can be reached by", LABEL);
@@ -1274,7 +1276,7 @@ impl MachinesPage {
         for (member, [name, addresses]) in reached.iter().zip(named) {
             let chosen = self.cursor.as_ref() == Some(&Row::Member(member.name.clone()));
             let disconnected = down(&member.name);
-            let (word, color) = stands(self.theme, member, disconnected);
+            let (word, color) = stands(lines.theme, member, disconnected);
             let why = disconnected.map(|disconnected| format!(": {}", shown_reason(app, &disconnected.reason)));
             let parts = [
                 (pad(app, &name, widths[0]), None),
@@ -1350,8 +1352,8 @@ impl MachinesPage {
                     let row = device.addresses.first().copied().map(Row::Device);
                     let addresses: Vec<String> = device.addresses.iter().map(ToString::to_string).collect();
                     let online = match device.online {
-                        true => ("online".to_owned(), Some(self.theme.success)),
-                        false => ("offline".to_owned(), Some(self.theme.warning)),
+                        true => ("online".to_owned(), Some(lines.theme.success)),
+                        false => ("offline".to_owned(), Some(lines.theme.warning)),
                     };
                     let parts =
                         [(pad(app, &one_line(app, &device.name), width), None), (addresses.join(", "), muted), online];
@@ -1373,7 +1375,7 @@ impl MachinesPage {
     /// they may work on; then a line for each machine whose links are not known, saying why, or where every machine's
     /// are known, none is on, and none is being made, one saying so.
     fn links_lines(&self, lines: &mut Lines) {
-        let (app, muted) = (lines.app, Some(self.theme.muted));
+        let (app, muted) = (lines.app, Some(lines.theme.muted));
         lines.text("");
         let again = self
             .heard
@@ -1397,7 +1399,7 @@ impl MachinesPage {
             .iter()
             .map(|held| {
                 let state = Some(links_out(held, false)).filter(|state| columns(app, state) <= inside);
-                (state.unwrap_or_else(|| links_out(held, true)), held.is_err().then_some(self.theme.muted))
+                (state.unwrap_or_else(|| links_out(held, true)), held.is_err().then_some(lines.theme.muted))
             })
             .collect();
         let rule = |glyph: &str, width: usize| glyph.repeat(width / columns(app, glyph).max(1));
@@ -1493,7 +1495,7 @@ impl MachinesPage {
     /// Adds the lines of the choice of how this machine can be reached to `lines`, the cursor on `on`: each value, the
     /// one in force marked, with what it lets in, and why the daemon refused it, where it last did.
     fn choice_lines(&self, lines: &mut Lines, on: ReachableBy) {
-        let muted = Some(self.theme.muted);
+        let muted = Some(lines.theme.muted);
         let (now, listening) = self.reachable.as_ref().map_or((None, &[][..]), |(by, at)| (Some(*by), &at[..]));
         let listens = match listening {
             [] => "listens nowhere".to_owned(),
@@ -1507,7 +1509,7 @@ impl MachinesPage {
             lines.on(Mark::Choice(by));
             lines.said(lets_in(by), 6);
             if let Some((_, reason)) = self.refused.as_ref().filter(|(refused, _)| *refused == by) {
-                lines.said_in(&format!("Cannot set it: {reason}"), 6, self.theme.error);
+                lines.said_in(&format!("Cannot set it: {reason}"), 6, lines.theme.error);
             }
         }
     }
@@ -1515,13 +1517,13 @@ impl MachinesPage {
     /// Adds the lines of the view of `member` to `lines`: what it is and how its link stands, and a row for each of
     /// its switches, saying what it means.
     fn view_lines<'a>(&self, lines: &mut Lines, member: &Member, down: &impl Fn(&str) -> Option<&'a Disconnected>) {
-        let (app, muted) = (lines.app, Some(self.theme.muted));
+        let (app, muted) = (lines.app, Some(lines.theme.muted));
         let name = one_line(app, &member.name);
         let reached = can_reach(member);
         // A link this machine tries to one that lets no machine in is refused, which says nothing of it.
         let disconnected = down(&member.name).filter(|_| reached);
         let stood =
-            reached.then(|| [(addresses_or(&member.addresses, ""), muted), stands(self.theme, member, disconnected)]);
+            reached.then(|| [(addresses_or(&member.addresses, ""), muted), stands(lines.theme, member, disconnected)]);
         let heading = [(name.clone(), None)].into_iter().chain(stood.into_iter().flatten());
         lines.add(None, &heading.collect::<Vec<_>>(), None);
         if let Some(disconnected) = disconnected {

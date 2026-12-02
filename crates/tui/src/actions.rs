@@ -17,6 +17,7 @@ use crate::keys::Hint;
 use crate::keys::key_named;
 use crate::keys_line::KeysLine;
 use crate::machine::ThreadAt;
+use crate::theme::Themed;
 use crate::window::Window;
 use lithium_protocol::{GitAct, GitAction, GitDone, GitStatus, PullRequestState};
 use opentui::input::KeyEvent;
@@ -98,7 +99,6 @@ pub struct Actions {
     keys: Text,
     /// What the keys line names, which the keys view lists whole.
     pub named: KeysLine,
-    theme: Theme,
     /// Where it draws.
     room: Room,
     thread: Option<ThreadAt>,
@@ -119,7 +119,6 @@ pub struct Actions {
 
 impl Actions {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let theme = app.theme();
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
@@ -128,13 +127,12 @@ impl Actions {
         message.placeholder("Leave empty to auto-generate");
         let message_box = View::new(app)
             .border(BorderStyle::Rounded)
-            .border_color(theme.border)
             .title("Commit message (optional)")
             .padding_x(1)
             .height(5)
             .child(&message);
         message_box.visible(false);
-        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
         let body = View::new(app).column().child(&rows).child(&message_box);
         let view = dialog::content(app, &title, Some(&status), &body, &keys);
         named.clicked_in(&keys);
@@ -148,7 +146,6 @@ impl Actions {
             message,
             keys,
             named,
-            theme,
             room: room.clone(),
             thread: None,
             read: Read::Reading,
@@ -410,6 +407,10 @@ impl Actions {
     /// Draws the view as it stands, for the thread `title`, whose folder shows as `folder`, saying `down` of the link
     /// while it is down.
     pub fn draw(&mut self, app: &App, title: &str, folder: &str, down: Option<&str>, reachable: bool) {
+        let theme = app.theme();
+        dialog::dress(app, &self.title, Some(&self.status), &self.keys);
+        self.message_box.border_color(theme.border);
+        self.message.in_theme(&theme);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let heading = match &self.stage {
@@ -448,7 +449,7 @@ impl Actions {
 
     /// Where the folder stands: the folder, and the branch with its upstream and how far it is from it.
     fn place_lines(&self, app: &App, folder: &str, inside: usize) -> Vec<Line> {
-        let theme = &self.theme;
+        let theme = app.theme();
         let mut lines = vec![Line::pair("Folder", cut_start(app, folder, inside.saturating_sub(9)), theme.foreground)];
         match &self.read {
             Read::Reading => {}
@@ -482,7 +483,7 @@ impl Actions {
     /// The menu's lines, in at most `room` rows, which the files take what is left of. An action that can run now
     /// takes a click, which presses its key.
     fn menu_lines(&self, app: &App, inside: usize, room: usize) -> Vec<Line> {
-        let theme = &self.theme;
+        let theme = app.theme();
         let status = self.status();
         let busy = self.running.is_some();
         let mut lines = Vec::new();
@@ -506,25 +507,25 @@ impl Actions {
             }
             lines.push(Line::blank());
             let room = room.saturating_sub(lines.len());
-            lines.extend(files_lines(app, status, None, inside, room, theme, &self.window));
+            lines.extend(files_lines(app, status, None, inside, room, &theme, &self.window));
         }
         lines
     }
 
     /// The commit form's lines, in at most `room` rows, which the files take what is left of.
     fn form_lines(&self, app: &App, form: &Form, inside: usize, room: usize) -> Vec<Line> {
-        let theme = &self.theme;
+        let theme = app.theme();
         let said = "Review and confirm your commit. Leave the message blank to auto-generate one.";
         let mut lines = vec![Line::text(cut_end(app, &format!(" {said}"), inside), theme.muted), Line::blank()];
         if let Some(status) = self.status() {
             let (form, room) = (Some((form, self.on_files())), room.saturating_sub(lines.len()));
-            lines.extend(files_lines(app, status, form, inside, room, theme, &self.window));
+            lines.extend(files_lines(app, status, form, inside, room, &theme, &self.window));
         }
         lines
     }
 
     fn confirm_lines(&self, app: &App, pending: &Pending, inside: usize) -> Vec<Line> {
-        let theme = &self.theme;
+        let theme = app.theme();
         let (title, description, continues) = default_branch_copy(pending);
         let mut lines = vec![Line::text(cut_end(app, &format!(" {title}"), inside), theme.warning)];
         for line in crate::fit::wrapped(app, &description, inside.saturating_sub(1)) {
@@ -549,7 +550,7 @@ impl Actions {
 
     /// What came of the last action, or the step the one running has begun.
     fn said_line(&self, app: &App, inside: usize) -> Option<Line> {
-        let theme = &self.theme;
+        let theme = app.theme();
         if let Some((_, step)) = &self.running {
             let step = one_line(app, step.as_deref()?);
             return Some(Line::text(cut_end(app, &format!(" {step}"), inside), theme.muted));
