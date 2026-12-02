@@ -283,7 +283,7 @@ impl WriterPage {
                 lines.push(choice(Choice::Value(option.id.clone(), value.clone()), name, description, chosen));
             }
         }
-        let room = usize::from(height).saturating_sub(2);
+        let room = usize::from(height).saturating_sub(1 + self.named.rows());
         draw_choices(app, &self.rows, &lines, &self.window, room, inside, &self.theme);
     }
 }

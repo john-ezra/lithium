@@ -501,7 +501,7 @@ impl Chooser {
                 }
             })
             .collect();
-        let room = usize::from(height).saturating_sub(2);
+        let room = usize::from(height).saturating_sub(1 + self.named.rows());
         draw_choices(app, &self.rows, &lines, &self.window, room, inside, &self.theme);
     }
 }

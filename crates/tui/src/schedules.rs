@@ -636,11 +636,11 @@ impl Schedules {
         };
         let question = self.adding.is_none() && self.confirming.is_some();
         let named = match question {
-            true => self.named.asked(app, keys.to_vec(), usize::from(width)),
+            true => self.named.asked(app, keys, usize::from(width)),
             false => self.named.row(app, keys.to_vec(), usize::from(width)),
         };
         self.keys.set_text(named);
-        let room = usize::from(height).saturating_sub(2 + notice_lines.len());
+        let room = usize::from(height).saturating_sub(1 + self.named.rows() + notice_lines.len());
         self.rows.clear();
         self.rows.visible(self.adding.is_none());
         if self.adding.is_some() {

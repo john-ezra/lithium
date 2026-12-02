@@ -561,7 +561,7 @@ impl Search {
         let at = self.at(&choices);
         self.chosen = at.map(|at| self.choice_key(&choices[at]));
         // The bar, the row typed in, the keys, and the notice while it shows.
-        let room = usize::from(height).saturating_sub(3 + usize::from(!said.is_empty()));
+        let room = usize::from(height).saturating_sub(2 + self.named.rows() + usize::from(!said.is_empty()));
         self.rows.clear();
         let mut lines: Vec<(View, bool, Option<ChoiceKey>)> = Vec::new();
         for (heading, choices) in sections.iter().filter(|(_, choices)| !choices.is_empty()) {

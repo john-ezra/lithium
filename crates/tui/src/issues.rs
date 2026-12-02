@@ -400,7 +400,8 @@ impl Issues {
                 (body, chosen, cursor)
             }
         };
-        let room = usize::from(height).saturating_sub(2);
+        self.keys.set_text(self.named.row(app, self.key_names(here, reachable), usize::from(width)));
+        let room = usize::from(height).saturating_sub(1 + self.named.rows());
         // The lines above the body stay, and the body scrolls to keep the line chosen in view.
         let rows = room.saturating_sub(lines.len()).max(1);
         let shown = self.window.show(body.len(), rows, chosen.map(|chosen| (mark, chosen..chosen + 1)));
@@ -409,7 +410,6 @@ impl Issues {
         for line in lines.into_iter().take(room) {
             self.rows.add(&line.show(app, &self.window));
         }
-        self.keys.set_text(self.named.row(app, self.key_names(here, reachable), usize::from(width)));
     }
 
     /// How the connection stands, as T3 Code's settings sum it up.

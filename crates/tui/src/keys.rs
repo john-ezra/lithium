@@ -116,8 +116,6 @@ pub struct Entry {
     pub hint: &'static str,
     keys: &'static [&'static str],
     pub place: Place,
-    /// Whether the keys line drops it first, where it has no room for every key.
-    pub yields: bool,
     /// Whether the palette lists it, as T3 Code's lists neither itself, nor its thread jumps, nor the composer's ways
     /// to send.
     pub listed: bool,
@@ -142,11 +140,7 @@ const fn entry(
     title: &'static str,
     keywords: &'static [&'static str],
 ) -> Entry {
-    Entry { command, name, title, keywords, hint, keys, place, yields: false, listed: true, from_page: false }
-}
-
-const fn yielding(entry: Entry) -> Entry {
-    Entry { yields: true, ..entry }
+    Entry { command, name, title, keywords, hint, keys, place, listed: true, from_page: false }
 }
 
 const fn unlisted(entry: Entry) -> Entry {
@@ -162,32 +156,32 @@ const fn from_page(entry: Entry) -> Entry {
 /// palette.
 #[rustfmt::skip]
 pub const COMMANDS: &[Entry] = &[
-    unlisted(yielding(entry(Command::Palette, "commandPalette.toggle", &["ctrl+k"], Place::Anywhere, "search", "Search commands, projects, and threads", &[]))),
+    unlisted(entry(Command::Palette, "commandPalette.toggle", &["ctrl+k"], Place::Anywhere, "search", "Search commands, projects, and threads", &[])),
     entry(Command::Threads, "sidebar.toggle", &["ctrl+t"], Place::PageOrList, "threads", "Show threads", &["sidebar", "list"]),
     entry(Command::NewThread, "chat.new", &["n"], Place::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
     entry(Command::NewLocal, "chat.newLocal", &["alt+n"], Place::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
-    yielding(entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], Place::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"])),
+    entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], Place::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"]),
     entry(Command::Stop, "thread.stop", &["escape"], Place::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"]),
     entry(Command::Kept, "composer.restoreKept", &["ctrl+r"], Place::Page, "kept", "Put back what was kept", &["kept", "draft", "restore"]),
-    unlisted(yielding(entry(Command::Queue, "composer.sendAlternate", &["alt+enter"], Place::Page, "queue", "Queue message", &["queue", "send later"]))),
-    unlisted(yielding(entry(Command::SendInBackground, "composer.sendBackground", &["ctrl+alt+enter", "alt+enter"], Place::Page, "background", "Start in background", &["background", "send", "start"]))),
-    unlisted(yielding(entry(Command::SendAndNew, "composer.sendAndNewThread", &["ctrl+alt+enter"], Place::Page, "send and new", "Send and start new thread", &["send", "new thread"]))),
-    unlisted(yielding(entry(Command::SendNow, "thread.steerQueuedMessage", &["alt+shift+enter"], Place::Page, "send now", "Send waiting message now", &["steer", "send now"]))),
+    unlisted(entry(Command::Queue, "composer.sendAlternate", &["alt+enter"], Place::Page, "queue", "Queue message", &["queue", "send later"])),
+    unlisted(entry(Command::SendInBackground, "composer.sendBackground", &["ctrl+alt+enter", "alt+enter"], Place::Page, "background", "Start in background", &["background", "send", "start"])),
+    unlisted(entry(Command::SendAndNew, "composer.sendAndNewThread", &["ctrl+alt+enter"], Place::Page, "send and new", "Send and start new thread", &["send", "new thread"])),
+    unlisted(entry(Command::SendNow, "thread.steerQueuedMessage", &["alt+shift+enter"], Place::Page, "send now", "Send waiting message now", &["steer", "send now"])),
     unlisted(entry(Command::EditQueued, "thread.editQueuedMessage", &["ctrl+q"], Place::Page, "edit", "Edit waiting message", &["edit", "queued"])),
-    yielding(entry(Command::Changes, "diff.toggle", &["ctrl+o"], Place::Page, "changes", "Show changes", &["diff", "changes", "files"])),
-    yielding(entry(Command::Rewind, "thread.rewind", &["ctrl+e"], Place::Page, "edit from here", "Edit from here", &["rewind", "revert", "undo"])),
-    yielding(entry(Command::Agents, "thread.agents", &["ctrl+a"], Place::Page, "agents", "Show agents", &["agents", "tasks", "delegated"])),
-    yielding(entry(Command::Model, "modelPicker.toggle", &["alt+m"], Place::Page, "model", "Choose model", &["model", "provider", "options", "fast"])),
-    yielding(entry(Command::Effort, "composer.effort", &[], Place::Page, "effort", "Choose reasoning effort", &["effort", "reasoning", "thinking", "model"])),
-    yielding(entry(Command::Mode, "composer.mode", &["alt+a"], Place::Page, "permissions", "Choose permissions", &["permissions", "mode", "access", "approval", "plan"])),
+    entry(Command::Changes, "diff.toggle", &["ctrl+o"], Place::Page, "changes", "Show changes", &["diff", "changes", "files"]),
+    entry(Command::Rewind, "thread.rewind", &["ctrl+e"], Place::Page, "edit from here", "Edit from here", &["rewind", "revert", "undo"]),
+    entry(Command::Agents, "thread.agents", &["ctrl+a"], Place::Page, "agents", "Show agents", &["agents", "tasks", "delegated"]),
+    entry(Command::Model, "modelPicker.toggle", &["alt+m"], Place::Page, "model", "Choose model", &["model", "provider", "options", "fast"]),
+    entry(Command::Effort, "composer.effort", &[], Place::Page, "effort", "Choose reasoning effort", &["effort", "reasoning", "thinking", "model"]),
+    entry(Command::Mode, "composer.mode", &["alt+a"], Place::Page, "permissions", "Choose permissions", &["permissions", "mode", "access", "approval", "plan"]),
     entry(Command::Worktree, "composer.workspace", &["ctrl+g"], Place::Page, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]),
-    yielding(entry(Command::Terminal, "terminal.toggle", &["ctrl+]"], Place::Page, "terminal", "Toggle terminal", &["terminal", "shell"])),
+    entry(Command::Terminal, "terminal.toggle", &["ctrl+]"], Place::Page, "terminal", "Toggle terminal", &["terminal", "shell"]),
     unlisted(entry(Command::TerminalClose, "terminal.close", &["ctrl+alt+w"], Place::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),
     entry(Command::Steps, "thread.calls", &["ctrl+x"], Place::Page, "steps", "Choose steps", &["steps", "calls", "tools", "thinking"]),
     entry(Command::Git, "git.actions", &["ctrl+g"], Place::Page, "git", "Git actions", &["git", "commit", "push", "pull request"]),
-    yielding(entry(Command::Issues, "issues.open", &["ctrl+l"], Place::Page, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"])),
-    yielding(entry(Command::Image, "composer.pasteImage", &["ctrl+v"], Place::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"])),
-    yielding(entry(Command::Find, "chat.find", &["ctrl+f"], Place::Page, "find", "Find in current thread", &["find", "search", "messages", "plans"])),
+    entry(Command::Issues, "issues.open", &["ctrl+l"], Place::Page, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"]),
+    entry(Command::Image, "composer.pasteImage", &["ctrl+v"], Place::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"]),
+    entry(Command::Find, "chat.find", &["ctrl+f"], Place::Page, "find", "Find in current thread", &["find", "search", "messages", "plans"]),
     entry(Command::Back, "navigation.back", &["ctrl+["], Place::Page, "back", "Go back", &["back", "previous", "history"]),
     entry(Command::Forward, "navigation.forward", &["ctrl+\\"], Place::Page, "forward", "Go forward", &["forward", "next", "history"]),
     unlisted(entry(Command::Jump(1), "thread.jump.1", &["ctrl+1"], Place::PageOrList, "jump", "Jump to thread 1", &[])),
@@ -357,7 +351,7 @@ impl Keys {
     /// with `works` saying which commands work now.
     pub fn hint(&self, command: Command, does: &'static str, works: impl Fn(Command) -> bool) -> Option<Hint> {
         let key = self.key_of(command, works)?;
-        Some(Hint { key: key.into(), does, command: Some(command), yields: entry_of(command).yields })
+        Some(Hint { key: key.into(), does, command: Some(command) })
     }
 }
 
@@ -377,14 +371,12 @@ pub struct Hint {
     pub does: &'static str,
     /// The command of the table it runs, where it is one, and not a key of the view's own.
     pub command: Option<Command>,
-    /// Whether it gives way first where the row has no room for every key.
-    pub yields: bool,
 }
 
 impl Hint {
     /// A key of a view's own, which is no command.
     pub const fn own(key: &'static str, does: &'static str) -> Self {
-        Self { key: Cow::Borrowed(key), does, command: None, yields: false }
+        Self { key: Cow::Borrowed(key), does, command: None }
     }
 
     /// The key it names, for a click on it to press, where it names one key and not several or any.
