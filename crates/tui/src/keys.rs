@@ -212,7 +212,7 @@ pub const COMMANDS: &[Entry] = &[
     from_page(entry(Command::AddProject, "project.add", &["a"], Place::List, "add project", "Add project", &["add project", "folder", "directory", "browse"])),
     entry(Command::ThreadsColumn, "sidebar.collapse", &["alt+t"], Place::PageOrList, "threads column", "Hide threads column", &["sidebar", "threads", "column", "collapse", "hide", "show"]),
     entry(Command::DetailsColumn, "threadPanel.toggle", &["alt+i"], Place::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]),
-    entry(Command::Settings, "settings.open", &["alt+,"], Place::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"]),
+    entry(Command::Settings, "settings.open", &["alt+s"], Place::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"]),
     entry(Command::Keys, "keybindings.toggle", &["f1", "alt+k"], Place::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
 ];
 

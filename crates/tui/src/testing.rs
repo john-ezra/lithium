@@ -330,7 +330,7 @@ pub(crate) fn settled(app: &TestApp) -> String {
 /// Opens Settings by their key, and goes along `path`, a section and the choices on from it, each by its name, as the
 /// user does with the arrows and enter.
 pub(crate) fn in_settings(app: &TestApp, path: &[&str]) {
-    app.press("alt+,");
+    app.press("alt+s");
     for name in path {
         mark(app, name);
         app.press("enter");
