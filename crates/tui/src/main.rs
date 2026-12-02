@@ -73,7 +73,8 @@ usage: lithium [--on <machine>] [--agent <name>] [<folder>]
 
 const ABOUT: &str = "\
 Shows a new thread in the project the daemon has had most recently at work, which starts with the first message sent
-to it, or, with no project, the list, to add one or to start without one. The thread starts on the agent the daemon
+to it, or, where the daemon has no project, in the first project a member of this machine's group lists, or else
+without a project. The thread starts on the agent the daemon
 knows as <name>, or else on the agent a new thread in the project starts on: the project's own default, the agent last
 used, or the daemon's first agent. Given <folder>, shows the oldest thread of the project of <folder>, or, where it has none or <name> is
 given, a new thread in it, the daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, ctrl+t lists every project the
@@ -299,7 +300,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
             let (projects, _) = runtime.block_on(link.list())?;
             match list::projects_in_order(&projects).first() {
                 Some(project) => Start::New { agent, folder: project.folder.clone() },
-                None => Start::Projects { agent },
+                None => Start::Home { agent },
             }
         }
         Request::Start { agent, folder } => {

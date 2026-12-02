@@ -1961,7 +1961,7 @@ mod tests {
     /// said not to be known.
     #[test]
     fn each_link_shows_as_its_machine_holds_it_and_a_machine_not_heard_from_shows_none() {
-        let (app, _) = starting(100, 40, Start::Projects { agent: None });
+        let (app, _) = starting(100, 40, Start::Home { agent: None });
         let mut asked = Asked::new();
         in_settings(&app, &["Environments"]);
         asked.answer(&app, &MachinesRequest::Refresh, MachinesAnswer::Tailnet { devices: Vec::new() });
@@ -2006,7 +2006,7 @@ mod tests {
     /// is let go, and r pressed while the turn is out asks nothing more of the member.
     #[test]
     fn a_link_shows_what_turning_it_confirmed_whichever_answer_comes_first() {
-        let (app, _) = starting(100, 40, Start::Projects { agent: None });
+        let (app, _) = starting(100, 40, Start::Home { agent: None });
         let mut asked = Asked::new();
         in_settings(&app, &["Environments"]);
         app.proxy().send(listed(vec![member("studio")])).unwrap();
@@ -2050,18 +2050,22 @@ mod tests {
     /// shows in the block under them, and has a box only where an arrow points at it.
     #[test]
     fn a_member_this_machine_cannot_reach_is_not_shown_as_connected() {
-        let (app, _) = starting(100, 40, Start::Projects { agent: None });
+        let (app, _) = starting(100, 40, Start::Home { agent: None });
         in_settings(&app, &["Environments"]);
         let hs420 = Member { listens_nowhere: true, ..member("hs420") };
         let nas = Member { addresses: Vec::new(), agent_link: true, ..member("nas") };
         app.proxy().send(listed(vec![hs420, member("mac-mini"), nas])).unwrap();
         let frame = settled(&app);
 
+        // The dialog's columns alone, as the page shows to its left.
+        let heading = frame.lines().find(|line| line.trim() == "Machines").expect(&frame);
+        let left = heading.chars().take_while(|character| *character == ' ').count();
+        let dialog: Vec<String> = frame.lines().map(|line| line.chars().skip(left).collect()).collect();
         let mut blocks = vec![Vec::new()];
-        for line in frame.lines() {
+        for line in &dialog {
             match line.trim().is_empty() {
                 true => blocks.push(Vec::new()),
-                false => blocks.last_mut().unwrap().push(line),
+                false => blocks.last_mut().unwrap().push(line.as_str()),
             }
         }
         blocks.retain(|block| !block.is_empty());
@@ -2081,7 +2085,7 @@ mod tests {
     /// row says it is not known, and Enter opens no choice, until a daemon says it again.
     #[test]
     fn how_this_machine_can_be_reached_shows_only_while_its_daemon_is_there() {
-        let (app, _) = starting(100, 24, Start::Projects { agent: None });
+        let (app, _) = starting(100, 24, Start::Home { agent: None });
         in_settings(&app, &["Environments"]);
         app.proxy().send(listed(vec![member("hs420")])).unwrap();
         let said = |by| DaemonMessage::Reachability { by, listening: Vec::new() };
