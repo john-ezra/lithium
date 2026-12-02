@@ -41,9 +41,12 @@ pub enum Command {
     /// Closes the thread's terminal, ending its shell and what it runs, as T3 Code's `terminal.close` does.
     TerminalClose,
     Rewind,
-    Settings,
-    /// Shows the chooser on how hard the model reasons, as T3 Code's `composer.effort` opens its picker there.
+    /// Shows the model picker: the models and the chosen model's options, as T3 Code's `modelPicker.toggle` does.
+    Model,
+    /// Shows the model picker on how hard the model reasons, as T3 Code's `composer.effort` opens its picker there.
     Effort,
+    /// Shows the permission modes and Plan, as T3 Code's `composer.mode` opens its Permissions control.
+    Mode,
     Image,
     Stop,
     Queue,
@@ -178,8 +181,9 @@ pub const COMMANDS: &[Entry] = &[
     yielding(entry(Command::Changes, "diff.toggle", &["ctrl+o"], Place::Page, "changes", "Show changes", &["diff", "changes", "files"])),
     yielding(entry(Command::Rewind, "thread.rewind", &["ctrl+e"], Place::Page, "edit from here", "Edit from here", &["rewind", "revert", "undo"])),
     yielding(entry(Command::Agents, "thread.agents", &["ctrl+a"], Place::Page, "agents", "Show agents", &["agents", "tasks", "delegated"])),
-    yielding(entry(Command::Settings, "modelPicker.toggle", &["ctrl+p"], Place::Page, "settings", "Choose model and mode", &["model", "mode", "settings"])),
+    yielding(entry(Command::Model, "modelPicker.toggle", &["ctrl+shift+m"], Place::Page, "model", "Choose model", &["model", "provider", "options", "fast"])),
     yielding(entry(Command::Effort, "composer.effort", &["ctrl+shift+e"], Place::Page, "effort", "Choose reasoning effort", &["effort", "reasoning", "thinking", "model"])),
+    yielding(entry(Command::Mode, "composer.mode", &["ctrl+shift+a"], Place::Page, "permissions", "Choose permissions", &["permissions", "mode", "access", "approval", "plan"])),
     entry(Command::Worktree, "composer.workspace", &["ctrl+g"], Place::Page, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]),
     yielding(entry(Command::Terminal, "terminal.toggle", &["ctrl+]"], Place::Page, "terminal", "Toggle terminal", &["terminal", "shell"])),
     unlisted(entry(Command::TerminalClose, "terminal.close", &["ctrl+alt+w"], Place::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),
