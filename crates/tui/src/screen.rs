@@ -1247,6 +1247,10 @@ fn column_said(column: Column, shows: bool) -> String {
     }
 }
 
+/// What the page says of a first message sent to start a new thread in a new worktree before the branch it starts
+/// from is known, as the branches it would start from by default have yet to be listed.
+const BRANCHES_LOADING: &str = "The branches are still loading; send once the new worktree's base branch shows.";
+
 /// What the page says of a first message sent while the folder of its new thread moves to `branch`.
 fn still_switching(branch: &str) -> String {
     format!("The folder is still switching to {branch}; send once it has.")
@@ -1762,6 +1766,7 @@ impl Screen {
             DaemonMessage::Branches { folder, listed } => {
                 let at = (machine, folder.clone());
                 self.branches_asked.remove(&at);
+                self.notes.retain(|note| note != BRANCHES_LOADING);
                 self.branches.insert(at, listed.clone());
                 if machine == self.on && self.shown_folder().as_ref() == Some(folder) {
                     self.refresh(app);
@@ -3026,10 +3031,32 @@ impl Screen {
 
     /// Why the first message of the new thread shown cannot start it now, in words for the user, if it cannot: while
     /// its folder is moving to another branch, as T3 Code's draft takes a branch only once Git has checked it out, the
-    /// thread would start in the checkout as it was, and have it change under it.
-    fn start_waits(&self) -> Option<String> {
+    /// thread would start in the checkout as it was, and have it change under it; and in a new worktree of a
+    /// repository, or of a folder Git has yet to say is one, until the branch it starts from is known, as T3 Code
+    /// refuses to send in New worktree mode without a base branch, since it would start from the commit the folder is
+    /// at. A folder Git says is in no repository, or cannot say of, is the daemon's to refuse.
+    fn start_waits(&self, app: &App) -> Option<String> {
         let Shown::New(new) = &self.shown else { return None };
-        self.switching_of(new).map(still_switching)
+        if let Some(branch) = self.switching_of(new) {
+            return Some(still_switching(branch));
+        }
+        let unknown = matches!(self.head_of(new), None | Some(GitStanding::At(_)));
+        if self.choice.wanted().is_none() || !unknown || self.base_of(new).is_some() {
+            return None;
+        }
+        Some(match self.branches_of(new) {
+            None => BRANCHES_LOADING.to_owned(),
+            Some(BranchList::Listed { .. }) => "Select a base branch before sending in New worktree mode.".to_owned(),
+            // As T3 Code's picker lists them again as it opens, and its draft can start in the current checkout.
+            Some(BranchList::Unsaid { reason }) => {
+                let keys = self.keys.borrow();
+                let works = |command| self.works(app, command);
+                let again = keys.key_of(Command::Branch, works).map(|key| format!(" {key} lists them again."));
+                let here = keys.key_of(Command::Worktree, works).map(|key| format!(" {key} starts in the checkout."));
+                let ways = again.into_iter().chain(here).collect::<String>();
+                format!("No base branch for the new worktree: {}.{ways}", shown_reason(app, reason))
+            }
+        })
     }
 
     /// Whether the new thread shown may choose its branch, as T3 Code's branch selector offers it: where it may choose
@@ -5378,7 +5405,7 @@ impl Screen {
         if self.editing().is_some() {
             return self.end_edit(app, Edited::Saved);
         }
-        if let Some(why) = self.start_waits() {
+        if let Some(why) = self.start_waits(app) {
             self.note(why);
             return self.refresh(app);
         }
@@ -7464,6 +7491,17 @@ mod tests {
         assert_eq!(above_box(&none), "", "{none}");
     }
 
+    /// Has the daemon of `app` say that the folder of the new thread shown is in a repository on `main`, its only
+    /// branch and its default, which a new worktree of it then starts from.
+    fn in_repository(app: &TestApp) {
+        let head = GitStanding::At(Head::Branch("main".to_owned()));
+        app.proxy().send(DaemonMessage::Head { folder: PROJECT.to_owned(), standing: head }).unwrap();
+        let main = lithium_protocol::Branch { name: "main".to_owned(), remote: None, current: true, default: true };
+        let listed = BranchList::Listed { branches: vec![main] };
+        app.proxy().send(DaemonMessage::Branches { folder: PROJECT.to_owned(), listed }).unwrap();
+        settled(app);
+    }
+
     /// A screen that shows a new thread, yet to start, on `agent` in `folder`.
     fn new_thread(agent: Option<&str>, folder: &str) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         starting(80, 24, Start::New { agent: agent.map(str::to_owned), folder: folder.to_owned() })
@@ -7479,8 +7517,8 @@ mod tests {
         }
     }
 
-    fn start_in_worktree(branch: Option<&str>) -> ClientMessage {
-        let worktree = Some(NewWorktree { branch: branch.map(str::to_owned), base: None });
+    fn start_in_worktree(branch: Option<&str>, base: Option<&str>) -> ClientMessage {
+        let worktree = Some(NewWorktree { branch: branch.map(str::to_owned), base: base.map(str::to_owned) });
         ClientMessage::Start {
             agent: Some("test".to_owned()),
             folder: PROJECT.to_owned(),
@@ -7598,6 +7636,7 @@ mod tests {
     #[test]
     fn ctrl_g_starts_the_new_thread_in_a_new_worktree_on_the_branch_typed() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
+        in_repository(&app);
         let folder_itself = settled(&app);
         app.press("ctrl+g");
         let chosen = settled(&app);
@@ -7615,7 +7654,7 @@ mod tests {
         assert_eq!(choice(&chosen), "in a new worktree on branch named by the daemon", "{chosen}");
         assert_eq!(choice(&named), "in a new worktree on branch feat/login", "{named}");
         assert!(boxed(&typing).contains("Hello"), "the message was not typed in its box:\n{typing}");
-        assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("feat/login"))]);
+        assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("feat/login"), Some("main"))]);
     }
 
     /// A branch left empty, or only spaces, is the daemon's to name, and ctrl+g again starts the thread in the folder
@@ -7623,6 +7662,7 @@ mod tests {
     #[test]
     fn a_worktree_branch_left_empty_is_the_daemons_to_name_and_ctrl_g_again_takes_the_worktree_away() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
+        in_repository(&app);
         app.press("ctrl+g");
         app.type_text("  ");
         app.press("tab");
@@ -7636,7 +7676,7 @@ mod tests {
         let typing = settled(&folder_itself);
         folder_itself.press("enter");
 
-        assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(None)]);
+        assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(None, Some("main"))]);
         assert!(!typing.contains("worktree on"), "{typing}");
         assert!(boxed(&typing).contains("Hello"), "{typing}");
         assert_eq!(unnamed(&sent_without.borrow()), [start(Some("test"), PROJECT)]);
@@ -7656,7 +7696,7 @@ mod tests {
             settled(&app);
             app.press("enter");
 
-            assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(None)], "{standing:?}");
+            assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(None, None)], "{standing:?}");
         }
     }
 
@@ -7665,6 +7705,7 @@ mod tests {
     #[test]
     fn a_start_in_a_worktree_the_daemon_refuses_keeps_its_choice_and_a_new_thread_starts_without_one() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
+        in_repository(&app);
         app.press("ctrl+g");
         app.type_text("main");
         app.press("tab");
@@ -7684,7 +7725,7 @@ mod tests {
         );
         assert!(boxed(&refused).contains("Hello"), "{refused}");
         assert!(!new.contains("worktree on"), "{new}");
-        assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("main"))]);
+        assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("main"), Some("main"))]);
     }
 
     /// A thread chosen in the search while a new thread starts in a worktree does not take the new thread's place, as
@@ -7694,6 +7735,7 @@ mod tests {
         let (app, sent) = listing(100, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
         app.press("ctrl+t");
         app.press("n");
+        in_repository(&app);
         app.press("ctrl+g");
         app.type_text("feat/login");
         app.press("tab");
@@ -7717,6 +7759,7 @@ mod tests {
     #[test]
     fn a_thread_started_in_a_worktree_and_let_go_becomes_a_new_thread_without_the_worktree_choice() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
+        in_repository(&app);
         app.press("ctrl+g");
         app.type_text("feat/login");
         app.press("tab");
