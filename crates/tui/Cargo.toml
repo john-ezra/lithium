@@ -12,7 +12,11 @@ opentui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+toml.workspace = true
 unicode-normalization.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+inotify.workspace = true
 
 [dev-dependencies]
 lithium-testing.workspace = true

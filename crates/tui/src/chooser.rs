@@ -156,7 +156,6 @@ pub struct Chooser {
     effort: bool,
     /// Which of the chooser's lines show.
     window: Window<usize>,
-    theme: Theme,
     /// Where it draws.
     room: Room,
 }
@@ -164,10 +163,9 @@ pub struct Chooser {
 impl Chooser {
     /// A chooser, hidden.
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let theme = app.theme();
         let title = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
-        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
         let view = dialog::content(app, &title, None, &rows, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
@@ -189,7 +187,6 @@ impl Chooser {
             placed: false,
             effort: false,
             window,
-            theme,
             room: room.clone(),
         }
     }
@@ -479,6 +476,8 @@ impl Chooser {
 
     /// Draws the chooser as it stands, from the line that keeps the cursor in view.
     pub fn draw(&mut self, app: &App) {
+        let theme = app.theme();
+        dialog::dress(app, &self.title, None, &self.keys);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let title = match &self.shows {
@@ -502,7 +501,7 @@ impl Chooser {
             })
             .collect();
         let room = usize::from(height).saturating_sub(1 + self.named.rows());
-        draw_choices(app, &self.rows, &lines, &self.window, room, inside, &self.theme);
+        draw_choices(app, &self.rows, &lines, &self.window, room, inside, &theme);
     }
 }
 
