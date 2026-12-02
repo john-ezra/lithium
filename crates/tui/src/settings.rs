@@ -473,3 +473,29 @@ fn starts_on(app: &App, defaults: &Defaults) -> String {
     let said: Vec<String> = model.into_iter().chain(defaults.mode.map(|mode| mode_name(mode).to_owned())).collect();
     if said.is_empty() { "Not set".to_owned() } else { said.join(" · ") }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::*;
+    use lithium_protocol::{ClientMessage, DaemonMessage, RuntimeMode};
+
+    /// The mode new threads start in, chosen in Settings · Threads, reaches the daemon as chosen, and the choice shown
+    /// is the one the daemon then says is in force, so that new threads never start in a mode other than the one shown.
+    #[test]
+    fn the_mode_for_new_threads_reaches_the_daemon_and_shows_as_the_daemon_holds_it() {
+        let (app, sent) = listing(100, 30, threads());
+        in_settings(&app, &["Threads", "Supervised"]);
+        let chosen_here = settled(&app);
+        let modes_sent: Vec<_> =
+            sent.borrow().iter().filter(|sent| matches!(sent, ClientMessage::SetDefaultMode { .. })).cloned().collect();
+        app.proxy().send(DaemonMessage::NewThreads { mode: RuntimeMode::AutoAcceptEdits, agent: None }).unwrap();
+        let told_otherwise = settled(&app);
+
+        assert_eq!(modes_sent, [ClientMessage::SetDefaultMode { mode: RuntimeMode::ApprovalRequired }]);
+        let chosen =
+            |frame: &str| frame.lines().filter(|line| line.contains('●')).map(str::to_owned).collect::<Vec<_>>();
+        let (here, otherwise) = (chosen(&chosen_here), chosen(&told_otherwise));
+        assert!(matches!(&here[..], [line] if line.contains("Supervised")), "{chosen_here}");
+        assert!(matches!(&otherwise[..], [line] if line.contains("Auto-accept edits")), "{told_otherwise}");
+    }
+}
