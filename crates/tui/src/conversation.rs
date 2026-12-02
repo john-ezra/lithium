@@ -3135,9 +3135,9 @@ mod tests {
         }
     }
 
-    /// While a turn runs, enter sends a message into it and ctrl+enter leaves it to wait. Ctrl+q edits in the box
+    /// While a turn runs, enter sends a message into it and alt+enter leaves it to wait. Ctrl+q edits in the box
     /// the message that waited last, and again the one before it; enter saves the edit, and ctrl+x removes the
-    /// message, each giving the box back what it held before; ctrl+shift+enter sends the one that waited first into
+    /// message, each giving the box back what it held before; alt+shift+enter sends the one that waited first into
     /// the turn; and a message whose turn starts as it is edited ends the edit.
     #[test]
     fn a_message_goes_into_the_running_turn_or_waits_and_one_waiting_is_edited_removed_or_sent_now() {
@@ -3149,7 +3149,7 @@ mod tests {
         app.type_text("Also this");
         app.press("enter");
         app.type_text("Then that");
-        app.press("ctrl+enter");
+        app.press("alt+enter");
         for message in [waiting(4, "Queued one"), waiting(5, "Queued two")] {
             app.proxy().send(message).unwrap();
         }
@@ -3162,7 +3162,7 @@ mod tests {
         let saved = settled(&app);
         app.press("ctrl+q");
         app.press("ctrl+x");
-        app.press("ctrl+shift+enter");
+        app.press("alt+shift+enter");
         app.press("ctrl+q");
         app.type_text(" again");
         app.proxy().send(event(ThreadEvent::Steered { message: ItemId(5), at: None })).unwrap();
