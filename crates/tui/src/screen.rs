@@ -126,10 +126,12 @@ pub fn build(
     // Broken into the rows given it before it is shown.
     let refusal = Text::new(app, "").fg(theme.error).wrap(WrapMode::None);
     let refusal_row = margins(View::new(app)).child(&refusal).visible(false);
+    // Alt+Enter is the queue and background sends' alone, and does nothing where neither works, rather than
+    // OpenTUI's default of submitting.
     let message = Textarea::new(app)
         .bind("enter", EditorAction::Submit)
         .bind("shift+enter", EditorAction::Newline)
-        .bind("alt+enter", EditorAction::Newline);
+        .unbind("alt+enter");
     // Above the text, the files attached to the message, cut to fit, so that it is a row.
     let tray = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None).visible(false);
     // In place of the text, on the page of a subagent's child, as T3 Code's bar in place of its composer: what the
