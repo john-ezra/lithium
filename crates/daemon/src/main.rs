@@ -225,15 +225,16 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
     };
     let antigravity = Provider {
         name: "Antigravity".to_owned(),
-        hears_limits: false,
+        hears_limits: true,
         takes_arguments: false,
         takes_key: true,
         agent: Arc::new(move |launching| {
             let antigravity = antigravity.on(launching);
             let (lister, commander) = (antigravity.lister(), antigravity.commander());
             let (changed, writer) = (Some(antigravity.changed_commands()), Some(antigravity.writer()));
+            let asker = antigravity.asker();
             let constructor = Arc::new(move |folder: &Path, session| Box::new(antigravity.agent(folder, session)) as _);
-            Provided { constructor, lister, commander, asker: None, changed, live: true, writer }
+            Provided { constructor, lister, commander, asker, changed, live: true, writer }
         }),
     };
     agents.provide("claude", claude).provide("codex", codex).provide("antigravity", antigravity).register_choosing(

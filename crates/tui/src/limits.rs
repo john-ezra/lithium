@@ -234,6 +234,8 @@ impl Window {
             Some(Models::Opus) => " Opus",
             Some(Models::Sonnet) => " Sonnet",
             Some(Models::Fable) => " Fable",
+            Some(Models::Gemini) => " Gemini",
+            Some(Models::ClaudeAndGpt) => " Claude/GPT",
         };
         Self { name: format!("{}{models}", length(window.minutes.get())), used, resets, heard: *heard }
     }
