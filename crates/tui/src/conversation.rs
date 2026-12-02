@@ -63,7 +63,7 @@ pub struct Conversation {
     showing: bool,
     /// The rows the page gives the conversation and the panel's parts.
     given: page::Rows,
-    /// Where it draws, and the room's width as the conversation was last drawn for it.
+    /// Where it draws, and the width of the room's lane as the conversation was last drawn for it.
     room: Room,
     width: u16,
     /// The request or the questions that ask, as the panel shows them.
@@ -176,7 +176,7 @@ impl Conversation {
                 reachable,
                 showing: false,
                 given: page::Rows::default(),
-                width: room.width(),
+                width: frame::lane(room.width()).1,
                 room: room.clone(),
                 asking: None,
                 delegated: Vec::new(),
@@ -314,7 +314,7 @@ impl Conversation {
         }
     }
 
-    /// What the panel would show of the request or the question that asks, in rows at the room's width, if one
+    /// What the panel would show of the request or the question that asks, in rows at the lane's width, if one
     /// asks. Its keys want the rows that naming them takes, and a question's choices a row each with them; and none
     /// while they cannot act or the panel is too narrow for one of them whole.
     pub fn wants(&self, app: &App) -> Option<page::Request> {
@@ -343,7 +343,7 @@ impl Conversation {
     /// Takes the rows the page gives the conversation, the gap above the panel, and the panel's parts, as `rows`
     /// says, and draws them.
     pub fn fit(&mut self, app: &App, rows: page::Rows) {
-        if self.width != self.room.width() {
+        if self.width != self.lane().1 {
             self.refit(app);
         }
         let was = self.in_view();
@@ -391,10 +391,10 @@ impl Conversation {
         }
     }
 
-    /// Draws again, for the room's width, what is cut to it: the rows of steps, of requests, and of questions, and
+    /// Draws again, for the lane's width, what is cut to it: the rows of steps, of requests, and of questions, and
     /// the lines of runs, in one pass over the thread, since a thread may hold thousands of them.
     fn refit(&mut self, app: &App) {
-        self.width = self.room.width();
+        self.width = self.lane().1;
         let thread = &self.thread;
         let mut drawing = Drawing {
             room: 0,
@@ -434,9 +434,9 @@ impl Conversation {
         }
     }
 
-    /// Draws the thread afresh, in new widgets, for the room's width.
+    /// Draws the thread afresh, in new widgets, for the lane's width.
     fn draw_afresh(&mut self, app: &App) {
-        self.width = self.room.width();
+        self.width = self.lane().1;
         self.column.clear();
         self.steps.afresh();
         self.items.clear();
