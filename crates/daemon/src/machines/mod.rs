@@ -90,6 +90,11 @@ pub(crate) struct Machines {
     /// How other machines can reach this one.
     reachable: reachable::Setting,
     exchanges: Exchanges,
+    /// What the log last said of the links this daemon made to each member that failed, by the member's name.
+    dialed: link::Failures,
+    /// What the log last said of the connections other machines made to this one that failed, by the address each
+    /// came from.
+    answered: link::Failures,
 }
 
 /// What came of a client's request: an answer, or, for a link, the link made.
@@ -166,6 +171,8 @@ impl Machines {
             changed: watch::channel(()).0,
             reachable: reachable::Setting::default(),
             exchanges: Exchanges::default(),
+            dialed: link::Failures::default(),
+            answered: link::Failures::default(),
         }
     }
 
@@ -467,15 +474,24 @@ impl Machines {
         loop {
             tokio::select! {
                 incoming = listener.accept() => match incoming {
-                    Ok((stream, _)) => {
+                    Ok((stream, from)) => {
                         let (machines, serve) = (self.clone(), serve.clone());
                         accepted.spawn(async move {
+                            let from = from.ip().to_string();
                             // A connection that has not finished its handshake in time is dropped, which closes it.
-                            match tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await {
-                                Ok(Ok(Heard::Link(channel, caller))) => machines.serve_link(channel, caller, &serve),
-                                Ok(Ok(Heard::Group(grouped))) => machines.serve_group(grouped).await,
-                                _ => {}
-                            }
+                            let failed = match tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await {
+                                Ok(Ok(Heard::Link(channel, caller))) => {
+                                    return machines.serve_link(channel, caller, &serve);
+                                }
+                                Ok(Ok(Heard::Group(grouped))) => return machines.serve_group(grouped).await,
+                                Ok(Ok(Heard::Nothing)) => return,
+                                Ok(Err(error)) => format!("a connection from {from} failed: {error}"),
+                                Err(_) => format!(
+                                    "a connection from {from} did not finish its handshake within {} seconds",
+                                    HANDSHAKE_WITHIN.as_secs()
+                                ),
+                            };
+                            machines.answered.failed(&from, failed);
                         });
                     }
                     Err(error) => {

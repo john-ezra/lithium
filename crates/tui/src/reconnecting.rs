@@ -822,10 +822,8 @@ fn a_daemon_of_another_protocol_met_on_reconnecting_is_reported_and_what_is_type
     let later = settled(&interface.app);
 
     let said = rows(&lost)[1..3].join(" ");
-    let speaks =
-        format!("the daemon speaks protocol {}, and this lithium speaks {PROTOCOL_VERSION}", PROTOCOL_VERSION + 1);
     assert!(said.starts_with("No link to the daemon, and lithium will not reconnect: "), "{lost}");
-    assert!(said.contains(&speaks), "{lost}");
+    assert!(said.contains("quit lithium and open it again"), "{lost}");
     assert_eq!(at_once, 1, "the interface tried more than once");
     assert!(boxed(&later).contains("Anyone there?"), "{later}");
 }
