@@ -79,7 +79,7 @@ impl Browser {
 
     /// Whether `key` is the browser's, rather than what is typed.
     pub fn takes(key: &KeyEvent) -> bool {
-        ["up", "down", "tab", "ctrl+enter"].into_iter().any(|named| key.matches(named))
+        ["up", "down", "tab", "alt+enter"].into_iter().any(|named| key.matches(named))
     }
 
     /// What to ask the daemon for `value`, typed now, numbered by `request`: its folder, where it is not the one
@@ -130,7 +130,7 @@ impl Browser {
     /// What `key`, which [`Self::takes`] or is Enter, does with `value` typed: Up and Down move the highlight through
     /// the rows and back to none; Enter on a row, or Tab, goes into its folder, or up from `..`; Tab with none
     /// highlighted completes the part typed as far as the folders it matches agree, and goes into the one left; and
-    /// Enter with none highlighted, or Ctrl+Enter, adds the path [`Self::adds`] gives.
+    /// Enter with none highlighted, or Alt+Enter, adds the path [`Self::adds`] gives.
     pub fn key(&mut self, key: &KeyEvent, value: &str) -> Step {
         let rows = self.rows(value).len();
         let moved = match () {
@@ -144,7 +144,7 @@ impl Browser {
             self.highlighted = moved;
             return Step::Stays;
         }
-        if key.matches("ctrl+enter") || (key.matches("enter") && self.highlighted.is_none()) {
+        if key.matches("alt+enter") || (key.matches("enter") && self.highlighted.is_none()) {
             return Step::Adds(self.adds(value));
         }
         let Some(typed) = typed(value).filter(|_| self.can_list(value)) else { return Step::Stays };
@@ -198,7 +198,7 @@ impl Browser {
             (false, _) => vec![Hint::own("enter", adds)],
             (true, false) => vec![Hint::own("enter", adds), Hint::own("tab", "complete"), Hint::own("↑↓", "choose")],
             (true, true) => {
-                vec![Hint::own("enter", "select"), Hint::own("ctrl+enter", adds), Hint::own("↑↓", "choose")]
+                vec![Hint::own("enter", "select"), Hint::own("alt+enter", adds), Hint::own("↑↓", "choose")]
             }
         };
         keys.into_iter().chain([Hint::own("esc", "cancel")]).collect()
