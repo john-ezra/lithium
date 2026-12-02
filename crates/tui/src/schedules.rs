@@ -1,6 +1,6 @@
-//! The daemon's scheduled tasks, which t shows from the list as a dialog, as T3 Code's settings list them: each with
-//! its title, when it runs and when next, how its last run went, and its prompt, or why that run failed. The user adds
-//! a task, runs one now, pauses or resumes one, and deletes one, which asks to be confirmed first.
+//! The daemon's scheduled tasks, which Settings show as a dialog, as T3 Code's settings list them: each with its title,
+//! when it runs and when next, how its last run went, and its prompt, or why that run failed. The user adds a task,
+//! runs one now, pauses or resumes one, and deletes one, which asks to be confirmed first.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::ARM_AFTER;
@@ -586,12 +586,17 @@ impl Schedules {
         }
     }
 
-    /// Draws the view as it stands, at `now`, in milliseconds since the Unix epoch, with the daemon's `projects`,
-    /// and, if the link is down, `down`, what the bar says of it.
-    pub fn draw(&mut self, app: &App, projects: &[Project], now: u64, down: Option<&str>) {
+    /// Draws the view as it stands, at `now`, in milliseconds since the Unix epoch, with the daemon's `projects`, of the
+    /// machine named `machine` where the interface links to more than one, and, if the link is down, `down`, what the
+    /// bar says of it.
+    pub fn draw(&mut self, app: &App, projects: &[Project], machine: Option<&str>, now: u64, down: Option<&str>) {
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let heading = if self.adding.is_some() { "New scheduled task" } else { "Scheduled tasks" };
+        let heading = &match machine {
+            Some(machine) => format!("{heading} on {machine}"),
+            None => heading.to_owned(),
+        };
         let zone = match down {
             Some(down) => down.to_owned(),
             None => format!("times in {}", self.zone.iana_name().unwrap_or("UTC")),
@@ -835,7 +840,7 @@ fn next_label(task: &ScheduledTask, now: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{EPOCH, PROJECT, listing, project, project_of, settled, threads};
+    use crate::testing::{EPOCH, PROJECT, in_settings, listing, project, project_of, settled, threads};
     use lithium_protocol::{ClientMessage, DaemonMessage, Project, Schedule, ScheduleAct};
 
     /// The time typed for a task that runs once is read on the daemon's clock, in the time zone it keeps, whatever
@@ -843,8 +848,7 @@ mod tests {
     #[test]
     fn a_time_typed_for_a_task_that_runs_once_is_read_in_the_daemons_time_zone() {
         let (app, sent) = listing(100, 20, threads());
-        app.press("ctrl+t");
-        app.press("t");
+        in_settings(&app, &["Scheduled tasks"]);
         app.proxy().send(DaemonMessage::Schedules { tasks: Vec::new(), time_zone: "Asia/Tokyo".to_owned() }).unwrap();
         settled(&app);
         app.press("n");
@@ -869,8 +873,7 @@ mod tests {
     #[test]
     fn a_task_is_saved_in_the_project_the_form_showed_though_the_projects_reorder_meanwhile() {
         let (app, sent) = listing(100, 20, threads());
-        app.press("ctrl+t");
-        app.press("t");
+        in_settings(&app, &["Scheduled tasks"]);
         app.proxy().send(DaemonMessage::Schedules { tasks: Vec::new(), time_zone: "UTC".to_owned() }).unwrap();
         settled(&app);
         app.press("n");

@@ -34,7 +34,8 @@ pub enum Command {
     Worktree,
     Issues,
     Agents,
-    Accounts,
+    /// Shows Settings, as T3 Code's palette opens its settings page.
+    Settings,
     Kept,
     Changes,
     Terminal,
@@ -77,14 +78,9 @@ pub enum Command {
     TurnIntoProject,
     Unarchive,
     Delete,
+    /// Shows Settings at the project's defaults for new threads, as T3 Code's project menu opens its project settings.
     Defaults,
     AddProject,
-    Notify,
-    Writer,
-    /// Shows each machine linked with this one, and which ways, as T3 Code's settings for linked machines do.
-    Machines,
-    Archived,
-    Schedules,
 }
 
 /// Where a command works.
@@ -192,7 +188,6 @@ pub const COMMANDS: &[Entry] = &[
     yielding(entry(Command::Issues, "issues.open", &["ctrl+l"], Place::Page, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"])),
     yielding(entry(Command::Image, "composer.pasteImage", &["ctrl+v"], Place::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"])),
     yielding(entry(Command::Find, "chat.find", &["ctrl+f"], Place::Page, "find", "Find in current thread", &["find", "search", "messages", "plans"])),
-    yielding(entry(Command::Accounts, "accounts.open", &["ctrl+d"], Place::Page, "accounts", "Open accounts", &["accounts", "sign in", "providers"])),
     entry(Command::Back, "navigation.back", &["ctrl+["], Place::Page, "back", "Go back", &["back", "previous", "history"]),
     entry(Command::Forward, "navigation.forward", &["ctrl+\\"], Place::Page, "forward", "Go forward", &["forward", "next", "history"]),
     unlisted(entry(Command::Jump(1), "thread.jump.1", &["ctrl+1"], Place::PageOrList, "jump", "Jump to thread 1", &[])),
@@ -215,13 +210,9 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::TurnIntoProject, "thread.turnIntoProject", &["m"], Place::List, "turn into project", "Turn into project", &["project", "turn into project", "promote", "no project"]),
     entry(Command::Unarchive, "thread.unarchive", &["u"], Place::List, "unarchive", "Unarchive thread", &["unarchive", "restore"]),
     from_page(entry(Command::AddProject, "project.add", &["a"], Place::List, "add project", "Add project", &["add project", "folder", "directory", "browse"])),
-    entry(Command::Notify, "notifications.cycle", &["b"], Place::List, "notify", "Change thread notifications", &["notifications", "notify", "sound"]),
-    entry(Command::Archived, "sidebar.archived", &["v"], Place::List, "archived", "Show archived threads", &["archived", "archive"]),
-    entry(Command::Schedules, "schedules.open", &["t"], Place::List, "scheduled tasks", "Open scheduled tasks", &["schedule", "scheduled", "tasks", "workflows"]),
-    entry(Command::Writer, "textGeneration.model", &["w"], Place::List, "writer", "Choose who writes titles and messages", &["writer", "titles", "commit messages", "model"]),
-    from_page(entry(Command::Machines, "connections.open", &["c"], Place::List, "machines", "Open machines", &["machines", "environments", "connections", "pair", "link", "allow"])),
     entry(Command::ThreadsColumn, "sidebar.collapse", &["alt+t"], Place::PageOrList, "threads column", "Hide threads column", &["sidebar", "threads", "column", "collapse", "hide", "show"]),
     entry(Command::DetailsColumn, "threadPanel.toggle", &["alt+i"], Place::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]),
+    entry(Command::Settings, "settings.open", &["alt+,"], Place::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"]),
     entry(Command::Keys, "keybindings.toggle", &["f1", "alt+k"], Place::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
 ];
 

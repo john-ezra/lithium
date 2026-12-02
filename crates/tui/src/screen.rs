@@ -46,6 +46,7 @@ use crate::recall::{self, Direction};
 use crate::rewind::{self, Rewind};
 use crate::schedules::{self, Schedules};
 use crate::search::{self, Search};
+use crate::settings::{self, Act, Apart, Section, Settings};
 use crate::terminal::{BarKeys, TerminalPage, Typed};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::worktree::Choice;
@@ -176,11 +177,10 @@ pub fn build(
         .child(&menu.view);
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
     let keys = Rc::new(RefCell::new(keys));
-    let mut list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
+    let list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
         let now = now.clone();
         move || now()
     });
-    list.set_notifying(notifications.mode().hint());
     let named = || KeysLine::new(&keys, &clicks);
     let changes = Changes::new(app, &room, named(), &clicks);
     let terminal = TerminalPage::new(app, &room, &clicks);
@@ -200,6 +200,7 @@ pub fn build(
     let schedules = Schedules::new(app, dialog, named(), &clicks);
     let writer = WriterPage::new(app, dialog, named(), &clicks);
     let machines_page = MachinesPage::new(app, dialog, named(), &clicks);
+    let settings_view = Settings::new(app, dialog, named(), &clicks);
     let page_keys = named();
     page_keys.clicked_in(&keys_named);
     let details = Details::new(app, &beside);
@@ -208,7 +209,7 @@ pub fn build(
     for view in [&chooser.view, &agents.view, &actions.view, &rewind.view, &search.view, &issues.view] {
         popup.add(view);
     }
-    for view in [&accounts.view, &schedules.view, &writer.view, &machines_page.view] {
+    for view in [&accounts.view, &schedules.view, &writer.view, &machines_page.view, &settings_view.view] {
         popup.add(view);
     }
     app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
@@ -280,6 +281,8 @@ pub fn build(
         writer,
         writer_on: Machine::HERE,
         machines_page,
+        settings_view,
+        settings_from_list: false,
         home,
         machines,
         on,
@@ -621,6 +624,8 @@ enum Over {
     Writer,
     /// The machines this one reaches and those it allows.
     Machines,
+    /// Settings' sections, or the choices of one, which reach every view above that is a setting.
+    Settings,
 }
 
 impl Over {
@@ -639,7 +644,8 @@ impl Over {
             | Self::Accounts
             | Self::Schedules
             | Self::Writer
-            | Self::Machines => false,
+            | Self::Machines
+            | Self::Settings => false,
             Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions | Self::Rewind => true,
         }
     }
@@ -974,6 +980,9 @@ struct Screen {
     /// The machine whose writer the writer view shows.
     writer_on: Machine,
     machines_page: MachinesPage,
+    settings_view: Settings,
+    /// Whether Settings was opened from the list, which closing it gives back, rather than from the page.
+    settings_from_list: bool,
     /// The home directory, which folders show from as `~`.
     home: Option<String>,
     machines: Machines,
@@ -1099,7 +1108,7 @@ fn page_first(command: Command) -> bool {
             | NewLocal
             | ThreadsColumn
             | DetailsColumn
-            | Accounts
+            | Settings
             | Kept
             | Changes
             | Terminal
@@ -1151,9 +1160,9 @@ fn shown_by(over: Over, chooser: &Chooser) -> Option<Command> {
         Over::Issues => Some(Command::Issues),
         Over::Search => Some(Command::Palette),
         Over::Keys => Some(Command::Keys),
-        Over::Accounts => Some(Command::Accounts),
+        Over::Settings => Some(Command::Settings),
         // The list's own key that gives the page back is among its commands.
-        Over::List | Over::Schedules | Over::Writer | Over::Machines => None,
+        Over::List | Over::Accounts | Over::Schedules | Over::Writer | Over::Machines => None,
     }
 }
 
@@ -1606,6 +1615,10 @@ impl Screen {
         if !matches!(message, DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. }) {
             self.follow_delegated(app);
         }
+        // What Settings' choices show may be any of what a daemon tells.
+        if self.over == Some(Over::Settings) {
+            self.draw_over(app);
+        }
         self.visit();
     }
 
@@ -1793,6 +1806,7 @@ impl Screen {
             Some(Over::Schedules) => self.schedules.point(app, row),
             Some(Over::Writer) => self.writer.point(row),
             Some(Over::Machines) => self.machines_page.point(row),
+            Some(Over::Settings) => self.settings_view.point(row),
         }
     }
 
@@ -1838,7 +1852,7 @@ impl Screen {
         let shown_by = shown_by(over, &self.chooser);
         let others: &[Command] = match over {
             Over::Changes => &[Command::Threads, Command::Terminal],
-            Over::List => &[Command::ThreadsColumn, Command::DetailsColumn],
+            Over::List => &[Command::ThreadsColumn, Command::DetailsColumn, Command::Settings],
             Over::Terminal => &[Command::TerminalClose],
             _ => &[],
         };
@@ -1876,6 +1890,7 @@ impl Screen {
             Over::Schedules => self.schedules_key(app, key) && !key.matches("ctrl+c"),
             Over::Writer => self.writer_key(app, key) && !key.matches("ctrl+c"),
             Over::Machines => self.machines_key(app, key) && !key.matches("ctrl+c"),
+            Over::Settings => self.settings_key(app, key, back) && !key.matches("ctrl+c"),
         }
     }
 
@@ -1939,10 +1954,10 @@ impl Screen {
         match command {
             Command::Palette => !matches!(self.over, Some(Over::Terminal | Over::Search)),
             Command::Keys => !matches!(self.over, Some(Over::Terminal | Over::Keys)),
-            Command::Threads | Command::AddProject | Command::Machines => !self.starting(),
+            Command::Threads | Command::AddProject | Command::Settings => !self.starting(),
             Command::NewLocal => thread.is_some(),
             Command::NewWithoutProject => self.starts_alone().is_some(),
-            Command::ThreadsColumn | Command::DetailsColumn | Command::Accounts => true,
+            Command::ThreadsColumn | Command::DetailsColumn => true,
             Command::Kept => !self.kept.is_empty(),
             Command::Changes => views && !self.alone(),
             Command::Terminal => views,
@@ -1978,9 +1993,10 @@ impl Screen {
     }
 
     /// Whether the list is the one to say of `command` and to run it: while it has the keyboard, every command but
-    /// those that work anywhere and those that hide and show a column, which are the screen's wherever its keys act.
+    /// those that work anywhere, those that hide and show a column, and Settings, which are the screen's wherever its
+    /// keys act.
     fn lists(&self, command: Command) -> bool {
-        let own = matches!(command, Command::ThreadsColumn | Command::DetailsColumn);
+        let own = matches!(command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings);
         self.place() == Place::List && keys::entry_of(command).place != Place::Anywhere && !own
     }
 
@@ -2025,8 +2041,9 @@ impl Screen {
             Command::Threads => self.show_list(app),
             Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
             Command::DetailsColumn => self.toggle_column(app, Column::Details),
+            Command::Settings => self.open_settings(app, None),
             // The list's own, which the palette runs from a page: the list shows, and runs it.
-            Command::AddProject | Command::Machines => {
+            Command::AddProject => {
                 self.show_list(app);
                 self.run(app, command);
             }
@@ -2038,7 +2055,6 @@ impl Screen {
                     self.opening(machine).push_back(Opening::NoProject);
                 }
             }
-            Command::Accounts => self.cover(app, Over::Accounts),
             Command::Kept => self.take_kept(app),
             Command::Changes => {
                 if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
@@ -2066,15 +2082,7 @@ impl Screen {
                 self.choice.toggle(&self.message);
                 self.refresh(app);
             }
-            Command::Issues => {
-                // As the scheduled tasks view does, so that nothing of another machine's shows or is acted on here.
-                if std::mem::replace(&mut self.issues_on, self.on) != self.on {
-                    self.issues.forget();
-                }
-                let asked = self.issues.show();
-                self.cover(app, Over::Issues);
-                self.issues_asked(app, Some(asked));
-            }
+            Command::Issues => self.show_issues(app, Issues::show),
             Command::Image => {
                 app.read_clipboard_as(&attach::CLIPBOARD_IMAGES, |cx, outcome| {
                     // Back to the screen, which the read began inside of.
@@ -2458,7 +2466,7 @@ impl Screen {
             scrolls.then(|| own("pgup pgdn", "scroll", true)).flatten(),
             self.shown_id().is_some().then(|| key(Command::Find)).flatten(),
             self.up(self.on).then(|| key(Command::Palette)).flatten(),
-            key(Command::Accounts),
+            key(Command::Settings),
             (sends && choosing).then(|| key(Command::SendInBackground)).flatten(),
             (sends && queue && views).then(|| key(Command::SendAndNew)).flatten(),
         ];
@@ -3044,7 +3052,7 @@ impl Screen {
             Over::Accounts => {
                 self.accounts_on = self.on;
                 let accounts = self.offered(self.on).map(|offered| offered.accounts.clone()).unwrap_or_default();
-                let machine = self.machines.several().then(|| one_line(app, self.machines.name(self.on)));
+                let machine = self.machine_named(app, self.on);
                 self.accounts.show(app, accounts, machine);
             }
             Over::Schedules => {
@@ -3066,14 +3074,145 @@ impl Screen {
                 {
                     (self.send)(self.on, ClientMessage::Models { agent: writer.agent.clone() });
                 }
-                let machine = self.machines.several().then(|| one_line(app, self.machines.name(self.on)));
+                let machine = self.machine_named(app, self.on);
                 self.writer.show(app, told, accounts, machine);
+            }
+            Over::Settings => {
+                self.settings_view.show();
+                self.draw_over(app);
             }
         }
     }
 
+    /// Shows Settings over the page or the list, whichever has the keyboard, on its sections, and opens `at` if given.
+    fn open_settings(&mut self, app: &App, at: Option<Section>) {
+        self.settings_from_list = self.over == Some(Over::List);
+        self.settings_view.open(at.unwrap_or(Section::General));
+        self.cover(app, Over::Settings);
+        if let Some(section) = at {
+            let chosen = self.settings_view.enter(section);
+            self.settings_chose(app, chosen);
+        }
+    }
+
+    /// Shows Settings again as they were left, over what they were opened from, from one of the views apart they
+    /// reach.
+    fn back_to_settings(&mut self, app: &App) {
+        // The archive shows in the list, which goes with it when Settings were opened over the page.
+        if self.over == Some(Over::List) && !self.settings_from_list {
+            self.reveal(app);
+        }
+        self.cover(app, Over::Settings);
+    }
+
+    /// Shows Settings at Projects, on the project `id`, with what its new threads start on, as T3 Code's project menu
+    /// opens its project settings.
+    fn project_settings(&mut self, app: &App, id: ProjectAt) {
+        self.open_settings(app, Some(Section::Projects));
+        self.settings_view.choose(Act::Project(id));
+        self.settings_act(app, Act::Project(id));
+    }
+
+    /// Acts on `key` while Settings show, and says whether it did, as they do every key.
+    fn settings_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
+        let chosen = self.settings_view.key(key, back);
+        self.settings_chose(app, chosen);
+        true
+    }
+
+    /// Does what the user chose in Settings, if anything.
+    fn settings_chose(&mut self, app: &App, chosen: Option<settings::Chosen>) {
+        match chosen {
+            Some(settings::Chosen::Close) if self.settings_from_list => self.show_list(app),
+            Some(settings::Chosen::Close) => self.reveal(app),
+            Some(settings::Chosen::Show(apart)) => self.show_apart(app, apart),
+            Some(settings::Chosen::Act(act)) => self.settings_act(app, act),
+            None => self.draw_over(app),
+        }
+    }
+
+    /// Shows the view apart that a section of Settings shows in, in Settings' place, from which escape comes back.
+    fn show_apart(&mut self, app: &App, apart: Apart) {
+        match apart {
+            Apart::Keys => self.show_search(app, Over::Keys),
+            Apart::Schedules => self.cover(app, Over::Schedules),
+            Apart::Linear => self.show_issues(app, Issues::show_key),
+            Apart::Machines => {
+                let asked = self.machines_page.open();
+                self.cover(app, Over::Machines);
+                self.machines_chose(app, asked);
+            }
+            Apart::Archived => {
+                self.show_list(app);
+                self.list.show_archived();
+                self.list_changed(app);
+            }
+        }
+    }
+
+    /// Does what a choice in Settings does: takes the way of telling the user of threads that want them, or the mode
+    /// new threads start in, sent to the daemon of the page shown, or shows the view of the choice in Settings' place.
+    fn settings_act(&mut self, app: &App, act: Act) {
+        match act {
+            Act::Notify(mode) => {
+                if let Some(refused) = self.notifications.choose(app, mode) {
+                    self.settings_view.tell(refused);
+                }
+            }
+            Act::Mode(mode) => {
+                let on = self.on;
+                if self.up(on) && (self.send)(on, ClientMessage::SetDefaultMode { mode }) {
+                    self.offered.entry(on).or_default().default_mode = mode;
+                } else {
+                    self.settings_view.tell("Not changed, as the daemon could not be reached.");
+                }
+            }
+            Act::Accounts => self.cover(app, Over::Accounts),
+            Act::Writer => self.cover(app, Over::Writer),
+            Act::Project(project) => self.show_defaults(app, project),
+        }
+        self.draw_over(app);
+    }
+
+    /// The name of `machine`, for a view that acts on it alone to say so, where the interface links to more than one.
+    fn machine_named(&self, app: &App, machine: Machine) -> Option<String> {
+        self.machines.several().then(|| one_line(app, self.machines.name(machine)))
+    }
+
+    /// What Settings' choices show: what the interface and the daemon of the page shown hold now, and every project.
+    fn settings_held(&self, app: &App) -> settings::Held {
+        let offered = self.offered(self.on);
+        let projects = self.machines.all().flat_map(|machine| {
+            let on = self.machine_named(app, machine).map(|name| format!(" on {name}"));
+            let projects = self.list.on(machine).projects().into_iter();
+            projects.map(move |project| {
+                let name = format!("{}{}", one_line(app, &project.title), on.as_deref().unwrap_or_default());
+                (At::new(machine, project.id), name, project.defaults)
+            })
+        });
+        settings::Held {
+            machine: self.machine_named(app, self.on),
+            notify: self.notifications.mode(),
+            accounts: offered.map(|offered| offered.accounts.clone()).unwrap_or_default(),
+            writer: offered.and_then(|offered| offered.writer.as_ref()).map(|(writer, _)| writer.clone()),
+            mode: offered.map(|offered| offered.default_mode).unwrap_or_default(),
+            projects: projects.collect(),
+        }
+    }
+
+    /// Shows the issues view, as `show` shows it, of the page's machine, giving the daemon what it asks.
+    fn show_issues(&mut self, app: &App, show: fn(&mut Issues) -> issues::Asked) {
+        // As the scheduled tasks view does, so that nothing of another machine's shows or is acted on here.
+        if std::mem::replace(&mut self.issues_on, self.on) != self.on {
+            self.issues.forget();
+        }
+        let asked = show(&mut self.issues);
+        self.cover(app, Over::Issues);
+        self.issues_asked(app, Some(asked));
+    }
+
     /// Acts on `key` while the machines page is shown, and says whether it did, as it does every key: what it asks
-    /// goes to this machine's daemon, and escape goes back to the list.
+    /// goes to this machine's daemon, and escape goes back to Settings.
     fn machines_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let chosen = self.machines_page.key(key);
         self.machines_chose(app, chosen);
@@ -3083,7 +3222,7 @@ impl Screen {
     /// Acts on what the user chose on the machines page, if anything.
     fn machines_chose(&mut self, app: &App, chosen: Option<machines_page::Chosen>) {
         match chosen {
-            Some(machines_page::Chosen::Back) => self.show_list(app),
+            Some(machines_page::Chosen::Back) => self.back_to_settings(app),
             Some(machines_page::Chosen::Ask(asks)) => {
                 self.machines_ask(asks);
                 self.draw_over(app);
@@ -3190,7 +3329,7 @@ impl Screen {
     }
 
     /// Acts on `key` while the writer is shown, and says whether it did, as it does every key: a choice goes to the
-    /// daemon at once, asking which models a provider newly chosen offers, and escape goes back to the list.
+    /// daemon at once, asking which models a provider newly chosen offers, and escape goes back to Settings.
     fn writer_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let (agent, on) = (self.writer.agent(), self.writer_on);
         match self.writer.key(app, key) {
@@ -3201,7 +3340,7 @@ impl Screen {
                 (self.send)(on, ClientMessage::SetWriter { writer });
             }
             Some(Wrote::Chose(_)) => {}
-            Some(Wrote::Back) => self.show_list(app),
+            Some(Wrote::Back) => self.back_to_settings(app),
             None => {}
         }
         true
@@ -3240,8 +3379,8 @@ impl Screen {
         self.cover_with_chooser(app, Choosing::Mode { agent, selection });
     }
 
-    /// Shows the chooser over the list, on what the new threads of the project `id` start on, if its daemon can be
-    /// told.
+    /// Shows the chooser in Settings' place, on what the new threads of the project `id` start on, if its daemon can
+    /// be told.
     fn show_defaults(&mut self, app: &App, id: ProjectAt) {
         let Some(project) = self.list.on(id.machine).project(id.id).filter(|_| self.up(id.machine)) else { return };
         let defaults = project.defaults.clone();
@@ -3304,17 +3443,13 @@ impl Screen {
                 self.take_choice(agent, selection);
                 self.refresh(app);
             }
-            Some(Chose::Back) if self.defaults_of.take().is_some() => self.show_list(app),
+            Some(Chose::Back) if self.defaults_of.take().is_some() => self.back_to_settings(app),
             Some(Chose::Back) => self.reveal(app),
             Some(Chose::Defaults(defaults)) => {
                 let project = self.defaults_of.expect("the chooser sets defaults only of the project it shows");
                 if (self.send)(project.machine, ClientMessage::SetProjectDefaults { project: project.id, defaults }) {
                     self.opening(project.machine).push_back(Opening::SetDefaults);
                 }
-            }
-            Some(Chose::DefaultMode(mode)) => {
-                let on = self.chooser_on();
-                (self.send)(on, ClientMessage::SetDefaultMode { mode });
             }
             None => {}
         }
@@ -3432,7 +3567,7 @@ impl Screen {
     }
 
     /// Acts on `key` while the accounts show, and says whether it did, as it does every key: a change chosen goes to
-    /// the daemon, if it can be told, and escape goes back.
+    /// the daemon, if it can be told, and escape goes back to Settings.
     fn accounts_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         match self.accounts.key(app, key, back) {
             Some(accounts::Chosen::Change(change)) => {
@@ -3444,7 +3579,7 @@ impl Screen {
                     self.accounts.draw(app);
                 }
             }
-            Some(accounts::Chosen::Back) => self.reveal(app),
+            Some(accounts::Chosen::Back) => self.back_to_settings(app),
             None => {}
         }
         true
@@ -3560,7 +3695,7 @@ impl Screen {
         let now = (self.now)().saturating_mul(1_000);
         match self.schedules.key(app, key, &projects, here, now, self.reachable()) {
             Some(schedules::Chosen::Back) => {
-                self.show_list(app);
+                self.back_to_settings(app);
                 return true;
             }
             Some(schedules::Chosen::Act(act)) => {
@@ -3645,6 +3780,7 @@ impl Screen {
     /// Does what the issues asked, and draws them if they still show.
     fn issues_asked(&mut self, app: &App, asked: Option<issues::Asked>) {
         match asked {
+            Some(issues::Asked::Back) if self.issues.shows_key() => return self.back_to_settings(app),
             Some(issues::Asked::Back) => return self.reveal(app),
             Some(issues::Asked::Ask { request, ask }) => {
                 if !(self.send)(self.issues_on, ClientMessage::Linear { request, ask }) {
@@ -3901,6 +4037,7 @@ impl Screen {
             Over::Accounts => self.accounts.hide(),
             Over::Writer => self.writer.hide(),
             Over::Machines => self.machines_page.hide(),
+            Over::Settings => self.settings_view.hide(),
         }
     }
 
@@ -3965,12 +4102,18 @@ impl Screen {
             Over::Issues => {
                 let (thread, linked, project) = self.issues_here();
                 let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
-                let reachable = self.reachable();
-                self.issues.draw(app, &issues::Here { thread, linked: &linked, project }, down, reachable);
+                let (reachable, machine) = (self.reachable(), self.machine_named(app, self.issues_on));
+                let here = issues::Here { thread, linked: &linked, project };
+                self.issues.draw(app, &here, machine.as_deref(), down, reachable);
             }
             Over::Schedules => {
                 let projects = self.list.on(self.schedules_on).projects();
-                self.schedules.draw(app, &projects, (self.now)().saturating_mul(1_000), down);
+                let machine = self.machine_named(app, self.schedules_on);
+                self.schedules.draw(app, &projects, machine.as_deref(), (self.now)().saturating_mul(1_000), down);
+            }
+            Over::Settings => {
+                let held = self.settings_held(app);
+                self.settings_view.draw(app, &held);
             }
         }
     }
@@ -4081,9 +4224,9 @@ impl Screen {
                 let new = self.new_from_here(machine, agent, folder);
                 self.show_page(app, machine, Shown::New(new));
             }
-            Some(Chosen::Defaults(project)) => self.show_defaults(app, project),
+            Some(Chosen::Defaults(project)) => return self.project_settings(app, project),
             Some(Chosen::Back) => self.reveal(app),
-            Some(Chosen::Schedules) => return self.cover(app, Over::Schedules),
+            Some(Chosen::LeftArchive) => return self.back_to_settings(app),
             Some(Chosen::Add { machine, folder }) => {
                 if (self.send)(machine, ClientMessage::AddProject { folder: folder.clone() }) {
                     self.opening(machine).push_back(Opening::AddProject(folder));
@@ -4121,12 +4264,6 @@ impl Screen {
                     self.list.tell("Not turned into a project, as the daemon could not be reached.".to_owned());
                 }
             }
-            Some(Chosen::Writer) => self.cover(app, Over::Writer),
-            Some(Chosen::Machines) => {
-                let asked = self.machines_page.open();
-                self.cover(app, Over::Machines);
-                self.machines_chose(app, asked);
-            }
             Some(Chosen::Retitle(thread)) => {
                 if !(self.send)(thread.machine, ClientMessage::RegenerateTitle { thread: thread.id }) {
                     self.list.tell("Not regenerated, as the daemon could not be reached.".to_owned());
@@ -4145,17 +4282,10 @@ impl Screen {
                     self.list.tell("Not deleted, as the daemon could not be reached.".to_owned());
                 }
             }
-            Some(Chosen::MarkUnread(id)) => {
-                if !(self.send)(id.machine, ClientMessage::MarkUnread { thread: id.id }) {
-                    self.list.tell("Not marked unread, as the daemon could not be reached.".to_owned());
-                }
+            Some(Chosen::MarkUnread(id)) if !(self.send)(id.machine, ClientMessage::MarkUnread { thread: id.id }) => {
+                self.list.tell("Not marked unread, as the daemon could not be reached.".to_owned());
             }
-            Some(Chosen::Notify) => {
-                let said = self.notifications.choose_next(app);
-                self.list.set_notifying(self.notifications.mode().hint());
-                self.list.say(said);
-            }
-            None => {}
+            Some(Chosen::MarkUnread(_)) | None => {}
         }
         self.list_changed(app);
     }
@@ -4962,6 +5092,7 @@ impl Screen {
             Over::Keys => (Vec::new(), Some(self.keys_here(app))),
             _ => (self.palette_commands(app), None),
         };
+        let settings = self.works(app, Command::Settings);
         let focused = app.focused();
         if let Some(over) = self.over.take() {
             if over.pops_up() {
@@ -4980,7 +5111,7 @@ impl Screen {
                 self.keys_from = Some(from);
                 self.search.show_keys(self.keys_listed());
             }
-            None => self.search.show(self.shown_id().map(|shown| shown.id), offered),
+            None => self.search.show(self.shown_id().map(|shown| shown.id), offered, settings),
         }
         self.draw_over(app);
     }
@@ -5006,6 +5137,7 @@ impl Screen {
             Some(Over::Schedules) => ("Here, in the scheduled tasks", self.schedules.named.all()),
             Some(Over::Writer) => ("Here, in the writer", self.writer.named.all()),
             Some(Over::Machines) => ("Here, among the machines", self.machines_page.named.all()),
+            Some(Over::Settings) => ("Here, in Settings", self.settings_view.named.all()),
             // The terminal's keys are its shell's, and the other two give way before this is asked.
             Some(Over::Terminal | Over::Search | Over::Keys) => ("Here", Vec::new()),
         };
@@ -5101,6 +5233,7 @@ impl Screen {
             Over::Accounts => &self.accounts.view,
             Over::Writer => &self.writer.view,
             Over::Machines => &self.machines_page.view,
+            Over::Settings => &self.settings_view.view,
         }
     }
 
@@ -5172,6 +5305,15 @@ impl Screen {
                 }
                 if self.works(app, command) {
                     self.run(app, command);
+                }
+            }
+            Some(search::Chosen::Settings(section)) => {
+                self.leave_search(app);
+                if self.over.is_some_and(|over| over != Over::List) {
+                    self.reveal(app);
+                }
+                if self.works(app, Command::Settings) {
+                    self.open_settings(app, Some(section));
                 }
             }
             // As ctrl+t does, the new thread being started, which holds its first message, keeps the page.
@@ -7622,9 +7764,8 @@ mod tests {
         settled(&app);
         let while_off = told();
         app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Working))).unwrap();
-        for _ in 0..3 {
-            app.press("b");
-        }
+        in_settings(&app, &["General", "Notifications with sound"]);
+        (0..2).for_each(|_| app.press("escape"));
         app.event(opentui::input::Event::Focus(false));
         app.proxy().send(listed(unseen(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle)))).unwrap();
         app.proxy().send(listed(unseen(summary(9, PROJECT, "Arrived done", ThreadState::Idle)))).unwrap();

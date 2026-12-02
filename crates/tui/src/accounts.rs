@@ -1,7 +1,7 @@
-//! The user's accounts with the providers, which ctrl+d shows as a dialog, as T3 Code's provider settings and its usage
-//! limits show them: each provider's accounts, each with its limits, the names of the environment variables its program
-//! is started with, its launch arguments, and how it signs in, which the view's keys change. The value of a variable
-//! and an API key are typed in as dots and never drawn: the view says only that one is set.
+//! The user's accounts with the providers, which Settings' Providers shows as a dialog, as T3 Code's provider settings
+//! and its usage limits show them: each provider's accounts, each with its limits, the names of the environment
+//! variables its program is started with, its launch arguments, and how it signs in, which the view's keys change. The
+//! value of a variable and an API key are typed in as dots and never drawn: the view says only that one is set.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
@@ -459,7 +459,7 @@ impl Accounts {
 #[cfg(test)]
 mod tests {
     use crate::screen::Start;
-    use crate::testing::{settled, starting};
+    use crate::testing::{in_settings, settled, starting};
     use lithium_protocol::{Account, AccountChange, ClientMessage, DaemonMessage, Limits, SignIn};
 
     fn account(id: &str, provider: &str, name: &str) -> Account {
@@ -483,7 +483,7 @@ mod tests {
         app.proxy().send(DaemonMessage::Accounts { agents: agents.clone(), choosing: agents, accounts }).unwrap();
         settled(&app);
 
-        app.press("ctrl+d");
+        in_settings(&app, &["Providers", "Accounts"]);
         app.press("v");
         app.type_text("ANTHROPIC_API_KEY");
         app.press("enter");

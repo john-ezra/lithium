@@ -1,16 +1,18 @@
-//! The searchable view, which lists one of two things. The keys view, which alt+k shows, lists every key: those that
-//! work where it was opened first, then the rest of the commands by where they work, as T3 Code's settings list its
-//! keybindings in groups under a search; what is typed narrows it, and it only shows, so enter runs nothing.
+//! The searchable view, which lists one of two things. The keys view, which f1 or alt+k shows, and Settings'
+//! Keybindings, lists every key: those that work where it was opened first, then the rest of the commands by where they
+//! work, as T3 Code's settings list its keybindings in groups under a search; what is typed narrows it, and it only
+//! shows, so enter runs nothing.
 //!
 //! The command palette, which ctrl+k shows as a dialog over whatever shows, as T3 Code's does. With nothing typed it
 //! lists under "Actions" every command that works where it was opened, with its key, and then, as "Recent Threads", the
-//! threads started last but the thread shown. What is typed matches the commands and the projects here, and is sent to
-//! the daemon once typing pauses, which finds the threads whose title, branch, or project match and those whose
-//! messages do. The groups rank as T3 Code ranks them: each by the best match in it, "Actions", "Threads", and
-//! "Projects" in that order where they match alike, the others cut to their best few beside threads that match, the
-//! thread shown last among the threads, and "In messages" last of all, each with the message where it matched. Typed
-//! after `>`, only the commands are matched. Enter runs the command chosen, opens the project chosen at its latest
-//! thread, or opens the thread chosen, at its match where a message matched, which find then looks for.
+//! threads started last but the thread shown. What is typed matches the commands, Settings' sections under "Actions",
+//! as T3 Code's palette lists its settings, and the projects here, and is sent to the daemon once typing pauses, which
+//! finds the threads whose title, branch, or project match and those whose messages do. The groups rank as T3 Code
+//! ranks them: each by the best match in it, "Actions", "Threads", and "Projects" in that order where they match alike,
+//! the others cut to their best few beside threads that match, the thread shown last among the threads, and "In
+//! messages" last of all, each with the message where it matched. Typed after `>`, only the actions are matched. Enter
+//! runs the command chosen, opens Settings at the section chosen, opens the project chosen at its latest thread, or
+//! opens the thread chosen, at its match where a message matched, which find then looks for.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
@@ -19,6 +21,7 @@ use crate::frame::Room;
 use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::KeysLine;
 use crate::list::{OnMachine, branch_shown};
+use crate::settings;
 use crate::window::Window;
 use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
 use lithium_protocol::{
@@ -103,6 +106,8 @@ pub struct Offered {
 pub enum Chosen {
     /// The command, to run where the palette was opened.
     Run(Command),
+    /// Settings, at the section.
+    Settings(settings::Section),
     /// The project, at its latest thread that is neither settled nor archived, or else at a new thread.
     Project(ProjectId),
     Open(ThreadId),
@@ -126,6 +131,7 @@ struct Answer {
 #[derive(Clone)]
 enum Choice {
     Command(usize),
+    Section(settings::Section),
     Project(ProjectId),
     /// A thread listed with nothing typed, or found by its title, or else by what `hint` says.
     Thread(ThreadId, Option<lithium_protocol::Hint>),
@@ -138,6 +144,7 @@ enum Choice {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChoiceKey {
     Command(Command),
+    Section(settings::Section),
     Project(ProjectId),
     Thread(ThreadId),
     Message(ThreadId, ItemId),
@@ -194,6 +201,8 @@ pub struct Search {
     shown: Option<ThreadId>,
     /// The commands that work where the palette was opened.
     offered: Vec<Offered>,
+    /// Whether Settings opens where the palette was opened, and so whether what is typed finds its sections.
+    settings: bool,
     /// The row chosen.
     chosen: Option<ChoiceKey>,
     /// Which of the lines show.
@@ -237,6 +246,7 @@ impl Search {
             said: None,
             shown: None,
             offered: Vec::new(),
+            settings: false,
             chosen: None,
             window,
             home,
@@ -245,11 +255,11 @@ impl Search {
         }
     }
 
-    /// Shows the palette with nothing typed, offering the commands `offered`, for a screen that shows the thread
-    /// `shown`, if it shows one, and gives it the keyboard.
-    pub fn show(&mut self, shown: Option<ThreadId>, offered: Vec<Offered>) {
+    /// Shows the palette with nothing typed, offering the commands `offered`, and Settings' sections, to what is
+    /// typed, if `settings`, for a screen that shows the thread `shown`, if it shows one, and gives it the keyboard.
+    pub fn show(&mut self, shown: Option<ThreadId>, offered: Vec<Offered>, settings: bool) {
         self.shown = shown;
-        self.offered = offered;
+        (self.offered, self.settings) = (offered, settings);
         self.listed = None;
         self.input.placeholder(PALETTE_ASKS);
         self.shown_anew();
@@ -355,6 +365,7 @@ impl Search {
             () if key.matches("escape") || back => Some(Chosen::Back),
             () if key.matches("enter") => match at.and_then(|at| choices.get(at)) {
                 Some(Choice::Command(at)) => Some(Chosen::Run(self.offered[*at].command)),
+                Some(Choice::Section(section)) => Some(Chosen::Settings(*section)),
                 Some(Choice::Project(project)) => Some(Chosen::Project(*project)),
                 Some(Choice::Thread(thread, _)) => Some(Chosen::Open(*thread)),
                 Some(Choice::Message(found)) => {
@@ -378,6 +389,7 @@ impl Search {
     fn choice_key(&self, choice: &Choice) -> ChoiceKey {
         match choice {
             Choice::Command(at) => ChoiceKey::Command(self.offered[*at].command),
+            Choice::Section(section) => ChoiceKey::Section(*section),
             Choice::Project(project) => ChoiceKey::Project(*project),
             Choice::Thread(thread, _) => ChoiceKey::Thread(*thread),
             Choice::Message(found) => ChoiceKey::Message(found.thread, found.item),
@@ -431,7 +443,12 @@ impl Search {
                 let named = [offered.title, entry.hint].into_iter().chain(entry.keywords.iter().copied());
                 terms(Choice::Command(at), &named.collect::<Vec<_>>(), typos)
             });
-            matched.collect()
+            // As T3 Code's palette lists its settings, only once something is typed.
+            let sections = settings::Section::all().filter(|_| self.settings).filter_map(|section| {
+                let named = [section.name()].into_iter().chain(section.words().iter().copied());
+                terms(Choice::Section(section), &named.collect::<Vec<_>>(), typos)
+            });
+            matched.chain(sections).collect()
         };
         let projects = |typos: bool| -> Vec<(Choice, Rank)> {
             let projects = list.projects();
@@ -596,6 +613,9 @@ impl Search {
             Choice::Command(at) => {
                 let offered = &self.offered[*at];
                 return vec![self.named_line(app, offered.title, offered.key.as_deref().unwrap_or_default(), chosen)];
+            }
+            Choice::Section(section) => {
+                return vec![self.named_line(app, &format!("Settings · {}", section.name()), "", chosen)];
             }
             Choice::Project(project) => {
                 let Some(project) = list.project(*project) else { return Vec::new() };

@@ -1,12 +1,12 @@
-//! The list of the daemon's projects, each with its threads under it: where each stands, what it is about, its
-//! branch, and its agent. A project is added from here by typing its folder's path, renamed, removed, and given its
-//! own defaults for new threads, as T3 Code's sidebar of a folder for each project has them; where more than one
-//! machine can take a project, the list asks which first, as T3 Code's palette does. A thread is renamed, pinned,
+//! The list of the daemon's projects, each with its threads under it: where each stands, what it is about, its branch,
+//! and its agent. A project is added from here by typing its folder's path, renamed, removed, and given its own
+//! defaults for new threads in Settings, as T3 Code's sidebar of a folder for each project has them; where more than
+//! one machine can take a project, the list asks which first, as T3 Code's palette does. A thread is renamed, pinned,
 //! settled, and archived from here, as T3 Code's menu of a thread has them. The list is laid out as T3 Code's sidebar
-//! that groups threads by project: the pinned threads first, above every project; then each group of projects that
-//! has active threads, the projects of one repository on every machine being one group, in a folder of them; then the
-//! settled threads, under a row that opens to show them. The archived threads show apart, in a list of their own, from
-//! which they are unarchived or deleted.
+//! that groups threads by project: the pinned threads first, above every project; then each group of projects that has
+//! active threads, the projects of one repository on every machine being one group, in a folder of them; then the
+//! settled threads, under a row that opens to show them. The archived threads show apart, in a list of their own that
+//! Settings' Archive shows, from which they are unarchived or deleted.
 //!
 //! The list is drawn from the daemon's summaries alone, as it last told them, and only the rows that fit are given
 //! widgets, so a list of hundreds costs what a screenful does.
@@ -86,19 +86,13 @@ pub enum Chosen {
     Defaults(ProjectAt),
     /// The thread to mark unread.
     MarkUnread(ThreadAt),
-    /// The next way of telling the user that a thread wants them.
-    Notify,
     /// The thread to rename, pin, settle, or archive, or undo one of those for, as `change` says.
     Organize {
         thread: ThreadAt,
         change: Organize,
     },
-    /// The daemon's scheduled tasks.
-    Schedules,
-    /// The writer, to choose who writes the text Lithium has written for the user.
-    Writer,
-    /// The machines page.
-    Machines,
+    /// Back from the archived threads to Settings, which showed them.
+    LeftArchive,
     /// The thread to have titled again by the user's provider.
     Retitle(ThreadAt),
     /// The thread without a project to turn into a project where it stands, and its title now.
@@ -207,9 +201,6 @@ pub struct List {
     machines: Machines,
     /// The word for the link to each machine's daemon that is down, while it is.
     down: HashMap<Machine, &'static str>,
-    /// What the keys line calls the command that chooses how the user is told that a thread wants them, which names
-    /// how now.
-    notifying: &'static str,
     /// The keys that run the list's commands, as the table binds them, and the keybindings file over it.
     bindings: Rc<RefCell<Keys>>,
     theme: Theme,
@@ -418,11 +409,7 @@ const PROJECT_KEYS: &[Named] = &[
     Run(Command::Rename),
     Run(Command::Delete),
     Run(Command::Defaults),
-    Run(Command::Archived),
-    Run(Command::Schedules),
-    Run(Command::Notify),
-    Run(Command::Writer),
-    Run(Command::Machines),
+    Run(Command::Settings),
     Own("↑↓", "choose"),
     Own("ctrl+c", "quit"),
 ];
@@ -430,17 +417,14 @@ const NO_PROJECT_KEYS: &[Named] = &[
     Run(Command::AddProject),
     Run(Command::NewWithoutProject),
     Own("esc", "back"),
-    Run(Command::Schedules),
-    Run(Command::Writer),
-    Run(Command::Machines),
+    Run(Command::Settings),
     Own("ctrl+c", "quit"),
 ];
 const SHUT_KEYS: &[Named] = &[
     Own("enter", "show settled"),
     Own("esc", "back"),
     Run(Command::AddProject),
-    Run(Command::Archived),
-    Run(Command::Schedules),
+    Run(Command::Settings),
     Own("↑↓", "choose"),
     Own("ctrl+c", "quit"),
 ];
@@ -448,8 +432,7 @@ const OPEN_KEYS: &[Named] = &[
     Own("enter", "hide settled"),
     Own("esc", "back"),
     Run(Command::AddProject),
-    Run(Command::Archived),
-    Run(Command::Schedules),
+    Run(Command::Settings),
     Own("↑↓", "choose"),
     Own("ctrl+c", "quit"),
 ];
@@ -466,11 +449,7 @@ const THREAD_KEYS: &[Named] = &[
     Run(Command::Unread),
     Run(Command::TurnIntoProject),
     Run(Command::AddProject),
-    Run(Command::Notify),
-    Run(Command::Archived),
-    Run(Command::Schedules),
-    Run(Command::Writer),
-    Run(Command::Machines),
+    Run(Command::Settings),
     Own("↑↓", "choose"),
     Own("ctrl+c", "quit"),
 ];
@@ -680,7 +659,6 @@ impl List {
             home,
             machines,
             down: HashMap::new(),
-            notifying: entry_of(Command::Notify).hint,
             named,
             bindings,
             theme,
@@ -1031,6 +1009,14 @@ impl List {
         self.drafting = drafting.map(|project| At::new(here.machine, project.id));
     }
 
+    /// Shows the archived threads in place of the others, from the first, as T3 Code's settings show its archive,
+    /// until escape goes back.
+    pub fn show_archived(&mut self) {
+        self.archive = true;
+        self.cursor = None;
+        self.window.to_first();
+    }
+
     /// Takes the keyboard from the list, which ends a confirmation it asks, and what it asks to be typed, and leaves
     /// the archived threads, if it shows them, for the others.
     pub fn hide(&mut self) {
@@ -1257,11 +1243,6 @@ impl List {
         self.said = None;
     }
 
-    /// Names the command that chooses how the user is told that a thread wants them, after its key, as `word`.
-    pub fn set_notifying(&mut self, word: &'static str) {
-        self.notifying = word;
-    }
-
     /// Each thread in a row of its own but those archived, as T3 Code tells nothing of an archived thread, with
     /// whether it, or one under it, asks the user.
     pub fn row_threads(&self) -> impl Iterator<Item = (ThreadAt, &ThreadSummary, bool)> {
@@ -1313,7 +1294,7 @@ impl List {
             return None;
         }
         if self.archive && key.matches("escape") {
-            return self.run(app, Command::Archived, here);
+            return Some(Chosen::LeftArchive);
         }
         if key.matches("escape") {
             return self.run(app, Command::Threads, here);
@@ -1376,8 +1357,9 @@ impl List {
         let shown = !self.archive;
         match command {
             Command::Threads => self.behind,
-            Command::Archived => true,
-            Command::AddProject | Command::Notify | Command::Writer | Command::Machines | Command::Schedules => shown,
+            Command::AddProject => shown,
+            // The screen's, which the list names among its keys where it works.
+            Command::Settings => shown,
             Command::NewWithoutProject => here.alone,
             Command::NewThread => {
                 shown && (thread.is_some() || project || (chosen.is_none() && !here.folder.is_empty()))
@@ -1411,7 +1393,6 @@ impl List {
             Command::Delete if project => "Remove project",
             Command::Rename if project => "Rename project",
             Command::Rename => "Rename thread",
-            Command::Archived if self.archive => "Hide archived threads",
             command => entry_of(command).title,
         }
     }
@@ -1427,16 +1408,6 @@ impl List {
         };
         match (command, chosen) {
             (Command::Threads, _) => self.behind.then_some(Chosen::Back),
-            (Command::Archived, _) => {
-                self.archive = !self.archive;
-                if self.archive {
-                    self.cursor = None;
-                    self.window.to_first();
-                } else {
-                    self.choose_for(None);
-                }
-                None
-            }
             // As T3 Code asks which machine wherever more than one can take a project, and else goes on with the one.
             (Command::AddProject, _) => {
                 match self.can_add_on()[..] {
@@ -1445,10 +1416,6 @@ impl List {
                 }
                 None
             }
-            (Command::Notify, _) => Some(Chosen::Notify),
-            (Command::Writer, _) => Some(Chosen::Writer),
-            (Command::Machines, _) => Some(Chosen::Machines),
-            (Command::Schedules, _) => Some(Chosen::Schedules),
             (Command::Jump(row), _) => self.nth_thread(row, self.here).map(Chosen::Open),
             // As T3 Code carries into a new thread what the page shown runs on, not what the thread marked does.
             (Command::NewThread, Some(Spot::Thread(id))) => {
@@ -2311,13 +2278,13 @@ impl List {
             Command::Settle if place.settled.is_some() => "un-settle",
             Command::Retitle if titling => "regenerating…",
             Command::Delete if project => "remove",
-            Command::Notify => self.notifying,
             command => entry_of(command).hint,
         };
         let bindings = self.bindings.borrow();
         let works = |command: Command| self.works(app, command, here);
         let named = named.iter().filter_map(|named| match *named {
-            Own("esc", "back") if !self.behind => None,
+            // Out of the archived threads, escape goes back to Settings, which showed them.
+            Own("esc", "back") if !self.behind && !self.archive => None,
             Own(key, does) => Some(Hint::own(key, does)),
             // One that would work but for a title being written still names its key, for what it waits on.
             Run(command) if works(command) || (command == Command::Retitle && titling) => {
@@ -2642,8 +2609,8 @@ mod tests {
     /// Every thread shows, as T3 Code's sidebar that groups by project lays them out: the pinned above every project,
     /// each active one in its project's folder, and the settled under a row of their own that enter opens, each
     /// outside its folder naming its project. A project with no active thread has no folder, and its pinned and
-    /// settled threads show all the same. An archived thread shows only among the archived, which v shows in place
-    /// of the others.
+    /// settled threads show all the same. An archived thread shows only among the archived, which Settings' Archive shows
+    /// in place of the others.
     #[test]
     fn every_thread_shows_pinned_above_the_projects_active_in_its_folder_and_settled_under_their_row() {
         let mut threads = threads();
@@ -2659,8 +2626,9 @@ mod tests {
         app.press("pagedown");
         app.press("enter");
         let opened = settled(&app);
-        app.press("v");
+        in_settings(&app, &["Archive"]);
         let archived = settled(&app);
+        app.press("escape");
         app.press("escape");
         let back = settled(&app);
 

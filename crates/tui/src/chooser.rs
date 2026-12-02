@@ -5,9 +5,8 @@
 //! as T3 Code's Permissions control does, and Plan, which overrides the mode while it is on. Choosing changes what
 //! the interface holds for the thread and goes back to it, but for a model that offers options, which moves the
 //! cursor to how hard it reasons, as T3 Code's picker moves to the levels of the model picked; the choice goes to the
-//! daemon with the next message. The same chooser, from a project's row in the list, holds both, to set what the
-//! project's new threads start on, and the mode new threads start in where a project names none, as T3 Code's
-//! settings for new threads do, each choice sent as it is made.
+//! daemon with the next message. The same chooser, from a project in Settings, holds both, to set what the project's
+//! new threads start on, as T3 Code's project settings for new threads do, each choice sent as it is made.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
@@ -36,8 +35,6 @@ pub enum Chose {
     Picked { agent: String, selection: Selection },
     /// What the new threads of the project are now to start on, the chooser staying shown.
     Defaults(Defaults),
-    /// The permission mode new threads now start in where their project names none, the chooser staying shown.
-    DefaultMode(RuntimeMode),
 }
 
 /// What the chooser is choosing for.
@@ -58,7 +55,7 @@ pub enum Choosing {
     /// The permission mode and Plan a thread on `agent` runs in from its next message.
     Mode { agent: String, selection: Selection },
     /// What the new threads of the project titled `title` start on, on any of `agents`, as T3 Code's project
-    /// overrides for new threads set it, and the mode they start in where a project names none.
+    /// overrides for new threads set it, `mode` being the one they start in where a project names none.
     Defaults { title: String, agents: Vec<String>, defaults: Defaults, mode: RuntimeMode },
 }
 
@@ -73,7 +70,7 @@ pub fn mode_name(mode: RuntimeMode) -> &'static str {
 }
 
 /// What a mode does, as T3 Code says.
-fn mode_description(mode: RuntimeMode) -> &'static str {
+pub fn mode_description(mode: RuntimeMode) -> &'static str {
     match mode {
         RuntimeMode::ApprovalRequired => "Ask before commands and file changes.",
         RuntimeMode::AutoAcceptEdits => "Auto-approve edits, ask before other actions.",
@@ -96,7 +93,7 @@ enum Shows {
     /// A thread's permission mode and Plan.
     Mode,
     /// Both, for the new threads of the project titled `title`, with its own mode, if it names one, and the mode for
-    /// every project.
+    /// every project, which they start in where it names none.
     Defaults { title: String, own: Option<RuntimeMode>, all: RuntimeMode },
 }
 
@@ -113,8 +110,6 @@ enum Choice {
     NoModel,
     /// No mode of the project's own.
     NoMode,
-    /// The mode for new threads in every project that names none.
-    AllMode(RuntimeMode),
 }
 
 /// A line of the chooser.
@@ -328,11 +323,6 @@ impl Chooser {
                 let Shows::Defaults { own, .. } = &mut self.shows else { return None };
                 *own = None;
             }
-            Choice::AllMode(mode) => {
-                let Shows::Defaults { all, .. } = &mut self.shows else { return None };
-                *all = *mode;
-                return Some(Chose::DefaultMode(*mode));
-            }
         }
         let Shows::Defaults { own, .. } = &self.shows else {
             let (agent, selection) = (self.agent.clone()?, self.selection.clone());
@@ -407,8 +397,6 @@ impl Chooser {
                 self.model_lines(app, inside, &mut lines);
                 lines.extend([heading(), Line::Choice(Choice::NoMode)]);
                 lines.extend(modes(Choice::Mode));
-                lines.push(Line::Heading("Permission mode for new threads in every project".to_owned()));
-                lines.extend(modes(Choice::AllMode));
             }
         }
         lines
@@ -468,7 +456,6 @@ impl Chooser {
             Choice::Plan => self.selection.plan,
             Choice::NoModel => self.agent.is_none(),
             Choice::NoMode => matches!(self.shows, Shows::Defaults { own: None, .. }),
-            Choice::AllMode(mode) => matches!(&self.shows, Shows::Defaults { all, .. } if all == mode),
         }
     }
 
@@ -477,9 +464,7 @@ impl Chooser {
         match choice {
             Choice::Model(_, model) => (one_line(app, &model.name), one_line(app, &model.description)),
             Choice::Value(_, value) => (one_line(app, &value.label), one_line(app, &value.description)),
-            Choice::Mode(mode) | Choice::AllMode(mode) => {
-                (mode_name(*mode).to_owned(), mode_description(*mode).to_owned())
-            }
+            Choice::Mode(mode) => (mode_name(*mode).to_owned(), mode_description(*mode).to_owned()),
             Choice::Plan => (PLAN.to_owned(), PLAN_DESCRIPTION.to_owned()),
             Choice::NoModel => (UNSET.to_owned(), "Start on the agent and model last used.".to_owned()),
             Choice::NoMode => {

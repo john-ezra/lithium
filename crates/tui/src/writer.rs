@@ -1,4 +1,4 @@
-//! The writer, which w in the list shows as a dialog: who writes the text Lithium has written for the user, a new
+//! The writer, which Settings' Providers shows as a dialog: who writes the text Lithium has written for the user, a new
 //! thread's title, a new worktree's branch's name, a commit's message, and a pull request's title and description, as
 //! T3 Code's one setting of its text generation model offers it: the providers that can write, the models the one
 //! chosen lists, and the options its provider offers beside the model chosen. Each choice goes to the daemon as it is
@@ -301,8 +301,7 @@ mod tests {
         let (app, sent) = showing(100, 24, earlier());
         let writers = vec!["antigravity".to_owned(), "claude".to_owned(), "codex".to_owned()];
         app.proxy().send(DaemonMessage::Writer { writer: Writer::default(), writers }).unwrap();
-        app.press("ctrl+t");
-        app.press("w");
+        in_settings(&app, &["Providers", "Text generation model"]);
         let model =
             |id: &str, name: &str| Model { id: id.to_owned(), name: name.to_owned(), description: String::new() };
         let models = vec![model("gpt-6-luna", "GPT-6 Luna"), model("gpt-6", "GPT-6")];
