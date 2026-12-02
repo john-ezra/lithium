@@ -145,7 +145,6 @@ struct Files {
 
 pub struct Menu {
     pub view: View,
-    theme: Theme,
     /// Where it draws.
     room: Room,
     /// The word whose menu shows, if one does.
@@ -173,7 +172,6 @@ impl Menu {
         Self {
             window: Window::over(clicks, &view),
             view,
-            theme: app.theme(),
             room: room.clone(),
             open: None,
             dismissed: None,
@@ -478,6 +476,8 @@ impl Menu {
     /// page's, which is the top of the message box; or hides it where it is given none. Its entries show from the one
     /// that keeps the mark in view, and what each names begins in the column the message's text does.
     pub fn lay_out(&self, app: &App, rows: u16, above: u16) {
+        let theme = app.theme();
+        dialog::fill(app, &self.view);
         self.view.clear();
         self.view.position(Edge::Bottom, above).height(rows + AROUND).visible(rows > 0);
         if rows == 0 {
@@ -488,7 +488,7 @@ impl Menu {
         let lead = usize::from(LEFT - BAR);
         let inside = row_columns.saturating_sub(lead + 1);
         if self.entries.is_empty() {
-            let said = Text::new(app, cut_end(app, &self.empty(app), inside)).fg(self.theme.muted).wrap(WrapMode::None);
+            let said = Text::new(app, cut_end(app, &self.empty(app), inside)).fg(theme.muted).wrap(WrapMode::None);
             self.view.add(&View::new(app).row().padding_edge(Edge::Left, LEFT - BAR).child(&said));
             return;
         }
@@ -500,7 +500,7 @@ impl Menu {
         for (at, entry) in self.entries.iter().enumerate().skip(shown.start).take(shown.len()) {
             let row = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             if at == mark {
-                row.bg(self.theme.highlight_bg);
+                row.bg(theme.highlight_bg);
             }
             let mark = if at == mark { "› " } else { "  " };
             let label = cut_end(app, &one_line(app, &entry.label), widest);
@@ -509,7 +509,7 @@ impl Menu {
             let beside = inside.saturating_sub(widest + 2);
             if !entry.description.is_empty() && beside > 0 {
                 let description = format!("  {}", cut_end(app, &one_line(app, &entry.description), beside));
-                row.add(&Text::new(app, description).fg(self.theme.muted).wrap(WrapMode::None));
+                row.add(&Text::new(app, description).fg(theme.muted).wrap(WrapMode::None));
             }
             self.window.row(&row, at);
             self.view.add(&row);

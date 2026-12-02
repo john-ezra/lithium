@@ -19,6 +19,7 @@ use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::machine::ProjectAt;
 use crate::notify;
+use crate::theme;
 use crate::window::Window;
 use lithium_protocol::{Account, Defaults, RuntimeMode, Writer};
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -82,7 +83,7 @@ impl Section {
     /// What it holds, which the sections say beside its name.
     fn holds(self) -> &'static str {
         match self {
-            Section::General => "Thread notifications",
+            Section::General => "Theme and thread notifications",
             Section::Keybindings => "Every key",
             Section::Providers => "Accounts, and who writes titles and messages",
             Section::Threads => "Permissions for new threads",
@@ -97,7 +98,9 @@ impl Section {
     /// The other words the palette finds it by.
     pub fn words(self) -> &'static [&'static str] {
         match self {
-            Section::General => &["notifications", "notify", "sound", "bell", "desktop"],
+            Section::General => {
+                &["theme", "colors", "appearance", "omarchy", "notifications", "notify", "sound", "bell", "desktop"]
+            }
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
             Section::Providers => &[
                 "accounts",
@@ -140,6 +143,8 @@ impl Section {
 /// What a choice in a section does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
+    /// Draw the interface in the colors this follows.
+    Theme(theme::Choice),
     /// Tell the user of each thread that comes to want them this way.
     Notify(notify::Mode),
     Accounts,
@@ -154,7 +159,7 @@ impl Act {
     /// What enter does with it, in the keys line's word.
     fn does(self) -> &'static str {
         match self {
-            Act::Notify(_) | Act::Mode(_) => "choose",
+            Act::Theme(_) | Act::Notify(_) | Act::Mode(_) => "choose",
             Act::Accounts | Act::Writer | Act::Project(_) => "open",
         }
     }
@@ -172,6 +177,9 @@ pub enum Chosen {
 pub struct Held {
     /// The name of the machine of the page shown, where the interface links to more than one.
     pub machine: Option<String>,
+    /// The colors the interface follows, and those it offers.
+    pub theme: theme::Choice,
+    pub themes: Vec<theme::Choice>,
     pub notify: notify::Mode,
     pub accounts: Vec<Account>,
     /// Who writes, once the daemon has said.
@@ -212,7 +220,6 @@ pub struct Settings {
     /// Where the mark can be, as last drawn, in order.
     marks: Vec<Mark>,
     window: Window<usize>,
-    theme: Theme,
     /// Where it draws.
     room: Room,
 }
@@ -220,11 +227,10 @@ pub struct Settings {
 impl Settings {
     /// Settings, hidden.
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let theme = app.theme();
         let title = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
-        let notice = Text::new(app, "").fg(theme.warning).padding_x(1).wrap(WrapMode::None).visible(false);
-        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
         let body = View::new(app).column().child(&rows).child(&notice);
         let view = dialog::content(app, &title, None, &body, &keys);
         named.clicked_in(&keys);
@@ -241,7 +247,6 @@ impl Settings {
             cursor: None,
             marks: Vec::new(),
             window,
-            theme,
             room: room.clone(),
         }
     }
@@ -344,6 +349,9 @@ impl Settings {
 
     /// Draws Settings as they stand, with what they hold now, `held`.
     pub fn draw(&mut self, app: &App, held: &Held) {
+        let theme = app.theme();
+        dialog::dress(app, &self.title, None, &self.keys);
+        self.notice.fg(theme.warning);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let lines = self.lines(app, held);
@@ -392,7 +400,7 @@ impl Settings {
             })
             .collect();
         let room = usize::from(height).saturating_sub(1 + self.named.rows() + usize::from(self.notice.is_visible()));
-        draw_choices(app, &self.rows, &drawn, &self.window, room, inside, &self.theme);
+        draw_choices(app, &self.rows, &drawn, &self.window, room, inside, &theme);
     }
 
     /// The lines of what shows: the sections, or the choices of the section shown, as `held` has them.
@@ -422,6 +430,14 @@ impl Settings {
                 }
             }
             Some(Section::General) => {
+                lines.push(Line::Heading("Theme".to_owned()));
+                lines.extend(held.themes.iter().map(|look| {
+                    let said = match look {
+                        theme::Choice::Terminal => "The terminal's own colors",
+                        theme::Choice::Omarchy => "Omarchy's current theme, as it switches",
+                    };
+                    choice(Act::Theme(*look), look.label(), said.to_owned(), held.theme == *look)
+                }));
                 lines.push(Line::Heading("Thread notifications".to_owned()));
                 let modes = notify::Mode::ALL.into_iter();
                 lines.extend(
