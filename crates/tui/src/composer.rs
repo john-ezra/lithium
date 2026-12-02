@@ -34,8 +34,6 @@ pub struct Row {
     right: Text,
     left_keys: Named,
     right_keys: Named,
-    /// The color of what parts its labels.
-    quiet: Color,
 }
 
 impl Row {
@@ -45,7 +43,7 @@ impl Row {
         let (left_keys, right_keys) = (Named::new(clicks), Named::new(clicks));
         left_keys.clicked_in(&left);
         right_keys.clicked_in(&right);
-        Self { view, left, right, left_keys, right_keys, quiet: app.theme().muted }
+        Self { view, left, right, left_keys, right_keys }
     }
 
     /// Shows `left` and `right` in `room` columns: all of them where they fit, and else without those that give way
@@ -86,13 +84,13 @@ impl Row {
         self.right_keys.show(vec![keys]);
     }
 
-    /// The spans that draw `labels`, each led by what parts it from the one before, and the line of the keys a click
-    /// on each presses.
+    /// The spans that draw `labels`, each led by what parts it from the one before, in the theme's quiet color, and
+    /// the line of the keys a click on each presses.
     fn drawn(&self, app: &App, labels: &[Label]) -> (Vec<Span<'static>>, Line) {
-        let (mut spans, mut keys, mut at) = (Vec::new(), Vec::new(), 0);
+        let (mut spans, mut keys, mut at, quiet) = (Vec::new(), Vec::new(), 0, app.theme().muted);
         for (number, label) in labels.iter().enumerate() {
             if number > 0 {
-                spans.push(label.lead.fg(self.quiet));
+                spans.push(label.lead.fg(quiet));
                 at += columns(app, label.lead);
             }
             let length = columns(app, &label.text);
