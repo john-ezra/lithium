@@ -174,12 +174,34 @@ impl Outbox {
 /// Why there is no connection to the daemon, in words for the user.
 enum Failed {
     /// Nothing answered as a daemon does, which a daemon starting changes: there is no socket, nothing listens, the
-    /// connection closed, even partway through a hello, or no hello came in time.
+    /// connection closed, even partway through a hello, or no hello came in time; or a daemon of an older protocol
+    /// answered, which one upgraded and restarted changes.
     Unanswered(io::Error),
     /// What answered is no daemon this interface may use, and answers the same however often it is asked: it is of
-    /// another account, or the kernel keeps this account from its socket, it speaks another protocol, or its whole
+    /// another account, or the kernel keeps this account from its socket, it speaks a newer protocol, or its whole
     /// first line is no hello, so it is no daemon of this kind.
     Refused(io::Error),
+}
+
+/// Why there is no connection to `daemon`, the one of the machine this one knows as `on`, if any, else this machine's,
+/// which speaks the protocol `theirs` where this lithium speaks `ours`. A daemon the older of the two is tried again,
+/// since upgrading and restarting it brings the two level with no new interface; one the newer is not, since only a
+/// newer lithium speaks to it.
+fn unmatched(daemon: &str, on: Option<&str>, theirs: u32, ours: u32) -> Failed {
+    let versions = format!("protocol {theirs}, where this lithium speaks {ours}");
+    match theirs < ours {
+        true => {
+            let upgrade = match on {
+                Some(on) => format!("update {on}, with lithium update there, and restart its daemon"),
+                None => "restart it, with lithiumd service restart".to_owned(),
+            };
+            Failed::Unanswered(io::Error::other(format!("{daemon} runs an older Lithium ({versions}): {upgrade}")))
+        }
+        false => Failed::Refused(io::Error::other(format!(
+            "{daemon} runs a newer Lithium ({versions}): quit lithium and open it again, once lithium update has \
+             updated this machine"
+        ))),
+    }
 }
 
 impl From<Failed> for io::Error {
@@ -215,10 +237,7 @@ impl Link {
         link.received += 1;
         let hello: MachinesHello = decode(&line).map_err(|error| Failed::Refused(unreadable(link.received, error)))?;
         if !hello.is_compatible() {
-            return Err(Failed::Refused(io::Error::other(format!(
-                "the daemon speaks machines protocol {}, and this lithium speaks {MACHINES_VERSION}",
-                hello.machines
-            ))));
+            return Err(unmatched("the daemon", None, hello.machines, MACHINES_VERSION));
         }
         Ok(link)
     }
@@ -250,10 +269,7 @@ impl Link {
         link.received += 1;
         let hello: Hello = decode(&line).map_err(|error| Failed::Refused(unreadable(link.received, error)))?;
         if !hello.is_compatible() {
-            return Err(Failed::Refused(io::Error::other(format!(
-                "the daemon on {on} speaks protocol {}, and this lithium speaks {PROTOCOL_VERSION}",
-                hello.protocol
-            ))));
+            return Err(unmatched(&format!("the daemon on {on}"), Some(on), hello.protocol, PROTOCOL_VERSION));
         }
         link.on = Some(on.to_owned());
         Ok(link)
@@ -340,10 +356,7 @@ impl Link {
         let hello: Hello =
             decode(&line).map_err(|error| no_daemon(format!("its first line is {error}, where a hello was due")))?;
         if !hello.is_compatible() {
-            return Err(Failed::Refused(io::Error::other(format!(
-                "the daemon speaks protocol {}, and this lithium speaks {PROTOCOL_VERSION}",
-                hello.protocol
-            ))));
+            return Err(unmatched("the daemon", None, hello.protocol, PROTOCOL_VERSION));
         }
         Ok(Self { lines: reader.lines(), received: 1, writer, on: None, held: Vec::new(), listed: false })
     }

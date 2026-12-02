@@ -9,6 +9,7 @@ use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remo
 use super::roster::Roster;
 use super::{Machines, files, lock, since_epoch};
 use lithium_protocol::machines::{HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, MachinesAnswer, QUIET_FOR, SILENT_FOR};
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,10 @@ use tokio::sync::{mpsc, oneshot};
 /// How long this daemon gives each address of a machine it links to, or exchanges with, from dialing to the end of the
 /// handshake.
 pub(super) const LINKED_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long this daemon waits to dial again a machine that closed the handshake, before taking it that the machine does
+/// not hold this one.
+const CLOSED_AGAIN_AFTER: Duration = Duration::from_secs(1);
 
 /// How many bytes of a link's connection may wait between the link and the daemon serving it.
 const BETWEEN: usize = 64 * 1024;
@@ -90,6 +95,29 @@ impl Drop for Standing {
         };
         if last {
             self.machines.changed.send_replace(());
+        }
+    }
+}
+
+/// What the log last said of each machine whose link failed, by its name or the address it came from, so that one
+/// tried again and again for the same reason is written of once, and once more as it comes through.
+#[derive(Default)]
+pub(super) struct Failures(Mutex<HashMap<String, String>>);
+
+impl Failures {
+    /// Writes `said` of `with`, unless it is what was last written of it.
+    pub(super) fn failed(&self, with: &str, said: String) {
+        let mut last = lock(&self.0);
+        if last.get(with) != Some(&said) {
+            eprintln!("lithiumd: {said}");
+            last.insert(with.to_owned(), said);
+        }
+    }
+
+    /// Writes what `said` gives, where a failure was last written of `with`, which has come through.
+    pub(super) fn through(&self, with: &str, said: impl FnOnce() -> String) {
+        if lock(&self.0).remove(with).is_some() {
+            eprintln!("lithiumd: {}", said());
         }
     }
 }
@@ -214,17 +242,33 @@ impl Machines {
         let none = |tried| NoLink(Why::Tried { name: name.to_owned(), tried });
         let mut tried = Vec::new();
         for address in addresses {
-            match tokio::time::timeout(LINKED_WITHIN, dial(LINK, address, &own, &key)).await {
-                Ok(Ok((stream, transport))) => {
+            let attempt = || async {
+                tokio::time::timeout(LINKED_WITHIN, dial(LINK, address, &own, &key)).await.unwrap_or(Err(Fault::Silent))
+            };
+            let mut dialed = attempt().await;
+            if matches!(dialed, Err(Fault::NotAllowed)) {
+                // A daemon ending as it is dialed closes the handshake as one that does not hold this machine does;
+                // a moment later it has stopped listening, or is back.
+                tokio::time::sleep(CLOSED_AGAIN_AFTER).await;
+                dialed = attempt().await;
+            }
+            match dialed {
+                Ok((stream, transport)) => {
+                    self.dialed.through(name, || format!("linked to {name} again"));
                     let standing = Some(Standing::begin(self.clone(), key));
                     return Ok(Channel { stream, transport, cut: Some(cut), standing });
                 }
-                Ok(Err(Fault::NotAllowed)) => return Err(none(vec![(address, Fault::NotAllowed)])),
-                Ok(Err(fault)) => tried.push((address, fault)),
-                Err(_) => tried.push((address, Fault::Silent)),
+                Err(Fault::NotAllowed) => {
+                    // The next address is the same machine.
+                    tried = vec![(address, Fault::NotAllowed)];
+                    break;
+                }
+                Err(fault) => tried.push((address, fault)),
             }
         }
-        Err(none(tried))
+        let none = none(tried);
+        self.dialed.failed(name, none.says(true));
+        Err(none)
     }
 
     /// Answers the link another machine opens with `stream`, whose first byte has been read: the link once its
@@ -244,18 +288,26 @@ impl Machines {
         mut stream: TcpStream,
         takes: impl FnOnce(&Roster, &PublicKey) -> bool,
     ) -> io::Result<Option<(TcpStream, snow::TransportState, PublicKey)>> {
-        let Some(own) = files::read_key(&self.directory)? else { return Ok(None) };
+        let from = stream.peer_addr()?.ip().to_string();
+        let refused = |why: &str| self.answered.failed(&from, format!("refused a connection from {from}: {why}"));
+        let Some(own) = files::read_key(&self.directory)? else {
+            refused("this machine has no key, as one never paired has none");
+            return Ok(None);
+        };
         let mut handshake = noise::known_handshake(first, &own, None)?;
         let frame = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
         if read_handshake(&mut handshake, &frame).is_err() {
+            refused("its handshake was not made for this machine's key");
             return Ok(None);
         }
         let caller = remote(&handshake)?;
         if !takes(&self.roster().map_err(io::Error::other)?, &caller) {
+            refused("its key is not a member's of this machine's group");
             return Ok(None);
         }
         write_handshake(&mut stream, &mut handshake).await?;
         let transport = handshake.into_transport_mode().map_err(noise::failed)?;
+        self.answered.through(&from, || format!("took a connection from {from} again"));
         Ok(Some((stream, transport, caller)))
     }
 
