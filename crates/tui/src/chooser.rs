@@ -31,8 +31,9 @@ use std::collections::BTreeMap;
 pub enum Chose {
     /// Back to the page it covers.
     Back,
-    /// Back to the thread, to run on this, on the agent of this name, from its next message.
-    Took { agent: String, selection: Selection },
+    /// Back to the thread, to run on this, on the agent of this name, from its next message, `part` of it being what
+    /// was chosen.
+    Took { agent: String, selection: Selection, part: Part },
     /// As [`Chose::Took`], the chooser staying shown on how hard the model picked reasons, as T3 Code's picker moves
     /// to the levels of the model picked.
     Picked { agent: String, selection: Selection },
@@ -42,6 +43,15 @@ pub enum Chose {
     Machine(Machine),
     /// Back to the thread yet to start, to start in a new worktree, or in its folder's own checkout.
     Worktree(bool),
+}
+
+/// The part of what a thread runs on that a choice is of, which T3 Code keeps apart for a thread yet to start: its
+/// model with the options beside it, its runtime mode, and its interaction mode, Plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Model,
+    Mode,
+    Plan,
 }
 
 /// What the chooser is choosing for.
@@ -362,7 +372,12 @@ impl Chooser {
                 self.cursor = Some(level);
                 return Some(Chose::Picked { agent, selection });
             }
-            return Some(Chose::Took { agent, selection });
+            let part = match choice {
+                Choice::Mode(_) => Part::Mode,
+                Choice::Plan => Part::Plan,
+                _ => Part::Model,
+            };
+            return Some(Chose::Took { agent, selection, part });
         };
         let model = self.agent.clone().zip(self.selection.model.clone());
         let model = model.map(|(agent, model)| DefaultModel { agent, model, options: self.selection.options.clone() });

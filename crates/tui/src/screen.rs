@@ -22,7 +22,7 @@ use crate::agents::{self, Agent, Agents, Lineage};
 use crate::attach::{self, Pasted};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
-use crate::chooser::{self, Chooser, Choosing, Chose};
+use crate::chooser::{self, Chooser, Choosing, Chose, Part};
 use crate::click::{Click, Clicked, Clicks, Pointed};
 use crate::composer::{self, Label};
 use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled};
@@ -724,16 +724,18 @@ struct New {
     stage: Stage,
     /// The model, and its options, that the user chose for it, which go with it, and which its first message carries.
     choice: Option<Box<Selection>>,
-    /// The mode, and whether it plans, if the user chose them for it, which go with it wherever it moves, as T3 Code's
-    /// draft holds a runtime mode apart from its model; until then it starts in the mode of its machine's new threads.
-    mode: Option<(RuntimeMode, bool)>,
+    /// The mode the user chose for it, if they have, which goes with it wherever it moves, as T3 Code's draft holds
+    /// a runtime mode apart from its model; until then it starts in the mode of its machine's new threads.
+    mode: Option<RuntimeMode>,
+    /// Whether it plans, if the user chose, held apart from its mode as T3 Code holds a draft's interaction mode.
+    plan: Option<bool>,
 }
 
 impl New {
     /// The thread yet to start in `folder`, on `agent` if it is named, its first message being typed, with nothing
     /// chosen for it.
     fn named(agent: Option<String>, folder: String) -> Self {
-        Self { folder, named: agent, carried: None, stage: Stage::Typing, choice: None, mode: None }
+        Self { folder, named: agent, carried: None, stage: Stage::Typing, choice: None, mode: None, plan: None }
     }
 
     /// The thread yet to start in `folder`, asked for from a page on `agent`, whose thread runs on `selection`.
@@ -3811,14 +3813,13 @@ impl Screen {
 
     /// Acts on `key` while the chooser is shown, and says whether it did, as it does every key.
     fn chooser_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
-        let modes = self.chooser.shows_modes_only();
         match self.chooser.key(app, key, back) {
-            Some(Chose::Took { agent, selection }) => {
-                self.take_choice(agent, selection, modes);
+            Some(Chose::Took { agent, selection, part }) => {
+                self.take_choice(agent, selection, part);
                 self.reveal(app);
             }
             Some(Chose::Picked { agent, selection }) => {
-                self.take_choice(agent, selection, modes);
+                self.take_choice(agent, selection, Part::Model);
                 self.refresh(app);
             }
             Some(Chose::Machine(machine)) => {
@@ -3847,15 +3848,16 @@ impl Screen {
     }
 
     /// Holds `selection`, on `agent`, as what the thread shown runs on from its next message: of a thread yet to
-    /// start, only its mode and Plan where `modes` were what the user chose, and else only its model and options.
-    fn take_choice(&mut self, agent: String, selection: Selection, modes: bool) {
-        match &mut self.shown {
-            Shown::Thread(conversation) => {
+    /// start, only the `part` of it the user chose.
+    fn take_choice(&mut self, agent: String, selection: Selection, part: Part) {
+        match (&mut self.shown, part) {
+            (Shown::Thread(conversation), _) => {
                 let thread = conversation.borrow().thread().id;
                 self.chosen.insert(At::new(self.on, thread), selection);
             }
-            Shown::New(new) if modes => new.mode = Some((selection.mode, selection.plan)),
-            Shown::New(new) => (new.named, new.choice) = (Some(agent), Some(Box::new(selection))),
+            (Shown::New(new), Part::Mode) => new.mode = Some(selection.mode),
+            (Shown::New(new), Part::Plan) => new.plan = Some(selection.plan),
+            (Shown::New(new), Part::Model) => (new.named, new.choice) = (Some(agent), Some(Box::new(selection))),
         }
     }
 
@@ -3876,7 +3878,7 @@ impl Screen {
                 let carried = new.carried.as_deref().filter(|(carried, _)| *carried == agent);
                 let carried = carried.and_then(|(_, selection)| selection.as_ref());
                 let starts = self.starts_on(self.on, &agent, &new.folder, carried)?;
-                let (mode, plan) = new.mode.unwrap_or((starts.mode, starts.plan));
+                let (mode, plan) = (new.mode.unwrap_or(starts.mode), new.plan.unwrap_or(starts.plan));
                 let chosen = new.choice.as_deref().cloned().unwrap_or(starts);
                 Some(Selection { mode, plan, ..chosen })
             }
@@ -8380,11 +8382,17 @@ mod tests {
 
     /// A new thread moved to another machine before its first message starts on that machine, in its folder of the
     /// project, with what was typed for it, and in the mode chosen for it though that machine has not its agent, or,
-    /// with only a model chosen, in that machine's mode for new threads: the page's own machine and folder would put
-    /// the work in the wrong place, and a wider mode than chosen or set there would let the agent act unasked.
+    /// with only a model or Plan chosen, in that machine's mode for new threads: the page's own machine and folder
+    /// would put the work in the wrong place, and a wider mode than chosen or set there would let the agent act
+    /// unasked.
     #[test]
     fn a_new_thread_moved_to_another_machine_starts_there_in_that_machines_folder_and_mode() {
-        for (chooses_mode, runs_in) in [(true, RuntimeMode::ApprovalRequired), (false, RuntimeMode::AutoAcceptEdits)] {
+        let cases = [
+            ("alt+a", "Supervised", (RuntimeMode::ApprovalRequired, false)),
+            ("alt+a", "Propose a plan", (RuntimeMode::AutoAcceptEdits, true)),
+            ("alt+m", "first", (RuntimeMode::AutoAcceptEdits, false)),
+        ];
+        for (opens, named, runs_in) in cases {
             let start = Start::New { agent: None, folder: "/home/someone/lithium".to_owned() };
             let (app, machines, sent) = among(80, 24, start, &["mini"], |_| Machine::HERE);
             let mini = machines.named("mini").unwrap();
@@ -8413,22 +8421,8 @@ mod tests {
                     vec![ProjectRepository { project, repository: Some("github.com/someone/lithium".to_owned()) }];
                 app.proxy().send(On { machine, said: DaemonMessage::Repositories { request, projects } }).unwrap();
             }
-            // The cursor moves a line a press, so as many presses as there are lines reach any of them.
-            let choose = |named: &str| {
-                let on = || settled(&app).lines().any(|line| line.contains("› ") && line.contains(named));
-                for _ in 0..8 {
-                    if !on() {
-                        app.press("up");
-                    }
-                }
-                assert!(on(), "{}", settled(&app));
-                app.press("enter");
-            };
-            if chooses_mode {
-                app.press("alt+a");
-                choose("Supervised");
-            } else {
-                app.press("alt+m");
+            app.press(opens);
+            if opens == "alt+m" {
                 let model = |id: &str| lithium_protocol::Model {
                     id: id.to_owned(),
                     name: id.to_owned(),
@@ -8441,8 +8435,18 @@ mod tests {
                     resolved: Default::default(),
                 };
                 app.proxy().send(DaemonMessage::Models { agent: "test".to_owned(), models }).unwrap();
-                choose("first");
             }
+            // The cursor moves a line a press, so as many presses each way as there are lines reach any of them.
+            let on = || settled(&app).lines().any(|line| line.contains("› ") && line.contains(named));
+            for key in ["up", "down"] {
+                for _ in 0..8 {
+                    if !on() {
+                        app.press(key);
+                    }
+                }
+            }
+            assert!(on(), "{}", settled(&app));
+            app.press("enter");
             app.type_text("Port it");
             app.press("alt+h");
             app.press("down");
@@ -8466,12 +8470,12 @@ mod tests {
                 .iter()
                 .filter_map(|(machine, message)| match message {
                     ClientMessage::Send { selection, .. } => {
-                        Some((*machine, selection.as_ref().map(|chosen| chosen.mode)))
+                        Some((*machine, selection.as_ref().map(|chosen| (chosen.mode, chosen.plan))))
                     }
                     _ => None,
                 })
                 .collect();
-            assert_eq!(modes, [(mini, Some(runs_in))], "a mode chosen: {chooses_mode}");
+            assert_eq!(modes, [(mini, Some(runs_in))], "chosen: {named}");
         }
     }
 
