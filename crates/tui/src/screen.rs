@@ -33,7 +33,7 @@ use crate::group::NO_PROJECT;
 use crate::interface::Interface;
 use crate::issues::{self, Issues};
 use crate::keys::{self, Command, Hint, Keys, Place, Pressed};
-use crate::keys_line::KeysLine;
+use crate::keys_line::{self, KeysLine};
 use crate::limits::{self, Form, Said};
 use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
 use crate::list::{Chosen, Here, List, branch_shown, organizing, standing_word, state_word};
@@ -144,17 +144,18 @@ pub fn build(
         .child(&subagent_lead)
         .child(&Text::new(app, RUNS_ALONE).fg(theme.muted).wrap(WrapMode::None))
         .visible(false);
-    // Raised from the page, with the line of the user's own words down its left side, and under it the page's keys.
+    // Raised from the page, with the line of the user's own words down its left side, and nothing under it.
     let message_box =
         theme::block(app, theme.accent, theme.input_bg).padding_y(1).child(&tray).child(&message).child(&subagent_bar);
+    let composer = View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&message_box);
     // Its row begins and ends a column outside the page's words, for the space that leads the keys and the one that
     // ends them.
-    let keys_named = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-    let keys_row = View::new(app).padding_edge(Edge::Left, LEFT - 1).padding_edge(Edge::Right, RIGHT - 1);
-    let composer = View::new(app)
-        .column()
-        .child(&View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&message_box))
-        .child(&keys_row.child(&keys_named));
+    let cue = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+    let cue_row = View::new(app)
+        .padding_edge(Edge::Left, LEFT - 1)
+        .padding_edge(Edge::Right, RIGHT - 1)
+        .child(&cue)
+        .visible(false);
     let others = Text::new(app, "").fg(theme.warning).wrap(WrapMode::None);
     let others_row = margins(View::new(app)).child(&others).visible(false);
     let clicks = Clicks::default();
@@ -171,6 +172,7 @@ pub fn build(
         .child(&find.view)
         .child(&body)
         .child(&others_row)
+        .child(&cue_row)
         .child(&choice.view)
         .child(&composer)
         // A popup over the page, out of its flow.
@@ -202,7 +204,7 @@ pub fn build(
     let machines_page = MachinesPage::new(app, dialog, named(), &clicks);
     let settings_view = Settings::new(app, dialog, named(), &clicks);
     let page_keys = named();
-    page_keys.clicked_in(&keys_named);
+    page_keys.clicked_in(&cue);
     let details = Details::new(app, &beside);
     let main = View::new(app).column().grow(1.0);
     main.add(&page).add(&changes.view).add(&terminal.view);
@@ -301,7 +303,8 @@ pub fn build(
         now,
         composer,
         message_box,
-        keys_named,
+        cue,
+        cue_row,
         subagent_bar,
         subagent_lead,
         message: message.clone(),
@@ -1011,11 +1014,12 @@ struct Screen {
     detailed: Cell<bool>,
     /// The time, in seconds since the Unix epoch.
     now: Rc<dyn Fn() -> u64>,
-    /// The message box and, under it, the row that names the keys that work now, but for those that answer a
-    /// request.
     composer: View,
     message_box: View,
-    keys_named: Text,
+    /// Above the message box, while the page is in the middle of something that has keys of its own, such as find or
+    /// an edit, the row that names them, and the row that holds it.
+    cue: Text,
+    cue_row: View,
     message: Textarea,
     /// The files attached to the message in the box shown, in the order attached.
     attached: Vec<Upload>,
@@ -1079,7 +1083,8 @@ struct Screen {
     notifications: Notifications,
     /// The keys that run the commands, as the table binds them, and the keybindings file over it.
     keys: Rc<RefCell<Keys>>,
-    /// What the page's keys line names, which the keys view lists whole.
+    /// The keys that work on the page now, which the keys view lists whole, and the row above the message box that
+    /// names those of what the page is in the middle of.
     named: KeysLine,
     send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
     reach: Box<dyn Reach>,
@@ -2302,9 +2307,9 @@ impl Screen {
     }
 
     /// Shows where the thread stands in the bar, and in the terminal's while it shows, or the link while it is down,
-    /// what the page says of the daemon, the notice of other threads that ask, and under the message box the keys that
-    /// work now but for those that answer a request, which the panel names, as many as fit; and shares the page's rows
-    /// among them.
+    /// what the page says of the daemon, the notice of other threads that ask, and above the message box the keys of what
+    /// the page is in the middle of; takes the keys that work now but for those that answer a request, which the panel
+    /// names, for the keys view; and shares the page's rows among them.
     fn refresh(&self, app: &App) {
         if let Shown::Thread(conversation) = &self.shown {
             let typed = self.message.text();
@@ -2412,58 +2417,50 @@ impl Screen {
         let resumes = held && self.message.text().trim().is_empty() && self.attached.is_empty();
         let bindings = self.keys.borrow();
         let works = |command| self.works(app, command);
-        // Each with whether it gives way first where the row has no room for every key, so that quitting and the new
-        // thread stay named on a terminal of 80 columns, and after them the steps and the Git actions.
         let named = |command: Command, word: &'static str| bindings.hint(command, word, works);
         let key = |command: Command| named(command, keys::entry_of(command).hint);
-        let own = |key: &'static str, does: &'static str, yields: bool| {
-            let hint = Hint::own(key, does);
-            Some(if yields { hint.yielding() } else { hint })
-        };
+        // The keys of what the page is in the middle of, which the row above the message box names, as T3 Code says
+        // above its composer that a queued message is being edited and offers to cancel it.
+        let cue = [
+            (sends && editing).then(|| Hint::own("enter", "save")),
+            (reachable && editing).then(|| Hint::own("esc", "cancel")),
+            subagent.then(|| Hint::own("enter", "open parent")),
+            naming.then(|| Hint::own("tab", "message")),
+            (worktree && !naming).then(|| Hint::own("tab", "branch")),
+        ];
+        let quit = Hint::own("ctrl+c", "quit");
         let hints = [
             (queue && stops).then(|| key(Command::Stop)).flatten(),
             (queue && running && !stops).then(|| named(Command::Stop, "interrupt")).flatten(),
-            (reachable && editing).then(|| own("esc", "cancel", false)).flatten(),
             key(Command::Threads),
             (!self.kept.is_empty()).then(|| key(Command::Kept)).flatten(),
-            sends
-                .then(|| match () {
-                    () if editing => own("enter", "save", false),
-                    () if resumes => own("enter", "resume", false),
-                    () => own("enter", "send", false),
-                })
-                .flatten(),
-            subagent.then(|| own("enter", "open parent", false)).flatten(),
-            (reachable && editing).then(|| own("ctrl+x", "remove", false)).flatten(),
-            // While a turn runs, the ways to send into it matter more than the help that gives way after them.
+            (sends && !editing).then(|| Hint::own("enter", if resumes { "resume" } else { "send" })),
+            (reachable && editing).then(|| Hint::own("ctrl+x", "remove")),
             (queue && turn).then(|| key(Command::Queue)).flatten(),
             (reachable && turn && (editing || waits)).then(|| key(Command::SendNow)).flatten(),
             (queue && waits).then(|| key(Command::EditQueued)).flatten(),
-            away.then(|| own("ctrl+end", "latest", true)).flatten(),
-            self.unattaches().then(|| own("backspace", "unattach", true)).flatten(),
+            away.then(|| Hint::own("ctrl+end", "latest")),
+            self.unattaches().then(|| Hint::own("backspace", "unattach")),
             git.then(|| key(Command::Changes)).flatten(),
             self.rewinds().then(|| key(Command::Rewind)).flatten(),
             (views && self.has_agents()).then(|| key(Command::Agents)).flatten(),
             works(Command::Model).then(|| key(Command::Model)).flatten(),
             works(Command::Mode).then(|| key(Command::Mode)).flatten(),
-            naming.then(|| own("tab", "message", false)).flatten(),
-            (worktree && !naming).then(|| own("tab", "branch", false)).flatten(),
             (choosing && !alone)
                 .then(|| named(Command::Worktree, if worktree { "no worktree" } else { "worktree" }))
                 .flatten(),
-            // As T3 Code offers under a new thread in a project to start without one.
             (choosing && !alone && works(Command::NewWithoutProject))
                 .then(|| key(Command::NewWithoutProject))
                 .flatten(),
-            own("ctrl+c", "quit", false),
+            Some(quit.clone()),
             self.shown_id().is_some().then(|| key(Command::NewLocal)).flatten(),
             views.then(|| key(Command::Terminal)).flatten(),
             (steps && !editing).then(|| key(Command::Steps)).flatten(),
             git.then(|| key(Command::Git)).flatten(),
             reachable.then(|| key(Command::Issues)).flatten(),
             (!naming && !editing).then(|| key(Command::Image)).flatten(),
-            (!naming && !subagent).then(|| own("shift+enter", "new line", true)).flatten(),
-            scrolls.then(|| own("pgup pgdn", "scroll", true)).flatten(),
+            (!naming && !subagent).then(|| Hint::own("shift+enter", "new line")),
+            scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
             self.shown_id().is_some().then(|| key(Command::Find)).flatten(),
             self.up(self.on).then(|| key(Command::Palette)).flatten(),
             key(Command::Settings),
@@ -2473,26 +2470,31 @@ impl Screen {
         let threads_key = bindings.key_of(Command::Threads, works);
         drop(bindings);
         let menu = (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu);
-        let hints = hints.into_iter().flatten().filter(|hint| menu.is_none_or(|menu| !menu.takes(&hint.key)));
+        let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.takes(&hint.key));
         let finding = self.find.is_open() && self.shown_id().is_some();
-        let quit = Hint::own("ctrl+c", "quit");
-        let hints: Vec<Hint> = match (among_steps, finding) {
+        // Every key that works now, for the keys view, and those of them the row above the message box names.
+        let (hints, cue): (Vec<Hint>, Vec<Hint>) = match (among_steps, finding) {
             (Some(enter), _) => {
-                vec![Hint::own("↑↓", "step"), Hint::own("enter", enter), Hint::own("esc", "back"), quit]
+                let cue = vec![Hint::own("↑↓", "step"), Hint::own("enter", enter), Hint::own("esc", "back")];
+                (cue.iter().cloned().chain([quit]).collect(), cue)
             }
             (None, true) => {
-                let scroll = scrolls.then(|| Hint::own("pgup pgdn", "scroll").yielding());
-                let find =
-                    [Hint::own("enter", "next"), Hint::own("shift+enter", "previous"), Hint::own("esc", "close")];
-                find.into_iter().chain(scroll).chain([quit]).collect()
+                let scroll = scrolls.then(|| Hint::own("pgup pgdn", "scroll"));
+                let cue =
+                    vec![Hint::own("enter", "next"), Hint::own("shift+enter", "previous"), Hint::own("esc", "close")];
+                (cue.iter().cloned().chain(scroll).chain([quit]).collect(), cue)
             }
-            (None, false) => menu.map_or(&[][..], Menu::hints).iter().cloned().chain(hints).collect(),
+            (None, false) => {
+                let cue: Vec<Hint> = cue.into_iter().flatten().filter(untaken).collect();
+                let menu = menu.map_or(&[][..], Menu::hints).iter().cloned();
+                (menu.chain(cue.iter().cloned()).chain(hints.into_iter().flatten().filter(untaken)).collect(), cue)
+            }
         };
         if let Shown::Thread(conversation) = &self.shown {
             self.find.show_count(conversation.borrow().found());
         }
         // The page's keys are named only while it has the keyboard, as they act only then.
-        let hints = if self.over.is_none() { hints } else { Vec::new() };
+        let (hints, cue) = if self.over.is_none() { (hints, cue) } else { (Vec::new(), Vec::new()) };
         if let Shown::Thread(conversation) = &self.shown
             && subagent
         {
@@ -2505,8 +2507,11 @@ impl Screen {
             let room = width.saturating_sub(5 + columns(app, RUNS_ALONE));
             self.subagent_lead.set_text(cut_end(app, &lead, room));
         }
+        self.named.take(hints);
         // The row's margins, less the column its words begin with.
-        self.keys_named.set_text(self.named.row(app, hints, width.saturating_sub(margins - 2)));
+        let cue = self.named.beside(app, &cue, width.saturating_sub(margins - 2));
+        let cued = !keys_line::plain(&cue).is_empty();
+        self.cue.set_text(cue);
         let others = self.list.asking_besides(self.shown_id());
         // Under a dialog, the key reaches no page.
         let threads_key = threads_key.filter(|_| !self.over.is_some_and(Over::pops_up));
@@ -2521,7 +2526,7 @@ impl Screen {
         let said = says.into_iter().find(|said| columns(app, said) <= width.saturating_sub(margins));
         let notice = said.is_some();
         self.others.set_text(said.unwrap_or_default());
-        self.lay_out(app, about.as_deref(), notice, session);
+        self.lay_out(app, about.as_deref(), notice, cued, session);
         if self.over == Some(Over::Terminal) {
             self.draw_terminal(app);
         }
@@ -2729,8 +2734,9 @@ impl Screen {
 
     /// Gives each part of the page the rows [`page::share`] decides it gets of what there is to show: the bar, the
     /// `session` row if it has anything to say, the thread's conversation and its request, the new thread's worktree choice, what is said `about` the daemon, the
-    /// notice if there is to be one, and the message box. A part given none is not drawn.
-    fn lay_out(&self, app: &App, about: Option<&str>, notice: bool, session: bool) {
+    /// notice if there is to be one, the `cue` row if it names any key, and the message box. A part given none is not
+    /// drawn.
+    fn lay_out(&self, app: &App, about: Option<&str>, notice: bool, cue: bool, session: bool) {
         let (width, height) = self.room.size();
         // The refusal's margins.
         let room = usize::from(width).saturating_sub(usize::from(LEFT + RIGHT));
@@ -2757,6 +2763,7 @@ impl Screen {
             request: conversation.filter(|_| menu == 0).and_then(|conversation| conversation.borrow().wants(app)),
             refusal: refusal.as_ref().map_or(0, |(_, lines)| rows(lines.len())),
             notice,
+            cue,
             choice: match conversation {
                 None => u16::from(self.choice.is_on()),
                 Some(_) if self.find.is_open() => find::ROWS,
@@ -2782,6 +2789,7 @@ impl Screen {
             conversation.borrow_mut().fit(app, given);
         }
         self.others_row.height(given.notice).visible(given.notice > 0);
+        self.cue_row.height(given.cue).visible(given.cue > 0);
         self.choice.lay_out(app, if conversation.is_none() { given.choice } else { 0 });
         self.find.lay_out(app, if conversation.is_some() { given.choice } else { 0 });
         // The menu floats on the message box, over what is above it but the bar.
@@ -6416,7 +6424,6 @@ mod tests {
             let taken = settled(&app);
 
             assert!(under_bar(&elsewhere).contains(kept), "{next}:\n{elsewhere}");
-            assert!(keys(&elsewhere).contains("ctrl+r kept"), "{next}:\n{elsewhere}");
             assert!(boxed(&taken).contains("Typed for the earlier thread"), "{next}:\n{taken}");
             assert!(!taken.contains("Kept:"), "{next}:\n{taken}");
             let said = "In the box: what you had typed for the thread “Earlier question”, in ~/project, which the \
@@ -6921,12 +6928,9 @@ mod tests {
         assert_eq!(rows(&starting)[0], "new thread · test starting", "{starting}");
         assert_eq!(choice(&starting), "in a new worktree on branch feat/login", "{starting}");
         assert!(!folder_itself.contains("worktree on"), "{folder_itself}");
-        assert!(keys(&folder_itself).contains("ctrl+g worktree"), "{folder_itself}");
         assert_eq!(choice(&chosen), "in a new worktree on branch named by the daemon", "{chosen}");
-        assert_eq!(keys(&chosen), "ctrl+t threads · tab message · ctrl+g no worktree · alt+k keys", "{chosen}");
         assert_eq!(choice(&named), "in a new worktree on branch feat/login", "{named}");
         assert!(boxed(&typing).contains("Hello"), "the message was not typed in its box:\n{typing}");
-        assert!(keys(&typing).starts_with("ctrl+t threads · enter send · tab branch · ctrl+g no worktree"), "{typing}");
         assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("feat/login"))]);
     }
 
@@ -6978,7 +6982,6 @@ mod tests {
         );
         assert!(boxed(&refused).contains("Hello"), "{refused}");
         assert!(!new.contains("worktree on"), "{new}");
-        assert!(keys(&new).contains("ctrl+g worktree"), "{new}");
         assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("main"))]);
     }
 
@@ -7026,7 +7029,6 @@ mod tests {
         app.press("enter");
 
         assert!(!let_go.contains("worktree on"), "{let_go}");
-        assert!(keys(&let_go).contains("ctrl+g worktree"), "{let_go}");
         assert_eq!(unnamed(&sent.borrow()).last(), Some(&start(Some("test"), PROJECT)));
     }
 
@@ -8137,8 +8139,8 @@ mod tests {
         assert!(moved.contains("Fix the site"), "{moved}");
     }
 
-    /// The cells a named key takes are reckoned apart from the text of its line, in the message box's border and in
-    /// a line of a view's own, so a line laid out otherwise would leave a click pressing the key beside it.
+    /// The cells a named key takes are reckoned apart from the text of its line, in the page's row above the message
+    /// box and in a line of a view's own, so a line laid out otherwise would leave a click pressing the key beside it.
     #[test]
     fn a_click_on_a_key_named_in_a_keys_line_presses_that_key() {
         let (app, _) = listing(80, 24, threads());
@@ -8150,12 +8152,12 @@ mod tests {
             settled(&app)
         };
 
-        let threads = click("ctrl+t threads", 0);
-        let page = click("esc back", "esc back".len() - 1);
+        app.press("ctrl+f");
+        let found = click("esc close", "esc close".len() - 1);
+        app.press("ctrl+t");
         let keys = click("alt+k keys", 0);
 
-        assert!(lists(&threads), "{threads}");
-        assert!(!lists(&page), "{page}");
+        assert!(!found.contains("Find in thread"), "{found}");
         assert!(keys.contains("Search keys"), "{keys}");
     }
 

@@ -18,6 +18,8 @@ pub struct Wants {
     pub choice: u16,
     /// Whether other threads ask, which the notice above the message box says.
     pub notice: bool,
+    /// Whether the page is in the middle of something with keys of its own, which the row above the message box names.
+    pub cue: bool,
     /// The lines of the message box's text, at least one.
     pub message: u16,
 }
@@ -48,13 +50,13 @@ pub struct Rows {
     pub choice: u16,
     pub refusal: u16,
     pub notice: u16,
+    pub cue: u16,
     /// The lines of the message box's text, which show only with a line, and with the [`BOX_ROWS`] around them.
     pub message: u16,
 }
 
-/// The rows the message box takes besides the lines of its text: the space above and below them, and the row under
-/// it that names the page's keys.
-pub const BOX_ROWS: u16 = 3;
+/// The rows the message box takes besides the lines of its text: the space above and below them.
+pub const BOX_ROWS: u16 = 2;
 
 /// The rows the conversation keeps before the glance at a request's input takes any.
 pub const CONVERSATION_LEAST: u16 = 5;
@@ -65,8 +67,8 @@ pub const CONVERSATION_BESIDE_SESSION: u16 = 3;
 /// The rows of a page `height` rows high that each part of `wants` gets. Kept first, in this order: the bar; the
 /// message box with one line and the rows around it; and the keys that answer the request with the first row of its
 /// line, which says what they answer, whole or not at all. Then, as far as the rows go: the rest of the request's
-/// line; the choice of a worktree for a new thread, or find's line; what the page says of the daemon; the notice; the message box's
-/// further lines; the conversation, to [`CONVERSATION_LEAST`]; the glance; and the conversation all that is left.
+/// line; the choice of a worktree for a new thread, or find's line; what the page says of the daemon; the notice; the
+/// cue; the message box's further lines; the conversation, to [`CONVERSATION_LEAST`]; the glance; and the conversation all that is left.
 /// The conversation gives the request its gap once it has a row besides, and then the session row its row while it
 /// keeps [`CONVERSATION_BESIDE_SESSION`] of its own.
 pub fn share(height: u16, wants: Wants) -> Rows {
@@ -85,6 +87,7 @@ pub fn share(height: u16, wants: Wants) -> Rows {
     rows.choice = left.take(wants.choice);
     rows.refusal = left.take(wants.refusal);
     rows.notice = left.take(u16::from(wants.notice));
+    rows.cue = left.take(u16::from(wants.cue));
     if rows.message > 0 {
         rows.message += left.take(wants.message.saturating_sub(1));
     }
@@ -134,7 +137,7 @@ mod tests {
     fn the_rows_given_never_come_to_more_than_the_page_has() {
         let asks = |line, glance, keys| Some(Request { line, glance, keys });
         let little = Wants { message: 1, ..Wants::default() };
-        let much = Wants { session: true, refusal: 3, choice: 1, notice: true, message: 8, request: None };
+        let much = Wants { session: true, refusal: 3, choice: 1, notice: true, cue: true, message: 8, request: None };
         for request in [None, asks(2, 1, 2), asks(3, 0, 4), asks(1, 6, 1)] {
             for wants in [Wants { request, ..little }, Wants { request, ..much }] {
                 for height in 0..=40 {
@@ -142,7 +145,7 @@ mod tests {
 
                     let message = if given.message > 0 { given.message + BOX_ROWS } else { 0 };
                     let parts = [given.bar, given.session, given.conversation, given.gap, given.line, given.glance];
-                    let below = [given.keys, given.choice, given.refusal, given.notice, message];
+                    let below = [given.keys, given.choice, given.refusal, given.notice, given.cue, message];
                     let total: u16 = parts.iter().chain(&below).sum();
                     assert!(total <= height, "{height} rows for {wants:?}: {total} given");
                 }

@@ -330,7 +330,7 @@ pub(crate) fn settled(app: &TestApp) -> String {
 /// Opens Settings by their key, and goes along `path`, a section and the choices on from it, each by its name, as the
 /// user does with the arrows and enter.
 pub(crate) fn in_settings(app: &TestApp, path: &[&str]) {
-    app.press("alt+,");
+    app.press("alt+s");
     for name in path {
         mark(app, name);
         app.press("enter");
@@ -375,11 +375,6 @@ pub(crate) fn waiting(id: u64, text: &str) -> DaemonMessage {
 
 pub(crate) fn started(id: u64, kind: ItemKind, text: &str) -> DaemonMessage {
     event(ThreadEvent::ItemStarted { item: ItemId(id), kind, text: text.to_owned(), at: None })
-}
-
-/// The keys named under the message box, which is the last thing on the screen.
-pub(crate) fn keys(frame: &str) -> &str {
-    frame.lines().rfind(|line| !line.trim().is_empty()).unwrap().trim()
 }
 
 /// What `row` holds behind the line down its left side, if it has one.

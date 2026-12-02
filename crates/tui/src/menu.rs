@@ -516,14 +516,14 @@ impl Menu {
         }
     }
 
-    /// The keys the menu that shows takes, for the keys line.
+    /// The keys the menu that shows takes, for the keys view.
     pub fn hints(&self) -> &'static [Hint] {
         const EMPTY: &[Hint] = &[Hint::own("esc", "close")];
         const OFFERING: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("↑↓", "move"), Hint::own("esc", "close")];
         if self.entries.is_empty() { EMPTY } else { OFFERING }
     }
 
-    /// Whether the menu that shows takes `key`, as the keys line names it, from the box and the page.
+    /// Whether the menu that shows takes `key`, as a hint names it, from the box and the page.
     pub fn takes(&self, key: &str) -> bool {
         key == "esc" || !self.entries.is_empty() && ["enter", "tab", "↑↓"].contains(&key)
     }

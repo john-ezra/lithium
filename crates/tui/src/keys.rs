@@ -212,7 +212,7 @@ pub const COMMANDS: &[Entry] = &[
     from_page(entry(Command::AddProject, "project.add", &["a"], Place::List, "add project", "Add project", &["add project", "folder", "directory", "browse"])),
     entry(Command::ThreadsColumn, "sidebar.collapse", &["alt+t"], Place::PageOrList, "threads column", "Hide threads column", &["sidebar", "threads", "column", "collapse", "hide", "show"]),
     entry(Command::DetailsColumn, "threadPanel.toggle", &["alt+i"], Place::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]),
-    entry(Command::Settings, "settings.open", &["alt+,"], Place::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"]),
+    entry(Command::Settings, "settings.open", &["alt+s"], Place::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"]),
     entry(Command::Keys, "keybindings.toggle", &["f1", "alt+k"], Place::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
 ];
 
@@ -385,11 +385,6 @@ impl Hint {
     /// A key of a view's own, which is no command.
     pub const fn own(key: &'static str, does: &'static str) -> Self {
         Self { key: Cow::Borrowed(key), does, command: None, yields: false }
-    }
-
-    pub fn yielding(mut self) -> Self {
-        self.yields = true;
-        self
     }
 
     /// The key it names, for a click on it to press, where it names one key and not several or any.

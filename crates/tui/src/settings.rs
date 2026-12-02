@@ -1,4 +1,4 @@
-//! Settings, which alt+, shows as a dialog, as T3 Code's one Settings page shows its sections: those Lithium has, in
+//! Settings, which alt+s shows as a dialog, as T3 Code's one Settings page shows its sections: those Lithium has, in
 //! T3 Code's order and groups, a group under its heading where T3 Code shows one and set apart by space alone where it
 //! hides it. Enter opens the section chosen. General, Providers, Threads, and Projects show their choices in the
 //! dialog itself; each other section is a view apart, which the screen shows in the dialog's place: the keys view, the
