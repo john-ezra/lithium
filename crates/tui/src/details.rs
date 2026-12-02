@@ -1,6 +1,8 @@
 //! The details of the thread on the page, in a column on its right, as T3 Code's thread details card sits beside its
 //! chat: its title, what a message sent now would run on, how full its context window is, the user's usage limits, its
-//! pull requests, and its agents, a blank row between them, and none of them drawn that has nothing to say.
+//! pull requests, and its agents, a blank row between them, and none of them drawn that has nothing to say. On the page
+//! of a thread yet to start, the limits are those of each of the user's accounts on the page's machine, as T3 Code's
+//! usage page shows every provider's, so that they can be read before any thread runs.
 //!
 //! The column only shows, and takes no key. It says what the session row says, in the session row's words, so where
 //! it says all of that, the page leaves the row out; and where it has too few rows for all of that, it leaves all of
@@ -11,7 +13,7 @@ use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
 use crate::limits::{self, Fill, Gauge, Gauged, NOT_YET_KNOWN};
 use crate::list::{Stands, standing_word};
-use lithium_protocol::{Context, Limits, Thread, ThreadState};
+use lithium_protocol::{Account, Context, Limits, Thread, ThreadState};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -25,6 +27,8 @@ pub struct Said<'a> {
     pub runs_on: Option<(String, String)>,
     /// The thread's agents, as the agents' view lists them.
     pub agents: Lineage,
+    /// The user's accounts on the page's machine, whose limits show where the page has no thread.
+    pub accounts: &'a [Account],
     /// The time, in seconds since the Unix epoch.
     pub now: u64,
 }
@@ -162,7 +166,10 @@ impl Pen<'_> {
             Some(self.title(thread)),
             said.runs_on.as_ref().and_then(|(model, mode)| self.runs_on(model, mode)),
             thread.map(|thread| self.context(thread.context)),
-            thread.and_then(|thread| self.limits(&thread.limits, said.now)),
+            match thread {
+                Some(thread) => self.limits(&thread.limits, said.now),
+                None => self.accounts_limits(said.accounts, said.now),
+            },
             thread.and_then(|thread| self.pull_requests(thread)),
             self.agents(&said.agents),
         ];
@@ -205,15 +212,46 @@ impl Pen<'_> {
             Gauged::Heard { windows, .. } if windows.is_empty() => return None,
             Gauged::Heard { windows, age } => {
                 let mut head = vec![self.heading("Limits", age.map(|age| age.fg(muted)))];
-                for Gauge { name, used, reset } in windows {
-                    head.push(self.spread(name.fg(muted), used.map(|(used, color)| format!("{used}%").fg(color))));
-                    head.extend(used.map(|(used, color)| self.meter(used, color)));
-                    head.extend(reset.map(|reset| self.muted(&reset)));
-                }
+                head.extend(self.gauges(windows));
                 head
             }
         };
         Some(Section::whole(head, true))
+    }
+
+    /// The limits of each of `accounts` that has any to say, each under its name: those heard, and that they are not
+    /// yet known while its provider has yet to say. An account whose provider has no way to say them, or said none,
+    /// as one not signed in does, is left out, as T3 Code's usage page leaves out a provider it cannot read.
+    fn accounts_limits(&self, accounts: &[Account], now: u64) -> Option<Section> {
+        let theme = self.theme;
+        let entry = |account: &Account| {
+            let name = one_line(self.app, &account.name).fg(theme.foreground);
+            match (&account.limits, limits::gauged(&account.limits, now, theme)) {
+                (Limits::NotYetKnown, Gauged::Unknown(why)) => Some(vec![self.spread(name, Some(why.fg(theme.muted)))]),
+                (_, Gauged::Heard { windows, age }) if !windows.is_empty() => {
+                    let mut rows = vec![self.spread(name, age.map(|age| age.fg(theme.muted)))];
+                    rows.extend(self.gauges(windows));
+                    Some(rows)
+                }
+                _ => None,
+            }
+        };
+        let entries: Vec<Vec<Line>> = accounts.iter().filter_map(entry).collect();
+        let head = vec![self.heading("Limits", None)];
+        let listed = Section { head, entries, most: usize::MAX, indent: 0, tail: Vec::new(), in_session: false };
+        (!listed.entries.is_empty()).then_some(listed)
+    }
+
+    /// The rows of each of `windows`: its name, how much of it is used and a meter of that, and when it resets.
+    fn gauges(&self, windows: Vec<Gauge>) -> Vec<Line> {
+        let muted = self.theme.muted;
+        let mut rows = Vec::new();
+        for Gauge { name, used, reset } in windows {
+            rows.push(self.spread(name.fg(muted), used.map(|(used, color)| format!("{used}%").fg(color))));
+            rows.extend(used.map(|(used, color)| self.meter(used, color)));
+            rows.extend(reset.map(|reset| self.muted(&reset)));
+        }
+        rows
     }
 
     fn pull_requests(&self, thread: &Thread) -> Option<Section> {

@@ -1,0 +1,80 @@
+//! The user's usage limits on each of their accounts, asked of its provider's own program outside any turn, so that
+//! they show before any thread has run, as T3 Code asks: as soon as a client follows the daemon's list, and then every
+//! five minutes while one does, as T3 Code asks only while a client is in view. An account is asked at most once in
+//! five minutes, but at once after the user changes it, as T3 Code checks a provider again when its settings change.
+//! Each is asked through a program started only to ask, which ends once it has answered, and what it says goes to the
+//! account, which every thread of it and the list of accounts show.
+
+use crate::daemon::Daemon;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+/// How often the limits are asked for while a client follows the list, as T3 Code's default refresh of its
+/// providers.
+const EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// When each account was last asked for its limits, and what wakes the asking early.
+#[derive(Default)]
+pub(crate) struct Asking {
+    /// When each account was last asked, by its id.
+    asked: Mutex<HashMap<String, Instant>>,
+    looking: Notify,
+}
+
+impl Asking {
+    /// Has each account not asked in the last five minutes asked now, as a client has begun to follow the list.
+    pub(crate) fn look(&self) {
+        self.looking.notify_one();
+    }
+
+    /// Has the account `id` asked again at once, as it has changed.
+    pub(crate) fn afresh(&self, id: &str) {
+        self.lock().remove(id);
+        self.look();
+    }
+
+    /// Those of `ids` not asked in the last five minutes, which are taken as asked now.
+    fn due(&self, ids: impl IntoIterator<Item = String>) -> Vec<String> {
+        let (mut asked, now) = (self.lock(), Instant::now());
+        let due = |id: &String| asked.get(id).is_none_or(|at| now.duration_since(*at) >= EVERY);
+        let due: Vec<String> = ids.into_iter().filter(due).collect();
+        for id in &due {
+            asked.insert(id.clone(), now);
+        }
+        due
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+        // Nothing panics while the lock is held, so it is never poisoned.
+        self.asked.lock().expect("the times asked are consistent")
+    }
+}
+
+/// Asks for the limits of `daemon`'s accounts as this module says, for as long as the future runs.
+pub(crate) async fn run(daemon: Arc<Daemon>) {
+    loop {
+        if daemon.followed() {
+            let asking = daemon.asking();
+            let askers: HashMap<String, _> = daemon.askers().into_iter().collect();
+            let mut asked = JoinSet::new();
+            for id in asking.due(askers.keys().cloned()) {
+                let (account, asker) = (daemon.account_asked(&id), askers[&id].clone());
+                asked.spawn(async move {
+                    match asker().await {
+                        Some(windows) => account.hear(windows),
+                        None => account.none_said(),
+                    }
+                });
+            }
+            asked.join_all().await;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(EVERY) => {}
+            () = daemon.asking().looking.notified() => {}
+        }
+    }
+}

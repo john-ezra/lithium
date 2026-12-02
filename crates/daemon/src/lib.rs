@@ -29,6 +29,7 @@ mod github;
 mod guidance;
 mod head;
 mod jsonrpc;
+mod limits;
 mod linear;
 mod machines;
 mod naming;
@@ -109,6 +110,7 @@ pub async fn serve(
     let mut watching = tokio::task::JoinSet::new();
     watching.spawn(watch::run(daemon.clone()));
     watching.spawn(sync::run(daemon.clone()));
+    watching.spawn(limits::run(daemon.clone()));
     if let Some(heard) = daemon.take_subagents() {
         watching.spawn(subagents::run(daemon.clone(), heard));
     }

@@ -2555,7 +2555,7 @@ async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claud
                 Arc::new(|| Box::pin(std::future::ready(ModelList::Unavailable { reason: "-".into() })));
             let commander: Commander =
                 Arc::new(|_: &Path| Box::pin(std::future::ready(CommandList::Unavailable { reason: "-".into() })));
-            Provided { constructor, lister, commander, changed: None, live: false, writer: None }
+            Provided { constructor, lister, commander, asker: None, changed: None, live: false, writer: None }
         }),
     };
     client::start_daemon(&path, Agents::new().provide("claude", provider));

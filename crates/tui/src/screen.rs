@@ -2616,6 +2616,7 @@ impl Screen {
             thread: conversation.as_ref().map(|conversation| conversation.thread()),
             runs_on: self.runs_on(app),
             agents: self.agents_of().map(|(_, agents)| agents).unwrap_or_default(),
+            accounts: self.offered(self.on).map_or(&[], |offered| offered.accounts.as_slice()),
             now: (self.now)(),
         };
         self.details.draw(app, &said)
