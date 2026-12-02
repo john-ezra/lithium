@@ -1,10 +1,9 @@
 //! The screen: a thread, or a view that takes its place, as the list of the daemon's threads does, which ctrl+t
 //! shows, what has changed in the thread's folder, which ctrl+o shows, the thread's terminal, which ctrl+] shows, and
-//! the chooser of the model the thread runs on, which ctrl+shift+m shows, and of its permission mode, which
-//! ctrl+shift+a shows, the agents of the thread, which ctrl+a shows: the thread it was delegated from and the tasks it
-//! delegated, and the Git actions of the thread's folder, which ctrl+g shows. Ctrl+k shows the search of the daemon's
-//! threads in place of any of them but the terminal, and ctrl+f opens find on the thread shown, a line above its
-//! message box.
+//! the chooser of the model the thread runs on, which alt+m shows, and of its permission mode, which alt+a shows, the
+//! agents of the thread, which ctrl+a shows: the thread it was delegated from and the tasks it delegated, and the Git
+//! actions of the thread's folder, which ctrl+g shows. Ctrl+k shows the search of the daemon's threads in place of any
+//! of them but the terminal, and ctrl+f opens find on the thread shown, a line above its message box.
 //!
 //! The screen follows the threads under the one shown, the tasks it delegated that have yet to end and theirs, so
 //! that what they ask the user asks on its page too.

@@ -1,13 +1,13 @@
-//! The chooser, shown as a dialog in one of two ways. As the model picker, which ctrl+shift+m shows, it holds the
-//! options the provider offers beside the model chosen and the models the thread's agent lists, or, for a thread yet
-//! to start, every agent's, as T3 Code's model picker does; ctrl+shift+e shows it on how hard the model reasons. As
-//! the permissions, which ctrl+shift+a shows, it holds the four permission modes, as T3 Code's Permissions control
-//! does, and Plan, which overrides the mode while it is on. Choosing changes what the interface holds for the thread
-//! and goes back to it, but for a model that offers options, which moves the cursor to how hard it reasons, as T3
-//! Code's picker moves to the levels of the model picked; the choice goes to the daemon with the next message. The
-//! same chooser, from a project's row in the list, holds both, to set what the project's new threads start on, and
-//! the mode new threads start in where a project names none, as T3 Code's settings for new threads do, each choice
-//! sent as it is made.
+//! The chooser, shown as a dialog in one of two ways. As the model picker, which alt+m shows, it holds the options
+//! the provider offers beside the model chosen and the models the thread's agent lists, or, for a thread yet to
+//! start, every agent's, as T3 Code's model picker does; the command `composer.effort`, which has no key of its own,
+//! shows it on how hard the model reasons. As the permissions, which alt+a shows, it holds the four permission modes,
+//! as T3 Code's Permissions control does, and Plan, which overrides the mode while it is on. Choosing changes what
+//! the interface holds for the thread and goes back to it, but for a model that offers options, which moves the
+//! cursor to how hard it reasons, as T3 Code's picker moves to the levels of the model picked; the choice goes to the
+//! daemon with the next message. The same chooser, from a project's row in the list, holds both, to set what the
+//! project's new threads start on, and the mode new threads start in where a project names none, as T3 Code's
+//! settings for new threads do, each choice sent as it is made.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
@@ -628,14 +628,14 @@ mod tests {
     /// Has the model picker choose what is named `named`, among the models the test agent lists and the options of
     /// the first.
     fn choose_model(app: &TestApp, named: &str) {
-        app.press("ctrl+shift+m");
+        app.press("alt+m");
         app.proxy().send(DaemonMessage::Models { agent: "test".to_owned(), models: listed(None) }).unwrap();
         choose_shown(app, named);
     }
 
     /// Has the permissions choose the mode `mode`.
     fn choose_mode(app: &TestApp, mode: RuntimeMode) {
-        app.press("ctrl+shift+a");
+        app.press("alt+a");
         choose_shown(app, mode_name(mode));
     }
 
@@ -823,7 +823,7 @@ mod tests {
         settled(&app);
         sent.borrow_mut().clear();
 
-        app.press("ctrl+shift+m");
+        app.press("alt+m");
         app.proxy().send(DaemonMessage::Models { agent: "test".to_owned(), models: listed(Some("first")) }).unwrap();
         let frame = settled(&app);
 
@@ -866,7 +866,7 @@ mod tests {
             app.proxy().send(DaemonMessage::NewThreads { mode: RuntimeMode::Auto, agent: last }).unwrap();
             settled(&app);
             if chooses {
-                app.press("ctrl+shift+m");
+                app.press("alt+m");
                 let (options, resolved) = (BTreeMap::new(), BTreeMap::new());
                 let third = ModelList::Listed { models: vec![model("third")], options, default: None, resolved };
                 for (agent, models) in [("test", listed(None)), ("other", third)] {
@@ -897,12 +897,12 @@ mod tests {
         };
         let (app, sent) = showing(80, 20, Thread { settings, ..earlier() });
 
-        app.press("ctrl+shift+m");
-        app.press("ctrl+shift+a");
+        app.press("alt+m");
+        app.press("alt+a");
         let frame = settled(&app);
 
         assert!(runs_on(&frame).contains("gpt-5"), "{frame}");
-        assert!(!frame.contains("Full access") && !frame.contains("ctrl+shift+"), "{frame}");
+        assert!(!frame.contains("Full access") && !frame.contains("alt+m") && !frame.contains("alt+a"), "{frame}");
         assert!(sent.borrow().is_empty(), "{:?}", sent.borrow());
     }
 }
