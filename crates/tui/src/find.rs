@@ -8,7 +8,7 @@
 use crate::dialog;
 use crate::fit::columns;
 use crate::frame::Room;
-use crate::theme::{BAR, RIGHT};
+use crate::theme::{BAR, RIGHT, Themed};
 use lithium_protocol::folded;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -117,10 +117,10 @@ pub fn marked<P: Clone>(
 pub struct FindLine {
     pub view: View,
     panel: View,
+    says: Text,
     input: Input,
     count: Text,
     open: bool,
-    theme: Theme,
     /// Where it draws.
     room: Room,
 }
@@ -128,16 +128,15 @@ pub struct FindLine {
 impl FindLine {
     /// A line not open, hidden.
     pub fn new(app: &App, room: &Room) -> Self {
-        let theme = app.theme();
-        let says = Text::new(app, "Find ").fg(theme.muted).shrink(0.0).wrap(WrapMode::None);
+        let says = Text::new(app, "Find ").shrink(0.0).wrap(WrapMode::None);
         let input = Input::new(app).placeholder("Find in thread").max_length(QUERY_MOST).grow(1.0);
-        let count = Text::new(app, "").fg(theme.muted).shrink(0.0).wrap(WrapMode::None);
+        let count = Text::new(app, "").shrink(0.0).wrap(WrapMode::None);
         let line = View::new(app).row().overflow(Overflow::Hidden).child(&says).child(&input).child(&count);
         let panel = dialog::panel(app).padding_x(SIDES).child(&line);
         // Its right side is the message box's.
         let view = View::new(app).row().justify(Justify::End).padding_edge(Edge::Right, RIGHT).child(&panel);
         view.visible(false);
-        Self { view, panel, input, count, open: false, theme, room: room.clone() }
+        Self { view, panel, says, input, count, open: false, room: room.clone() }
     }
 
     pub fn is_open(&self) -> bool {
@@ -181,18 +180,22 @@ impl FindLine {
 
     /// Says which match is stepped to of how many, numbered from one, as `found` has them: nothing while nothing is
     /// looked for, and in red where nothing matches.
-    pub fn show_count(&self, found: Option<(usize, usize)>) {
+    pub fn show_count(&self, app: &App, found: Option<(usize, usize)>) {
+        let theme = app.theme();
         let (said, color) = match found {
-            None => (String::new(), self.theme.muted),
-            Some((_, 0)) => (" 0/0".to_owned(), self.theme.error),
-            Some((at, total)) => (format!(" {}/{total}", at + 1), self.theme.muted),
+            None => (String::new(), theme.muted),
+            Some((_, 0)) => (" 0/0".to_owned(), theme.error),
+            Some((at, total)) => (format!(" {}/{total}", at + 1), theme.muted),
         };
         self.count.fg(color).set_text(said);
     }
 
     /// Shows the line, while it is open, in `rows` rows, none hiding it, with its count where the line has room for
-    /// it. Given fewer than [`ROWS`], it keeps its line and gives up the rows clear around it.
+    /// it, in the theme in force. Given fewer than [`ROWS`], it keeps its line and gives up the rows clear around it.
     pub fn lay_out(&self, app: &App, rows: u16) {
+        dialog::fill(app, &self.panel);
+        self.says.fg(app.theme().muted);
+        self.input.in_theme(&app.theme());
         let width = WIDTH.min(self.room.width().saturating_sub(BAR + RIGHT));
         let room = usize::from(width.saturating_sub(2 * SIDES));
         let count = self.count.text();

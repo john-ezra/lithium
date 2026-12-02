@@ -69,7 +69,6 @@ pub struct Issues {
     keys: Text,
     /// What the keys line names, which the keys view lists whole.
     pub named: KeysLine,
-    theme: Theme,
     /// Where it draws.
     room: Room,
     stage: Stage,
@@ -96,11 +95,10 @@ pub struct Issues {
 
 impl Issues {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let theme = app.theme();
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
-        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
         let view = dialog::content(app, &title, Some(&status), &rows, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
@@ -111,7 +109,6 @@ impl Issues {
             rows,
             keys,
             named,
-            theme,
             room: room.clone(),
             stage: Stage::Issues,
             said: None,
@@ -366,6 +363,8 @@ impl Issues {
     /// Draws the view as it stands, from `here`, of the machine named `machine` where the interface links to more than
     /// one, saying `down` of the link while it is down.
     pub fn draw(&mut self, app: &App, here: &Here, machine: Option<&str>, down: Option<&str>, reachable: bool) {
+        let theme = app.theme();
+        dialog::dress(app, &self.title, Some(&self.status), &self.keys);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let heading = match self.stage {
@@ -386,7 +385,7 @@ impl Issues {
         self.status.set_text(state);
         let mut lines = vec![self.summary_line(app, inside)];
         if let Some(failed) = &self.failed {
-            lines.push(Line::text(cut_end(app, &format!(" {}", shown_reason(app, failed)), inside), self.theme.error));
+            lines.push(Line::text(cut_end(app, &format!(" {}", shown_reason(app, failed)), inside), theme.error));
         }
         lines.push(Line::blank());
         let (body, chosen, mark) = match self.stage {
@@ -414,7 +413,7 @@ impl Issues {
 
     /// How the connection stands, as T3 Code's settings sum it up.
     fn summary_line(&self, app: &App, inside: usize) -> Line {
-        let theme = &self.theme;
+        let theme = app.theme();
         let Some(said) = &self.said else { return Line::text(" Linear", theme.muted) };
         let workspace = said.workspace.as_deref().map(|workspace| format!(" · {}", one_line(app, workspace)));
         let summary = match (&said.account, said.connected) {
@@ -440,7 +439,7 @@ impl Issues {
 
     /// The issues of each team, and the line of the issue chosen among them.
     fn issue_lines(&self, app: &App, here: &Here, inside: usize) -> (Vec<Line>, Option<usize>) {
-        let theme = &self.theme;
+        let theme = app.theme();
         let mut lines = Vec::new();
         let Some(listed) = &self.listed else {
             return (vec![Line::text(" Loading…", theme.muted)], None);
@@ -480,7 +479,7 @@ impl Issues {
     }
 
     fn key_lines(&self, app: &App, inside: usize) -> Vec<Line> {
-        let theme = &self.theme;
+        let theme = app.theme();
         let dots = "•".repeat(self.typed.chars().count());
         let typed = if dots.is_empty() { "Paste or type the key".to_owned() } else { dots };
         let color = if self.typed.is_empty() { theme.muted } else { theme.foreground };
@@ -495,7 +494,7 @@ impl Issues {
     /// The teams of the connected workspace, each marked if the project shown reads its issues from it, and the line
     /// of the team chosen.
     fn team_lines(&self, app: &App, here: &Here, cursor: usize, inside: usize) -> (Vec<Line>, Option<usize>) {
-        let theme = &self.theme;
+        let theme = app.theme();
         let said = "Pick one or more Linear teams for each project. Their issues list beside the repository's own, and \
                     agents file new issues in the first one unless asked for another.";
         let mut lines: Vec<Line> = wrapped(app, said, inside.saturating_sub(1))

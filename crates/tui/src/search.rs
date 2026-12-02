@@ -22,6 +22,7 @@ use crate::keys::{Command, Hint, entry_of};
 use crate::keys_line::KeysLine;
 use crate::list::{OnMachine, branch_shown};
 use crate::settings;
+use crate::theme::Themed;
 use crate::window::Window;
 use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
 use lithium_protocol::{
@@ -209,7 +210,6 @@ pub struct Search {
     window: Window<ChoiceKey>,
     /// The home directory, which a project's folder shows from as `~`.
     home: Option<String>,
-    theme: Theme,
     /// Where it draws.
     room: Room,
 }
@@ -217,14 +217,13 @@ pub struct Search {
 impl Search {
     /// A palette not shown, hidden, which shows folders in `home`, the home directory, from a `~`.
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks, home: Option<String>) -> Self {
-        let theme = app.theme();
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let input = Input::new(app).placeholder(PALETTE_ASKS).grow(1.0);
         let typing = View::new(app).row().padding_x(1).child(&input);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
-        let notice = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
-        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
         let body = View::new(app).column().child(&typing).child(&rows).child(&notice);
         let view = dialog::content(app, &title, Some(&status), &body, &keys);
         named.clicked_in(&keys);
@@ -250,7 +249,6 @@ impl Search {
             chosen: None,
             window,
             home,
-            theme,
             room: room.clone(),
         }
     }
@@ -541,9 +539,12 @@ impl Search {
     /// Draws the palette as it stands, with `list` for what each thread found is, saying the link is `down` while it
     /// is.
     pub fn draw(&mut self, app: &App, list: &OnMachine, down: Option<&str>) {
+        let theme = app.theme();
+        dialog::dress(app, &self.title, Some(&self.status), &self.keys);
+        self.notice.fg(theme.error);
+        self.input.in_theme(&theme);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
-        let theme = self.theme;
         let title = if self.listed.is_some() { "Keys" } else { "Search" };
         self.title.set_text(cut_end(app, title, inside));
         let status = down.unwrap_or_default();
@@ -607,7 +608,7 @@ impl Search {
     /// and of a thread, where it stands and its title, and under them the message that matched, or why it matched, or
     /// else its project and its branch.
     fn choice_lines(&self, app: &App, list: &OnMachine, choice: &Choice, chosen: bool) -> Vec<View> {
-        let theme = &self.theme;
+        let theme = app.theme();
         let inside = usize::from(self.room.width()).saturating_sub(2);
         let thread = match choice {
             Choice::Command(at) => {
@@ -641,7 +642,7 @@ impl Search {
         };
         let (first, second) = (line(), line());
         first.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
-        let (word, color) = list.row_word(summary);
+        let (word, color) = list.row_word(summary, &theme);
         first.add(&Text::new(app, word).fg(color).width(STATE_COLUMNS as u16).wrap(WrapMode::None));
         // As T3 Code names beside the title the project of a row whose second line says what matched, but where that
         // is the project.
@@ -667,7 +668,7 @@ impl Search {
         let said: Vec<Span<'static>> = match choice {
             Choice::Message(found) => {
                 let (who, color) = if found.user { ("You: ", theme.accent) } else { ("Agent: ", theme.success) };
-                let marked = self.marked(&found.snippet, &found.marks);
+                let marked = marked(&found.snippet, &found.marks, &theme);
                 [Span::raw(indent), Span::raw(who).fg(color)].into_iter().chain(marked).collect()
             }
             Choice::Thread(_, Some(hint)) => {
@@ -675,7 +676,7 @@ impl Search {
                     HintField::Branch => "Branch: ",
                     HintField::Project => "Project: ",
                 };
-                let marked = self.marked(&hint.text, &hint.marks);
+                let marked = marked(&hint.text, &hint.marks, &theme);
                 [Span::raw(indent), Span::raw(field).fg(theme.muted)].into_iter().chain(marked).collect()
             }
             _ => {
@@ -690,18 +691,19 @@ impl Search {
 
     /// The one line of a row named `name`, with `beside` muted at its right, which gives way to the name.
     fn named_line(&self, app: &App, name: &str, beside: &str, chosen: bool) -> View {
+        let theme = app.theme();
         let inside = usize::from(self.room.width()).saturating_sub(2);
         let room = inside.saturating_sub(2);
         let beside = cut_end(app, &one_line(app, beside), room.saturating_sub(TITLE_LEAST + 2));
         let name_room = if beside.is_empty() { room } else { room.saturating_sub(2 + columns(app, &beside)) };
         let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         if chosen {
-            line.bg(self.theme.highlight_bg);
+            line.bg(theme.highlight_bg);
         }
         line.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
         line.add(&Text::new(app, cut_end(app, &one_line(app, name), name_room)).grow(1.0).wrap(WrapMode::None));
         if !beside.is_empty() {
-            line.add(&Text::new(app, format!("  {beside}")).fg(self.theme.muted).shrink(0.0).wrap(WrapMode::None));
+            line.add(&Text::new(app, format!("  {beside}")).fg(theme.muted).shrink(0.0).wrap(WrapMode::None));
         }
         line
     }
@@ -709,18 +711,19 @@ impl Search {
     /// The one line of a key the keys view lists: its key, in a column as wide as the widest listed needs, what it
     /// does, and muted at its right where it works, which gives way to what it does.
     fn key_line(&self, app: &App, listed: &Listed, chosen: bool) -> View {
+        let theme = app.theme();
         let room = usize::from(self.room.width()).saturating_sub(4);
         let keys = self.listed.iter().flatten().flat_map(|(_, keys)| keys);
         let widest = keys.map(|listed| columns(app, listed.key.as_deref().unwrap_or(UNASSIGNED))).max();
         let column = widest.unwrap_or(0).min(KEY_MOST).min(room / 2);
         let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         if chosen {
-            line.bg(self.theme.highlight_bg);
+            line.bg(theme.highlight_bg);
         }
         line.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
         let key = match &listed.key {
-            Some(key) => Text::new(app, cut_end(app, key, column)).fg(self.theme.accent),
-            None => Text::new(app, cut_end(app, UNASSIGNED, column)).fg(self.theme.muted),
+            Some(key) => Text::new(app, cut_end(app, key, column)).fg(theme.accent),
+            None => Text::new(app, cut_end(app, UNASSIGNED, column)).fg(theme.muted),
         };
         line.add(&key.width(u16::try_from(column + 2).unwrap_or(u16::MAX)).shrink(0.0).wrap(WrapMode::None));
         let room = room.saturating_sub(column + 2);
@@ -728,31 +731,31 @@ impl Search {
         let does_room = if place.is_empty() { room } else { room.saturating_sub(2 + columns(app, &place)) };
         line.add(&Text::new(app, cut_end(app, &listed.does, does_room)).grow(1.0).wrap(WrapMode::None));
         if !place.is_empty() {
-            line.add(&Text::new(app, format!("  {place}")).fg(self.theme.muted).shrink(0.0).wrap(WrapMode::None));
+            line.add(&Text::new(app, format!("  {place}")).fg(theme.muted).shrink(0.0).wrap(WrapMode::None));
         }
         line
     }
+}
 
-    /// `text`, from outside and on one line, muted, with what `marks` mark in it as T3 Code marks a match: in the
-    /// text's own color, bold. Its control characters show nothing, as a terminal leaves them, which keeps the marks
-    /// where they were made.
-    fn marked(&self, text: &str, marks: &[Marked]) -> Vec<Span<'static>> {
-        let characters: Vec<char> = text.chars().collect();
-        let piece = |from: usize, to: usize| -> String {
-            characters[from..to].iter().filter(|character| !character.is_control()).collect()
-        };
-        let mut spans = Vec::new();
-        let mut from = 0;
-        for mark in marks {
-            let (start, end) = (mark.start as usize, (mark.end as usize).min(characters.len()));
-            if start < from || start >= end {
-                continue;
-            }
-            spans.push(Span::raw(piece(from, start)).fg(self.theme.muted));
-            spans.push(Span::raw(piece(start, end)).fg(self.theme.foreground).bold());
-            from = end;
+/// `text`, from outside and on one line, muted, with what `marks` mark in it as T3 Code marks a match: in the
+/// text's own color, bold. Its control characters show nothing, as a terminal leaves them, which keeps the marks
+/// where they were made.
+fn marked(text: &str, marks: &[Marked], theme: &Theme) -> Vec<Span<'static>> {
+    let characters: Vec<char> = text.chars().collect();
+    let piece = |from: usize, to: usize| -> String {
+        characters[from..to].iter().filter(|character| !character.is_control()).collect()
+    };
+    let mut spans = Vec::new();
+    let mut from = 0;
+    for mark in marks {
+        let (start, end) = (mark.start as usize, (mark.end as usize).min(characters.len()));
+        if start < from || start >= end {
+            continue;
         }
-        spans.push(Span::raw(piece(from, characters.len())).fg(self.theme.muted));
-        spans
+        spans.push(Span::raw(piece(from, start)).fg(theme.muted));
+        spans.push(Span::raw(piece(start, end)).fg(theme.foreground).bold());
+        from = end;
     }
+    spans.push(Span::raw(piece(from, characters.len())).fg(theme.muted));
+    spans
 }

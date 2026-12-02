@@ -40,10 +40,15 @@ const CLEAR: u16 = 1;
 /// terminal too short to give it them a quarter of the way down, the panel rises toward the top.
 const LEAST: u16 = 20;
 
-/// What a dialog and a popup show in, and find: a fill a step off the page, with a row clear above and below what it
-/// holds.
+/// What a dialog and a popup show in, and find: a fill a step off the page, which whoever shows it gives with
+/// [`fill`], with a row clear above and below what it holds.
 pub fn panel(app: &App) -> View {
-    View::new(app).column().bg(app.theme().surface).padding_y(1)
+    View::new(app).column().padding_y(1)
+}
+
+/// Fills `panel` a step off the page, in the theme in force.
+pub fn fill(app: &App, panel: &View) {
+    panel.bg(app.theme().surface);
 }
 
 /// A popup's [`panel`], hidden, which floats over the page, above what it covers, where whoever holds it places it
@@ -91,8 +96,10 @@ impl Layer {
         self.panel.add(dialog);
     }
 
-    /// Fits the panel to a terminal `width` columns by `height` rows, and gives the room to the dialogs.
-    pub fn fit(&self, width: u16, height: u16) {
+    /// Fits the panel to a terminal `width` columns by `height` rows, and gives the room to the dialogs; and fills it,
+    /// as it is fitted each time the screen is drawn again.
+    pub fn fit(&self, app: &App, width: u16, height: u16) {
+        fill(app, &self.panel);
         let panel = self.width.min(width.saturating_sub(2 * MARGIN));
         let top = (height / 4).min(height.saturating_sub(LEAST + SPACING + CLEAR)).max(CLEAR);
         self.panel.width(panel);
@@ -101,19 +108,29 @@ impl Layer {
     }
 }
 
-/// What a dialog shows: a header of `title`, bold, with `aside` at its end, quiet, and a gap under it; what it holds,
-/// `body`; and with a gap over them, its `keys`. It shows once it is made visible, and only in a [`Layer`].
+/// What a dialog shows: a header of `title`, bold, with `aside` at its end, and a gap under it; what it holds,
+/// `body`; and with a gap over them, its `keys`, each colored as [`dress`] colors them. It shows once it is made
+/// visible, and only in a [`Layer`].
 pub fn content(app: &App, title: &Text, aside: Option<&Text>, body: &View, keys: &Text) -> View {
-    let theme = app.theme();
     let header = View::new(app)
         .row()
         .justify(Justify::SpaceBetween)
         .padding_x(1)
         .margin_edge(Edge::Bottom, 1)
-        .child(&title.fg(theme.foreground).bold());
+        .child(&title.bold());
     if let Some(aside) = aside {
-        header.add(&aside.fg(theme.muted));
+        header.add(aside);
     }
     let keys = keys.margin_edge(Edge::Top, 1);
     View::new(app).column().child(&header).child(body).child(&keys).visible(false)
+}
+
+/// Colors a dialog's header and keys, as its [`content`] lays them out, in the theme in force: the title as text, and
+/// the aside and the keys quiet.
+pub fn dress(app: &App, title: &Text, aside: Option<&Text>, keys: &Text) {
+    let theme = app.theme();
+    title.fg(theme.foreground);
+    for quiet in aside.into_iter().chain([keys]) {
+        quiet.fg(theme.muted);
+    }
 }

@@ -34,6 +34,7 @@ use crate::keys::{Command, Hint, Keys, Place, Pressed, entry_of};
 use crate::keys_line::{self, KeysLine};
 use crate::limits::duration;
 use crate::machine::{At, Machine, Machines, ProjectAt, ThreadAt};
+use crate::theme::Themed;
 use crate::window::Window;
 use lithium_protocol::{
     ClientMessage, Head, Listed, Organize, Project, ProjectId, ProjectRepository, PullRequestBadge,
@@ -203,7 +204,6 @@ pub struct List {
     down: HashMap<Machine, &'static str>,
     /// The keys that run the list's commands, as the table binds them, and the keybindings file over it.
     bindings: Rc<RefCell<Keys>>,
-    theme: Theme,
 }
 
 /// A deletion sent to the daemon that has yet to be answered.
@@ -487,9 +487,9 @@ impl<'a> OnMachine<'a> {
         projects_in_order(own).into_iter().cloned().collect()
     }
 
-    /// The word for `thread`'s state, as its row shows it, and its color.
-    pub fn row_word(&self, thread: &ThreadSummary) -> (&'static str, Color) {
-        self.list.row_word(self.machine, thread)
+    /// The word for `thread`'s state, as its row shows it, and its color in `theme`.
+    pub fn row_word(&self, thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
+        self.list.row_word(self.machine, thread, theme)
     }
 
     /// The summary of each thread that shows in a row of its own and is not archived, as the daemon last told it, in
@@ -576,7 +576,6 @@ impl List {
         clicks: &Clicks,
         now: impl Fn() -> u64 + 'static,
     ) -> Self {
-        let theme = app.theme();
         // Each line of the list is one row, cut to fit rather than wrapped, so that it takes the one row counted for
         // it, and the row chosen is always one drawn.
         // The bar keeps its row while it says nothing, as it does wherever the list shows neither the archived threads
@@ -585,8 +584,8 @@ impl List {
         let status = Text::new(app, "").wrap(WrapMode::None);
         let bar = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&status);
         let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
-        let notice = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
-        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
         let keys_margin = View::new(app).shrink(0.0).child(&keys);
         let named = KeysLine::new(&bindings, clicks);
         named.clicked_in(&keys);
@@ -596,12 +595,12 @@ impl List {
         let choices = View::new(app).column().shrink(0.0).visible(false);
         let input = Input::new(app).grow(1.0);
         let typing = View::new(app).row().padding_x(1).child(&input).visible(false);
-        let refusal = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
+        let refusal = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         // The folders under what is typed are set a row off from it.
         let folders = View::new(app).column().shrink(0.0).margin_edge(Edge::Top, 1).visible(false);
         let body = View::new(app).column().child(&says).child(&choices).child(&typing).child(&refusal).child(&folders);
         let (heading, aside) = (Text::new(app, "").wrap(WrapMode::None), Text::new(app, "").wrap(WrapMode::None));
-        let answers = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let answers = Text::new(app, "").wrap(WrapMode::None);
         named.clicked_in(&answers);
         let dialog = dialog::content(app, &heading, Some(&aside), &body, &answers);
         let popup = Layer::new(app, clicks, dialog::QUESTION);
@@ -658,7 +657,6 @@ impl List {
             named,
             foot_rows: 1,
             bindings,
-            theme,
         };
         list.set_column(false);
         list
@@ -669,9 +667,9 @@ impl List {
     /// and below, and a heading with a row under it in place of the bar.
     pub fn set_column(&mut self, column: bool) {
         self.column = column;
-        let (theme, margin, left) = (&self.theme, u16::from(column), self.margin());
-        self.view.bg(if column { theme.surface } else { theme.background }).padding_y(margin);
-        self.bar.bg(if column { theme.surface } else { theme.background }).padding_edge(Edge::Bottom, margin);
+        let (margin, left) = (u16::from(column), self.margin());
+        self.view.padding_y(margin);
+        self.bar.padding_edge(Edge::Bottom, margin);
         self.bar.padding_edge(Edge::Left, left);
         self.notice.padding_edge(Edge::Left, left);
         // Each line of the keys begins with a column of its own.
@@ -970,8 +968,8 @@ impl List {
     /// The word for `thread`'s state, as its row shows it, and as the search shows it, and its color: deleting while
     /// its deletion awaits the daemon; asking while it or a thread under it asks; done once it has finished unseen; and
     /// failed only until its failure is seen, and then waiting while its tasks hold it, as T3 Code's rows show them.
-    fn row_word(&self, machine: Machine, thread: &ThreadSummary) -> (&'static str, Color) {
-        self.row_stands(&self.family(), machine, thread).word(&self.theme)
+    fn row_word(&self, machine: Machine, thread: &ThreadSummary, theme: &Theme) -> (&'static str, Color) {
+        self.row_stands(&self.family(), machine, thread).word(theme)
     }
 
     /// Where `thread` stands, as [`Self::row_word`] says it, with `family` as the list holds it.
@@ -1810,7 +1808,8 @@ impl List {
     /// What the confirmation of deleting `thread` says: the thread, by its title, what is and is not removed, and the
     /// worktree it `offer`s to remove besides, with what removing that would lose.
     fn deletion(&self, app: &App, thread: ThreadAt, offer: &Offer) -> Option<Asked> {
-        let (inside, muted) = (self.asked_inside(), self.theme.muted);
+        let theme = app.theme();
+        let (inside, muted) = (self.asked_inside(), theme.muted);
         let question = question(app, "Delete “", &self.threads.get(&thread)?.title, "”?", inside)
             .unwrap_or_else(|| wrapped(app, "Delete this new thread?", inside));
         let mut says = colored(app, DELETES, inside, muted);
@@ -1833,7 +1832,7 @@ impl List {
             says.extend(colored(app, &offer, inside, muted));
             // What would be lost is what the eye must not miss.
             if let Some(losing) = losing(*uncommitted) {
-                says.extend(colored(app, &losing, inside, self.theme.warning));
+                says.extend(colored(app, &losing, inside, theme.warning));
             }
         }
         Some(Asked { question, says })
@@ -1842,7 +1841,8 @@ impl List {
     /// What the confirmation of removing the project `id` says, as T3 Code's does: the project, by its title, how
     /// many of its threads it deletes, its folder, and what is and is not removed.
     fn removal(&self, app: &App, id: ProjectAt) -> Option<Asked> {
-        let (inside, muted) = (self.asked_inside(), self.theme.muted);
+        let theme = app.theme();
+        let (inside, muted) = (self.asked_inside(), theme.muted);
         let project = self.projects.get(&id)?;
         // Every thread of it, settled and archived among them, as each goes with it.
         let family = self.family();
@@ -1892,6 +1892,15 @@ impl List {
 
     /// Draws the list as [`List::draw`] says, by what it holds now.
     fn draw_now(&mut self, app: &App, here: &Here) {
+        let theme = app.theme();
+        let fill = if self.column { theme.surface } else { theme.background };
+        self.view.bg(fill);
+        self.bar.bg(fill);
+        self.status.fg(theme.foreground);
+        self.keys.fg(theme.muted);
+        self.says.fg(theme.foreground);
+        self.input.in_theme(&theme);
+        dialog::dress(app, &self.heading, Some(&self.aside), &self.answers);
         let order = self.order();
         if self.cursor.is_none_or(|cursor| !order.contains(&cursor)) {
             self.cursor = first(&self.rows());
@@ -1899,7 +1908,6 @@ impl List {
         self.end_unaskable(app);
         let keys = self.draw_foot(app, here);
         self.draw_question(app);
-        let theme = &self.theme;
         let (inside, across, narrow) = (self.inside(), self.across(), self.narrow());
         // The heading says by its color, in the column, that the keyboard is here.
         let heading = if self.column && self.keyboard { theme.accent } else { theme.foreground };
@@ -2021,7 +2029,7 @@ impl List {
                 }
                 Row::Thread { machine, thread, among, project } => {
                     let stands = self.row_stands(&family, *machine, thread);
-                    let (word, color) = stands.word(theme);
+                    let (word, color) = stands.word(&theme);
                     let (state, state_columns) = match narrow {
                         true => (stands.mark(), MARK_COLUMNS),
                         false => (word, STATE_COLUMNS),
@@ -2073,7 +2081,7 @@ impl List {
                         None => String::new(),
                     };
                     let shows_kept = !kept.is_empty() && shows(&kept);
-                    let pulls = thread.pull_request.map(|badge| pull_requests_word(badge, theme));
+                    let pulls = thread.pull_request.map(|badge| pull_requests_word(badge, &theme));
                     let pulls = pulls.filter(|(word, _)| shows(word));
                     let branch = branch_shown(app, thread.head.as_ref(), thread.worktree);
                     // A narrow list's row says how its thread stands, and leaves where it runs to the page's bar.
@@ -2198,6 +2206,7 @@ impl List {
     /// chosen among, or what is typed, why what was typed was not taken, and the folders under a folder typed, as the
     /// chooser draws its choices, from the line that keeps the row highlighted in view; and the keys that answer.
     fn draw_asking(&mut self, app: &App) {
+        let theme = app.theme();
         let (width, height) = (usize::from(self.popup.room().width()), usize::from(self.popup.room().height()));
         let inside = self.asked_inside();
         let (heading, aside, keys) = match &self.asking {
@@ -2236,7 +2245,7 @@ impl List {
             });
             let lines: Vec<Drawn> = named.collect();
             self.asked.to_first();
-            draw_choices(app, &self.choices, &lines, &self.asked, lines.len().min(left), inside, &self.theme);
+            draw_choices(app, &self.choices, &lines, &self.asked, lines.len().min(left), inside, &theme);
         }
         let types = self.types();
         self.typing.visible(types);
@@ -2245,7 +2254,7 @@ impl List {
         let refusal = said.map_or_else(Vec::new, |said| wrapped_within(app, &said.text, inside, left));
         left -= refusal.len();
         let refusing = said.is_none_or(|said| said.refusing);
-        self.refusal.fg(if refusing { self.theme.error } else { self.theme.muted }).visible(!refusal.is_empty());
+        self.refusal.fg(if refusing { theme.error } else { theme.muted }).visible(!refusal.is_empty());
         self.refusal.set_text(refusal.join("\n"));
         let Some(Asking::Folder(browser)) = &self.asking else {
             self.folders.visible(false);
@@ -2253,7 +2262,7 @@ impl List {
         };
         let lines = browser.lines(app, &self.input.value());
         let rows = lines.len().min(left.saturating_sub(1));
-        draw_choices(app, &self.folders, &lines, &self.asked, rows, inside, &self.theme);
+        draw_choices(app, &self.folders, &lines, &self.asked, rows, inside, &theme);
         self.folders.visible(rows > 0);
     }
 
@@ -2298,6 +2307,7 @@ impl List {
     /// work in it, on as many rows as they take. While the list asks, its dialog names the keys that answer, and the
     /// rows stay, empty, so that nothing under the dialog moves.
     fn draw_foot(&mut self, app: &App, here: &Here) -> usize {
+        let theme = app.theme();
         self.foot.padding_edge(Edge::Top, u16::from(self.column && self.keyboard));
         let said = self.said.as_ref().filter(|_| self.keyboard && !self.asks_the_user());
         let (said, refusing) = said.map_or(("", true), |said| (said.text.as_str(), said.refusing));
@@ -2313,7 +2323,7 @@ impl List {
         };
         let notice = self.notice_rows(app);
         let said = wrapped_within(app, said, self.inside(), notice);
-        self.notice.fg(if refusing { self.theme.error } else { self.theme.muted }).visible(!said.is_empty());
+        self.notice.fg(if refusing { theme.error } else { theme.muted }).visible(!said.is_empty());
         self.notice.set_text(said.join("\n"));
         let rows = self.keys_least().min(self.rows_left().saturating_sub(notice));
         self.keys.visible(rows > 0).set_text(named);

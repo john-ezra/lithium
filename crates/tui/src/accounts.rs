@@ -114,19 +114,17 @@ pub struct Accounts {
     asking: Option<(Asking, String)>,
     /// The time by the machine's clock, in seconds since the Unix epoch, for how long ago limits were heard.
     now: Box<dyn Fn() -> u64>,
-    theme: Theme,
     /// Where it draws.
     room: Room,
 }
 
 impl Accounts {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks, now: Box<dyn Fn() -> u64>) -> Self {
-        let theme = app.theme();
         let title = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
-        let notice = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
+        let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let prompt = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
-        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
         let body = View::new(app).column().child(&rows).child(&notice).child(&prompt);
         let view = dialog::content(app, &title, None, &body, &keys);
         named.clicked_in(&keys);
@@ -146,7 +144,6 @@ impl Accounts {
             window,
             asking,
             now,
-            theme,
             room: room.clone(),
         }
     }
@@ -363,6 +360,10 @@ impl Accounts {
     }
 
     pub fn draw(&mut self, app: &App) {
+        let theme = app.theme();
+        dialog::dress(app, &self.title, None, &self.keys);
+        self.notice.fg(theme.error);
+        self.prompt.fg(theme.foreground);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         self.title
@@ -375,7 +376,6 @@ impl Accounts {
         };
         self.keys.set_text(named);
         self.rows.clear();
-        let theme = self.theme;
         let mut lines: Vec<(Option<Row>, View)> = Vec::new();
         let mut provider = None;
         for (at, account) in self.accounts.iter().enumerate() {
@@ -421,8 +421,9 @@ impl Accounts {
 
     /// The row of `account`, with its limits on the right as far as they fit.
     fn account_line(&self, app: &App, account: &Account, row: Row, inside: usize) -> View {
+        let theme = app.theme();
         let view = self.line(app, row);
-        let said = limits::said(&account.limits, (self.now)(), &self.theme);
+        let said = limits::said(&account.limits, (self.now)(), &theme);
         let name = one_line(app, &account.name);
         let room = inside.saturating_sub(4);
         let fits =
@@ -436,20 +437,22 @@ impl Accounts {
 
     /// The row of a detail of an account, `label` and what it says.
     fn detail(&self, app: &App, row: Row, label: &str, said: &str) -> View {
+        let theme = app.theme();
         let view = self.line(app, row);
         let label = format!("    {label}  ");
         let room = usize::from(self.room.width()).saturating_sub(6 + columns(app, &label));
-        view.add(&Text::new(app, label).fg(self.theme.muted).wrap(WrapMode::None));
+        view.add(&Text::new(app, label).fg(theme.muted).wrap(WrapMode::None));
         view.add(&Text::new(app, cut_end(app, said, room)).wrap(WrapMode::None));
         view
     }
 
     /// A line of the view for `row`, marked where the cursor is.
     fn line(&self, app: &App, row: Row) -> View {
+        let theme = app.theme();
         let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         let chosen = row == self.cursor;
         if chosen {
-            view.bg(self.theme.highlight_bg);
+            view.bg(theme.highlight_bg);
         }
         view.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
         view

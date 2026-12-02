@@ -45,6 +45,7 @@ pub enum Chosen {
 
 pub struct Rewind {
     pub view: View,
+    title: Text,
     said: Text,
     rows: View,
     keys: Text,
@@ -63,18 +64,16 @@ pub struct Rewind {
     /// of another message, or at another size.
     armed: Rc<Cell<bool>>,
     showing: Option<(ItemId, (u16, u16))>,
-    theme: Theme,
     /// Where it draws.
     room: Room,
 }
 
 impl Rewind {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let theme = app.theme();
         let title = Text::new(app, TITLE).wrap(WrapMode::None);
-        let said = Text::new(app, "").fg(theme.muted).padding_x(1).wrap(WrapMode::None);
+        let said = Text::new(app, "").padding_x(1).wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden).padding_edge(Edge::Top, 1);
-        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
         let view = dialog::content(app, &title, None, &View::new(app).column().child(&said).child(&rows), &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
@@ -82,6 +81,7 @@ impl Rewind {
         let messages = Vec::new();
         Self {
             view,
+            title,
             said,
             rows,
             keys,
@@ -93,7 +93,6 @@ impl Rewind {
             worktree: false,
             armed,
             showing: None,
-            theme,
             room: room.clone(),
         }
     }
@@ -161,6 +160,9 @@ impl Rewind {
     /// [`ARM_AFTER`]: while the terminal is too short to draw it, or the wheel has moved it out of view, they do not
     /// act at all.
     pub fn draw(&mut self, app: &App) {
+        let theme = app.theme();
+        dialog::dress(app, &self.title, None, &self.keys);
+        self.said.fg(theme.muted);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let said = wrapped(app, SAID, inside);
@@ -185,7 +187,7 @@ impl Rewind {
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
             self.window.row(&view, at);
             if chosen {
-                view.bg(self.theme.highlight_bg);
+                view.bg(theme.highlight_bg);
             }
             let line = format!("{}{}", if chosen { "› " } else { "  " }, one_line(app, text));
             view.add(&Text::new(app, cut_end(app, &line, inside)).wrap(WrapMode::None));
