@@ -10,7 +10,7 @@
 //! a client is sent: a client is told only the variables' names, and whether a key is set; and what a program says of
 //! why it failed is kept and told with each of them hidden, as [`Setup::hidden`] says.
 
-use crate::agent::{Commander, Constructor, Lister};
+use crate::agent::{Asker, Commander, Constructor, Lister};
 use crate::daemon::Agents;
 use crate::store::replace;
 use crate::writer::Write;
@@ -58,6 +58,8 @@ pub struct Provided {
     pub constructor: Constructor,
     pub lister: Lister,
     pub commander: Commander,
+    /// How its provider is asked for the user's usage limits outside any turn, if it can be.
+    pub asker: Option<Asker>,
     /// The folders in which its provider says the commands it offers have changed, if it says.
     pub changed: Option<broadcast::Receiver<PathBuf>>,
     /// Whether its provider learns the models it offers as it goes, so that they are listed anew each time.

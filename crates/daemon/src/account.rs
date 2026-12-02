@@ -1,9 +1,10 @@
 //! The user's account with an agent's provider, as far as the daemon hears of it: its usage limits, which the
-//! provider's own program tells of during the turns the user starts, or, where the agent asks it, as one ends. They
-//! are the account's and not a thread's, so the daemon holds one copy for each agent, which every thread of that agent
-//! shows. It holds them in memory alone, and asks for none at any other time: after the daemon restarts they are not
-//! yet known until a turn hears of them again. It knows how the account's program is started, so that none of the
-//! account's values reaches a thread through what that program says of why it failed.
+//! provider's own program tells of during the turns the user starts, or, where the agent asks it, as one ends, and
+//! which the daemon asks of it outside any turn, as [`limits`](crate::limits) says. They are the account's and not a
+//! thread's, so the daemon holds one copy for each agent, which every thread of that agent shows. It holds them in
+//! memory alone: after the daemon restarts they are not yet known until it hears of them again. It knows how the
+//! account's program is started, so that none of the account's values reaches a thread through what that program says
+//! of why it failed.
 
 use crate::accounts::Launching;
 use crate::thread::{ListChange, Listing, Record};
@@ -24,6 +25,19 @@ struct Held {
     threads: Vec<(u64, Arc<Record>)>,
     next: u64,
     launching: Launching,
+}
+
+impl Held {
+    /// Tells every thread that shows the limits, and the list of accounts, what they are now.
+    fn tell(&self) {
+        for (_, record) in &self.threads {
+            record.show_limits(&self.limits);
+        }
+        if let Some(list) = &self.list {
+            // Fails only where no one follows the list.
+            let _ = list.send(ListChange::Accounts);
+        }
+    }
 }
 
 /// A thread's place among those that show an account's limits, which it keeps until this is dropped.
@@ -103,7 +117,7 @@ impl Account {
         let mut held = self.lock();
         let mut known = match std::mem::replace(&mut held.limits, Limits::NotYetKnown) {
             Limits::Heard { windows } => windows,
-            Limits::NoSource | Limits::NotYetKnown => Vec::new(),
+            Limits::NoSource | Limits::NotYetKnown | Limits::Unavailable => Vec::new(),
         };
         for limit in report {
             match known.iter_mut().find(|known| known.limit.window() == limit.window()) {
@@ -112,12 +126,26 @@ impl Account {
             }
         }
         held.limits = Limits::Heard { windows: known };
-        for (_, record) in &held.threads {
-            record.show_limits(&held.limits);
+        held.tell();
+    }
+
+    /// Forgets what was heard of the limits, as of an account whose program now starts otherwise, and so may be
+    /// signed in to another account of the provider's: they are not yet known until it is asked again.
+    pub(crate) fn forget(&self) {
+        let mut held = self.lock();
+        if matches!(held.limits, Limits::Heard { .. } | Limits::Unavailable) {
+            held.limits = Limits::NotYetKnown;
+            held.tell();
         }
-        if let Some(list) = &held.list {
-            // Fails only where no one follows the list.
-            let _ = list.send(ListChange::Accounts);
+    }
+
+    /// Takes it that the provider's program, asked, said none of the limits. What was heard of them before is kept,
+    /// as a report that may since have changed, whose age says so.
+    pub(crate) fn none_said(&self) {
+        let mut held = self.lock();
+        if held.limits == Limits::NotYetKnown {
+            held.limits = Limits::Unavailable;
+            held.tell();
         }
     }
 

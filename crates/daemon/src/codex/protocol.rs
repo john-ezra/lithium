@@ -20,7 +20,7 @@ use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
 /// The Codex whose schema `schema/schema.json` holds, as `codex --version` names it.
-pub const SCHEMA_OF: &str = "codex-cli 0.172.0";
+pub const SCHEMA_OF: &str = "codex-cli 0.173.0";
 
 /// The id of a request, which Codex gives as a number or as text, and an answer gives back as it came.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -181,6 +181,8 @@ pub enum ClientRequest {
     Initialize(InitializeParams),
     #[serde(rename = "account/read")]
     AccountRead(AccountReadParams),
+    #[serde(rename = "account/rateLimits/read")]
+    RateLimitsRead(RateLimitsReadParams),
     #[serde(rename = "model/list")]
     ModelList(ModelListParams),
     #[serde(rename = "thread/start")]
@@ -250,6 +252,15 @@ pub struct InitializeCapabilities {
 pub struct ClientInfo {
     pub name: String,
     pub version: String,
+}
+
+/// Definition `v2/GetAccountRateLimitsParams`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitsReadParams {
+    /// Whether Codex leaves out what it would look up apart of the credits that reset a limit, which Lithium does not
+    /// read, as Codex's schema asks of a client that reads the limits in the background.
+    pub exclude_reset_credit_details: bool,
 }
 
 /// Definition `v2/GetAccountParams`.
@@ -1483,6 +1494,26 @@ pub struct RateLimitsNotification {
     pub rate_limits: RateLimitSnapshot,
 }
 
+/// Definition `v2/GetAccountRateLimitsResponse`, as far as the snapshots of the limits: the one Codex keeps for older
+/// clients, and those of every limit by its id, among which Codex's own is the one Lithium shows.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitsResponse {
+    #[serde(default, deserialize_with = "lenient")]
+    pub rate_limits: Option<RateLimitSnapshot>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub rate_limits_by_limit_id: Option<BTreeMap<String, RateLimitSnapshot>>,
+}
+
+impl RateLimitsResponse {
+    /// The snapshot of Codex's own limit, as T3 Code picks it: the one of that id, where Codex gives them by id, and
+    /// else the one it keeps for older clients.
+    pub fn codex(self) -> Option<RateLimitSnapshot> {
+        self.rate_limits_by_limit_id.and_then(|mut by_id| by_id.remove("codex")).or(self.rate_limits)
+    }
+}
+
 /// Definition `v2/RateLimitSnapshot`, as far as its windows and whether they are of Codex's own limit. What it says
 /// of the plan, its credits, and its spending is the account's, and is not read; nor is what it calls the limit,
 /// which may name the account's workspace or plan. Each window is read by itself, so one Lithium cannot read costs
@@ -1752,6 +1783,7 @@ mod tests {
                 capabilities: InitializeCapabilities { experimental_api: true },
             }),
             ClientRequest::AccountRead(AccountReadParams { refresh_token: false }),
+            ClientRequest::RateLimitsRead(RateLimitsReadParams { exclude_reset_credit_details: true }),
             ClientRequest::ModelList(ModelListParams { cursor: None }),
             ClientRequest::ModelList(ModelListParams { cursor: Some("page".to_owned()) }),
             ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: Some(config()) }),
@@ -1970,7 +2002,7 @@ mod tests {
     /// Every message Lithium reads, with every member it reads, of every kind and status it tells apart.
     fn read() -> Vec<(&'static str, Value, Reader)> {
         let turn = || "turn".to_owned();
-        let user_agent = "lithium/0.172.0 (Linux)".to_owned();
+        let user_agent = "lithium/0.173.0 (Linux)".to_owned();
         let mut read: Vec<(&str, Value, Reader)> = vec![
             ("InitializeResponse", value(InitializeResponse { user_agent }), typed::<InitializeResponse>),
             (
@@ -2041,6 +2073,18 @@ mod tests {
             let answer = AccountResponse { account: Some(account), requires_openai_auth: true };
             read.push(("v2/GetAccountResponse", value(answer), typed::<AccountResponse>));
         }
+        let snapshot = || RateLimitSnapshot {
+            limit_id: Some(LimitId::Codex),
+            primary: Some(RateLimitWindow {
+                used_percent: Some(2),
+                window_duration_mins: Some(300),
+                resets_at: Some(1_795_915_348),
+            }),
+            secondary: None,
+        };
+        let by_id = BTreeMap::from([("codex".to_owned(), snapshot())]);
+        let limits = RateLimitsResponse { rate_limits: Some(snapshot()), rate_limits_by_limit_id: Some(by_id) };
+        read.push(("v2/GetAccountRateLimitsResponse", value(limits), typed::<RateLimitsResponse>));
         let granular = json!({"mcp_elicitations": true, "rules": false, "sandbox_approval": true});
         let policies = [
             Approval::Named(ApprovalName::Untrusted),

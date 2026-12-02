@@ -208,7 +208,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 69;
+pub const PROTOCOL_VERSION: u32 = 70;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2056,9 +2056,11 @@ pub struct Context {
 pub enum Limits {
     /// The agent's provider offers no way to hear of them.
     NoSource,
-    /// The provider has said nothing of them since the daemon started: a provider says them only in the turns the
-    /// user starts, or as it is asked after one.
+    /// The provider has said nothing of them since the daemon started, and has yet to be asked.
     NotYetKnown,
+    /// The provider's program, asked, said none: it is not installed or not signed in, it signs in with an API key,
+    /// which no plan's limits apply to, or it did not answer.
+    Unavailable,
     /// Each window of them the provider has spoken of, in the order first heard, each as last heard. A window the
     /// provider has not spoken of is not among them.
     Heard { windows: Vec<Heard> },

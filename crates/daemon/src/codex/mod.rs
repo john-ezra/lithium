@@ -15,8 +15,8 @@ mod translate;
 
 use crate::accounts::{Launching, Setup};
 use crate::agent::{
-    Agent, Commander, EndedFuture, FromUser, Lister, NotRewound, OpenItem, RewindFuture, Start, Turn, TurnFailed,
-    TurnFuture, WakeFuture,
+    Agent, Asker, Commander, EndedFuture, FromUser, Lister, NotRewound, OpenItem, RewindFuture, Start, Turn,
+    TurnFailed, TurnFuture, WakeFuture,
 };
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
@@ -27,16 +27,16 @@ use crate::tools::{self, Bridge, Issued};
 use ask::{Allowed, Asked, Question};
 use commands::GoalCommand;
 use lithium_protocol::DecodeError;
-use lithium_protocol::{Answer, ItemId, ItemKind, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
+use lithium_protocol::{Answer, ItemId, ItemKind, Limit, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
 use options::{EFFORT, SERVICE_TIER, model_options};
 use protocol::{
     About, AccountReadParams, AccountResponse, AdditionalContextEntry, AdditionalContextKind, ApprovalsReviewer,
     AskForApproval, Asking, ClientInfo, ClientRequest, CollaborationMode, CollaborationSettings, Granular,
     INVALID_PARAMS, Incoming, InitializeCapabilities, InitializeParams, InitializeResponse, METHOD_NOT_FOUND, ModeKind,
-    ModelListParams, ModelListResponse, Notification, PROTOCOL_ERRORS, Place, RequestId, RpcError, SCHEMA_OF,
-    SandboxPolicy, SkillsListParams, SkillsListResponse, Telling, ThreadResponse, ThreadResumeParams,
-    ThreadRevertParams, ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, TurnSteerParams,
-    Unread, UserInput,
+    ModelListParams, ModelListResponse, Notification, PROTOCOL_ERRORS, Place, RateLimitsReadParams, RateLimitsResponse,
+    RequestId, RpcError, SCHEMA_OF, SandboxPolicy, SkillsListParams, SkillsListResponse, Telling, ThreadResponse,
+    ThreadResumeParams, ThreadRevertParams, ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse,
+    TurnSteerParams, Unread, UserInput,
 };
 use protocol::{GoalClearResponse, GoalResponse, GoalStatus, ThreadGoalSetParams, ThreadParams};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -196,6 +196,29 @@ impl Codex {
             let codex = codex.clone();
             Box::pin(async move { codex.models().await })
         })
+    }
+
+    /// How Codex is asked for the user's usage limits outside any turn, as T3 Code asks: an app-server started only
+    /// to ask, for no thread, is asked who is signed in, and, for a ChatGPT account, the only kind a plan's limits
+    /// apply to, what the limits stand at.
+    pub fn asker(&self) -> Asker {
+        let codex = self.clone();
+        Arc::new(move || {
+            let codex = codex.clone();
+            Box::pin(async move { codex.limits().await })
+        })
+    }
+
+    async fn limits(&self) -> Option<Vec<Limit>> {
+        let mut adapter = self.asking().await.ok()?;
+        let who = ClientRequest::AccountRead(AccountReadParams { refresh_token: false });
+        let signed_in = call::<AccountResponse>(&mut adapter, 1, who, STARTING).await.ok()?;
+        if !matches!(signed_in.account, Some(protocol::Account::Chatgpt { .. })) {
+            return None;
+        }
+        let read = ClientRequest::RateLimitsRead(RateLimitsReadParams { exclude_reset_credit_details: true });
+        let limits = call::<RateLimitsResponse>(&mut adapter, 2, read, STARTING).await.ok()?;
+        Some(translate::limits(limits.codex()?)).filter(|windows| !windows.is_empty())
     }
 
     /// An app-server started only to ask, in the daemon's own folder, for no thread, which has begun a session, so
