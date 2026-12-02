@@ -501,12 +501,12 @@ struct Kept {
 }
 
 /// How far the Claude Code an adapter drives has come in starting, as T3 Code follows the start of Claude's: from
-/// when the adapter is started until the SDK says Claude Code has started, and from Claude Code's first request to
-/// Claude until anything comes of it. Only a new process's first request is part of its start.
+/// when the adapter is started until the SDK says Claude Code has started, whatever Claude Code writes meanwhile, as of
+/// its hooks, and from Claude Code's first request to Claude until anything comes of it. Only a new process's first
+/// request is part of its start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Starting {
-    /// The adapter has written nothing since it was started then: it writes first that the SDK says Claude Code has
-    /// started.
+    /// The adapter, started then, has yet to say that the SDK says Claude Code has started.
     Launching { since: Instant },
     /// Claude Code has started, and has yet to send its first request.
     Started,
@@ -517,14 +517,13 @@ enum Starting {
 }
 
 impl Starting {
-    /// How far Claude Code has come once its adapter has written `line`. Whatever the adapter writes says that Claude
-    /// Code has started, which the adapter says first, but for a failure of its own, after which it ends.
+    /// How far Claude Code has come once its adapter has written `line`.
     fn after(self, line: &str) -> Self {
-        match (self, translate::requests(line)) {
-            (Self::Launching { .. } | Self::Started, true) => Self::Connecting,
-            (Self::Launching { .. }, false) => Self::Started,
-            (Self::Connecting, false) => Self::Over,
-            (starting, _) => starting,
+        match self {
+            Self::Launching { .. } if translate::initialized(line) => Self::Started,
+            Self::Started if translate::requests(line) => Self::Connecting,
+            Self::Connecting if !translate::requests(line) => Self::Over,
+            starting => starting,
         }
     }
 

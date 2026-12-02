@@ -2695,7 +2695,8 @@ fn a_message_handed_to_claude_as_the_daemon_stopped_is_never_sent_again_and_its_
 /// adapter, which resumes the session too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claude_that_never_starts_fails_the_turn_in_the_same_session_and_the_next_message_starts_another() {
-    let (given, let_go) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0)));
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let (let_go, mut ended) = tokio::sync::mpsc::unbounded_channel();
     let launch = {
         let (given, let_go) = (given.clone(), let_go.clone());
         move || {
@@ -2708,19 +2709,24 @@ async fn a_claude_that_never_starts_fails_the_turn_in_the_same_session_and_the_n
                 let uuid = message["uuid"].as_str().unwrap().to_owned();
                 let text = message["message"]["content"].as_str().unwrap().to_owned();
                 given.lock().unwrap().push(without_ids(&[unguided(options), message]));
+                let initialized = [json!({"type": "initialized"}).to_string()];
                 match text.as_str() {
                     // It answers, having stopped reading, and exits between turns.
                     "First" => {
                         drop(lines);
+                        write(&mut output, &initialized, &uuid).await;
                         write(&mut output, &reply("One"), &uuid).await;
                     }
-                    // Its Claude Code never starts, and it is let go once its input closes.
+                    // Its Claude Code runs its start-up hook but never starts, and the adapter says once it
+                    // is let go, as its input closes.
                     "Second" => {
+                        let hook = json!({"type": "system", "subtype": "hook_started", "hook_event": "SessionStart"});
+                        write(&mut output, &[hook.to_string()], &uuid).await;
                         while sent(&mut lines).await.is_some() {}
-                        *let_go.lock().unwrap() += 1;
+                        let_go.send(()).unwrap();
                     }
                     _ => {
-                        write(&mut output, &[json!({"type": "initialized"}).to_string()], &uuid).await;
+                        write(&mut output, &initialized, &uuid).await;
                         write(&mut output, &reply("Four"), &uuid).await;
                         std::future::pending::<()>().await;
                     }
@@ -2755,7 +2761,10 @@ async fn a_claude_that_never_starts_fails_the_turn_in_the_same_session_and_the_n
     assert_eq!((first, last), (&vec![options(None), user("First")], &vec![options(Some("s")), user("Third")]));
     let resumed = vec![options(Some("s")), user("Second")];
     assert!(!tries.is_empty() && tries.iter().all(|tried| *tried == resumed), "a try lost the session: {tries:?}");
-    assert_eq!(*let_go.lock().unwrap(), tries.len(), "an adapter whose Claude Code never started was not let go");
+    for _ in tries {
+        let let_go = tokio::time::timeout(Duration::from_secs(10), ended.recv()).await;
+        assert!(let_go.is_ok_and(|ended| ended.is_some()), "an adapter whose Claude Code never started was not let go");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

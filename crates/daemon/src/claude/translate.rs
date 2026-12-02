@@ -373,6 +373,11 @@ pub enum Taking {
     Between(Between),
 }
 
+/// Whether `line` is the adapter's word that the SDK says Claude Code has started.
+pub fn initialized(line: &str) -> bool {
+    serde_json::from_str(line).is_ok_and(|Kind { kind, .. }| kind == "initialized")
+}
+
 /// Whether `line` says that Claude Code is sending a request to Claude, as T3 Code reads its status.
 pub fn requests(line: &str) -> bool {
     serde_json::from_str(line).is_ok_and(|Kind { kind, subtype, status, .. }| {
