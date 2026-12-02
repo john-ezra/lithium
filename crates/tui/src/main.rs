@@ -7,6 +7,7 @@ mod catch_up;
 mod changes;
 mod chooser;
 mod click;
+mod composer;
 mod conversation;
 mod details;
 mod dialog;

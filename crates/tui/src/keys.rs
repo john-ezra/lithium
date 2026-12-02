@@ -48,6 +48,11 @@ pub enum Command {
     Effort,
     /// Shows the permission modes and Plan, as T3 Code's `composer.mode` opens its Permissions control.
     Mode,
+    /// Shows where a thread yet to start is to run: the machines it can start on, and its workspace, as T3 Code's
+    /// `composer.host` opens its run context.
+    Host,
+    /// Moves a thread yet to start to the next machine it can start on, as T3 Code's `composer.cycleHost` does.
+    CycleHost,
     Image,
     Stop,
     Queue,
@@ -174,6 +179,8 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::Model, "modelPicker.toggle", &["alt+m"], Place::Page, "model", "Choose model", &["model", "provider", "options", "fast"]),
     entry(Command::Effort, "composer.effort", &[], Place::Page, "effort", "Choose reasoning effort", &["effort", "reasoning", "thinking", "model"]),
     entry(Command::Mode, "composer.mode", &["alt+a"], Place::Page, "permissions", "Choose permissions", &["permissions", "mode", "access", "approval", "plan"]),
+    entry(Command::Host, "composer.host", &["alt+h"], Place::Page, "machine", "Choose machine", &["machine", "host", "run on", "environment", "workspace"]),
+    entry(Command::CycleHost, "composer.cycleHost", &[], Place::Page, "next machine", "Switch to next machine", &["machine", "host", "run on", "environment", "cycle"]),
     entry(Command::Worktree, "composer.workspace", &["ctrl+g"], Place::Page, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]),
     entry(Command::Terminal, "terminal.toggle", &["ctrl+]"], Place::Page, "terminal", "Toggle terminal", &["terminal", "shell"]),
     unlisted(entry(Command::TerminalClose, "terminal.close", &["ctrl+alt+w"], Place::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),

@@ -208,7 +208,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 71;
+pub const PROTOCOL_VERSION: u32 = 72;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,6 +370,11 @@ pub enum ClientMessage {
     /// client's number for the request, which the answer, a [`DaemonMessage::Files`], names, and which may come after
     /// the answers to what was sent after it.
     Files { folder: String, query: String, request: u64 },
+    /// Asks where `folder`, an absolute path on the daemon's machine, stands in Git now, as T3 Code's server reports
+    /// the branch of the folder a new thread is to start in: the daemon reads it from Git, asking no remote, and
+    /// answers with a [`DaemonMessage::Head`] naming `folder`, which may come after the answers to what was sent after
+    /// it.
+    Head { folder: String },
     /// Asks which of the daemon's threads match `query`, as T3 Code's command palette searches them: by title,
     /// branch, and project, and by the text of their messages, leaving out the threads agents delegated tasks to.
     /// `request` is the client's number for the request, which the answer, a [`DaemonMessage::Found`], names, and
@@ -571,6 +576,19 @@ pub enum Head {
     Detached(String),
 }
 
+/// Where a folder a new thread is to start in stands in Git, as the daemon reads it, as T3 Code's status of it says
+/// whether it is a repository, apart from a status not had.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitStanding {
+    /// In a repository, at this head.
+    At(Head),
+    /// In no repository.
+    Outside,
+    /// Git could not say.
+    Unsaid,
+}
+
 /// The user's answer to an agent's request for permission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -742,6 +760,11 @@ pub enum DaemonMessage {
         request: u64,
         entries: Vec<FileEntry>,
         truncated: bool,
+    },
+    /// Where `folder` stands in Git, as the [`ClientMessage::Head`] of it asked.
+    Head {
+        folder: String,
+        standing: GitStanding,
     },
     /// The threads the [`ClientMessage::Search`] numbered `request` found: those whose title, branch, or project
     /// matched, best first, at most 20, and then, best first, at most 10 others whose messages matched.

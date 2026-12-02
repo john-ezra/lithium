@@ -6,7 +6,8 @@
 //!
 //! The column only shows, and takes no key. It says what the session row says, in the session row's words, so where
 //! it says all of that, the page leaves the row out; and where it has too few rows for all of that, it leaves all of
-//! it to the row, so that nothing is said twice.
+//! it to the row, so that nothing is said twice. What a message runs on it says in the words of the message box,
+//! which says it too.
 
 use crate::agents::{self, Agent, Lineage};
 use crate::fit::{columns, cut_end, one_line, wrapped_within};
@@ -22,7 +23,7 @@ use opentui::style::Span;
 pub struct Said<'a> {
     /// The thread on the page, if it is one its daemon has, and not one yet to start.
     pub thread: Option<&'a Thread>,
-    /// The model, with its options, and the mode that a message sent now would run on, each as the session row says
+    /// The model, with its options, and the mode that a message sent now would run on, each as the message box says
     /// it, if the page says either.
     pub runs_on: Option<(String, String)>,
     /// The thread's agents, as the agents' view lists them.
@@ -188,7 +189,7 @@ impl Pen<'_> {
         rows.push(mode.to_owned());
         rows.retain(|row| !row.is_empty());
         let rows = rows.iter().map(|row| self.muted(row));
-        (rows.len() > 0).then(|| Section::whole([self.heading("Model", None)].into_iter().chain(rows).collect(), true))
+        (rows.len() > 0).then(|| Section::whole([self.heading("Model", None)].into_iter().chain(rows).collect(), false))
     }
 
     fn context(&self, context: Option<Context>) -> Section {

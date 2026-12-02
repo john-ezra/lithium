@@ -518,6 +518,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
+                    ClientMessage::Head { folder } => {
+                        let (standing, outbox) = (daemon.standing(&folder), outbox.clone());
+                        reading.spawn(async move {
+                            let standing = standing.await;
+                            let _ = outbox.send(DaemonMessage::Head { folder, standing }).await;
+                        });
+                        continue;
+                    }
                     ClientMessage::Rewind { thread: id, message, files } => {
                         let (rewinding, outbox) = (daemon.rewind(id, message, files), outbox.clone());
                         reading.spawn(async move {

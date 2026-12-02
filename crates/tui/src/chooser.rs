@@ -1,4 +1,4 @@
-//! The chooser, shown as a dialog in one of two ways. As the model picker, which alt+m shows, it holds the options
+//! The chooser, shown as a dialog in one of three ways. As the model picker, which alt+m shows, it holds the options
 //! the provider offers beside the model chosen and the models the thread's agent lists, or, for a thread yet to
 //! start, every agent's, as T3 Code's model picker does; the command `composer.effort`, which has no key of its own,
 //! shows it on how hard the model reasons. As the permissions, which alt+a shows, it holds the four permission modes,
@@ -6,7 +6,9 @@
 //! the interface holds for the thread and goes back to it, but for a model that offers options, which moves the
 //! cursor to how hard it reasons, as T3 Code's picker moves to the levels of the model picked; the choice goes to the
 //! daemon with the next message. The same chooser, from a project in Settings, holds both, to set what the project's
-//! new threads start on, as T3 Code's project settings for new threads do, each choice sent as it is made.
+//! new threads start on, as T3 Code's project settings for new threads do, each choice sent as it is made. As the run
+//! context, which alt+h shows for a thread yet to start, it holds the machines the thread can start on and, where the
+//! thread's folder is in a Git repository, its workspace, as T3 Code's run context menu holds them.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
@@ -14,6 +16,7 @@ use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
+use crate::machine::Machine;
 use crate::window::Window;
 use lithium_protocol::{
     DefaultModel, Defaults, Model, ModelList, ModelOption, OptionValue, Options, Remembered, RuntimeMode, Selection,
@@ -28,13 +31,27 @@ use std::collections::BTreeMap;
 pub enum Chose {
     /// Back to the page it covers.
     Back,
-    /// Back to the thread, to run on this, on the agent of this name, from its next message.
-    Took { agent: String, selection: Selection },
+    /// Back to the thread, to run on this, on the agent of this name, from its next message, `part` of it being what
+    /// was chosen.
+    Took { agent: String, selection: Selection, part: Part },
     /// As [`Chose::Took`], the chooser staying shown on how hard the model picked reasons, as T3 Code's picker moves
     /// to the levels of the model picked.
     Picked { agent: String, selection: Selection },
     /// What the new threads of the project are now to start on, the chooser staying shown.
     Defaults(Defaults),
+    /// Back to the thread yet to start, to start on this machine.
+    Machine(Machine),
+    /// Back to the thread yet to start, to start in a new worktree, or in its folder's own checkout.
+    Worktree(bool),
+}
+
+/// The part of what a thread runs on that a choice is of, which T3 Code keeps apart for a thread yet to start: its
+/// model with the options beside it, its runtime mode, and its interaction mode, Plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Model,
+    Mode,
+    Plan,
 }
 
 /// What the chooser is choosing for.
@@ -57,6 +74,9 @@ pub enum Choosing {
     /// What the new threads of the project titled `title` start on, on any of `agents`, as T3 Code's project
     /// overrides for new threads set it, `mode` being the one they start in where a project names none.
     Defaults { title: String, agents: Vec<String>, defaults: Defaults, mode: RuntimeMode },
+    /// Where a thread yet to start runs: on `on`, of `machines`, each with its name, in the order T3 Code lists them;
+    /// and, where its folder offers a workspace, in a new worktree or not, as `worktree` says.
+    RunOn { machines: Vec<(Machine, String)>, on: Machine, worktree: Option<bool> },
 }
 
 /// A mode's name, as T3 Code names it.
@@ -86,6 +106,10 @@ const PLAN_DESCRIPTION: &str = "Propose a plan before changing anything.";
 /// What a project's default that is not set is called.
 const UNSET: &str = "Not set";
 
+/// What T3 Code calls the two workspaces a thread yet to start may run in.
+pub const CURRENT_CHECKOUT: &str = "Current checkout";
+pub const NEW_WORKTREE: &str = "New worktree";
+
 /// Which of its sections the chooser shows, and for what.
 enum Shows {
     /// A thread's model and that model's options.
@@ -95,6 +119,8 @@ enum Shows {
     /// Both, for the new threads of the project titled `title`, with its own mode, if it names one, and the mode for
     /// every project, which they start in where it names none.
     Defaults { title: String, own: Option<RuntimeMode>, all: RuntimeMode },
+    /// The machines a thread yet to start can run on, and its workspace, as [`Choosing::RunOn`] holds them.
+    RunOn { machines: Vec<(Machine, String)>, on: Machine, worktree: Option<bool> },
 }
 
 /// One of the chooser's choices.
@@ -110,6 +136,9 @@ enum Choice {
     NoModel,
     /// No mode of the project's own.
     NoMode,
+    Machine(Machine),
+    /// A new worktree, or the folder's own checkout.
+    Worktree(bool),
 }
 
 /// A line of the chooser.
@@ -225,6 +254,12 @@ impl Chooser {
                 (self.agents, self.agent, self.selection, self.reported) = (agents, agent, selection, None);
                 self.shows = Shows::Defaults { title, own: defaults.mode, all: mode };
             }
+            Choosing::RunOn { machines, on, worktree } => {
+                (self.cursor, self.placed, self.effort) = (Some(Choice::Machine(on)), true, false);
+                (self.agents, self.agent, self.selection, self.reported) =
+                    (Vec::new(), None, Selection::default(), None);
+                self.shows = Shows::RunOn { machines, on, worktree };
+            }
         }
         self.view.visible(true);
         self.draw(app);
@@ -237,6 +272,11 @@ impl Chooser {
     /// Whether the chooser shows a thread's permission mode and Plan, and nothing of its model.
     pub fn shows_modes_only(&self) -> bool {
         matches!(self.shows, Shows::Mode)
+    }
+
+    /// Whether the chooser shows where a thread yet to start runs.
+    pub fn shows_run_context(&self) -> bool {
+        matches!(self.shows, Shows::RunOn { .. })
     }
 
     /// The agents whose models the chooser offers.
@@ -320,6 +360,8 @@ impl Chooser {
                 let Shows::Defaults { own, .. } = &mut self.shows else { return None };
                 *own = None;
             }
+            Choice::Machine(machine) => return Some(Chose::Machine(*machine)),
+            Choice::Worktree(worktree) => return Some(Chose::Worktree(*worktree)),
         }
         let Shows::Defaults { own, .. } = &self.shows else {
             let (agent, selection) = (self.agent.clone()?, self.selection.clone());
@@ -327,7 +369,12 @@ impl Chooser {
                 self.cursor = Some(level);
                 return Some(Chose::Picked { agent, selection });
             }
-            return Some(Chose::Took { agent, selection });
+            let part = match choice {
+                Choice::Mode(_) => Part::Mode,
+                Choice::Plan => Part::Plan,
+                _ => Part::Model,
+            };
+            return Some(Chose::Took { agent, selection, part });
         };
         let model = self.agent.clone().zip(self.selection.model.clone());
         let model = model.map(|(agent, model)| DefaultModel { agent, model, options: self.selection.options.clone() });
@@ -395,6 +442,14 @@ impl Chooser {
                 lines.extend([heading(), Line::Choice(Choice::NoMode)]);
                 lines.extend(modes(Choice::Mode));
             }
+            Shows::RunOn { machines, worktree, .. } => {
+                lines.push(Line::Heading("Run on".to_owned()));
+                lines.extend(machines.iter().map(|(machine, _)| Line::Choice(Choice::Machine(*machine))));
+                if worktree.is_some() {
+                    lines.push(Line::Heading("Workspace".to_owned()));
+                    lines.extend([false, true].map(|worktree| Line::Choice(Choice::Worktree(worktree))));
+                }
+            }
         }
         lines
     }
@@ -453,6 +508,10 @@ impl Chooser {
             Choice::Plan => self.selection.plan,
             Choice::NoModel => self.agent.is_none(),
             Choice::NoMode => matches!(self.shows, Shows::Defaults { own: None, .. }),
+            Choice::Machine(machine) => matches!(self.shows, Shows::RunOn { on, .. } if on == *machine),
+            Choice::Worktree(chosen) => {
+                matches!(self.shows, Shows::RunOn { worktree: Some(worktree), .. } if worktree == *chosen)
+            }
         }
     }
 
@@ -471,6 +530,15 @@ impl Chooser {
                 };
                 (UNSET.to_owned(), format!("Start in {}, as every project does.", mode_name(all)))
             }
+            Choice::Machine(machine) => {
+                let Shows::RunOn { machines, .. } = &self.shows else { return Default::default() };
+                let name = machines.iter().find(|(listed, _)| listed == machine).map(|(_, name)| name.as_str());
+                (one_line(app, name.unwrap_or_default()), String::new())
+            }
+            Choice::Worktree(false) => (CURRENT_CHECKOUT.to_owned(), "Work in the folder as it is.".to_owned()),
+            Choice::Worktree(true) => {
+                (NEW_WORKTREE.to_owned(), "Start on a new branch, in a worktree of its own.".to_owned())
+            }
         }
     }
 
@@ -484,6 +552,7 @@ impl Chooser {
             Shows::Model => "Model".to_owned(),
             Shows::Mode => "Permissions".to_owned(),
             Shows::Defaults { title, .. } => format!("New threads in {}", one_line(app, title)),
+            Shows::RunOn { .. } => "Run context".to_owned(),
         };
         self.title.set_text(cut_end(app, &title, inside));
         self.keys.set_text(self.named.row(app, KEYS.to_vec(), usize::from(width)));
@@ -588,10 +657,14 @@ mod tests {
         Model { id: id.to_owned(), name: id.to_owned(), description: "The same reply.".to_owned() }
     }
 
-    /// What the row under the bar of `frame` says on its left, of what the thread runs on.
+    /// What `frame` says the thread runs on: the footer of its message box, the row over the box's last, and the strip
+    /// under the box, where a new thread has one.
     fn runs_on(frame: &str) -> String {
-        let row = frame.lines().nth(1).unwrap_or_default();
-        row.trim().split("  ").next().unwrap_or_default().to_owned()
+        let rows: Vec<&str> = frame.lines().collect();
+        let Some(last) = rows.iter().rposition(|row| row.contains('┃')) else { return String::new() };
+        let footer = last.checked_sub(1).map_or("", |footer| rows[footer]);
+        let strip = rows.get(last + 1).copied().unwrap_or_default();
+        format!("{} {}", footer.replace('┃', "").trim(), strip.trim())
     }
 
     /// The reasoning the test agent offers beside its first model, at `effort`.
@@ -691,7 +764,7 @@ mod tests {
     }
 
     /// A choice made here goes with the messages sent until the daemon takes one, and then what the thread holds is
-    /// what the row says and what a message runs on, as another interface may have chosen otherwise since.
+    /// what the box says and what a message runs on, as another interface may have chosen otherwise since.
     #[test]
     fn once_the_daemon_takes_a_choice_the_row_and_the_next_message_follow_what_it_holds() {
         let full = Selection::default();
@@ -730,7 +803,7 @@ mod tests {
         assert!(row.contains(mode_name(ran_on.mode)), "the row says {row:?} and the message ran on {ran_on:?}");
     }
 
-    /// A choice made before a new thread's first message shows in the row under the bar at once, with no question
+    /// A choice made before a new thread's first message shows by the message box at once, with no question
     /// before any mode, and the first message carries it, as any later one carries the choice in force.
     #[test]
     fn a_choice_made_before_a_new_threads_first_message_shows_in_the_row_and_goes_with_it() {
@@ -762,7 +835,7 @@ mod tests {
     }
 
     /// A new thread starts on what the daemon remembers of the user's choices on its agent, in Full access, and says
-    /// so in the row under the bar; the chooser offers the options of the model chosen, and the first message carries
+    /// so by the message box; the chooser offers the options of the model chosen, and the first message carries
     /// what was chosen.
     #[test]
     fn a_new_thread_starts_on_what_is_remembered_and_its_first_message_carries_the_options_chosen() {
