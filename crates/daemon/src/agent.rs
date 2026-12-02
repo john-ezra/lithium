@@ -49,8 +49,8 @@ pub trait Agent: Send + 'static {
     }
 
     /// Whether the agent's provider tells of the user's usage limits on its account, during turns, which the agent
-    /// passes on with [`Turn::limits`], or as asked after one, to the [`Turn::account`]. By default it does not, and its
-    /// threads say there is no source for them.
+    /// passes on with [`Turn::limits`], as asked after one, to the [`Turn::account`], or as asked outside any turn, by
+    /// its account's [`Asker`]. By default it does not, and its threads say there is no source for them.
     fn hears_limits(&self) -> bool {
         false
     }
