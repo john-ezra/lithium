@@ -1,7 +1,7 @@
 //! The searchable view, which lists one of two things. The keys view, which f1 or alt+k shows, and Settings'
-//! Keybindings, lists every key: those that work where it was opened first, then the rest of the commands by where they
-//! work, as T3 Code's settings list its keybindings in groups under a search; what is typed narrows it, and it only
-//! shows, so enter runs nothing.
+//! Keybindings, lists every key: first the keys of the view it was opened over that are that view's own and no command,
+//! then every command by where it works, the same wherever it was opened, as T3 Code's settings list its keybindings in
+//! groups under a search; what is typed narrows it, and it only shows, so enter runs nothing.
 //!
 //! The command palette, which ctrl+k shows as a dialog over whatever shows, as T3 Code's does. With nothing typed it
 //! lists under "Actions" every command that works where it was opened, with its key, and then, as "Recent Threads", the

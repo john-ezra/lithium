@@ -1217,34 +1217,21 @@ fn shown_by(over: Over, chooser: &Chooser) -> Option<Command> {
     }
 }
 
-/// Where the keys view was opened, as it stood then.
+/// The keys of the view the keys view was opened over that are its own and no command, as they stood then.
 struct KeysFrom {
-    /// The heading its keys are listed under.
+    /// The heading they are listed under.
     heading: &'static str,
-    /// The keys its keys line named, whether the line had room for them or not.
-    hints: Vec<Hint>,
-    /// The commands whose keys ran them there, those the keys line named first, each as the palette would call it
-    /// there.
-    ran: Vec<(Command, &'static str)>,
+    /// The keys, as its keys line named them, whether the line had room for them or not.
+    own: Vec<Hint>,
 }
 
-/// The headings the keys view lists the commands that do not work where it was opened under, by where they work.
+/// The headings the keys view lists every command under, by where it works.
 const PLACES: [(Place, &str); 4] = [
     (Place::Anywhere, "Anywhere but the terminal"),
     (Place::Page, "On a thread's page"),
     (Place::PageOrList, "On the page and in the list"),
     (Place::List, "In the threads list"),
 ];
-
-/// Where the commands of `place` work, in the few words a row of the keys view has for it.
-fn place_word(place: Place) -> &'static str {
-    match place {
-        Place::Anywhere => "anywhere",
-        Place::Page => "page",
-        Place::List => "list",
-        Place::PageOrList => "page and list",
-    }
-}
 
 /// `text` with its first letter a capital, as the commands' titles have theirs.
 fn capitalized(text: &str) -> String {
@@ -5239,7 +5226,7 @@ impl Screen {
         }
         // Asked before the view covers it, since what works depends on what has the keyboard.
         let (offered, from) = match which {
-            Over::Keys => (Vec::new(), Some(self.keys_here(app))),
+            Over::Keys => (Vec::new(), Some(self.keys_here())),
             _ => (self.palette_commands(app), None),
         };
         let settings = self.works(app, Command::Settings);
@@ -5266,12 +5253,10 @@ impl Screen {
         self.draw_over(app);
     }
 
-    /// Where the keyboard is now, for the keys view: the heading for it, every key its keys line names, and every
-    /// command whose key runs it there now. On the page and in the list those are the table's that work there; a
-    /// view over the page, and the list while it asks something, run only those their keys line names and those that
-    /// work anywhere.
-    fn keys_here(&self, app: &App) -> KeysFrom {
-        // Find takes every key but those of the commands that come before it.
+    /// The keys of the view that has the keyboard now that are its own, for the keys view, which lists every command
+    /// apart from them.
+    fn keys_here(&self) -> KeysFrom {
+        // Find's keys take those that answer what the thread asks.
         let finding = self.over.is_none() && self.find.is_open();
         let (heading, hints) = match self.over {
             None if finding => ("Here, on the page", self.named.all()),
@@ -5291,23 +5276,7 @@ impl Screen {
             // The terminal's keys are its shell's, and the other two give way before this is asked.
             Some(Over::Terminal | Over::Search | Over::Keys) => ("Here", Vec::new()),
         };
-        let place = self.place();
-        let in_view = self.over.is_some_and(|over| over != Over::List || self.list.asks_the_user());
-        let runs = |entry: &&keys::Entry| match in_view {
-            true => entry.place == Place::Anywhere,
-            false => entry.place.holds(place) && !(finding && page_then(entry.command)),
-        };
-        let named = hints.iter().filter_map(|hint| hint.command);
-        let others = keys::COMMANDS.iter().filter(runs).map(|entry| entry.command);
-        let others = others.filter(|command| self.works(app, *command));
-        let mut ran: Vec<Command> = Vec::new();
-        for command in named.chain(others) {
-            if !ran.contains(&command) {
-                ran.push(command);
-            }
-        }
-        let ran = ran.into_iter().map(|command| (command, self.command_title(app, command))).collect();
-        KeysFrom { heading, hints, ran }
+        KeysFrom { heading, own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
     }
 
     /// The keys that answer what the thread on the page asks, as its panel names them.
@@ -5318,51 +5287,39 @@ impl Screen {
         }
     }
 
-    /// What the keys view lists, each command by every key that runs it as the keys are bound now, a row for each as
-    /// T3 Code has a row for each binding, the key its keys line names first: first the keys that work where it was
-    /// opened, in the order its keys line names them, then the commands that run there besides, and then the rest of
-    /// the table under where each works, as T3 Code lists its keybindings in groups.
+    /// What the keys view lists: first the keys of the view it was opened over that are its own, which change with
+    /// the view, and then every command, the same wherever it was opened, under where it works, as T3 Code lists its
+    /// keybindings in groups, by every key bound to it now, a row for each as T3 Code has a row for each binding.
     fn keys_listed(&self) -> Vec<search::Section> {
         let Some(from) = &self.keys_from else { return Vec::new() };
         let bindings = self.keys.borrow();
-        let ran = |command: Command| from.ran.iter().any(|(ran, _)| *ran == command);
-        let listed = |command: Command, here: bool| {
-            let entry = keys::entry_of(command);
-            // Where it does not run now, its keys are those bound to it, whatever else they run meanwhile.
-            let bounds = if here { bindings.bounds(command, ran) } else { bindings.bounds(command, |_| false) };
-            let title = from.ran.iter().find(|(ran, _)| *ran == command).map_or(entry.title, |(_, title)| title);
+        let listed = |entry: &'static keys::Entry| {
             let row = move |bound: Option<keys::Bound>| {
                 let (key, when) = bound.map(|bound| (bound.key, bound.when)).unzip();
-                let when = when.flatten().map(|when| format!("when {when}"));
-                let place = here.then(|| place_word(entry.place).to_owned()).into_iter().chain(when);
                 search::Listed {
-                    does: title.to_owned(),
+                    does: entry.title.to_owned(),
                     key,
-                    place: place.collect::<Vec<_>>().join(", "),
+                    place: when.flatten().map(|when| format!("when {when}")).unwrap_or_default(),
                     words: [entry.hint, entry.name].into_iter().chain(entry.keywords.iter().copied()).collect(),
                 }
             };
+            // Each key bound to it, whatever else that key runs where something else works now.
+            let bounds = bindings.bounds(entry.command, |_| false);
             match bounds.is_empty() {
                 true => vec![row(None)],
                 false => bounds.into_iter().map(|bound| row(Some(bound))).collect(),
             }
         };
-        let named = from.hints.iter().flat_map(|hint| match hint.command {
-            Some(command) => listed(command, true),
-            None => vec![search::Listed {
-                does: capitalized(hint.does),
-                key: Some(hint.key.to_string()),
-                place: String::new(),
-                words: Vec::new(),
-            }],
+        let own = from.own.iter().map(|hint| search::Listed {
+            does: capitalized(hint.does),
+            key: Some(hint.key.to_string()),
+            place: String::new(),
+            words: Vec::new(),
         });
-        let hinted = |command: Command| from.hints.iter().any(|hint| hint.command == Some(command));
-        let others =
-            from.ran.iter().filter(|(command, _)| !hinted(*command)).flat_map(|(command, _)| listed(*command, true));
-        let mut sections = vec![(from.heading, named.chain(others).collect())];
+        let mut sections = vec![(from.heading, own.collect())];
         for (place, heading) in PLACES {
-            let rest = keys::COMMANDS.iter().filter(|entry| entry.place == place && !ran(entry.command));
-            sections.push((heading, rest.flat_map(|entry| listed(entry.command, false)).collect()));
+            let commands = keys::COMMANDS.iter().filter(|entry| entry.place == place);
+            sections.push((heading, commands.flat_map(listed).collect()));
         }
         sections
     }
