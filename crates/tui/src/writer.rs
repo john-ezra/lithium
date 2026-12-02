@@ -58,7 +58,6 @@ pub struct WriterPage {
     cursor: Option<Choice>,
     /// Which of the writer's lines show.
     window: Window<usize>,
-    theme: Theme,
     /// Where it draws.
     room: Room,
 }
@@ -79,10 +78,9 @@ fn provider_default(provider: &str, agent: &str) -> Writer {
 impl WriterPage {
     /// A writer, hidden.
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let theme = app.theme();
         let title = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
-        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
         let view = dialog::content(app, &title, None, &rows, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
@@ -101,7 +99,6 @@ impl WriterPage {
             machine,
             cursor,
             window,
-            theme,
             room: room.clone(),
         }
     }
@@ -235,6 +232,8 @@ impl WriterPage {
 
     /// Draws the writer as it stands, from the line that keeps the cursor in view.
     pub fn draw(&mut self, app: &App) {
+        let theme = app.theme();
+        dialog::dress(app, &self.title, None, &self.keys);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let title = self
@@ -245,7 +244,7 @@ impl WriterPage {
         self.keys.set_text(self.named.row(app, KEYS.to_vec(), usize::from(width)));
         let Some(writer) = &self.writer else {
             self.rows.clear();
-            let said = Text::new(app, "Asking the daemon who writes.").fg(self.theme.muted).wrap(WrapMode::None);
+            let said = Text::new(app, "Asking the daemon who writes.").fg(theme.muted).wrap(WrapMode::None);
             self.rows.add(&View::new(app).padding_x(1).child(&said));
             return;
         };
@@ -284,7 +283,7 @@ impl WriterPage {
             }
         }
         let room = usize::from(height).saturating_sub(1 + self.named.rows());
-        draw_choices(app, &self.rows, &lines, &self.window, room, inside, &self.theme);
+        draw_choices(app, &self.rows, &lines, &self.window, room, inside, &theme);
     }
 }
 

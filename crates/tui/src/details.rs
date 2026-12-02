@@ -33,7 +33,6 @@ pub struct Said<'a> {
 pub struct Details {
     pub view: View,
     text: Text,
-    theme: Theme,
     /// Where it draws.
     room: Room,
 }
@@ -75,11 +74,10 @@ struct Section {
 
 impl Details {
     pub fn new(app: &App, room: &Room) -> Self {
-        let theme = app.theme();
         let text = Text::new(app, "").wrap(WrapMode::None);
-        let view = View::new(app).shrink(0.0).padding_x(MARGIN).padding_y(1).bg(theme.surface);
+        let view = View::new(app).shrink(0.0).padding_x(MARGIN).padding_y(1);
         let view = view.overflow(Overflow::Hidden).child(&text).visible(false);
-        Self { view, text, theme, room: room.clone() }
+        Self { view, text, room: room.clone() }
     }
 
     /// Says `said` in the room it has, and says whether what the session row would say is in it. The sections keep
@@ -87,8 +85,11 @@ impl Details {
     /// rest, and a section with no room for its head, or for one entry under it, is not drawn, nor any after it.
     /// Where that would leave out any of what the session row says, all of that is left to the row.
     pub fn draw(&self, app: &App, said: &Said) -> bool {
+        let theme = app.theme();
+        self.view.bg(theme.surface);
+        self.text.fg(theme.foreground);
         let (width, height) = self.room.size();
-        let pen = Pen { app, theme: &self.theme, inside: usize::from(width.saturating_sub(2 * MARGIN)) };
+        let pen = Pen { app, theme: &theme, inside: usize::from(width.saturating_sub(2 * MARGIN)) };
         let rows = usize::from(height.saturating_sub(2));
         let mut sections = pen.sections(said);
         let (mut lines, drawn) = pen.fitted(&sections, rows);

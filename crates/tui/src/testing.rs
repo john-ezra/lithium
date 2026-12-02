@@ -9,6 +9,7 @@ use crate::link::{Disconnected, Reach};
 use crate::machine::{Machine, Machines};
 use crate::notify::{Notifications, Tell};
 use crate::screen::{Start, build};
+use crate::theme::Look;
 use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::{
     Attachment, Choice, ClientMessage, DaemonMessage, Item, ItemId, ItemKind, ItemState, Project, ProjectId, Question,
@@ -212,6 +213,7 @@ fn built(
         machines,
         drafts,
         notifications,
+        Look::kept_nowhere(),
         RULES.with_borrow(|rules| rules.as_deref().map_or_else(Keys::defaults, Keys::with_rules)),
         Interface::kept_nowhere(),
         || NOW.get(),

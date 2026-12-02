@@ -205,7 +205,6 @@ pub struct Agents {
     not_stopped: Option<(u32, String)>,
     /// Which of the rows show.
     window: Window<usize>,
-    theme: Theme,
     /// Where it draws.
     room: Room,
 }
@@ -229,12 +228,11 @@ const KEYS: &[Hint] = &[
 
 impl Agents {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let theme = app.theme();
         let title = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
-        let note = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None);
+        let note = Text::new(app, "").padding_x(1).wrap(WrapMode::None);
         note.visible(false);
-        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
         let view = dialog::content(app, &title, None, &View::new(app).column().child(&rows).child(&note), &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
@@ -253,7 +251,6 @@ impl Agents {
             stopping: None,
             not_stopped: None,
             window,
-            theme,
             room: room.clone(),
         }
     }
@@ -362,6 +359,9 @@ impl Agents {
 
     /// Draws the agents of the thread `title`, `agents`, as they stand now, keeping the row chosen where it can.
     pub fn draw(&mut self, app: &App, title: &str, agents: Lineage) {
+        let theme = app.theme();
+        dialog::dress(app, &self.title, None, &self.keys);
+        self.note.fg(theme.error);
         let chosen = self.drawn.get(self.cursor).map(|row| self.marked(*row));
         self.shown = agents;
         // A subagent is no longer being stopped, nor said not to have stopped, once it no longer runs.
@@ -384,7 +384,7 @@ impl Agents {
         let room = usize::from(height).saturating_sub(1 + self.named.rows() + usize::from(self.not_stopped.is_some()));
         let shown = self.window.show_with(self.drawn.len(), room, self.cursor);
         if self.drawn.is_empty() {
-            let none = Text::new(app, cut_end(app, "  No agents yet.", inside)).fg(self.theme.muted).padding_x(1);
+            let none = Text::new(app, cut_end(app, "  No agents yet.", inside)).fg(theme.muted).padding_x(1);
             self.rows.add(&none);
         }
         for (at, row) in self.drawn.iter().enumerate().skip(shown.start).take(shown.len()) {
@@ -392,7 +392,7 @@ impl Agents {
             self.window.row(&view, at);
             let chosen = at == self.cursor;
             if chosen {
-                view.bg(self.theme.highlight_bg);
+                view.bg(theme.highlight_bg);
             }
             let mark = Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None);
             view.add(&mark);
@@ -403,7 +403,7 @@ impl Agents {
                 Row::More(group) => {
                     let hidden = self.shown.of(group).len().saturating_sub(self.showing[group as usize]);
                     let more = cut_end(app, &format!("+ Show {} more", hidden.min(MORE_SHOWN)), room);
-                    view.add(&Text::new(app, more).fg(self.theme.muted).wrap(WrapMode::None));
+                    view.add(&Text::new(app, more).fg(theme.muted).wrap(WrapMode::None));
                 }
             }
             self.rows.add(&view);
@@ -413,7 +413,7 @@ impl Agents {
     /// Draws in `view`, in `room` columns, the row of `agent`: where it stands, what it is, what it runs on, and how
     /// long it has run, or ran.
     fn agent_row(&self, app: &App, view: &View, agent: &Agent, room: usize) {
-        let theme = &self.theme;
+        let theme = app.theme();
         let state = match self.stopping {
             Some(task) if agent.task == Some(task) && agent.subagent => "stopping",
             _ => agent.state,
@@ -451,7 +451,7 @@ impl Agents {
     /// Draws in `view`, in `room` columns, the line of the previous agents: closed, how many there are, and how many
     /// of them failed, as T3 Code's line says it.
     fn previous_row(&self, app: &App, view: &View, room: usize) {
-        let theme = &self.theme;
+        let theme = app.theme();
         let failed = match self.shown.failed() {
             0 => String::new(),
             failed => format!("{failed} failed"),

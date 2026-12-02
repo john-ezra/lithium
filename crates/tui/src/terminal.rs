@@ -74,7 +74,6 @@ pub struct TerminalPage {
     /// Under the bar, where the terminal is drawn, or what is said in its place.
     area: View,
     said: Text,
-    theme: Theme,
     /// Where it draws.
     room: Room,
     proxy: AppProxy,
@@ -149,7 +148,6 @@ impl Held {
 
 impl TerminalPage {
     pub fn new(app: &App, room: &Room, clicks: &Clicks) -> Self {
-        let theme = app.theme();
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let named = Named::new(clicks);
@@ -167,7 +165,6 @@ impl TerminalPage {
             named,
             area,
             said,
-            theme,
             proxy: app.proxy(),
             shown: None,
             next: 1,
@@ -363,11 +360,23 @@ impl TerminalPage {
         }
     }
 
+    /// Gives the terminal shown the colors of the theme now in force as its own defaults, as it took those in force
+    /// as it was made, for what runs in it to draw in and ask for.
+    pub fn retheme(&self, app: &App) {
+        let Some(emulator) = self.shown.as_ref().and_then(|shown| shown.emulator.as_ref()) else { return };
+        let theme = app.theme();
+        let osc = |number: u8, color: Color| {
+            format!("\x1b]{number};rgb:{:02x}/{:02x}/{:02x}\x1b\\", color.r, color.g, color.b)
+        };
+        emulator.write(osc(10, theme.foreground) + &osc(11, theme.background) + &osc(12, theme.cursor));
+    }
+
     /// Draws the bar, for the thread in `folder`, as the user knows it, which stands at `state`, or for the link to
     /// the daemon, which is `down` as it says, if it is, naming `keys` for the way back to the thread and, while there
     /// is a terminal to close and a daemon to ask, for closing it; or the question whether to close it, while that
     /// asks; and what is said in the terminal's place.
     pub fn draw(&self, app: &App, folder: &str, state: ThreadState, down: Option<&str>, keys: &BarKeys) {
+        let theme = app.theme();
         let Some(shown) = &self.shown else { return };
         let closing = shown.closing.is_some();
         let asking = state == ThreadState::Asking && down.is_none();
@@ -377,7 +386,7 @@ impl TerminalPage {
             (Stage::Ended { unseen }, None) => {
                 if *unseen { "ended while disconnected" } else { "shell exited" }.to_owned()
             }
-            (_, None) => crate::list::state_word(state, &self.theme).0.to_owned(),
+            (_, None) => crate::list::state_word(state, &theme).0.to_owned(),
         };
         let close = keys.close.as_ref().filter(|_| shown.may_run() && down.is_none());
         // What the status says, each part with the key it names, if it names one.
@@ -414,8 +423,8 @@ impl TerminalPage {
             at += part.len() + " · ".len();
         }
         let (background, foreground) = match asking || closing {
-            true => (self.theme.warning, crate::theme::painted(&self.theme).background),
-            false => (self.theme.highlight_bg, self.theme.highlight_fg),
+            true => (theme.warning, crate::theme::painted(&theme).background),
+            false => (theme.highlight_bg, theme.highlight_fg),
         };
         // The bar's margins, and a gap before the status.
         let status = cut_end(app, &said, width.saturating_sub(2));
@@ -424,7 +433,7 @@ impl TerminalPage {
         // Its keys are lit as every view's are, but on the warning's fill, where only one color reads.
         let (quiet, lit) = match asking || closing {
             true => (foreground, vec![Span::from(status.clone())]),
-            false => (self.theme.muted, keys_line::lit_in(&status, &said, &keys, foreground)),
+            false => (theme.muted, keys_line::lit_in(&status, &said, &keys, foreground)),
         };
         let room = width.saturating_sub(4 + columns(app, &status));
         let folder = one_line(app, folder);
@@ -439,9 +448,9 @@ impl TerminalPage {
         self.title.fg(foreground).set_text(title);
         self.status.fg(quiet).set_text(lit);
         let (said, color) = match &shown.stage {
-            Stage::Opening(_) => ("Opening the terminal…".to_owned(), self.theme.muted),
-            Stage::Failed(reason) => (format!("No terminal: {}", one_line(app, reason)), self.theme.error),
-            Stage::Running | Stage::Following | Stage::Ended { .. } => (String::new(), self.theme.foreground),
+            Stage::Opening(_) => ("Opening the terminal…".to_owned(), theme.muted),
+            Stage::Failed(reason) => (format!("No terminal: {}", one_line(app, reason)), theme.error),
+            Stage::Running | Stage::Following | Stage::Ended { .. } => (String::new(), theme.foreground),
         };
         self.said.fg(color).set_text(said);
     }

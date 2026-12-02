@@ -75,7 +75,6 @@ pub struct Conversation {
     typed: String,
     /// Counts each start of the answer keys' moment, so that only the timer of the latest has them act.
     arming: u64,
-    theme: Theme,
     column: View,
     /// How each item of the thread shows.
     items: HashMap<ItemId, Shown>,
@@ -182,7 +181,6 @@ impl Conversation {
                 delegated: Vec::new(),
                 typed: String::new(),
                 arming: 0,
-                theme: app.theme(),
                 column,
                 items: HashMap::new(),
                 drawn: 0,
@@ -394,6 +392,7 @@ impl Conversation {
     /// Draws again, for the lane's width, what is cut to it: the rows of steps, of requests, and of questions, and
     /// the lines of runs, in one pass over the thread, since a thread may hold thousands of them.
     fn refit(&mut self, app: &App) {
+        let theme = app.theme();
         self.width = self.lane().1;
         let thread = &self.thread;
         let mut drawing = Drawing {
@@ -403,7 +402,7 @@ impl Conversation {
             opened: &self.opened,
             contents: &self.contents,
             folder: &thread.folder,
-            theme: &self.theme,
+            theme: &theme,
         };
         let mut open: HashMap<ItemId, &Item> = HashMap::new();
         for item in thread.items.iter().filter(|item| item.state == ItemState::Open) {
@@ -460,6 +459,26 @@ impl Conversation {
         self.follow_asking(app);
     }
 
+    /// Draws the conversation again in the theme now in force, as it stood: scrolled where it was, and with what find
+    /// found, on the match it stepped to.
+    pub fn retheme(&mut self, app: &App) {
+        let top = self.scroll.scroll_position().1;
+        let found = self.finding.take().map(|finding| {
+            let sought = finding.marking.borrow().sought.iter().collect::<String>();
+            (sought, finding.at)
+        });
+        theme::scrollbars(&self.scroll, &app.theme());
+        self.draw_afresh(app);
+        self.scroll.scroll_to(0.0, top);
+        if let Some((sought, at)) = found
+            && let Some((_, total)) = self.find(app, &sought, None)
+            && let Some(at) = at.filter(|at| *at < total)
+        {
+            self.step_to(app, at);
+        }
+        self.draw_panel(app);
+    }
+
     /// Applies `event` to the thread, and shows what it changed.
     pub fn apply(&mut self, app: &App, event: &ThreadEvent) {
         self.thread.apply(event);
@@ -489,6 +508,7 @@ impl Conversation {
     /// the turn shows under the message the turn answers, where that message is: in place of its label while it waits,
     /// as the daemon gives it to the agent, and else in the live line under the conversation.
     fn add_new(&mut self, app: &App) {
+        let theme = app.theme();
         let waiting = &self.thread.waiting;
         self.waiting_messages.retain(|row| {
             let waits = waiting.iter().any(|message| message.id == row.id);
@@ -502,7 +522,7 @@ impl Conversation {
         for row in self.waiting_messages.drain(in_place..) {
             row.view.detach();
         }
-        let muted = self.theme.muted;
+        let muted = theme.muted;
         for message in &waiting[self.waiting_messages.len()..] {
             let text = Text::new(app, "").fg(muted);
             let label = Text::new(app, "").fg(muted).italic();
@@ -529,7 +549,7 @@ impl Conversation {
             };
             let shown = (text, edited, label.to_owned());
             if row.shown.as_ref() != Some(&shown) {
-                let color = if edited { self.theme.accent } else { muted };
+                let color = if edited { theme.accent } else { muted };
                 row.text.set_text(shown.0.clone());
                 row.label.set_text(label);
                 row.view.border_color(color);
@@ -539,7 +559,7 @@ impl Conversation {
         self.waiting.visible(!self.waiting_messages.is_empty());
         let live = starting.filter(|_| running.is_some());
         if let Some(starting) = live {
-            self.starting.set_text(vec![call_mark(ItemState::Open, &self.theme), format!(" {starting}").into()]);
+            self.starting.set_text(vec![call_mark(ItemState::Open, &theme), format!(" {starting}").into()]);
         }
         self.starting.visible(live.is_some());
         while let Some(item) = self.thread.items.get(self.drawn) {
@@ -562,13 +582,14 @@ impl Conversation {
     /// every task that has none yet, at the conversation's end, each in the group of the tasks whose cards show after
     /// the same item, which comes where the first of them did.
     fn add_cards(&mut self, app: &App, after: Option<ItemId>) {
+        let theme = app.theme();
         let new = |task: &&Task| !self.cards.contains_key(&task.id) && (after.is_none() || task.after == after);
         let tasks: Vec<(u32, Option<ItemId>)> =
             self.thread.tasks.iter().filter(new).map(|task| (task.id, task.after)).collect();
         let delegations = if tasks.is_empty() { HashMap::new() } else { steps::delegations(&self.thread) };
         for (task, after) in tasks {
             let after = steps::card_after(&delegations, after);
-            let card = Card::new(app, &self.theme);
+            let card = Card::new(app, &theme);
             self.steps.row(&card.row, Mark::Card(task));
             let group = match self.groups.iter().position(|group| group.after == after) {
                 Some(group) => group,
@@ -625,10 +646,11 @@ impl Conversation {
     /// is known ends its first line in a chevron, as T3 Code's card does that opens its child, and is marked while it
     /// is the line chosen. Its group is drawn again, as what the group says of it changes with it.
     fn draw_card(&self, app: &App, id: u32) {
+        let theme = app.theme();
         let (Some(card), Some(task)) = (self.cards.get(&id), self.thread.task(id)) else { return };
         card.view.visible(!self.card_folded(id));
         let chosen = self.marked == Some(Mark::Card(id));
-        card.row.bg(if chosen { self.theme.highlight_bg } else { Color::TRANSPARENT });
+        card.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
         card.gutter.visible(chosen);
         card.chevron.visible(self.child(id).is_some());
         let kind = if task.is_native() { "Subagent" } else { "Delegated task" };
@@ -672,7 +694,8 @@ impl Conversation {
     /// merges a run's subagents, as a line saying how many there are, with their agents, how long they ran together,
     /// and under it how they stand, which opens to their cards. A group whose cards a closed fold hides shows nothing.
     fn draw_group(&self, app: &App, at: usize) {
-        let (Some(group), theme) = (self.groups.get(at), &self.theme) else { return };
+        let theme = app.theme();
+        let (Some(group), theme) = (self.groups.get(at), &theme) else { return };
         let tasks: Vec<&Task> = group.tasks.iter().filter_map(|id| self.thread.task(*id)).collect();
         group.view.visible(!group.tasks.iter().all(|id| self.card_folded(*id)));
         let together = tasks.len() > 1;
@@ -718,7 +741,7 @@ impl Conversation {
 
     /// The way to show `item`, which joins the end of the conversation.
     fn way_to_show(&self, app: &App, item: &Item) -> Shown {
-        let theme = &self.theme;
+        let theme = app.theme();
         if let Some(call) = item.request.as_ref().and_then(|request| request.call)
             && let Some(Shown::Own { body: Body::Step(step), .. }) = self.items.get(&call)
             && step.thought.is_none()
@@ -749,7 +772,7 @@ impl Conversation {
             }
             ItemKind::AssistantText => {
                 let markdown = Markdown::new(app);
-                markdown.colors(said_colors(theme));
+                markdown.colors(said_colors(&theme));
                 column.add(&markdown);
                 Body::Markdown(markdown, 0)
             }
@@ -764,7 +787,7 @@ impl Conversation {
                         text: muted,
                         heading: muted,
                         emphasis: muted,
-                        ..said_colors(theme)
+                        ..said_colors(&theme)
                     });
                     let whole = View::new(app).padding_edge(Edge::Left, GLANCE_INDENT).child(&markdown).visible(false);
                     view.add(&whole);
@@ -832,7 +855,8 @@ impl Conversation {
 
     /// Draws the item `id`, which shows in widgets of its own, as the thread now has it.
     fn draw_item(&mut self, app: &App, id: ItemId) {
-        let (thread, theme, room) = (&self.thread, &self.theme, self.step_room(id));
+        let theme = app.theme();
+        let (thread, theme, room) = (&self.thread, &theme, self.step_room(id));
         let Some(item) = item(thread, id) else { return };
         let Some(Shown::Own { column, body, attached }) = self.items.get_mut(&id) else { return };
         #[cfg(test)]
@@ -1071,7 +1095,8 @@ impl Conversation {
     /// Draws the line of the fold shown under the message `under`: what the fold holds, as [`Fold::label`] says,
     /// marked as opened or closed, as T3 Code's fold shows, muted.
     fn draw_fold(&self, app: &App, under: ItemId) {
-        let (Some(line), theme) = (self.fold_lines.get(&under), &self.theme) else { return };
+        let theme = app.theme();
+        let (Some(line), theme) = (self.fold_lines.get(&under), &theme) else { return };
         let chosen = self.marked == Some(Mark::Fold(under));
         line.lines.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
         let room = line.lines.choose(self.conversation_room(), chosen);
@@ -1152,7 +1177,8 @@ impl Conversation {
     /// it has ended, what it did, as [`steps::summary`] says, marked as opened or closed, and in the colour of a
     /// failure where its last call failed, as T3 Code marks a group. Opened, its steps show under it.
     fn draw_run(&self, app: &App, head: ItemId) {
-        let (Some(line), theme) = (self.run_lines.get(&head), &self.theme) else { return };
+        let theme = app.theme();
+        let (Some(line), theme) = (self.run_lines.get(&head), &theme) else { return };
         let steps: Vec<&Item> = line.run.steps.iter().filter_map(|step| self.item_at(*step)).collect();
         let chosen = self.marked == Some(Mark::Run(head));
         line.lines.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
@@ -1285,7 +1311,8 @@ impl Conversation {
     /// Shows what asks in the panel, each part in the rows given it, or else hides the panel: a request's line, a
     /// glance at its input, and its keys; or the line of the question shown, its choices, and the keys that choose.
     fn draw_panel(&self, app: &App) {
-        let (panel, theme, rows) = (&self.panel, &self.theme, self.given);
+        let theme = app.theme();
+        let (panel, theme, rows) = (&self.panel, &theme, self.given);
         let Some((asking, item)) = self.asking_item().filter(|_| rows.line > 0) else {
             panel.view.visible(false);
             return;
@@ -1333,10 +1360,16 @@ impl Conversation {
         let line = self.led(app, asking, line);
         let line = wrapped_within(app, &line, room, usize::from(rows.line)).join("\n");
         let rest = line.strip_prefix('?').unwrap_or(&line).to_owned();
-        panel.lines.line.set_text(vec!["?".fg(theme.warning).bold(), rest.into()]).height(rows.line);
+        panel
+            .lines
+            .line
+            .fg(theme.foreground)
+            .set_text(vec!["?".fg(theme.warning).bold(), rest.into()])
+            .height(rows.line);
         panel.lines.glance(app, room, attachments, theme.muted);
         panel.lines.under.height(rows.glance).visible(rows.glance > 0);
-        panel.keys.set_text(keys);
+        panel.block.border_color(theme.warning).bg(theme.surface);
+        panel.keys.fg(theme.muted).set_text(keys);
         panel.answers.height(rows.keys).visible(rows.keys > 0);
         panel.view.visible(true);
     }
@@ -1832,12 +1865,13 @@ impl Conversation {
     /// It finds in the user's messages and in the agent's finished replies, in a reply's prose but not its code
     /// blocks, which are drawn without a way to mark what they hold.
     pub fn find(&mut self, app: &App, query: &str, from: Option<ItemId>) -> Option<(usize, usize)> {
+        let theme = app.theme();
         self.end_find();
         let sought = find::sought(query);
         if sought.is_empty() {
             return None;
         }
-        let look = Look::new(&self.theme);
+        let look = Look::new(&theme);
         let marking = Rc::new(RefCell::new(Marking { sought, active: None, look, counting: None }));
         let mut finding = Finding { matches: Vec::new(), at: None, marking, hooked: Vec::new() };
         for item in &self.thread.items {
@@ -2458,6 +2492,7 @@ fn reply_words(app: &App, question: &Question, reply: &Reply) -> String {
 /// question shown, its choices, and the keys that choose among them.
 struct Panel {
     view: View,
+    block: View,
     lines: Lines,
     /// Holds the choices and the keys, in the rows given them.
     answers: View,
@@ -2474,22 +2509,21 @@ const LINE_ROWS: usize = 3;
 
 impl Panel {
     fn new(app: &App, clicks: &Clicks) -> Self {
-        let theme = app.theme();
         let inside = View::new(app).column();
         let lines = Lines::new(app, &inside);
         // Broken into the rows given it before it is shown.
         lines.line.wrap(WrapMode::None);
         lines.under.overflow(Overflow::Hidden);
         let choices = View::new(app).column().shrink(0.0);
-        let keys = Text::new(app, "").fg(theme.muted);
+        let keys = Text::new(app, "");
         let named = Named::new(clicks);
         named.clicked_in(&keys);
         let answers = View::new(app).column().overflow(Overflow::Hidden).child(&choices).child(&keys);
         inside.add(&answers);
-        let block = theme::block(app, theme.warning, theme.surface).child(&inside);
+        let block = theme::block(app).child(&inside);
         let view = View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&block);
         view.visible(false);
-        Self { view, lines, answers, choices, rows: Window::new(clicks), keys, named }
+        Self { view, block, lines, answers, choices, rows: Window::new(clicks), keys, named }
     }
 }
 
@@ -2756,7 +2790,6 @@ struct Lines {
     gutter: Text,
     line: Text,
     under: Text,
-    muted: Color,
 }
 
 impl Lines {
@@ -2768,7 +2801,7 @@ impl Lines {
         let gutter = Text::new(app, CHOSEN).shrink(0.0).wrap(WrapMode::None).visible(false);
         let row = View::new(app).row().child(&gutter).child(&line);
         column.add(&row).add(&under);
-        Self { row, gutter, line, under, muted: app.theme().muted }
+        Self { row, gutter, line, under }
     }
 
     /// Marks the line as the one `chosen`, or not, and says the room of `room` that leaves the line.
@@ -2782,7 +2815,7 @@ impl Lines {
     fn show(&self, app: &App, room: usize, mark: Span<'static>, text: &str, note: &str, muted: bool) {
         let (mark_shown, rest) = row(app, room, &mark.content, text, note);
         let mark = Span { content: mark_shown.into(), ..mark };
-        self.line.set_text(vec![mark, if muted { rest.fg(self.muted) } else { rest.into() }]);
+        self.line.set_text(vec![mark, if muted { rest.fg(app.theme().muted) } else { rest.into() }]);
     }
 
     /// Shows in rows of `room` columns `mark`, then the whole of `text`, from the tool, broken where its rows end and
@@ -3089,7 +3122,7 @@ fn said_colors(theme: &Theme) -> MarkdownColors {
 /// A message of the user's own, which holds what is added to it: a panel across the conversation, with a line in
 /// `color` down its left side.
 fn said(app: &App, color: Color) -> View {
-    theme::block(app, color, app.theme().surface).padding_y(1)
+    theme::block(app).border_color(color).bg(app.theme().surface).padding_y(1)
 }
 
 /// `child` set off by a heavy line in `color` down its left side.

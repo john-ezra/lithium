@@ -51,7 +51,7 @@ use crate::schedules::{self, Schedules};
 use crate::search::{self, Search};
 use crate::settings::{self, Act, Apart, Section, Settings};
 use crate::terminal::{BarKeys, TerminalPage, Typed};
-use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
+use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched, Themed};
 use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
@@ -87,9 +87,9 @@ pub enum Start {
 
 /// Fills `app` with the screen, showing `start`, of the daemon of the machine `on`, among `machines`, and folders in
 /// `home`, the home directory, from a `~`, telling how old what it shows is by `now`, which says the time in seconds
-/// since the Unix epoch, telling the user by `notifications` of each thread that comes to want them, and showing the
-/// columns that `interface` has showing. The screen then follows the [`DaemonMessage`]s, the [`Disconnected`], and the
-/// [`Reconnected`] the app receives, bare from this machine's daemon and inside [`On`] from another's, and hands to
+/// since the Unix epoch, telling the user by `notifications` of each thread that comes to want them, drawn in the
+/// colors `look` follows, and showing the columns that `interface` has showing. The screen then follows the
+/// [`DaemonMessage`]s, the [`Disconnected`], and the [`Reconnected`] the app receives, bare from this machine's daemon and inside [`On`] from another's, and hands to
 /// `send` each message the user submits, each interrupt, each answer to a request, and each thread the user opens,
 /// starts, or deletes, with the machine whose daemon it is for: the machine of its thread, or of its row. It follows
 /// the threads that come to it by [`DaemonMessage::Opened`], and the lists that come by [`DaemonMessage::List`], and
@@ -106,20 +106,22 @@ pub fn build(
     machines: Machines,
     kept: Drafts,
     notifications: Notifications,
+    mut look: Look,
     keys: Keys,
     interface: Interface,
     now: impl Fn() -> u64 + 'static,
     send: impl FnMut(Machine, ClientMessage) -> bool + 'static,
     reach: Box<dyn Reach>,
 ) {
-    let theme = app.theme();
+    app.set_theme(look.theme(app));
+    look.follow(app);
     let (width, height) = app.size();
     // The page's, which the changes and the terminal share, its lane's, the list's, and the details'.
     let (room, lane) = (Room::new(width, height), Room::new(width, height));
     let (threads, beside) = (Room::new(width, height), Room::new(0, height));
     // Each is cut to fit, so that the bar is a row.
-    let title = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
-    let status = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+    let title = Text::new(app, "").wrap(WrapMode::None);
+    let status = Text::new(app, "").wrap(WrapMode::None);
     let margins = |row: View| row.padding_edge(Edge::Left, LEFT).padding_edge(Edge::Right, RIGHT);
     let bar = margins(View::new(app).row().justify(Justify::SpaceBetween)).child(&title).child(&status);
     // Quieter than the bar above it, but for a window near its limit, at the row's end.
@@ -127,7 +129,7 @@ pub fn build(
     let session = margins(View::new(app).row().justify(Justify::End)).child(&limits);
     session.visible(false);
     // Broken into the rows given it before it is shown.
-    let refusal = Text::new(app, "").fg(theme.error).wrap(WrapMode::None);
+    let refusal = Text::new(app, "").wrap(WrapMode::None);
     let refusal_row = margins(View::new(app)).child(&refusal).visible(false);
     // Alt+Enter is the queue and background sends' alone, and does nothing where neither works, rather than
     // OpenTUI's default of submitting.
@@ -136,20 +138,17 @@ pub fn build(
         .bind("shift+enter", EditorAction::Newline)
         .unbind("alt+enter");
     // Above the text, the files attached to the message, cut to fit, so that it is a row.
-    let tray = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None).visible(false);
+    let tray = Text::new(app, "").wrap(WrapMode::None).visible(false);
     // In place of the text, on the page of a subagent's child, as T3 Code's bar in place of its composer: what the
     // subagent runs on and where it stands, cut to fit, and at the row's end, that it runs on its own.
     let subagent_lead = Text::new(app, "").wrap(WrapMode::None);
-    let subagent_bar = View::new(app)
-        .row()
-        .justify(Justify::SpaceBetween)
-        .child(&subagent_lead)
-        .child(&Text::new(app, RUNS_ALONE).fg(theme.muted).wrap(WrapMode::None))
-        .visible(false);
+    let runs_alone = Text::new(app, RUNS_ALONE).wrap(WrapMode::None);
+    let subagent_bar =
+        View::new(app).row().justify(Justify::SpaceBetween).child(&subagent_lead).child(&runs_alone).visible(false);
     // Over a new thread's message box, as T3 Code's draft hero over its composer: what the page asks, in the middle,
     // and the key to start another way, under it, then a row's space.
     let asks = Text::new(app, "").wrap(WrapMode::None);
-    let aside = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+    let aside = Text::new(app, "").wrap(WrapMode::None);
     let hero = View::new(app)
         .column()
         .grow(1.0)
@@ -162,12 +161,8 @@ pub fn build(
     // Under the text, as T3 Code's composer footer: what a message sent now runs on, and the button that sends it.
     let footer = composer::Row::new(app, &clicks);
     // Raised from the page, with the line of the user's own words down its left side, and nothing under it.
-    let message_box = theme::block(app, theme.accent, theme.input_bg)
-        .padding_y(1)
-        .child(&tray)
-        .child(&message)
-        .child(&subagent_bar)
-        .child(&footer.view);
+    let message_box =
+        theme::block(app).padding_y(1).child(&tray).child(&message).child(&subagent_bar).child(&footer.view);
     let composer = View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&message_box);
     // Under a new thread's box, as T3 Code's context strip, its words in line with the box's own.
     let strip = composer::Row::new(app, &clicks);
@@ -175,7 +170,7 @@ pub fn build(
     strip.view.padding_edge(Edge::Left, LEFT).padding_edge(Edge::Right, RIGHT + within).visible(false);
     // Its row begins and ends a column outside the page's words, for the space that leads the keys and the one that
     // ends them.
-    let cue = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+    let cue = Text::new(app, "").wrap(WrapMode::None);
     let cue_row = View::new(app)
         .padding_edge(Edge::Left, LEFT - 1)
         .padding_edge(Edge::Right, RIGHT - 1)
@@ -183,7 +178,7 @@ pub fn build(
         .visible(false);
     // The rows under a new thread's message box, which stands in the middle of the page.
     let below = View::new(app).visible(false);
-    let others = Text::new(app, "").fg(theme.warning).wrap(WrapMode::None);
+    let others = Text::new(app, "").wrap(WrapMode::None);
     let others_row = margins(View::new(app)).child(&others).visible(false);
     let choice = Choice::new(app, &lane, &message);
     let find = FindLine::new(app, &lane);
@@ -330,7 +325,7 @@ pub fn build(
         machines,
         on,
         disconnected: HashMap::new(),
-        theme,
+        look,
         bar,
         title,
         status,
@@ -356,6 +351,7 @@ pub fn build(
         below,
         subagent_bar,
         subagent_lead,
+        runs_alone,
         message: message.clone(),
         attached: Vec::new(),
         tray,
@@ -518,6 +514,17 @@ pub fn build(
     app.on_resize({
         let screen = screen.clone();
         move |cx, _, _| screen.borrow_mut().redraw(cx.app())
+    });
+    // A terminal that says its colors changed is asked for them again, and the screen follows what it answers, as it
+    // follows each switch of Omarchy's theme.
+    app.on_color_scheme(|cx| cx.app().refresh_palette());
+    app.on_palette({
+        let screen = screen.clone();
+        move |cx, _| screen.borrow_mut().retheme(cx.app())
+    });
+    app.on_message({
+        let screen = screen.clone();
+        move |cx, Switched: &Switched| screen.borrow_mut().retheme(cx.app())
     });
     // Reached by every paste, after the widget with focus, if one has it; while the terminal opens, none has.
     app.on_paste({
@@ -1072,7 +1079,8 @@ struct Screen {
     on: Machine,
     /// Why the link to each machine's daemon is down, while it is.
     disconnected: HashMap<Machine, Disconnected>,
-    theme: Theme,
+    /// What the screen's colors are drawn from.
+    look: Look,
     /// Along the top, where the thread stands.
     bar: View,
     title: Text,
@@ -1122,6 +1130,7 @@ struct Screen {
     /// on and where it stands, the lead, and that it runs on its own.
     subagent_bar: View,
     subagent_lead: Text,
+    runs_alone: Text,
     /// Above the message box, while other threads ask the user's permission: how many, and the key to see them, and
     /// the row that holds it.
     others: Text,
@@ -2446,6 +2455,8 @@ impl Screen {
     /// the page is in the middle of; takes the keys that work now but for those that answer a request, which the panel
     /// names, for the keys view; and shares the page's rows among them.
     fn refresh(&self, app: &App) {
+        let theme = app.theme();
+        self.dress(app);
         if let Shown::Thread(conversation) = &self.shown {
             let typed = self.message.text();
             let conversation_now = conversation.borrow();
@@ -2462,14 +2473,14 @@ impl Screen {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let state = if self.rewinding_shown() { REWINDING } else { state_word(thread.state(), &self.theme).0 };
+                let state = if self.rewinding_shown() { REWINDING } else { state_word(thread.state(), &theme).0 };
                 let state = state.to_owned();
                 let project = self.list.on(self.on).project(thread.project);
                 let (project, agent) = (project.map(|project| project.title.clone()), thread.agent.clone());
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 // Beside the branch, as T3 Code shows a thread's issues and its pull requests among its details.
                 let badge = issues::badge(&thread.issues);
-                let pulls = thread.shown_pull_requests().iter().map(|link| pull_request_named(link, &self.theme));
+                let pulls = thread.shown_pull_requests().iter().map(|link| pull_request_named(link, &theme));
                 let branch = [branch, one_line(app, &badge)].into_iter().chain(pulls);
                 let branch = branch.filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
                 let stops = (conversation.interrupts(), conversation.stops());
@@ -2503,11 +2514,11 @@ impl Screen {
         };
         // In the color the list gives where the thread stands, and a link that is down in a warning's.
         let status_color = match (&self.shown, self.disconnected.contains_key(&self.on)) {
-            (_, true) => self.theme.warning,
+            (_, true) => theme.warning,
             (Shown::Thread(conversation), false) if !self.rewinding_shown() => {
-                state_word(conversation.borrow().thread().state(), &self.theme).1
+                state_word(conversation.borrow().thread().state(), &theme).1
             }
-            _ => self.theme.muted,
+            _ => theme.muted,
         };
         let status = match self.disconnected.get(&self.on) {
             Some(disconnected) => down_word(disconnected).to_owned(),
@@ -2531,7 +2542,7 @@ impl Screen {
         let (title, rest) = bar(app, title, &project, &branch, &agent, room);
         // An empty title would still take a column of the bar, which the status may need.
         self.title.visible(!title.is_empty() || !rest.is_empty());
-        self.title.set_text(vec![title.fg(self.theme.foreground).bold(), rest.into()]);
+        self.title.set_text(vec![title.fg(theme.foreground).bold(), rest.into()]);
         self.status.fg(status_color).set_text(status);
         self.detailed.set(self.say_details(app));
         let session = !self.detailed.get() && self.say_session(app, width);
@@ -2641,7 +2652,7 @@ impl Screen {
             }
         };
         if let Shown::Thread(conversation) = &self.shown {
-            self.find.show_count(conversation.borrow().found());
+            self.find.show_count(app, conversation.borrow().found());
         }
         // The page's keys are named only while it has the keyboard, as they act only then.
         let (hints, cue, aside) = match self.over {
@@ -2728,8 +2739,9 @@ impl Screen {
         let Shown::Thread(conversation) = &self.shown else { return Vec::new() };
         let conversation = conversation.borrow();
         let thread = conversation.thread();
-        let said = limits::said(&thread.limits, (self.now)(), &self.theme);
-        let said = limits::with_context(said, thread.context, &self.theme);
+        let theme = app.theme();
+        let said = limits::said(&thread.limits, (self.now)(), &theme);
+        let said = limits::with_context(said, thread.context, &theme);
         // The row's margins.
         session(app, &said, width.saturating_sub(usize::from(LEFT + RIGHT)))
             .map(|form| form.0.clone())
@@ -2814,7 +2826,7 @@ impl Screen {
         let label = |text: &str, color, lead, key, gives_way| {
             (!text.is_empty()).then(|| Label { text: one_line(app, text), color, lead, key, gives_way })
         };
-        let theme = &self.theme;
+        let theme = app.theme();
         let new = match &self.shown {
             Shown::New(new) => Some(new),
             Shown::Thread(_) => None,
@@ -3318,9 +3330,9 @@ impl Screen {
         self.list.view.width(self.threads.width()).visible(beside || listing);
         self.main.visible(beside || !listing);
         self.page.visible(beneath.is_none() || listing);
-        self.popup.fit(width, height);
+        self.popup.fit(app, width, height);
         self.popup.view.visible(self.over.is_some_and(Over::pops_up));
-        self.list.popup.fit(width, height);
+        self.list.popup.fit(app, width, height);
     }
 
     /// What shows under a dialog, or else what has the keyboard: the page, as none, or the view in its place, or the
@@ -3531,8 +3543,8 @@ impl Screen {
         }
     }
 
-    /// Does what a choice in Settings does: takes the way of telling the user of threads that want them, or the mode
-    /// new threads start in, sent to the daemon of the page shown, or shows the view of the choice in Settings' place.
+    /// Does what a choice in Settings does: takes the colors the interface follows, the way of telling the user of
+    /// threads that want them, or the mode new threads start in, sent to the daemon of the page shown, or shows the view of the choice in Settings' place.
     fn settings_act(&mut self, app: &App, act: Act) {
         match act {
             Act::Notify(mode) => {
@@ -3547,6 +3559,10 @@ impl Screen {
                 } else {
                     self.settings_view.tell("Not changed, as the daemon could not be reached.");
                 }
+            }
+            Act::Theme(choice) => {
+                self.look.choose(app, choice);
+                self.retheme(app);
             }
             Act::Accounts => self.cover(app, Over::Accounts),
             Act::Writer => self.cover(app, Over::Writer),
@@ -3573,6 +3589,8 @@ impl Screen {
         });
         settings::Held {
             machine: self.machine_named(app, self.on),
+            theme: self.look.choice(),
+            themes: self.look.offered(),
             notify: self.notifications.mode(),
             accounts: offered.map(|offered| offered.accounts.clone()).unwrap_or_default(),
             writer: offered.and_then(|offered| offered.writer.as_ref()).map(|(writer, _)| writer.clone()),
@@ -5900,6 +5918,36 @@ impl Screen {
     fn list_typed(&mut self, app: &App) {
         self.list.typed_anew();
         self.list_changed(app);
+    }
+
+    /// Colors the screen's own widgets in the theme in force, those whose colors stay as they are drawn.
+    fn dress(&self, app: &App) {
+        let theme = app.theme();
+        for quiet in [&self.title, &self.status, &self.tray, &self.runs_alone, &self.aside, &self.cue] {
+            quiet.fg(theme.muted);
+        }
+        for plain in [&self.asks, &self.subagent_lead, &self.limits] {
+            plain.fg(theme.foreground);
+        }
+        self.refusal.fg(theme.error);
+        self.others.fg(theme.warning);
+        self.message_box.border_color(theme.accent).bg(theme.input_bg);
+        self.message.in_theme(&theme);
+    }
+
+    /// Draws everything in the theme [`Look`] gives now, where that is not the one in force: what shows, and the
+    /// conversation, the terminal, and each view as it next shows.
+    fn retheme(&mut self, app: &App) {
+        let theme = self.look.theme(app);
+        if theme == app.theme() {
+            return;
+        }
+        app.set_theme(theme);
+        if let Shown::Thread(conversation) = &self.shown {
+            conversation.borrow_mut().retheme(app);
+        }
+        self.terminal.retheme(app);
+        self.redraw(app);
     }
 
     /// Shares the terminal's columns out again, and redraws all that shows, as for a terminal of a new size.

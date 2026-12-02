@@ -10,6 +10,7 @@ use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys::key_named;
 use crate::keys_line::KeysLine;
+use crate::theme::Themed;
 use crate::window::Window;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
@@ -93,6 +94,7 @@ pub struct Schedules {
     form: View,
     field_rows: Vec<FieldRow>,
     day_texts: Vec<Text>,
+    minutes: Text,
     hint: Text,
     prompt: Input,
     name: Input,
@@ -118,7 +120,6 @@ pub struct Schedules {
     /// What each request sent and unanswered was, by its number, to say what was not done.
     asked: HashMap<u64, &'static str>,
     next_request: u64,
-    theme: Theme,
     /// Where it draws.
     room: Room,
 }
@@ -174,16 +175,16 @@ const WHEN_FORMAT: &str = "%Y-%m-%d %H:%M";
 
 impl Schedules {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
-        let theme = app.theme();
         let title = Text::new(app, "").wrap(WrapMode::None);
         let zone_text = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
-        let notice = Text::new(app, "").fg(theme.error).padding_x(1).wrap(WrapMode::None).visible(false);
+        let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let input = || Input::new(app).grow(1.0);
         let (prompt, name, time, when, every) = (input(), input(), input(), input(), input());
         let form = View::new(app).column().overflow(Overflow::Hidden).visible(false);
         let day_texts: Vec<Text> =
             WEEKDAYS.iter().map(|day| Text::new(app, format!(" {day} ")).wrap(WrapMode::None)).collect();
+        let minutes = Text::new(app, " minutes").shrink(0.0).wrap(WrapMode::None);
         let form_rows = Window::new(clicks);
         for (day, text) in day_texts.iter().enumerate() {
             form_rows.row(text, FormRow::Day(day));
@@ -200,9 +201,7 @@ impl Schedules {
                     Field::Name => row.add(&name),
                     Field::Time => row.add(&time),
                     Field::When => row.add(&when),
-                    Field::Every => row
-                        .add(&every)
-                        .add(&Text::new(app, " minutes").fg(theme.muted).shrink(0.0).wrap(WrapMode::None)),
+                    Field::Every => row.add(&every).add(&minutes),
                     Field::Days => day_texts.iter().fold(row.clone(), |row, day| row.add(day)),
                     Field::Project | Field::Workspace | Field::Repeats => row.add(&value),
                 };
@@ -211,9 +210,9 @@ impl Schedules {
                 FieldRow { field, row, mark, label, value }
             })
             .collect();
-        let hint = Text::new(app, "").fg(theme.muted).padding_x(1).wrap(WrapMode::None);
+        let hint = Text::new(app, "").padding_x(1).wrap(WrapMode::None);
         form.add(&hint);
-        let keys = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
         let body = View::new(app).column().child(&rows).child(&form).child(&notice);
         let view = dialog::content(app, &title, Some(&zone_text), &body, &keys);
         named.clicked_in(&keys);
@@ -227,6 +226,7 @@ impl Schedules {
             form,
             field_rows,
             day_texts,
+            minutes,
             hint,
             prompt,
             name,
@@ -246,7 +246,6 @@ impl Schedules {
             said: None,
             asked: HashMap::new(),
             next_request: 0,
-            theme,
             room: room.clone(),
         }
     }
@@ -590,6 +589,19 @@ impl Schedules {
     /// machine named `machine` where the interface links to more than one, and, if the link is down, `down`, what the
     /// bar says of it.
     pub fn draw(&mut self, app: &App, projects: &[Project], machine: Option<&str>, now: u64, down: Option<&str>) {
+        let theme = app.theme();
+        dialog::dress(app, &self.title, Some(&self.zone_text), &self.keys);
+        self.notice.fg(theme.error);
+        for quiet in [&self.minutes, &self.hint] {
+            quiet.fg(theme.muted);
+        }
+        for input in [&self.prompt, &self.name, &self.time, &self.when, &self.every] {
+            input.in_theme(&theme);
+        }
+        for FieldRow { mark, value, .. } in &self.field_rows {
+            mark.fg(theme.foreground);
+            value.fg(theme.foreground);
+        }
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let heading = if self.adding.is_some() { "New scheduled task" } else { "Scheduled tasks" };
@@ -618,9 +630,9 @@ impl Schedules {
         };
         self.notice.set_text(notice_lines.join("\n"));
         self.notice.fg(if said.as_ref().is_some_and(|(_, refusing)| *refusing) {
-            self.theme.error
+            theme.error
         } else {
-            self.theme.foreground
+            theme.foreground
         });
         self.notice.visible(!notice_lines.is_empty());
         let keys: &[Hint] = match (&self.adding, &self.confirming) {
@@ -647,7 +659,6 @@ impl Schedules {
             self.draw_form(app, projects, inside);
             return;
         }
-        let theme = &self.theme;
         if self.tasks.is_empty() {
             let empty = if self.told { "  No scheduled tasks." } else { "  Reading the scheduled tasks…" };
             self.rows.add(&Text::new(app, cut_end(app, empty, inside)).fg(theme.muted).padding_x(1));
@@ -697,8 +708,8 @@ impl Schedules {
 
     /// Draws the form of the task being added, in `inside` columns.
     fn draw_form(&self, app: &App, projects: &[Project], inside: usize) {
+        let theme = app.theme();
         let Some(form) = &self.adding else { return };
-        let theme = &self.theme;
         let value_room = inside.saturating_sub(2 + LABEL_COLUMNS);
         let shown = fields(form.repeats);
         for FieldRow { field, row, mark, label, value } in &self.field_rows {
