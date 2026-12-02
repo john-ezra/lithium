@@ -45,8 +45,6 @@ pub struct Columns {
     pub threads: u16,
     /// The page's, or those of the view over it.
     pub page: u16,
-    /// Those of the page's lane, in its middle: the page's, at most [`LANE`].
-    pub lane: u16,
     pub details: u16,
 }
 
@@ -65,7 +63,13 @@ pub fn share(width: u16, wants: Wants) -> Columns {
     let threads = take(wants.threads, THREADS);
     let covered = wants.listing && threads == 0;
     let details = take(wants.details && !covered, DETAILS);
-    Columns { threads, page, lane: page.min(LANE), details }
+    Columns { threads, page, details }
+}
+
+/// The columns of a page `page` columns wide before its lane, and the lane's: at most [`LANE`], in its middle.
+pub fn lane(page: u16) -> (u16, u16) {
+    let lane = page.min(LANE);
+    ((page - lane) / 2, lane)
 }
 
 /// The columns and rows a view is given to draw in, as the screen last shared the terminal out. Each view that draws

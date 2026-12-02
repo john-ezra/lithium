@@ -178,21 +178,27 @@ pub fn build(
     let find = FindLine::new(app, &lane);
     let menu = Menu::new(app, &lane, &clicks);
     let body = View::new(app).column();
-    // As T3 Code's chat content lane, in the middle of the page, under the bar that spans it.
-    let middle = View::new(app)
+    // What shows under the conversation, in the page's lane, as T3 Code's composer keeps to its chat content lane.
+    let foot = View::new(app)
         .column()
-        .grow(1.0)
-        .align_self(Align::Center)
-        .child(&find.view)
-        .child(&body)
         .child(&others_row)
         .child(&cue_row)
         .child(&choice.view)
         .child(&composer)
         .child(&below)
-        // A popup over the lane, out of its flow.
+        // A popup over what is above it, out of the foot's flow.
         .child(&menu.view);
-    let page = View::new(app).column().grow(1.0).child(&bar).child(&session).child(&refusal_row).child(&middle);
+    // The bar and what is under it span the page, as T3 Code's header does, and so does the conversation, as T3 Code's
+    // timeline scrolls from anywhere in its column though what it shows keeps to the lane.
+    let page = View::new(app)
+        .column()
+        .grow(1.0)
+        .child(&bar)
+        .child(&session)
+        .child(&refusal_row)
+        .child(&find.view)
+        .child(&body)
+        .child(&foot);
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
     let keys = Rc::new(RefCell::new(keys));
     let list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
@@ -243,7 +249,7 @@ pub fn build(
             following.insert(At::new(on, thread.id));
             Shown::Thread(Conversation::new(
                 app,
-                &lane,
+                &room,
                 *thread,
                 true,
                 Children::new(on, machines.clone()),
@@ -352,7 +358,7 @@ pub fn build(
         popup,
         room,
         lane,
-        middle,
+        foot,
         threads,
         beside,
         columns: Columns::default(),
@@ -1103,10 +1109,10 @@ struct Screen {
     popup: Layer,
     /// The room of the page, and of each view in its place.
     room: Room,
-    /// The room of the page's lane, which its conversation and message box keep to.
+    /// The room of the page's lane, which the message box and what shows with it keep to.
     lane: Room,
-    /// The lane, in the page's middle.
-    middle: View,
+    /// What shows under the conversation, in the page's lane.
+    foot: View,
     /// The list's room: the threads column, or else the whole terminal.
     threads: Room,
     /// The details' room: the details column, of no columns where it does not show.
@@ -2932,7 +2938,7 @@ impl Screen {
         let reachable = self.following.contains(&At::new(machine, thread.id));
         let children = Children::new(machine, self.machines.clone());
         let conversation =
-            Conversation::new(app, &self.lane, thread, reachable, children, &self.clicks, self.now.clone());
+            Conversation::new(app, &self.room, thread, reachable, children, &self.clicks, self.now.clone());
         self.show_page(app, machine, Shown::Thread(conversation));
     }
 
@@ -3027,8 +3033,11 @@ impl Screen {
         self.columns = frame::share(width, wants);
         let beside = self.columns.threads > 0;
         self.room.set(self.columns.page, height);
-        self.lane.set(self.columns.lane, height);
-        self.middle.width(self.columns.lane);
+        let (before, lane) = frame::lane(self.columns.page);
+        self.lane.set(lane, height);
+        for view in [&self.find.view, &self.foot, &self.hero] {
+            view.margin_edge(Edge::Left, before).width(lane);
+        }
         self.beside.set(self.columns.details, height);
         self.details.view.width(self.columns.details).visible(self.columns.details > 0);
         self.threads.set(if beside { self.columns.threads } else { width }, height);
@@ -4476,7 +4485,7 @@ impl Screen {
                 let agent = thread.agent.clone();
                 let children = Children::new(machine, self.machines.clone());
                 let conversation =
-                    Conversation::new(app, &self.lane, thread, true, children, &self.clicks, self.now.clone());
+                    Conversation::new(app, &self.room, thread, true, children, &self.clicks, self.now.clone());
                 self.body.add(&conversation.borrow().view);
                 let (Starting { first, files, first_id, selection, then_new, .. }, folder) =
                     match self.replace_shown(app, machine, Shown::Thread(conversation)) {
