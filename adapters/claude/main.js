@@ -9,11 +9,12 @@
 // the plan's usage limits without the SDK's scan of local transcripts, which the adapter answers with
 // {"type":"call_result","id":...,"result":...}, holding only the fields named of what the SDK answered, or with
 // {"type":"call_error","id":...}, which says nothing of why, since what the SDK's error says is free-form and may name
-// the account; or else a user message for its prompt. Every message the SDK yields goes to stdout whole, one line
-// each, and when the query ends, the adapter exits. Each time the SDK asks permission, the
-// adapter writes {"type":"permission_request","id":...,"tool_name":...,"input":...,"options":...}, with what the
-// callback was given but its signal, and returns the result the daemon answers with; if the SDK withdraws the
-// request first, the adapter writes {"type":"permission_withdrawn","id":...}. A failure of the
+// the account; or else a user message for its prompt. Once the SDK says claude has started, the adapter writes
+// {"type":"initialized"}, with nothing of what the SDK answered, which names the account. Every message the SDK
+// yields goes to stdout whole, one line each, and when the query ends, the adapter exits. Each time the SDK asks
+// permission, the adapter writes {"type":"permission_request","id":...,"tool_name":...,"input":...,"options":...},
+// with what the callback was given but its signal, and returns the result the daemon answers with; if the SDK
+// withdraws the request first, the adapter writes {"type":"permission_withdrawn","id":...}. A failure of the
 // adapter itself is one line, {"type":"adapter_error","message":...}, and then the adapter exits. It writes nothing
 // to stderr itself: the daemon keeps only the end of what reaches there, to say why an adapter failed.
 import { query } from "@anthropic-ai/claude-agent-sdk";
@@ -165,6 +166,12 @@ const options = first.done ? undefined : parse(first.value);
 if (options !== undefined) {
   try {
     const conversation = query({ prompt: prompt(), options: { ...options, canUseTool } });
+    // The SDK waits for claude to start for as long as it takes, which a prompt only its own machine shows can make for
+    // ever, so the daemon, which gives up on it, is told when it has. A query that fails first says so as it ends.
+    conversation.initializationResult().then(
+      () => write({ type: "initialized" }),
+      () => {},
+    );
     dispatch(conversation);
     for await (const message of conversation) write(message);
     // The prompt is still waiting on stdin, which the daemon leaves open between turns.

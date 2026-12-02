@@ -198,6 +198,8 @@ const NOTHING: &[&str] = &[
     // The adapter's answers to the daemon's calls, which the call reads, and which are otherwise late.
     "call_result",
     "call_error",
+    // The adapter's word that Claude Code has started, which ends the start of a turn and nothing else.
+    "initialized",
 ];
 
 /// The subtypes of the SDK's system messages that change nothing in the conversation. A task's start, progress,
@@ -371,6 +373,18 @@ pub enum Taking {
     Between(Between),
 }
 
+/// Whether `line` is the adapter's word that the SDK says Claude Code has started.
+pub fn initialized(line: &str) -> bool {
+    serde_json::from_str(line).is_ok_and(|Kind { kind, .. }| kind == "initialized")
+}
+
+/// Whether `line` says that Claude Code is sending a request to Claude, as T3 Code reads its status.
+pub fn requests(line: &str) -> bool {
+    serde_json::from_str(line).is_ok_and(|Kind { kind, subtype, status, .. }| {
+        kind == "system" && subtype.as_deref() == Some("status") && status.as_deref() == Some("requesting")
+    })
+}
+
 /// Whether `line` says that Claude has taken up the message sent with the identifier `message`, by naming it in a
 /// line of its turn's, or of its way through Claude Code's queue once it is past being queued.
 pub fn takes_up(line: &str, message: &str) -> bool {
@@ -445,6 +459,9 @@ struct Kind {
     /// The tasks of Claude's own that run in the background, as their list says each time it changes.
     #[serde(default, deserialize_with = "lenient")]
     tasks: Option<Vec<Task>>,
+    /// What Claude Code is doing, as a system message of the subtype `status` says.
+    #[serde(default, deserialize_with = "lenient")]
+    status: Option<String>,
 }
 
 /// A task of Claude's own that runs in the background.

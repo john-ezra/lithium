@@ -17,6 +17,9 @@ function spawnAdapter() {
 
 const timedOut = (waitingFor) => new Error(`timed out after ${HANG / 1000} s waiting for ${waitingFor}`);
 
+// The adapter's word that the SDK has started, which every query that starts writes, as the SDK times it.
+const INITIALIZED = JSON.stringify({ type: "initialized" });
+
 /**
  * Writes `lines` to a fresh adapter and resolves, once it has ended, to what it wrote and how it exited. Its input is
  * closed after them, or with `open`, left open, as the daemon leaves it between turns, so that the lines must end the
@@ -32,12 +35,20 @@ function run(lines, { open = false } = {}) {
     child.on("error", reject);
     child.on("close", (code) => {
       if (child.killed) reject(timedOut("the adapter to end"));
-      else resolve({ code, stdout, stderr });
+      else resolve({ code, stdout: unstarted(stdout), stderr });
     });
     const input = lines.map((line) => line + "\n").join("");
     if (open) child.stdin.write(input);
     else child.stdin.end(input);
   });
+}
+
+/** `stdout` without the line that says the SDK has started, which these tests pass over. */
+function unstarted(stdout) {
+  return stdout
+    .split("\n")
+    .filter((line) => line !== INITIALIZED)
+    .join("\n");
 }
 
 const options = { cwd: "/home/someone/project", nested: { list: [1, "two", null] }, flag: false };
@@ -111,7 +122,8 @@ function start() {
   child.stdout.on("data", (chunk) => {
     buffered += chunk;
     for (let end = buffered.indexOf("\n"); end !== -1; end = buffered.indexOf("\n")) {
-      written.push(JSON.parse(buffered.slice(0, end)));
+      const line = buffered.slice(0, end);
+      if (line !== INITIALIZED) written.push(JSON.parse(line));
       buffered = buffered.slice(end + 1);
     }
     wake();

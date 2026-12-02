@@ -205,6 +205,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         settings: settings.clone(),
         limits: limits.clone(),
         context: Some(Context { used: 45_000, size: Some(200_000) }),
+        starting: Some(text.clone()),
         selection: selections.last().cloned(),
         tasks: vec![
             task.clone(),
@@ -613,6 +614,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::LimitsChanged { limits: Limits::NoSource },
         ThreadEvent::Selected { selection: selections[0].clone() },
         ThreadEvent::ContextChanged { context: Context { used: 999, size: None } },
+        ThreadEvent::Starting { starting: Some(text.clone()) },
+        ThreadEvent::Starting { starting: None },
         ThreadEvent::TaskStarted { task: Box::new(task.clone()) },
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone(), at: None },
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone(), at: Some(9) },

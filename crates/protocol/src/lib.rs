@@ -208,7 +208,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 68;
+pub const PROTOCOL_VERSION: u32 = 69;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1246,6 +1246,13 @@ pub enum ThreadEvent {
     ContextChanged {
         context: Context,
     },
+    /// The agent's provider is starting the running turn, which may not yet have taken up its message, as `starting`
+    /// says in words for the user, or, with none, has started it, as [`Thread::starting`] says. A provider starts only
+    /// while the daemon runs, so this is not recorded in the thread's file.
+    Starting {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        starting: Option<String>,
+    },
     /// The thread runs on `selection` from then: its agent was handed a message to run on it, or an agent launched
     /// the thread, with no message, to run on it.
     Selected {
@@ -1595,6 +1602,11 @@ pub struct Thread {
     /// the daemon does not keep: after it restarts, not known until a turn says again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Context>,
+    /// What the agent's provider is doing as it starts the running turn, before it has answered anything, in words for
+    /// the user, as T3 Code shows a provider's startup phase in a run's live row, such as "Starting Claude": none once
+    /// it has answered, and none while no turn runs. The daemon does not keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting: Option<String>,
     /// What the user chose for the agent to run on, which the thread keeps, for an agent that takes such a choice:
     /// none for one that does not.
     #[serde(default)]
@@ -2438,6 +2450,7 @@ impl Thread {
             settings: Settings::default(),
             limits: Limits::NotYetKnown,
             context: None,
+            starting: None,
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
@@ -2533,6 +2546,8 @@ impl Thread {
                     self.turn_ends.push(TurnEnd { turn, at });
                 }
                 self.ended = self.running_turn.take().or(self.ended);
+                // However the turn ended, nothing is starting it any more.
+                self.starting = None;
             }
             ThreadEvent::Seen { turn } => self.seen = *turn,
             ThreadEvent::Rewound { message } => {
@@ -2556,6 +2571,7 @@ impl Thread {
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
             ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
             ThreadEvent::ContextChanged { context } => self.context = Some(*context),
+            ThreadEvent::Starting { starting } => self.starting.clone_from(starting),
             ThreadEvent::Selected { selection } => {
                 // The runtime mode the program said it moved into was of the one the thread ran in before, until it
                 // says again; its words for its mode stay, since a program may say them before the thread records

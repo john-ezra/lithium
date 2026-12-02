@@ -124,6 +124,9 @@ pub struct Conversation {
     steps: Window<Mark>,
     /// The content kept by the daemon that opened calls asked for, by its hash.
     contents: HashMap<ContentHash, Fetched>,
+    /// Under the conversation, the live line of the turn that runs while its agent's provider is starting it after it
+    /// has opened, as T3 Code's live row shows a provider's startup phase.
+    starting: Text,
     /// Under the conversation, shown only while a message waits.
     waiting: View,
     /// How the messages that wait show, oldest first.
@@ -158,10 +161,11 @@ impl Conversation {
         now: Rc<dyn Fn() -> u64>,
     ) -> Rc<RefCell<Self>> {
         let column = View::new(app).column().gap(1);
+        let starting = Text::new(app, "").padding_edge(Edge::Left, INDENT).visible(false);
         let waiting = View::new(app).column().gap(1).visible(false);
         // Never focused, so that a click in the conversation leaves the keyboard with the message box.
         let scroll = ScrollBox::new(app).sticky(true).padding_edge(Edge::Left, BAR).content_gap(1).focusable(false);
-        scroll.add(&column).add(&waiting);
+        scroll.add(&column).add(&starting).add(&waiting);
         let panel = Panel::new(app, clicks);
         let around = View::new(app).child(&scroll);
         let view = View::new(app).column().child(&around).child(&panel.view);
@@ -203,6 +207,7 @@ impl Conversation {
                 opened_runs: HashSet::new(),
                 steps: Window::new(clicks),
                 contents: HashMap::new(),
+                starting,
                 waiting,
                 waiting_messages: Vec::new(),
                 editing: None,
@@ -465,7 +470,9 @@ impl Conversation {
 
     /// Shows each item and each waiting message of the thread not yet shown, each waiting message as it now reads,
     /// marking the one edited, and stops showing each message that no longer waits; those from the first that has
-    /// moved among the waiting are drawn again in their new order.
+    /// moved among the waiting are drawn again in their new order. How far the agent's provider has come in starting
+    /// the turn shows under the message the turn answers, where that message is: in place of its label while it waits,
+    /// as the daemon gives it to the agent, and else in the live line under the conversation.
     fn add_new(&mut self, app: &App) {
         let waiting = &self.thread.waiting;
         self.waiting_messages.retain(|row| {
@@ -493,25 +500,33 @@ impl Conversation {
             self.waiting_messages.push(WaitingRow { id: message.id, view, text, label, shown: None });
         }
         let editing = self.editing.as_ref().map(|editing| editing.message);
+        let (running, starting) = (self.thread.running_turn, self.thread.starting.as_deref());
+        let given = self.thread.next_waiting().map(|message| message.id).filter(|_| running.is_none());
         for (row, message) in self.waiting_messages.iter_mut().zip(waiting) {
             let text = wake_line(app, &self.thread, message.id).unwrap_or_else(|| message.text.clone());
             let edited = editing == Some(row.id);
-            let shown = (text, edited, message.held);
+            let label = match (edited, message.held, starting) {
+                (true, ..) => "editing",
+                // As T3 Code says of a held queue.
+                (false, true, _) => "queue paused",
+                (false, false, Some(starting)) if given == Some(message.id) => starting,
+                (false, false, _) => "waiting",
+            };
+            let shown = (text, edited, label.to_owned());
             if row.shown.as_ref() != Some(&shown) {
                 let color = if edited { self.theme.accent } else { muted };
                 row.text.set_text(shown.0.clone());
-                // As T3 Code says of a held queue.
-                let label = match (edited, message.held) {
-                    (true, _) => "editing",
-                    (false, true) => "queue paused",
-                    (false, false) => "waiting",
-                };
                 row.label.set_text(label);
                 row.view.border_color(color);
                 row.shown = Some(shown);
             }
         }
         self.waiting.visible(!self.waiting_messages.is_empty());
+        let live = starting.filter(|_| running.is_some());
+        if let Some(starting) = live {
+            self.starting.set_text(vec![call_mark(ItemState::Open, &self.theme), format!(" {starting}").into()]);
+        }
+        self.starting.visible(live.is_some());
         while let Some(item) = self.thread.items.get(self.drawn) {
             let (id, shown) = (item.id, self.way_to_show(app, item));
             if matches!(item.kind, ItemKind::UserMessage | ItemKind::Wake) {
@@ -3000,6 +3015,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::SettingsChanged { .. }
         | ThreadEvent::LimitsChanged { .. }
         | ThreadEvent::ContextChanged { .. }
+        | ThreadEvent::Starting { .. }
         | ThreadEvent::Selected { .. }
         | ThreadEvent::TaskStarted { .. }
         | ThreadEvent::TaskEnded { .. }
@@ -3026,8 +3042,8 @@ struct WaitingRow {
     view: View,
     text: Text,
     label: Text,
-    /// What it shows, whether as edited, and whether as held, once it shows anything.
-    shown: Option<(String, bool, bool)>,
+    /// What it shows, whether as edited, and the label under it, once it shows anything.
+    shown: Option<(String, bool, String)>,
 }
 
 /// The user's waiting message that the message box edits.

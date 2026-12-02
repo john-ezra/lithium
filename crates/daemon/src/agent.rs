@@ -559,6 +559,13 @@ impl Turn {
         self.record.show_context(context);
     }
 
+    /// The agent's program is starting the turn, as `starting` says in words for the user, as T3 Code's startup phase
+    /// reads, or, with none, has answered in it, which every client of the thread is told and the daemon keeps only
+    /// while the turn runs. It does not take up the message the turn answers.
+    pub fn starting(&mut self, starting: Option<&str>) {
+        self.record.show_starting(starting);
+    }
+
     pub fn complete(&mut self, OpenItem(item): OpenItem) {
         self.record.end(item, ThreadEvent::ItemCompleted { item, at: None });
     }
