@@ -7,11 +7,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-/// The columns of the threads column, as T3 Code's sidebar is 256 pixels by default.
-pub const THREADS: u16 = 32;
+/// The columns of the threads column: wider than T3 Code's default sidebar of 256 pixels, some 32 columns, so that
+/// more of each thread's title shows.
+pub const THREADS: u16 = 36;
 
 /// The columns of the details column.
-pub const DETAILS: u16 = 36;
+pub const DETAILS: u16 = 40;
 
 /// The columns the page keeps before a column shows beside it, as T3 Code keeps its main column 640 pixels.
 pub const PAGE_LEAST: u16 = 80;
