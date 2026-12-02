@@ -22,7 +22,7 @@ use crate::thread::{HeldSummary, ListChange, Listing, Sent, Thread};
 use crate::tools::Tools;
 use crate::writer::{Write, Writer};
 use lithium_protocol::{
-    CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStatus, ItemId, Model,
+    CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStatus, Head, ItemId, Model,
     ModelList, NewWorktree, Project, ProjectId, ProjectRepository, Remembered, Removable, RuntimeMode, Selection,
     SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
@@ -1186,6 +1186,12 @@ impl Daemon {
             }
             files::find(&git, &folder, &query).await
         }
+    }
+
+    /// Where `folder` stands in Git now, as [`Git::head`] reads it; nothing for a folder that is not an absolute path.
+    pub(crate) fn head(&self, folder: &str) -> impl Future<Output = Option<Head>> + Send + 'static {
+        let (git, folder) = (self.git.clone(), PathBuf::from(folder));
+        async move { if folder.is_absolute() { git.head(&folder).await } else { None } }
     }
 
     /// The threads that match `query`, as [`crate::search`] finds them.

@@ -896,6 +896,21 @@ impl List {
         projects.find(|(_, project)| project.folder == folder).map(|(_, project)| project)
     }
 
+    /// The folder of a project of each machine in the group of the project of `machine` whose folder is `folder`, the
+    /// first of each machine's, as T3 Code finds the machines of a project by its logical key; none where the list does
+    /// not hold that project.
+    pub fn group_folders(&self, machine: Machine, folder: &str) -> Vec<(Machine, String)> {
+        let at = self.projects.iter().find(|(at, project)| at.machine == machine && project.folder == folder);
+        let Some(group) = at.and_then(|(at, _)| self.group(self.key_of(*at)?)) else { return Vec::new() };
+        let mut folders: Vec<(Machine, String)> = Vec::new();
+        for (at, project) in group.members() {
+            if folders.iter().all(|(listed, _)| *listed != at.machine) {
+                folders.push((at.machine, project.folder.clone()));
+            }
+        }
+        folders
+    }
+
     /// Chooses the row of the project `id`, whose new thread the screen shows.
     pub fn choose_project(&mut self, id: ProjectAt) {
         self.cursor = self.key_of(id).map(Spot::Project);

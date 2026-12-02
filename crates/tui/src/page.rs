@@ -22,6 +22,8 @@ pub struct Wants {
     pub cue: bool,
     /// The lines of the message box's text, at least one.
     pub message: u16,
+    /// Whether the message box has its footer under its text, as every box but that of a subagent's child does.
+    pub footer: bool,
 }
 
 /// What the request or the question that asks would take.
@@ -53,6 +55,8 @@ pub struct Rows {
     pub cue: u16,
     /// The lines of the message box's text, which show only with a line, and with the [`BOX_ROWS`] around them.
     pub message: u16,
+    /// The footer under the message box's text, which shows with the box if it wants one.
+    pub footer: u16,
 }
 
 /// The rows the message box takes besides the lines of its text: the space above and below them.
@@ -65,7 +69,7 @@ pub const CONVERSATION_LEAST: u16 = 5;
 pub const CONVERSATION_BESIDE_SESSION: u16 = 3;
 
 /// The rows of a page `height` rows high that each part of `wants` gets. Kept first, in this order: the bar; the
-/// message box with one line and the rows around it; and the keys that answer the request with the first row of its
+/// message box with one line, the rows around it, and its footer; and the keys that answer the request with the first row of its
 /// line, which says what they answer, whole or not at all. Then, as far as the rows go: the rest of the request's
 /// line; the choice of a worktree for a new thread, or find's line; what the page says of the daemon; the notice; the
 /// cue; the message box's further lines; the conversation, to [`CONVERSATION_LEAST`]; the glance; and the conversation all that is left.
@@ -74,7 +78,9 @@ pub const CONVERSATION_BESIDE_SESSION: u16 = 3;
 pub fn share(height: u16, wants: Wants) -> Rows {
     let mut left = Left(height);
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };
-    rows.message = left.take_whole(BOX_ROWS + 1).min(1);
+    let footer = u16::from(wants.footer);
+    rows.message = left.take_whole(BOX_ROWS + footer + 1).min(1);
+    rows.footer = footer.min(rows.message);
     if let Some(request) = wants.request.filter(|request| request.keys > 0)
         && left.take_whole(request.keys.saturating_add(1)) > 0
     {
@@ -137,13 +143,22 @@ mod tests {
     fn the_rows_given_never_come_to_more_than_the_page_has() {
         let asks = |line, glance, keys| Some(Request { line, glance, keys });
         let little = Wants { message: 1, ..Wants::default() };
-        let much = Wants { session: true, refusal: 3, choice: 1, notice: true, cue: true, message: 8, request: None };
+        let much = Wants {
+            session: true,
+            refusal: 3,
+            choice: 1,
+            notice: true,
+            cue: true,
+            message: 8,
+            footer: true,
+            request: None,
+        };
         for request in [None, asks(2, 1, 2), asks(3, 0, 4), asks(1, 6, 1)] {
             for wants in [Wants { request, ..little }, Wants { request, ..much }] {
                 for height in 0..=40 {
                     let given = share(height, wants);
 
-                    let message = if given.message > 0 { given.message + BOX_ROWS } else { 0 };
+                    let message = if given.message > 0 { given.message + BOX_ROWS + given.footer } else { 0 };
                     let parts = [given.bar, given.session, given.conversation, given.gap, given.line, given.glance];
                     let below = [given.keys, given.choice, given.refusal, given.notice, given.cue, message];
                     let total: u16 = parts.iter().chain(&below).sum();

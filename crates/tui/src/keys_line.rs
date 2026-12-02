@@ -56,6 +56,11 @@ impl Line {
         Self { keys }
     }
 
+    /// The line whose `keys` a click presses, each in its columns.
+    pub fn keyed(keys: Vec<(Range<usize>, KeyEvent)>) -> Self {
+        Self { keys }
+    }
+
     /// The line that names `hints` in order from the column `from`, as [`Line::of`] makes it.
     pub fn naming(app: &App, from: usize, hints: &[&Hint], wide: usize) -> Self {
         let named: Vec<(String, Option<KeyEvent>)> =
