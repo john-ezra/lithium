@@ -3,7 +3,7 @@ use crate::accounts::{Accounts, Launching, Provided, Provider};
 use crate::agent::{Agent, Commander, Constructor, ListFuture, Lister};
 use crate::checkpoint::Checkpoints;
 use crate::files;
-use crate::git::{Git, Made};
+use crate::git::{Git, Made, WorkTree};
 use crate::git_actions::Acting;
 use crate::head::Heads;
 use crate::linear::{self, Linear};
@@ -22,9 +22,9 @@ use crate::thread::{HeldSummary, ListChange, Listing, Sent, Thread};
 use crate::tools::Tools;
 use crate::writer::{Write, Writer};
 use lithium_protocol::{
-    CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStatus, Head, ItemId, Model,
-    ModelList, NewWorktree, Project, ProjectId, ProjectRepository, Remembered, Removable, RuntimeMode, Selection,
-    SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
+    CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStanding, GitStatus, ItemId,
+    Model, ModelList, NewWorktree, Project, ProjectId, ProjectRepository, Remembered, Removable, RuntimeMode,
+    Selection, SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -1188,10 +1188,20 @@ impl Daemon {
         }
     }
 
-    /// Where `folder` stands in Git now, as [`Git::head`] reads it; nothing for a folder that is not an absolute path.
-    pub(crate) fn head(&self, folder: &str) -> impl Future<Output = Option<Head>> + Send + 'static {
+    /// Where `folder` stands in Git now: in a repository at the head [`Git::head`] reads, in none, as
+    /// [`Git::work_tree`] finds it, or unsaid where Git cannot say, as of a folder that is not an absolute path.
+    pub(crate) fn standing(&self, folder: &str) -> impl Future<Output = GitStanding> + Send + 'static {
         let (git, folder) = (self.git.clone(), PathBuf::from(folder));
-        async move { if folder.is_absolute() { git.head(&folder).await } else { None } }
+        async move {
+            if !folder.is_absolute() {
+                return GitStanding::Unsaid;
+            }
+            match git.work_tree(&folder).await {
+                WorkTree::Inside(_) => git.head(&folder).await.map_or(GitStanding::Unsaid, GitStanding::At),
+                WorkTree::Outside => GitStanding::Outside,
+                WorkTree::Unsaid => GitStanding::Unsaid,
+            }
+        }
     }
 
     /// The threads that match `query`, as [`crate::search`] finds them.

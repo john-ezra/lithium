@@ -56,7 +56,7 @@ use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
 use lithium_protocol::{
-    Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, Head, ItemId, ItemKind,
+    Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, ItemId, ItemKind,
     ModelList, NewWorktree, OptionValue, Organize, Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode,
     ScheduleAct, ScheduledTask, Selection, SendId, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadState,
     Upload,
@@ -1092,9 +1092,8 @@ struct Screen {
     footer: composer::Row,
     /// Under a new thread's message box, where it is to run.
     strip: composer::Row,
-    /// Where each folder a new thread was shown in stands in Git, by its machine, as its daemon last said: on a
-    /// branch, at a commit, or in no repository.
-    heads: HashMap<(Machine, String), Option<Head>>,
+    /// Where each folder a new thread was shown in stands in Git, by its machine, as its daemon last said.
+    heads: HashMap<(Machine, String), GitStanding>,
     /// The folder a daemon was last asked where it stands in Git, by its machine, until it answers.
     head_asked: Option<(Machine, String)>,
     /// Above the message box, while the page is in the middle of something that has keys of its own, such as find or
@@ -1682,12 +1681,12 @@ impl Screen {
                 self.refresh(app);
             }
             DaemonMessage::Commands { .. } => {}
-            DaemonMessage::Head { folder, head } => {
+            DaemonMessage::Head { folder, standing } => {
                 let at = (machine, folder.clone());
                 if self.head_asked.as_ref() == Some(&at) {
                     self.head_asked = None;
                 }
-                if self.heads.insert(at, head.clone()).as_ref() != Some(head) {
+                if self.heads.insert(at, standing.clone()).as_ref() != Some(standing) {
                     self.refresh(app);
                 }
             }
@@ -2852,7 +2851,7 @@ impl Screen {
             let chooses = host.or_else(|| key(Command::Worktree));
             left.extend(label(workspace, theme.muted, STRIP_LEAD, chooses, 2));
             // A new worktree starts from the commit the folder is at, which T3 Code names by its branch.
-            if let Some(Some(head)) = self.head_of(new) {
+            if let Some(GitStanding::At(head)) = self.head_of(new) {
                 let at = branch_shown(app, Some(head), false);
                 let branch = if worktree { format!("From {at}") } else { at };
                 right.extend(label(&branch, theme.muted, STRIP_LEAD, None, 3));
@@ -2865,15 +2864,18 @@ impl Screen {
     }
 
     /// Where the folder of the new thread `new` stands in Git, as the daemon of the page last said, once it has.
-    fn head_of(&self, new: &New) -> Option<&Option<Head>> {
+    fn head_of(&self, new: &New) -> Option<&GitStanding> {
         self.heads.get(&(self.on, new.folder.clone()))
     }
 
     /// Whether the new thread shown may choose its workspace, as T3 Code offers it: in a project, which a thread
-    /// without one is not, whose folder is in a Git repository, or may be while its daemon has yet to say.
+    /// without one is not, whose folder is in a Git repository, or may be while its daemon has yet to say, or cannot.
+    /// A new worktree chosen stays offered, to be taken back, where its daemon says since that there is none, and
+    /// goes with the first message, for the daemon to refuse, rather than start the thread in the folder unasked.
     fn offers_workspace(&self) -> bool {
         let Shown::New(new) = &self.shown else { return false };
-        !new.folder.is_empty() && !self.alone() && self.head_of(new).is_none_or(Option::is_some)
+        let outside = self.head_of(new) == Some(&GitStanding::Outside);
+        !new.folder.is_empty() && !self.alone() && (!outside || self.choice.is_on())
     }
 
     /// Asks the daemon of the page where the folder of the new thread shown stands in Git, for its strip, as T3 Code's
@@ -5132,8 +5134,7 @@ impl Screen {
         if self.editing().is_some() {
             return self.end_edit(app, Edited::Saved);
         }
-        // A worktree asked for where none can be made, as T3 Code has it, is the folder's own checkout.
-        let (worktree, alone) = (self.choice.wanted().filter(|_| self.offers_workspace()), self.alone());
+        let (worktree, alone) = (self.choice.wanted(), self.alone());
         let files = self.attached.clone();
         // What a new thread starts on is settled as its first message is sent, and holds however often it is sent.
         let starts = match &self.shown {

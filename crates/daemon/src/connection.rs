@@ -518,10 +518,10 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     ClientMessage::Head { folder } => {
-                        let (head, outbox) = (daemon.head(&folder), outbox.clone());
+                        let (standing, outbox) = (daemon.standing(&folder), outbox.clone());
                         reading.spawn(async move {
-                            let head = head.await;
-                            let _ = outbox.send(DaemonMessage::Head { folder, head }).await;
+                            let standing = standing.await;
+                            let _ = outbox.send(DaemonMessage::Head { folder, standing }).await;
                         });
                         continue;
                     }

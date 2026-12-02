@@ -576,6 +576,19 @@ pub enum Head {
     Detached(String),
 }
 
+/// Where a folder a new thread is to start in stands in Git, as the daemon reads it, as T3 Code's status of it says
+/// whether it is a repository, apart from a status not had.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitStanding {
+    /// In a repository, at this head.
+    At(Head),
+    /// In no repository.
+    Outside,
+    /// Git could not say.
+    Unsaid,
+}
+
 /// The user's answer to an agent's request for permission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -748,11 +761,10 @@ pub enum DaemonMessage {
         entries: Vec<FileEntry>,
         truncated: bool,
     },
-    /// Where `folder` stands in Git, as the [`ClientMessage::Head`] of it asked: on a branch, or at a commit and on
-    /// none; or `None` for a folder in no repository, or where Git cannot say.
+    /// Where `folder` stands in Git, as the [`ClientMessage::Head`] of it asked.
     Head {
         folder: String,
-        head: Option<Head>,
+        standing: GitStanding,
     },
     /// The threads the [`ClientMessage::Search`] numbered `request` found: those whose title, branch, or project
     /// matched, best first, at most 20, and then, best first, at most 10 others whose messages matched.
