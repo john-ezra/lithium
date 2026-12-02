@@ -7367,6 +7367,24 @@ mod tests {
         assert_eq!(unnamed(&sent_without.borrow()), [start(Some("test"), PROJECT)]);
     }
 
+    /// A new worktree chosen while the daemon has yet to say where the folder stands in Git goes with the first
+    /// message whatever it says then, whether Git could not say or the folder is in no repository, for the daemon to
+    /// refuse: started in the folder itself, the thread's work would land in the user's own checkout unasked.
+    #[test]
+    fn a_new_worktree_chosen_before_git_answers_goes_with_the_first_message_whatever_git_says() {
+        for standing in [GitStanding::Unsaid, GitStanding::Outside] {
+            let (app, sent) = new_thread(Some("test"), PROJECT);
+            app.press("ctrl+g");
+            app.press("tab");
+            app.type_text("Hello");
+            app.proxy().send(DaemonMessage::Head { folder: PROJECT.to_owned(), standing: standing.clone() }).unwrap();
+            settled(&app);
+            app.press("enter");
+
+            assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(None)], "{standing:?}");
+        }
+    }
+
     /// A start in a worktree the daemon refuses keeps its choice, to send again as it was or to change; a new thread
     /// chosen afterwards starts in its folder itself until ctrl+g says otherwise.
     #[test]
@@ -8372,7 +8390,14 @@ mod tests {
             let (agents, remembered) = (vec![agent.to_owned()], Default::default());
             let threads = vec![summary(1, folder, "Fix the list", ThreadState::Idle)];
             let projects = projects_of(&threads);
-            DaemonMessage::List { choosing: agents.clone(), agents, accounts: Vec::new(), remembered, projects, threads }
+            DaemonMessage::List {
+                choosing: agents.clone(),
+                agents,
+                accounts: Vec::new(),
+                remembered,
+                projects,
+                threads,
+            }
         };
         app.proxy().send(On { machine: Machine::HERE, said: list("test", "/home/someone/lithium") }).unwrap();
         app.proxy().send(On { machine: mini, said: list("other", "/Users/someone/lithium") }).unwrap();
