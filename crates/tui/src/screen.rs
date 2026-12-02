@@ -724,13 +724,16 @@ struct New {
     stage: Stage,
     /// What the user chose for it to run on, which goes with it, and which its first message carries.
     choice: Option<Box<Selection>>,
+    /// The mode, and whether it plans, of what the user chose for it, which go with it to another machine where the
+    /// rest of the choice cannot, as T3 Code keeps a draft's runtime mode apart from the model it seeds again.
+    mode: Option<(RuntimeMode, bool)>,
 }
 
 impl New {
     /// The thread yet to start in `folder`, on `agent` if it is named, its first message being typed, with nothing
     /// chosen for it.
     fn named(agent: Option<String>, folder: String) -> Self {
-        Self { folder, named: agent, carried: None, stage: Stage::Typing, choice: None }
+        Self { folder, named: agent, carried: None, stage: Stage::Typing, choice: None, mode: None }
     }
 
     /// The thread yet to start in `folder`, asked for from a page on `agent`, whose thread runs on `selection`.
@@ -2934,9 +2937,9 @@ impl Screen {
     }
 
     /// Moves the new thread shown, yet to start, to `machine`, to start in `folder` there, as T3 Code retargets a
-    /// draft to another machine: what is typed and attached stays, and so does the worktree asked for; the agent named
-    /// for it, with the model chosen on it, and the agent of the page it was asked for from go with it where that
-    /// machine's daemon runs them, and else it starts on what a new thread there would.
+    /// draft to another machine: what is typed and attached stays, and so do the worktree asked for and the mode
+    /// chosen; the agent named for it, with the model chosen on it, and the agent of the page it was asked for from go
+    /// with it where that machine's daemon runs them, and else it starts on the model a new thread there would.
     fn move_new(&mut self, app: &App, machine: Machine, folder: String) {
         if machine == self.on || !self.to_start() {
             return;
@@ -3849,7 +3852,10 @@ impl Screen {
                 let thread = conversation.borrow().thread().id;
                 self.chosen.insert(At::new(self.on, thread), selection);
             }
-            Shown::New(new) => (new.named, new.choice) = (Some(agent), Some(Box::new(selection))),
+            Shown::New(new) => {
+                new.mode = Some((selection.mode, selection.plan));
+                (new.named, new.choice) = (Some(agent), Some(Box::new(selection)));
+            }
         }
     }
 
@@ -3869,7 +3875,10 @@ impl Screen {
                 let agent = self.new_agent(self.on, new)?;
                 let carried = new.carried.as_deref().filter(|(carried, _)| *carried == agent);
                 let carried = carried.and_then(|(_, selection)| selection.as_ref());
-                new.choice.as_deref().cloned().or_else(|| self.starts_on(self.on, &agent, &new.folder, carried))
+                let selection = new.choice.as_deref().cloned();
+                let selection = selection.or_else(|| self.starts_on(self.on, &agent, &new.folder, carried))?;
+                let (mode, plan) = new.mode.unwrap_or((selection.mode, selection.plan));
+                Some(Selection { mode, plan, ..selection })
             }
         }
     }
@@ -8351,20 +8360,22 @@ mod tests {
     }
 
     /// A new thread moved to another machine before its first message starts on that machine, in its folder of the
-    /// project, with what was typed for it: the page's own machine and folder would put the work in the wrong place.
+    /// project, with what was typed for it, and in the mode chosen for it though that machine has not its agent: the
+    /// page's own machine and folder would put the work in the wrong place, and a wider mode would let the agent act
+    /// unasked.
     #[test]
-    fn a_new_thread_moved_to_another_machine_starts_there_in_that_machines_folder() {
+    fn a_new_thread_moved_to_another_machine_starts_there_in_that_machines_folder_and_mode() {
         let start = Start::New { agent: None, folder: "/home/someone/lithium".to_owned() };
         let (app, machines, sent) = among(80, 24, start, &["mini"], |_| Machine::HERE);
         let mini = machines.named("mini").unwrap();
-        let list = |folder: &str| {
-            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+        let list = |agent: &str, folder: &str| {
+            let (agents, remembered) = (vec![agent.to_owned()], Default::default());
             let threads = vec![summary(1, folder, "Fix the list", ThreadState::Idle)];
             let projects = projects_of(&threads);
-            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
+            DaemonMessage::List { choosing: agents.clone(), agents, accounts: Vec::new(), remembered, projects, threads }
         };
-        app.proxy().send(On { machine: Machine::HERE, said: list("/home/someone/lithium") }).unwrap();
-        app.proxy().send(On { machine: mini, said: list("/Users/someone/lithium") }).unwrap();
+        app.proxy().send(On { machine: Machine::HERE, said: list("test", "/home/someone/lithium") }).unwrap();
+        app.proxy().send(On { machine: mini, said: list("other", "/Users/someone/lithium") }).unwrap();
         settled(&app);
         for (machine, request) in repositories_asked() {
             let home = if machine == mini { "/Users/someone" } else { "/home/someone" };
@@ -8373,6 +8384,11 @@ mod tests {
                 vec![ProjectRepository { project, repository: Some("github.com/someone/lithium".to_owned()) }];
             app.proxy().send(On { machine, said: DaemonMessage::Repositories { request, projects } }).unwrap();
         }
+        app.press("alt+a");
+        while !settled(&app).lines().any(|line| line.contains("› ") && line.contains("Supervised")) {
+            app.press("up");
+        }
+        app.press("enter");
         app.type_text("Port it");
         app.press("alt+h");
         app.press("down");
@@ -8380,6 +8396,9 @@ mod tests {
         let moved = settled(&app);
         sent.borrow_mut().clear();
         app.press("enter");
+        let thread = Thread { selection: Some(Selection::default()), ..Thread::new(THREAD, "other", "/Users/someone") };
+        app.proxy().send(On { machine: mini, said: DaemonMessage::Opened { thread } }).unwrap();
+        settled(&app);
 
         assert!(boxed(&moved).contains("Port it"), "{moved}");
         let started = sent.borrow().iter().find_map(|(machine, message)| match message {
@@ -8387,6 +8406,15 @@ mod tests {
             _ => None,
         });
         assert_eq!(started, Some((mini, "/Users/someone/lithium".to_owned())));
+        let modes: Vec<_> = sent
+            .borrow()
+            .iter()
+            .filter_map(|(machine, message)| match message {
+                ClientMessage::Send { selection, .. } => Some((*machine, selection.as_ref().map(|chosen| chosen.mode))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modes, [(mini, Some(RuntimeMode::ApprovalRequired))]);
     }
 
     /// Ctrl+L on a thread of another machine shows nothing of this machine's Linear connection and issues while that
