@@ -12,7 +12,7 @@ use crate::find::{self, Look};
 use crate::fit::{
     broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
 };
-use crate::frame::Room;
+use crate::frame::{self, Room};
 use crate::keys::{Hint, key_named};
 use crate::keys_line::{self, Line, Named};
 use crate::machine::{Children, ThreadAt};
@@ -63,7 +63,7 @@ pub struct Conversation {
     showing: bool,
     /// The rows the page gives the conversation and the panel's parts.
     given: page::Rows,
-    /// Where it draws, and the room's width as the conversation was last drawn for it.
+    /// Where it draws, and the width of the room's lane as the conversation was last drawn for it.
     room: Room,
     width: u16,
     /// The request or the questions that ask, as the panel shows them.
@@ -176,7 +176,7 @@ impl Conversation {
                 reachable,
                 showing: false,
                 given: page::Rows::default(),
-                width: room.width(),
+                width: frame::lane(room.width()).1,
                 room: room.clone(),
                 asking: None,
                 delegated: Vec::new(),
@@ -277,15 +277,23 @@ impl Conversation {
         self.children.of(self.thread.task(id)?)
     }
 
-    /// The columns inside the panel: the room's width but for what a block across the page takes.
-    fn panel_room(&self) -> usize {
-        usize::from(self.room.width().saturating_sub(BLOCK_SIDES))
+    /// The columns of the page before its lane, the lane's, which what the conversation shows keeps to, and those after
+    /// it.
+    fn lane(&self) -> (u16, u16, u16) {
+        let page = self.room.width();
+        let (before, lane) = frame::lane(page);
+        (before, lane, page - before - lane)
     }
 
-    /// The columns for what the agent says and does: the room's width but for the margin on its left and what it is
-    /// set in by, and on its right the scrollbar and the gap before it, kept whether or not the scrollbar shows.
+    /// The columns inside the panel: the lane's but for what a block across it takes.
+    fn panel_room(&self) -> usize {
+        usize::from(self.lane().1.saturating_sub(BLOCK_SIDES))
+    }
+
+    /// The columns for what the agent says and does: the lane's but for the margin on its left and what it is set in
+    /// by, and on its right the scrollbar and the gap before it, kept whether or not the scrollbar shows.
     fn conversation_room(&self) -> usize {
-        usize::from(self.room.width()).saturating_sub(3 + usize::from(INDENT))
+        usize::from(self.lane().1).saturating_sub(3 + usize::from(INDENT))
     }
 
     /// Takes it that the conversation is on screen with the keyboard, or that something covers it or has the keyboard
@@ -306,7 +314,7 @@ impl Conversation {
         }
     }
 
-    /// What the panel would show of the request or the question that asks, in rows at the room's width, if one
+    /// What the panel would show of the request or the question that asks, in rows at the lane's width, if one
     /// asks. Its keys want the rows that naming them takes, and a question's choices a row each with them; and none
     /// while they cannot act or the panel is too narrow for one of them whole.
     pub fn wants(&self, app: &App) -> Option<page::Request> {
@@ -335,7 +343,7 @@ impl Conversation {
     /// Takes the rows the page gives the conversation, the gap above the panel, and the panel's parts, as `rows`
     /// says, and draws them.
     pub fn fit(&mut self, app: &App, rows: page::Rows) {
-        if self.width != self.room.width() {
+        if self.width != self.lane().1 {
             self.refit(app);
         }
         let was = self.in_view();
@@ -344,10 +352,17 @@ impl Conversation {
         let clear = u16::from(rows.conversation >= CLEAR_FROM);
         self.around.padding_y(clear).height(rows.conversation).visible(rows.conversation > 0);
         self.scroll.height(rows.conversation - 2 * clear);
-        // The content's own margin on the right, which sets it off from the scrollbar at the terminal's edge, and is
-        // as wide as both where no scrollbar shows, so that a message ends in the same column either way.
-        self.scroll.content_view().padding_edge(Edge::Right, if self.scrolls() { 1 } else { 2 });
-        self.panel.view.padding_edge(Edge::Top, rows.gap);
+        // The content keeps to the lane, the scrollbar at the page's edge. Its own margin on the right sets it off from
+        // the scrollbar, and is as wide as both where no scrollbar shows, so that a message ends in the same column
+        // either way.
+        let (before, _, after) = self.lane();
+        let right = after + if self.scrolls() { 1 } else { 2 };
+        self.scroll.content_view().padding_edge(Edge::Left, before).padding_edge(Edge::Right, right);
+        self.panel
+            .view
+            .padding_edge(Edge::Top, rows.gap)
+            .margin_edge(Edge::Left, before)
+            .margin_edge(Edge::Right, after);
         self.seen(app, was);
         self.draw_panel(app);
     }
@@ -376,10 +391,10 @@ impl Conversation {
         }
     }
 
-    /// Draws again, for the room's width, what is cut to it: the rows of steps, of requests, and of questions, and
+    /// Draws again, for the lane's width, what is cut to it: the rows of steps, of requests, and of questions, and
     /// the lines of runs, in one pass over the thread, since a thread may hold thousands of them.
     fn refit(&mut self, app: &App) {
-        self.width = self.room.width();
+        self.width = self.lane().1;
         let thread = &self.thread;
         let mut drawing = Drawing {
             room: 0,
@@ -419,9 +434,9 @@ impl Conversation {
         }
     }
 
-    /// Draws the thread afresh, in new widgets, for the room's width.
+    /// Draws the thread afresh, in new widgets, for the lane's width.
     fn draw_afresh(&mut self, app: &App) {
-        self.width = self.room.width();
+        self.width = self.lane().1;
         self.column.clear();
         self.steps.afresh();
         self.items.clear();

@@ -111,8 +111,9 @@ pub fn build(
 ) {
     let theme = app.theme();
     let (width, height) = app.size();
-    // The page's, which the changes and the terminal share, the list's, and the details'.
-    let (room, threads, beside) = (Room::new(width, height), Room::new(width, height), Room::new(0, height));
+    // The page's, which the changes and the terminal share, its lane's, the list's, and the details'.
+    let (room, lane) = (Room::new(width, height), Room::new(width, height));
+    let (threads, beside) = (Room::new(width, height), Room::new(0, height));
     // Each is cut to fit, so that the bar is a row.
     let title = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
     let status = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
@@ -173,10 +174,22 @@ pub fn build(
     let others = Text::new(app, "").fg(theme.warning).wrap(WrapMode::None);
     let others_row = margins(View::new(app)).child(&others).visible(false);
     let clicks = Clicks::default();
-    let choice = Choice::new(app, &room, &message);
-    let find = FindLine::new(app, &room);
-    let menu = Menu::new(app, &room, &clicks);
+    let choice = Choice::new(app, &lane, &message);
+    let find = FindLine::new(app, &lane);
+    let menu = Menu::new(app, &lane, &clicks);
     let body = View::new(app).column();
+    // What shows under the conversation, in the page's lane, as T3 Code's composer keeps to its chat content lane.
+    let foot = View::new(app)
+        .column()
+        .child(&others_row)
+        .child(&cue_row)
+        .child(&choice.view)
+        .child(&composer)
+        .child(&below)
+        // A popup over what is above it, out of the foot's flow.
+        .child(&menu.view);
+    // The bar and what is under it span the page, as T3 Code's header does, and so does the conversation, as T3 Code's
+    // timeline scrolls from anywhere in its column though what it shows keeps to the lane.
     let page = View::new(app)
         .column()
         .grow(1.0)
@@ -185,13 +198,7 @@ pub fn build(
         .child(&refusal_row)
         .child(&find.view)
         .child(&body)
-        .child(&others_row)
-        .child(&cue_row)
-        .child(&choice.view)
-        .child(&composer)
-        .child(&below)
-        // A popup over the page, out of its flow.
-        .child(&menu.view);
+        .child(&foot);
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
     let keys = Rc::new(RefCell::new(keys));
     let list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
@@ -350,6 +357,8 @@ pub fn build(
         main,
         popup,
         room,
+        lane,
+        foot,
         threads,
         beside,
         columns: Columns::default(),
@@ -1100,6 +1109,10 @@ struct Screen {
     popup: Layer,
     /// The room of the page, and of each view in its place.
     room: Room,
+    /// The room of the page's lane, which the message box and what shows with it keep to.
+    lane: Room,
+    /// What shows under the conversation, in the page's lane.
+    foot: View,
     /// The list's room: the threads column, or else the whole terminal.
     threads: Room,
     /// The details' room: the details column, of no columns where it does not show.
@@ -2534,6 +2547,8 @@ impl Screen {
             None => (hints, cue, aside),
             Some(_) => (Vec::new(), Vec::new(), None),
         };
+        // What shows in the lane is cut to the lane.
+        let width = usize::from(self.lane.width());
         let room = width.saturating_sub(margins);
         self.asks.set_text(self.asks(app, room));
         self.aside.set_text(self.aside_keys.beside(app, &Vec::from_iter(aside), room));
@@ -2787,7 +2802,7 @@ impl Screen {
             Shown::Thread(conversation) => Some(conversation),
             Shown::New(_) => None,
         };
-        let inside = width.saturating_sub(BLOCK_SIDES);
+        let inside = self.lane.width().saturating_sub(BLOCK_SIDES);
         // Cut to one line of the box, so that an empty box, which is measured by it, wants one.
         let words = conversation.is_some_and(|conversation| conversation.borrow().takes_words());
         let placeholder = if words { WORDS_PLACEHOLDER } else { PLACEHOLDER };
@@ -3018,6 +3033,11 @@ impl Screen {
         self.columns = frame::share(width, wants);
         let beside = self.columns.threads > 0;
         self.room.set(self.columns.page, height);
+        let (before, lane) = frame::lane(self.columns.page);
+        self.lane.set(lane, height);
+        for view in [&self.find.view, &self.foot, &self.hero] {
+            view.margin_edge(Edge::Left, before).width(lane);
+        }
         self.beside.set(self.columns.details, height);
         self.details.view.width(self.columns.details).visible(self.columns.details > 0);
         self.threads.set(if beside { self.columns.threads } else { width }, height);

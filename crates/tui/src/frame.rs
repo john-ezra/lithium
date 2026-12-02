@@ -16,6 +16,11 @@ pub const DETAILS: u16 = 36;
 /// The columns the page keeps before a column shows beside it, as T3 Code keeps its main column 640 pixels.
 pub const PAGE_LEAST: u16 = 80;
 
+/// The columns the page's conversation and message box keep to, in the middle of a page wider, as T3 Code's composer
+/// and timeline keep to its 46rem chat content lane. The terminal's classic width, near both opencode's home prompt of
+/// 75 columns and 46rem in cells of 8 to 9 pixels.
+pub const LANE: u16 = 80;
+
 /// A column that shows beside the page, which the user can hide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Column {
@@ -59,6 +64,12 @@ pub fn share(width: u16, wants: Wants) -> Columns {
     let covered = wants.listing && threads == 0;
     let details = take(wants.details && !covered, DETAILS);
     Columns { threads, page, details }
+}
+
+/// The columns of a page `page` columns wide before its lane, and the lane's: at most [`LANE`], in its middle.
+pub fn lane(page: u16) -> (u16, u16) {
+    let lane = page.min(LANE);
+    ((page - lane) / 2, lane)
 }
 
 /// The columns and rows a view is given to draw in, as the screen last shared the terminal out. Each view that draws
