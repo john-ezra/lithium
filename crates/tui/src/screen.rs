@@ -346,6 +346,7 @@ pub fn build(
         footer,
         strip,
         heads: HashMap::new(),
+        head_asked: None,
         cue,
         cue_row,
         hero,
@@ -436,6 +437,17 @@ pub fn build(
                 if changed {
                     screen.redraw(cx.app());
                 }
+            }
+        }
+    });
+
+    // The branch a new thread's folder is on is read again while its page shows, as T3 Code's server watches the
+    // folder's HEAD while a draft shows it, so that a checkout made elsewhere shows before the thread starts there.
+    app.set_interval(HEADS_EVERY, {
+        let screen = Rc::downgrade(&screen);
+        move |_| {
+            if let Some(screen) = screen.upgrade() {
+                screen.borrow_mut().look_at_head();
             }
         }
     });
@@ -1083,6 +1095,8 @@ struct Screen {
     /// Where each folder a new thread was shown in stands in Git, by its machine, as its daemon last said: on a
     /// branch, at a commit, or in no repository.
     heads: HashMap<(Machine, String), Option<Head>>,
+    /// The folder a daemon was last asked where it stands in Git, by its machine, until it answers.
+    head_asked: Option<(Machine, String)>,
     /// Above the message box, while the page is in the middle of something that has keys of its own, such as find or
     /// an edit, the row that names them, and the row that holds it.
     cue: Text,
@@ -1365,6 +1379,9 @@ const COUNTS_EVERY: Duration = Duration::from_secs(1);
 
 /// How often the keybindings file is looked at for a change, which T3 Code's server watches for.
 const KEYS_EVERY: Duration = Duration::from_secs(1);
+
+/// How often the folder of a new thread shown is asked where it stands in Git, which T3 Code's server watches for.
+const HEADS_EVERY: Duration = Duration::from_secs(2);
 
 /// The columns a model's name or a mode is cut to, so that the beginning of a long one, as a cloud provider's model
 /// identifier is, shows where the footer has room for it.
@@ -1666,8 +1683,13 @@ impl Screen {
             }
             DaemonMessage::Commands { .. } => {}
             DaemonMessage::Head { folder, head } => {
-                self.heads.insert((machine, folder.clone()), head.clone());
-                self.refresh(app);
+                let at = (machine, folder.clone());
+                if self.head_asked.as_ref() == Some(&at) {
+                    self.head_asked = None;
+                }
+                if self.heads.insert(at, head.clone()).as_ref() != Some(head) {
+                    self.refresh(app);
+                }
             }
             DaemonMessage::Browsed { request, listed } => {
                 if self.list.browsed(machine, *request, listed.clone()) {
@@ -2862,7 +2884,17 @@ impl Screen {
             return;
         }
         let folder = new.folder.clone();
-        (self.send)(self.on, ClientMessage::Head { folder });
+        if (self.send)(self.on, ClientMessage::Head { folder: folder.clone() }) {
+            self.head_asked = Some((self.on, folder));
+        }
+    }
+
+    /// Asks again where the folder of the new thread shown stands in Git, while its page shows and the last ask has
+    /// been answered.
+    fn look_at_head(&mut self) {
+        if self.head_asked.is_none() && self.page_shows() {
+            self.ask_head();
+        }
     }
 
     /// The machines the new thread shown can start on, each with the folder it would start in there, as T3 Code's
