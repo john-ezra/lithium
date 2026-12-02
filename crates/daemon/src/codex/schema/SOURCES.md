@@ -4,7 +4,7 @@
 
 | What | Where it comes from |
 | --- | --- |
-| The program that printed it | `codex-cli 0.172.0`, built from the release tag `rust-v0.172.0` of `github.com/openai/codex`, tag object `fc3036dba44468096953f0e832f3fecd3adc0228`, commit `3d86e43b075adeba2193ec5c22ac92f55afd82e6` |
+| The program that printed it | `codex-cli 0.173.0`, built from the release tag `rust-v0.173.0` of `github.com/openai/codex`, tag object `1920a2494b8717bb64337a9b49a3fac4af586109`, commit `fcff6f6317b59220fa4a928b10c8f75cc706960d` |
 | `LICENSE` | `LICENSE` at that commit, unchanged |
 | `NOTICE` | `NOTICE` at that commit, unchanged |
 
@@ -18,13 +18,9 @@
 
 It adds one member of its own, `codex`, naming the version that printed the schema, and writes the result with each object's members in name order. Nothing it keeps is otherwise changed: the descriptions and titles are Codex's.
 
-## Added by hand
-
-The `thread/revert` branch of `ClientRequest` and the definition `v2/ThreadRevertParams` it refers to were added by hand, in the shape and words of the neighbouring branches and of T3 Code's generated copy of Codex's schema (`packages/effect-codex-app-server/src/_generated/schema.gen.ts`), because the work that first sent `thread/revert` could not run `codex`. The next run of `bin/codex-schema`, which now keeps `thread/revert`, replaces them with what Codex prints, and `bin/codex-schema --check` says whether that differs.
-
 ## What was left out
 
-- Every definition of the bundle's 788 that the messages Lithium speaks do not refer to.
+- Every definition of the bundle's 962 that the messages Lithium speaks do not refer to.
 - Every branch of the four unions for a method Lithium does not speak.
 - The other files the generator writes beside the bundle: one schema for each message, and the `v1` and `v2` folders of them.
 

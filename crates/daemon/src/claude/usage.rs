@@ -2,7 +2,7 @@
 //! for them: the five-hour window, the seven-day window of every model's use, and the weekly window of each family of
 //! models the plan counts apart, such as Fable's, which what Claude Code says unasked during a turn cannot name. The
 //! daemon asks a thread's adapter as each turn ends, and hears the answer whenever it next reads that adapter, so that
-//! no turn waits on it.
+//! no turn waits on it; and, outside any turn, an adapter started only to ask.
 
 use super::translate::{self, Answered, Each, lenient};
 use crate::account::Account;
@@ -15,7 +15,7 @@ const WEEK: u32 = 7 * 24 * 60;
 
 /// What the adapter passes on of the SDK's answer: the windows Lithium reads, each with how much of it is used and when
 /// it resets, and the name of the models a scoped one counts, and nothing else of the plan or the account.
-fn fields() -> Value {
+pub(super) fn fields() -> Value {
     let window = ["utilization", "resets_at"];
     let scoped = ["display_name", "utilization", "resets_at"];
     json!([{"rate_limits": [{"five_hour": window, "seven_day": window, "model_scoped": scoped}]}])
@@ -56,7 +56,7 @@ impl Usage {
 
 /// The windows `answer` tells of, each in Lithium's own values. A scoped window of a family of models Lithium does not
 /// know is not shown, since its name is the provider's to choose.
-fn limits(answer: Value) -> Vec<Limit> {
+pub(super) fn limits(answer: Value) -> Vec<Limit> {
     let Ok(Answer { rate_limits: Some(limits) }) = serde_json::from_value(answer) else { return Vec::new() };
     let window =
         |minutes: u32, models| Window { minutes: NonZeroU32::new(minutes).expect("a window spans time"), models };

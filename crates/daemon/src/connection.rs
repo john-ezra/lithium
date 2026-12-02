@@ -137,6 +137,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         let (threads, changes, projects) = daemon.list();
                         followed.spawn(follow_list(daemon.clone(), changes, outbox.clone()));
                         daemon.read_heads();
+                        daemon.asking().look();
                         let list = DaemonMessage::List {
                             agents: daemon.agents(),
                             choosing: daemon.choosing(),

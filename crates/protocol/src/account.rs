@@ -27,7 +27,7 @@ pub struct Account {
     /// own login or the variables it reads, as T3 Code offers Claude and Codex no choice of method.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignIn>,
-    /// The user's usage limits on it, as its provider last said during a turn.
+    /// The user's usage limits on it, as its provider last said of them.
     pub limits: Limits,
 }
 

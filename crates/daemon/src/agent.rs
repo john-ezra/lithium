@@ -105,6 +105,13 @@ pub type Lister = Arc<dyn Fn() -> ListFuture + Send + Sync>;
 
 pub type ListFuture = Pin<Box<dyn Future<Output = ModelList> + Send>>;
 
+/// Asks an account's provider for the user's usage limits on it, for no thread and outside any turn, as T3 Code asks:
+/// each window its program says, or `None` where it says none, as a program that is not signed in, signs in with an
+/// API key, which no plan's limits apply to, or does not start or answer says none.
+pub type Asker = Arc<dyn Fn() -> AskFuture + Send + Sync>;
+
+pub type AskFuture = Pin<Box<dyn Future<Output = Option<Vec<Limit>>> + Send>>;
+
 /// Lists the commands and skills an agent offers a message in a folder, an absolute path, asking its provider there.
 pub type Commander = Arc<dyn Fn(&Path) -> CommandsFuture + Send + Sync>;
 

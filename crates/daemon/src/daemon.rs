@@ -1,11 +1,12 @@
 use crate::account::Account;
 use crate::accounts::{Accounts, Launching, Provided, Provider};
-use crate::agent::{Agent, Commander, Constructor, ListFuture, Lister};
+use crate::agent::{Agent, Asker, Commander, Constructor, ListFuture, Lister};
 use crate::checkpoint::Checkpoints;
 use crate::files;
 use crate::git::{Git, Made, WorkTree};
 use crate::git_actions::Acting;
 use crate::head::Heads;
+use crate::limits::Asking;
 use crate::linear::{self, Linear};
 use crate::machines::Machines;
 use crate::naming::BranchNaming;
@@ -56,6 +57,9 @@ struct Registry {
     listers: BTreeMap<String, Lister>,
     /// How each agent whose provider lists commands and skills for a message lists them.
     commanders: BTreeMap<String, Commander>,
+    /// How each agent that is one of the user's accounts is asked for its usage limits outside any turn, where its
+    /// provider can be.
+    askers: BTreeMap<String, Asker>,
     /// The folders in which each agent whose provider says when its commands change has had them change.
     changing: BTreeMap<String, broadcast::Receiver<PathBuf>>,
     /// The agents whose providers learn the models they offer as they go, whose lists are not held.
@@ -131,13 +135,17 @@ impl Agents {
     /// Registers the account `id` of the provider named `kind`, whose program is started as `launching` says.
     pub(crate) fn add(&self, id: &str, kind: &str, launching: Launching) {
         let Some((_, provider, _)) = self.providers.iter().find(|(named, ..)| named == kind) else { return };
-        let Provided { constructor, lister, commander, changed, live, writer } = (provider.agent)(launching.clone());
+        let Provided { constructor, lister, commander, asker, changed, live, writer } =
+            (provider.agent)(launching.clone());
         let mut registry = self.registry.write().expect("the agents are consistent");
         registry.launchings.insert(id.to_owned(), launching);
         registry.first.get_or_insert_with(|| id.to_owned());
         registry.constructors.insert(id.to_owned(), constructor);
         registry.listers.insert(id.to_owned(), lister);
         registry.commanders.insert(id.to_owned(), commander);
+        if let Some(asker) = asker {
+            registry.askers.insert(id.to_owned(), asker);
+        }
         if let Some(changed) = changed {
             registry.changing.insert(id.to_owned(), changed);
         }
@@ -155,6 +163,7 @@ impl Agents {
         registry.constructors.remove(id);
         registry.listers.remove(id);
         registry.commanders.remove(id);
+        registry.askers.remove(id);
         registry.changing.remove(id);
         registry.live.remove(id);
         registry.launchings.remove(id);
@@ -188,6 +197,11 @@ impl Agents {
 
     fn lister(&self, name: &str) -> Option<Lister> {
         self.read().listers.get(name).cloned()
+    }
+
+    /// How each agent that is one of the user's accounts is asked for its usage limits, by its name, where it can be.
+    pub(crate) fn askers(&self) -> Vec<(String, Asker)> {
+        self.read().askers.iter().map(|(name, asker)| (name.clone(), asker.clone())).collect()
     }
 
     fn commander(&self, name: &str) -> Option<Commander> {
@@ -271,8 +285,11 @@ pub(crate) struct Daemon {
     /// The folders the user added, under which the threads are kept. Never taken while `threads` is held, but by
     /// [`Self::list`].
     projects: Arc<Projects>,
-    /// The account each agent's threads run under, by the agent's name, once a thread of it has started.
+    /// The account each agent's threads run under, by the agent's name, once a thread of it has started or it has been
+    /// asked for its limits.
     limits: AccountLimits,
+    /// When each account was last asked for its limits outside any turn.
+    asking: Asking,
     /// The user's accounts with the providers, each an agent among `agents`.
     accounts: Accounts,
     /// The models each agent offers, by the agent's name, once its provider has listed them, with the options offered
@@ -331,7 +348,23 @@ impl AccountLimits {
         account
     }
 
-    /// The limits of the account of the agent named `name`, once a thread of it has started.
+    /// The account of the agent registered as `name`, whose provider is asked for its limits, as [`limits`] says.
+    ///
+    /// [`limits`]: crate::limits
+    fn asked(&self, name: &str) -> Account {
+        let mut accounts = self.0.lock().expect("the accounts are consistent");
+        accounts.entry(name.to_owned()).or_insert_with(|| Account::telling(true, self.1.clone())).clone()
+    }
+
+    /// Forgets what was heard of the limits of the account of the agent named `name`, if there is one, as
+    /// [`Account::forget`] says.
+    fn forget(&self, name: &str) {
+        if let Some(account) = self.0.lock().expect("the accounts are consistent").get(name) {
+            account.forget();
+        }
+    }
+
+    /// The limits of the account of the agent named `name`, once a thread of it has started or it has been asked.
     fn limits(&self, name: &str) -> Option<lithium_protocol::Limits> {
         self.0.lock().expect("the accounts are consistent").get(name).map(Account::limits)
     }
@@ -541,6 +574,7 @@ impl Daemon {
             list,
             projects,
             limits,
+            asking: Asking::default(),
             accounts,
             models,
             schedules,
@@ -1415,6 +1449,26 @@ impl Daemon {
         self.agents.read().listers.keys().cloned().collect()
     }
 
+    /// Whether any client follows the list, for whom the accounts' limits are asked for.
+    pub(crate) fn followed(&self) -> bool {
+        self.list.receiver_count() > 0
+    }
+
+    /// When each account was last asked for its limits.
+    pub(crate) fn asking(&self) -> &Asking {
+        &self.asking
+    }
+
+    /// How each account whose provider can be asked for its limits outside any turn is asked, by the account's id.
+    pub(crate) fn askers(&self) -> Vec<(String, Asker)> {
+        self.agents.askers()
+    }
+
+    /// The account `id`, which is being asked for its limits.
+    pub(crate) fn account_asked(&self, id: &str) -> Account {
+        self.limits.asked(id)
+    }
+
     /// The user's accounts with the providers, each with its limits.
     pub(crate) fn accounts(&self) -> Vec<lithium_protocol::Account> {
         self.accounts.listed(&self.agents, |id| self.limits.limits(id))
@@ -1422,10 +1476,16 @@ impl Daemon {
 
     /// Carries out `change` to the accounts, as [`Accounts::change`] says, and tells the list, returning the id of
     /// the account changed. The models an account offers are asked of its program again after a change, which may
-    /// have changed them.
+    /// have changed them, and so are its limits, after any change but a new name.
     pub(crate) fn change_account(&self, change: lithium_protocol::AccountChange) -> Result<String, String> {
+        // Every change but a new name has the account's program start otherwise, which may sign it in to another
+        // account of the provider's, as T3 Code takes a new snapshot of an instance whose settings changed.
+        let starts_otherwise = !matches!(change, lithium_protocol::AccountChange::Rename { .. });
         let id = self.accounts.change(&self.agents, change)?;
         self.models.lock().expect("the models are consistent").remove(&id);
+        if starts_otherwise {
+            self.asking.afresh(&id, || self.limits.forget(&id));
+        }
         for (agent, commander, changed) in self.agents.take_changing() {
             tokio::spawn(tell_commands(agent, commander, changed, self.list.downgrade()));
         }
@@ -2060,6 +2120,7 @@ mod tests {
                     constructor,
                     lister: TestAgent::lister(),
                     commander,
+                    asker: None,
                     changed: None,
                     live: false,
                     writer: None,
@@ -2133,7 +2194,15 @@ mod tests {
                 Box::pin(std::future::ready(CommandList::Listed { commands: Vec::new(), skills: Vec::new() }))
                     as crate::agent::CommandsFuture
             });
-            Provided { constructor, lister: TestAgent::lister(), commander, changed: None, live: false, writer: None }
+            Provided {
+                constructor,
+                lister: TestAgent::lister(),
+                commander,
+                asker: None,
+                changed: None,
+                live: false,
+                writer: None,
+            }
         });
         let provider = Provider {
             name: "Antigravity".to_owned(),

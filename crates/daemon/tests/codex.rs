@@ -1567,7 +1567,7 @@ async fn with_nobody_signed_in_to_codex_the_message_is_not_sent_and_the_user_is_
 async fn a_codex_that_cannot_say_who_is_signed_in_to_it_is_not_sent_the_message() {
     let refused = json!({"id": 1, "error": {"code": -32601, "message": "No such method."}});
     let garbled_answer = json!({"id": 1, "result": {"account": null}});
-    let versions = "Lithium follows codex-cli 0.172.0, and this is Codex 0.999.0.";
+    let versions = "Lithium follows codex-cli 0.173.0, and this is Codex 0.999.0.";
     let garbled = format!("Codex said whether anyone is signed in to it in a way Lithium cannot follow. {versions}");
     let mut cases = vec![
         (refused, format!("Codex did not say whether anyone is signed in to it: No such method. {versions}")),
@@ -1883,7 +1883,7 @@ async fn a_message_lithium_cannot_follow_fails_the_turn_naming_both_codexes_and_
             (
                 Failure,
                 "Codex wrote what Lithium cannot follow, so this turn was stopped. Lithium follows codex-cli \
-                 0.172.0, and this is Codex 0.999.0.",
+                 0.173.0, and this is Codex 0.999.0.",
                 false
             ),
             (UserMessage, "Second", false),

@@ -15,8 +15,8 @@ pub use translate::takes_up;
 use crate::account::Account;
 use crate::accounts::Launching;
 use crate::agent::{
-    Agent, Commander, EndedFuture, FromUser, Lister, NotRewound, OpenItem, RewindFuture, Start, Turn, TurnFailed,
-    TurnFuture, WakeFuture,
+    Agent, Asker, Commander, EndedFuture, FromUser, Lister, NotRewound, OpenItem, RewindFuture, Start, Turn,
+    TurnFailed, TurnFuture, WakeFuture,
 };
 use crate::attachments;
 use crate::child::group::Groups;
@@ -25,7 +25,7 @@ use crate::guidance::{Guidance, Tools};
 use crate::subagents::Subagents;
 use crate::tools::{Bridge, Issued, Server};
 use lithium_protocol::{
-    Answer, CommandList, Context, ItemId, ItemKind, ModelList, RuntimeMode, Selection, Takes, ThreadId,
+    Answer, CommandList, Context, ItemId, ItemKind, Limit, ModelList, RuntimeMode, Selection, Takes, ThreadId,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -385,6 +385,39 @@ impl Claude {
                 }
             })
         })
+    }
+
+    /// How Claude is asked for the user's usage limits outside any turn, as T3 Code asks: through the SDK's usage
+    /// call, of an adapter started only to ask, in the daemon's own folder, for no thread, which is sent no prompt. As
+    /// T3 Code's does, the session it starts runs none of the user's hooks and none of their tool servers, and is not
+    /// kept, since it is started again every few minutes and is no conversation.
+    pub fn asker(&self) -> Asker {
+        let claude = self.clone();
+        Arc::new(move || {
+            let claude = claude.clone();
+            Box::pin(async move { claude.limits().await })
+        })
+    }
+
+    async fn limits(&self) -> Option<Vec<Limit>> {
+        let here = std::env::current_dir().ok().filter(|folder| folder.to_str().is_some())?;
+        let on = On { mode: "default", ..On::default() };
+        let mut options = self.agent(&here, None).options(&on, None).ok()?;
+        options["persistSession"] = json!(false);
+        options["settings"] = json!({"disableAllHooks": true});
+        options["mcpServers"] = json!({});
+        options["strictMcpConfig"] = json!(true);
+        if let Some(environment) = options["env"].as_object_mut() {
+            // Claude Code finds the claude.ai account's tool servers apart from any setting.
+            environment.insert("ENABLE_CLAUDEAI_MCP_SERVERS".to_owned(), json!("false"));
+        }
+        let adapter = (self.launch)(None, None).await.ok()?;
+        let mut kept = Kept::new(adapter, On::default(), None);
+        kept.adapter.send(&options);
+        match kept.call(json!({"type": "usage", "fields": usage::fields()})).await? {
+            Answered::With(answer) => Some(usage::limits(answer)).filter(|windows| !windows.is_empty()),
+            Answered::Refused => None,
+        }
     }
 
     /// How Claude lists the commands and skills it offers a message in a folder: as its own program says there, from

@@ -20,6 +20,9 @@ pub const NOT_YET_KNOWN: &str = "not yet known";
 /// What says of the limits that the agent's provider offers no way to hear of them.
 const NO_SOURCE: &str = "no source";
 
+/// What says of the limits that the agent's provider, asked, said none.
+const NOT_AVAILABLE: &str = "not available";
+
 /// The ways to say a thread's limits, each fullest first, and each the same as the one before it or less of it.
 pub struct Said {
     /// Those that give way before the model and the mode do.
@@ -50,6 +53,7 @@ pub fn said(limits: &Limits, now: u64, theme: &Theme) -> Said {
     let windows = match limits {
         Limits::NoSource => return words(&format!("limits: {NO_SOURCE}")),
         Limits::NotYetKnown => return words(&format!("limits: {NOT_YET_KNOWN}")),
+        Limits::Unavailable => return words(&format!("limits: {NOT_AVAILABLE}")),
         Limits::Heard { windows } => windows,
     };
     let windows: Vec<Window> = windows.iter().map(|heard| Window::of(heard, now)).collect();
@@ -95,6 +99,7 @@ pub fn gauged(limits: &Limits, now: u64, theme: &Theme) -> Gauged {
     let windows = match limits {
         Limits::NoSource => return Gauged::Unknown(NO_SOURCE),
         Limits::NotYetKnown => return Gauged::Unknown(NOT_YET_KNOWN),
+        Limits::Unavailable => return Gauged::Unknown(NOT_AVAILABLE),
         Limits::Heard { windows } => windows,
     };
     let windows: Vec<Window> = windows.iter().map(|heard| Window::of(heard, now)).collect();

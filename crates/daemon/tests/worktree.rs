@@ -617,10 +617,11 @@ async fn a_thread_whose_worktree_was_deleted_by_hand_says_so_and_sends_the_agent
     assert!(thread.worktree, "the thread forgot the daemon made its worktree");
 }
 
-/// The daemon itself, `lithiumd`, to serve at `path` with its home beside the socket, as [`known`] runs it.
+/// The daemon itself, `lithiumd`, to serve at `path` with its home beside the socket, as [`known`] runs it, but with
+/// no provider's program on its `PATH`.
 fn lithiumd(path: &SocketPath) -> Command {
     let mut command = known(env!("CARGO_BIN_EXE_lithiumd"));
-    command.env("LITHIUM_HOME", path.home()).env("LITHIUM_SOCKET", &path.0);
+    command.env("LITHIUM_HOME", path.home()).env("LITHIUM_SOCKET", &path.0).env("PATH", path.without_providers());
     command
 }
 
@@ -1170,10 +1171,9 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
     );
     std::fs::write(stand_in.join("git"), script).unwrap();
     std::fs::set_permissions(stand_in.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path_given = std::env::join_paths(
-        std::iter::once(stand_in.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
+    let path_given =
+        std::env::join_paths(std::iter::once(stand_in.clone()).chain(std::env::split_paths(&path.without_providers())))
+            .unwrap();
     let environment = [("GIT_ALLOW_PROTOCOL", Path::new("ssh")), ("PATH", Path::new(&path_given))];
     let _daemon = Daemon::start(&path, &environment);
     // Listing has the daemon ask Git, as a read, whether its home is inside a repository, once, before any making.
