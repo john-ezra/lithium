@@ -386,6 +386,7 @@ impl Spawned {
         let process = command
             .env("LITHIUM_HOME", path.home())
             .env("LITHIUM_SOCKET", &path.0)
+            .env("PATH", path.without_providers())
             .env("SHELL", "/bin/sh")
             .env("HOME", &home)
             .env("ENV", "")

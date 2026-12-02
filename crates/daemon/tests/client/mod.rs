@@ -49,6 +49,24 @@ impl SocketPath {
     pub fn state(&self) -> PathBuf {
         Home::at(self.home()).userdata()
     }
+
+    /// The test's `PATH`, after a folder beside the socket of stand-ins for each provider's program, `node` for
+    /// Claude's adapter, `codex` and `agy`, which end at once, failing. A daemon run as a program asks every provider
+    /// for the user's usage limits as soon as a client lists, and would otherwise start the user's own programs,
+    /// signed in as the user, in the folder the tests run in.
+    pub fn without_providers(&self) -> std::ffi::OsString {
+        use std::os::unix::fs::PermissionsExt;
+        let stand_ins = self.0.parent().unwrap().join("providers");
+        if !stand_ins.exists() {
+            std::fs::create_dir(&stand_ins).unwrap();
+            for program in ["node", "codex", "agy"] {
+                std::fs::write(stand_ins.join(program), "#!/bin/sh\nexit 1\n").unwrap();
+                std::fs::set_permissions(stand_ins.join(program), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let rest = std::env::var_os("PATH").unwrap_or_default();
+        std::env::join_paths(std::iter::once(stand_ins).chain(std::env::split_paths(&rest))).unwrap()
+    }
 }
 
 impl Drop for SocketPath {

@@ -48,6 +48,12 @@ impl Asking {
         due
     }
 
+    /// When the first of `ids` is next due, one never asked being due now.
+    fn next(&self, ids: impl IntoIterator<Item = String>) -> Instant {
+        let (asked, now) = (self.lock(), Instant::now());
+        ids.into_iter().map(|id| asked.get(&id).map_or(now, |at| *at + EVERY)).min().unwrap_or(now + EVERY)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.asked.lock().expect("the times asked are consistent")
@@ -57,24 +63,27 @@ impl Asking {
 /// Asks for the limits of `daemon`'s accounts as this module says, for as long as the future runs.
 pub(crate) async fn run(daemon: Arc<Daemon>) {
     loop {
-        if daemon.followed() {
-            let asking = daemon.asking();
-            let askers: HashMap<String, _> = daemon.askers().into_iter().collect();
-            let mut asked = JoinSet::new();
-            for id in asking.due(askers.keys().cloned()) {
-                let (account, asker) = (daemon.account_asked(&id), askers[&id].clone());
-                asked.spawn(async move {
-                    match asker().await {
-                        Some(windows) => account.hear(windows),
-                        None => account.none_said(),
-                    }
-                });
-            }
-            asked.join_all().await;
+        let looking = daemon.asking().looking.notified();
+        if !daemon.followed() {
+            looking.await;
+            continue;
         }
+        let asking = daemon.asking();
+        let askers: HashMap<String, _> = daemon.askers().into_iter().collect();
+        let mut asked = JoinSet::new();
+        for id in asking.due(askers.keys().cloned()) {
+            let (account, asker) = (daemon.account_asked(&id), askers[&id].clone());
+            asked.spawn(async move {
+                match asker().await {
+                    Some(windows) => account.hear(windows),
+                    None => account.none_said(),
+                }
+            });
+        }
+        asked.join_all().await;
         tokio::select! {
-            () = tokio::time::sleep(EVERY) => {}
-            () = daemon.asking().looking.notified() => {}
+            () = tokio::time::sleep_until(asking.next(askers.into_keys())) => {}
+            () = looking => {}
         }
     }
 }
