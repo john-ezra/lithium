@@ -324,7 +324,7 @@ impl Changes {
         let (width, height) = self.room.size();
         let notes = self.notes(app, width).len();
         let files = self.files_read();
-        let rest = usize::from(height).saturating_sub(2 + notes);
+        let rest = usize::from(height).saturating_sub(1 + self.keys_rows() + notes);
         if files == 0 {
             return Parts { listed: 0, rule: false, change: rest };
         }
@@ -385,8 +385,37 @@ impl Changes {
         if lines.len() <= most {
             return lines;
         }
-        let fits = usize::from(self.room.height()).saturating_sub(2);
+        let fits = usize::from(self.room.height()).saturating_sub(1 + self.keys_rows());
         partial.iter().take(fits).map(|note| cut_end(app, note, room)).collect()
+    }
+
+    /// The rows the keys take, as last drawn, and one before they ever are.
+    fn keys_rows(&self) -> usize {
+        self.named.rows().max(1)
+    }
+
+    /// The keys that work in the view now, with `threads` and `terminal` as [`Self::draw`] has them.
+    fn key_names(
+        &mut self,
+        app: &App,
+        reachable: bool,
+        (threads, terminal): (&Option<Hint>, &Option<Hint>),
+    ) -> Vec<Hint> {
+        let (width, files, parts) = (self.room.width(), self.files_read(), self.parts(app));
+        let scrolls = parts.change > 0 && self.chosen_rows(app) > parts.change;
+        let other_way = if self.side_by_side { Hint::own("s", "one column") } else { Hint::own("s", "side by side") };
+        let keys = [
+            Some(Hint::own("esc", "back")),
+            (files > 1).then_some(Hint::own("tab", "file")),
+            (files > 0 && width >= SIDE_BY_SIDE_LEAST).then_some(other_way),
+            (!self.turns.is_empty()).then_some(Hint::own("←→", "turn")),
+            scrolls.then_some(Hint::own("↑↓", "scroll")),
+            reachable.then_some(Hint::own("r", "read again")),
+            threads.clone(),
+            Some(Hint::own("ctrl+c", "quit")),
+            terminal.clone().filter(|_| reachable),
+        ];
+        keys.into_iter().flatten().collect()
     }
 
     /// Draws the view as it stands, with the word for the link to the daemon while it is `down`, and the keys that
@@ -428,23 +457,15 @@ impl Changes {
             .set_text(notes.join("\n"))
             .height(u16::try_from(notes.len()).unwrap_or(0))
             .visible(!notes.is_empty());
-        let files = self.files_read();
-        let parts = self.parts(app);
-        let scrolls = parts.change > 0 && self.chosen_rows(app) > parts.change;
-        let other_way = if self.side_by_side { Hint::own("s", "one column") } else { Hint::own("s", "side by side") };
-        let keys = [
-            Some(Hint::own("esc", "back")),
-            (files > 1).then_some(Hint::own("tab", "file")),
-            (files > 0 && width >= SIDE_BY_SIDE_LEAST).then_some(other_way),
-            (!self.turns.is_empty()).then_some(Hint::own("←→", "turn")),
-            scrolls.then_some(Hint::own("↑↓", "scroll")),
-            reachable.then_some(Hint::own("r", "read again")),
-            threads,
-            Some(Hint::own("ctrl+c", "quit")),
-            terminal.filter(|_| reachable),
-        ];
-        let keys: Vec<Hint> = keys.into_iter().flatten().collect();
+        // Whether the change scrolls depends on the rows the keys leave it, and the keys name it only where it does.
+        let rows = self.keys_rows();
+        let keys = self.key_names(app, reachable, (&threads, &terminal));
         self.keys.set_text(self.named.row(app, keys, usize::from(width)));
+        if self.keys_rows() != rows {
+            let keys = self.key_names(app, reachable, (&threads, &terminal));
+            self.keys.set_text(self.named.row(app, keys, usize::from(width)));
+        }
+        let parts = self.parts(app);
         self.files.clear();
         self.rows.clear();
         let said = match &self.state {
@@ -1015,7 +1036,7 @@ mod tests {
             "4 6 fn run() {}",
         ];
         assert_eq!(rows(&one_column)[..13], expected, "{one_column}");
-        assert!(rows(&one_column).last().unwrap().starts_with("esc back · tab file · s side by side"), "{one_column}");
+        assert!(one_column.contains("esc back · tab file · s side by side"), "{one_column}");
         let paired = [
             "@@ -1,4 +1,5 @@",
             "1 use std::io; │ 1 use std::io;",
@@ -1191,9 +1212,13 @@ mod tests {
         let line = |frame: &str, at: usize| rows(frame)[at].clone();
         assert_eq!(line(&first, 4), "1 + line 1", "{first}");
         assert_eq!(line(&down, 3), "1 + line 1", "{down}");
-        // A page is the 20 rows the change has, of the terminal's 24.
-        assert_eq!(line(&page, 3), "21 + line 21", "{page}");
-        assert_eq!(rows(&end).iter().rev().nth(1).unwrap(), "5000 + line 5000", "{end}");
+        // A page is the 19 rows the change has, of the terminal's 24, the keys taking two.
+        assert_eq!(line(&page, 3), "20 + line 20", "{page}");
+        assert_eq!(
+            (line(&end, 3).as_str(), line(&end, 21).as_str()),
+            ("4982 + line 4982", "5000 + line 5000"),
+            "{end}"
+        );
         assert_eq!(home, first);
     }
 

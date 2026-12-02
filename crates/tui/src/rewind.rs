@@ -164,7 +164,9 @@ impl Rewind {
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let said = wrapped(app, SAID, inside);
-        let room = usize::from(height).saturating_sub(3 + said.len());
+        // The keys take the rows they would once they act, so that the messages do not move when they do.
+        let keys = keys_line::lines(app, &self.keys_named(true), usize::from(width), usize::MAX).len();
+        let room = usize::from(height).saturating_sub(2 + keys + said.len());
         let shown = self.window.show_with(self.messages.len(), room, self.cursor);
         let message = self.messages.get(self.cursor).filter(|_| shown.contains(&self.cursor));
         let showing = message.map(|(message, _)| (*message, (width, height)));
@@ -207,7 +209,7 @@ impl Rewind {
 
     /// The keys line as it is drawn now, each key that rewinds on it only once it acts and while it fits.
     fn keys_line(&self, app: &App) -> Vec<Span<'static>> {
-        self.named.asked(app, self.keys_named(self.armed.get()), usize::from(self.room.width()))
+        self.named.asked(app, &self.keys_named(self.armed.get()), usize::from(self.room.width()))
     }
 
     /// Has the keys that rewind act, and be named, once what shows now has shown for [`ARM_AFTER`].
@@ -218,7 +220,7 @@ impl Rewind {
         app.set_timeout(ARM_AFTER, move |cx| {
             if let Some(armed) = Weak::upgrade(&armed) {
                 armed.set(true);
-                keys.set_text(line.asked(cx.app(), named, usize::from(room.width())));
+                keys.set_text(line.asked(cx.app(), &named, usize::from(room.width())));
             }
         });
     }

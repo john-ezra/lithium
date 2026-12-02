@@ -370,7 +370,7 @@ impl Accounts {
         let asked = self.asked(app);
         self.prompt.visible(asked.is_some()).set_text(cut_end(app, asked.as_deref().unwrap_or_default(), inside));
         let named = match self.asking {
-            Some((Asking::Remove(..), _)) => self.named.asked(app, self.keys_now(), usize::from(width)),
+            Some((Asking::Remove(..), _)) => self.named.asked(app, &self.keys_now(), usize::from(width)),
             _ => self.named.row(app, self.keys_now(), usize::from(width)),
         };
         self.keys.set_text(named);
@@ -408,7 +408,7 @@ impl Accounts {
             let none = Text::new(app, cut_end(app, "No accounts yet.", inside)).fg(theme.muted);
             lines.push((None, View::new(app).row().padding_x(1).child(&none)));
         }
-        let room = usize::from(height).saturating_sub(2 + usize::from(asked.is_some()));
+        let room = usize::from(height).saturating_sub(1 + self.named.rows() + usize::from(asked.is_some()));
         let at = lines.iter().position(|(row, _)| *row == Some(self.cursor)).unwrap_or(0);
         let shown = self.window.show(lines.len(), room, Some((self.cursor, at..at + 1)));
         for (row, line) in &lines[shown] {

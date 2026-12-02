@@ -1,6 +1,6 @@
 //! A view's keys line. A view says once which keys work in it now, as [`Hint`]s, the most useful first; its line, where
-//! it has one, names as many as fit on one row, and last the key that shows the rest: the keys view, which lists every hint the
-//! line was given, so that the two cannot say different things. A click on a key the line names presses it, so every
+//! it has one, names every one of them, on as many rows as they take, and last the key that shows the keys view, which
+//! lists them too, so that the two cannot say different things. A click on a key the line names presses it, so every
 //! key a view names is within reach of the mouse too.
 //!
 //! Every line that names keys, in any view, reads the same way, as [`lit`] draws it: each key in the text's own color,
@@ -95,9 +95,9 @@ impl KeysLine {
         Self { bindings: bindings.clone(), named: Rc::default(), shown: Named::new(clicks) }
     }
 
-    /// Takes `hints` as the keys that work in the view now, and gives the row that names them in `room` columns, as
-    /// [`fitting`] chooses them, with the key that shows the rest, [`lit`]. A view that names no key names none for the rest
-    /// either.
+    /// Takes `hints` as the keys that work in the view now, and gives the lines that name them in `room` columns, as
+    /// [`Self::asked`] does, with the key that shows the keys view after them. A view that names no key names that one
+    /// neither.
     pub fn row(&self, app: &App, hints: Vec<Hint>, room: usize) -> Vec<Span<'static>> {
         let more = match hints.is_empty() {
             true => None,
@@ -106,38 +106,30 @@ impl KeysLine {
                 self.bindings.borrow().hint(Command::Keys, entry_of(Command::Keys).hint, shows)
             }
         };
-        let row = self.shown_row(app, fitting(app, &hints, more.as_ref(), room));
+        let named: Vec<Hint> = hints.iter().cloned().chain(more).collect();
+        let lines = self.wrapped(app, &named, room);
         *self.named.borrow_mut() = hints;
-        row
+        lines
     }
 
-    /// Takes `hints` as the keys that answer what the view asks, and gives the row that names them in `room` columns,
-    /// as [`fitting`] chooses them, and no key besides: a question names its own keys alone.
-    pub fn asked(&self, app: &App, hints: Vec<Hint>, room: usize) -> Vec<Span<'static>> {
-        let row = self.shown_row(app, fitting(app, &hints, None, room));
-        *self.named.borrow_mut() = hints;
-        row
-    }
-
-    /// Gives the row that names `hints` in `room` columns, as [`Self::row`] does, and no key besides, leaving the keys the
-    /// view names as they were: for the keys of what shows in the view's place.
-    pub fn beside(&self, app: &App, hints: &[Hint], room: usize) -> Vec<Span<'static>> {
-        self.shown_row(app, fitting(app, hints, None, room))
-    }
-
-    /// Takes `hints` as the keys that answer what the view asks, and gives the lines that name them, whole, in
-    /// `room` columns, as [`lines`] does, [`lit`] and one under another.
-    pub fn asked_in_lines(&self, app: &App, hints: &[Hint], room: usize) -> Vec<Span<'static>> {
-        let broken = broken(app, hints, room, usize::MAX);
-        let lines: Vec<String> = broken.iter().map(|named| cut(app, named, room)).collect();
-        self.show(app, &lines.iter().zip(broken.iter().cloned()).collect::<Vec<_>>());
+    /// Takes `hints` as the keys that answer what the view asks, and gives the lines that name them, whole, in `room`
+    /// columns, as [`lines`] breaks them, [`lit`] and one under another, and no key besides: a question names its own
+    /// keys alone.
+    pub fn asked(&self, app: &App, hints: &[Hint], room: usize) -> Vec<Span<'static>> {
+        let lines = self.wrapped(app, hints, room);
         *self.named.borrow_mut() = hints.to_vec();
-        let theme = app.theme();
-        let shown = lines.iter().zip(&broken).map(|(line, named)| {
-            let (text, keys) = naming(named, " ");
-            lit(line, &text, &keys, &theme)
-        });
-        stacked(shown.collect())
+        lines
+    }
+
+    /// How many rows the lines it last gave to show take.
+    pub fn rows(&self) -> usize {
+        self.shown.lines.borrow().len()
+    }
+
+    /// Gives the one row that names as many of `hints` as fit in `room` columns, as [`fitting`] chooses them, and no key
+    /// besides, leaving the keys the view names as they were: for the few keys of what shows in the view's place.
+    pub fn beside(&self, app: &App, hints: &[Hint], room: usize) -> Vec<Span<'static>> {
+        self.shown_row(app, fitting(app, hints, room))
     }
 
     /// Takes `hints` as the keys that work in the view now, which the view names in rows of its own, or in none.
@@ -155,6 +147,24 @@ impl KeysLine {
     /// nothing else, a line to a row.
     pub fn clicked_in(&self, widget: &impl Widget) {
         self.shown.clicked_in(widget);
+    }
+
+    /// The lines that name `hints` in `room` columns, as [`lines`] breaks them, [`lit`] and one under another, which
+    /// it takes as what shows. They are broken as narrow as takes no more lines, so that each line holds about as
+    /// many keys as the others and the last is not left one or two of its own.
+    fn wrapped(&self, app: &App, hints: &[Hint], room: usize) -> Vec<Span<'static>> {
+        let rows = broken(app, hints, room, usize::MAX).len();
+        let fits = |narrower: &usize| broken(app, hints, *narrower, usize::MAX).len() == rows;
+        let narrowest = (1..room).rev().take_while(fits).last().unwrap_or(room);
+        let broken = broken(app, hints, narrowest, usize::MAX);
+        let lines: Vec<String> = broken.iter().map(|named| cut(app, named, room)).collect();
+        self.show(app, &lines.iter().zip(broken.iter().cloned()).collect::<Vec<_>>());
+        let theme = app.theme();
+        let shown = lines.iter().zip(&broken).map(|(line, named)| {
+            let (text, keys) = naming(named, " ");
+            lit(line, &text, &keys, &theme)
+        });
+        stacked(shown.collect())
     }
 
     /// Takes `named` as the one row that shows, and gives it [`lit`].
@@ -237,22 +247,14 @@ fn cut(app: &App, named: &[&Hint], room: usize) -> String {
     format!(" {}", cut_end(app, &named.join(" · "), room.saturating_sub(2)))
 }
 
-/// The hints of `hints`, the most useful first, that one row of at most `room` of `app`'s columns names, `more`
-/// after them, which is the last to give way: where they do not all fit, those that yield go first, the last of them
-/// first, and then the rest from the least useful end.
-fn fitting<'a>(app: &App, hints: &'a [Hint], more: Option<&'a Hint>, room: usize) -> Vec<&'a Hint> {
+/// The hints of `hints`, the most useful first, that one row of at most `room` of `app`'s columns names: where they
+/// do not all fit, those from the least useful end give way.
+fn fitting<'a>(app: &App, hints: &'a [Hint], room: usize) -> Vec<&'a Hint> {
     let mut kept: Vec<&Hint> = hints.iter().collect();
-    loop {
-        let named: Vec<&Hint> = kept.iter().copied().chain(more).collect();
-        if columns(app, &joined(&named)) <= room {
-            return named;
-        }
-        match kept.iter().rposition(|hint| hint.yields) {
-            Some(last) => kept.remove(last),
-            None if kept.is_empty() => return Vec::new(),
-            None => kept.remove(kept.len() - 1),
-        };
+    while columns(app, &joined(&kept)) > room {
+        kept.pop();
     }
+    kept
 }
 
 /// The hints of `hints`, the most useful first, that each of at most `rows` lines of `room` of `app`'s columns

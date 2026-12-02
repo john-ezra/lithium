@@ -381,7 +381,7 @@ impl Agents {
         self.note.visible(self.not_stopped.is_some());
         self.note.set_text(cut_end(app, &one_line(app, note), inside));
         self.rows.clear();
-        let room = usize::from(height).saturating_sub(2 + usize::from(self.not_stopped.is_some()));
+        let room = usize::from(height).saturating_sub(1 + self.named.rows() + usize::from(self.not_stopped.is_some()));
         let shown = self.window.show_with(self.drawn.len(), room, self.cursor);
         if self.drawn.is_empty() {
             let none = Text::new(app, cut_end(app, "  No agents yet.", inside)).fg(self.theme.muted).padding_x(1);

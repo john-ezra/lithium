@@ -1205,7 +1205,7 @@ impl MachinesPage {
             self.notice.fg(if refusing { theme.error } else { theme.muted });
         }
         let named = match confirming {
-            true => self.named.asked(app, self.keys_now(), usize::from(width)),
+            true => self.named.asked(app, &self.keys_now(), usize::from(width)),
             false => self.named.row(app, self.keys_now(), usize::from(width)),
         };
         self.keys.set_text(named);
@@ -1217,7 +1217,7 @@ impl MachinesPage {
             (Some(members), None, None) => self.list_lines(&mut lines, members, &down),
         }
         self.rows.clear();
-        let room = usize::from(height).saturating_sub(2 + asked.len() + noticed.len());
+        let room = usize::from(height).saturating_sub(1 + self.named.rows() + asked.len() + noticed.len());
         // Every line kept in view with the cursor shows, from the first, where they fit.
         let kept: Vec<usize> = (0..lines.drawn.len()).filter(|at| lines.drawn[*at].0).collect();
         let kept = kept.first().zip(kept.last()).map(|(first, last)| *first..last + 1);

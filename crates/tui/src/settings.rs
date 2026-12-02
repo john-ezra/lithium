@@ -391,7 +391,7 @@ impl Settings {
                 }
             })
             .collect();
-        let room = usize::from(height).saturating_sub(2 + usize::from(self.notice.is_visible()));
+        let room = usize::from(height).saturating_sub(1 + self.named.rows() + usize::from(self.notice.is_visible()));
         draw_choices(app, &self.rows, &drawn, &self.window, room, inside, &self.theme);
     }
 

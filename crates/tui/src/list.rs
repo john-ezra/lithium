@@ -166,6 +166,8 @@ pub struct List {
     keys_margin: View,
     /// What the keys line names, which the keys view lists whole.
     pub named: KeysLine,
+    /// The rows the keys under the list took when it was last drawn.
+    foot_rows: usize,
     projects: HashMap<ProjectAt, Project>,
     threads: HashMap<ThreadAt, ThreadSummary>,
     /// What the daemons said that the projects' groups are keyed by.
@@ -654,6 +656,7 @@ impl List {
             machines,
             down: HashMap::new(),
             named,
+            foot_rows: 1,
             bindings,
             theme,
         };
@@ -1726,7 +1729,7 @@ impl List {
         app.set_timeout(ARM_AFTER, move |cx| {
             if let Some(armed) = armed.upgrade() {
                 armed.set(true);
-                answers.set_text(line.asked_in_lines(cx.app(), named, usize::from(room.width())));
+                answers.set_text(line.asked(cx.app(), named, usize::from(room.width())));
             }
         });
     }
@@ -1771,9 +1774,10 @@ impl List {
         usize::from(self.room.height()).saturating_sub(head)
     }
 
-    /// The rows the keys take: a row while the list has the keyboard to name keys for, and none without it.
+    /// The rows the keys take: as many as naming them took when the list was last drawn, a row at least, while the
+    /// list has the keyboard to name keys for, and none without it.
     fn keys_least(&self) -> usize {
-        usize::from(self.keyboard)
+        if self.keyboard { self.foot_rows.max(1) } else { 0 }
     }
 
     /// How many of the list's rows fit with `keys` rows of keys: all that are left but the notice's, and none in a
@@ -2180,7 +2184,7 @@ impl List {
         }
         let armed = self.confirming.as_ref().and_then(|confirming| confirming.showing.as_ref());
         let keys = match armed.is_some_and(|showing| showing.armed.get()) {
-            true => self.named.asked_in_lines(app, named, width),
+            true => self.named.asked(app, named, width),
             false => {
                 self.named.take(named.to_vec());
                 let rows = keys_line::lines(app, named, width, usize::MAX).len();
@@ -2214,9 +2218,9 @@ impl List {
         self.heading.set_text(cut_end(app, heading, inside));
         self.aside.set_text(aside.unwrap_or_default());
         self.says.visible(false);
-        self.answers.set_text(self.named.asked(app, keys, width));
+        self.answers.set_text(self.named.asked(app, &keys, width));
         // The rows left for what the dialog asks, under its heading and over its keys.
-        let mut left = height.saturating_sub(2);
+        let mut left = height.saturating_sub(1 + self.named.rows());
         let machines = match self.asking {
             Some(Asking::Machine(at)) => Some(self.machine_choices(at)),
             _ => None,
@@ -2291,23 +2295,27 @@ impl List {
     }
 
     /// Draws the list's foot, and says how many rows its keys take: what the list says, and under it the keys that
-    /// work in it, on one row. While the list asks, its dialog names the keys that answer, and the row stays, empty,
-    /// so that nothing under the dialog moves.
+    /// work in it, on as many rows as they take. While the list asks, its dialog names the keys that answer, and the
+    /// rows stay, empty, so that nothing under the dialog moves.
     fn draw_foot(&mut self, app: &App, here: &Here) -> usize {
         self.foot.padding_edge(Edge::Top, u16::from(self.column && self.keyboard));
         let said = self.said.as_ref().filter(|_| self.keyboard && !self.asks_the_user());
         let (said, refusing) = said.map_or(("", true), |said| (said.text.as_str(), said.refusing));
+        let asks = self.keyboard && self.asks_the_user();
+        let named = match asks {
+            true => Vec::new(),
+            false => {
+                let keys = if self.keyboard { self.keys_now(app, here) } else { Vec::new() };
+                let named = self.named.row(app, keys, usize::from(self.room.width().saturating_sub(self.margin() - 1)));
+                self.foot_rows = self.named.rows();
+                named
+            }
+        };
         let notice = self.notice_rows(app);
         let said = wrapped_within(app, said, self.inside(), notice);
         self.notice.fg(if refusing { self.theme.error } else { self.theme.muted }).visible(!said.is_empty());
         self.notice.set_text(said.join("\n"));
         let rows = self.keys_least().min(self.rows_left().saturating_sub(notice));
-        if self.keyboard && self.asks_the_user() {
-            self.keys.visible(rows > 0).set_text("");
-            return rows;
-        }
-        let keys = if self.keyboard { self.keys_now(app, here) } else { Vec::new() };
-        let named = self.named.row(app, keys, usize::from(self.room.width()));
         self.keys.visible(rows > 0).set_text(named);
         rows
     }

@@ -426,7 +426,9 @@ impl Actions {
         self.title.set_text(cut_end(app, &format!("{heading} · {}", one_line(app, title)), room));
         self.status.set_text(state);
         self.rows.clear();
-        let room = usize::from(height).saturating_sub(2 + if self.message_box.is_visible() { 5 } else { 0 });
+        self.keys.set_text(self.named.row(app, self.key_names(reachable), usize::from(width)));
+        let room = usize::from(height)
+            .saturating_sub(1 + self.named.rows() + if self.message_box.is_visible() { 5 } else { 0 });
         let mut lines = self.place_lines(app, folder, inside);
         // What an action came to keeps its rows under the rest, and the files give way to it.
         let said = self.said_line(app, inside);
@@ -442,7 +444,6 @@ impl Actions {
         for line in lines.into_iter().take(room) {
             self.rows.add(&line.show(app, &self.window));
         }
-        self.keys.set_text(self.named.row(app, self.key_names(reachable), usize::from(width)));
     }
 
     /// Where the folder stands: the folder, and the branch with its upstream and how far it is from it.
