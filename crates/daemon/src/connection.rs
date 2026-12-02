@@ -526,6 +526,26 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
+                    ClientMessage::Branches { folder } => {
+                        let (listed, outbox) = (daemon.branches(&folder), outbox.clone());
+                        reading.spawn(async move {
+                            let listed = listed.await;
+                            let _ = outbox.send(DaemonMessage::Branches { folder, listed }).await;
+                        });
+                        continue;
+                    }
+                    ClientMessage::Switch { folder, branch, create } => {
+                        // A move runs to its end whether or not the client stays to hear of it, as a checkout cut off
+                        // part way would leave the folder half moved.
+                        let (switching, outbox) = (daemon.switch(&folder, branch.clone(), create), outbox.clone());
+                        tokio::spawn(async move {
+                            let (switched, standing) = switching.await;
+                            let _ = outbox.send(DaemonMessage::Head { folder: folder.clone(), standing }).await;
+                            let refused = switched.err();
+                            let _ = outbox.send(DaemonMessage::Switched { folder, branch, refused }).await;
+                        });
+                        continue;
+                    }
                     ClientMessage::Rewind { thread: id, message, files } => {
                         let (rewinding, outbox) = (daemon.rewind(id, message, files), outbox.clone());
                         reading.spawn(async move {

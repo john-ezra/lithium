@@ -85,7 +85,7 @@ async fn a_thread_rewound_to_before_a_message_with_its_files_is_as_it_was_before
     let start = ClientMessage::Start {
         agent: Some("writer".to_owned()),
         folder: text(&project).to_owned(),
-        worktree: Some(NewWorktree { branch: None }),
+        worktree: Some(NewWorktree::default()),
         first: None,
         send_id: SendId::new().unwrap(),
     };
@@ -126,7 +126,7 @@ async fn a_rewind_the_provider_refuses_leaves_the_files_and_what_the_user_staged
     let start = ClientMessage::Start {
         agent: Some("writer".to_owned()),
         folder: text(&project).to_owned(),
-        worktree: Some(NewWorktree { branch: None }),
+        worktree: Some(NewWorktree::default()),
         first: None,
         send_id: SendId::new().unwrap(),
     };
@@ -271,7 +271,7 @@ async fn a_message_stopped_as_its_checkpoint_is_made_is_never_given_to_its_agent
     let start = ClientMessage::Start {
         agent: Some("writer".to_owned()),
         folder: text(&project).to_owned(),
-        worktree: Some(NewWorktree { branch: None }),
+        worktree: Some(NewWorktree::default()),
         first: None,
         send_id: SendId::new().unwrap(),
     };

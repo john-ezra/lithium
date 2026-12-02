@@ -97,3 +97,41 @@ pub struct GitDone {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<String>,
 }
+
+/// A branch of a repository, as T3 Code's branch picker lists one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Branch {
+    /// Its name: a local branch's own, as `main`, and a remote branch's with its remote's before it, as `origin/main`.
+    pub name: String,
+    /// The remote of a remote branch, as `origin`, which is a branch of this machine's repository where `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    /// Whether the folder is on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub current: bool,
+    /// Whether it is the repository's default branch, as its primary remote's `HEAD` names it, or that branch on the
+    /// primary remote.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+}
+
+impl Branch {
+    /// The name of the branch of this machine's repository it is, or would be checked out as: a remote branch's name
+    /// without its remote's.
+    pub fn local_name(&self) -> &str {
+        let on_remote = self.remote.as_ref().and_then(|remote| self.name.strip_prefix(remote.as_str()));
+        on_remote.and_then(|name| name.strip_prefix('/')).unwrap_or(&self.name)
+    }
+}
+
+/// The branches of the repository a folder is in, as the daemon read them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "listed", rename_all = "snake_case")]
+pub enum BranchList {
+    /// In the order T3 Code lists them: the folder's own first, then the default branch, then the rest of the local
+    /// branches and then the remote branches, each by its last commit, the newest first, a branch of `origin` left
+    /// out where a local branch has its name.
+    Listed { branches: Vec<Branch> },
+    /// Git could not list them, for `reason`, in words for the user.
+    Unsaid { reason: String },
+}

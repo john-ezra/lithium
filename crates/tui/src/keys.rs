@@ -53,6 +53,9 @@ pub enum Command {
     Host,
     /// Moves a thread yet to start to the next machine it can start on, as T3 Code's `composer.cycleHost` does.
     CycleHost,
+    /// Shows the branches a thread yet to start can start on, or its new worktree from, as T3 Code's `composer.branch`
+    /// opens its branch picker.
+    Branch,
     Image,
     Stop,
     Queue,
@@ -181,6 +184,7 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::Mode, "composer.mode", &["alt+a"], Place::Page, "permissions", "Choose permissions", &["permissions", "mode", "access", "approval", "plan"]),
     entry(Command::Host, "composer.host", &["alt+h"], Place::Page, "machine", "Choose machine", &["machine", "host", "run on", "environment", "workspace"]),
     entry(Command::CycleHost, "composer.cycleHost", &[], Place::Page, "next machine", "Switch to next machine", &["machine", "host", "run on", "environment", "cycle"]),
+    entry(Command::Branch, "composer.branch", &["alt+g"], Place::Page, "branch", "Choose branch", &["branch", "checkout", "switch", "base", "ref"]),
     entry(Command::Worktree, "composer.workspace", &["ctrl+g"], Place::Page, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]),
     entry(Command::Terminal, "terminal.toggle", &["ctrl+]"], Place::Page, "terminal", "Toggle terminal", &["terminal", "shell"]),
     unlisted(entry(Command::TerminalClose, "terminal.close", &["ctrl+alt+w"], Place::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),

@@ -1,5 +1,6 @@
 //! Threads in Git repositories, served over a real Unix socket: started in a new worktree the daemon makes with the
-//! user's own `git`, and showing the branch their folder is on. Each repository is made for its test, with settings of
+//! user's own `git`, from the branch the user chose, and showing the branch their folder is on; and the folder of a
+//! thread yet to start moved to another branch. Each repository is made for its test, with settings of
 //! its own, and the daemon's `git` reads no one's; and every program a test starts, the daemon and its `git` among
 //! them, starts from an environment of the test's own, so no test reads or depends on the user's Git settings, nor on
 //! what the shell that runs it sets.
@@ -64,7 +65,7 @@ async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>
 /// Starts a thread on `where` in a new worktree of `folder`'s repository, on `branch` if it names one, and returns
 /// it as the daemon started it.
 async fn start_in_worktree(client: &mut Client, folder: &Path, branch: Option<&str>) -> Thread {
-    let worktree = NewWorktree { branch: branch.map(str::to_owned) };
+    let worktree = NewWorktree { branch: branch.map(str::to_owned), base: None };
     match start(client, folder, Some(worktree)).await {
         DaemonMessage::Opened { thread } => thread,
         other => panic!("the daemon did not start the thread: {other:?}"),
@@ -73,7 +74,7 @@ async fn start_in_worktree(client: &mut Client, folder: &Path, branch: Option<&s
 
 /// Why the daemon would not start a thread on `where` in a new worktree of `folder`'s repository, on `branch`.
 async fn refused(client: &mut Client, folder: &Path, branch: Option<&str>) -> String {
-    let worktree = NewWorktree { branch: branch.map(str::to_owned) };
+    let worktree = NewWorktree { branch: branch.map(str::to_owned), base: None };
     match start(client, folder, Some(worktree)).await {
         DaemonMessage::Refused { reason } => reason,
         other => panic!("the daemon started the thread: {other:?}"),
@@ -364,6 +365,59 @@ async fn a_worktree_git_will_not_remove_is_left_and_the_thread_is_deleted_all_th
     assert_eq!(kept(&path), (Vec::<String>::new(), vec!["project/lithium-1".to_owned()]));
     assert!(worktree.join("README.md").is_file(), "the worktree's files went");
     assert!(client.list().await.is_empty(), "the thread is still listed");
+}
+
+/// A worktree starts from the branch the user chose for it, not from the commit the repository's own folder is at,
+/// which stays where it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_starts_from_the_branch_chosen_for_it() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    git(&project, &["switch", "--quiet", "-c", "feature"]);
+    std::fs::write(project.join("README.md"), "A feature\n").unwrap();
+    git(&project, &["commit", "--quiet", "-am", "Feature"]);
+    let feature = git(&project, &["rev-parse", "HEAD"]);
+    git(&project, &["switch", "--quiet", "main"]);
+    let mut client = Client::join(&path.0).await;
+
+    let worktree = NewWorktree { branch: Some("feat/login".to_owned()), base: Some("feature".to_owned()) };
+    let thread = match start(&mut client, &project, Some(worktree)).await {
+        DaemonMessage::Opened { thread } => thread,
+        other => panic!("the daemon did not start the thread: {other:?}"),
+    };
+
+    assert_eq!(git(Path::new(&thread.folder), &["rev-parse", "HEAD"]), feature);
+    assert_eq!(git(Path::new(&thread.folder), &["symbolic-ref", "--short", "HEAD"]), "feat/login");
+    assert_eq!(git(&project, &["symbolic-ref", "--short", "HEAD"]), "main", "the repository's own folder moved");
+}
+
+/// A move of a folder to another branch that would overwrite what the user has not committed is refused in Git's
+/// words, and the folder keeps its changes and its branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_git_refuses_keeps_the_folders_changes_and_says_why() {
+    let path = SocketPath::new();
+    start_daemon(&path, agents());
+    let project = repository(&path, "project");
+    git(&project, &["switch", "--quiet", "-c", "other"]);
+    std::fs::write(project.join("README.md"), "Another\n").unwrap();
+    git(&project, &["commit", "--quiet", "-am", "Other"]);
+    git(&project, &["switch", "--quiet", "main"]);
+    std::fs::write(project.join("README.md"), "Unsaved work\n").unwrap();
+    let mut client = Client::join(&path.0).await;
+
+    let folder = text(&project).to_owned();
+    client.send(ClientMessage::Switch { folder, branch: "other".to_owned(), create: false }).await;
+    let refused = loop {
+        if let DaemonMessage::Switched { refused, .. } = client.message().await.expect("the daemon answers") {
+            break refused;
+        }
+    };
+
+    let refused = refused.expect("the switch went ahead");
+    assert!(refused.contains("README.md"), "the refusal does not say what is in the way: {refused}");
+    assert_eq!(std::fs::read_to_string(project.join("README.md")).unwrap(), "Unsaved work\n");
+    assert_eq!(git(&project, &["symbolic-ref", "--short", "HEAD"]), "main");
 }
 
 /// A branch the user names is made as named, and its folder takes the name with each slash a hyphen, or that and a
@@ -659,7 +713,7 @@ async fn a_daemon_whose_environment_names_another_repository_still_makes_the_wor
     let _daemon = Daemon::start(&path, &[("GIT_DIR", &other.join(".git"))]);
     let mut client = Client::join(&path.0).await;
 
-    let worktree = Some(NewWorktree { branch: Some("feat/here".to_owned()) });
+    let worktree = Some(NewWorktree { branch: Some("feat/here".to_owned()), base: None });
     let folder = text(&project).to_owned();
     client
         .send(ClientMessage::Start {
@@ -922,7 +976,7 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
         DaemonMessage::Opened { thread } => thread,
         other => panic!("the daemon did not start the thread: {other:?}"),
     };
-    let worktree = Some(NewWorktree { branch: None });
+    let worktree = Some(NewWorktree::default());
     client
         .send(ClientMessage::Start {
             agent: Some("where".to_owned()),
@@ -1044,7 +1098,7 @@ fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_noth
     let run = Run::start(&path, agents());
     let (_client, pids) = run.block_on(async {
         let mut client = Client::join(&path.0).await;
-        let worktree = Some(NewWorktree { branch: None });
+        let worktree = Some(NewWorktree::default());
         let folder = text(&project).to_owned();
         client
             .send(ClientMessage::Start {
@@ -1118,7 +1172,7 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let mut client = Client::join(&path.0).await;
-        let (folder, worktree) = (text(&project).to_owned(), Some(NewWorktree { branch: None }));
+        let (folder, worktree) = (text(&project).to_owned(), Some(NewWorktree::default()));
         client
             .send(ClientMessage::Start {
                 agent: Some("test".to_owned()),
@@ -1185,7 +1239,7 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
         answer => Some(answer),
     };
 
-    let worktree = Some(NewWorktree { branch: None });
+    let worktree = Some(NewWorktree::default());
     let folder = text(&partial).to_owned();
     client
         .send(ClientMessage::Start {

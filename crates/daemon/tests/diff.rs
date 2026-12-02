@@ -200,7 +200,7 @@ fn a_thread_tells_what_changed_from_where_it_started_after_the_daemon_starts_aga
     let run = Run::start(&path, agents());
     let thread = run.block_on(async {
         let mut client = Client::join(&path.0).await;
-        start(&mut client, &project, Some(NewWorktree { branch: None })).await
+        start(&mut client, &project, Some(NewWorktree::default())).await
     });
     run.stop();
     let folder = Path::new(&thread.folder);

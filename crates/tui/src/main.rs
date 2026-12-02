@@ -2,6 +2,7 @@ mod accounts;
 mod actions;
 mod agents;
 mod attach;
+mod branches;
 mod browse;
 mod catch_up;
 mod changes;

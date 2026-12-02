@@ -93,7 +93,7 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
             }
         };
         let worktree = match one_of(&strategy, "type", &["root", "worktree"])? {
-            Some("worktree") => Some(NewWorktree { branch: text(&strategy, "branch", usize::MAX)? }),
+            Some("worktree") => Some(NewWorktree { branch: text(&strategy, "branch", usize::MAX)?, base: None }),
             _ => None,
         };
         let (caller_agent, _) = parent.runs_on();
