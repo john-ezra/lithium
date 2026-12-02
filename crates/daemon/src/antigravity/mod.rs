@@ -171,6 +171,8 @@ async fn limits(program: &'static str, groups: Groups, setup: Setup) -> Option<V
     command.args(["usage", "--json"]).current_dir(std::env::current_dir().ok()?);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     set_up(&mut command, &setup).ok()?;
+    // Asked in the background, it is never to update itself, as T3 Code tells it for the same ask.
+    command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     let started = groups.start_alone("Antigravity's agy usage", &mut command).ok()?;
     let kept = Kept { stdout: USAGE_MOST, stderr: 0 };
     let written = started.output_when(tokio::time::sleep(USAGE_WITHIN), kept).await.ok()?;
