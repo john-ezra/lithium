@@ -3296,14 +3296,12 @@ impl Screen {
     fn chooser_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         match self.chooser.key(app, key, back) {
             Some(Chose::Took { agent, selection }) => {
-                match &mut self.shown {
-                    Shown::Thread(conversation) => {
-                        let thread = conversation.borrow().thread().id;
-                        self.chosen.insert(At::new(self.on, thread), selection);
-                    }
-                    Shown::New(new) => (new.named, new.choice) = (Some(agent), Some(Box::new(selection))),
-                }
+                self.take_choice(agent, selection);
                 self.reveal(app);
+            }
+            Some(Chose::Picked { agent, selection }) => {
+                self.take_choice(agent, selection);
+                self.refresh(app);
             }
             Some(Chose::Back) if self.defaults_of.take().is_some() => self.show_list(app),
             Some(Chose::Back) => self.reveal(app),
@@ -3320,6 +3318,17 @@ impl Screen {
             None => {}
         }
         true
+    }
+
+    /// Holds `selection`, on `agent`, as what the thread shown runs on from its next message.
+    fn take_choice(&mut self, agent: String, selection: Selection) {
+        match &mut self.shown {
+            Shown::Thread(conversation) => {
+                let thread = conversation.borrow().thread().id;
+                self.chosen.insert(At::new(self.on, thread), selection);
+            }
+            Shown::New(new) => (new.named, new.choice) = (Some(agent), Some(Box::new(selection))),
+        }
     }
 
     /// What a message sent now from the page shown would run on, if the thread's agent takes the user's choice: what

@@ -3,9 +3,11 @@
 //! to start, every agent's, as T3 Code's model picker does; ctrl+shift+e shows it on how hard the model reasons. As
 //! the permissions, which ctrl+shift+a shows, it holds the four permission modes, as T3 Code's Permissions control
 //! does, and Plan, which overrides the mode while it is on. Choosing changes what the interface holds for the thread
-//! and goes back to it; the choice goes to the daemon with the next message. The same chooser, from a project's row
-//! in the list, holds both, to set what the project's new threads start on, and the mode new threads start in where a
-//! project names none, as T3 Code's settings for new threads do, each choice sent as it is made.
+//! and goes back to it, but for a model that offers options, which moves the cursor to how hard it reasons, as T3
+//! Code's picker moves to the levels of the model picked; the choice goes to the daemon with the next message. The
+//! same chooser, from a project's row in the list, holds both, to set what the project's new threads start on, and
+//! the mode new threads start in where a project names none, as T3 Code's settings for new threads do, each choice
+//! sent as it is made.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
@@ -29,6 +31,9 @@ pub enum Chose {
     Back,
     /// Back to the thread, to run on this, on the agent of this name, from its next message.
     Took { agent: String, selection: Selection },
+    /// As [`Chose::Took`], the chooser staying shown on how hard the model picked reasons, as T3 Code's picker moves
+    /// to the levels of the model picked.
+    Picked { agent: String, selection: Selection },
     /// What the new threads of the project are now to start on, the chooser staying shown.
     Defaults(Defaults),
     /// The permission mode new threads now start in where their project names none, the chooser staying shown.
@@ -330,8 +335,12 @@ impl Chooser {
             }
         }
         let Shows::Defaults { own, .. } = &self.shows else {
-            let agent = self.agent.clone()?;
-            return Some(Chose::Took { agent, selection: self.selection.clone() });
+            let (agent, selection) = (self.agent.clone()?, self.selection.clone());
+            if let (Choice::Model(..), Some(level)) = (choice, self.reasoning()) {
+                self.cursor = Some(level);
+                return Some(Chose::Picked { agent, selection });
+            }
+            return Some(Chose::Took { agent, selection });
         };
         let model = self.agent.clone().zip(self.selection.model.clone());
         let model = model.map(|(agent, model)| DefaultModel { agent, model, options: self.selection.options.clone() });
@@ -373,12 +382,13 @@ impl Chooser {
         }
     }
 
-    /// How hard the model in use reasons, as chosen, which its provider lists first among its options, if it offers
-    /// it.
+    /// How hard the model in use reasons, as chosen, or else its first level, as T3 Code focuses them, which its
+    /// provider lists first among its options, if it offers it.
     fn reasoning(&self) -> Option<Choice> {
         let option = self.offered().first()?;
-        let values = option.values.iter().map(|value| Choice::Value(option.id.clone(), value.clone()));
-        values.into_iter().find(|choice| self.chosen(choice))
+        let values: Vec<Choice> =
+            option.values.iter().map(|value| Choice::Value(option.id.clone(), value.clone())).collect();
+        values.iter().find(|choice| self.chosen(choice)).or(values.first()).cloned()
     }
 
     /// The chooser's lines, what it says in place of an agent's models wrapped to `inside` columns.
