@@ -167,7 +167,7 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
 fn allowed(places: &Places, daemon_runs: &DaemonRuns, claude: Option<&Claude>) -> Result<Allowed, String> {
     let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
     let mut programs = places.programs.clone();
-    programs.extend([canonical(&daemon_runs.shell)?, canonical(&daemon_runs.codex)?]);
+    programs.extend([canonical(&daemon_runs.shell)?, canonical(&daemon_runs.silent)?]);
     if let Some(claude) = claude {
         programs.extend([canonical(&claude.node)?, canonical(&claude.claude)?, adapter_directory()]);
     }
@@ -501,8 +501,8 @@ const LINK: &str = "notes-link";
 /// system's, so that what `git` reaches, and so the check, is the same whatever the user's settings are; and with the
 /// check's stand-in for the user's shell as its `SHELL`, so that a thread's terminal runs none of the user's; with
 /// the test agent chosen to write what the user's provider would, a thread's title and a worktree's branch's name,
-/// which it cannot; and with `false` in place of `codex`, which the daemon starts to ask for the user's usage limits
-/// once a client follows its list, so that no provider's program runs but the stand-in for `claude`.
+/// which it cannot; and with `false` in place of `codex` and `agy`, which the daemon starts to ask for the user's
+/// usage limits once a client follows its list, so that no provider's program runs but the stand-in for `claude`.
 struct DaemonRuns {
     /// The directory first on the daemon's `PATH`, where the check puts the programs the daemon starts.
     bin: PathBuf,
@@ -511,8 +511,8 @@ struct DaemonRuns {
     git: PathBuf,
     /// Where `git` keeps the programs it starts itself.
     git_programs: PathBuf,
-    /// What the daemon starts as `codex`, which ends at once, saying nothing.
-    codex: PathBuf,
+    /// What the daemon starts as `codex` and as `agy`, which ends at once, saying nothing.
+    silent: PathBuf,
     /// The directory of the settings `git` is given in place of the user's, and of the files they name.
     settings: PathBuf,
     /// The stand-in for the user's shell, as the daemon's `SHELL` names it.
@@ -527,7 +527,7 @@ impl DaemonRuns {
         let found = std::env::var_os("PATH").and_then(|path| first_on(&path, "git", &here));
         let found = found.ok_or("no `git` is on PATH, and the daemon runs it")?;
         let silent = std::env::var_os("PATH").and_then(|path| first_on(&path, "false", &here));
-        let silent = silent.ok_or("no `false` is on PATH, which the daemon is to run as `codex`")?;
+        let silent = silent.ok_or("no `false` is on PATH, which the daemon is to run as `codex` and `agy`")?;
         let bin = scratch.0.join("bin");
         std::fs::create_dir(&bin).map_err(|error| format!("cannot make a directory for PATH: {error}"))?;
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -555,10 +555,12 @@ impl DaemonRuns {
             .and_then(|()| std::fs::write(state.join("writer.json"), serde_json::to_vec(&writer)?));
         chosen.map_err(|error| format!("cannot choose who writes for the daemon: {error}"))?;
         let shell = std::fs::canonicalize(shell).map_err(|error| format!("{}: {error}", shell.display()))?;
-        let (git, git_programs, codex) = (PathBuf::new(), PathBuf::new(), PathBuf::new());
-        let mut runs = Self { bin, path, git, git_programs, codex, settings, shell };
+        let (git, git_programs) = (PathBuf::new(), PathBuf::new());
+        let mut runs = Self { bin, path, git, git_programs, silent: silent.clone(), settings, shell };
         runs.git = runs.put(&found, "git")?;
-        runs.codex = runs.put(&silent, "codex")?;
+        for provider in ["codex", "agy"] {
+            runs.put(&silent, provider)?;
+        }
         runs.git_programs = PathBuf::from(runs.git_says(&places.folder, &["--exec-path"])?.trim_end());
         repository(&runs, &places.folder)?;
         Ok(runs)

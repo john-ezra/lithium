@@ -208,7 +208,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 70;
+pub const PROTOCOL_VERSION: u32 = 71;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2133,6 +2133,10 @@ pub enum Models {
     Opus,
     Sonnet,
     Fable,
+    /// Google's own, as Antigravity counts them.
+    Gemini,
+    /// The other makers' Antigravity offers, Anthropic's and OpenAI's, which it counts together.
+    ClaudeAndGpt,
 }
 
 /// How much of a window is used, as a whole percentage from 0 to 100, which is 100 only once all of it is.

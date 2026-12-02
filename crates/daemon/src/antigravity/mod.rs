@@ -9,13 +9,14 @@ mod attach;
 mod rpc;
 mod subagents;
 mod translate;
+mod usage;
 mod write;
 
 use crate::accounts::{Launching, Setup};
 use crate::agent::{
-    Agent, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+    Agent, Asker, Commander, EndedFuture, FromUser, Lister, OpenItem, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
-use crate::child::group::Groups;
+use crate::child::group::{Groups, Kept};
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited};
 use crate::guidance::{Guidance, Tools};
 use crate::tools::{Bridge, Issued, Server};
@@ -26,7 +27,7 @@ use agent_client_protocol_schema::v1::{
     RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest,
     SetSessionModeRequest,
 };
-use lithium_protocol::{Answer, CommandList, ItemId, Model, ModelList, Selection, Takes, TaskStatus, ThreadId};
+use lithium_protocol::{Answer, CommandList, ItemId, Limit, Model, ModelList, Selection, Takes, TaskStatus, ThreadId};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -35,6 +36,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
@@ -66,6 +68,8 @@ pub struct Antigravity {
     offered: Arc<Mutex<Offered>>,
     /// How the account's `agy` is started.
     launching: Launching,
+    /// The program asked for the user's usage limits, as `agy usage --json` asks it, if it can be.
+    usage: Option<&'static str>,
 }
 
 /// The models a session offered, the one a new session runs on unless told, if it said, and how its `agy` was started.
@@ -152,6 +156,29 @@ fn set_up(command: &mut Command, setup: &Setup) -> io::Result<()> {
     Ok(())
 }
 
+/// How long `agy usage` may take, as long as T3 Code gives it.
+const USAGE_WITHIN: Duration = Duration::from_secs(30);
+
+/// The most of what `agy usage` prints that is read, far more than its report of two groups of buckets takes.
+const USAGE_MOST: usize = 64 * 1024;
+
+/// What `program`, started as `setup` says, says of the user's usage limits, as [`Antigravity::asker`] asks.
+async fn limits(program: &'static str, groups: Groups, setup: Setup) -> Option<Vec<Limit>> {
+    if setup.key.is_some() {
+        return None;
+    }
+    let mut command = Command::new(program);
+    command.args(["usage", "--json"]).current_dir(std::env::current_dir().ok()?);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    set_up(&mut command, &setup).ok()?;
+    // Asked in the background, it is never to update itself, as T3 Code tells it for the same ask.
+    command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    let started = groups.start_alone("Antigravity's agy usage", &mut command).ok()?;
+    let kept = Kept { stdout: USAGE_MOST, stderr: 0 };
+    let written = started.output_when(tokio::time::sleep(USAGE_WITHIN), kept).await.ok()?;
+    (written.status.success() && !written.cut).then(|| usage::limits(&written.stdout))?
+}
+
 /// Why no models are listed for Antigravity, when it is not signed in.
 const NOT_SIGNED_IN: &str = "Antigravity is not signed in, so it did not say which models it offers. Run `agy` in a \
                              terminal and sign in there, then look again.";
@@ -207,6 +234,7 @@ impl Antigravity {
             levels: Levels::default(),
             offered: Arc::default(),
             launching: Launching::default(),
+            usage: None,
         }
     }
 
@@ -239,6 +267,7 @@ impl Antigravity {
             levels,
             offered,
             launching: Launching::default(),
+            usage: None,
         }
     }
 
@@ -342,11 +371,20 @@ impl Antigravity {
 
     /// The `agy` on `PATH`, whose sign-in it uses.
     pub fn installed() -> Self {
-        Self::spawning(|| {
+        let agy = Self::spawning(|| {
             let mut agy = Command::new("agy");
             agy.arg("acp");
             agy
-        })
+        });
+        Self { usage: Some("agy"), ..agy }
+    }
+
+    /// How Antigravity is asked for the user's usage limits outside any turn, as T3 Code asks: by the account's own
+    /// `agy usage --json`, in the daemon's own folder, under the account's variables, if this `agy` can be asked. An
+    /// account that signs in with an API key, which no plan's limits apply to, is not asked, and says none.
+    pub fn asker(&self) -> Option<Asker> {
+        let (program, groups, launching) = (self.usage?, self.groups.clone(), self.launching.clone());
+        Some(Arc::new(move || Box::pin(limits(program, groups.clone(), launching.now()))))
     }
 
     /// Starts no more processes, and ends every one this Antigravity started that is still running, and everything
@@ -1018,6 +1056,11 @@ async fn apply(
 }
 
 impl Agent for AntigravityAgent {
+    /// Antigravity tells of the limits on its plan only as `agy usage` is asked, outside any turn.
+    fn hears_limits(&self) -> bool {
+        self.antigravity.usage.is_some()
+    }
+
     fn ended(&self, thread: ThreadId) -> EndedFuture {
         let groups = self.antigravity.groups.clone();
         Box::pin(async move { groups.end_all_of(thread).await })
