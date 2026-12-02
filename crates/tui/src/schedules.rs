@@ -586,12 +586,17 @@ impl Schedules {
         }
     }
 
-    /// Draws the view as it stands, at `now`, in milliseconds since the Unix epoch, with the daemon's `projects`,
-    /// and, if the link is down, `down`, what the bar says of it.
-    pub fn draw(&mut self, app: &App, projects: &[Project], now: u64, down: Option<&str>) {
+    /// Draws the view as it stands, at `now`, in milliseconds since the Unix epoch, with the daemon's `projects`, of the
+    /// machine named `machine` where the interface links to more than one, and, if the link is down, `down`, what the
+    /// bar says of it.
+    pub fn draw(&mut self, app: &App, projects: &[Project], machine: Option<&str>, now: u64, down: Option<&str>) {
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let heading = if self.adding.is_some() { "New scheduled task" } else { "Scheduled tasks" };
+        let heading = &match machine {
+            Some(machine) => format!("{heading} on {machine}"),
+            None => heading.to_owned(),
+        };
         let zone = match down {
             Some(down) => down.to_owned(),
             None => format!("times in {}", self.zone.iana_name().unwrap_or("UTC")),

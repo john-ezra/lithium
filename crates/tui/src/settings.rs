@@ -133,7 +133,7 @@ impl Section {
 
     /// Whether what it holds is of the machine of the page shown, rather than of the interface or of every machine.
     fn of_the_machine(self) -> bool {
-        matches!(self, Section::Providers | Section::Threads)
+        matches!(self, Section::Providers | Section::Threads | Section::ScheduledTasks | Section::SourceControl)
     }
 }
 

@@ -363,8 +363,9 @@ impl Issues {
         Some(Pointed::Marked)
     }
 
-    /// Draws the view as it stands, from `here`, saying `down` of the link while it is down.
-    pub fn draw(&mut self, app: &App, here: &Here, down: Option<&str>, reachable: bool) {
+    /// Draws the view as it stands, from `here`, of the machine named `machine` where the interface links to more than
+    /// one, saying `down` of the link while it is down.
+    pub fn draw(&mut self, app: &App, here: &Here, machine: Option<&str>, down: Option<&str>, reachable: bool) {
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let heading = match self.stage {
@@ -374,6 +375,10 @@ impl Issues {
                 Some((_, title)) => format!("Linear · {}", one_line(app, title)),
                 None => "Linear".to_owned(),
             },
+        };
+        let heading = match machine {
+            Some(machine) => format!("{heading} on {machine}"),
+            None => heading,
         };
         let state = cut_end(app, down.unwrap_or(if self.waiting { "asking" } else { "" }), inside);
         let room = inside.saturating_sub(columns(app, &state) + usize::from(!state.is_empty()));

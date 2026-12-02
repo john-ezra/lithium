@@ -3052,7 +3052,7 @@ impl Screen {
             Over::Accounts => {
                 self.accounts_on = self.on;
                 let accounts = self.offered(self.on).map(|offered| offered.accounts.clone()).unwrap_or_default();
-                let machine = self.machines.several().then(|| one_line(app, self.machines.name(self.on)));
+                let machine = self.machine_named(app, self.on);
                 self.accounts.show(app, accounts, machine);
             }
             Over::Schedules => {
@@ -3074,7 +3074,7 @@ impl Screen {
                 {
                     (self.send)(self.on, ClientMessage::Models { agent: writer.agent.clone() });
                 }
-                let machine = self.machines.several().then(|| one_line(app, self.machines.name(self.on)));
+                let machine = self.machine_named(app, self.on);
                 self.writer.show(app, told, accounts, machine);
             }
             Over::Settings => {
@@ -3174,12 +3174,16 @@ impl Screen {
         self.draw_over(app);
     }
 
+    /// The name of `machine`, for a view that acts on it alone to say so, where the interface links to more than one.
+    fn machine_named(&self, app: &App, machine: Machine) -> Option<String> {
+        self.machines.several().then(|| one_line(app, self.machines.name(machine)))
+    }
+
     /// What Settings' choices show: what the interface and the daemon of the page shown hold now, and every project.
     fn settings_held(&self, app: &App) -> settings::Held {
         let offered = self.offered(self.on);
-        let several = self.machines.several();
         let projects = self.machines.all().flat_map(|machine| {
-            let on = several.then(|| format!(" on {}", one_line(app, self.machines.name(machine))));
+            let on = self.machine_named(app, machine).map(|name| format!(" on {name}"));
             let projects = self.list.on(machine).projects().into_iter();
             projects.map(move |project| {
                 let name = format!("{}{}", one_line(app, &project.title), on.as_deref().unwrap_or_default());
@@ -3187,7 +3191,7 @@ impl Screen {
             })
         });
         settings::Held {
-            machine: several.then(|| one_line(app, self.machines.name(self.on))),
+            machine: self.machine_named(app, self.on),
             notify: self.notifications.mode(),
             accounts: offered.map(|offered| offered.accounts.clone()).unwrap_or_default(),
             writer: offered.and_then(|offered| offered.writer.as_ref()).map(|(writer, _)| writer.clone()),
@@ -4098,12 +4102,14 @@ impl Screen {
             Over::Issues => {
                 let (thread, linked, project) = self.issues_here();
                 let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
-                let reachable = self.reachable();
-                self.issues.draw(app, &issues::Here { thread, linked: &linked, project }, down, reachable);
+                let (reachable, machine) = (self.reachable(), self.machine_named(app, self.issues_on));
+                let here = issues::Here { thread, linked: &linked, project };
+                self.issues.draw(app, &here, machine.as_deref(), down, reachable);
             }
             Over::Schedules => {
                 let projects = self.list.on(self.schedules_on).projects();
-                self.schedules.draw(app, &projects, (self.now)().saturating_mul(1_000), down);
+                let machine = self.machine_named(app, self.schedules_on);
+                self.schedules.draw(app, &projects, machine.as_deref(), (self.now)().saturating_mul(1_000), down);
             }
             Over::Settings => {
                 let held = self.settings_held(app);
