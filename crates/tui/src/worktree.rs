@@ -69,7 +69,7 @@ impl Choice {
     /// The worktree to start the thread in, if any: on the branch typed, or on one the daemon names if none is.
     pub fn wanted(&self) -> Option<NewWorktree> {
         let branch = self.branch.value().trim().to_owned();
-        self.on.then(|| NewWorktree { branch: Some(branch).filter(|branch| !branch.is_empty()) })
+        self.on.then(|| NewWorktree { branch: Some(branch).filter(|branch| !branch.is_empty()), base: None })
     }
 
     /// Takes the choice back and forgets the branch, for another new thread.

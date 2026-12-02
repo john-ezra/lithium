@@ -20,6 +20,7 @@ use crate::accounts::{self, Accounts};
 use crate::actions::{self, Actions};
 use crate::agents::{self, Agent, Agents, Lineage};
 use crate::attach::{self, Pasted};
+use crate::branches::{self, BranchPicker};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
 use crate::chooser::{self, Chooser, Choosing, Chose, Part};
@@ -56,10 +57,10 @@ use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
 use lithium_protocol::{
-    Account, Answer, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, ItemId, ItemKind,
-    ModelList, NewWorktree, OptionValue, Organize, Project, ProjectId, PullRequestLink, Remembered, Reply, RuntimeMode,
-    ScheduleAct, ScheduledTask, Selection, SendId, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadState,
-    Upload,
+    Account, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head,
+    ItemId, ItemKind, ModelList, NewWorktree, OptionValue, Organize, Project, ProjectId, PullRequestLink, Remembered,
+    Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId, Task, TaskStatus, Thread, ThreadEvent, ThreadId,
+    ThreadState, Upload,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -219,6 +220,7 @@ pub fn build(
     let popup = Layer::new(app, &clicks, dialog::VIEW);
     let dialog = popup.room();
     let chooser = Chooser::new(app, dialog, named(), &clicks);
+    let branch_picker = BranchPicker::new(app, dialog, named(), &clicks);
     let agents = Agents::new(app, dialog, named(), &clicks);
     let actions = Actions::new(app, dialog, named(), &clicks);
     let accounts = Accounts::new(app, dialog, named(), &clicks, {
@@ -239,10 +241,11 @@ pub fn build(
     let details = Details::new(app, &beside);
     let main = View::new(app).column().grow(1.0);
     main.add(&page).add(&changes.view).add(&terminal.view);
-    for view in [&chooser.view, &agents.view, &actions.view, &rewind.view, &search.view, &issues.view] {
+    for view in [&chooser.view, &branch_picker.view, &agents.view, &actions.view, &rewind.view, &search.view] {
         popup.add(view);
     }
-    for view in [&accounts.view, &schedules.view, &writer.view, &machines_page.view, &settings_view.view] {
+    for view in [&issues.view, &accounts.view, &schedules.view, &writer.view, &machines_page.view, &settings_view.view]
+    {
         popup.add(view);
     }
     app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
@@ -301,6 +304,7 @@ pub fn build(
         changes,
         terminal,
         chooser,
+        branch_picker,
         agents,
         actions,
         rewind,
@@ -342,6 +346,9 @@ pub fn build(
         strip,
         heads: HashMap::new(),
         head_asked: None,
+        branches: HashMap::new(),
+        branches_asked: HashSet::new(),
+        switching: None,
         cue,
         cue_row,
         hero,
@@ -602,6 +609,17 @@ pub fn build(
         Screen::search_due,
     ));
     screen.borrow().find.on_typed(after_pause(&screen, find::PAUSE, Screen::find_changed, Screen::find_due));
+    screen.borrow().branch_picker.on_typed({
+        let screen = Rc::downgrade(&screen);
+        move |cx| {
+            if let Some(screen) = screen.upgrade()
+                && let Ok(mut screen) = screen.try_borrow_mut()
+            {
+                screen.branch_picker.typed();
+                screen.draw_over(cx.app());
+            }
+        }
+    });
     screen.borrow().list.on_typed({
         let screen = Rc::downgrade(&screen);
         move |cx| {
@@ -672,6 +690,8 @@ enum Over {
     Terminal,
     /// What the thread shown is to run on.
     Chooser,
+    /// The branches the thread shown, yet to start, can start on.
+    Branches,
     /// The thread the thread shown was delegated from, and the tasks it delegated.
     Agents,
     /// The Git actions of the folder of the thread shown.
@@ -714,7 +734,13 @@ impl Over {
             | Self::Writer
             | Self::Machines
             | Self::Settings => false,
-            Self::Changes | Self::Terminal | Self::Chooser | Self::Agents | Self::Actions | Self::Rewind => true,
+            Self::Changes
+            | Self::Terminal
+            | Self::Chooser
+            | Self::Branches
+            | Self::Agents
+            | Self::Actions
+            | Self::Rewind => true,
         }
     }
 }
@@ -736,13 +762,16 @@ struct New {
     mode: Option<RuntimeMode>,
     /// Whether it plans, if the user chose, held apart from its mode as T3 Code holds a draft's interaction mode.
     plan: Option<bool>,
+    /// The branch the user chose for a new worktree of it to start from, as T3 Code's draft holds its branch.
+    base: Option<String>,
 }
 
 impl New {
     /// The thread yet to start in `folder`, on `agent` if it is named, its first message being typed, with nothing
     /// chosen for it.
     fn named(agent: Option<String>, folder: String) -> Self {
-        Self { folder, named: agent, carried: None, stage: Stage::Typing, choice: None, mode: None, plan: None }
+        let stage = Stage::Typing;
+        Self { folder, named: agent, carried: None, stage, choice: None, mode: None, plan: None, base: None }
     }
 
     /// The thread yet to start in `folder`, asked for from a page on `agent`, whose thread runs on `selection`.
@@ -1037,6 +1066,8 @@ struct Screen {
     changes: Changes,
     terminal: TerminalPage,
     chooser: Chooser,
+    /// The branches a thread yet to start can start on, or its new worktree from.
+    branch_picker: BranchPicker,
     agents: Agents,
     actions: Actions,
     rewind: Rewind,
@@ -1109,6 +1140,13 @@ struct Screen {
     heads: HashMap<(Machine, String), GitStanding>,
     /// The folder a daemon was last asked where it stands in Git, by its machine, until it answers.
     head_asked: Option<(Machine, String)>,
+    /// The branches of the repository of each folder a new thread was shown in, by its machine, as its daemon last
+    /// listed them, and the folders it has yet to answer for.
+    branches: HashMap<(Machine, String), BranchList>,
+    branches_asked: HashSet<(Machine, String)>,
+    /// The folder a daemon is moving to another branch for the new thread shown, by its machine, and the branch the
+    /// strip names meanwhile, as T3 Code's names the branch it checks out until it has.
+    switching: Option<(Machine, String, String)>,
     /// Above the message box, while the page is in the middle of something that has keys of its own, such as find or
     /// an edit, the row that names them, and the row that holds it.
     cue: Text,
@@ -1209,6 +1247,15 @@ fn column_said(column: Column, shows: bool) -> String {
     }
 }
 
+/// What the page says of a first message sent to start a new thread in a new worktree before the branch it starts
+/// from is known, as the branches it would start from by default have yet to be listed.
+const BRANCHES_LOADING: &str = "The branches are still loading; send once the new worktree's base branch shows.";
+
+/// What the page says of a first message sent while the folder of its new thread moves to `branch`.
+fn still_switching(branch: &str) -> String {
+    format!("The folder is still switching to {branch}; send once it has.")
+}
+
 /// Whether `command` is of the page's commands whose keys act before find's and the menu's, and are the message box's
 /// at no time, which take their keys even where they do nothing then.
 fn page_first(command: Command) -> bool {
@@ -1229,6 +1276,7 @@ fn page_first(command: Command) -> bool {
             | Mode
             | Host
             | CycleHost
+            | Branch
             | Find
             | Git
             | Worktree
@@ -1268,6 +1316,7 @@ fn shown_by(over: Over, chooser: &Chooser) -> Option<Command> {
         Over::Chooser if chooser.shows_modes_only() => Some(Command::Mode),
         Over::Chooser if chooser.shows_run_context() => Some(Command::Host),
         Over::Chooser => Some(Command::Model),
+        Over::Branches => Some(Command::Branch),
         Over::Agents => Some(Command::Agents),
         Over::Actions => Some(Command::Git),
         Over::Rewind => Some(Command::Rewind),
@@ -1529,6 +1578,11 @@ impl Screen {
                 offered.choosing.clone_from(choosing);
                 offered.remembered.clone_from(remembered);
                 self.ask_shown_models();
+                // What was asked on a connection that ended is not answered on this one.
+                self.branches_asked.retain(|(asked, _)| *asked != machine);
+                if self.switching.as_ref().is_some_and(|(switching, ..)| *switching == machine) {
+                    self.switching = None;
+                }
                 // Asked again on each connection, as a thread's own folder is read again as it is opened.
                 if machine == self.on {
                     self.ask_head();
@@ -1700,7 +1754,40 @@ impl Screen {
                 if self.head_asked.as_ref() == Some(&at) {
                     self.head_asked = None;
                 }
+                // Listed once the strip names a branch, as T3 Code lists them as its selector shows.
+                let shown = machine == self.on && self.shown_folder().as_ref() == Some(folder);
+                if shown && matches!(standing, GitStanding::At(_)) && !self.branches.contains_key(&at) {
+                    self.ask_branches();
+                }
                 if self.heads.insert(at, standing.clone()).as_ref() != Some(standing) {
+                    self.refresh(app);
+                }
+            }
+            DaemonMessage::Branches { folder, listed } => {
+                let at = (machine, folder.clone());
+                self.branches_asked.remove(&at);
+                self.notes.retain(|note| note != BRANCHES_LOADING);
+                self.branches.insert(at, listed.clone());
+                if machine == self.on && self.shown_folder().as_ref() == Some(folder) {
+                    self.refresh(app);
+                    if self.over == Some(Over::Branches) {
+                        self.draw_over(app);
+                    }
+                }
+            }
+            DaemonMessage::Switched { folder, refused, .. } => {
+                let at = (machine, folder.clone());
+                if self.switching.as_ref().is_some_and(|(machine, folder, _)| (*machine, folder) == (at.0, &at.1))
+                    && let Some((_, _, branch)) = self.switching.take()
+                {
+                    self.notes.retain(|note| *note != still_switching(&branch));
+                }
+                if machine == self.on && self.shown_folder().as_ref() == Some(folder) {
+                    // Which branch is the folder's own has changed, and so may what a new worktree starts from.
+                    self.ask_branches();
+                    if let Some(refused) = refused {
+                        self.note(shown_reason(app, refused));
+                    }
                     self.refresh(app);
                 }
             }
@@ -1935,6 +2022,7 @@ impl Screen {
             Some(Over::List | Over::Terminal) => None,
             Some(Over::Changes) => self.changes.point(row),
             Some(Over::Chooser) => self.chooser.point(app, row),
+            Some(Over::Branches) => self.branch_picker.point(row),
             Some(Over::Agents) => self.agents.point(row),
             Some(Over::Actions) => self.actions.point(app, row),
             Some(Over::Rewind) => self.rewind.point(row),
@@ -2019,6 +2107,7 @@ impl Screen {
             Over::Changes => self.changes_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Terminal => self.terminal.key(key),
             Over::Chooser => self.chooser_key(app, key, back) && !key.matches("ctrl+c"),
+            Over::Branches => self.branches_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Agents => self.agents_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Actions => self.actions_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Rewind => self.rewind_key(app, key, back) && !key.matches("ctrl+c"),
@@ -2111,6 +2200,7 @@ impl Screen {
             Command::Worktree => choosing && self.offers_workspace(),
             // As T3 Code offers to change only an unsent draft's machine, and only where it has more than one.
             Command::Host | Command::CycleHost => choosing && self.run_on().len() > 1,
+            Command::Branch => reachable && choosing && self.picks_branch(),
             Command::Issues => reachable,
             Command::Image => self.attaching(),
             Command::Stop => {
@@ -2223,6 +2313,7 @@ impl Screen {
                 self.refresh(app);
             }
             Command::Host => self.show_run_context(app),
+            Command::Branch => self.show_branch_picker(app),
             // As T3 Code's cycles through the machines in the order its menu lists them.
             Command::CycleHost => {
                 let machines = self.run_on();
@@ -2607,6 +2698,7 @@ impl Screen {
             works(Command::Worktree)
                 .then(|| named(Command::Worktree, if worktree { "no worktree" } else { "worktree" }))
                 .flatten(),
+            works(Command::Branch).then(|| key(Command::Branch)).flatten(),
             (choosing && !alone && works(Command::NewWithoutProject))
                 .then(|| key(Command::NewWithoutProject))
                 .flatten(),
@@ -2868,11 +2960,8 @@ impl Screen {
             let workspace = if worktree { chooser::NEW_WORKTREE } else { chooser::CURRENT_CHECKOUT };
             let chooses = host.or_else(|| key(Command::Worktree));
             left.extend(label(workspace, theme.muted, STRIP_LEAD, chooses, 2));
-            // A new worktree starts from the commit the folder is at, which T3 Code names by its branch.
-            if let Some(GitStanding::At(head)) = self.head_of(new) {
-                let at = branch_shown(app, Some(head), false);
-                let branch = if worktree { format!("From {at}") } else { at };
-                right.extend(label(&branch, theme.muted, STRIP_LEAD, None, 3));
+            if let Some(branch) = self.strip_branch(app, new) {
+                right.extend(label(&branch, theme.muted, STRIP_LEAD, key(Command::Branch), 3));
             }
         }
         if let Some(RunsOn { mode, .. }) = &runs_on {
@@ -2884,6 +2973,151 @@ impl Screen {
     /// Where the folder of the new thread `new` stands in Git, as the daemon of the page last said, once it has.
     fn head_of(&self, new: &New) -> Option<&GitStanding> {
         self.heads.get(&(self.on, new.folder.clone()))
+    }
+
+    /// The folder the new thread shown is to start in, if it has one.
+    fn shown_folder(&self) -> Option<String> {
+        let Shown::New(new) = &self.shown else { return None };
+        (!new.folder.is_empty()).then(|| new.folder.clone())
+    }
+
+    /// The branches of the repository of the folder of the new thread `new`, as the daemon of the page last listed
+    /// them, once it has.
+    fn branches_of(&self, new: &New) -> Option<&BranchList> {
+        self.branches.get(&(self.on, new.folder.clone()))
+    }
+
+    /// Asks the daemon of the page for the branches of the repository of the folder of the new thread shown, as T3
+    /// Code's branch picker lists them while the strip shows and again as it opens, unless they are asked for already,
+    /// the thread has no project, or the link is down.
+    fn ask_branches(&mut self) {
+        let Some(folder) = self.shown_folder().filter(|_| !self.alone() && self.up(self.on)) else { return };
+        let at = (self.on, folder);
+        if !self.branches_asked.contains(&at) && (self.send)(self.on, ClientMessage::Branches { folder: at.1.clone() })
+        {
+            self.branches_asked.insert(at);
+        }
+    }
+
+    /// The branch a new worktree of the new thread `new` starts from, as T3 Code's draft holds it: the one the user
+    /// chose, or else the repository's default branch, or else the folder's own, as the daemon lists them; or, until it
+    /// has, none, for the commit the folder is at.
+    fn base_of(&self, new: &New) -> Option<String> {
+        if let Some(base) = &new.base {
+            return Some(base.clone());
+        }
+        let Some(BranchList::Listed { branches }) = self.branches_of(new) else { return None };
+        let found =
+            branches.iter().find(|branch| branch.default).or_else(|| branches.iter().find(|branch| branch.current));
+        found.map(|branch| branch.name.clone())
+    }
+
+    /// The branch the daemon of the page is moving the folder of the new thread `new` to, if it is.
+    fn switching_of(&self, new: &New) -> Option<&str> {
+        let (machine, folder, branch) = self.switching.as_ref()?;
+        (*machine == self.on && *folder == new.folder).then_some(branch.as_str())
+    }
+
+    /// What the strip says of the branch of the new thread `new`, in a repository, as T3 Code's branch selector names
+    /// it: the branch a new worktree starts from, or else the branch the folder is on, or is being moved to.
+    fn strip_branch(&self, app: &App, new: &New) -> Option<String> {
+        let Some(GitStanding::At(head)) = self.head_of(new) else { return None };
+        if self.choice.is_on() {
+            let from = self.base_of(new).unwrap_or_else(|| branch_shown(app, Some(head), false));
+            return Some(format!("From {from}"));
+        }
+        Some(self.switching_of(new).map_or_else(|| branch_shown(app, Some(head), false), str::to_owned))
+    }
+
+    /// Why the first message of the new thread shown cannot start it now, in words for the user, if it cannot: while
+    /// its folder is moving to another branch, as T3 Code's draft takes a branch only once Git has checked it out, the
+    /// thread would start in the checkout as it was, and have it change under it; and in a new worktree of a
+    /// repository, or of a folder Git has yet to say is one, until the branch it starts from is known, as T3 Code
+    /// refuses to send in New worktree mode without a base branch, since it would start from the commit the folder is
+    /// at. A folder Git says is in no repository, or cannot say of, is the daemon's to refuse.
+    fn start_waits(&self, app: &App) -> Option<String> {
+        let Shown::New(new) = &self.shown else { return None };
+        if let Some(branch) = self.switching_of(new) {
+            return Some(still_switching(branch));
+        }
+        let unknown = matches!(self.head_of(new), None | Some(GitStanding::At(_)));
+        if self.choice.wanted().is_none() || !unknown || self.base_of(new).is_some() {
+            return None;
+        }
+        Some(match self.branches_of(new) {
+            None => BRANCHES_LOADING.to_owned(),
+            Some(BranchList::Listed { .. }) => "Select a base branch before sending in New worktree mode.".to_owned(),
+            // As T3 Code's picker lists them again as it opens, and its draft can start in the current checkout.
+            Some(BranchList::Unsaid { reason }) => {
+                let keys = self.keys.borrow();
+                let works = |command| self.works(app, command);
+                let again = keys.key_of(Command::Branch, works).map(|key| format!(" {key} lists them again."));
+                let here = keys.key_of(Command::Worktree, works).map(|key| format!(" {key} starts in the checkout."));
+                let ways = again.into_iter().chain(here).collect::<String>();
+                format!("No base branch for the new worktree: {}.{ways}", shown_reason(app, reason))
+            }
+        })
+    }
+
+    /// Whether the new thread shown may choose its branch, as T3 Code's branch selector offers it: where it may choose
+    /// its workspace, in a repository, while no move of its folder to another branch is under way.
+    fn picks_branch(&self) -> bool {
+        let Shown::New(new) = &self.shown else { return false };
+        let in_repository = matches!(self.head_of(new), Some(GitStanding::At(_)));
+        self.offers_workspace() && in_repository && self.switching_of(new).is_none()
+    }
+
+    /// Shows the branch picker over the new thread shown, with the cursor on the branch the strip names, and asks its
+    /// daemon for the branches anew, as T3 Code's picker lists them again as it opens.
+    fn show_branch_picker(&mut self, app: &App) {
+        let Shown::New(new) = &self.shown else { return };
+        let base = self.choice.is_on();
+        let chosen = match (base, self.head_of(new)) {
+            (true, _) => self.base_of(new),
+            (false, Some(GitStanding::At(Head::Branch(branch)))) => Some(branch.clone()),
+            (false, _) => None,
+        };
+        self.cover(app, Over::Branches);
+        self.branch_picker.show(base, chosen);
+        self.ask_branches();
+        self.draw_over(app);
+    }
+
+    /// Acts on `key` while the branch picker shows, and says whether it did: a key it does not take is what is typed.
+    /// A branch chosen for a new worktree is the one it starts from; one chosen in the folder's own checkout, or one
+    /// to make there, the daemon is asked to move the folder to, as T3 Code's picker checks one out.
+    fn branches_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
+        let folder = self.shown_folder().map(|folder| (self.on, folder));
+        let listed = folder.and_then(|folder| self.branches.get(&folder));
+        let Some(chose) = self.branch_picker.key(key, listed, back) else { return false };
+        match chose {
+            None => self.draw_over(app),
+            Some(branches::Chose::Back) => self.reveal(app),
+            Some(branches::Chose::Branch(branch)) if self.branch_picker.chooses_base() => {
+                if let Shown::New(new) = &mut self.shown {
+                    new.base = Some(branch.name);
+                }
+                self.reveal(app);
+            }
+            Some(branches::Chose::Branch(branch)) => {
+                let shown = branch.local_name().to_owned();
+                self.switch_folder(app, branch.name, shown, false);
+            }
+            Some(branches::Chose::Create(name)) => self.switch_folder(app, name.clone(), name, true),
+        }
+        true
+    }
+
+    /// Asks the daemon of the page to move the folder of the new thread shown to `branch`, or to make it there, with
+    /// `create`, the strip naming it as `shown` until the daemon has answered, as T3 Code's names the branch it checks
+    /// out.
+    fn switch_folder(&mut self, app: &App, branch: String, shown: String, create: bool) {
+        self.reveal(app);
+        let Some(folder) = self.shown_folder() else { return };
+        if (self.send)(self.on, ClientMessage::Switch { folder: folder.clone(), branch, create }) {
+            self.switching = Some((self.on, folder, shown));
+        }
+        self.refresh(app);
     }
 
     /// Whether the new thread shown may choose its workspace, as T3 Code offers it: in a project, which a thread
@@ -2965,7 +3199,7 @@ impl Screen {
         let choice = new.choice.clone().filter(|_| named.is_some());
         let carried = new.carried.clone().filter(|carried| runs(&carried.0));
         if let Shown::New(new) = &mut self.shown {
-            (new.folder, new.named, new.choice, new.carried) = (folder, named, choice, carried);
+            (new.folder, new.named, new.choice, new.carried, new.base) = (folder, named, choice, carried, None);
         }
         // Chosen, the machine no longer follows where T3 Code's home would start a draft.
         self.homing = false;
@@ -3430,7 +3664,8 @@ impl Screen {
                 self.terminal.view.visible(true);
                 self.draw_over(app);
             }
-            Over::Chooser => {}
+            // The picker is shown, and given the keyboard, once it covers the page.
+            Over::Chooser | Over::Branches => {}
             Over::Agents => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
                 self.agents.show(app, &title, agents);
@@ -4434,6 +4669,7 @@ impl Screen {
                 }
             }
             Over::Chooser => self.chooser.hide(),
+            Over::Branches => self.branch_picker.hide(),
             Over::Agents => self.agents.hide(),
             Over::Actions => self.actions.hide(),
             Over::Rewind => self.rewind.hide(),
@@ -4488,6 +4724,10 @@ impl Screen {
                 self.draw_terminal(app);
             }
             Over::Chooser => self.chooser.draw(app),
+            Over::Branches => {
+                let listed = self.shown_folder().and_then(|folder| self.branches.get(&(self.on, folder)));
+                self.branch_picker.draw(app, listed);
+            }
             Over::Rewind => self.rewind.draw(app),
             Over::Accounts => self.accounts.draw(app),
             Over::Writer => self.writer.draw(app),
@@ -5165,7 +5405,15 @@ impl Screen {
         if self.editing().is_some() {
             return self.end_edit(app, Edited::Saved);
         }
-        let (worktree, alone) = (self.choice.wanted(), self.alone());
+        if let Some(why) = self.start_waits(app) {
+            self.note(why);
+            return self.refresh(app);
+        }
+        let worktree = match &self.shown {
+            Shown::New(new) => self.choice.wanted().map(|wanted| NewWorktree { base: self.base_of(new), ..wanted }),
+            Shown::Thread(_) => None,
+        };
+        let alone = self.alone();
         let files = self.attached.clone();
         // What a new thread starts on is settled as its first message is sent, and holds however often it is sent.
         let starts = match &self.shown {
@@ -5595,6 +5843,7 @@ impl Screen {
             Some(Over::List) => ("Here, in the threads list", self.list.named.all()),
             Some(Over::Changes) => ("Here, in the changes", self.changes.named.all()),
             Some(Over::Chooser) => ("Here, in the chooser", self.chooser.named.all()),
+            Some(Over::Branches) => ("Here, among the branches", self.branch_picker.named.all()),
             Some(Over::Agents) => ("Here, among the agents", self.agents.named.all()),
             Some(Over::Actions) => ("Here, in the Git actions", self.actions.named.all()),
             Some(Over::Rewind) => ("Here, in Edit from here", self.rewind.named.all()),
@@ -5662,6 +5911,7 @@ impl Screen {
             Over::Changes => &self.changes.view,
             Over::Terminal => &self.terminal.view,
             Over::Chooser => &self.chooser.view,
+            Over::Branches => &self.branch_picker.view,
             Over::Agents => &self.agents.view,
             Over::Actions => &self.actions.view,
             Over::Rewind => &self.rewind.view,
@@ -7241,6 +7491,17 @@ mod tests {
         assert_eq!(above_box(&none), "", "{none}");
     }
 
+    /// Has the daemon of `app` say that the folder of the new thread shown is in a repository on `main`, its only
+    /// branch and its default, which a new worktree of it then starts from.
+    fn in_repository(app: &TestApp) {
+        let head = GitStanding::At(Head::Branch("main".to_owned()));
+        app.proxy().send(DaemonMessage::Head { folder: PROJECT.to_owned(), standing: head }).unwrap();
+        let main = lithium_protocol::Branch { name: "main".to_owned(), remote: None, current: true, default: true };
+        let listed = BranchList::Listed { branches: vec![main] };
+        app.proxy().send(DaemonMessage::Branches { folder: PROJECT.to_owned(), listed }).unwrap();
+        settled(app);
+    }
+
     /// A screen that shows a new thread, yet to start, on `agent` in `folder`.
     fn new_thread(agent: Option<&str>, folder: &str) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         starting(80, 24, Start::New { agent: agent.map(str::to_owned), folder: folder.to_owned() })
@@ -7256,8 +7517,8 @@ mod tests {
         }
     }
 
-    fn start_in_worktree(branch: Option<&str>) -> ClientMessage {
-        let worktree = Some(NewWorktree { branch: branch.map(str::to_owned) });
+    fn start_in_worktree(branch: Option<&str>, base: Option<&str>) -> ClientMessage {
+        let worktree = Some(NewWorktree { branch: branch.map(str::to_owned), base: base.map(str::to_owned) });
         ClientMessage::Start {
             agent: Some("test".to_owned()),
             folder: PROJECT.to_owned(),
@@ -7375,6 +7636,7 @@ mod tests {
     #[test]
     fn ctrl_g_starts_the_new_thread_in_a_new_worktree_on_the_branch_typed() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
+        in_repository(&app);
         let folder_itself = settled(&app);
         app.press("ctrl+g");
         let chosen = settled(&app);
@@ -7392,7 +7654,7 @@ mod tests {
         assert_eq!(choice(&chosen), "in a new worktree on branch named by the daemon", "{chosen}");
         assert_eq!(choice(&named), "in a new worktree on branch feat/login", "{named}");
         assert!(boxed(&typing).contains("Hello"), "the message was not typed in its box:\n{typing}");
-        assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("feat/login"))]);
+        assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("feat/login"), Some("main"))]);
     }
 
     /// A branch left empty, or only spaces, is the daemon's to name, and ctrl+g again starts the thread in the folder
@@ -7400,6 +7662,7 @@ mod tests {
     #[test]
     fn a_worktree_branch_left_empty_is_the_daemons_to_name_and_ctrl_g_again_takes_the_worktree_away() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
+        in_repository(&app);
         app.press("ctrl+g");
         app.type_text("  ");
         app.press("tab");
@@ -7413,7 +7676,7 @@ mod tests {
         let typing = settled(&folder_itself);
         folder_itself.press("enter");
 
-        assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(None)]);
+        assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(None, Some("main"))]);
         assert!(!typing.contains("worktree on"), "{typing}");
         assert!(boxed(&typing).contains("Hello"), "{typing}");
         assert_eq!(unnamed(&sent_without.borrow()), [start(Some("test"), PROJECT)]);
@@ -7433,7 +7696,7 @@ mod tests {
             settled(&app);
             app.press("enter");
 
-            assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(None)], "{standing:?}");
+            assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(None, None)], "{standing:?}");
         }
     }
 
@@ -7442,6 +7705,7 @@ mod tests {
     #[test]
     fn a_start_in_a_worktree_the_daemon_refuses_keeps_its_choice_and_a_new_thread_starts_without_one() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
+        in_repository(&app);
         app.press("ctrl+g");
         app.type_text("main");
         app.press("tab");
@@ -7461,7 +7725,7 @@ mod tests {
         );
         assert!(boxed(&refused).contains("Hello"), "{refused}");
         assert!(!new.contains("worktree on"), "{new}");
-        assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("main"))]);
+        assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("main"), Some("main"))]);
     }
 
     /// A thread chosen in the search while a new thread starts in a worktree does not take the new thread's place, as
@@ -7471,6 +7735,7 @@ mod tests {
         let (app, sent) = listing(100, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
         app.press("ctrl+t");
         app.press("n");
+        in_repository(&app);
         app.press("ctrl+g");
         app.type_text("feat/login");
         app.press("tab");
@@ -7494,6 +7759,7 @@ mod tests {
     #[test]
     fn a_thread_started_in_a_worktree_and_let_go_becomes_a_new_thread_without_the_worktree_choice() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
+        in_repository(&app);
         app.press("ctrl+g");
         app.type_text("feat/login");
         app.press("tab");

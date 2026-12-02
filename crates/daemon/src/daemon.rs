@@ -23,9 +23,9 @@ use crate::thread::{HeldSummary, ListChange, Listing, Sent, Thread};
 use crate::tools::Tools;
 use crate::writer::{Write, Writer};
 use lithium_protocol::{
-    CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStanding, GitStatus, ItemId,
-    Model, ModelList, NewWorktree, Project, ProjectId, ProjectRepository, Remembered, Removable, RuntimeMode,
-    Selection, SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
+    BranchList, CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStanding,
+    GitStatus, ItemId, Model, ModelList, NewWorktree, Project, ProjectId, ProjectRepository, Remembered, Removable,
+    RuntimeMode, Selection, SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -705,7 +705,7 @@ impl Daemon {
         // A branch the daemon named for itself is named again from the thread's first message, as T3 Code names it.
         let (writer, home) = (self.writer(), self.projects.get(project).map(|project| project.folder));
         let renaming = match (&made, worktree, home) {
-            (Some(made), Some(NewWorktree { branch: None }), Some(home)) if writer.can_write() => {
+            (Some(made), Some(NewWorktree { branch: None, .. }), Some(home)) if writer.can_write() => {
                 Some((made.worktree.path.clone(), made.worktree.branch.clone(), home))
             }
             _ => None,
@@ -835,12 +835,12 @@ impl Daemon {
         folder: String,
         worktree: Option<&NewWorktree>,
     ) -> Result<(String, Origin, Option<Made>), String> {
-        let Some(NewWorktree { branch }) = worktree else {
+        let Some(NewWorktree { branch, base }) = worktree else {
             let started_at = self.git.commit(Path::new(&folder)).await;
             return Ok((folder, Origin { started_at, ..Origin::default() }, None));
         };
-        let made =
-            self.git.make_worktree(Path::new(&folder), branch.as_deref(), &self.store.home().worktrees()).await?;
+        let (worktrees, folder) = (self.store.home().worktrees(), Path::new(&folder));
+        let made = self.git.make_worktree(folder, branch.as_deref(), base.as_deref(), &worktrees).await?;
         let (worktree, started_at) = (Some(made.worktree.clone()), Some(made.commit().to_owned()));
         let origin = Origin { worktree, started_at, project: None };
         Ok((made.folder.clone(), origin, Some(made)))
@@ -1226,15 +1226,50 @@ impl Daemon {
     /// [`Git::work_tree`] finds it, or unsaid where Git cannot say, as of a folder that is not an absolute path.
     pub(crate) fn standing(&self, folder: &str) -> impl Future<Output = GitStanding> + Send + 'static {
         let (git, folder) = (self.git.clone(), PathBuf::from(folder));
+        async move { standing(&git, &folder).await }
+    }
+
+    /// The branches of the repository `folder` is in, as [`Git::branches`] lists them, or why Git cannot say, as of a
+    /// folder that is not an absolute path.
+    pub(crate) fn branches(&self, folder: &str) -> impl Future<Output = BranchList> + Send + 'static {
+        let (git, folder) = (self.git.clone(), PathBuf::from(folder));
+        async move {
+            let listed = match folder.is_absolute() {
+                true => git.branches(&folder).await,
+                false => Err(format!("{} is not an absolute path", folder.display())),
+            };
+            match listed {
+                Ok(branches) => BranchList::Listed { branches },
+                Err(reason) => BranchList::Unsaid { reason },
+            }
+        }
+    }
+
+    /// Moves `folder` to `branch`, or to a new branch of that name with `create`, as [`Git::switch`] does, unless a
+    /// thread of the daemon's is at work in the folder's checkout, as T3 Code's server refuses to move a checkout
+    /// under a thread at work; and then where the folder stands. The error says, for the user, why it did not move.
+    pub(crate) fn switch(
+        &self,
+        folder: &str,
+        branch: String,
+        create: bool,
+    ) -> impl Future<Output = (Result<(), String>, GitStanding)> + Send + 'static {
+        let at_work: Vec<(String, String)> = self
+            .lock()
+            .values()
+            .filter(|served| served.thread.working())
+            .map(|served| (served.thread.title(), served.thread.folder()))
+            .collect();
+        let (git, folder) = (self.git.clone(), PathBuf::from(folder));
         async move {
             if !folder.is_absolute() {
-                return GitStanding::Unsaid;
+                return (Err(format!("{} is not an absolute path", folder.display())), GitStanding::Unsaid);
             }
-            match git.work_tree(&folder).await {
-                WorkTree::Inside(_) => git.head(&folder).await.map_or(GitStanding::Unsaid, GitStanding::At),
-                WorkTree::Outside => GitStanding::Outside,
-                WorkTree::Unsaid => GitStanding::Unsaid,
-            }
+            let switched = match at_work_in(&git, &folder, at_work).await {
+                Some(busy) => Err(busy),
+                None => git.switch(&folder, &branch, create).await,
+            };
+            (switched, standing(&git, &folder).await)
         }
     }
 
@@ -1559,6 +1594,41 @@ impl Daemon {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.starting.lock().expect("the starts under way are consistent")
     }
+}
+
+/// Where `folder` stands in Git now: in a repository at the head [`Git::head`] reads, in none, as [`Git::work_tree`]
+/// finds it, or unsaid where Git cannot say, as of a folder that is not an absolute path.
+async fn standing(git: &Git, folder: &Path) -> GitStanding {
+    if !folder.is_absolute() {
+        return GitStanding::Unsaid;
+    }
+    match git.work_tree(folder).await {
+        WorkTree::Inside(_) => git.head(folder).await.map_or(GitStanding::Unsaid, GitStanding::At),
+        WorkTree::Outside => GitStanding::Outside,
+        WorkTree::Unsaid => GitStanding::Unsaid,
+    }
+}
+
+/// Why `folder`'s checkout may not move to another branch now, as T3 Code's server says it, where any of `at_work`,
+/// each thread at work by its title and its folder, works in it: in a folder whose repository's top is the folder's.
+async fn at_work_in(git: &Git, folder: &Path, at_work: Vec<(String, String)>) -> Option<String> {
+    let top = git.top(folder).await?;
+    let mut titles = Vec::new();
+    for (title, thread_folder) in at_work {
+        if git.top(Path::new(&thread_folder)).await.as_ref() == Some(&top) {
+            titles.push(format!("'{title}'"));
+        }
+    }
+    let names = match &titles[..] {
+        [] => return None,
+        [one] => one.clone(),
+        [one, other] => format!("{one} and {other}"),
+        [one, other, rest @ ..] => format!("{one}, {other} and {} more", rest.len()),
+    };
+    let (is, it) = if titles.len() == 1 { ("is", "it") } else { ("are", "them") };
+    Some(format!(
+        "{names} {is} still working in this checkout. Wait for {it} to finish, or use a worktree for a separate branch."
+    ))
 }
 
 /// The models the agent named `agent`, of `agents`, offers, as [`held_or_listed`] gives them, holding them in `held`.

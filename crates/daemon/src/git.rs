@@ -15,7 +15,8 @@
 //!   remote: it is told it may use no transport at all, which Git since 2.6.1 holds to above every setting, the
 //!   user's, the repository's, and one on a command line, and not to fetch what a partial clone lacks, which Git
 //!   since 2.45 holds to by starting no fetch at all; each replaces whatever the daemon's environment said of it.
-//!   [`Purpose::reaches`] is where that line is drawn. A new branch starts from the commit the folder is at.
+//!   [`Purpose::reaches`] is where that line is drawn. A new branch starts from the commit of the branch the user
+//!   chose as its base, or else the commit the folder is at.
 //! - Each `git` of a start, which may wait on a remote, is ended after [`MAKING_LIMIT`], so that a remote that never
 //!   answers holds the user only that long. A start waits for another start's making of a worktree of the same
 //!   repository for as long as that takes.
@@ -54,8 +55,12 @@
 //! - The Git actions of a thread, which the user asks for one at a time, are [`actions`]: a commit, a new branch for
 //!   one, and the reads that say what a commit would hold, which run in the folder and reach no remote; and a push
 //!   and a pull, which are the user's own Git reaching the remote his settings name, as his own `git push` and
-//!   `git pull` would. Those two are the only `git` of an action that reaches anything, and [`Purpose::Reach`] is
-//!   theirs alone.
+//!   `git pull` would. Those two are the only `git` of an action that reaches anything.
+//! - The branches of a folder's repository, which the daemon lists when a client asks, for a thread yet to start, are
+//!   [`branches`]': a read as where a folder stands is, which reaches no remote. Moving the folder to another branch,
+//!   which the user asks for there, is the user's own `git checkout`, as his own would be: it runs the hooks he set up
+//!   for one, fetches what a partial clone lacks of the branch, as his own would, and is given as long as it takes.
+//!   It, a push, and a pull are [`Purpose::Reach`]'s.
 //! - Keeping a branch's upstream current, which the daemon does by itself where a client asks how a thread's folder
 //!   stands for its Git actions, is [`upstream`]'s: a fetch from the remote the branch's upstream is on, as the
 //!   user's settings name it, which no one asked for by name, so that it runs no hook, is ended at
@@ -68,6 +73,7 @@
 //! - Git speaks untranslated, whatever the user's language, as the daemon reads some of what it says.
 
 pub(crate) mod actions;
+mod branches;
 mod checkpoint;
 mod diff;
 mod upstream;
@@ -226,9 +232,9 @@ enum Purpose {
     /// To make, read, restore, or let go of a thread's checkpoint, which runs nothing the user or the repository set
     /// up, but for the filters a staging or a restore runs, reaches no remote, and is ended at its deadline.
     Checkpoint(diff::Deadline),
-    /// To push or to pull, as the user asked: the user's own Git, which reaches the remote his settings name, runs the
-    /// hooks they set up, and is given as long as it takes, as T3 Code gives it, since ending a pull part way through
-    /// its checkout would leave the folder half updated.
+    /// To push, to pull, or to move a folder to another branch, as the user asked: the user's own Git, which reaches
+    /// the remote his settings name, runs the hooks they set up, and is given as long as it takes, as T3 Code gives
+    /// it, since ending a checkout part way through would leave the folder half updated.
     Reach,
     /// To fetch a branch's upstream, of the daemon's own doing: it reaches the remote the user's settings name, runs
     /// nothing the user or the repository set up, and is ended after [`upstream::FETCH_LIMIT`].
@@ -469,22 +475,23 @@ impl Git {
     }
 
     /// Makes a worktree of the repository `folder` is in, in a folder of its own under `worktrees`, on a new branch
-    /// named `branch`, or `lithium-` and the lowest number no branch has, from the commit `folder` is at. A thread
-    /// started in a folder below the repository's top works in the same folder of the worktree. The error says, for
-    /// the user, why there is none, in Git's own words where Git refused, and nothing is left made, or else it says
-    /// what is.
+    /// named `branch`, or `lithium-` and the lowest number no branch has, from the commit `base` names, or else the
+    /// commit `folder` is at. A new branch from a remote branch tracks it, as T3 Code has one. A thread started in a
+    /// folder below the repository's top works in the same folder of the worktree. The error says, for the user, why
+    /// there is none, in Git's own words where Git refused, and nothing is left made, or else it says what is.
     pub(crate) async fn make_worktree(
         &self,
         folder: &Path,
         branch: Option<&str>,
+        base: Option<&str>,
         worktrees: &Path,
     ) -> Result<Made, String> {
         let starting = Starting::new(&self.starts);
         // Else read as an option; Git refuses every other name it would not give a branch as it makes it.
-        if branch.is_some_and(|branch| branch.starts_with('-')) {
+        if branch.into_iter().chain(base).any(|name| name.starts_with('-')) {
             return Err("a branch's name cannot start with -".to_owned());
         }
-        let Found { repository, prefix, commit } = self.find(folder).await?;
+        let Found { repository, prefix, commit } = self.find(folder, base).await?;
         let making = self.making_of(&repository);
         let _making = making.lock().await;
         let branch = match branch {
@@ -514,6 +521,9 @@ impl Git {
         // Only a branch Git made for the start is the start's to take away.
         let branched = ["branch", made.branch.as_str(), made.commit.as_str()];
         self.run(folder, Purpose::Make, PRINTED, branched).await?.succeeded("Git would not make the branch")?;
+        if let Some(base) = base {
+            self.track_remote(folder, &made.branch, base).await;
+        }
         let added = ["worktree", "add", "--quiet", worktree.path.as_str(), worktree.branch.as_str()];
         let added = self.run(folder, Purpose::Make, PRINTED, added).await;
         if let Err(refused) = added.and_then(|added| added.succeeded("Git would not make the worktree")) {
@@ -621,9 +631,23 @@ impl Git {
         }
     }
 
-    /// Where `folder` stands in its repository, for a worktree to be made from it. The error says, for the
-    /// user, why one cannot be.
-    async fn find(&self, folder: &Path) -> Result<Found, String> {
+    /// Has the new `branch` track `base`, where that is a remote branch, as T3 Code's new branch from one does, so
+    /// that a push and a pull request of it go as T3 Code's would. A branch that cannot is left as it is, tracking
+    /// nothing, as T3 Code leaves one.
+    async fn track_remote(&self, folder: &Path, branch: &str, base: &str) {
+        let named = ["rev-parse", "--verify", "--quiet", "--symbolic-full-name", "--end-of-options", base];
+        let Ok(named) = self.run(folder, Purpose::Find, PRINTED, named).await else { return };
+        let full = named.value();
+        if named.code != Some(0) || !full.starts_with("refs/remotes/") || full.contains('\n') {
+            return;
+        }
+        let tracking = format!("--set-upstream-to={full}");
+        let _ = self.run(folder, Purpose::Make, PRINTED, ["branch", tracking.as_str(), "--", branch]).await;
+    }
+
+    /// Where `folder` stands in its repository, for a worktree to be made from it, from the commit `base` names, or
+    /// else the folder's. The error says, for the user, why one cannot be.
+    async fn find(&self, folder: &Path, base: Option<&str>) -> Result<Found, String> {
         let finding = Purpose::Find;
         // Each asked on its own, so that a path with a line break in it is read whole.
         let repository = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
@@ -636,13 +660,19 @@ impl Git {
         let prefix = self.run(folder, finding, PRINTED, ["rev-parse", "--show-prefix"]).await?;
         let prefix =
             prefix.succeeded("Git cannot find the folder's repository")?.value().trim_end_matches('/').to_owned();
-        let commit = self.run(folder, finding, PRINTED, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).await?;
-        let commit = match commit.code {
-            Some(0) => commit.value().to_owned(),
-            Some(1) => {
+        let at = format!("{}^{{commit}}", base.unwrap_or("HEAD"));
+        let commit = ["rev-parse", "--verify", "--quiet", "--end-of-options", at.as_str()];
+        let commit = self.run(folder, finding, PRINTED, commit).await?;
+        let commit = match (commit.code, base) {
+            (Some(0), _) => commit.value().to_owned(),
+            (Some(1), None) => {
                 return Err("the repository has no commit yet, so a worktree would have nothing to start from".into());
             }
-            _ => return Err(commit.refused("Git cannot tell which commit the folder is at")),
+            (Some(1), Some(base)) => {
+                return Err(format!("the repository has no branch {base} to start a worktree from"));
+            }
+            (_, None) => return Err(commit.refused("Git cannot tell which commit the folder is at")),
+            (_, Some(base)) => return Err(commit.refused(&format!("Git cannot tell which commit {base} is at"))),
         };
         if !prefix.is_empty() {
             // The folder's entry in the commit, named from the top and taken as written, which says nothing of a
@@ -1155,7 +1185,7 @@ pub(crate) mod tests {
 
         let making = tokio::spawn({
             let (git_runs, partial, worktrees) = (git_runs.clone(), partial.clone(), worktrees.clone());
-            async move { git_runs.make_worktree(&partial, None, &worktrees).await.err() }
+            async move { git_runs.make_worktree(&partial, None, None, &worktrees).await.err() }
         });
         until("the remote's being asked", || answering.exists()).await;
         time_passes(MAKING_LIMIT).await;
@@ -1222,7 +1252,7 @@ pub(crate) mod tests {
         let git_runs = Git::with_settings("/dev/null").given(&given);
         let worktrees = beside.join("worktrees");
 
-        let made = tokio::time::timeout(HUNG, git_runs.make_worktree(&partial, None, &worktrees)).await;
+        let made = tokio::time::timeout(HUNG, git_runs.make_worktree(&partial, None, None, &worktrees)).await;
 
         answers.abort();
         let reason = made.expect("the making waited for an answer").err().expect("the worktree was made");

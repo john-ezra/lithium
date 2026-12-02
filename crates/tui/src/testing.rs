@@ -192,7 +192,7 @@ pub(crate) fn among(
 
 /// The screen the program builds of `machines`, as these tests take it to be, handing to `sent` what it sends but its
 /// requests of each machine's repositories, which it keeps for [`repositories_asked`], and of where a new thread's
-/// folder stands in Git, which it drops.
+/// folder stands in Git and of its repository's branches, which it drops.
 fn built(
     width: u16,
     height: u16,
@@ -223,7 +223,7 @@ fn built(
                 ClientMessage::Repositories { request } if taken => {
                     REPOSITORIES_ASKED.with_borrow_mut(|all| all.push((machine, request)));
                 }
-                ClientMessage::Head { .. } => {}
+                ClientMessage::Head { .. } | ClientMessage::Branches { .. } => {}
                 message if taken => sent(machine, message),
                 _ => {}
             }

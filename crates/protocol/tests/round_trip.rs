@@ -249,7 +249,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         round_trip(&ClientMessage::Start {
             agent: None,
             folder: folder.clone(),
-            worktree: Some(NewWorktree { branch }),
+            worktree: Some(NewWorktree { branch, base: None }),
             first: None,
             send_id,
         });

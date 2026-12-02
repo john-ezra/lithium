@@ -183,7 +183,7 @@ pub use browse::{Folder, Listed};
 pub use choice::{ModelOption, OptionValue, Options, Remembered, Writer};
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
-pub use git::{ChangedFile, GitAct, GitAction, GitDone, GitStatus};
+pub use git::{Branch, BranchList, ChangedFile, GitAct, GitAction, GitDone, GitStatus};
 pub use input::Input;
 pub use linear::{
     Binding, IssueLink, IssueLinkSource, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, Team,
@@ -208,7 +208,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 72;
+pub const PROTOCOL_VERSION: u32 = 73;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,6 +375,23 @@ pub enum ClientMessage {
     /// answers with a [`DaemonMessage::Head`] naming `folder`, which may come after the answers to what was sent after
     /// it.
     Head { folder: String },
+    /// Asks for the branches of the repository `folder`, an absolute path on the daemon's machine, is in, as T3 Code's
+    /// branch picker lists them: the daemon reads them from Git, asking no remote, and answers with a
+    /// [`DaemonMessage::Branches`] naming `folder`, which may come after the answers to what was sent after it.
+    Branches { folder: String },
+    /// Moves `folder`, an absolute path on the daemon's machine, to the branch `branch`, as T3 Code's branch picker
+    /// checks one out for a thread yet to start in the folder's own checkout: a branch of the repository's own, or a
+    /// remote branch, as `origin/feature`, which the folder is moved to a branch of its own of, tracking it; or, with
+    /// `create`, a new branch of that name at the commit the folder is at. Git keeps what the folder holds that no
+    /// commit does, or refuses the move, and the daemon refuses it while a thread of its works in the folder's
+    /// checkout, as T3 Code's server does. The daemon answers, once Git has, with a [`DaemonMessage::Head`] of
+    /// `folder` where it moved, and then a [`DaemonMessage::Switched`] naming `folder` and `branch`.
+    Switch {
+        folder: String,
+        branch: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        create: bool,
+    },
     /// Asks which of the daemon's threads match `query`, as T3 Code's command palette searches them: by title,
     /// branch, and project, and by the text of their messages, leaving out the threads agents delegated tasks to.
     /// `request` is the client's number for the request, which the answer, a [`DaemonMessage::Found`], names, and
@@ -559,11 +576,16 @@ pub enum Organize {
     Unarchive,
 }
 
-/// A new Git worktree for a thread to start in, on a new branch from the commit the folder's repository is at.
+/// A new Git worktree for a thread to start in, on a new branch from the commit `base` names, or else the commit the
+/// folder is at.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewWorktree {
     /// The new branch's name, or `None` for one the daemon picks that no branch of the repository has.
     pub branch: Option<String>,
+    /// The branch the worktree starts from, as T3 Code's base branch, a remote branch, as `origin/main`, among them,
+    /// which the new branch then tracks; or `None` for the commit the folder is at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 /// Where a folder stands in Git, as Git says.
@@ -765,6 +787,18 @@ pub enum DaemonMessage {
     Head {
         folder: String,
         standing: GitStanding,
+    },
+    /// The branches of the repository `folder` is in, as the [`ClientMessage::Branches`] of it asked.
+    Branches {
+        folder: String,
+        listed: BranchList,
+    },
+    /// What the [`ClientMessage::Switch`] of `folder` to `branch` came to: done, or why not, in words for the user.
+    Switched {
+        folder: String,
+        branch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
     },
     /// The threads the [`ClientMessage::Search`] numbered `request` found: those whose title, branch, or project
     /// matched, best first, at most 20, and then, best first, at most 10 others whose messages matched.
