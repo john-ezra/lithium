@@ -1,9 +1,9 @@
 //! The screen: a thread, or a view that takes its place, as the list of the daemon's threads does, which ctrl+t
 //! shows, what has changed in the thread's folder, which ctrl+o shows, the thread's terminal, which ctrl+] shows, and
-//! the chooser of what the thread runs on, which ctrl+p shows, the agents of the thread, which ctrl+a shows: the
-//! thread it was delegated from and the tasks it delegated, and the Git actions of the thread's folder, which ctrl+g
-//! shows. Ctrl+k shows the search of the daemon's threads in place of any of them but the terminal, and ctrl+f opens
-//! find on the thread shown, a line above its message box.
+//! the chooser of the model the thread runs on, which alt+m shows, and of its permission mode, which alt+a shows, the
+//! agents of the thread, which ctrl+a shows: the thread it was delegated from and the tasks it delegated, and the Git
+//! actions of the thread's folder, which ctrl+g shows. Ctrl+k shows the search of the daemon's threads in place of any
+//! of them but the terminal, and ctrl+f opens find on the thread shown, a line above its message box.
 //!
 //! The screen follows the threads under the one shown, the tasks it delegated that have yet to end and theirs, so
 //! that what they ask the user asks on its page too.
@@ -829,9 +829,9 @@ impl Offered {
         self.accounts.iter().find(|account| account.id == agent).map_or(agent, |account| account.name.as_str())
     }
 
-    /// The agents ctrl+p offers the models of, for what is on `own`, if anything is: those of the user's accounts that
-    /// take the user's choice, as T3 Code's picker offers its provider instances, and `own`, so that the built-in test
-    /// agent is offered only where it was asked for.
+    /// The agents the model picker offers the models of, for what is on `own`, if anything is: those of the user's
+    /// accounts that take the user's choice, as T3 Code's picker offers its provider instances, and `own`, so that the
+    /// built-in test agent is offered only where it was asked for.
     fn offered_to_choose(&self, own: Option<&str>) -> Vec<String> {
         let offered =
             |agent: &&String| Some(agent.as_str()) == own || self.accounts.iter().any(|account| account.id == **agent);
@@ -1102,8 +1102,9 @@ fn page_first(command: Command) -> bool {
             | Changes
             | Terminal
             | Rewind
-            | Settings
+            | Model
             | Effort
+            | Mode
             | Find
             | Git
             | Worktree
@@ -1134,12 +1135,14 @@ enum Sending {
     ThenNew,
 }
 
-/// The command whose key shows `over`, and gives the page back there, as escape does, if one does.
-fn shown_by(over: Over) -> Option<Command> {
+/// The command whose key shows `over`, and gives the page back there, as escape does, if one does; for the chooser,
+/// what `chooser` shows.
+fn shown_by(over: Over, chooser: &Chooser) -> Option<Command> {
     match over {
         Over::Changes => Some(Command::Changes),
         Over::Terminal => Some(Command::Terminal),
-        Over::Chooser => Some(Command::Settings),
+        Over::Chooser if chooser.shows_modes_only() => Some(Command::Mode),
+        Over::Chooser => Some(Command::Model),
         Over::Agents => Some(Command::Agents),
         Over::Actions => Some(Command::Git),
         Over::Rewind => Some(Command::Rewind),
@@ -1636,7 +1639,7 @@ impl Screen {
                     self.message.set_cursor_offset(cell);
                 }
                 if chooser {
-                    self.show_chooser(app, false);
+                    self.show_models(app, false);
                 }
             }
             self.follow_box(app, false);
@@ -1830,7 +1833,7 @@ impl Screen {
             }
             return true;
         }
-        let shown_by = shown_by(over);
+        let shown_by = shown_by(over, &self.chooser);
         let others: &[Command] = match over {
             Over::Changes => &[Command::Threads, Command::Terminal],
             Over::List => &[Command::ThreadsColumn, Command::DetailsColumn],
@@ -1944,7 +1947,7 @@ impl Screen {
             Command::TerminalClose => self.over == Some(Over::Terminal),
             Command::Rewind => self.rewinds(),
             Command::Agents => thread.is_some(),
-            Command::Settings | Command::Effort => {
+            Command::Model | Command::Effort | Command::Mode => {
                 let chooses = self.selection().is_some() && self.shown_agent().is_some();
                 reachable && !self.starting() && chooses && !subagent
             }
@@ -2052,8 +2055,9 @@ impl Screen {
             }
             Command::Rewind => self.cover(app, Over::Rewind),
             Command::Agents => self.cover(app, Over::Agents),
-            Command::Settings => self.show_chooser(app, false),
-            Command::Effort => self.show_chooser(app, true),
+            Command::Model => self.show_models(app, false),
+            Command::Effort => self.show_models(app, true),
+            Command::Mode => self.show_modes(app),
             Command::Find => self.open_find(app, None, None),
             Command::Git => self.show_actions(app),
             Command::Worktree => {
@@ -2430,7 +2434,8 @@ impl Screen {
             git.then(|| key(Command::Changes)).flatten(),
             self.rewinds().then(|| key(Command::Rewind)).flatten(),
             (views && self.has_agents()).then(|| key(Command::Agents)).flatten(),
-            works(Command::Settings).then(|| key(Command::Settings)).flatten(),
+            works(Command::Model).then(|| key(Command::Model)).flatten(),
+            works(Command::Mode).then(|| key(Command::Mode)).flatten(),
             naming.then(|| own("tab", "message", false)).flatten(),
             (worktree && !naming).then(|| own("tab", "branch", false)).flatten(),
             (choosing && !alone)
@@ -3200,13 +3205,18 @@ impl Screen {
         true
     }
 
-    /// Shows the chooser over the page, if the agent of the thread shown takes the user's choice of what it runs on,
-    /// the thread is not starting, and the daemon can be asked: the models of the thread's agent, or, for a thread that
-    /// has not started, of every agent that takes the choice, as T3 Code offers every provider until a thread starts;
-    /// with its cursor on how hard the model reasons if `effort`.
-    fn show_chooser(&mut self, app: &App, effort: bool) {
+    /// What the thread shown runs on and its agent, if the chooser can show for it: if its agent takes the user's
+    /// choice of what it runs on, the thread is not starting, and the daemon can be asked.
+    fn choosing(&self) -> Option<(Selection, String)> {
         let chooses = self.reachable() && !self.starting();
-        let (Some(selection), Some(agent)) = (self.selection().filter(|_| chooses), self.shown_agent()) else { return };
+        Some((self.selection().filter(|_| chooses)?, self.shown_agent()?))
+    }
+
+    /// Shows the model picker over the page, if the chooser can show: the models of the thread's agent, or, for a
+    /// thread that has not started, of every agent that takes the choice, as T3 Code offers every provider until a
+    /// thread starts; with its cursor on how hard the model reasons if `effort`.
+    fn show_models(&mut self, app: &App, effort: bool) {
+        let Some((selection, agent)) = self.choosing() else { return };
         let (agents, reported) = match &self.shown {
             Shown::Thread(conversation) => {
                 let reported = conversation.borrow().thread().settings.model.as_deref().map(str::to_owned);
@@ -3218,7 +3228,14 @@ impl Screen {
             }
         };
         self.defaults_of = None;
-        self.cover_with_chooser(app, Choosing::Thread { agents, agent, selection, reported, effort });
+        self.cover_with_chooser(app, Choosing::Model { agents, agent, selection, reported, effort });
+    }
+
+    /// Shows the permission modes and Plan over the page, if the chooser can show.
+    fn show_modes(&mut self, app: &App) {
+        let Some((selection, agent)) = self.choosing() else { return };
+        self.defaults_of = None;
+        self.cover_with_chooser(app, Choosing::Mode { agent, selection });
     }
 
     /// Shows the chooser over the list, on what the new threads of the project `id` start on, if its daemon can be
@@ -3278,14 +3295,12 @@ impl Screen {
     fn chooser_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         match self.chooser.key(app, key, back) {
             Some(Chose::Took { agent, selection }) => {
-                match &mut self.shown {
-                    Shown::Thread(conversation) => {
-                        let thread = conversation.borrow().thread().id;
-                        self.chosen.insert(At::new(self.on, thread), selection);
-                    }
-                    Shown::New(new) => (new.named, new.choice) = (Some(agent), Some(Box::new(selection))),
-                }
+                self.take_choice(agent, selection);
                 self.reveal(app);
+            }
+            Some(Chose::Picked { agent, selection }) => {
+                self.take_choice(agent, selection);
+                self.refresh(app);
             }
             Some(Chose::Back) if self.defaults_of.take().is_some() => self.show_list(app),
             Some(Chose::Back) => self.reveal(app),
@@ -3302,6 +3317,17 @@ impl Screen {
             None => {}
         }
         true
+    }
+
+    /// Holds `selection`, on `agent`, as what the thread shown runs on from its next message.
+    fn take_choice(&mut self, agent: String, selection: Selection) {
+        match &mut self.shown {
+            Shown::Thread(conversation) => {
+                let thread = conversation.borrow().thread().id;
+                self.chosen.insert(At::new(self.on, thread), selection);
+            }
+            Shown::New(new) => (new.named, new.choice) = (Some(agent), Some(Box::new(selection))),
+        }
     }
 
     /// What a message sent now from the page shown would run on, if the thread's agent takes the user's choice: what
