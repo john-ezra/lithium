@@ -6,14 +6,15 @@
 #   bin/lithiumd, bin/lithium   the daemon and the interface
 #   lib/opentui/                OpenTUI's shared library, which the interface loads, and the notices it ships with
 #   lib/claude/                 Claude's adapter, with the Agent SDK at the version its lockfile pins
+#   lib/Lithium.app/            on macOS, the app the daemon runs in, bin/lithiumd being a link to its program
 #
 # The build names each part's folder relative to the folder its program is in, so nothing needs to be set to run it;
 # node, claude, and every other program Lithium runs are still taken from PATH. Nothing is published.
 #
-# On macOS it signs the library and the two programs, the programs as lithiumd and lithium with the entitlements in
-# bin/package.entitlements: with the hardened runtime under LITHIUM_MAC_SIGN_IDENTITY, or ad hoc where that is unset.
-# Under a Developer ID, with LITHIUM_MAC_NOTARY_PROFILE naming a notarytool keychain profile, it has Apple notarize
-# them, and makes no archive unless Apple accepts them.
+# On macOS it signs the library, the app, and the interface, the app as null.lithium and the interface as lithium,
+# both with the entitlements in bin/package.entitlements: with the hardened runtime under LITHIUM_MAC_SIGN_IDENTITY,
+# or ad hoc where that is unset. Under a Developer ID, with LITHIUM_MAC_NOTARY_PROFILE naming a notarytool keychain
+# profile, it has Apple notarize them, and makes no archive unless Apple accepts them.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -21,10 +22,15 @@ case "$(uname -s)-$(uname -m)" in
     Linux-x86_64)
         platform=linux-x64
         library=libopentui.so
+        daemon=bin
         ;;
     Darwin-arm64)
         platform=macos-arm64
         library=libopentui.dylib
+        # macOS keeps a folder permission, such as reaching ~/Documents, against the program's path, unless the
+        # program is an app's, when it keeps it against the app's identifier. Each version unpacks into a folder of
+        # its own, so only the app's lets an upgraded daemon keep what the user allowed.
+        daemon=lib/Lithium.app/Contents/MacOS
         ;;
     *)
         echo "package: no archive is made for $(uname -s) $(uname -m)" >&2
@@ -39,15 +45,47 @@ target=${CARGO_TARGET_DIR:-target}
 
 # The paths of the dependencies' sources, which a panic's message names, are given from Cargo's home, which is in the
 # user's own; the workspace's are already relative.
-LITHIUM_CLAUDE_ADAPTER_DIR=../lib/claude LITHIUM_OPENTUI_LIBRARY_DIR=../lib/opentui \
+# From the daemon's folder up to the archive's, then down to the adapter's.
+up=$(printf '%s\n' "$daemon" | sed 's|[^/][^/]*|..|g')
+LITHIUM_CLAUDE_ADAPTER_DIR="$up/lib/claude" LITHIUM_OPENTUI_LIBRARY_DIR=../lib/opentui \
     RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo" \
     cargo build --profile dist --locked --bin lithiumd --bin lithium
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 root="$work/$name"
-mkdir -p "$root/bin" "$root/lib/opentui" "$root/lib/claude" "$work/adapter"
-cp "$target/dist/lithiumd" "$target/dist/lithium" "$root/bin/"
+mkdir -p "$root/bin" "$root/$daemon" "$root/lib/opentui" "$root/lib/claude" "$work/adapter"
+cp "$target/dist/lithium" "$root/bin/"
+cp "$target/dist/lithiumd" "$root/$daemon/"
+if [ "$daemon" != bin ]; then
+    ln -s "../$daemon/lithiumd" "$root/bin/lithiumd"
+    app="$root/lib/Lithium.app"
+    # LSUIElement keeps a daemon that Launch Services starts out of the Dock.
+    cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>null.lithium</string>
+    <key>CFBundleName</key>
+    <string>Lithium</string>
+    <key>CFBundleExecutable</key>
+    <string>lithiumd</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$version</string>
+    <key>CFBundleVersion</key>
+    <string>$version</string>
+    <key>LSUIElement</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+fi
 native=.native/opentui
 cp "$native/$library" "$native"/LICENSE* "$native"/AUTHORS* "$native"/PATENTS* "$native/FFMPEG-SOURCE.md" \
     "$root/lib/opentui/"
@@ -60,8 +98,8 @@ cp "$adapter/main.js" "$adapter/package.json" "$adapter/package-lock.json" "$ada
 cp "$work/adapter/main.js" "$work/adapter/package.json" "$root/lib/claude/"
 mv "$work/adapter/node_modules" "$root/lib/claude/"
 
-# macOS keeps a permission, such as reaching ~/Documents, against a program's signing identity. The linker's ad hoc
-# signature names each program by a hash of its build, so every upgrade would be a stranger to it.
+# macOS keeps a permission, such as reaching ~/Documents, against an app's signing identity as well as its identifier.
+# The linker's ad hoc signature names each program by a hash of its build, so every upgrade would be a stranger to it.
 if [ "$platform" = macos-arm64 ]; then
     dylib="$root/lib/opentui/$library"
     if [ -n "${LITHIUM_MAC_SIGN_IDENTITY:-}" ]; then
@@ -71,21 +109,22 @@ if [ "$platform" = macos-arm64 ]; then
         set -- --sign -
     fi
     codesign --force "$@" "$dylib"
-    for program in lithiumd lithium; do
-        codesign --force "$@" --identifier "$program" --entitlements bin/package.entitlements "$root/bin/$program"
-    done
+    codesign --force "$@" --entitlements bin/package.entitlements "$app"
+    codesign --force "$@" --identifier lithium --entitlements bin/package.entitlements "$root/bin/lithium"
 
     profile=${LITHIUM_MAC_NOTARY_PROFILE:-}
-    if ! codesign -dvv "$root/bin/lithiumd" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+    if ! codesign -dvv "$app" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
         if [ -n "$profile" ]; then
             echo "package: the identity is not a Developer ID, so nothing is notarized" >&2
         fi
     elif [ -z "$profile" ]; then
         echo "package: signed with a Developer ID but not notarized, as LITHIUM_MAC_NOTARY_PROFILE is not set" >&2
     else
-        # Bare programs cannot be stapled, so macOS fetches their ticket from Apple when it first checks them.
+        # A bare program cannot be stapled, and neither is the app, so macOS fetches each ticket from Apple when it
+        # first checks the file.
         mkdir "$work/notarize"
-        cp "$root/bin/lithiumd" "$root/bin/lithium" "$dylib" "$work/notarize/"
+        cp "$root/bin/lithium" "$dylib" "$work/notarize/"
+        ditto "$app" "$work/notarize/Lithium.app"
         ditto -c -k "$work/notarize" "$work/notarize.zip"
         result=$(xcrun notarytool submit "$work/notarize.zip" --keychain-profile "$profile" --wait \
             --output-format json) || true
