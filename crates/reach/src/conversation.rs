@@ -237,8 +237,8 @@ fn opentui_library(interface: &Path) -> Result<PathBuf, String> {
 
 /// Holds the conversation with the daemon's built-in test agent, recording each program's run in `runs` as it ends, or,
 /// if the conversation fails, once it has been ended, so that what each reached is judged either way. It starts a
-/// thread in a new worktree of the folder's repository, on the branch the daemon names, sends a message, and waits for
-/// the turn that answers it to end; opens the thread's terminal, types a line into its shell, and goes back to the thread, leaving the shell running as the interface quits; starts the interface again,
+/// thread in a new worktree of the folder's repository, from the branch the daemon lists as the folder's, on the branch
+/// the daemon names, sends a message, and waits for the turn that answers it to end; opens the thread's terminal, types a line into its shell, and goes back to the thread, leaving the shell running as the interface quits; starts the interface again,
 /// comes back to the terminal, which shows the line the shell heard, and ends the shell. Then it changes a file of the
 /// worktree and adds two Git does not track, a file and a link, starts the daemon again, opens the thread, which the
 /// daemon reads back, shows what changed in its folder, which the daemon reads with `git` and by reading the files Git
@@ -263,9 +263,14 @@ fn converse_with_the_test_agent(
     terminal.wait_for(NEW_THREAD, WAIT)?;
     terminal.wait_for("idle", WAIT)?;
     let file = ThreadFile::new(&places.lithium.userdata(), &[]);
-    // The thread starts in a new worktree, on a branch the daemon names, as Enter leaves the branch empty.
+    // The thread starts in a new worktree, on a branch the daemon names, as the branch is left empty, from the branch
+    // the folder is on, as the strip names it once the daemon has read it, chosen among the branches the daemon lists,
+    // which the first message waits for. Choosing gives the message box the keyboard.
+    terminal.wait_for("main", WAIT)?;
     terminal.type_keys(CONTROL_G).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for("worktree on branch", WAIT)?;
+    terminal.type_keys(ALT_G).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.wait_for("current", WAIT)?;
     terminal.type_keys(b"\r").map_err(|error| format!("cannot type into the interface: {error}"))?;
     send(&mut terminal, MESSAGE)?;
     terminal.wait_for(reply_ends, WAIT)?;
@@ -445,8 +450,8 @@ fn woken(thread: &Thread) -> Result<String, String> {
 const DELEGATES_TO: &str = "This thread can delegate to: claude, antigravity, codex";
 
 /// What the interface quits on and shows the list by, and the keys that allow a request, deny it, and interrupt a
-/// turn, that choose, on a new thread's page, to start it in a new worktree, that open a thread's terminal and go
-/// back from it, and that show what changed in a thread's folder.
+/// turn, that show, on a new thread's page, the branches, and choose to start it in a new worktree, that open a
+/// thread's terminal and go back from it, and that show what changed in a thread's folder.
 const CONTROL_C: &[u8] = b"\x03";
 const CONTROL_BRACKET: &[u8] = b"\x1d";
 const CONTROL_G: &[u8] = b"\x07";
@@ -455,6 +460,7 @@ const CONTROL_T: &[u8] = b"\x14";
 const CONTROL_Y: &[u8] = b"\x19";
 const CONTROL_N: &[u8] = b"\x0e";
 const ESCAPE: &[u8] = b"\x1b";
+const ALT_G: &[u8] = b"\x1bg";
 
 /// Types `message` into the interface's message box, and sends it.
 fn send(terminal: &mut Terminal, message: &str) -> Result<(), String> {
