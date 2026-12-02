@@ -176,8 +176,6 @@ pub struct List {
     listed: HashSet<Machine>,
     /// The row chosen: a thread, which enter opens, or a project.
     cursor: Option<Spot>,
-    /// Whether a page shows behind the list, for escape to go back to.
-    behind: bool,
     /// Whether the list shows the archived threads, in place of the others.
     archive: bool,
     /// Whether the settled threads show, as their row was opened to show them.
@@ -289,11 +287,6 @@ const REMOVE_DROPPED: &str = "The link to the daemon dropped before it answered 
 const REMOVES_THREADS: &str = "Those threads are deleted from Lithium. Provider sessions are kept.";
 const REMOVES: &[&str] =
     &["This removes only the project entry, not the files on disk.", "This action cannot be undone."];
-
-/// What the list says in place of its rows while there is no project, as T3 Code's start does, and where a thread can
-/// be started without one.
-const NO_PROJECT: [&str; 2] = ["What should we work on?", "Add a project to start your first thread."];
-const NO_PROJECT_OR_ALONE: [&str; 2] = ["What should we work on?", "Add a project, or start without one."];
 
 /// The keys while a deletion asks to be confirmed, once the confirming keys act, but for the last, which acts at once;
 /// the same where the confirmation offers the thread's worktree; and where it removes a project.
@@ -462,8 +455,10 @@ const RENAME_KEYS: &[Hint] = &[Hint::own("enter", "rename"), Hint::own("esc", "c
 /// What the list of archived threads says while it has none, as T3 Code's archive does.
 const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
 
-/// What the list says where it has projects but no row to show, as T3 Code's sidebar does.
+/// What the list says where it has projects but no row to show, and where it has no project, as T3 Code's sidebar
+/// does.
 const NO_THREADS: &[&str] = &["No threads yet"];
+const NO_PROJECTS: &[&str] = &["No projects yet"];
 
 /// What a [`List`] holds of one machine's, by its daemon's numbers.
 #[derive(Clone, Copy)]
@@ -647,7 +642,6 @@ impl List {
             grouping: Grouping::default(),
             listed: HashSet::new(),
             cursor: None,
-            behind: false,
             archive: false,
             settled_open: false,
             here: None,
@@ -774,6 +768,11 @@ impl List {
     /// Takes it that the interface links to `machines` now, of which those it linked to before are still among them.
     pub fn set_machines(&mut self, machines: Machines) {
         self.machines = machines;
+    }
+
+    /// Whether the daemon of `machine` has listed its projects and threads on the connection the link to it is on.
+    pub fn has_listed(&self, machine: Machine) -> bool {
+        self.listed.contains(&machine)
     }
 
     /// Takes it that the link to the daemon of `machine` is down, as `down` names it, or up, if it is none.
@@ -991,10 +990,9 @@ impl List {
         self.family().children(id).iter().filter(running).count()
     }
 
-    /// Gives the list the keyboard, a page `behind` it or none, choosing the first thread that asks, but the thread
-    /// the screen shows, `here`; else that thread; else the row chosen before.
-    pub fn show(&mut self, behind: bool, here: &Here) {
-        self.behind = behind;
+    /// Gives the list the keyboard, choosing the first thread that asks, but the thread the screen shows, `here`; else
+    /// that thread; else the row chosen before.
+    pub fn show(&mut self, here: &Here) {
         self.keyboard = true;
         self.window.follow();
         self.take_here(here);
@@ -1356,7 +1354,7 @@ impl List {
         let project = matches!(chosen, Some(Spot::Project(_)));
         let shown = !self.archive;
         match command {
-            Command::Threads => self.behind,
+            Command::Threads => true,
             Command::AddProject => shown,
             // The screen's, which the list names among its keys where it works.
             Command::Settings => shown,
@@ -1407,7 +1405,7 @@ impl List {
             folder: folder.to_owned(),
         };
         match (command, chosen) {
-            (Command::Threads, _) => self.behind.then_some(Chosen::Back),
+            (Command::Threads, _) => Some(Chosen::Back),
             // As T3 Code asks which machine wherever more than one can take a project, and else goes on with the one.
             (Command::AddProject, _) => {
                 match self.can_add_on()[..] {
@@ -1935,8 +1933,7 @@ impl List {
         let rows = rows(self, &family, self.archive, open);
         let empty = match () {
             () if self.archive && rows.is_empty() => Some(&NO_ARCHIVED[..]),
-            () if self.projects.is_empty() && !self.archive && here.alone => Some(&NO_PROJECT_OR_ALONE[..]),
-            () if self.projects.is_empty() && !self.archive => Some(&NO_PROJECT[..]),
+            () if self.projects.is_empty() && !self.archive => Some(NO_PROJECTS),
             () if rows.is_empty() => Some(NO_THREADS),
             () => None,
         };
@@ -2283,8 +2280,6 @@ impl List {
         let bindings = self.bindings.borrow();
         let works = |command: Command| self.works(app, command, here);
         let named = named.iter().filter_map(|named| match *named {
-            // Out of the archived threads, escape goes back to Settings, which showed them.
-            Own("esc", "back") if !self.behind && !self.archive => None,
             Own(key, does) => Some(Hint::own(key, does)),
             // One that would work but for a title being written still names its key, for what it waits on.
             Run(command) if works(command) || (command == Command::Retitle && titling) => {

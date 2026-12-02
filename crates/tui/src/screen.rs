@@ -77,9 +77,9 @@ pub enum Start {
     /// A thread to start in `folder` once its first message is sent, on `agent` if it is named, and else on the agent
     /// a new thread there starts on.
     New { agent: Option<String>, folder: String },
-    /// The list, with no page behind it to go back to, for the user to add a project or choose one, a new thread in
-    /// which starts on `agent` if it is named.
-    Projects { agent: Option<String> },
+    /// A new thread where T3 Code's home starts its draft, on `agent` if it is named: in the first project the group
+    /// lists, once one is known, and else without a project, as [`Screen::find_home`] finds it.
+    Home { agent: Option<String> },
 }
 
 /// Fills `app` with the screen, showing `start`, of the daemon of the machine `on`, among `machines`, and folders in
@@ -144,6 +144,18 @@ pub fn build(
         .child(&subagent_lead)
         .child(&Text::new(app, RUNS_ALONE).fg(theme.muted).wrap(WrapMode::None))
         .visible(false);
+    // Over a new thread's message box, as T3 Code's draft hero over its composer: what the page asks, in the middle,
+    // and the key to start another way, under it, then a row's space.
+    let asks = Text::new(app, "").wrap(WrapMode::None);
+    let aside = Text::new(app, "").fg(theme.muted).wrap(WrapMode::None);
+    let hero = View::new(app)
+        .column()
+        .grow(1.0)
+        .justify(Justify::End)
+        .align_items(Align::Center)
+        .padding_edge(Edge::Bottom, 1)
+        .child(&asks)
+        .child(&aside);
     // Raised from the page, with the line of the user's own words down its left side, and nothing under it.
     let message_box =
         theme::block(app, theme.accent, theme.input_bg).padding_y(1).child(&tray).child(&message).child(&subagent_bar);
@@ -156,6 +168,8 @@ pub fn build(
         .padding_edge(Edge::Right, RIGHT - 1)
         .child(&cue)
         .visible(false);
+    // The rows under a new thread's message box, which stands in the middle of the page.
+    let below = View::new(app).visible(false);
     let others = Text::new(app, "").fg(theme.warning).wrap(WrapMode::None);
     let others_row = margins(View::new(app)).child(&others).visible(false);
     let clicks = Clicks::default();
@@ -175,6 +189,7 @@ pub fn build(
         .child(&cue_row)
         .child(&choice.view)
         .child(&composer)
+        .child(&below)
         // A popup over the page, out of its flow.
         .child(&menu.view);
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
@@ -205,6 +220,8 @@ pub fn build(
     let settings_view = Settings::new(app, dialog, named(), &clicks);
     let page_keys = named();
     page_keys.clicked_in(&cue);
+    let aside_keys = named();
+    aside_keys.clicked_in(&aside);
     let details = Details::new(app, &beside);
     let main = View::new(app).column().grow(1.0);
     main.add(&page).add(&changes.view).add(&terminal.view);
@@ -219,7 +236,7 @@ pub fn build(
     // What the list asks shows over everything, as it asks only while it has the keyboard.
     app.root().add(&list.popup.view);
     let mut following = HashSet::new();
-    let nowhere = matches!(start, Start::Projects { .. });
+    let homing = matches!(start, Start::Home { .. });
     let shown = match start {
         Start::Thread(thread) => {
             following.insert(At::new(on, thread.id));
@@ -234,18 +251,23 @@ pub fn build(
             ))
         }
         Start::New { agent, folder } => Shown::New(New::named(agent, folder)),
-        Start::Projects { agent } => Shown::New(New::named(agent, String::new())),
+        Start::Home { agent } => Shown::New(New::named(agent, String::new())),
     };
-    if let Shown::Thread(conversation) = &shown {
-        let conversation = conversation.borrow();
-        body.add(&conversation.view);
-        if let Some(started_by) = conversation.thread().started_by {
-            message.set_text(kept.read(started_by));
+    match &shown {
+        Shown::Thread(conversation) => {
+            let conversation = conversation.borrow();
+            body.add(&conversation.view);
+            if let Some(started_by) = conversation.thread().started_by {
+                message.set_text(kept.read(started_by));
+            }
+        }
+        Shown::New(_) => {
+            body.add(&hero);
         }
     }
     let screen = Rc::new(RefCell::new(Screen {
         shown,
-        nowhere,
+        homing,
         over: None,
         under: None,
         followed: HashMap::new(),
@@ -305,6 +327,11 @@ pub fn build(
         message_box,
         cue,
         cue_row,
+        hero,
+        asks,
+        aside,
+        aside_keys,
+        below,
         subagent_bar,
         subagent_lead,
         message: message.clone(),
@@ -344,11 +371,7 @@ pub fn build(
     }));
     // The page the screen starts on is the first that back can go to.
     screen.borrow_mut().moved_to_page();
-    if nowhere {
-        screen.borrow_mut().show_list(app);
-    } else {
-        screen.borrow_mut().reveal(app);
-    }
+    screen.borrow_mut().reveal(app);
     // What the session row and the details say of the limits ages as time passes.
     app.set_interval(AGES_EVERY, {
         let screen = Rc::downgrade(&screen);
@@ -905,12 +928,27 @@ const REWIND_LATE: &str = "Timed out waiting for the thread to rewind.";
 const GAVE_UP: &str = "The link to the daemon dropped for good before the daemon showed it took what is back in the box. \
                        The daemon may or may not have it, so look before sending it again.";
 
+/// What a new thread's page asks over its message box, before the title of its project, in T3 Code's words.
+const BUILD_IN: &str = "What should we build in ";
+
+/// The rows over a new thread's message box that say what the page asks: what it asks, the key to start another
+/// way, and a row's space.
+const HERO_ROWS: u16 = 3;
+
+/// The rows above and below a new thread's message box, of the `rows` its conversation would have, so that the box
+/// stands in the middle of them, as T3 Code's draft hero has its composer, with room above it for what the page asks:
+/// none below where there is no room for that.
+fn around_box(rows: u16) -> (u16, u16) {
+    let above = if rows < HERO_ROWS { rows } else { (rows / 2).max(HERO_ROWS) };
+    (above, rows - above)
+}
+
 /// The thread shown, the others followed, the list, and the widgets that show them.
 struct Screen {
     shown: Shown,
-    /// Whether the list shows with no page behind it, as at a start with no project to start a thread in, until the
-    /// user opens or starts a thread from it.
-    nowhere: bool,
+    /// Whether the page is a new thread the screen showed with no project to start it in, which goes where T3 Code's
+    /// home starts its draft as soon as that is known, as [`Screen::find_home`] says, until another page shows.
+    homing: bool,
     /// What shows in the page's place or over it as a dialog, if anything does, which has the keyboard.
     over: Option<Over>,
     /// What a dialog was opened over, which stays in sight under it: the list, the changes, or the terminal. None
@@ -1020,6 +1058,14 @@ struct Screen {
     /// an edit, the row that names them, and the row that holds it.
     cue: Text,
     cue_row: View,
+    /// Over a new thread's message box, the view that says what the page asks, and the key to start another way.
+    hero: View,
+    asks: Text,
+    aside: Text,
+    /// What names the key the aside does, which a click on it presses.
+    aside_keys: KeysLine,
+    /// The rows under a new thread's message box, which bring the box up to the middle of the page.
+    below: View,
     message: Textarea,
     /// The files attached to the message in the box shown, in the order attached.
     attached: Vec<Upload>,
@@ -1949,7 +1995,7 @@ impl Screen {
         };
         let views = reachable && thread.is_some();
         let editing = thread.as_ref().is_some_and(|conversation| conversation.editing().is_some());
-        let choosing = matches!(&self.shown, Shown::New(New { stage, .. }) if !matches!(stage, Stage::Starting(_)));
+        let choosing = self.to_start();
         // A subagent's child takes no message, and runs only as its provider has it.
         let subagent = thread.is_some() && self.subagent_parent().is_some();
         if self.lists(command) {
@@ -2402,7 +2448,7 @@ impl Screen {
         let session = !self.detailed.get() && self.say_session(app, width);
         let about = self.about_daemon(app);
         let reachable = self.reachable();
-        let choosing = matches!(&self.shown, Shown::New(New { stage, .. }) if !matches!(stage, Stage::Starting(_)));
+        let choosing = self.to_start();
         let (worktree, naming) = (choosing && self.choice.is_on(), choosing && self.choice.has_keyboard());
         // The views of a thread the daemon has, which it is asked for, and those of them that are of its repository.
         let views = reachable && self.shown_id().is_some();
@@ -2412,7 +2458,7 @@ impl Screen {
         let subagent = self.subagent_parent().is_some();
         let queue = reachable && !editing && !subagent;
         // As T3 Code's composer takes no message while a rewind runs.
-        let sends = reachable && !naming && !self.rewinding_shown() && !subagent;
+        let sends = reachable && !naming && !self.rewinding_shown() && !subagent && !self.unplaced();
         // As T3 Code's send button turns to Resume thread while the queue is held and the composer has nothing to send.
         let resumes = held && self.message.text().trim().is_empty() && self.attached.is_empty();
         let bindings = self.keys.borrow();
@@ -2467,6 +2513,9 @@ impl Screen {
             (sends && choosing).then(|| key(Command::SendInBackground)).flatten(),
             (sends && queue && views).then(|| key(Command::SendAndNew)).flatten(),
         ];
+        // As T3 Code's draft hero offers, under what it asks, to start without a project.
+        let aside =
+            (choosing && !alone).then(|| named(Command::NewWithoutProject, "start without a project")).flatten();
         let threads_key = bindings.key_of(Command::Threads, works);
         drop(bindings);
         let menu = (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu);
@@ -2494,7 +2543,13 @@ impl Screen {
             self.find.show_count(conversation.borrow().found());
         }
         // The page's keys are named only while it has the keyboard, as they act only then.
-        let (hints, cue) = if self.over.is_none() { (hints, cue) } else { (Vec::new(), Vec::new()) };
+        let (hints, cue, aside) = match self.over {
+            None => (hints, cue, aside),
+            Some(_) => (Vec::new(), Vec::new(), None),
+        };
+        let room = width.saturating_sub(margins);
+        self.asks.set_text(self.asks(app, room));
+        self.aside.set_text(self.aside_keys.beside(app, &Vec::from_iter(aside), room));
         if let Shown::Thread(conversation) = &self.shown
             && subagent
         {
@@ -2784,7 +2839,13 @@ impl Screen {
         let refusal = refusal.map(|(refusal, _)| wrapped_within(app, refusal, room, usize::from(given.refusal)));
         self.refusal.set_text(refusal.unwrap_or_default().join("\n"));
         self.refusal_row.height(given.refusal).visible(given.refusal > 0);
-        self.body.height(given.conversation + given.gap + given.line + given.glance + given.keys);
+        let (body, below) = match conversation {
+            Some(_) => (given.conversation + given.gap + given.line + given.glance + given.keys, 0),
+            None => around_box(given.conversation),
+        };
+        self.body.height(body);
+        self.hero.visible(conversation.is_none() && given.conversation >= HERO_ROWS);
+        self.below.height(below).visible(below > 0);
         if let Some(conversation) = conversation {
             conversation.borrow_mut().fit(app, given);
         }
@@ -2794,23 +2855,26 @@ impl Screen {
         self.find.lay_out(app, if conversation.is_some() { given.choice } else { 0 });
         // The menu floats on the message box, over what is above it but the bar.
         let composer = if given.message > 0 { given.message + page::BOX_ROWS } else { 0 };
-        let over = height.saturating_sub(given.bar + composer);
+        let over = height.saturating_sub(given.bar + composer + below);
         let menu = if composer > 0 && over > menu::AROUND { menu.min(over - menu::AROUND) } else { 0 };
         self.menu_rows.set(menu);
-        self.menu.lay_out(app, menu, composer);
+        self.menu.lay_out(app, menu, composer + below);
         // The text keeps the box's one row when it has no more, and the files attached show above it in the next.
         let tray = if given.message > 1 { tray } else { 0 };
         let labels: Vec<String> = self.attached.iter().map(attach::upload_label).collect();
         let labels: Vec<String> = labels.iter().map(|label| format!("[{label}]")).collect();
         self.tray.set_text(cut_end(app, &labels.join(" "), usize::from(inside))).visible(tray > 0);
-        self.message.height(given.message - tray).visible(!subagent);
+        // As T3 Code's home shows no composer until it knows where its draft starts, a new thread with no folder yet
+        // takes no message.
+        let unplaced = self.unplaced();
+        self.message.height(given.message - tray).visible(!subagent && !unplaced);
         self.subagent_bar.visible(subagent);
         self.message_box.height(given.message + 2);
-        self.composer.visible(given.message > 0);
+        self.composer.visible(given.message > 0 && !unplaced);
         // A widget hidden loses the keyboard, which the message box has whenever the page has it but while the branch
         // of a worktree is typed, or find is open, or the page is a subagent's child, which takes no message.
         let naming = self.choice.has_keyboard();
-        let takes = !naming && !self.find.is_open() && !subagent;
+        let takes = !naming && !self.find.is_open() && !subagent && !unplaced;
         if given.message > 0 && self.over.is_none() && !self.message.is_focused() && takes {
             self.message.focus();
         }
@@ -2832,6 +2896,34 @@ impl Screen {
         }
     }
 
+    /// Whether the new thread shown has yet to be sent its first message, and has a folder to start in.
+    fn to_start(&self) -> bool {
+        matches!(&self.shown, Shown::New(New { folder, stage: Stage::Typing, .. }) if !folder.is_empty())
+    }
+
+    /// Whether the page is a new thread with no folder yet to start in, which takes no message.
+    fn unplaced(&self) -> bool {
+        matches!(&self.shown, Shown::New(new) if new.folder.is_empty())
+    }
+
+    /// What the new thread shown asks over its message box, in T3 Code's words, in `room` columns: what to build in its
+    /// project, by its title where that fits, or what to work on without one; or, with no folder yet, nothing while a
+    /// machine has yet to list its projects, and else that a project is to be added.
+    fn asks(&self, app: &App, room: usize) -> Vec<Span<'static>> {
+        let Shown::New(new) = &self.shown else { return Vec::new() };
+        let project = self.list.project_in(self.on, &new.folder).map(|project| one_line(app, &project.title));
+        let asks = match project {
+            _ if self.alone() => "What should we work on?",
+            _ if new.folder.is_empty() && self.homing && self.unlisted() => "",
+            _ if new.folder.is_empty() => "Add a project to start",
+            Some(project) if columns(app, &format!("{BUILD_IN}{project}?")) <= room => {
+                return vec![BUILD_IN.into(), project.bold(), "?".into()];
+            }
+            _ => "What should we build?",
+        };
+        vec![cut_end(app, asks, room).into()]
+    }
+
     /// Whether the new thread shown has been sent its first message, and the daemon has yet to start it.
     fn starting(&self) -> bool {
         matches!(self.shown, Shown::New(New { stage: Stage::Starting(_), .. }))
@@ -2851,7 +2943,7 @@ impl Screen {
     /// Shows `shown`, of `machine`, in place of the thread shown, which stays followed with what was typed for it and
     /// what its page says of that, or which is forgotten if it had yet to start.
     fn show_page(&mut self, app: &App, machine: Machine, shown: Shown) {
-        self.nowhere = false;
+        self.homing = false;
         let edited = match &self.shown {
             Shown::Thread(conversation) => conversation.borrow_mut().end_edit(app),
             Shown::New(_) => None,
@@ -2875,6 +2967,7 @@ impl Screen {
             }
             Shown::New(_) => {
                 self.choice.reset();
+                self.body.add(&self.hero);
                 None
             }
         };
@@ -2931,8 +3024,8 @@ impl Screen {
         let beneath = self.beneath();
         let listing = beneath == Some(Over::List);
         let wants = frame::Wants {
-            threads: !self.nowhere && self.interface.shows(Column::Threads),
-            details: !self.nowhere && (beneath.is_none() || listing) && self.interface.shows(Column::Details),
+            threads: self.interface.shows(Column::Threads),
+            details: (beneath.is_none() || listing) && self.interface.shows(Column::Details),
             listing,
         };
         self.columns = frame::share(width, wants);
@@ -3026,7 +3119,7 @@ impl Screen {
         if over == Over::List {
             let (folder, agent, project) = self.here();
             let here = self.list_here(&folder, agent.as_deref(), project);
-            self.list.show(!self.nowhere, &here);
+            self.list.show(&here);
         }
         self.frame(app);
         self.draw_threads(app);
@@ -3307,13 +3400,11 @@ impl Screen {
                 Shown::New(new) => (new.named.clone(), new.carried.clone()),
                 Shown::Thread(_) => (None, None),
             };
-            let home = self.list.home(None).map(|(machine, project)| (machine, project.folder.clone()));
-            let (on, folder) = home.clone().unwrap_or((Machine::HERE, String::new()));
-            self.show_page(app, on, Shown::New(New { named, carried, ..New::named(None, folder) }));
-            self.nowhere = home.is_none();
+            self.show_home(app, None, named, carried);
+            self.find_home(app);
             match over {
                 Some(Over::Machines) => self.cover(app, Over::Machines),
-                _ if over == Some(Over::List) || self.nowhere => self.show_list(app),
+                Some(Over::List) => self.show_list(app),
                 _ => {}
             }
         }
@@ -4163,6 +4254,7 @@ impl Screen {
         }
         self.refresh(app);
         self.visit();
+        self.find_home(app);
     }
 
     /// Tells the daemon the user has seen how the last turn of the thread shown ended, as T3 Code records a visit, if
@@ -4509,23 +4601,71 @@ impl Screen {
     }
 
     /// Takes it that the project `id` is gone, before the list forgets it. A new thread shown in it gives way to where
-    /// T3 Code goes once the project of the draft shown is removed, its home: a new thread in the project first in the
-    /// list, or else, with none left, the list with no page behind it. The list stays, if it shows.
+    /// T3 Code goes once the project of the draft shown is removed, its home, as [`Screen::show_home`] shows it. The
+    /// list stays, if it shows.
     fn project_gone(&mut self, app: &App, id: ProjectAt) {
         let Shown::New(New { named, carried, folder, .. }) = &self.shown else { return };
         if id.machine != self.on || self.list.project_in(id.machine, folder).is_none_or(|project| project.id != id.id) {
             return;
         }
         let (named, carried) = (named.clone(), carried.clone());
-        let home = self.list.home(Some(id)).map(|(machine, project)| (machine, project.folder.clone()));
         let listed = self.over == Some(Over::List);
-        let (machine, folder) = home.clone().unwrap_or((self.on, String::new()));
-        let new = New { named, carried, ..New::named(None, folder) };
-        self.show_page(app, machine, Shown::New(new));
-        self.nowhere = home.is_none();
-        if listed || self.nowhere {
+        self.show_home(app, Some(id), named, carried);
+        if listed {
             self.show_list(app);
         }
+    }
+
+    /// Shows a new thread where T3 Code's home starts its draft, on the agent `named` or `carried` name, as a new
+    /// thread carries them: in the project first in the list but `besides`, or else in none yet, which
+    /// [`Screen::find_home`] finds once the list holds only what is left.
+    fn show_home(
+        &mut self,
+        app: &App,
+        besides: Option<ProjectAt>,
+        named: Option<String>,
+        carried: Option<Box<(String, Option<Selection>)>>,
+    ) {
+        let home = self.list.home(besides).map(|(machine, project)| (machine, project.folder.clone()));
+        let (machine, folder) = home.clone().unwrap_or((Machine::HERE, String::new()));
+        self.show_page(app, machine, Shown::New(New { named, carried, ..New::named(None, folder) }));
+        self.homing = home.is_none();
+    }
+
+    /// Moves the new thread shown, while it is one with no project the screen showed and nothing is typed in its box,
+    /// to where T3 Code's home starts its draft: the project first in the list, as soon as any machine lists one, and
+    /// else, once every machine reached has listed none, a thread without a project, on the machine that would start
+    /// one. As T3 Code's home waits for every machine before it says there is no project, the page asks nothing until
+    /// then. A page without a project moves on to a project listed later, and one in a project stays. Nothing moves
+    /// while a view shows in the page's place or over it.
+    fn find_home(&mut self, app: &App) {
+        let Shown::New(New { named, carried, folder, stage: Stage::Typing, .. }) = &self.shown else { return };
+        // As T3 Code starts its draft only while its home still shows, a view over the page holds it until it goes.
+        if !self.homing || self.over.is_some() || !self.message.text().is_empty() || !self.attached.is_empty() {
+            return;
+        }
+        let project = self.list.home(None).map(|(machine, project)| (machine, project.folder.clone()));
+        let alone = || {
+            let machine = self.starts_alone()?;
+            Some((machine, self.offered(machine)?.scratch.clone()?))
+        };
+        let home = match project {
+            Some(home) => Some(home),
+            None if folder.is_empty() && !self.unlisted() => alone(),
+            None => None,
+        };
+        let Some((machine, folder)) = home.filter(|(machine, home)| (*machine, home) != (self.on, folder)) else {
+            return;
+        };
+        let alone = self.offered(machine).is_some_and(|offered| offered.scratch.as_ref() == Some(&folder));
+        let new = New { named: named.clone(), carried: carried.clone(), ..New::named(None, folder) };
+        self.show_page(app, machine, Shown::New(new));
+        self.homing = alone;
+    }
+
+    /// Whether a machine the screen reaches has yet to list its projects on the connection it is on.
+    fn unlisted(&self) -> bool {
+        self.machines.all().any(|machine| self.up(machine) && !self.list.has_listed(machine))
     }
 
     /// Says why the daemon would not open or start what the screen `asked` for, where the user waits for it: on the
@@ -4695,7 +4835,7 @@ impl Screen {
     fn send_typed(&mut self, app: &App, text: &str, how: Sending) {
         // A message that cannot reach the daemon stays in the box rather than vanish.
         let empty = text.trim().is_empty() && (self.attached.is_empty() || self.editing().is_some());
-        if !self.reachable() || self.starting() || self.rewinding_shown() {
+        if !self.reachable() || self.starting() || self.rewinding_shown() || self.unplaced() {
             return;
         }
         if empty && self.editing().is_none() && self.holds_queue() {
@@ -5051,6 +5191,8 @@ impl Screen {
         if machine == Machine::HERE {
             self.machines_page.daemon_lost();
         }
+        // A machine that will not list now holds up no home.
+        self.find_home(app);
         self.redraw(app);
     }
 
@@ -5463,6 +5605,7 @@ impl Screen {
     /// Redraws what shows the list: the threads, if they show, the palette, and the thread's word of the others that
     /// ask; and tells the user of each thread that has come to want them.
     fn list_changed(&mut self, app: &App) {
+        self.find_home(app);
         self.browse();
         let rows = self.list.row_threads().map(|(id, thread, asks)| {
             (id, thread.title.as_str(), Watched { state: thread.state, asks, unseen: thread.unseen })
@@ -6902,7 +7045,7 @@ mod tests {
         let gone = settled(&app);
         app.press("escape");
         let back = settled(&app);
-        let gone_shows = gone.contains("What should we work on?");
+        let gone_shows = gone.contains("No projects yet");
         assert!(gone_shows, "the list does not show once the start cannot be answered:\n{gone}");
         assert!(rows(&back).join(" ").contains("may or may not have it"), "{back}");
         assert!(boxed(&back).contains("Hello"), "the first message is lost:\n{back}");
@@ -7991,31 +8134,6 @@ mod tests {
         let under: Vec<&String> = rows[lithium + 1..].iter().take_while(|row| !row.starts_with("notes")).collect();
         assert!(under.iter().any(|row| row.contains("Fix the list") && !row.ends_with("mini")), "{grouped}");
         assert!(under.iter().any(|row| row.contains("Port the app") && row.ends_with("mini")), "{grouped}");
-    }
-
-    /// A adds a project on the machine the user chooses, though that machine has no project and so no row to take
-    /// it from, and the folder goes to that machine's daemon alone.
-    #[test]
-    fn a_project_is_added_on_the_machine_chosen_though_it_has_no_row_in_the_list() {
-        let start = Start::Projects { agent: Some("test".to_owned()) };
-        let (app, machines, sent) = among(100, 24, start, &["Framework"], |_| Machine::HERE);
-        let framework = machines.named("Framework").unwrap();
-        let empty = || {
-            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
-            let (projects, threads) = (Vec::new(), Vec::new());
-            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads }
-        };
-        app.proxy().send(empty()).unwrap();
-        app.proxy().send(On { machine: framework, said: empty() }).unwrap();
-        app.press("a");
-        choose(&app, "Framework");
-        app.press("enter");
-        app.type_text("work/app");
-        app.press("enter");
-
-        let added: Vec<_> =
-            sent.take().into_iter().filter(|(_, sent)| matches!(sent, ClientMessage::AddProject { .. })).collect();
-        assert_eq!(added, [(framework, ClientMessage::AddProject { folder: "~/work/app".to_owned() })]);
     }
 
     /// Ctrl+L on a thread of another machine shows nothing of this machine's Linear connection and issues while that
