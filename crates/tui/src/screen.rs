@@ -722,10 +722,10 @@ struct New {
     /// which come after the project's own default, as T3 Code carries them.
     carried: Option<Box<(String, Option<Selection>)>>,
     stage: Stage,
-    /// What the user chose for it to run on, which goes with it, and which its first message carries.
+    /// The model, and its options, that the user chose for it, which go with it, and which its first message carries.
     choice: Option<Box<Selection>>,
-    /// The mode, and whether it plans, of what the user chose for it, which go with it to another machine where the
-    /// rest of the choice cannot, as T3 Code keeps a draft's runtime mode apart from the model it seeds again.
+    /// The mode, and whether it plans, if the user chose them for it, which go with it wherever it moves, as T3 Code's
+    /// draft holds a runtime mode apart from its model; until then it starts in the mode of its machine's new threads.
     mode: Option<(RuntimeMode, bool)>,
 }
 
@@ -3811,13 +3811,14 @@ impl Screen {
 
     /// Acts on `key` while the chooser is shown, and says whether it did, as it does every key.
     fn chooser_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
+        let modes = self.chooser.shows_modes_only();
         match self.chooser.key(app, key, back) {
             Some(Chose::Took { agent, selection }) => {
-                self.take_choice(agent, selection);
+                self.take_choice(agent, selection, modes);
                 self.reveal(app);
             }
             Some(Chose::Picked { agent, selection }) => {
-                self.take_choice(agent, selection);
+                self.take_choice(agent, selection, modes);
                 self.refresh(app);
             }
             Some(Chose::Machine(machine)) => {
@@ -3845,17 +3846,16 @@ impl Screen {
         true
     }
 
-    /// Holds `selection`, on `agent`, as what the thread shown runs on from its next message.
-    fn take_choice(&mut self, agent: String, selection: Selection) {
+    /// Holds `selection`, on `agent`, as what the thread shown runs on from its next message: of a thread yet to
+    /// start, only its mode and Plan where `modes` were what the user chose, and else only its model and options.
+    fn take_choice(&mut self, agent: String, selection: Selection, modes: bool) {
         match &mut self.shown {
             Shown::Thread(conversation) => {
                 let thread = conversation.borrow().thread().id;
                 self.chosen.insert(At::new(self.on, thread), selection);
             }
-            Shown::New(new) => {
-                new.mode = Some((selection.mode, selection.plan));
-                (new.named, new.choice) = (Some(agent), Some(Box::new(selection)));
-            }
+            Shown::New(new) if modes => new.mode = Some((selection.mode, selection.plan)),
+            Shown::New(new) => (new.named, new.choice) = (Some(agent), Some(Box::new(selection))),
         }
     }
 
@@ -3875,10 +3875,10 @@ impl Screen {
                 let agent = self.new_agent(self.on, new)?;
                 let carried = new.carried.as_deref().filter(|(carried, _)| *carried == agent);
                 let carried = carried.and_then(|(_, selection)| selection.as_ref());
-                let selection = new.choice.as_deref().cloned();
-                let selection = selection.or_else(|| self.starts_on(self.on, &agent, &new.folder, carried))?;
-                let (mode, plan) = new.mode.unwrap_or((selection.mode, selection.plan));
-                Some(Selection { mode, plan, ..selection })
+                let starts = self.starts_on(self.on, &agent, &new.folder, carried)?;
+                let (mode, plan) = new.mode.unwrap_or((starts.mode, starts.plan));
+                let chosen = new.choice.as_deref().cloned().unwrap_or(starts);
+                Some(Selection { mode, plan, ..chosen })
             }
         }
     }
@@ -8379,68 +8379,100 @@ mod tests {
     }
 
     /// A new thread moved to another machine before its first message starts on that machine, in its folder of the
-    /// project, with what was typed for it, and in the mode chosen for it though that machine has not its agent: the
-    /// page's own machine and folder would put the work in the wrong place, and a wider mode would let the agent act
-    /// unasked.
+    /// project, with what was typed for it, and in the mode chosen for it though that machine has not its agent, or,
+    /// with only a model chosen, in that machine's mode for new threads: the page's own machine and folder would put
+    /// the work in the wrong place, and a wider mode than chosen or set there would let the agent act unasked.
     #[test]
     fn a_new_thread_moved_to_another_machine_starts_there_in_that_machines_folder_and_mode() {
-        let start = Start::New { agent: None, folder: "/home/someone/lithium".to_owned() };
-        let (app, machines, sent) = among(80, 24, start, &["mini"], |_| Machine::HERE);
-        let mini = machines.named("mini").unwrap();
-        let list = |agent: &str, folder: &str| {
-            let (agents, remembered) = (vec![agent.to_owned()], Default::default());
-            let threads = vec![summary(1, folder, "Fix the list", ThreadState::Idle)];
-            let projects = projects_of(&threads);
-            DaemonMessage::List {
-                choosing: agents.clone(),
-                agents,
-                accounts: Vec::new(),
-                remembered,
-                projects,
-                threads,
+        for (chooses_mode, runs_in) in [(true, RuntimeMode::ApprovalRequired), (false, RuntimeMode::AutoAcceptEdits)] {
+            let start = Start::New { agent: None, folder: "/home/someone/lithium".to_owned() };
+            let (app, machines, sent) = among(80, 24, start, &["mini"], |_| Machine::HERE);
+            let mini = machines.named("mini").unwrap();
+            let list = |agent: &str, folder: &str| {
+                let (agents, remembered) = (vec![agent.to_owned()], Default::default());
+                let threads = vec![summary(1, folder, "Fix the list", ThreadState::Idle)];
+                let projects = projects_of(&threads);
+                DaemonMessage::List {
+                    choosing: agents.clone(),
+                    agents,
+                    accounts: Vec::new(),
+                    remembered,
+                    projects,
+                    threads,
+                }
+            };
+            app.proxy().send(On { machine: Machine::HERE, said: list("test", "/home/someone/lithium") }).unwrap();
+            app.proxy().send(On { machine: mini, said: list("other", "/Users/someone/lithium") }).unwrap();
+            let new_threads = DaemonMessage::NewThreads { mode: RuntimeMode::AutoAcceptEdits, agent: None };
+            app.proxy().send(On { machine: mini, said: new_threads }).unwrap();
+            settled(&app);
+            for (machine, request) in repositories_asked() {
+                let home = if machine == mini { "/Users/someone" } else { "/home/someone" };
+                let project = project_of(&format!("{home}/lithium"));
+                let projects =
+                    vec![ProjectRepository { project, repository: Some("github.com/someone/lithium".to_owned()) }];
+                app.proxy().send(On { machine, said: DaemonMessage::Repositories { request, projects } }).unwrap();
             }
-        };
-        app.proxy().send(On { machine: Machine::HERE, said: list("test", "/home/someone/lithium") }).unwrap();
-        app.proxy().send(On { machine: mini, said: list("other", "/Users/someone/lithium") }).unwrap();
-        settled(&app);
-        for (machine, request) in repositories_asked() {
-            let home = if machine == mini { "/Users/someone" } else { "/home/someone" };
-            let project = project_of(&format!("{home}/lithium"));
-            let projects =
-                vec![ProjectRepository { project, repository: Some("github.com/someone/lithium".to_owned()) }];
-            app.proxy().send(On { machine, said: DaemonMessage::Repositories { request, projects } }).unwrap();
-        }
-        app.press("alt+a");
-        while !settled(&app).lines().any(|line| line.contains("› ") && line.contains("Supervised")) {
-            app.press("up");
-        }
-        app.press("enter");
-        app.type_text("Port it");
-        app.press("alt+h");
-        app.press("down");
-        app.press("enter");
-        let moved = settled(&app);
-        sent.borrow_mut().clear();
-        app.press("enter");
-        let thread = Thread { selection: Some(Selection::default()), ..Thread::new(THREAD, "other", "/Users/someone") };
-        app.proxy().send(On { machine: mini, said: DaemonMessage::Opened { thread } }).unwrap();
-        settled(&app);
+            // The cursor moves a line a press, so as many presses as there are lines reach any of them.
+            let choose = |named: &str| {
+                let on = || settled(&app).lines().any(|line| line.contains("› ") && line.contains(named));
+                for _ in 0..8 {
+                    if !on() {
+                        app.press("up");
+                    }
+                }
+                assert!(on(), "{}", settled(&app));
+                app.press("enter");
+            };
+            if chooses_mode {
+                app.press("alt+a");
+                choose("Supervised");
+            } else {
+                app.press("alt+m");
+                let model = |id: &str| lithium_protocol::Model {
+                    id: id.to_owned(),
+                    name: id.to_owned(),
+                    description: String::new(),
+                };
+                let models = ModelList::Listed {
+                    models: vec![model("first"), model("second")],
+                    options: Default::default(),
+                    default: Some("second".to_owned()),
+                    resolved: Default::default(),
+                };
+                app.proxy().send(DaemonMessage::Models { agent: "test".to_owned(), models }).unwrap();
+                choose("first");
+            }
+            app.type_text("Port it");
+            app.press("alt+h");
+            app.press("down");
+            app.press("enter");
+            let moved = settled(&app);
+            sent.borrow_mut().clear();
+            app.press("enter");
+            let thread =
+                Thread { selection: Some(Selection::default()), ..Thread::new(THREAD, "other", "/Users/someone") };
+            app.proxy().send(On { machine: mini, said: DaemonMessage::Opened { thread } }).unwrap();
+            settled(&app);
 
-        assert!(boxed(&moved).contains("Port it"), "{moved}");
-        let started = sent.borrow().iter().find_map(|(machine, message)| match message {
-            ClientMessage::Start { folder, .. } => Some((*machine, folder.clone())),
-            _ => None,
-        });
-        assert_eq!(started, Some((mini, "/Users/someone/lithium".to_owned())));
-        let modes: Vec<_> = sent
-            .borrow()
-            .iter()
-            .filter_map(|(machine, message)| match message {
-                ClientMessage::Send { selection, .. } => Some((*machine, selection.as_ref().map(|chosen| chosen.mode))),
+            assert!(boxed(&moved).contains("Port it"), "{moved}");
+            let started = sent.borrow().iter().find_map(|(machine, message)| match message {
+                ClientMessage::Start { folder, .. } => Some((*machine, folder.clone())),
                 _ => None,
-            })
-            .collect();
-        assert_eq!(modes, [(mini, Some(RuntimeMode::ApprovalRequired))]);
+            });
+            assert_eq!(started, Some((mini, "/Users/someone/lithium".to_owned())));
+            let modes: Vec<_> = sent
+                .borrow()
+                .iter()
+                .filter_map(|(machine, message)| match message {
+                    ClientMessage::Send { selection, .. } => {
+                        Some((*machine, selection.as_ref().map(|chosen| chosen.mode)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(modes, [(mini, Some(runs_in))], "a mode chosen: {chooses_mode}");
+        }
     }
 
     /// Ctrl+L on a thread of another machine shows nothing of this machine's Linear connection and issues while that
