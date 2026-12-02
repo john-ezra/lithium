@@ -1468,8 +1468,7 @@ impl Daemon {
         let id = self.accounts.change(&self.agents, change)?;
         self.models.lock().expect("the models are consistent").remove(&id);
         if starts_otherwise {
-            self.limits.forget(&id);
-            self.asking.afresh(&id);
+            self.asking.afresh(&id, || self.limits.forget(&id));
         }
         for (agent, commander, changed) in self.agents.take_changing() {
             tokio::spawn(tell_commands(agent, commander, changed, self.list.downgrade()));
