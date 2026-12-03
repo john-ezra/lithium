@@ -9,16 +9,29 @@ use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 
-const LETTERS: [(Companion, &str); 2] = [(Companion::Changes, "c"), (Companion::Terminal, "t")];
-
-/// Said where a child's letter would be, as no letter chooses one.
-const AGENT: &str = "agent";
-
 const ROW: usize = 24;
 
 pub struct Offer {
     pub companion: Companion,
     pub name: String,
+    pub aside: Aside,
+}
+
+/// Said at the end of an offer's row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aside {
+    /// The letter that chooses it.
+    Letter(&'static str),
+    /// What kind of pane it is, where no letter chooses it.
+    Kind(&'static str),
+}
+
+impl Aside {
+    fn said(self) -> &'static str {
+        match self {
+            Aside::Letter(said) | Aside::Kind(said) => said,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,13 +46,9 @@ pub struct Launcher {
     title: Text,
     list: View,
     room: Room,
-    offered: Vec<Companion>,
+    offered: Vec<(Companion, Aside)>,
     mark: usize,
     window: Window<usize>,
-}
-
-fn letter(companion: Companion) -> Option<&'static str> {
-    LETTERS.iter().find(|(lettered, _)| *lettered == companion).map(|(_, letter)| *letter)
 }
 
 impl Launcher {
@@ -59,8 +68,7 @@ impl Launcher {
         self.bar.bg(fill);
         self.title.fg(words).set_text(cut_end(app, "New pane", usize::from(width).saturating_sub(2)));
         self.mark = self.mark.min(offers.len().saturating_sub(1));
-        let aside = |companion| letter(companion).unwrap_or(AGENT);
-        let longest = offers.iter().map(|offer| columns(app, &offer.name) + 1 + aside(offer.companion).len());
+        let longest = offers.iter().map(|offer| columns(app, &offer.name) + 1 + offer.aside.said().len());
         let row = (longest.max().unwrap_or_default() + 2).clamp(ROW, usize::from(width).saturating_sub(2).max(ROW));
         self.list.clear();
         let shown = self.window.show_with(offers.len(), usize::from(height.saturating_sub(1)), self.mark);
@@ -68,16 +76,16 @@ impl Launcher {
             let marked = lit && at == self.mark;
             let (fill, words) =
                 if marked { (theme.highlight_bg, theme.highlight_fg) } else { (theme.background, theme.foreground) };
-            let aside = aside(offer.companion);
+            let aside = offer.aside.said();
             let name = cut_end(app, &offer.name, row.saturating_sub(aside.len() + 3));
             let gap = " ".repeat(row.saturating_sub(columns(app, &name) + aside.len() + 2));
-            let quiet = if letter(offer.companion).is_some() || marked { words } else { theme.muted };
+            let quiet = if matches!(offer.aside, Aside::Letter(_)) || marked { words } else { theme.muted };
             let text = vec![format!(" {name}{gap}").fg(words), aside.fg(quiet), " ".into()];
             let line = Text::new(app, "").wrap(WrapMode::None).bg(fill).set_text(text);
             self.window.row(&line, at);
             self.list.add(&line);
         }
-        self.offered = offers.into_iter().map(|offer| offer.companion).collect();
+        self.offered = offers.into_iter().map(|offer| (offer.companion, offer.aside)).collect();
     }
 
     pub fn key(&mut self, key: &KeyEvent) -> Option<Launched> {
@@ -85,10 +93,11 @@ impl Launcher {
             return Some(Launched::Back);
         }
         if key.matches("enter") {
-            return self.offered.get(self.mark).map(|chosen| Launched::Chose(*chosen));
+            return self.offered.get(self.mark).map(|(chosen, _)| Launched::Chose(*chosen));
         }
-        let lettered = LETTERS.iter().find(|(_, letter)| key.matches(*letter));
-        if let Some((companion, _)) = lettered.filter(|(companion, _)| self.offered.contains(companion)) {
+        let lettered =
+            self.offered.iter().find(|(_, aside)| matches!(aside, Aside::Letter(letter) if key.matches(*letter)));
+        if let Some((companion, _)) = lettered {
             return Some(Launched::Chose(*companion));
         }
         let count = self.offered.len().max(1);

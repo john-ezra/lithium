@@ -1,6 +1,9 @@
 use super::{Printed, Target, graphql, graphql_tolerating, pr, rest};
 use crate::git::Git;
-use lithium_protocol::{PullRequestSnapshot, PullRequestState};
+use lithium_protocol::{
+    CheckStatus, Discussion, PullRequestCheck, PullRequestDetail, PullRequestSnapshot, PullRequestState, Remark,
+    Reviewer, Verdict,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -51,6 +54,7 @@ fn json_of(text: &str) -> Result<Value, String> {
 }
 
 pub(crate) struct Detail {
+    pub(crate) url: String,
     pub(crate) title: String,
     pub(crate) state: PullRequestState,
     pub(crate) is_draft: bool,
@@ -63,6 +67,14 @@ pub(crate) struct Detail {
     pub(crate) mergeability: &'static str,
     pub(crate) behind_by: Option<u64>,
     pub(crate) auto_merge_enabled: bool,
+    /// In milliseconds since the Unix epoch.
+    pub(crate) updated: Option<u64>,
+    pub(crate) changed_files: u64,
+    pub(crate) additions: u64,
+    pub(crate) deletions: u64,
+    pub(crate) labels: Vec<String>,
+    /// Users by login and teams by name, as GitHub lists them.
+    pub(crate) requested: Vec<String>,
     pub(crate) body: String,
     pub(crate) checks: Vec<Check>,
     pub(crate) threads: Vec<ReviewThread>,
@@ -73,6 +85,99 @@ pub(crate) struct Detail {
 }
 
 impl Detail {
+    pub(crate) fn shown(&self) -> PullRequestDetail {
+        let remark = |author: &Option<String>, bot: bool, body: &str, at: &str, review: Option<String>| Remark {
+            author: author.clone(),
+            bot,
+            body: body.to_owned(),
+            at: super::watch::millis(at),
+            review,
+        };
+        let comments = self.comments.iter().map(|comment| Discussion {
+            path: None,
+            line: None,
+            finished: comment.review_state.as_deref() == Some("DISMISSED"),
+            remarks: vec![remark(
+                &comment.author,
+                comment.bot,
+                &comment.body,
+                &comment.created_at,
+                comment.review_state.clone(),
+            )],
+            more: false,
+        });
+        let threads = self.threads.iter().filter(|thread| !thread.comments.is_empty()).map(|thread| Discussion {
+            path: Some(thread.path.clone()),
+            line: thread.line,
+            finished: thread.is_resolved,
+            remarks: (thread.comments.iter())
+                .map(|comment| remark(&comment.author, comment.bot, &comment.body, &comment.created_at, None))
+                .collect(),
+            more: thread.more_comments,
+        });
+        let mut discussions: Vec<Discussion> = comments.chain(threads).collect();
+        discussions.sort_by_key(|discussion| discussion.remarks[0].at);
+        PullRequestDetail {
+            url: self.url.clone(),
+            title: self.title.clone(),
+            state: self.state,
+            is_draft: self.is_draft,
+            author: self.author.clone(),
+            head_branch: self.head_branch.clone(),
+            base_branch: self.base_branch.clone(),
+            updated: self.updated,
+            changed_files: self.changed_files,
+            additions: self.additions,
+            deletions: self.deletions,
+            labels: self.labels.clone(),
+            body: self.body.clone(),
+            checks: self.checks.iter().map(Check::shown).collect(),
+            reviewers: self.reviewers(),
+            discussions,
+            discussions_cut: self.comments_truncated || self.threads_truncated,
+        }
+    }
+
+    /// As T3 Code gathers them: those asked first, then each other whose latest approval or request for changes stands,
+    /// a dismissal taking back the verdict before it.
+    fn reviewers(&self) -> Vec<Reviewer> {
+        let mut latest: Vec<(&str, &Comment)> = Vec::new();
+        for review in self.comments.iter().filter(|comment| comment.kind == "review") {
+            let Some(author) = review.author.as_deref() else { continue };
+            if !matches!(review.review_state.as_deref(), Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED")) {
+                continue;
+            }
+            match latest.iter_mut().find(|(held, _)| held.eq_ignore_ascii_case(author)) {
+                Some((_, held)) if held.created_at <= review.created_at => *held = review,
+                Some(_) => {}
+                None => latest.push((author, review)),
+            }
+        }
+        let verdict = |review: &Comment| {
+            let verdict = match review.review_state.as_deref() {
+                Some("APPROVED") => Verdict::Approved,
+                Some("CHANGES_REQUESTED") => Verdict::ChangesRequested,
+                _ => return None,
+            };
+            let stale = matches!((&review.commit, &self.head_sha), (Some(on), Some(head)) if on != head);
+            Some((verdict, stale))
+        };
+        let given = |name: &str| {
+            let held = latest.iter().find(|(author, _)| author.eq_ignore_ascii_case(name));
+            held.and_then(|(_, review)| verdict(review))
+        };
+        let reviewer = |name: &str, given: Option<(Verdict, bool)>| Reviewer {
+            name: name.to_owned(),
+            verdict: given.map(|(verdict, _)| verdict),
+            stale: given.is_some_and(|(_, stale)| stale),
+        };
+        let asked = self.requested.iter().map(|name| reviewer(name, given(name)));
+        let unasked =
+            latest.iter().filter(|(author, _)| !self.requested.iter().any(|name| name.eq_ignore_ascii_case(author)));
+        let unasked = unasked.filter_map(|(author, review)| Some(reviewer(author, Some(verdict(review)?))));
+        asked.chain(unasked).collect()
+    }
+
     pub(crate) fn snapshot(&self) -> PullRequestSnapshot {
         PullRequestSnapshot {
             state: self.state,
@@ -100,6 +205,19 @@ impl Check {
     pub(crate) fn failed(&self) -> bool {
         matches!(self.status, "failure" | "cancelled")
     }
+
+    fn shown(&self) -> PullRequestCheck {
+        let status = match self.status {
+            "pending" => CheckStatus::Pending,
+            "action-required" => CheckStatus::ActionRequired,
+            "success" => CheckStatus::Success,
+            "failure" => CheckStatus::Failure,
+            "cancelled" => CheckStatus::Cancelled,
+            "skipped" => CheckStatus::Skipped,
+            _ => CheckStatus::Neutral,
+        };
+        PullRequestCheck { name: self.name.clone(), status }
+    }
 }
 
 #[derive(Serialize)]
@@ -118,6 +236,8 @@ pub(crate) struct ReviewThread {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ThreadComment {
     pub(crate) author: Option<String>,
+    #[serde(skip)]
+    pub(crate) bot: bool,
     pub(crate) body: String,
     pub(crate) created_at: String,
 }
@@ -132,6 +252,11 @@ pub(crate) struct Comment {
     pub(crate) created_at: String,
     pub(crate) path: Option<String>,
     pub(crate) review_state: Option<String>,
+    #[serde(skip)]
+    pub(crate) bot: bool,
+    /// The head a review was given on.
+    #[serde(skip)]
+    pub(crate) commit: Option<String>,
 }
 
 pub(super) const CHECK_FIELDS: &str = "
@@ -147,9 +272,14 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
     let query = format!(
         "query($owner: String!, $name: String!, $number: Int!, $headRef: String!) {{
           repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{
-            title body state isDraft mergeable headRefName baseRefName headRefOid mergedAt closedAt
+            url title body state isDraft mergeable headRefName baseRefName headRefOid mergedAt closedAt updatedAt
+            additions deletions changedFiles
             author {{ login }}
             autoMergeRequest {{ enabledAt }}
+            labels(first: 50) {{ nodes {{ name }} }}
+            reviewRequests(first: 50) {{ nodes {{ requestedReviewer {{
+              ... on User {{ login }} ... on Bot {{ login }} ... on Mannequin {{ login }} ... on Team {{ name }}
+            }} }} }}
             baseRef {{ compare(headRef: $headRef) {{ behindBy }} }}
             commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ contexts(first: 100) {{
               nodes {{ {CHECK_FIELDS} }} }} }} }} }} }}
@@ -157,16 +287,18 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
               pageInfo {{ hasNextPage }}
               nodes {{
                 id isResolved isOutdated path line
-                comments(first: 50) {{ pageInfo {{ hasNextPage }} nodes {{ author {{ login }} body createdAt }} }}
+                comments(first: 50) {{
+                  pageInfo {{ hasNextPage }} nodes {{ author {{ login __typename }} body createdAt }}
+                }}
               }}
             }}
             comments(first: 100) {{
               pageInfo {{ hasNextPage }}
-              nodes {{ id body createdAt isMinimized author {{ login }} }}
+              nodes {{ id body createdAt isMinimized author {{ login __typename }} }}
             }}
             reviews(first: 100) {{
               pageInfo {{ hasNextPage }}
-              nodes {{ id body state submittedAt createdAt isMinimized author {{ login }} }}
+              nodes {{ id body state submittedAt createdAt isMinimized author {{ login __typename }} commit {{ oid }} }}
             }}
           }} }}
         }}"
@@ -200,6 +332,7 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
             comments: (thread["comments"]["nodes"].as_array().into_iter().flatten())
                 .map(|comment| ThreadComment {
                     author: text(&comment["author"]["login"]),
+                    bot: comment["author"]["__typename"] == "Bot",
                     body: text(&comment["body"]).unwrap_or_default(),
                     created_at: text(&comment["createdAt"]).unwrap_or_default(),
                 })
@@ -219,6 +352,8 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
             created_at: text(&comment["createdAt"]).unwrap_or_default(),
             path: None,
             review_state: None,
+            bot: comment["author"]["__typename"] == "Bot",
+            commit: None,
         })
         .collect();
     comments.extend(
@@ -235,10 +370,20 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
                 created_at: text(&review["submittedAt"]).or_else(|| text(&review["createdAt"])).unwrap_or_default(),
                 path: None,
                 review_state: text(&review["state"]),
+                bot: review["author"]["__typename"] == "Bot",
+                commit: text(&review["commit"]["oid"]),
             }),
     );
     comments.sort_by(|left, right| left.created_at.cmp(&right.created_at));
+    let names = |nodes: &Value, name: fn(&Value) -> Option<String>| -> Vec<String> {
+        nodes.as_array().into_iter().flatten().filter_map(name).collect()
+    };
+    let requested = names(&pull["reviewRequests"]["nodes"], |node| {
+        let reviewer = &node["requestedReviewer"];
+        reviewer["login"].as_str().or(reviewer["name"].as_str()).map(str::to_owned)
+    });
     Ok(Detail {
+        url: text(&pull["url"]).unwrap_or_else(|| target.url.clone()),
         title: text(&pull["title"]).unwrap_or_default(),
         state: state_of(&pull["state"]),
         is_draft: pull["isDraft"] == true,
@@ -254,6 +399,12 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
         },
         behind_by: pull["baseRef"]["compare"]["behindBy"].as_u64(),
         auto_merge_enabled: !pull["autoMergeRequest"].is_null(),
+        updated: pull["updatedAt"].as_str().and_then(super::watch::millis),
+        changed_files: pull["changedFiles"].as_u64().unwrap_or_default(),
+        additions: pull["additions"].as_u64().unwrap_or_default(),
+        deletions: pull["deletions"].as_u64().unwrap_or_default(),
+        labels: names(&pull["labels"]["nodes"], |node| node["name"].as_str().map(str::to_owned)),
+        requested,
         body: text(&pull["body"]).unwrap_or_default(),
         checks: checks(contexts.as_array().map(Vec::as_slice).unwrap_or_default()),
         threads,

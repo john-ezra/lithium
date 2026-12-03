@@ -35,6 +35,7 @@ mod menu;
 mod notify;
 mod page;
 mod panes;
+mod pull_request;
 mod recall;
 #[cfg(test)]
 mod reconnecting;

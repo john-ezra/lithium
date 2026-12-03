@@ -1,13 +1,14 @@
 use lithium_protocol::{
-    Account, AccountChange, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile, Choice, ClientMessage,
-    Command, CommandList, ContentHash, Contents, Context, Cut, DaemonMessage, DefaultModel, Defaults, DelegatedFrom,
-    Delivery, Diff, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct, GitAction, GitDone, GitStatus, Head, Heard,
-    Hello, Hint, HintField, Input, IssueLink, IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines,
-    LinkSource, Marked, Model, ModelList, ModelOption, Models, NewWorktree, OptionValue, Options, Organize, Place,
-    Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions,
-    Remembered, Removable, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill,
-    Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId,
-    ThreadState, ThreadSummary, TurnEnd, Uncommitted, Used, WaitingMessage, WatchWake, Window, decode, encode,
+    Account, AccountChange, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile, CheckStatus, Choice,
+    ClientMessage, Command, CommandList, ContentHash, Contents, Context, Cut, DaemonMessage, DefaultModel, Defaults,
+    DelegatedFrom, Delivery, Diff, Discussion, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct, GitAction,
+    GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource, Item, ItemId, ItemKind,
+    ItemState, Limit, Limits, Lines, LinkSource, Marked, Model, ModelList, ModelOption, Models, NewWorktree,
+    OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestCheck, PullRequestDetail, PullRequestLink,
+    PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remark, Remembered, Removable, Reply,
+    Request, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill, Takes, Task, TaskEnd,
+    TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
+    TurnEnd, Uncommitted, Used, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -367,6 +368,59 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let diff = Diff { since: Since::Started("a1b2c3d".to_owned()), files, cut: Vec::new() };
     round_trip(&DaemonMessage::Diff { thread, request: 1, diff });
     round_trip(&DaemonMessage::NoDiff { thread, request: u64::MAX, reason: text.clone() });
+    let (host, repository) = (text.clone(), text.clone());
+    round_trip(&ClientMessage::PullRequest { thread, request: u64::MAX, host, repository, number: u64::MAX });
+    let remark = |review: Option<String>| Remark {
+        author: Some(text.clone()),
+        bot: true,
+        body: text.clone(),
+        at: Some(1),
+        review,
+    };
+    let pull_request = PullRequestDetail {
+        url: text.clone(),
+        title: text.clone(),
+        state: PullRequestState::Open,
+        is_draft: true,
+        author: Some(text.clone()),
+        head_branch: text.clone(),
+        base_branch: text.clone(),
+        updated: Some(u64::MAX),
+        changed_files: 1,
+        additions: 2,
+        deletions: 3,
+        labels: vec![text.clone()],
+        body: text.clone(),
+        checks: [CheckStatus::Pending, CheckStatus::ActionRequired, CheckStatus::Success, CheckStatus::Failure]
+            .into_iter()
+            .chain([CheckStatus::Cancelled, CheckStatus::Skipped, CheckStatus::Neutral])
+            .map(|status| PullRequestCheck { name: text.clone(), status })
+            .collect(),
+        reviewers: vec![
+            Reviewer { name: text.clone(), verdict: Some(Verdict::Approved), stale: true },
+            Reviewer { name: text.clone(), verdict: Some(Verdict::ChangesRequested), stale: false },
+            Reviewer { name: text.clone(), verdict: None, stale: false },
+        ],
+        discussions: vec![
+            Discussion {
+                path: None,
+                line: None,
+                finished: false,
+                remarks: vec![remark(Some(text.clone()))],
+                more: false,
+            },
+            Discussion {
+                path: Some(text.clone()),
+                line: Some(9),
+                finished: true,
+                remarks: vec![remark(None)],
+                more: true,
+            },
+        ],
+        discussions_cut: true,
+    };
+    round_trip(&DaemonMessage::PullRequest { thread, request: 0, pull_request: Box::new(pull_request) });
+    round_trip(&DaemonMessage::NoPullRequest { thread, request: u64::MAX, reason: text.clone() });
     let status = GitStatus {
         branch: Some(text.clone()),
         default_branch: true,
