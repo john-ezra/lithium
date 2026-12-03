@@ -217,8 +217,9 @@ pub fn build(
     }
     app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
     app.root().add(&popup.view);
-    // Added last, over everything, as it asks only while it has the keyboard.
+    // Added last, over everything, as they ask only while it has the keyboard.
     app.root().add(&list.popup.view);
+    app.root().add(&list.menu.view);
     let mut following = HashSet::new();
     let homing = matches!(start, Start::Home { .. });
     let shown = match start {
@@ -1068,7 +1069,7 @@ struct Screen {
     /// When the user last pressed a key or clicked, in seconds since the Unix epoch.
     touched: u64,
     clicks: Clicks,
-    pressed: Option<(Option<Click>, (u16, u16))>,
+    pressed: Option<(MouseButton, Option<Click>, (u16, u16))>,
     notifications: Notifications,
     keys: Rc<RefCell<Keys>>,
     named: KeysLine,
@@ -1805,30 +1806,41 @@ impl Screen {
     }
 
     /// A click is the left button pressed and let go on the same thing with no text selected between, so that selecting
-    /// text to copy it is not taken for a click.
+    /// text to copy it is not taken for a click. The right button, which selects nothing, clicks only a thread's row.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<Then> {
         self.touch(app);
         let on = self.clicks.under(event);
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.refused.visible(false);
-                self.pressed = Some((on, (event.x, event.y)));
+                self.pressed = Some((MouseButton::Left, on, (event.x, event.y)));
                 if let Some(pane) = self.pane_at(event) {
                     self.keys_to(app, pane);
                 }
                 return None;
             }
-            MouseEventKind::Up(MouseButton::Left) => {}
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.pressed = Some((MouseButton::Right, on, (event.x, event.y)));
+                return None;
+            }
+            MouseEventKind::Up(MouseButton::Left | MouseButton::Right) => {}
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 return self.clicks.turned(event).then_some(Then::Draw);
             }
             _ => return None,
         }
-        let (pressed, at) = self.pressed.take()?;
+        let (button, pressed, at) = self.pressed.take()?;
+        if event.kind != MouseEventKind::Up(button) || pressed != on {
+            return None;
+        }
+        if button == MouseButton::Right {
+            self.right_click(app, event, on);
+            return None;
+        }
         // A press where the last one was selects the word there without a drag; on something a click acts on, that is a
         // second click, so the selection is cleared.
         let again = on.is_some() && at == (event.x, event.y);
-        if pressed != on || !(again || app.selected_text().is_none()) {
+        if !(again || app.selected_text().is_none()) {
             return None;
         }
         if again {
@@ -1872,6 +1884,18 @@ impl Screen {
             // It may have given a text box the keyboard, which a view's keys line then says.
             None => Some(Then::Draw),
         }
+    }
+
+    /// Does what a left click on a thread's row does, but opens what can be done to the thread rather than the thread.
+    fn right_click(&mut self, app: &App, event: &MouseEvent, on: Option<Click>) {
+        let Some(Click::Row(row)) = on.filter(|_| !self.starting()) else { return };
+        if !self.list.mark_thread(row) {
+            return;
+        }
+        if event.x < self.columns.threads && self.over.is_none() && self.works(app, Command::Threads) {
+            self.cover(app, Over::List);
+        }
+        self.run(app, Command::ThreadActions);
     }
 
     /// Every view with rows but the threads, which [`Self::mouse`] takes, has the keyboard, so the key that chooses
