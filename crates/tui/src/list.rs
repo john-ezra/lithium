@@ -1032,11 +1032,16 @@ impl List {
         self.family().children(id).iter().filter(running).count()
     }
 
-    /// Gives the list the keyboard, choosing the first thread that asks, but the thread the screen shows, `here`; else
-    /// that thread; else the row chosen before.
+    /// Gives the list the keyboard with the mark where it is, `here` being where the page the screen shows is.
     pub fn show(&mut self, here: &Here) {
         self.keyboard = true;
         self.window.follow();
+        self.take_here(here);
+    }
+
+    /// Puts the mark where the key that shows the list puts it: on the first thread that asks, but the thread the
+    /// screen shows, `here`; else that thread; else the row chosen before.
+    pub fn choose(&mut self, here: &Here) {
         self.take_here(here);
         self.choose_for(here.thread);
     }
