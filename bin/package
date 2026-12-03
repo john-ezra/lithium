@@ -5,7 +5,8 @@
 #
 #   bin/lithiumd, bin/lithium   the daemon and the interface
 #   lib/opentui/                OpenTUI's shared library, which the interface loads, and the notices it ships with
-#   lib/claude/                 Claude's adapter, with the Agent SDK at the version its lockfile pins
+#   lib/claude/                 Claude's adapter and the lockfile that pins its Agent SDK, which is Anthropic's to
+#                               distribute, so `npm ci` there fetches it from npm where Lithium is installed
 #   lib/Lithium.app/            on macOS, the app the daemon runs in, bin/lithiumd being a link to its program
 #
 # The build names each part's folder relative to the folder its program is in, so nothing needs to be set to run it;
@@ -54,7 +55,7 @@ LITHIUM_CLAUDE_ADAPTER_DIR="$up/lib/claude" LITHIUM_OPENTUI_LIBRARY_DIR=../lib/o
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 root="$work/$name"
-mkdir -p "$root/bin" "$root/$daemon" "$root/lib/opentui" "$root/lib/claude" "$work/adapter"
+mkdir -p "$root/bin" "$root/$daemon" "$root/lib/opentui" "$root/lib/claude"
 cp "$target/dist/lithium" "$root/bin/"
 cp "$target/dist/lithiumd" "$root/$daemon/"
 if [ "$daemon" != bin ]; then
@@ -90,13 +91,8 @@ native=.native/opentui
 cp "$native/$library" "$native"/LICENSE* "$native"/AUTHORS* "$native"/PATENTS* "$native/FFMPEG-SOURCE.md" \
     "$root/lib/opentui/"
 
-# Into a copy of the adapter, so that the repository's own installed SDK, whatever it is, never reaches an install.
-# The audit and the update check are requests of npm's own that installing what the lockfile pins does not need.
 adapter=adapters/claude
-cp "$adapter/main.js" "$adapter/package.json" "$adapter/package-lock.json" "$adapter/.npmrc" "$work/adapter/"
-(cd "$work/adapter" && npm ci --no-audit --no-fund --no-update-notifier)
-cp "$work/adapter/main.js" "$work/adapter/package.json" "$root/lib/claude/"
-mv "$work/adapter/node_modules" "$root/lib/claude/"
+cp "$adapter/main.js" "$adapter/package.json" "$adapter/package-lock.json" "$adapter/.npmrc" "$root/lib/claude/"
 
 # macOS keeps a permission, such as reaching ~/Documents, against an app's signing identity as well as its identifier.
 # The linker's ad hoc signature names each program by a hash of its build, so every upgrade would be a stranger to it.
