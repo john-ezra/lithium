@@ -116,26 +116,26 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Show pull request | `pullRequest.toggle` | Alt+P | The page and the list |
 | Edit from here | `thread.rewind` | Alt+E | The page and the list |
 | Show agents | `thread.agents` | Alt+A | The page and the list |
-| Show or hide previous agents in the details column | `thread.previousAgents` | None | A thread's page |
+| Show or hide previous agents in the details column | `thread.previousAgents` | None | A thread's page and the list |
 | Choose model | `modelPicker.toggle` | Alt+M | The page and the list |
 | Choose reasoning effort | `composer.effort` | None | The page and the list |
 | Choose permissions | `composer.mode` | Alt+Y | The page and the list |
-| Choose machine | `composer.host` | Alt+H | A new thread's page |
-| Switch to next machine | `composer.cycleHost` | None | A new thread's page |
-| Choose branch | `composer.branch` | Alt+J | A new thread's page |
-| Start in a new worktree | `composer.workspace` | Alt+W | A new thread's page |
+| Choose machine | `composer.host` | Alt+H | A new thread's page and the list |
+| Switch to next machine | `composer.cycleHost` | None | A new thread's page and the list |
+| Choose branch | `composer.branch` | Alt+J | A new thread's page and the list |
+| Start in a new worktree | `composer.workspace` | Alt+W | A new thread's page and the list |
 | Toggle terminal | `terminal.toggle` | Alt+T | The page and the list |
-| Split pane left and right | `pane.splitRight` | Alt+\ | The page and the panes beside it |
-| Split pane top and bottom | `pane.splitDown` | Ctrl+Alt+\ | The page and the panes beside it |
+| Split pane left and right | `pane.splitRight` | Alt+\ | The page, the panes beside it, and the list |
+| Split pane top and bottom | `pane.splitDown` | Ctrl+Alt+\ | The page, the panes beside it, and the list |
 | Close pane | `rightPanel.close` | Alt+X | The panes beside the page but the terminal |
 | Close terminal | `terminal.close` | Alt+X | The terminal |
-| Zoom pane | `rightPanel.toggleMaximized` | Alt+Z | The page and the panes beside it |
-| Move pane edge left, right, up, or down | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | The page and the panes beside it |
+| Zoom pane | `rightPanel.toggleMaximized` | Alt+Z | The page, the panes beside it, and the list |
+| Move pane edge left, right, up, or down | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | The page, the panes beside it, and the list |
 | Focus left, right, up, or down | `workspace.focusLeft`, `workspace.focusRight`, `workspace.focusUp`, `workspace.focusDown` | Alt+Left, Alt+Right, Alt+Up, Alt+Down | The page, the panes beside it, and the list |
-| Focus next pane | `workspace.focusNext` | Alt+O | The page and the panes beside it |
-| Focus previous pane | `workspace.focusPrevious` | Ctrl+Alt+O | The page and the panes beside it |
+| Focus next pane | `workspace.focusNext` | Alt+O | The page, the panes beside it, and the list |
+| Focus previous pane | `workspace.focusPrevious` | Ctrl+Alt+O | The page, the panes beside it, and the list |
 | Choose steps | `thread.calls` | Alt+V | The page and the list |
-| Git actions | `git.actions` | Alt+G | A thread's page |
+| Git actions | `git.actions` | Alt+G | A thread's page and the list |
 | Open issues | `issues.open` | Alt+I | The page and the list |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V | The page |
 | Find in current thread | `chat.find` | Ctrl+F | The page and the list |
@@ -164,7 +164,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Open settings | `settings.open` | Alt+, | The page and the list |
 | Show keys | `keybindings.toggle` | Alt+/, F1 | Anywhere but the terminal |
 
-Where two commands share a key, the one that works there and then runs. Every command of the page but those that send, stop, and paste also runs while the projects list has the keys, and gives the page the keys back first. Alt+N, Alt+S, and Alt+. are the exceptions: in the list the bare key does the same to the marked row.
+Where two commands share a key, the one that works there and then runs. Every command of the page but those that send, stop, and paste also runs while the projects list has the keys, and gives the page the keys back first. Alt+N, Alt+S, and Alt+. are the exceptions: in the list the bare key does the same to the marked row. Alt+. opens the actions of the thread shown where the projects list has a row for it, which a subagent's thread, shown under its parent's row, does not.
 
 Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. Ctrl+1 to Ctrl+9, Ctrl+Enter, and Alt+Shift+Enter are among them. Without it, as under tmux, Shift+Enter arrives as Enter, so Ctrl+J starts a new line there; Ctrl+Enter arrives as Enter, so an agent opens beside its thread, and Enter in its pane opens it as the thread shown; and each Alt key arrives as Esc followed by the key, which the interface reads as that Alt key.
 
