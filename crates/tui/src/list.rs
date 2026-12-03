@@ -2080,12 +2080,14 @@ impl List {
                     // else the row says, the title giving way to it: in words where the row says where its thread
                     // stands in a word, and else by a mark. The commands its agent left running count beside them,
                     // since the word says only what the agent does, and a thread whose agent is done may still be at
-                    // work.
-                    let running = running_badge(thread.tasks_running, thread.commands_running, narrow);
-                    let running_wants = 2 + columns(app, &running);
-                    let shows_running = !running.is_empty() && room >= TITLE_LEAST + running_wants;
+                    // work. Where the words leave the title too little room, the marks say it.
+                    let (tasks, commands) = (thread.tasks_running, thread.commands_running);
+                    let fits = |badge: &String| !badge.is_empty() && room >= TITLE_LEAST + 2 + columns(app, badge);
+                    let badges = [running_badge(tasks, commands, narrow), running_badge(tasks, commands, true)];
+                    let running = badges.into_iter().find(fits).unwrap_or_default();
+                    let shows_running = !running.is_empty();
                     if shows_running {
-                        room -= running_wants;
+                        room -= 2 + columns(app, &running);
                     }
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
                     // As T3 Code's row names the machine it is on. Among another machine's threads under one group

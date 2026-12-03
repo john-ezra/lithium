@@ -3009,7 +3009,8 @@ async fn commands_claude_leaves_running_show_until_claude_code_says_they_ended()
     );
     turn.push(tasks(json!([])));
     let path = SocketPath::new();
-    start_daemon(&path, scripted(vec![vec![turn]], Arc::default()));
+    // A turn yet to come keeps the adapter open, so that only Claude Code's word ends the commands.
+    start_daemon(&path, scripted(vec![vec![turn, reply("Unsent")]], Arc::default()));
     let mut watcher = Client::join(&path.0).await;
     watcher.list().await;
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
