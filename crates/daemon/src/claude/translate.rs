@@ -1468,8 +1468,10 @@ struct RateLimitInfo {
 }
 
 impl RateLimitInfo {
-    /// The window this tells of, if it names one of the windows the SDK declares and says how much of it is used or
-    /// when it resets: an overage window's meaning the SDK does not say, so it is not shown.
+    /// The window this tells of, if it names one of the windows the SDK declares and says how much of it is used: an
+    /// overage window's meaning the SDK does not say, so it is not shown. One that says only when it resets is passed
+    /// over, since what is heard of a window replaces all that was heard of it, and Claude Code 2.1.335 was seen to
+    /// send one after the first request of each session, with the use only in `unifiedWindows`, which is not read.
     fn limit(self) -> Option<Limit> {
         const DAY: u32 = 24 * 60;
         let (minutes, models) = match self.rate_limit_type.as_deref()? {
@@ -1480,7 +1482,8 @@ impl RateLimitInfo {
             _ => return None,
         };
         let window = Window { minutes: NonZeroU32::new(minutes)?, models };
-        Limit::new(window, self.utilization.and_then(|fraction| Used::of_percent(fraction * 100.0)), self.resets_at)
+        let used = Used::of_percent(self.utilization? * 100.0)?;
+        Limit::new(window, Some(used), self.resets_at)
     }
 }
 
@@ -1897,7 +1900,7 @@ mod tests {
     /// A window is known by its length, and by the models it alone counts where the SDK's type says so, and its use
     /// given in whole percent, never 100 before all of it is used; what Claude Code leaves out, or gives in a shape
     /// not expected, is not shown; and a window whose meaning the SDK does not say, a word that names none, or one
-    /// that says neither a use nor a reset that can be shown, is not shown at all.
+    /// that says no use that can be shown, as one with its use only in `unifiedWindows`, is not shown at all.
     #[test]
     fn a_rate_limit_event_tells_of_its_window_only_as_far_as_claude_code_says_it() {
         let steps = read_all(&[
@@ -1909,6 +1912,8 @@ mod tests {
             rate_limit(json!({"status": "allowed"})),
             rate_limit(json!({"rateLimitType": "seven_day"})),
             rate_limit(json!({"rateLimitType": "seven_day", "utilization": -0.2, "resetsAt": -1})),
+            rate_limit(json!({"status": "allowed", "resetsAt": 4, "rateLimitType": "seven_day",
+                "unifiedWindows": {"seven_day": {"utilization": 0.07, "resetsAt": 4, "status": "allowed"}}})),
             json!({"type": "rate_limit_event"}),
         ]);
 
@@ -1919,7 +1924,6 @@ mod tests {
                 window(300, None, Some(12), Some(1)),
                 window(week, None, Some(99), None),
                 window(week, Some(Models::Opus), Some(100), None),
-                window(week, Some(Models::Sonnet), None, Some(2)),
             ]
         );
     }
