@@ -1074,7 +1074,7 @@ struct Screen {
     named: KeysLine,
     send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
     reach: Box<dyn Reach>,
-    /// The spinner's steps so far, which every working mark is drawn at.
+    /// The spinner's steps so far, which every turning mark is drawn at.
     turn: usize,
 }
 
@@ -1312,12 +1312,14 @@ enum Primary {
     Idle,
 }
 
-fn primary_mark(primary: Primary) -> &'static str {
+const IDLE_BUTTON: f32 = 0.64;
+
+fn primary_word(primary: Primary) -> &'static str {
     match primary {
-        Primary::Stop => "■",
-        Primary::Save => "✓",
-        Primary::Resume => "▶",
-        Primary::Send | Primary::Idle => "↑",
+        Primary::Stop => "Stop",
+        Primary::Save => "Save",
+        Primary::Resume => "Resume",
+        Primary::Send | Primary::Idle => "Send",
     }
 }
 
@@ -2816,7 +2818,8 @@ impl Screen {
         let works = |command| self.works(app, command);
         let key = |command| bindings.key_of(command, works).and_then(|key| keys::key_named(&key));
         let label = |text: &str, color, lead, key, gives_way| {
-            (!text.is_empty()).then(|| Label { text: one_line(app, text), color, lead, key, gives_way })
+            let style = Style::new().fg(color);
+            (!text.is_empty()).then(|| Label { text: one_line(app, text), style, lead, key, gives_way })
         };
         let theme = app.theme();
         let new = match &self.shown {
@@ -2837,12 +2840,15 @@ impl Screen {
             Primary::Idle => None,
             Primary::Save | Primary::Resume | Primary::Send => keys::key_named("enter"),
         };
-        let color = match primary {
-            Primary::Stop => theme.error,
-            Primary::Idle => theme.muted,
-            Primary::Save | Primary::Resume | Primary::Send => theme.accent,
-        };
-        let button = Label { text: primary_mark(primary).to_owned(), color, lead: "", key: pressed, gives_way: 0 };
+        let fill = if primary == Primary::Stop { theme.error } else { theme.accent };
+        // The theme keeps the accent and the error color legible on the page, so the page's color is legible on them.
+        let ink = theme::painted(&theme).background;
+        // A send that cannot go yet is the same button faded into the box, at the opacity T3 Code gives it.
+        let shown =
+            |color| if primary == Primary::Idle { theme::mixed(theme.input_bg, color, IDLE_BUTTON) } else { color };
+        let style = Style::new().fg(shown(ink)).bg(shown(fill));
+        let text = format!(" {} ", primary_word(primary));
+        let button = Label { text, style, lead: "", key: pressed, gives_way: 0 };
         self.footer.show(app, left, vec![button], room);
         let Some(new) = new.filter(|new| !new.folder.is_empty()) else { return };
         let host = key(Command::Host);
@@ -3084,7 +3090,7 @@ impl Screen {
         }
     }
 
-    /// Changes only the working marks: those in the list without drawing its rows again, and the details' by drawing
+    /// Changes only the turning marks: those in the list without drawing its rows again, and the details' by drawing
     /// them again only while they show one.
     fn spin(&mut self, app: &App) {
         self.turn = self.turn.wrapping_add(1);

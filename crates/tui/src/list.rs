@@ -119,8 +119,8 @@ pub struct List {
     down: HashMap<Machine, &'static str>,
     bindings: Rc<RefCell<Keys>>,
     turn: usize,
-    /// The working marks drawn, which a turn of the spinner changes without drawing the rows again.
-    spinning: Vec<Text>,
+    /// The turning marks drawn, which a turn of the spinner changes without drawing the rows again.
+    spinning: Vec<(Text, Stands)>,
 }
 
 struct Deletion {
@@ -261,7 +261,7 @@ impl Stands {
         }
     }
 
-    /// `turn` counts the spinner's steps, so that every working mark drawn turns in step with the rest.
+    /// `turn` counts the spinner's steps, so that every turning mark drawn turns in step with the rest.
     pub fn mark(self, turn: usize) -> &'static str {
         match self {
             Stands::Deleting => "·",
@@ -269,14 +269,26 @@ impl Stands {
             Stands::In(ThreadState::Working) => SPINNER[turn % SPINNER.len()],
             Stands::In(ThreadState::Asking) => "◆",
             Stands::In(ThreadState::Failed) => "✕",
-            Stands::In(ThreadState::Waiting) => "…",
+            Stands::In(ThreadState::Waiting) => WAITING[turn / WAITING_HOLDS % WAITING.len()],
             Stands::In(ThreadState::Idle) => "",
         }
+    }
+
+    /// Whether its mark changes with the spinner's steps.
+    pub fn turns(self) -> bool {
+        matches!(self, Stands::In(ThreadState::Working | ThreadState::Waiting))
     }
 }
 
 /// The working mark turns, so that it reads as work under way and not as something asking to be looked at.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// An ellipsis stood on end that fills and holds, slower than the spinner, so that a thread waiting on others reads as
+/// alive but not itself at work.
+const WAITING: [&str; 4] = ["⠁", "⠃", "⠇", "⠇"];
+
+/// The spinner's steps each waiting mark is held for.
+const WAITING_HOLDS: usize = 4;
 
 pub const SPIN_EVERY: Duration = Duration::from_millis(80);
 
@@ -1892,8 +1904,8 @@ impl List {
                         title.bold();
                     }
                     let state = Text::new(app, state).fg(color).width(state_columns as u16).wrap(WrapMode::None);
-                    if narrow && matches!(stands, Stands::In(ThreadState::Working)) {
-                        spinning.push(state.clone());
+                    if narrow && stands.turns() {
+                        spinning.push((state.clone(), stands));
                     }
                     view.add(&state);
                     view.add(&title);
@@ -1928,8 +1940,8 @@ impl List {
 
     pub fn spin(&mut self, turn: usize) {
         self.turn = turn;
-        for mark in &self.spinning {
-            mark.set_text(Stands::In(ThreadState::Working).mark(turn));
+        for (mark, stands) in &self.spinning {
+            mark.set_text(stands.mark(turn));
         }
     }
 
