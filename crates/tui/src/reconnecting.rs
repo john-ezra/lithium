@@ -1,8 +1,3 @@
-//! The interface over its real link to a real daemon, as the program runs them: tests that stop the daemon under a
-//! running interface and start it again, idle and in the middle of a turn, that cut the link while the daemon runs on
-//! and threads the interface follows change, that cut it at each point of a message's way to the daemon and back, and
-//! that put a daemon of another protocol where the interface reconnects.
-
 use crate::link::Link;
 use crate::machine::{Machine, Machines};
 use crate::screen::Start;
@@ -28,19 +23,16 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 
-/// The longest a test waits for the interface to show what it waits for.
 const WAIT: Duration = Duration::from_secs(20);
 
-/// How long the test agent waits before each piece of its reply: long enough that a turn can be stopped in the middle.
+/// Long enough that a turn can be stopped in the middle.
 const PIECE: Duration = Duration::from_millis(25);
 
-/// The end of the test agent's reply, which shows once the whole of it has.
 const REPLY_ENDS: &str = "arrives.";
 
-/// The start of the test agent's reply, which shows once for each reply, whole or cut off.
+/// Shows once per reply, whole or cut off.
 const REPLY_STARTS: &str = "Hello from the";
 
-/// A directory of its own for one test, with the daemon's socket, its home, and a folder for its threads.
 struct Places {
     directory: TestDirectory,
 }
@@ -60,8 +52,7 @@ impl Places {
         self.directory.0.join("lithium")
     }
 
-    /// The terminals the daemon opens, whose shell is `sh` at home here, so that it reads no one's start-up files and
-    /// keeps any history here.
+    /// `sh` with its home here, so that it reads no one's start-up files and keeps any history here.
     fn terminals(&self) -> Terminals {
         let home = self.directory.0.join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -69,15 +60,15 @@ impl Places {
         Terminals::with_shell(["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=$ ", "/bin/sh"])
     }
 
-    /// The folder the threads work in, as the daemon names it, with every link in its path resolved.
+    /// Canonical, as the daemon names it.
     fn folder(&self) -> String {
         let folder = std::fs::canonicalize(self.directory.0.join("folder")).unwrap();
         folder.into_os_string().into_string().unwrap()
     }
 }
 
-/// An agent that begins its reply as the test agent does and then waits, however long, until it is interrupted or its
-/// daemon stops: a turn that is still running whenever a test stops the daemon, however slow the machine.
+/// Waits until interrupted or its daemon stops, so a turn is still running whenever a test stops the daemon, however
+/// slow the machine.
 struct Stalls;
 
 impl Agent for Stalls {
@@ -91,20 +82,15 @@ impl Agent for Stalls {
     }
 }
 
-/// What the agents of a test's daemons were given to answer, in order, across every daemon the test starts.
 type Given = Arc<Mutex<Vec<String>>>;
 
-/// The test agent, noting in `given` each message it is given to answer, at the moment a provider gives its program a
-/// message: once the daemon has recorded that it is handing the message over. A daemon that stops before then has
-/// given the agent nothing, and the one that comes back gives it the message; one that stops after never gives it again.
+/// Notes a message once the daemon has recorded handing it over, the moment a provider gives its program a message.
 struct Noting {
     agent: TestAgent,
     given: Given,
 }
 
 impl Noting {
-    /// Hands the message `start` names to the program the agent stands for, as a provider does, noting it once the
-    /// daemon has recorded the handing over.
     fn hand_over(&self, start: lithiumd::Start<'_>, turn: &mut Turn) -> Result<(), TurnFailed> {
         turn.handing_over()?;
         if let lithiumd::Start::Message(text) = start {
@@ -123,8 +109,8 @@ impl Agent for Noting {
     }
 }
 
-/// A daemon serving the test agent at the places' socket, in a runtime of its own, so that stopping it ends
-/// everything it started, its connections among them, as the end of its process would.
+/// In a runtime of its own, so that stopping it ends everything it started, connections included, as the end of its
+/// process would.
 struct Daemon {
     runtime: Runtime,
     store: Store,
@@ -138,14 +124,11 @@ impl Daemon {
         Self::of(places, || Box::new(TestAgent::new(PIECE)))
     }
 
-    /// A daemon whose test agent notes in `given` what it is given.
     fn noting(places: &Places, given: &Given) -> Self {
         let given = given.clone();
         Self::of(places, move || Box::new(Noting { agent: TestAgent::new(PIECE), given: given.clone() }))
     }
 
-    /// A daemon whose test agent notes in `given` what it is given, and holds [`STOPPED_ON`] where `at` says, telling
-    /// `reached` once it does.
     fn holding(places: &Places, given: &Given, at: StopsAt, reached: std::sync::mpsc::Sender<()>) -> Self {
         let given = given.clone();
         Self::of(places, move || {
@@ -154,33 +137,27 @@ impl Daemon {
         })
     }
 
-    /// A daemon whose test agent is the one `agent` makes.
     fn of(places: &Places, agent: impl Fn() -> Box<dyn Agent> + Send + Sync + 'static) -> Self {
         Self::on(places, &places.home(), agent)
     }
 
-    /// A daemon on the store in the home `home` whose test agent is the one `agent` makes.
     fn on(places: &Places, home: &Path, agent: impl Fn() -> Box<dyn Agent> + Send + Sync + 'static) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let store = Store::open(home).unwrap();
         let socket = runtime.block_on(async { LocalSocket::bind(&places.socket()) }).unwrap();
         let agents = Agents::new().register("test", move |_, _| agent());
-        // Git with no settings of the user's, as the daemon's tests run it.
         let git = Git::with_settings("/dev/null");
         let terminals = places.terminals();
         let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone(), Vec::new()));
         Self { runtime, store, git, terminals, serving }
     }
 
-    /// Closes the daemon's store, as a daemon that is stopping does first: it reads its clients' lines still, and keeps
-    /// nothing of them.
+    /// As a stopping daemon does first: it still reads its clients' lines, and keeps nothing of them.
     fn close_store(&self) {
         self.store.close();
     }
 
-    /// Stops the daemon as a signal does: it stops serving, which removes its socket, closes its store, so the disk
-    /// has what it held, and ends what it runs of Git and its terminals; then everything it started ends with its
-    /// runtime, its connections among them.
+    /// In the order a signal stops the daemon.
     fn stop(self) {
         self.serving.abort();
         let _ = self.runtime.block_on(self.serving);
@@ -189,26 +166,20 @@ impl Daemon {
     }
 }
 
-/// The interface, 100 by 60, over its link to the daemon at `socket`, which a runtime of its own carries, as the
-/// program's does.
 struct Interface {
     app: TestApp,
     _runtime: Runtime,
 }
 
 impl Interface {
-    /// The interface showing a new thread on the test agent in the places' folder.
     fn new_thread(places: &Places) -> Self {
         Self::new_thread_at(places, places.socket())
     }
 
-    /// The interface showing a new thread on the test agent in the places' folder, over its link to `socket`.
     fn new_thread_at(places: &Places, socket: PathBuf) -> Self {
         Self::showing(socket, |_, _| Start::New { agent: Some("test".to_owned()), folder: places.folder() })
     }
 
-    /// The interface showing a new thread on the test agent in the places' folder, over `relay`, which has been sent
-    /// its first message, "First question", and answered it.
     fn after_one_exchange(places: &Places, relay: &Relay) -> Self {
         let interface = Self::new_thread_at(places, relay.path.clone());
         interface.send("First question");
@@ -216,7 +187,6 @@ impl Interface {
         interface
     }
 
-    /// The interface showing the daemon's thread `thread`, opened as the program opens one it is asked for.
     fn thread(socket: PathBuf, thread: ThreadId) -> Self {
         Self::showing(socket, |runtime, link| Start::Thread(Box::new(runtime.block_on(link.open(thread)).unwrap())))
     }
@@ -232,7 +202,6 @@ impl Interface {
         Self { app, _runtime: runtime }
     }
 
-    /// The frame once `holds` holds of it, which the test waits for as long as the daemon could need.
     fn once(&self, what: &str, holds: impl Fn(&str) -> bool) -> String {
         let mut frame = String::new();
         let held = self.app.wait_until(WAIT, || {
@@ -243,16 +212,12 @@ impl Interface {
         frame
     }
 
-    /// The frame once its bar says `state`, where the thread or the link stands, `ended` replies have ended, and the
-    /// interface is not catching up.
     fn stands(&self, state: &str, ended: usize) -> String {
         self.once(&format!("the bar saying {state:?} after {ended} replies"), |frame| {
             says(frame, state) && count(frame, REPLY_ENDS) == ended && !frame.contains("Catching up")
         })
     }
 
-    /// The frame once it shows the thread named `title`, idle after `ended` replies, which only that thread's own
-    /// page does once the daemon has opened it.
     fn opened(&self, title: &str, ended: usize) -> String {
         self.once(&format!("the thread {title:?} idle after {ended} replies"), |frame| {
             rows(frame).first().is_some_and(|bar| bar.starts_with(title))
@@ -262,7 +227,6 @@ impl Interface {
         })
     }
 
-    /// Shows the list, and the frame once it lists every one of `titles`.
     fn list(&self, titles: &[&str]) -> String {
         self.app.press("ctrl+t");
         self.once(&format!("the list of {titles:?}"), |frame| {
@@ -275,26 +239,22 @@ impl Interface {
         self.app.press("enter");
     }
 
-    /// Shows the thread's terminal where it covers the thread, so that its rows read on their own, under the thread's.
+    /// Narrowed so the terminal covers the thread and its rows read on their own.
     fn open_terminal(&self) {
         self.app.resize(COVERED, 60);
         self.app.press("ctrl+]");
     }
 }
 
-/// How many times `text` shows in `frame`.
 fn count(frame: &str, text: &str) -> usize {
     frame.matches(text).count()
 }
 
-/// Whether the bar of `frame` says `state` where the thread or the link stands: its last word, which the bar keeps
-/// whole however little room the rest leaves, as a long folder leaves the agent's name none.
+/// The bar's last word, which it keeps whole however little room the rest leaves.
 fn says(frame: &str, state: &str) -> bool {
     rows(frame).first().is_some_and(|bar| bar.rsplit(' ').next() == Some(state))
 }
 
-/// While the link is down the interface stays up and says it is reconnecting, sends nothing, and keeps what is typed
-/// in its box; once the daemon is back it is caught up, with nothing shown twice, and what was typed can be sent.
 #[test]
 fn the_interface_stays_up_while_its_daemon_restarts_and_catches_up_once_it_is_back() {
     let places = Places::new();
@@ -323,7 +283,6 @@ fn the_interface_stays_up_while_its_daemon_restarts_and_catches_up_once_it_is_ba
     assert_eq!(count(&answered, "Second question"), 1, "{answered}");
 }
 
-/// A turn the daemon is stopped in the middle of shows, once it is back, as the daemon ended it, and only once.
 #[test]
 fn a_turn_cut_off_by_the_daemon_restarting_shows_as_ended_once_the_interface_is_back() {
     let places = Places::new();
@@ -346,9 +305,7 @@ fn a_turn_cut_off_by_the_daemon_restarting_shows_as_ended_once_the_interface_is_
     assert_eq!(count(&answered, "The daemon stopped during"), 1, "{answered}");
 }
 
-/// A link between the interface and the daemon that the test can cut and mend while the daemon runs, as the network
-/// between two machines can drop: it listens at its own socket and carries each connection to the daemon's, line by
-/// line, and does with the next message the interface sends what the test asked of it.
+/// Stands for the network between two machines, so a test can cut and mend the link while the daemon runs.
 struct Relay {
     runtime: Runtime,
     path: PathBuf,
@@ -357,34 +314,23 @@ struct Relay {
     next: Arc<Mutex<Next>>,
     told: mpsc::UnboundedReceiver<Told>,
     telling: mpsc::UnboundedSender<Told>,
-    /// The text of every message the interface sent through the relay, in order, whatever the relay did with it.
     sent: Sent,
 }
 
-/// The text of every message an interface sent through a relay.
 type Sent = Arc<Mutex<Vec<String>>>;
 
-/// What the relay does with the next message the interface sends through it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Next {
-    /// Carries it, as everything else.
     Carry,
-    /// Keeps it from the daemon, which reads nothing more of the connection, and hands it to the test with the
-    /// connection's far end, carrying nothing more either way.
     Hold,
-    /// Carries it, and keeps from the interface everything the daemon sends on the connection from then on, telling
-    /// the test once the daemon says the message waits, which it says once it has kept it.
     Muffle,
 }
 
-/// What the relay tells the test of the message it was asked to do something with.
 enum Told {
     Held(Held),
-    /// The daemon has kept the message, and the interface has not heard of it.
     Kept,
 }
 
-/// A message kept from the daemon, and the end of the connection it was on that reaches the daemon, still open.
 struct Held {
     line: String,
     lines: Lines<BufReader<OwnedReadHalf>>,
@@ -392,8 +338,7 @@ struct Held {
 }
 
 impl Held {
-    /// Writes the message to the daemon on the connection it was on, at last, ends that connection, and returns once
-    /// the daemon has read the whole of it and closed it.
+    /// Returns only once the daemon has read the whole message and closed the connection.
     async fn release(mut self) {
         self.writer.write_all(format!("{}\n", self.line).as_bytes()).await.unwrap();
         self.writer.shutdown().await.unwrap();
@@ -413,7 +358,6 @@ impl Relay {
         relay
     }
 
-    /// Listens again, and carries each connection to the daemon.
     fn mend(&mut self) {
         let listener = self.runtime.block_on(async { UnixListener::bind(&self.path) }).unwrap();
         let (daemon, next, telling, sent) =
@@ -427,7 +371,7 @@ impl Relay {
         }));
     }
 
-    /// Ends every connection carried, but for the far end of one held, and listens no more.
+    /// The far end of a held connection stays open.
     fn cut(&mut self) {
         if let Some(carrying) = self.carrying.take() {
             carrying.abort();
@@ -436,18 +380,15 @@ impl Relay {
         std::fs::remove_file(&self.path).unwrap();
     }
 
-    /// Has the relay do `next` with the next message the interface sends.
     fn then(&self, next: Next) {
         *self.next.lock().unwrap() = next;
     }
 
-    /// What the relay tells of the message it was asked to do something with, once it does.
     fn told(&mut self) -> Told {
         let told = self.runtime.block_on(async { tokio::time::timeout(WAIT, self.told.recv()).await });
         told.expect("the interface sent no message through the relay").unwrap()
     }
 
-    /// The message the relay was asked to hold, once it does.
     fn held(&mut self) -> Held {
         match self.told() {
             Told::Held(held) => held,
@@ -455,25 +396,20 @@ impl Relay {
         }
     }
 
-    /// How many times the interface sent a message of `text` through the relay, whatever the relay did with each.
     fn sent(&self, text: &str) -> usize {
         self.sent.lock().unwrap().iter().filter(|sent| *sent == text).count()
     }
 
-    /// Returns once the daemon has kept the message the relay was asked to muffle.
     fn kept(&mut self) {
         assert!(matches!(self.told(), Told::Kept), "the relay held a message it was to muffle");
     }
 }
 
-/// What a relay's connection does with a line the interface sent.
 enum Carried {
     Line(String),
     Hold(String),
 }
 
-/// Carries the connection `near` to the daemon at `daemon`, line by line, doing with the next message sent what
-/// `next` says, telling the test of it by `telling`, and noting in `sent` the text of each message sent.
 async fn carry(
     near: UnixStream,
     daemon: PathBuf,
@@ -524,7 +460,7 @@ async fn carry(
             }
             Carried::Hold(line) => {
                 let _ = telling.send(Told::Held(Held { line, lines: far_lines, writer: far_writer }));
-                // Open, carrying nothing, as a link that has stopped is until the interface finds it has, at the cut.
+                // Held open, carrying nothing, as a stopped link is until the interface notices.
                 let _open = (near_lines, near_writer);
                 return std::future::pending().await;
             }
@@ -532,7 +468,6 @@ async fn carry(
     }
 }
 
-/// A client of the daemon beside the interface, as another interface would be.
 struct Client {
     lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
     writer: tokio::net::unix::OwnedWriteHalf,
@@ -555,7 +490,6 @@ impl Client {
         decode(&self.lines.next_line().await.unwrap().unwrap()).unwrap()
     }
 
-    /// Starts a thread on the test agent in the places' folder and follows it.
     async fn start(&mut self, places: &Places) -> Thread {
         let send_id = SendId::new().unwrap();
         self.send(ClientMessage::Start {
@@ -572,7 +506,6 @@ impl Client {
         }
     }
 
-    /// Sends `text` to `thread`, which this connection follows, idle, and waits for the turn that answers it to end.
     async fn exchange(&mut self, thread: ThreadId, text: &str) {
         self.send(ClientMessage::Send {
             steer: None,
@@ -594,9 +527,6 @@ impl Client {
     }
 }
 
-/// While the link is cut and the daemon runs on, both threads the interface follows change, the one shown and one
-/// opened before; the other, chosen while the link is still cut, shows at once from the copy held of it, and once the
-/// link is back each shows what happened meanwhile, once.
 #[test]
 fn threads_followed_that_change_while_the_link_is_cut_show_what_happened_once_it_is_back() {
     let places = Places::new();
@@ -626,7 +556,6 @@ fn threads_followed_that_change_while_the_link_is_cut_show_what_happened_once_it
         client.exchange(shown, "Shown meanwhile").await;
         client.exchange(other, "Other meanwhile").await;
     });
-    // Chosen while the link is cut, the other thread can show only from the copy held of it.
     interface.list(&["Shown question", "Other question"]);
     interface.app.press("up");
     interface.app.press("enter");
@@ -657,8 +586,6 @@ fn threads_followed_that_change_while_the_link_is_cut_show_what_happened_once_it
     assert!(!shown_back.contains("Other meanwhile"), "{shown_back}");
 }
 
-/// A message the daemon read and kept nothing of, as a daemon that is stopping does, is sent again to the daemon that
-/// comes back, which takes it once.
 #[test]
 fn a_message_the_daemon_read_and_never_kept_is_sent_again_to_the_daemon_that_comes_back_and_taken_once() {
     let (places, given) = (Places::new(), Given::default());
@@ -683,8 +610,6 @@ fn a_message_the_daemon_read_and_never_kept_is_sent_again_to_the_daemon_that_com
     assert_eq!(count(&back, "Read, never kept"), 1, "{back}");
 }
 
-/// A message the daemon kept, whose word the link lost before the interface heard it, is the thread's when the
-/// interface catches up, and is not sent again.
 #[test]
 fn a_message_the_daemon_kept_whose_word_the_link_lost_shows_once_and_is_not_sent_again() {
     let (places, given) = (Places::new(), Given::default());
@@ -708,24 +633,16 @@ fn a_message_the_daemon_kept_whose_word_the_link_lost_shows_once_and_is_not_sent
     assert_eq!(count(&back, "Kept, never heard"), 1, "{back}");
 }
 
-/// Where a message is on its way to the agent as a test stops the daemon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopsAt {
-    /// The daemon has yet to read it.
     Unread,
-    /// The daemon has kept it and begun its turn, and the agent has yet to hand it to its program.
     Kept,
-    /// The agent has handed it to its program, which has yet to take it up.
     Handed,
-    /// The agent's program has taken it up, and is answering it.
     TakenUp,
 }
 
-/// The message a test stops the daemon on.
 const STOPPED_ON: &str = "Sent as it stopped";
 
-/// [`Noting`], but for [`STOPPED_ON`], which it takes only as far as `at` says, then tells `reached` it has, and waits
-/// for its daemon to stop.
 struct Holding {
     noting: Noting,
     at: StopsAt,
@@ -750,11 +667,6 @@ impl Agent for Holding {
     }
 }
 
-/// The daemon stopped and started between a message's first sending and the next, wherever the message was on its way
-/// to the agent. One it never read is sent again to it, and taken once. One it kept is in the thread it comes back
-/// with, and is not sent again: still waiting if the agent had yet to hand it to its program, and given to the agent
-/// then, or else ended with its turn, and never given again. Either way the agent is given it once, and the
-/// conversation shows it once.
 #[test]
 fn a_message_sent_as_the_daemon_stops_is_taken_once_by_the_daemon_that_comes_back() {
     for at in [StopsAt::Unread, StopsAt::Kept, StopsAt::Handed, StopsAt::TakenUp] {
@@ -795,8 +707,7 @@ fn a_message_sent_as_the_daemon_stops_is_taken_once_by_the_daemon_that_comes_bac
     }
 }
 
-/// A daemon of another protocol, met on reconnecting, is said to be so, once, and what is typed then stays in the
-/// box. That the link then tries no more is the link's own test.
+/// That the link then stops trying is tested in the link's own tests.
 #[test]
 fn a_daemon_of_another_protocol_met_on_reconnecting_is_reported_and_what_is_typed_stays_in_the_box() {
     let places = Places::new();
@@ -834,9 +745,6 @@ fn a_daemon_of_another_protocol_met_on_reconnecting_is_reported_and_what_is_type
     assert!(boxed(&later).contains("Anyone there?"), "{later}");
 }
 
-/// A thread's terminal runs on the daemon, in the thread's folder, so it outlives the interface: an interface that
-/// comes back to the thread finds it says its terminal is open, and ctrl+] shows what the shell wrote while no
-/// interface showed it, the shell still running.
 #[test]
 fn a_threads_terminal_outlives_the_interface_and_shows_again_once_it_is_back() {
     let places = Places::new();
@@ -875,7 +783,6 @@ fn a_threads_terminal_outlives_the_interface_and_shows_again_once_it_is_back() {
     );
 }
 
-/// The interface showing a new thread's terminal through `socket`, the shell having written `drawn.`.
 fn showing_a_terminal(places: &Places, socket: PathBuf) -> Interface {
     let start = || Start::New { agent: Some("test".to_owned()), folder: places.folder() };
     let interface = Interface::showing(socket, |_, _| start());
@@ -889,7 +796,6 @@ fn showing_a_terminal(places: &Places, socket: PathBuf) -> Interface {
     interface
 }
 
-/// Whether the daemon runs a terminal for the thread `thread`, as a client that opens the thread is told.
 fn runs_a_terminal(daemon: &Daemon, places: &Places, thread: ThreadId) -> bool {
     daemon.runtime.block_on(async {
         let mut client = Client::join(places).await;
@@ -901,10 +807,8 @@ fn runs_a_terminal(daemon: &Daemon, places: &Places, thread: ThreadId) -> bool {
     })
 }
 
-/// A daemon that restarts while the link to a thread's terminal shown is down ends the terminal, and comes back
-/// without it: the interface keeps what the terminal last drew, says it ended while disconnected, takes nothing
-/// typed, and starts no shell of its own accord. The link is cut first, so that the interface is not told of the end
-/// while it is up, as a daemon that stops with its connections still open may tell it.
+/// The link is cut first: a daemon that stops with its connections open may tell the interface the terminal ended while
+/// the link is still up.
 #[test]
 fn a_terminal_shown_as_its_daemon_restarts_keeps_what_it_drew_and_starts_no_shell() {
     let places = Places::new();
@@ -931,8 +835,6 @@ fn a_terminal_shown_as_its_daemon_restarts_keeps_what_it_drew_and_starts_no_shel
     assert!(!running, "the interface started a shell as it reconnected");
 }
 
-/// A thread whose terminal shows, deleted from another interface, takes the terminal away with it: the interface says
-/// the conversation was deleted in its place, stays connected, and no shell runs for the thread any more.
 #[test]
 fn a_terminal_shown_goes_with_its_thread_when_another_interface_deletes_it() {
     let places = Places::new();
