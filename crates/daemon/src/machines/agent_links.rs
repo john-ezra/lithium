@@ -1,14 +1,6 @@
-//! The group's agent links, as the protocol crate's `machines` documentation describes them: each machine keeps its
-//! own, beside each member in its roster, and nothing copies them. This daemon reads a member's only by asking it,
-//! over a connection between members, as T3 Code's settings ask each environment for its own links over the client's
-//! connection to it, and sets one only by asking the member that keeps it, which carries it out as it does its own
-//! clients' request. It asks one member for each request a client makes, as the machines page makes one for each
-//! member as it opens, on its refresh, as a member comes or goes or comes to be askable, and as it sets one, and at no other time: a member's
-//! links are said as that member answered, or as not known, and why.
-//!
-//! A member is asked only once it has been given this daemon's present roster, on the same connection where it had
-//! not been, so that it holds every member this daemon lists and names in what it asks. Keys cross between members,
-//! and each daemon names them for its own clients, leaving out a machine it does not hold as a member.
+//! Each machine keeps its own agent links and nothing copies them: a member's are read or set only by asking that
+//! member, and only when a client asks. A member is asked only once it has been given this daemon's present roster on
+//! the same connection, so that it holds every member this daemon names in what it asks.
 
 use super::exchange::{Answer, KeptLink, Request, Unasked};
 use super::noise::PublicKey;
@@ -18,8 +10,7 @@ use lithium_protocol::machines::{AgentLink, AgentLinksOf, Held, MachinesAnswer, 
 use std::net::SocketAddr;
 
 impl Machines {
-    /// The agent links of `machine`, a member by its name or this machine where `None`, as
-    /// [`lithium_protocol::machines::MachinesRequest::AgentLinks`] answers them.
+    /// `machine` is a member by its name, or this machine where `None`.
     pub(super) async fn agent_links(&self, machine: Option<&str>) -> Result<MachinesAnswer, String> {
         let links = match machine {
             None => Ok(kept(&self.roster()?)),
@@ -28,9 +19,7 @@ impl Machines {
         self.row(machine, links)
     }
 
-    /// Turns the agent link from `from` to `to` on or off, each a member by name or this machine where `None`, as
-    /// [`lithium_protocol::machines::MachinesRequest::SetAgentLink`] says: here, or by asking the member `from`, once.
-    /// Answered with the row of `from` as it then stands.
+    /// `from` and `to` are each a member by name, or this machine where `None`.
     pub(super) async fn set_agent_link(
         &self,
         from: Option<&str>,
@@ -64,8 +53,6 @@ impl Machines {
         self.row(from, links)
     }
 
-    /// The row of `machine`, a member by its name or this machine where `None`, holding `links`, its agent links by
-    /// key, or why they are not known, as this daemon names them.
     fn row(&self, machine: Option<&str>, links: Result<Vec<KeptLink>, NotKnown>) -> Result<MachinesAnswer, String> {
         let held = match links {
             Ok(links) => Held::Known { links: named(&self.roster()?, &self.key()?.public(), &links) },
@@ -74,7 +61,6 @@ impl Machines {
         Ok(MachinesAnswer::AgentLinks(AgentLinksOf { machine: machine.map(str::to_owned), held }))
     }
 
-    /// The agent links of the member this daemon knows as `name`, as it answers `request`, or why they are not known.
     async fn asked(&self, name: &str, request: &Request) -> Result<Result<Vec<KeptLink>, NotKnown>, String> {
         let (key, off, addresses) = {
             let roster = self.roster()?;
@@ -84,8 +70,8 @@ impl Machines {
         Ok(self.held_by(key, off, addresses, request).await)
     }
 
-    /// Turns this machine's agent link to the member whose key is `key` on or off, and tells of it whether or not that
-    /// changed anything, so that whoever asked hears how it stands. A task delegated there before is left to go on.
+    /// Tells of it even when nothing changed, so that whoever asked hears how it stands. A task delegated there before
+    /// is left to go on.
     fn turn_agent_link(&self, key: PublicKey, on: bool) -> Result<(), String> {
         self.change(|roster| {
             roster.local_mut(&key).ok_or(NOT_A_MEMBER)?.agent_link = on;
@@ -93,9 +79,7 @@ impl Machines {
         })
     }
 
-    /// Answers a member's request for this machine's agent links, the member whose key is `caller`, first turning the
-    /// one `set` names where it is given and names a member here: the links as they then stand, or `None` for a caller
-    /// that is not a member, which is told nothing.
+    /// `None` for a caller that is not a member, which is told nothing.
     pub(super) fn answer_agent_links(
         &self,
         caller: PublicKey,
@@ -112,8 +96,6 @@ impl Machines {
         Ok(Some(Answer::AgentLinks { links: kept(&self.roster()?) }))
     }
 
-    /// The agent links of the member whose key is `key`, switched `off` here or not and dialed at `addresses`, as it
-    /// answers `request`, or why they are not known.
     async fn held_by(
         &self,
         key: PublicKey,
@@ -135,13 +117,10 @@ impl Machines {
     }
 }
 
-/// This machine's agent link to each member, by key, as a member that asks is told them.
 fn kept(roster: &Roster) -> Vec<KeptLink> {
     roster.members().map(|(entry, local)| KeptLink { to: entry.key, on: local.agent_link }).collect()
 }
 
-/// `links`, one machine's agent links by key, as this daemon names them, in the order it lists the machines: this
-/// one, whose key is `own`, first, then each member, leaving out a link to a machine it does not hold as a member.
 fn named(roster: &Roster, own: &PublicKey, links: &[KeptLink]) -> Vec<AgentLink> {
     let on = |key: &PublicKey| links.iter().find(|link| link.to == *key).map(|link| link.on);
     let here = on(own).map(|on| AgentLink { to: None, on });

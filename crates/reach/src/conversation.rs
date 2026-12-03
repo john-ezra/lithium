@@ -1,9 +1,3 @@
-//! The check: a conversation through the interface with the daemon's built-in test agent, in a thread started in a
-//! new worktree of a repository, whose terminal is opened, with a stand-in for the user's shell, and come back to, and
-//! whose changes it then shows; and, where the Agent SDK is installed, another with Claude, through its adapter and
-//! the SDK, with a stand-in for `claude`; every program in them observed, the `git` the daemon runs among them, and
-//! everything they reached judged.
-
 use crate::terminal::Terminal;
 use lithium_protocol::{
     Answer, Delivery, Hello, Home, ItemKind, ItemState, TaskStatus, Thread, ThreadId, Writer, decode,
@@ -26,31 +20,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-/// The longest any step may take: far more than any takes, so a slow machine never fails the check.
 const WAIT: Duration = Duration::from_secs(10);
 
-/// The message the conversation sends.
 const MESSAGE: &str = "Hello";
 
-/// What the bar says of a thread yet to start in the project of the thread's folder, which the daemon titles by the
-/// folder's name.
+/// The daemon titles the project by the folder's name.
 const NEW_THREAD: &str = "new thread · folder";
 
-/// One program's part in the conversation.
 struct Run {
     name: &'static str,
     observation: Observation,
-    /// What it must have been seen to do.
     expected: Vec<Expected>,
 }
 
-/// Something a program must be seen to do in the conversation, so that an observer that sees nothing cannot pass.
+/// So that an observer that sees nothing cannot pass.
 #[derive(Debug, PartialEq, Eq)]
 enum Expected {
     Connect(PathBuf),
-    /// Open the file at this path.
     Open(PathBuf),
-    /// Start the program by this name.
     Start(PathBuf),
 }
 
@@ -75,7 +62,6 @@ impl fmt::Display for Expected {
     }
 }
 
-/// What `run` was not seen to do that it must have done.
 fn missing(run: &Run) -> Vec<&Expected> {
     run.expected.iter().filter(|expected| !expected.seen_in(&run.observation.reaches)).collect()
 }
@@ -162,8 +148,6 @@ pub fn check(daemon: &Path, interface: &Path, stand_in: &Path, shell: &Path) -> 
     ExitCode::FAILURE
 }
 
-/// What the programs may reach, run where `places` says: the rules, with every program the conversations run besides
-/// the daemon and the interface, as the daemon finds each, and the daemon's `git`, which they do not fence.
 fn allowed(places: &Places, daemon_runs: &DaemonRuns, claude: Option<&Claude>) -> Result<Allowed, String> {
     let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()));
     let mut programs = places.programs.clone();
@@ -175,7 +159,6 @@ fn allowed(places: &Places, daemon_runs: &DaemonRuns, claude: Option<&Claude>) -
     Ok(Allowed::new(Places { programs, git, ..places.clone() }))
 }
 
-/// Each program that made any of `reaches`, and what it reached, each once, in the order first reached.
 fn by_program(reaches: &[Reached]) -> Vec<(Option<&Path>, Vec<&Reach>)> {
     let mut programs: Vec<(Option<&Path>, Vec<&Reach>)> = Vec::new();
     for Reached { by, reach } in reaches {
@@ -194,7 +177,6 @@ fn by_program(reaches: &[Reached]) -> Vec<(Option<&Path>, Vec<&Reach>)> {
     programs
 }
 
-/// How the report names the program `by`.
 fn program(by: Option<&Path>) -> String {
     by.map_or_else(|| "a program the observer could not name".to_owned(), |by| by.display().to_string())
 }
@@ -225,8 +207,7 @@ fn places(scratch: &Scratch, daemon: &Path, interface: &Path) -> Result<Places, 
     })
 }
 
-/// The folder the `interface` finds OpenTUI's library in, as its build names it, a relative folder taken from the
-/// interface's own, with every link in its path resolved, as the loader takes it.
+/// Relative to the interface's own folder, with every link resolved, as the loader takes it.
 fn opentui_library(interface: &Path) -> Result<PathBuf, String> {
     let folder = Path::new(env!("LITHIUM_OPENTUI_LIBRARY_DIR"));
     let interface = std::fs::canonicalize(interface).map_err(|error| format!("{}: {error}", interface.display()))?;
@@ -235,15 +216,8 @@ fn opentui_library(interface: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(&folder).map_err(|error| format!("{}: {error}", folder.display()))
 }
 
-/// Holds the conversation with the daemon's built-in test agent, recording each program's run in `runs` as it ends, or,
-/// if the conversation fails, once it has been ended, so that what each reached is judged either way. It starts a
-/// thread in a new worktree of the folder's repository, from the branch the daemon lists as the folder's, on the branch
-/// the daemon names, sends a message, and waits for the turn that answers it to end; opens the thread's terminal, types a line into its shell, and goes back to the thread, leaving the shell running as the interface quits; starts the interface again,
-/// comes back to the terminal, which shows the line the shell heard, and ends the shell. Then it changes a file of the
-/// worktree and adds two Git does not track, a file and a link, starts the daemon again, opens the thread, which the
-/// daemon reads back, shows what changed in its folder, which the daemon reads with `git` and by reading the files Git
-/// does not track, and deletes the thread from the list, which leaves the worktree as it was. Its result is the
-/// thread's id.
+/// Records each program's run as it ends or, if the conversation fails, once it has been ended, so that what each
+/// reached is judged either way. Its result is the thread's id.
 fn converse_with_the_test_agent(
     places: &Places,
     daemon_runs: &DaemonRuns,
@@ -259,13 +233,12 @@ fn converse_with_the_test_agent(
     let (starting, mut terminal) =
         start_interface(places, interface, &["--agent".as_ref(), "test".as_ref(), places.folder.as_os_str()])?;
     let starting = Running::new("lithium, starting a thread and sending a message", starting, runs);
-    // The bar names the project of the new thread, and says it is idle after it, once the interface has connected.
+    // Idle shows only once the interface has connected.
     terminal.wait_for(NEW_THREAD, WAIT)?;
     terminal.wait_for("idle", WAIT)?;
     let file = ThreadFile::new(&places.lithium.userdata(), &[]);
-    // The thread starts in a new worktree, on a branch the daemon names, as the branch is left empty, from the branch
-    // the folder is on, as the strip names it once the daemon has read it, chosen among the branches the daemon lists,
-    // which the first message waits for. Choosing gives the message box the keyboard.
+    // The folder's branch shows once the daemon has listed the branches, which the first message waits for. Choosing
+    // gives the message box the keyboard.
     terminal.wait_for("main", WAIT)?;
     terminal.type_keys(CONTROL_G).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for("worktree on branch", WAIT)?;
@@ -275,9 +248,7 @@ fn converse_with_the_test_agent(
     send(&mut terminal, MESSAGE)?;
     terminal.wait_for(reply_ends, WAIT)?;
     file.wait_until("the end of its turn", |thread| turns_ended(thread) == 1)?;
-    // The thread's terminal, whose shell prompts and hears a line, and goes on running once the interface is back on
-    // the thread, which says it does. What the terminal shows is read from the screen, as the interface redraws only
-    // what changed.
+    // Read from the screen, as the interface redraws only what changed.
     let heard = format!("{HEARD}{TYPED}");
     terminal.type_keys(CONTROL_BRACKET).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_until_shown(PROMPT.trim_end(), WAIT)?;
@@ -289,7 +260,6 @@ fn converse_with_the_test_agent(
     starting.finish(connects())?;
     let (thread, kept) = file.found()?;
 
-    // The interface again, which finds the terminal running, and shows what it showed before the interface quit.
     let (coming_back, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
     let coming_back =
         Running::new("lithium, coming back to the thread's terminal and ending its shell", coming_back, runs);
@@ -322,20 +292,16 @@ fn converse_with_the_test_agent(
     let (opening, mut terminal) = start_interface(places, interface, &["--thread".as_ref(), thread.as_ref()])?;
     let opening =
         Running::new("lithium, opening the thread again, showing what changed, and deleting it", opening, runs);
-    // Each word of the reply, in order, as the interface draws it from the thread the daemon read back.
     for word in drawn_words(lithiumd::REPLY) {
         terminal.wait_for(&word, WAIT)?;
     }
-    // The list of files, then the change of the first, the one Git tracks. Each is drawn where the view, as it says
-    // the changes are being read, left the screen empty, so it is drawn whole, where text drawn over other text is
-    // drawn only where it differs.
+    // Each is drawn where the view, as it says the changes are being read, left the screen empty, so it is drawn whole;
+    // text drawn over other text is drawn only where it differs.
     terminal.type_keys(CONTROL_O).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for(LINK, WAIT)?;
     terminal.wait_for(CHANGED.trim_end(), WAIT)?;
-    // The list, from the changes, as ctrl+t shows it from there.
     terminal.type_keys(CONTROL_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
-    // The thread's row, chosen, which shows only once the daemon has listed its threads, as it may after the thread
-    // has opened, the list being asked for after the thread is.
+    // Shows only once the daemon has listed its threads, which may come after the thread has opened.
     terminal.wait_for("› idle", WAIT)?;
     terminal.type_keys(b"d").map_err(|error| format!("cannot type into the interface: {error}"))?;
     // Drawn only once the key that confirms acts.
@@ -356,10 +322,6 @@ fn converse_with_the_test_agent(
     Ok(thread)
 }
 
-/// Holds a conversation with Claude, in a thread of its own beside `others`, through `claude`'s adapter and the SDK,
-/// with the stand-in for `claude`, in which each turn takes a path the daemon takes with Claude: a tool call the user
-/// allows, one the user denies, and a turn the user interrupts. Then the daemon is started again, and a message sent
-/// in the thread is answered by a new adapter in the session it resumes.
 fn converse_with_claude(
     places: &Places,
     daemon_runs: &DaemonRuns,
@@ -434,7 +396,6 @@ fn converse_with_claude(
     ])
 }
 
-/// The message the daemon woke `thread` with once the task it delegated ended, which must have completed.
 fn woken(thread: &Thread) -> Result<String, String> {
     let task = thread.task(1).ok_or("the thread holds no delegated task")?;
     let Some(Delivery::Wake(message)) = task.delivered else { return Err("the task's end woke no turn".into()) };
@@ -445,13 +406,9 @@ fn woken(thread: &Thread) -> Result<String, String> {
     Ok(message.text.clone())
 }
 
-/// What the stand-in for `claude` replies once the daemon's tool, which it calls through the bridge, has named the
-/// agents of the user's accounts with the daemon in the check, which are its own, and not its built-in test agent.
+/// The agents of the user's accounts with the daemon in the check, not its built-in test agent.
 const DELEGATES_TO: &str = "This thread can delegate to: claude, antigravity, codex";
 
-/// What the interface quits on and shows the list by, and the keys that allow a request, deny it, and interrupt a
-/// turn, that show, on a new thread's page, the branches, and choose to start it in a new worktree, that open a
-/// thread's terminal and go back from it, and that show what changed in a thread's folder.
 const CONTROL_C: &[u8] = b"\x03";
 const CONTROL_BRACKET: &[u8] = b"\x1d";
 const CONTROL_G: &[u8] = b"\x07";
@@ -462,18 +419,15 @@ const CONTROL_N: &[u8] = b"\x0e";
 const ESCAPE: &[u8] = b"\x1b";
 const ALT_G: &[u8] = b"\x1bg";
 
-/// Types `message` into the interface's message box, and sends it.
 fn send(terminal: &mut Terminal, message: &str) -> Result<(), String> {
     terminal.type_keys(format!("{message}\r").as_bytes()).map_err(|error| format!("cannot type: {error}"))
 }
 
-/// How many turns of `thread` have ended: each a message opened, but the one that runs.
 fn turns_ended(thread: &Thread) -> usize {
     let opened = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage).count();
     opened.saturating_sub(usize::from(thread.running_turn.is_some()))
 }
 
-/// Whether a request for permission in `thread` asks, unanswered.
 fn asks(thread: &Thread) -> bool {
     thread
         .items
@@ -481,55 +435,36 @@ fn asks(thread: &Thread) -> bool {
         .any(|item| item.state == ItemState::Open && item.request.as_ref().is_some_and(|asked| asked.answer.is_none()))
 }
 
-/// How many requests for permission in `thread` the user has answered.
 fn answered(thread: &Thread) -> usize {
     thread.items.iter().filter(|item| item.request.as_ref().is_some_and(|asked| asked.answer.is_some())).count()
 }
 
-/// What the conversation types into the shell of its thread's terminal.
 const TYPED: &str = "hello";
 
-/// The branch the daemon names the worktree of the conversation's thread.
 const BRANCH: &str = "lithium-1";
 
-/// The one file of the repository the conversation's thread works in.
 const README: &str = "README.md";
 
-/// What the thread's worktree's README holds once changed.
 const CHANGED: &str = "Changed in the worktree\n";
 
-/// The files the conversation adds to the thread's worktree, which Git does not track: a file, and a link to it.
 const NOTES: &str = "notes.txt";
 const LINK: &str = "notes-link";
 
-/// How the daemon runs in both conversations: with a `PATH` on which every program it starts is found first where the
-/// check put it, `git` among them; with settings for `git` of the check's own in place of the user's and the
-/// system's, so that what `git` reaches, and so the check, is the same whatever the user's settings are; and with the
-/// check's stand-in for the user's shell as its `SHELL`, so that a thread's terminal runs none of the user's; with
-/// the test agent chosen to write what the user's provider would, a thread's title and a worktree's branch's name,
-/// which it cannot; and with `false` in place of `codex` and `agy`, which the daemon starts to ask for the user's
-/// usage limits once a client follows its list, and of `node` where the Agent SDK is not installed, so that no
-/// provider's program runs but the stand-in for `claude`.
+/// `git` is given the check's own settings in place of the user's and the system's, so that what it reaches, and so the
+/// check, is the same whatever the user's settings are. `false` stands in for `codex` and `agy`, which the daemon
+/// starts to ask for usage limits once a client follows its list, and for `node` where the Agent SDK is not installed,
+/// so that no provider's program runs but the stand-in for `claude`.
 struct DaemonRuns {
-    /// The directory first on the daemon's `PATH`, where the check puts the programs the daemon starts.
     bin: PathBuf,
     path: OsString,
-    /// `git`, by the name the daemon starts it by, the first on its `PATH`.
     git: PathBuf,
-    /// Where `git` keeps the programs it starts itself.
     git_programs: PathBuf,
-    /// What the daemon starts as `codex` and as `agy`, and as `node` where the Agent SDK is not installed, which ends
-    /// at once, saying nothing.
     silent: PathBuf,
-    /// The directory of the settings `git` is given in place of the user's, and of the files they name.
     settings: PathBuf,
-    /// The stand-in for the user's shell, as the daemon's `SHELL` names it.
     shell: PathBuf,
 }
 
 impl DaemonRuns {
-    /// How the daemon runs, with the first `git` on `PATH` put first on its own, `shell` as its `SHELL`, and the
-    /// thread's folder at `places` made a repository.
     fn new(scratch: &Scratch, places: &Places, shell: &Path) -> Result<Self, String> {
         let here = std::env::current_dir().map_err(|error| format!("cannot learn the working directory: {error}"))?;
         let found = std::env::var_os("PATH").and_then(|path| first_on(&path, "git", &here));
@@ -574,14 +509,12 @@ impl DaemonRuns {
         Ok(runs)
     }
 
-    /// Puts `program` first on the daemon's `PATH` as `name`, and returns its path there.
     fn put(&self, program: &Path, name: &str) -> Result<PathBuf, String> {
         std::os::unix::fs::symlink(program, self.bin.join(name))
             .map(|()| self.bin.join(name))
             .map_err(|error| format!("cannot put {name} on the daemon's PATH: {error}"))
     }
 
-    /// The environment that gives `git` the check's own settings in place of the user's and the system's.
     fn git_settings(&self) -> [(&'static str, OsString); 3] {
         [
             ("GIT_CONFIG_GLOBAL", self.settings.join("config").into_os_string()),
@@ -590,8 +523,7 @@ impl DaemonRuns {
         ]
     }
 
-    /// What `git` prints, run unobserved in `folder` with `args`, with the check's settings and nothing else of the
-    /// check's environment but its `PATH`; it must succeed.
+    /// Run unobserved, with nothing of the check's environment but its `PATH`.
     fn git_says(&self, folder: &Path, args: &[&str]) -> Result<String, String> {
         let mut git = Command::new(&self.git);
         git.env_clear().envs(std::env::var_os("PATH").map(|path| ("PATH", path))).envs(self.git_settings());
@@ -605,7 +537,6 @@ impl DaemonRuns {
     }
 }
 
-/// Makes `folder` a repository on `main` with one commit, holding [`README`], as a project is.
 fn repository(runs: &DaemonRuns, folder: &Path) -> Result<(), String> {
     runs.git_says(folder, &["init", "--quiet", "--initial-branch=main"])?;
     std::fs::write(folder.join(README), "A project.\n").map_err(|error| format!("cannot write {README}: {error}"))?;
@@ -613,20 +544,15 @@ fn repository(runs: &DaemonRuns, folder: &Path) -> Result<(), String> {
     runs.git_says(folder, &["commit", "--quiet", "--message", "Begin"]).map(drop)
 }
 
-/// The conversation with Claude, where the Agent SDK is installed at the version its lockfile pins.
 struct Claude {
-    /// Node, by the name the daemon starts it by, the first `node` on its `PATH`.
     node: PathBuf,
-    /// The stand-in for `claude`, by the name the daemon finds it by, the first on its `PATH`.
     claude: PathBuf,
-    /// The SDK's entry, which Node must be seen to open.
+    /// Node must be seen to open it.
     sdk: PathBuf,
 }
 
-/// The Agent SDK's package, in the adapter's directory.
 const SDK: &str = "node_modules/@anthropic-ai/claude-agent-sdk";
 
-/// The directory of the daemon's adapter, without any `..` or link in its path where it can be followed.
 fn adapter_directory() -> PathBuf {
     let adapter = lithiumd::claude_adapter().expect("the check can learn where its own program is");
     let directory = adapter.parent().expect("the adapter is a file in a directory");
@@ -634,10 +560,9 @@ fn adapter_directory() -> PathBuf {
 }
 
 impl Claude {
-    /// The conversation with Claude, with `stand_in` for `claude` and the first `node` on `PATH`, put first on the
-    /// `PATH` the daemon `runs` with, or `None` where the SDK is not installed, with `false` put there as `node`
-    /// instead, since the daemon starts the adapter to ask for the user's usage limits in any conversation. Installed
-    /// at another version than its lockfile pins, it is not the SDK to observe.
+    /// `None` where the SDK is not installed, with `false` put on the `PATH` as `node` instead, since the daemon starts
+    /// the adapter to ask for usage limits in any conversation. Installed at another version than its lockfile pins, it
+    /// is not the SDK to observe.
     fn installed(runs: &DaemonRuns, stand_in: &Path) -> Result<Option<Self>, String> {
         let directory = adapter_directory();
         if pinned_sdk(&directory)?.is_none() {
@@ -654,9 +579,7 @@ impl Claude {
     }
 }
 
-/// The version of the Agent SDK installed in the adapter's `directory`, or `None` if none is. Installed at another
-/// version than its lockfile pins, it is not the SDK to observe; and without the lockfile, which installing it needs,
-/// whatever is installed, the check fails.
+/// Without the lockfile, which installing the SDK needs, the check fails whatever is installed.
 fn pinned_sdk(directory: &Path) -> Result<Option<String>, String> {
     let lock = directory.join("package-lock.json");
     let locked = std::fs::read_to_string(&lock).map_err(|error| format!("cannot read {}: {error}", lock.display()))?;
@@ -678,13 +601,12 @@ fn pinned_sdk(directory: &Path) -> Result<Option<String>, String> {
     Ok(installed)
 }
 
-/// The string at `at` in the JSON `text`, if it is one.
 fn version(text: &str, at: &[&str]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     at.iter().try_fold(&value, |value, key| value.get(key))?.as_str().map(str::to_owned)
 }
 
-/// The first executable file called `name` in a folder on `path`, a folder named relatively taken from `here`.
+/// A relative folder on `path` is taken from `here`.
 fn first_on(path: &OsStr, name: &str, here: &Path) -> Option<PathBuf> {
     std::env::split_paths(path).map(|folder| here.join(folder).join(name)).find(|program| is_executable(program))
 }
@@ -694,22 +616,18 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
 }
 
-/// The words of the Markdown `text` as they are drawn: without the marks that make them bold, and without the
-/// marks that begin each point of a list, which are drawn otherwise.
+/// Without the marks that make words bold or begin a point of a list, which are drawn otherwise.
 fn drawn_words(text: &str) -> Vec<String> {
     text.split_whitespace().map(|word| word.replace('*', "")).filter(|word| word != "-").collect()
 }
 
-/// A turn a thread must hold: the message that opened it, and the items that answered it, in any order, since a tool's
-/// call and the request to use it may come either way round.
+/// Items in any order, since a tool's call and the request to use it may come either way round.
 #[derive(Debug)]
 struct Turn<'a> {
     message: &'a str,
     items: Vec<Expect>,
 }
 
-/// An item a turn must hold: its kind, its text where the check knows it, how it ended, and, for a request for
-/// permission, the user's answer.
 #[derive(Debug)]
 struct Expect {
     kind: ItemKind,
@@ -726,17 +644,14 @@ impl Expect {
     }
 }
 
-/// The agent's reply, `text`, whole.
 fn said(text: &'static str) -> Expect {
     Expect { kind: ItemKind::AssistantText, text: Some(text), state: ItemState::Complete, answer: None }
 }
 
-/// A tool's call, ended as `state` says.
 fn called(state: ItemState) -> Expect {
     Expect { kind: ItemKind::ToolCall, text: None, state, answer: None }
 }
 
-/// A request for permission, answered with `answer`.
 fn asked(answer: Answer) -> Expect {
     Expect { kind: ItemKind::PermissionRequest, text: None, state: ItemState::Complete, answer: Some(answer) }
 }
@@ -745,21 +660,18 @@ fn interrupted() -> Expect {
     Expect { kind: ItemKind::Interruption, text: None, state: ItemState::Complete, answer: None }
 }
 
-/// The file of the one thread the daemon keeps in `state` besides those whose ids are `others`, which it writes as
-/// the thread changes, from the thread's first message on.
 struct ThreadFile {
     state: PathBuf,
     others: Vec<String>,
-    /// The thread once found, which stays the one as the threads it delegates to are made.
+    /// Stays the one as the threads it delegates to are made.
     found: OnceCell<(String, PathBuf)>,
 }
 
-/// How long Esc is given to interrupt a turn before it is pressed again, should the interface not yet have known the
-/// turn ran. It acts as soon as it is pressed, so pressing it again cannot hold it up.
+/// Esc is pressed again after this, should the interface not yet have known the turn ran. It acts as soon as it is
+/// pressed, so pressing it again cannot hold it up.
 const PRESS_AGAIN: Duration = Duration::from_millis(600);
 
-/// The last of the keys the interface draws for a request that asks, which it draws only once they act: a key pressed
-/// sooner only starts its wait for them over.
+/// Drawn only once the keys act: a key pressed sooner only starts its wait for them over.
 const ANSWER_KEYS: &str = "ctrl+n deny";
 
 impl ThreadFile {
@@ -768,7 +680,6 @@ impl ThreadFile {
         Self { state: state.to_owned(), others, found: OnceCell::new() }
     }
 
-    /// The thread's id and its file, once the daemon keeps it.
     fn found(&self) -> Result<(String, PathBuf), String> {
         if let Some(found) = self.found.get() {
             return Ok(found.clone());
@@ -777,7 +688,6 @@ impl ThreadFile {
         Ok(self.found.get_or_init(|| found).clone())
     }
 
-    /// The thread, as the file holds it, read as the daemon reads it back.
     fn read(&self) -> Result<Thread, String> {
         let (id, file) = self.found()?;
         let id = id.parse().map(ThreadId).map_err(|_| format!("{} is named for no thread id", file.display()))?;
@@ -785,19 +695,16 @@ impl ThreadFile {
         lithiumd::read_thread(id, &contents).map_err(|error| format!("{}: {error}", file.display()))
     }
 
-    /// Whether the thread holds just `turns`, each ended.
     fn holds(&self, turns: &[Turn]) -> Result<(), String> {
         holds(&self.read()?, turns).map_err(|error| format!("the thread: {error}"))
     }
 
-    /// Waits until the thread, as the file holds it, is as `holds` asks: `what`.
     fn wait_until(&self, what: &str, holds: impl Fn(&Thread) -> bool) -> Result<(), String> {
         self.until(what, || Ok(()), holds)
     }
 
-    /// Answers the request that asks with `key`, pressed in the interface's `terminal` each time it draws the keys
-    /// that answer it, until the thread, as the file holds it, is as `answered` asks. A drawing of them that was not
-    /// the request's last, and a press that came too soon for it, only bring another.
+    /// A drawing of the keys that was not the request's last, and a press that came too soon for it, only bring
+    /// another.
     fn answer(&self, terminal: &mut Terminal, key: &[u8], answered: impl Fn(&Thread) -> bool) -> Result<(), String> {
         let press = || {
             if !terminal.take(ANSWER_KEYS) {
@@ -808,8 +715,6 @@ impl ThreadFile {
         self.until("the request answered", press, answered)
     }
 
-    /// Presses `keys` in the interface's `terminal`, again each [`PRESS_AGAIN`], until the thread, as the file holds
-    /// it, is as `holds` asks: `what`.
     fn press_until(
         &self,
         terminal: &mut Terminal,
@@ -828,7 +733,6 @@ impl ThreadFile {
         self.until(what, press, holds)
     }
 
-    /// Waits until the thread, as the file holds it, is as `holds` asks: `what`, calling `press` each time it looks.
     fn until(
         &self,
         what: &str,
@@ -850,13 +754,11 @@ impl ThreadFile {
     }
 }
 
-/// Each item of `thread`, as the check reads it.
 fn held(thread: &Thread) -> Vec<(ItemKind, &str, ItemState, Option<Answer>)> {
     let answer = |item: &lithium_protocol::Item| item.request.as_ref().and_then(|request| request.answer.clone());
     thread.items.iter().map(|item| (item.kind, item.text.as_str(), item.state, answer(item))).collect()
 }
 
-/// Whether `thread` holds just `turns`, each ended.
 fn holds(thread: &Thread, turns: &[Turn]) -> Result<(), String> {
     let not = || format!("it holds {:?}, running {:?}, not the turns {turns:?}", held(thread), thread.running_turn);
     if thread.running_turn.is_some() || !thread.waiting.is_empty() {
@@ -888,8 +790,7 @@ fn holds(thread: &Thread, turns: &[Turn]) -> Result<(), String> {
     Ok(())
 }
 
-/// A program of the conversation while it runs, which is ended, and its run recorded with nothing expected of it,
-/// if the conversation fails before it is finished.
+/// Ended, and its run recorded with nothing expected of it, if the conversation fails before it is finished.
 struct Running<'r> {
     name: &'static str,
     program: Option<Observed>,
@@ -906,7 +807,7 @@ impl<'r> Running<'r> {
         program.signal(signal).map_err(|error| format!("{}: cannot signal it: {error}", self.name))
     }
 
-    /// Waits for the daemon's hello on `socket`, which it sends first on every connection, once it is listening.
+    /// The daemon sends its hello first on every connection, once it is listening.
     fn until_it_answers(&self, socket: &Path) -> Result<(), String> {
         let deadline = Instant::now() + WAIT;
         while !answers(socket, deadline) {
@@ -918,8 +819,6 @@ impl<'r> Running<'r> {
         Ok(())
     }
 
-    /// Waits for the program to end, and records its run, which must have done `expected`. A program that ended
-    /// otherwise than well fails the conversation.
     fn finish(mut self, expected: Vec<Expected>) -> Result<(), String> {
         let program = self.program.take().expect("a program is finished once");
         let observation =
@@ -943,9 +842,7 @@ impl Drop for Running<'_> {
     }
 }
 
-/// `program` set to run in an environment of only what the conversation needs, with the user's own home directory,
-/// so that whatever a program would read there is reached for where it really is, and with `path` as its `PATH`, or
-/// else the check's own.
+/// With the user's own home directory, so that whatever a program would read there is reached for where it really is.
 fn command(places: &Places, program: &Path, path: Option<&OsStr>) -> Command {
     let mut command = Command::new(program);
     command
@@ -960,7 +857,6 @@ fn command(places: &Places, program: &Path, path: Option<&OsStr>) -> Command {
     command
 }
 
-/// The daemon at `program`, observed, as it `runs`.
 fn start_daemon(places: &Places, program: &Path, runs: &DaemonRuns, log: &Path) -> Result<Observed, String> {
     let log = File::options().create(true).append(true).open(log).map_err(|error| format!("cannot log: {error}"))?;
     let mut daemon = command(places, program, Some(&runs.path));
@@ -969,8 +865,7 @@ fn start_daemon(places: &Places, program: &Path, runs: &DaemonRuns, log: &Path) 
     Observed::start(daemon).map_err(|error| format!("cannot start the daemon: {error}"))
 }
 
-/// Whether a daemon listening at `socket` sends this build's hello before `deadline`. Closing then, before sending
-/// one back, ends the connection without the daemon doing anything more.
+/// Closing before sending a hello back ends the connection without the daemon doing anything more.
 fn answers(socket: &Path, deadline: Instant) -> bool {
     let left = deadline.saturating_duration_since(Instant::now());
     let Ok(stream) = UnixStream::connect(socket) else { return false };
@@ -983,7 +878,6 @@ fn answers(socket: &Path, deadline: Instant) -> bool {
         && decode::<Hello>(&hello).is_ok_and(|hello| hello.is_compatible())
 }
 
-/// The interface at `program`, observed, in a terminal of its own.
 fn start_interface(places: &Places, program: &Path, args: &[&OsStr]) -> Result<(Observed, Terminal), String> {
     let mut terminal = Terminal::open(100, 30).map_err(|error| format!("cannot open a terminal: {error}"))?;
     let mut interface = command(places, program, None);
@@ -993,8 +887,6 @@ fn start_interface(places: &Places, program: &Path, args: &[&OsStr]) -> Result<(
     Ok((interface, terminal))
 }
 
-/// The id of the one thread the daemon keeps in `state` besides those whose ids are `others`, and the file it keeps
-/// it in.
 fn stored_thread(state: &Path, others: &[String]) -> Result<(String, PathBuf), String> {
     let threads = state.join("threads");
     let listed = std::fs::read_dir(&threads).map_err(|error| format!("cannot list the threads: {error}"))?;
@@ -1011,10 +903,9 @@ fn stored_thread(state: &Path, others: &[String]) -> Result<(String, PathBuf), S
     }
 }
 
-/// The daemon's socket, in the scratch directory.
 const SOCKET: &str = "run/lithiumd.sock";
 
-/// A directory private to this run, removed with everything in it when dropped, where the daemon's [`SOCKET`] fits.
+/// Where the daemon's [`SOCKET`] fits.
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -1060,7 +951,6 @@ mod tests {
         assert!(missing(&run(vec![connected, opened])).is_empty());
     }
 
-    /// An adapter's directory of the test's own, removed with everything in it when dropped.
     struct AdapterDirectory(PathBuf);
 
     impl AdapterDirectory {

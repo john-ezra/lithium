@@ -4,26 +4,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// What the test agent answers to every message.
 pub const REPLY: &str = "Hello from the **built-in test agent**. I answer every message with this same reply, \
 streamed in pieces, so Lithium runs and can be tested without a provider.\n\n\
 - The daemon sends each piece as a change to this item.\n\
 - The interface appends each piece as it arrives.\n";
 
-/// The built-in agent: it answers every message with [`REPLY`], one word at a time, and stops where it is when
-/// interrupted. Registered with [`Self::lister`], it offers two models, the first with a choice of effort that changes nothing, and takes the user's choice of what it runs on,
-/// all of which give the same reply, so that choosing can be tried without a provider.
+/// Its models and its choice of effort change nothing; they let choosing be tried without a provider.
 pub struct TestAgent {
     piece_delay: Duration,
 }
 
 impl TestAgent {
-    /// An agent that waits `piece_delay` before each piece of its reply, so the stream can be watched.
     pub fn new(piece_delay: Duration) -> Self {
         Self { piece_delay }
     }
 
-    /// How the test agent lists its models, for it to take the user's choice of what it runs on.
     pub fn lister() -> Lister {
         let model =
             |id: &str| Model { id: id.to_owned(), name: id.to_owned(), description: "The same reply.".to_owned() };
@@ -55,7 +50,6 @@ impl Default for TestAgent {
 }
 
 impl Agent for TestAgent {
-    /// A message sent into the turn ends the reply where it is and starts the reply to it, in the same turn.
     fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
             turn.handing_over()?;
@@ -85,7 +79,7 @@ impl Agent for TestAgent {
         })
     }
 
-    /// It keeps nothing of the conversation, so any turn is one it can go back to before.
+    /// It keeps nothing of the conversation, so any turn is one it can go back to.
     fn rewinds(&self) -> bool {
         true
     }

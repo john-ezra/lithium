@@ -6,37 +6,25 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-/// How long appended text waits to be joined by the appends after it before it is written. A reply streams as
-/// many small appends, and a line for each would keep many times more framing than text; a crash loses at most
-/// this much of a reply that it cut off anyway.
+/// A reply streams as many small appends, and a line for each would keep many times more framing than text. A crash
+/// loses at most this much of a reply it cut off anyway.
 pub(crate) const COMBINE_FOR: Duration = Duration::from_secs(1);
 
-/// A thread's file, to which the thread's changes are appended.
-///
-/// Each change is written as it is recorded, bar held-back appends, so a crash of the daemon loses nothing else:
-/// the kernel has it. The file is synced to disk only when the store closes, and only if this daemon has written to
-/// it since it was last synced. A sync costs the filesystem a fixed amount whatever it syncs, measured at 64 KiB
-/// counted and about 140 KB on the device on btrfs, so syncing each turn would write many times what a short turn
-/// keeps; between closes, the filesystem's own writeback brings the file to disk within its interval, 30 seconds by
-/// default on Linux.
-///
-/// The file is opened by its path for each write and closed once the write is done, so however many threads the
-/// daemon holds, it holds none of their files open between writes.
+/// Synced to disk only as the store closes: a sync costs a fixed amount whatever it syncs, measured at 64 KiB counted
+/// and about 140 KB on the device on btrfs, so syncing each turn would write many times what a short turn keeps.
+/// Between closes the kernel's writeback brings the file to disk, within 30 seconds by default on Linux. The file is
+/// opened for each write and closed after it, so the daemon holds no thread's file open between writes.
 pub(crate) struct Journal(Arc<Mutex<Open>>);
 
-/// What a journal writes its lines to: the thread's file at a path, which only grows but for being cut back to its
-/// whole lines. Tests stand a failing file in for it.
+/// Only grows, but for being cut back to its whole lines. Tests stand a failing file in for it.
 pub(super) trait Target: Send + Sync {
     fn cut(&self, path: &Path, length: u64) -> io::Result<()>;
     fn append(&self, path: &Path, bytes: &[u8]) -> Result<(), Unwritten>;
     fn sync(&self, path: &Path) -> io::Result<()>;
 }
 
-/// The thread's file itself, opened for each of these and closed after it.
 pub(super) struct OnDisk;
 
-/// A thread's file as the store read or made it: where it is, what writes to it, its length, and how much of that is
-/// whole lines, any part of a line after them having been cut short by a crash.
 pub(super) struct ThreadFile {
     pub path: PathBuf,
     pub target: Arc<dyn Target>,
@@ -44,16 +32,13 @@ pub(super) struct ThreadFile {
     pub whole: u64,
 }
 
-/// Why a change that holds only once the file has it was not recorded.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Unrecorded {
-    /// The store has closed, as it does when the daemon stops, or the thread has been deleted.
     Closed,
-    /// Writing the file failed, as this says, in words for the user.
+    /// In words for the user.
     Failed(String),
 }
 
-/// An append that failed after its first `landed` bytes reached the file.
 pub(super) struct Unwritten {
     pub landed: usize,
     pub error: io::Error,
@@ -89,29 +74,22 @@ impl Target for OnDisk {
     }
 }
 
-/// The store's hold on a journal, which lasts until the store closes, so that closing writes the file of every thread
-/// the store has opened, and syncs each this daemon has changed, whether or not anything still holds the thread. A
-/// daemon that stops lets its threads go as it stops taking clients, before its store closes.
+/// Lasts until the store closes, so that closing writes and syncs every thread's file, whether or not anything still
+/// holds the thread.
 pub(super) struct Shared(Arc<Mutex<Open>>);
 
 struct Open {
     path: PathBuf,
     target: Arc<dyn Target>,
-    /// The file's length as the journal left it.
     length: u64,
-    /// The file's length up to the end of the last line known to have been written whole. Beyond it lies part of a
-    /// line, torn by a crash or left by a failed write, if the file is longer.
+    /// Beyond it lies part of a line, torn by a crash or left by a failed write.
     whole: u64,
-    /// Whether the journal has changed the file since it was last synced to disk.
     unsynced: bool,
-    /// The lines recorded and not yet known to be in the file, in order. However long writing fails, they are no
-    /// more than the part of the thread the daemon holds anyway.
+    /// However long writing fails, these are no more than the part of the thread the daemon holds anyway.
     pending: Vec<u8>,
-    /// Set when the store closes: nothing more is recorded or written.
     closed: bool,
-    /// Text appended to one item and not yet a line.
     run: Option<Run>,
-    /// How many runs have begun, so a run's timer can tell whether its run is still the one held back.
+    /// Lets a run's timer tell whether its run is still the one held back.
     runs: u64,
 }
 
@@ -121,7 +99,6 @@ struct Run {
 }
 
 impl Journal {
-    /// A journal for `file`.
     pub(super) fn new(file: ThreadFile) -> (Self, Shared) {
         let ThreadFile { path, target, length, whole } = file;
         let open = Open {
@@ -140,11 +117,8 @@ impl Journal {
         (Self(open), shared)
     }
 
-    /// Records `event` in the file. Consecutive appends to one item are held back and written as one change: when
-    /// any other change is recorded, once [`COMBINE_FOR`] has passed since the first of them, or when the store
-    /// closes. A write that fails loses nothing: what it held is written, whole and in order, by the next write
-    /// that succeeds, tried with the next change, a run's end, and at close. Returns false,
-    /// recording nothing, once the store has closed. Must be called inside a Tokio runtime.
+    /// A write that fails loses nothing: the next write that succeeds writes what it held, whole and in order. Must be
+    /// called inside a Tokio runtime.
     pub(crate) fn record(&self, event: &ThreadEvent) -> bool {
         let mut open = lock(&self.0);
         if open.closed {
@@ -174,8 +148,7 @@ impl Journal {
         true
     }
 
-    /// Records `kept`, what the thread's agent asked to keep, in the file, in its place among the changes. Returns
-    /// false, recording nothing, once the store has closed. Must be called inside a Tokio runtime.
+    /// Must be called inside a Tokio runtime.
     pub(crate) fn keep(&self, kept: &str) -> bool {
         let mut open = lock(&self.0);
         if open.closed {
@@ -187,8 +160,7 @@ impl Journal {
         true
     }
 
-    /// Records `activity` in its place among the changes. Once the store has closed it records nothing. Must be
-    /// called inside a Tokio runtime.
+    /// Records nothing once the store has closed. Must be called inside a Tokio runtime.
     pub(crate) fn activity(&self, activity: Activity) {
         let mut open = lock(&self.0);
         if open.closed {
@@ -199,9 +171,7 @@ impl Journal {
         let _ = open.catch_up();
     }
 
-    /// Records that the daemon is handing the waiting message `message` to the thread's agent, in its place among the
-    /// changes, once the file has it, or else says why not, as [`Self::record_whole`] does. Must be called inside a
-    /// Tokio runtime.
+    /// Must be called inside a Tokio runtime.
     pub(crate) fn hand_over(&self, message: ItemId) -> Result<(), String> {
         self.write_whole(&Change::HandedOver(HandedOver { message })).map_err(|unrecorded| match unrecorded {
             Unrecorded::Closed => "the daemon is stopping".to_owned(),
@@ -209,10 +179,8 @@ impl Journal {
         })
     }
 
-    /// Records `event`, a change that holds only once the file has it, as a message the thread takes does, in its
-    /// place among the changes, once the file has it whole; or else records nothing of it, now or later, and says why
-    /// not: the store has closed, or writing the file failed. What was recorded before it is written as
-    /// [`Self::record`] says, whatever comes of it. Must be called inside a Tokio runtime.
+    /// Unless the file has `event` whole, nothing of it is recorded, now or later. Must be called inside a Tokio
+    /// runtime.
     pub(crate) fn record_whole(&self, event: &ThreadEvent) -> Result<(), Unrecorded> {
         self.write_whole(&Change::Thread(event.clone()))
     }
@@ -226,20 +194,17 @@ impl Journal {
         let line = encode(change);
         open.pending.extend(&line);
         let Err(why) = open.catch_up() else { return Ok(()) };
-        // Still whole in what is pending, as only lines that landed whole leave it, and last.
+        // Still whole in what is pending, and last, since only lines that landed whole leave it.
         let unwritten = open.pending.len() - line.len();
         open.pending.truncate(unwritten);
         Err(Unrecorded::Failed(why))
     }
 
-    /// Whether the store has closed, after which nothing is recorded.
     pub(crate) fn closed(&self) -> bool {
         lock(&self.0).closed
     }
 
-    /// Removes the journal's file, once a write it has under way has ended, and ends the journal: it records nothing
-    /// more, drops what it held back, and never opens the file again. A file already gone is removed. Must be called
-    /// only while the store is open.
+    /// Waits for a write under way to end. Must be called only while the store is open.
     pub(super) fn remove(&self) -> io::Result<()> {
         let mut open = lock(&self.0);
         match std::fs::remove_file(&open.path) {
@@ -255,19 +220,15 @@ impl Journal {
 }
 
 impl Shared {
-    /// Whether this is the store's hold on `journal`.
     pub(super) fn is(&self, journal: &Journal) -> bool {
         Arc::ptr_eq(&self.0, &journal.0)
     }
 
-    /// Ends the journal's recording before it has written anything, for a store that closed before it was made.
     pub(super) fn end(&self) {
         lock(&self.0).closed = true;
     }
 
-    /// Ends the journal's recording, once a write it has under way has ended, writes what it holds back, and syncs
-    /// its file to disk if the journal has changed it since it was last synced. Returns whether the disk has every
-    /// change the journal recorded.
+    /// Returns whether the disk has every change the journal recorded.
     pub(super) fn save(&self) -> bool {
         let mut open = lock(&self.0);
         open.closed = true;
@@ -287,17 +248,14 @@ impl Shared {
 }
 
 impl Open {
-    /// Ends the held-back run, if there is one, making it a line to write.
     fn end_run(&mut self) {
         if let Some(Run { item, text }) = self.run.take() {
             self.pending.extend(encode(&Change::Thread(ThreadEvent::TextAppended { item, text })));
         }
     }
 
-    /// Writes every pending line after the file's whole lines, first cutting away the part of a line a crash or a
-    /// failed write left after them, so the file never has a gap, nor a broken line anywhere but its end. Every
-    /// line that lands whole counts as written, even when the write then fails, so no cut removes it. The error says
-    /// why something is left pending.
+    /// Cutting away a torn tail first means the file never has a gap, nor a broken line anywhere but its end. Every
+    /// line that lands whole counts as written, even when the write then fails, so that no cut removes it.
     fn write_pending(&mut self) -> io::Result<()> {
         if self.pending.is_empty() {
             return Ok(());
@@ -318,8 +276,7 @@ impl Open {
         failure.map_or(Ok(()), Err)
     }
 
-    /// Writes what is pending, as [`Self::write_pending`] does, saying on stderr why it could not, in which case the
-    /// next write tries again. The error says why, in words for the user.
+    /// The error is in words for the user.
     fn catch_up(&mut self) -> Result<(), String> {
         self.write_pending().map_err(|error| {
             eprintln!("lithiumd: cannot write to {}: {error}", self.path.display());
@@ -328,7 +285,6 @@ impl Open {
     }
 }
 
-/// Does `then` to the journal once `delay` has passed, if the journal is still there.
 fn later(journal: Weak<Mutex<Open>>, delay: Duration, then: impl FnOnce(&mut Open) + Send + 'static) {
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
@@ -356,23 +312,18 @@ pub(super) mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    /// How one write to a [`Failing`] file goes wrong.
     #[derive(Clone, Copy)]
     pub(crate) enum Fault {
         Succeeds,
         Refused,
-        /// The first so many bytes land, and the rest do not.
         CutShort(usize),
     }
 
-    /// A thread's file whose next writes go wrong as its faults say, in order, and then succeed, and which notes
-    /// when it is synced to disk.
     struct Failing {
         faults: Faults,
         synced: Arc<AtomicBool>,
     }
 
-    /// How a [`Failing`] file's next writes go wrong, in order, to which more may be added as it is written.
     pub(crate) type Faults = Arc<Mutex<VecDeque<Fault>>>;
 
     impl Target for Failing {
@@ -401,8 +352,6 @@ pub(super) mod tests {
         }
     }
 
-    /// The journal the store keeps for a new thread `id`, its only one, over a file whose writes go wrong as `faults`
-    /// say, and whether the file has been synced to disk.
     fn failing_journal(
         directory: &TestDirectory,
         store: &Store,
@@ -413,7 +362,6 @@ pub(super) mod tests {
         (stored.journal, synced)
     }
 
-    /// A new thread `id` as the store keeps it, over a file whose writes go wrong as `faults` say.
     pub(crate) fn failing_thread(directory: &TestDirectory, store: &Store, id: u64, faults: Faults) -> StoredThread {
         failing_file(directory, store, id, faults).0
     }
@@ -445,7 +393,6 @@ pub(super) mod tests {
         )
     }
 
-    /// The changes of one exchange whose items start at `first`, the reply streamed in `pieces`.
     fn exchange(first: u64, prompt: &str, pieces: &[&str]) -> Vec<ThreadEvent> {
         let (message, reply) = (ItemId(first), ItemId(first + 1));
         let mut events = vec![
@@ -492,8 +439,6 @@ pub(super) mod tests {
         assert_eq!(stored.next_item, 4, "an item id would be handed out again");
     }
 
-    /// A write that lands some bytes of a line and then fails leaves a broken line, which must never end up
-    /// inside the file, where loading refuses it.
     #[tokio::test]
     async fn a_write_cut_short_is_cut_away_and_written_again_whole() {
         let directory = TestDirectory::new();
@@ -512,9 +457,6 @@ pub(super) mod tests {
         assert_eq!(stored.next_item, 4);
     }
 
-    /// A hand-over the file could not take is one the daemon never made, as the agent is never sent the message, so
-    /// nothing of it may reach the file later: not by the next change, nor as the store closes. Part of it that landed
-    /// is cut away before the next write, and, if none follows, is a torn last line, which loading passes over.
     #[tokio::test]
     async fn a_hand_over_the_file_could_not_take_never_reaches_it() {
         for fault in [Fault::Refused, Fault::CutShort(10)] {
@@ -558,9 +500,6 @@ pub(super) mod tests {
         }
     }
 
-    /// A thread's file is synced to disk only as the store closes, so closing must write and sync the file of every
-    /// thread the store has opened, whether or not anything still holds the thread: one in the middle of a reply, one
-    /// let go with its reply held back, and one let go while a write that failed waits for the next.
     #[tokio::test]
     async fn closing_the_store_writes_and_syncs_every_threads_file_whether_or_not_its_thread_is_still_held() {
         let directory = TestDirectory::new();
@@ -626,7 +565,7 @@ pub(super) mod tests {
         let store = Store::open(&directory.0).unwrap();
         let journal = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap().journal;
 
-        // A piece every 300 milliseconds for three seconds, so no piece falls due with a run's end.
+        // A piece every 300 milliseconds for three seconds, so that no piece falls due with a run's end.
         for n in 0..10 {
             journal.record(&appended(0, &n.to_string()));
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -665,8 +604,6 @@ pub(super) mod tests {
         assert_eq!(directory.changes(1), [appended_line(0, "held back")]);
     }
 
-    /// Text held back to be written as one change would be written by a timer after the thread was deleted, putting a
-    /// file back at its path; it is not.
     #[tokio::test(start_paused = true)]
     async fn what_a_deleted_thread_held_back_is_never_written() {
         let directory = TestDirectory::new();

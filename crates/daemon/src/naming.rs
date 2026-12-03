@@ -1,8 +1,3 @@
-//! The names the user's provider writes, as T3 Code has its text generation write them, each in the words T3 Code
-//! asks in: a thread's title, from the thread's first message as the user sends it, in place of the first line the
-//! thread is titled by until then, and from its conversation again as the user asks; and the name of the branch of a
-//! new worktree the daemon named for itself, from the thread's first message, before the agent is given it.
-
 use crate::attachments::Attached;
 use crate::daemon::Daemon;
 use crate::git::Git;
@@ -17,19 +12,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// The title a provider gives a thread it finds nothing to title by, which T3 Code takes as no title.
+/// The title a provider gives a thread it finds nothing to title by, taken as no title.
 const NEW_THREAD: &str = "New thread";
 
 const TITLE_KEYS: &[(&str, Kind)] = &[("title", Kind::Text), ("needsRefinement", Kind::Flag)];
 
-/// How many times a first title is tried again once it fails, the first after [`FIRST_RETRY`] and each after twice
-/// as long as the one before, as T3 Code tries; a title the user asks for is not tried again.
+/// Each retry waits twice as long as the one before. A title the user asks for is not tried again.
 const TITLE_RETRIES: u32 = 2;
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 
 const MOST_TITLE: usize = 120;
 const MOST_FAILURE: usize = 300;
-/// The most of a thread's conversation, and of one message in it, a title is written from.
 const MOST_CONTEXT: usize = 8_000;
 const MOST_MESSAGE: usize = 2_000;
 const OMITTED: &str = "[Earlier content truncated]\n\n";
@@ -37,37 +30,27 @@ const TRUNCATED: &str = "\n[Content truncated]\n";
 
 const BRANCH_KEYS: &[(&str, Kind)] = &[("branch", Kind::Text)];
 
-/// How long the provider may take to name a branch, as long as T3 Code gives it.
 const BRANCH_LIMIT: Duration = Duration::from_secs(20);
 
-/// What the branches the provider names are put under, as T3 Code puts its own under `t3` by default.
 const BRANCH_PREFIX: &str = "lithium";
 
-/// A title the thread has asked to be written, numbered among the thread's, so that one asked for later, or a title
-/// the user gives in the meantime, has what it comes to go nowhere.
+/// Numbered so that a later request, or a title the user gives meanwhile, sends what this one comes to nowhere.
 pub(crate) struct Titling {
     pub(crate) request: u64,
     pub(crate) from: TitledFrom,
 }
 
-/// What a title is written from.
 pub(crate) enum TitledFrom {
-    /// The thread's first message, as the user sent it.
     First { text: String, attachments: Vec<Attachment> },
-    /// The thread's conversation, the user's messages and the agent's replies, in order.
     Conversation(Vec<Said>),
 }
 
-/// A message of a thread's conversation, the user's or the agent's.
 pub(crate) struct Said {
     pub(crate) user: bool,
     pub(crate) text: String,
     pub(crate) attachments: Vec<Attachment>,
 }
 
-/// Has the user's provider title `thread` from the user's message `send_id`, as it is sent, if it is the thread's
-/// first, as [`Thread::begin_title`] says, while the thread goes on. A daemon that cannot write with the provider the
-/// user chose, which only one built without it is, titles nothing.
 pub(crate) fn title_first(daemon: &Arc<Daemon>, thread: &Arc<Thread>, send_id: SendId) {
     let writer = daemon.writer();
     if !writer.can_write() {
@@ -78,17 +61,13 @@ pub(crate) fn title_first(daemon: &Arc<Daemon>, thread: &Arc<Thread>, send_id: S
     tokio::spawn(async move { title(&daemon, &thread, &writer, titling).await });
 }
 
-/// Has the user's provider title `thread` again from its conversation, as the user asks, and returns what that came
-/// to, as [`title`] does.
 pub(crate) async fn title_again(daemon: Arc<Daemon>, thread: Arc<Thread>) -> Option<Retitled> {
     let writer = daemon.writer();
     let titling = thread.begin_title_again()?;
     title(&daemon, &thread, &writer, titling).await
 }
 
-/// Has the provider `writer` names write `thread`'s title as `titling` asks, and gives it the title, if the title is
-/// still the one the thread asks for, returning what the writing came to; or `None` where the thread asked for
-/// another since, or the user titled it.
+/// `None` where the thread asked for another title since, or the user titled it.
 async fn title(daemon: &Daemon, thread: &Thread, writer: &Writer, titling: Titling) -> Option<Retitled> {
     let retries = match titling.from {
         TitledFrom::First { .. } => TITLE_RETRIES,
@@ -111,7 +90,7 @@ async fn title(daemon: &Daemon, thread: &Thread, writer: &Writer, titling: Titli
     thread.titled(titling.request, &came_to).then_some(came_to)
 }
 
-/// Writes the title once. The error says, for the user, why the provider wrote none, which is worth trying again.
+/// An error is worth trying again, and says, for the user, why the provider wrote no title.
 async fn attempt(daemon: &Daemon, thread: &Thread, writer: &Writer, from: &TitledFrom) -> Result<Retitled, String> {
     let failed = |reason: &str| Ok(Retitled::Failed { reason: reason.to_owned() });
     let Some(project) = daemon.project(thread.project()) else {
@@ -144,8 +123,6 @@ async fn attempt(daemon: &Daemon, thread: &Thread, writer: &Writer, from: &Title
     Ok(if title == NEW_THREAD || unchanged { Retitled::Kept } else { Retitled::Renamed { title } })
 }
 
-/// What the provider is asked for a thread's title, as T3 Code asks: from its first message, or, given the title it
-/// has, from its conversation.
 fn title_prompt(message: &str, project: &str, previous: Option<&str>, attached: &[Attached]) -> String {
     let prompt = match previous {
         None => format!("{}\n\nUser message:\n{}", first_title_prompt(project), limit_message(message, MOST_CONTEXT)),
@@ -156,7 +133,7 @@ fn title_prompt(message: &str, project: &str, previous: Option<&str>, attached: 
     prompt + &attachment_metadata(attached)
 }
 
-/// The rule that keeps the project's name, which the list shows beside the title, out of it.
+/// The list shows the project's name beside the title, so the title leaves it out.
 fn avoid_rule(project: &str, others: &str) -> String {
     match project.trim() {
         "" => format!("- Avoid project names already visible in the UI, {others}."),
@@ -241,7 +218,6 @@ Examples of the distinction:
     )
 }
 
-/// `text`, cut in its middle to `budget` characters where it is longer, saying so there.
 fn limit_message(text: &str, budget: usize) -> String {
     let length = text.chars().count();
     if length <= budget {
@@ -258,7 +234,6 @@ fn limit_message(text: &str, budget: usize) -> String {
     format!("{head}{TRUNCATED}{tail}")
 }
 
-/// `message`, cut to its end where it is longer than the most a title is written from, saying so at its start.
 fn with_its_end(message: &str) -> String {
     let cut_before = message.strip_prefix(OMITTED);
     let contents = cut_before.unwrap_or(message);
@@ -270,9 +245,6 @@ fn with_its_end(message: &str) -> String {
     format!("{OMITTED}{end}")
 }
 
-/// What a thread's conversation is titled from, as T3 Code puts it: its first message and its latest, each within its
-/// share of the most a title is written from, then the agent's latest replies, then each given more of what is left;
-/// and the files attached to those, the first message's first and the latest others.
 fn context(messages: &[Said]) -> (String, Vec<Attachment>) {
     struct Section<'a> {
         said: &'a Said,
@@ -350,7 +322,6 @@ fn context(messages: &[Said]) -> (String, Vec<Attachment>) {
     (format!("{omitted}{}", texts.join("\n\n")), attachments)
 }
 
-/// The name the user knows an attached file by.
 fn attachment_name(attachment: &Attachment) -> Option<String> {
     match attachment {
         Attachment::File { name, .. } => Some(name.clone()),
@@ -358,9 +329,6 @@ fn attachment_name(attachment: &Attachment) -> Option<String> {
     }
 }
 
-/// The title in what the provider wrote, as T3 Code takes it: the title of a JSON object written in its place, its
-/// first line, without quotes around it or runs of spaces in it, cut to [`MOST_TITLE`] characters with an ellipsis
-/// where it is longer, or [`NEW_THREAD`] where it is empty.
 fn sanitized(raw: &str) -> String {
     let decoded = serde_json::from_str::<serde_json::Value>(raw).ok();
     let decoded = decoded.as_ref().and_then(|value| value.get("title")?.as_str());
@@ -380,7 +348,6 @@ fn sanitized(raw: &str) -> String {
     format!("{}...", cut.trim_end())
 }
 
-/// What the user is told of a title that failed: the last line of why, cut to [`MOST_FAILURE`] characters.
 fn failure(error: &str) -> String {
     let Some(line) = error.lines().map(str::trim).rev().find(|line| !line.is_empty()) else {
         return "Title generation failed.".to_owned();
@@ -391,10 +358,6 @@ fn failure(error: &str) -> String {
     }
 }
 
-/// What names the branch of a new worktree a thread was started in: the provider chosen to write, the `git` that
-/// renames it, the store that keeps the files attached to the message it is named from, the project's folder, which
-/// the provider writes in, as T3 Code has it, the worktree's top folder and the branch the daemon named, and what
-/// reads where the thread's folder stands once it is renamed.
 pub(crate) struct BranchNaming {
     pub(crate) writer: Writer,
     pub(crate) git: Git,
@@ -405,9 +368,7 @@ pub(crate) struct BranchNaming {
     pub(crate) heads: Heads,
 }
 
-/// Has the user's provider name the branch `naming` names from `thread`'s first message once it is sent, the agent
-/// given the message only once the branch is renamed, or is not, when the turn that answers it says so first and the
-/// branch keeps the name the daemon gave it, as T3 Code has it.
+/// The agent is given the first message only once the renaming has ended, whether or not it took.
 pub(crate) fn name_branch(thread: &Arc<Thread>, naming: BranchNaming) {
     let (sending, sent) = oneshot::channel();
     thread.name_branch_from(sending);
@@ -425,8 +386,6 @@ pub(crate) fn name_branch(thread: &Arc<Thread>, naming: BranchNaming) {
     });
 }
 
-/// Names the branch from `first`, and renames it so, returning the name it took. The error says, for the user, why
-/// it was not renamed.
 async fn renamed(naming: &BranchNaming, (text, attachments): FirstMessage) -> Result<String, String> {
     let attached = attachments.iter().filter_map(|attachment| Attached::of(&naming.store, attachment));
     let attached: Vec<Attached> = attached.collect();
@@ -439,7 +398,6 @@ async fn renamed(naming: &BranchNaming, (text, attachments): FirstMessage) -> Re
     naming.git.rename_branch(Path::new(&naming.worktree), &naming.branch, &wanted).await
 }
 
-/// What the provider is asked for a branch's name, as T3 Code asks when it puts the name under its prefix.
 fn branch_prompt(message: &str, attached: &[Attached]) -> String {
     let rules = [
         "Branch should describe the requested work from the user message.",
@@ -459,7 +417,6 @@ fn branch_prompt(message: &str, attached: &[Attached]) -> String {
     lines.join("\n") + &attachment_metadata(attached)
 }
 
-/// What the provider is told of the files `attached`, after what it is asked, as T3 Code tells it, or nothing.
 fn attachment_metadata(attached: &[Attached]) -> String {
     let lines: Vec<String> = attached
         .iter()

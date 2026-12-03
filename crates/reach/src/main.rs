@@ -1,19 +1,12 @@
-//! `lithium-reach <lithiumd> <lithium> <reach-claude> <reach-shell>` holds a conversation through the two
-//! programs, with `reach-shell` standing in for the user's shell in a thread's terminal, and, where the Agent SDK is
-//! installed, another with Claude through its adapter, with `reach-claude` standing in for `claude`, and fails if any
-//! program reaches what `crates/reach/src/allowed.rs` does not allow. It ends with 0 when everything
-//! was observed and allowed, 1 when something was not allowed or a conversation failed, 2 when nothing was observed,
-//! and 3 when everything the two programs reached was observed and allowed but Claude's adapter was not observed,
-//! since the SDK is not installed.
+//! `lithium-reach <lithiumd> <lithium> <reach-claude> <reach-shell>` ends with 0 when everything was observed and
+//! allowed, 1 when something was not allowed or a conversation failed, 2 when nothing was observed, and 3 when
+//! everything was observed and allowed but Claude's adapter, since the Agent SDK is not installed.
 //!
-//! Only Linux lets an unprivileged process see every system call of its own children. On macOS with System
-//! Integrity Protection on, `dtrace` and `dtruss` need root and are still refused most probes, `fs_usage` needs
-//! root, and Endpoint Security needs an entitlement Apple grants, root, and Full Disk Access. A Seatbelt profile run
-//! with `sandbox-exec`, which Apple ships but does not support, has the kernel deny what it does not allow, but it
-//! cannot observe: a denial made once is never logged, one made again is logged only as a count of duplicates when
-//! the log is flushed, and a denied connection is logged with its port and not its address. A library inserted with
-//! `DYLD_INSERT_LIBRARIES` sees each call into the system library and none that goes around it. So on macOS this
-//! observes nothing, and says so, never that the programs passed.
+//! Only Linux lets an unprivileged process see every system call of its own children. On macOS with System Integrity
+//! Protection on, `dtrace`, `dtruss`, `fs_usage`, and Endpoint Security all need root or an entitlement Apple grants; a
+//! `sandbox-exec` profile denies but does not log each denial; and a library inserted with `DYLD_INSERT_LIBRARIES`
+//! misses calls that go around the system library. So on macOS this observes nothing, and says so, never that the
+//! programs passed.
 
 use std::path::PathBuf;
 use std::process::ExitCode;

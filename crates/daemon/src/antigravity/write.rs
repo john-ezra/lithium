@@ -1,7 +1,6 @@
-//! Antigravity writing, as T3 Code runs it: an `agy acp` of its own, in an empty folder of the daemon's, with one new
-//! session, in its default mode, on the model chosen, sent one prompt that asks for the object alone, and refused
-//! every tool, file, terminal, and question it asks for, any of which ends the writing. The folder must hold nothing
-//! more after than the empty folders Antigravity makes in it as it starts.
+//! The `agy` runs in an empty folder of the daemon's and is refused every tool, file, terminal, and question it asks
+//! for, any of which ends the writing. The folder must hold nothing more after than the empty folders Antigravity makes
+//! in it as it starts.
 
 use super::rpc::{self, Calls, Incoming, Refusal};
 use super::{API_KEY, Antigravity, cancelled, translate};
@@ -20,25 +19,22 @@ use serde_json::value::RawValue;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The most Antigravity may write, in characters, as T3 Code allows it.
 const MOST_WRITTEN: usize = 128_000;
 
-/// The model that leaves the session on the one Antigravity runs unless told otherwise, as T3 Code names it.
+/// Leaves the session on the model Antigravity runs unless told otherwise.
 const DEFAULT_MODEL: &str = "antigravity-default";
 
 const FAILED: &str = "Antigravity text generation failed.";
 const SIGN_IN: &str = "Antigravity is not signed in. Run `agy` in a terminal and sign in there, then try again.";
 
-/// What the prompt says before what is asked, as T3 Code's does.
 const ONLY_THE_INPUT: &str = "Use only the input below. Do not use tools, read or write files, run commands, or ask \
                               questions.\nReturn only the requested JSON object.\n\n";
 
-/// The folders Antigravity makes in the folder it starts in, empty, before its first prompt, as T3 Code knows them.
+/// Antigravity makes these, empty, in the folder it starts in, before its first prompt.
 const ITS_OWN: [&str; 4] = [".agents", ".agents/skills", ".gemini", ".gemini/skills"];
 
 impl Antigravity {
-    /// How Antigravity writes, through an `agy` of its own for each text, saying why it did not with the account's
-    /// values and key hidden.
+    /// Says why it did not write, with the account's values and key hidden.
     pub fn writer(&self) -> Write {
         let antigravity = self.clone();
         Arc::new(move |writing| {
@@ -68,7 +64,6 @@ impl Antigravity {
             .map_err(|_| "Antigravity returned invalid structured output.".to_owned())
     }
 
-    /// What Antigravity wrote, in a session opened in `folder`, in answer to what `writing` asks.
     async fn converse(&self, folder: &Path, writing: &Writing) -> Result<String, String> {
         let (mut helper, opened) = Helper::open(self, folder, self.launching.now()).await.map_err(said)?;
         let session = translate::opened(&opened).filter(|session| is_uuid_v4(session));
@@ -110,7 +105,7 @@ impl Antigravity {
                 config.hear_answer(&answered);
             }
         }
-        // As a thread's session sets it: a level Antigravity refuses as invalid is passed over, leaving its own.
+        // A level Antigravity refuses as invalid is passed over, leaving its own.
         if let Some((option, level)) = config.thinking_chosen(&writing.options) {
             let set = SetSessionConfigOptionRequest::new(session.clone(), option, level.as_str());
             match helper.call("session/set_config_option", set).await {
@@ -124,27 +119,22 @@ impl Antigravity {
     }
 }
 
-/// An `agy` started for no thread, only to write or to say which models it offers.
+/// Started for no thread, only to write or to say which models it offers.
 pub(super) struct Helper {
     adapter: crate::child::Adapter,
     calls: Calls,
 }
 
-/// Why a helper's call got no result.
 pub(super) enum Halted {
-    /// `agy` would not start, for this reason.
     Unstarted(std::io::Error),
-    /// It is not signed in.
     SignIn,
     /// It refused the call, did not answer it, or does not speak version 1 of the protocol.
     Failed,
-    /// It refused the call's parameters as invalid.
     Invalid,
-    /// It asked for something before it answered, which it was refused, ending the call, for this reason.
+    /// It asked for something before it answered, which it was refused, ending the call.
     Asked(&'static str),
 }
 
-/// What a halted writing says, as T3 Code says it.
 fn said(halted: Halted) -> String {
     match halted {
         Halted::Unstarted(error) => format!("Antigravity would not start: {error}"),
@@ -155,9 +145,7 @@ fn said(halted: Halted) -> String {
 }
 
 impl Helper {
-    /// An `agy` of `antigravity`'s, started as `setup` says for no thread in `folder`, that has agreed on version 1
-    /// of the protocol, signed in as the account says, and opened a session there offered no tools; and what opening
-    /// it answered.
+    /// Has agreed on version 1 of the protocol, signed in as the account says, and opened a session offered no tools.
     pub(super) async fn open(
         antigravity: &Antigravity,
         folder: &Path,
@@ -177,7 +165,7 @@ impl Helper {
         Ok((helper, opened))
     }
 
-    /// The result of a call of `method`, which `agy` owes at once, refusing whatever it asks meanwhile.
+    /// `agy` owes the result at once; whatever it asks meanwhile is refused.
     async fn call(&mut self, method: &'static str, params: impl Serialize) -> Result<Box<RawValue>, Halted> {
         let (id, line) = self.calls.call(method, params);
         let owed = self.adapter.ask(&line);
@@ -201,8 +189,7 @@ impl Helper {
         }
     }
 
-    /// What Antigravity wrote in answer to `prompt` in `session`, ended at the first tool, file, terminal, or question
-    /// it asks for.
+    /// Ended at the first tool, file, terminal, or question Antigravity asks for.
     async fn prompt(&mut self, session: &str, prompt: PromptRequest) -> Result<String, String> {
         let (id, line) = self.calls.call("session/prompt", prompt);
         self.adapter.send(&line);
@@ -251,8 +238,7 @@ impl Helper {
         Err(rejected.to_owned())
     }
 
-    /// Answers `agy`'s request `id`, of `method`, so that it asks no more: a permission request as cancelled, and any
-    /// other as one Lithium does not serve.
+    /// So that it asks no more.
     fn refuse(&mut self, id: agent_client_protocol_schema::v1::RequestId, method: &str) {
         match method {
             "session/request_permission" => self.adapter.send(&rpc::reply(id, cancelled())),
@@ -261,7 +247,6 @@ impl Helper {
     }
 }
 
-/// Why the writing ended at a request of `method`, as T3 Code says.
 fn refusal_of(method: &str) -> &'static str {
     match method {
         "session/request_permission" => "Antigravity text generation requested a tool permission or user input.",
@@ -269,7 +254,6 @@ fn refusal_of(method: &str) -> &'static str {
     }
 }
 
-/// Why the writing ended at a call `agy` refused.
 fn refused(refusal: Refusal) -> String {
     match refusal.code {
         ErrorCode::AuthRequired => SIGN_IN.to_owned(),
@@ -277,7 +261,6 @@ fn refused(refusal: Refusal) -> String {
     }
 }
 
-/// Whether `session` is a version 4 UUID, as the session of a helper of T3 Code's must be.
 fn is_uuid_v4(session: &str) -> bool {
     let parts: Vec<&str> = session.split('-').collect();
     let sized = parts.iter().map(|part| part.len()).eq([8, 4, 4, 4, 12]);
@@ -286,7 +269,6 @@ fn is_uuid_v4(session: &str) -> bool {
     sized && hex && parts[2].starts_with('4') && variant
 }
 
-/// Whether `folder` holds nothing but the empty folders Antigravity makes in it, none of them a link.
 fn holds_only_its_own(folder: &Path) -> bool {
     let mut folders = vec![folder.to_owned()];
     while let Some(next) = folders.pop() {
@@ -313,8 +295,6 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
 
-    /// Antigravity asked to write that starts on tool work instead has the writing end there, refused and cancelled,
-    /// writing nothing, as T3 Code ends it, whatever it would have written after.
     #[tokio::test]
     async fn antigravity_that_starts_on_tool_work_has_the_writing_end_there() {
         let session = "0b6b8a3e-2c1f-4d5e-9a7b-1c2d3e4f5a6b";

@@ -17,20 +17,14 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
-/// How many messages of the threads and the list a client follows may wait for its socket. Beyond that a thread's
-/// events back up in its own feed, and the list's changes in the list's, so a client that cannot keep up falls behind
-/// there and is sent a fresh snapshot, or the whole list.
+/// Beyond this a slow client falls behind in the thread's or the list's own feed, and is later sent a fresh snapshot or
+/// the whole list.
 const MESSAGES_IN_FLIGHT: usize = 16;
 
-/// Serves one client over `stream`, whatever carries it, until the client leaves, abruptly or not: as `daemon`'s threads, or
-/// as its tools if its first line opens the tools protocol, or as its machines if its first line opens that. A client
-/// whose hello names another version gets the daemon's hello and nothing more.
 pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
     served(stream, daemon, false).await
 }
 
-/// Serves a client that came over a link from another machine as [`serve`] does, but for the machines protocol, which
-/// it is not served.
 pub async fn serve_linked(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
     served(stream, daemon, true).await
 }
@@ -42,7 +36,6 @@ async fn served(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, linke
     }
 }
 
-/// Serves a client as [`serve`] does.
 async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, linked: bool) -> io::Result<()> {
     let (reader, writer) = tokio::io::split(stream);
     let mut lines = Lines::new(reader);
@@ -64,32 +57,23 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
     let (outbox, mut queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
     // Dropped with the connection, which stops following its threads.
     let mut followed = JoinSet::new();
-    // The diff the client asked for last, while it is being read, each question of a thread's worktree, while Git
-    // counts what it holds, the models, commands, and files it asked for. Each is answered once it is read, after whatever came
-    // between, which is why its answer names what it answers. A diff ends the diff before it, and the connection's end
-    // ends them all, each ending every `git` still reading for it.
+    // Answered as each finishes, out of turn, so each answer names what it answers. Dropping one ends every `git` still
+    // reading for it.
     let mut reading = JoinSet::new();
     let mut asked: Option<AbortHandle> = None;
-    // Each thread the connection follows, by what hands its follower a start of it sent again.
+    // Each followed thread, by the sender that hands its follower a start sent again.
     let mut following = HashMap::new();
-    // Brings back each start that found its thread and went unanswered, as the thread was gone by then.
+    // Brings back each start that went unanswered because its thread was gone.
     let (back, mut returned) = mpsc::unbounded_channel();
-    // The terminals the connection follows, by their threads, each with the task that hands on its changes.
     let mut terminals: HashMap<ThreadId, (Following, AbortHandle)> = HashMap::new();
-    // Whether the connection follows the list.
     let mut listing = false;
-    // Whether the connection follows the scheduled tasks.
     let mut scheduling = false;
-    // A start under way, which runs on its own, so that a client that leaves cuts nothing short. While one is, the
-    // client's next lines wait, so that every answer still comes in the order asked, and what it follows still
-    // reaches it.
+    // Runs on its own, so that a client that leaves cuts nothing short. While one runs, the client's next lines wait,
+    // so that answers come in the order asked.
     let mut starting: Option<Starting> = None;
-    // A deletion, or a change to a project, which runs on its own as a start does, and holds the client's next lines
-    // as one does, until its answer is written.
+    // Runs on its own and holds the client's next lines, as `starting` does, until its answer is written.
     let mut acting: Option<JoinHandle<DaemonMessage>> = None;
-    // A start whose answer is to come later, from the follower of its thread among the thread's events, or from the
-    // start carried out afresh, which holds the client's next lines as a start under way does, until its answer is
-    // written or it comes back unanswered.
+    // Holds the client's next lines, as `starting` does, until the handed answer is written or its start comes back.
     let mut answering: Option<ThreadId> = None;
     loop {
         tokio::select! {
@@ -169,13 +153,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     ClientMessage::RegenerateTitle { thread: id } => {
-                        // Answered as the writing ends, not in turn, so a refusal would answer another question.
+                        // Answered when the writing ends, not in turn, so a `Refused` would seem to answer another
+                        // question.
                         let Some(thread) = daemon.thread(id) else {
                             let retitled = Retitled::Failed { reason: no_such_thread(id) };
                             writer.send(&DaemonMessage::Retitled { thread: id, retitled }).await?;
                             continue;
                         };
-                        // Written to its end whether or not the client stays to hear of it, as T3 Code writes it.
+                        // Detached, so it runs to its end whether or not the client stays.
                         let (retitling, outbox) = (crate::naming::title_again(daemon.clone(), thread), outbox.clone());
                         tokio::spawn(async move {
                             if let Some(retitled) = retitling.await {
@@ -184,21 +169,20 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
-                    // A client may name a thread another has just deleted, which it has yet to be told of.
+                    // A client may name a thread another client has just deleted.
                     ClientMessage::Send { thread: id, text, send_id, selection, steer, attachments } => {
                         let Some(thread) = daemon.thread(id) else { continue };
-                        // Kept before the message, which refers to them, and in the order sent, as all that is sent.
+                        // Kept before the message is sent, since the message refers to them.
                         let sent = match crate::attachments::keep(daemon.store(), id, attachments).await {
                             Ok(kept) => {
                                 let (chosen, unattended) = (selection.clone(), false);
                                 let message = Sent { text, send_id, selection: chosen, steer, attachments: kept, unattended };
                                 let sent = crate::delegation::send(daemon, &thread, message, None);
-                                // One sent again, after a link that dropped, is answered as it was, and starts nothing.
+                                // A message sent again after a dropped link is answered as before and starts nothing.
                                 if let Ok(Some(_)) = &sent {
                                     if let Some(selection) = &selection {
                                         daemon.remember(&thread.runs_on().0, selection);
                                     }
-                                    // What the user writes is what T3 Code counts as a project's activity.
                                     daemon.touch(thread.project());
                                     crate::naming::title_first(daemon, &thread, send_id);
                                 }
@@ -366,7 +350,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         }
                         continue;
                     }
-                    // A run asked for goes on whether or not the client stays to hear of it, as a Git action does.
+                    // Detached, so a run asked for goes on whether or not the client stays.
                     ClientMessage::Schedule { request, act } => {
                         let (daemon, outbox) = (daemon.clone(), outbox.clone());
                         tokio::spawn(async move {
@@ -411,13 +395,13 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         }
                         continue;
                     }
-                    // A connection that follows it goes on following, and so is told it ended, as every other is.
+                    // A connection that follows the terminal goes on following it, so that it is told the terminal
+                    // ended.
                     ClientMessage::CloseTerminal { thread: id } => {
                         daemon.close_terminal(id);
                         continue;
                     }
-                    // A client may type into a terminal, or resize it, only while it follows it; what comes after it
-                    // left, as it left, goes nowhere.
+                    // Only while the client follows the terminal: input after it left goes nowhere.
                     ClientMessage::TerminalInput { thread: id, bytes, reply } => {
                         if let Some((terminal, _)) = terminals.get(&id) {
                             terminal.type_in(&bytes.0, reply);
@@ -471,8 +455,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             writer.send(&DaemonMessage::GitFailed { thread: id, request, title, reason }).await?;
                             continue;
                         };
-                        // An action runs to its end whether or not the client stays to hear of it, as a commit or a
-                        // push cut off part way would leave the repository as no one asked.
+                        // Detached: a commit or a push cut off part way would leave the repository as no one asked.
                         let outbox = outbox.clone();
                         tokio::spawn(async move {
                             let telling = outbox.clone();
@@ -535,8 +518,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     ClientMessage::Switch { folder, branch, create } => {
-                        // A move runs to its end whether or not the client stays to hear of it, as a checkout cut off
-                        // part way would leave the folder half moved.
+                        // Detached: a checkout cut off part way would leave the folder half moved.
                         let (switching, outbox) = (daemon.switch(&folder, branch.clone(), create), outbox.clone());
                         tokio::spawn(async move {
                             let (switched, standing) = switching.await;
@@ -556,8 +538,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     ClientMessage::Linear { request, ask } => {
-                        // A change runs to its end whether or not the client stays, as one cut off part way would
-                        // leave the key or the teams as no one asked.
+                        // Detached: a change cut off part way would leave the key or the teams as no one asked.
                         let (daemon, outbox) = (daemon.clone(), outbox.clone());
                         tokio::spawn(async move {
                             let answer = crate::linear::answer(daemon, ask).await;
@@ -586,7 +567,6 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         if let Some(earlier) = asked.take() {
                             earlier.abort();
                         }
-                        // A client may name a thread another has just deleted.
                         let Some(diff) = daemon.diff(id, turn) else {
                             writer.send(&DaemonMessage::NoDiff { thread: id, request, reason: no_such_thread(id) }).await?;
                             continue;
@@ -622,7 +602,6 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
     }
 }
 
-/// The answer to a change to a project that came to `done`.
 fn project_answer(done: Result<lithium_protocol::Project, String>) -> DaemonMessage {
     match done {
         Ok(project) => DaemonMessage::Project { project },
@@ -630,7 +609,6 @@ fn project_answer(done: Result<lithium_protocol::Project, String>) -> DaemonMess
     }
 }
 
-/// What writes to the client.
 pub(crate) struct Writer<W> {
     half: W,
 }
@@ -640,13 +618,11 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         Self { half }
     }
 
-    /// Writes `message` to the client as a line.
     pub(crate) async fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
         self.half.write_all(&encode(message)).await
     }
 }
 
-/// A start as the client asked for it.
 #[derive(Clone)]
 struct Start {
     agent: Option<String>,
@@ -656,14 +632,12 @@ struct Start {
     send_id: SendId,
 }
 
-/// A start under way, and what it was asked to do, to hand on with its answer.
 struct Starting {
     start: Start,
     task: JoinHandle<Result<Arc<Thread>, String>>,
 }
 
 impl Starting {
-    /// `start` carried out by `daemon`, on its own.
     fn carried_out(daemon: &Arc<Daemon>, start: Start) -> Self {
         let daemon = daemon.clone();
         let Start { agent, folder, worktree, first, send_id } = start.clone();
@@ -674,18 +648,14 @@ impl Starting {
     }
 }
 
-/// A start that found its thread, until it is answered with the thread as it stands then: by the connection, or, on
-/// a connection that follows the thread already, by the thread's follower, among the thread's events. One dropped
-/// unanswered, however that comes, the thread gone before it could be answered, its follower ended before reading
-/// it, or never reached, is a start not yet made: it goes back to the connection, which carries it out afresh, as it
-/// would a start sent once the thread was deleted.
+/// A start that found its thread, until it is answered. Dropped unanswered, because the thread was gone or its follower
+/// ended before reading it, it goes back to the connection, which carries the start out afresh.
 struct Unanswered {
     start: Option<Start>,
     back: mpsc::UnboundedSender<Start>,
 }
 
 impl Unanswered {
-    /// Takes it that the start has been answered.
     fn answered(mut self) {
         self.start = None;
     }
@@ -700,19 +670,14 @@ impl Drop for Unanswered {
     }
 }
 
-/// What a client asked for that answers with a thread: a start, with where one that goes unanswered goes back to, or
-/// an open.
 enum Asked<'a> {
     Start(Start, &'a mpsc::UnboundedSender<Start>),
     Open,
 }
 
-/// The answer to a start or an open.
 enum Answer {
-    /// To be written now.
     Now(Box<DaemonMessage>),
-    /// A start's, to come later: from the follower of the thread, which writes it in its place among the thread's
-    /// events, or, the start having gone unanswered, from the start carried out afresh.
+    /// To come from the thread's follower among the thread's events, or from the start carried out afresh.
     Handed(ThreadId),
 }
 
@@ -722,11 +687,8 @@ impl Answer {
     }
 }
 
-/// The answer to what the client `asked` that came to `opened`: the thread, which the connection then follows, handing
-/// its changes to `outbox`, or why not. An open of a thread deleted since is refused; a start of one goes unanswered,
-/// to be carried out afresh. The connection follows a thread once: an open of one it follows already is refused, and a
-/// start sent again of one is handed to the thread's follower to answer, as the client's copy then begins again. A
-/// follower that no longer reads has ended, and its thread is followed no more.
+/// A connection follows a thread once. A start sent again of a followed thread is answered by the thread's follower,
+/// since the client's copy then begins again.
 fn opened_answer(
     asked: Asked,
     opened: Result<Arc<Thread>, String>,
@@ -762,7 +724,7 @@ fn opened_answer(
     }
 }
 
-/// Follows `thread`, handing its changes to `outbox`, and returns it as it stands, unless it has been deleted.
+/// None when the thread has been deleted.
 fn follow_thread(
     thread: Arc<Thread>,
     following: &mut HashMap<ThreadId, mpsc::UnboundedSender<Unanswered>>,
@@ -776,13 +738,10 @@ fn follow_thread(
     Some(snapshot)
 }
 
-/// Whether `message`, just written, answers a start of `thread` sent again, which its follower writes.
 fn answers_again(message: &DaemonMessage, thread: ThreadId) -> bool {
     matches!(message, DaemonMessage::Opened { thread: whole } if whole.id == thread)
 }
 
-/// Serves a client that speaks the machines protocol, its hello being `hello`, until it leaves, answering each request
-/// in turn. One whose hello names another version of it gets the daemon's hello and nothing more.
 async fn machines(
     mut lines: Lines<impl AsyncRead + Unpin>,
     mut writer: Writer<impl AsyncWrite + Unpin>,
@@ -807,12 +766,11 @@ async fn machines(
     Ok(())
 }
 
-/// What a client writes, read a line at a time, each line a request only once its newline has come.
+/// Each line is a request only once its newline has come.
 pub(crate) struct Lines<R> {
     reader: BufReader<R>,
-    /// The line being read, as much of it as has been taken from `reader`.
     partial: Vec<u8>,
-    /// How many lines have been read, counting the client's hello as the first.
+    /// Counting the client's hello as the first.
     number: u64,
 }
 
@@ -821,10 +779,8 @@ impl<R: AsyncRead + Unpin> Lines<R> {
         Self { reader: BufReader::new(reader), partial: Vec::new(), number: 0 }
     }
 
-    /// The next line, without its line ending, or `None` once the client's input has ended. A line the input ends
-    /// part way through was cut short, as by the client going away as it wrote it, and is never read, so that a
-    /// client can know that a line it did not write whole asked nothing. Dropped before it returns, it has lost
-    /// nothing.
+    /// A line the input ends part way through is never read, so a client knows a line it did not write whole asked
+    /// nothing. Dropped before it returns, it loses nothing.
     pub(crate) async fn next_line(&mut self) -> io::Result<Option<String>> {
         self.reader.read_until(b'\n', &mut self.partial).await?;
         if self.partial.last() != Some(&b'\n') {
@@ -846,17 +802,12 @@ impl<R: AsyncRead + Unpin> Lines<R> {
     }
 }
 
-/// The failure of the client's line `number`, counting its hello as the first, which says where and how it failed
-/// but not what it held, since the failure goes to the daemon's log.
+/// Says where and how, never what the line held, since it goes to the daemon's log.
 fn unreadable(number: u64, error: DecodeError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("the client's line {number} is {error}"))
 }
 
-/// Hands each change to `thread` to the connection's `outbox`, and a fresh snapshot instead of the changes the
-/// connection fell too far behind to receive, until the thread is deleted, which it says last, returning the thread
-/// then, as the connection no longer follows it. Each start of the thread sent again that `asked_again` hands it, it
-/// answers with the thread as it stands then, in place of what it had yet to hand on, which the answer holds, as a
-/// fresh snapshot does; one it cannot, the thread being gone, or has yet to read when it ends, it drops unanswered.
+/// Returns the thread once it is deleted, as the connection then no longer follows it.
 async fn follow(
     thread: Arc<Thread>,
     mut events: broadcast::Receiver<ThreadEvent>,
@@ -897,9 +848,6 @@ async fn follow(
     }
 }
 
-/// Follows the terminal of `thread` as the client's following numbered `following`, as `opened` says: hands its
-/// changes to `outbox` from a task of `followed`, kept among the connection's `terminals`; or returns the answer that
-/// says why not, to be written at once.
 fn take_terminal(
     thread: ThreadId,
     following: u64,
@@ -916,14 +864,11 @@ fn take_terminal(
         }
         Some(Opened::Ended) => TerminalEvent::Ended,
         Some(Opened::Failed(reason)) => TerminalEvent::Failed { reason },
-        // A client may name a thread another has just deleted.
         None => TerminalEvent::Failed { reason: no_such_thread(thread) },
     };
     Some(DaemonMessage::Terminal { thread, following, event })
 }
 
-/// Hands what `feed` hands on of the terminal of `thread` to the connection's `outbox`, as of the client's following
-/// numbered `following`, until it has said the terminal ended, which a terminal does as its thread is deleted too.
 async fn follow_terminal(
     thread: ThreadId,
     following: u64,
@@ -938,8 +883,6 @@ async fn follow_terminal(
     None
 }
 
-/// Hands each change to the daemon's list to the connection's `outbox`, and the whole list instead of the changes the
-/// connection fell too far behind to receive.
 async fn follow_list(
     daemon: Arc<Daemon>,
     mut changes: broadcast::Receiver<ListChange>,
@@ -979,8 +922,7 @@ async fn follow_list(
     }
 }
 
-/// Sends this machine's group, and its codes yet to be used, to `outbox` at each change that `changes` tells of, until
-/// the connection ends. A roster that cannot be read is not sent, and the next change sends it.
+/// A roster that cannot be read is not sent; the next change sends it.
 async fn follow_machines(
     daemon: Arc<Daemon>,
     mut changes: watch::Receiver<()>,
@@ -996,8 +938,6 @@ async fn follow_machines(
     }
 }
 
-/// Sends how this machine can be reached to `outbox` at each change to it that `changes` tells of, until the
-/// connection ends.
 async fn follow_reachability(
     daemon: Arc<Daemon>,
     mut changes: watch::Receiver<ReachableBy>,
@@ -1010,7 +950,6 @@ async fn follow_reachability(
     }
 }
 
-/// Sends the scheduled tasks to `outbox` as they stand, and again at each change to them, until the connection ends.
 async fn follow_schedules(daemon: Arc<Daemon>, outbox: mpsc::Sender<DaemonMessage>) -> Option<ThreadId> {
     let mut changed = daemon.schedules().follow();
     loop {
@@ -1033,8 +972,6 @@ mod tests {
     use crate::test_agent::TestAgent;
     use std::time::Duration;
 
-    /// A start sent again that its thread's follower is handed while it waits to say the thread is gone, and so
-    /// never reads, comes back to the connection unanswered once the follower ends, to be carried out afresh.
     #[tokio::test(flavor = "current_thread")]
     async fn a_start_sent_again_that_the_follower_ends_without_reading_is_answered() {
         let Started { _directory, store, thread, .. } = started(Box::new(TestAgent::default()));
@@ -1064,9 +1001,6 @@ mod tests {
         assert_eq!(came_back, Ok(send_id), "the start sent again was neither answered nor given back");
     }
 
-    /// A start that found its thread, which is deleted before the start is answered, is a start not yet made, and is
-    /// carried out afresh, whether the connection follows the thread already, its follower holding the start, or
-    /// follows nothing: the client is answered with a new thread of that start, then with what it asks after it.
     #[tokio::test(flavor = "current_thread")]
     async fn a_start_whose_thread_is_deleted_once_found_is_carried_out_afresh_on_any_connection() {
         for follows in [false, true] {
@@ -1129,7 +1063,6 @@ mod tests {
         }
     }
 
-    /// The next message the daemon writes to `lines`, while `serving` serves the connection, or why it is none.
     async fn next(
         serving: std::pin::Pin<&mut impl Future<Output = io::Result<()>>>,
         lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
@@ -1142,7 +1075,6 @@ mod tests {
         }
     }
 
-    /// Polls `future` once, as far as it goes without waiting.
     async fn step(mut future: std::pin::Pin<&mut impl Future>) {
         std::future::poll_fn(|context| {
             let _ = future.as_mut().poll(context);
@@ -1151,8 +1083,7 @@ mod tests {
         .await;
     }
 
-    /// Deletes the thread `id` of `daemon`'s, whose store is `store`, at once: on a runtime of its own, so that
-    /// nothing on the test's runs meanwhile.
+    /// On a runtime of its own, so that nothing on the test's runs meanwhile.
     fn delete_now(daemon: &Daemon, store: &Store, id: ThreadId) {
         let thread = daemon.thread(id).unwrap();
         std::thread::scope(|scope| {
@@ -1164,9 +1095,6 @@ mod tests {
         });
     }
 
-    /// A request is a line ended with its newline. A client that goes away part way through writing one, its newline
-    /// included, has asked nothing by it, so a client that cannot tell how much of a line it wrote can tell whether it
-    /// was a request.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_line_the_client_never_ends_is_never_a_request() {
         for ended in [true, false] {
@@ -1203,8 +1131,6 @@ mod tests {
         }
     }
 
-    /// What a connection fails with goes to the daemon's log, which holds no conversation content, so it says what
-    /// kind of line could not be read and where, never what the line held.
     #[tokio::test]
     async fn a_client_line_that_cannot_be_read_is_reported_by_where_and_how_never_by_what_it_holds() {
         let directory = TestDirectory::new();

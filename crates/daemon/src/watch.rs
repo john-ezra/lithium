@@ -1,16 +1,5 @@
-//! The watch of a pull request linked to a thread, as T3 Code watches one. Every two minutes the daemon asks GitHub,
-//! through the user's own `gh`, whether each watched pull request changed, which costs nothing where none did, and
-//! reads each that did. A read wakes the thread's agent, in a message of the daemon's queued after the turns before
-//! it, when a check fails or waits for a maintainer, when the checks that gate a merge pass or every check has
-//! finished after a failure, when someone else comments or reviews, when no check has reported fifteen minutes after
-//! a push, when the branch starts to conflict, when the merge queue drops it, and once when it merges or closes,
-//! unless the agent's own `gh pr merge` or `gh pr close` did that, as the first read after the command finds. What
-//! the watch has told is kept with the link, so each change is told once, across the daemon's restarts too.
-//!
-//! A watch ends once its pull request merges or closes, after ten wakes in a row that told only of comments, after
-//! eight reads in a row failed for a reason other than GitHub being out of reach, on the agent's `unwatch`, and on the
-//! user's stop of the thread. A child thread has none. While a watch has yet to hear that every check has finished,
-//! or, where the agent asked, until its pull request merges or closes, the thread counts as working.
+//! Every read goes through the user's own `gh`. What a watch has told is kept with the link, so each change is told
+//! once, across the daemon's restarts too.
 
 use crate::daemon::Daemon;
 use crate::github::Target;
@@ -23,30 +12,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// How often every watch is looked at: checks take minutes, and asking more often spends the user's GitHub limit.
+/// Checks take minutes, and asking more often spends the user's GitHub limit.
 const SWEEP: Duration = Duration::from_secs(2 * 60);
 
-/// How many reads in a row may fail before a watch gives up.
 const READ_FAILURE_LIMIT: u32 = 8;
 
-/// How many wakes in a row that tell only of comments end a watch, so that a bot answering the agent cannot keep it
-/// talking for ever.
+/// So that a bot answering the agent cannot keep it talking for ever.
 pub(crate) const WAKE_LIMIT: u32 = 10;
 
 /// How long a head may go without any check before the agent is told none reported.
 const NO_CHECKS_MS: u64 = 15 * 60_000;
 
-/// How long a pull request that GitHub says is unchanged goes without a read, since an edited comment changes none of
-/// what is asked of it.
+/// How long a pull request GitHub says is unchanged goes unread: an edited comment changes none of what is asked of it.
 const REREAD_MS: u64 = 30 * 60_000;
 
-/// How many checks or comments a wake names, past which it says how many more.
 const LISTED: usize = 10;
 
-/// The most characters of a comment a wake gives.
 const SNIPPET: usize = 200;
 
-/// What a read found that the agent is to be told of.
 enum Change {
     ChecksFailed(Vec<Check>),
     ChecksPassed { count: usize, required: bool },
@@ -58,18 +41,14 @@ enum Change {
     QueueRemoved(Option<String>),
 }
 
-/// What a read of a pull request came to for one watch of it.
 struct Report {
     changes: Vec<Change>,
-    /// The watch as it stands after the read.
     next: PullRequestWatch,
-    /// Whether the watch ends, for having told only of comments too many times in a row.
     exhausted: bool,
 }
 
-/// A new watch, begun at `now`, after the thread's item `since`, from the watch `ended` that last watched the same pull
-/// request, if one did, so that it tells nothing that watch told; holding its thread until merged if `until_merged`,
-/// and knowing whether checks were still running as it began where `checks_pending` says, or else as `ended` knew.
+/// Takes over what `ended`, the last watch of the same pull request, told, so that the new watch tells none of it
+/// again.
 pub(crate) fn begin(
     ended: Option<&PullRequestWatch>,
     now: u64,
@@ -102,9 +81,7 @@ pub(crate) fn begin(
     }
 }
 
-/// What `read`, made at `now`, finds for `watch`, as T3 Code's watch weighs a read: a change is told once, and what
-/// was already on the pull request as the watch began is recorded, not told, but for a failure of checks that were
-/// still running then.
+/// A change is told once. What was already on the pull request as the watch began is recorded, not told.
 fn evaluate(watch: &PullRequestWatch, read: &Read, now: u64) -> Report {
     let mut changes = Vec::new();
     let names = |checks: &[&Check]| checks.iter().map(|check| check.name.clone()).collect::<Vec<_>>();
@@ -277,8 +254,6 @@ fn evaluate(watch: &PullRequestWatch, read: &Read, now: u64) -> Report {
     }
 }
 
-/// What `watch`, of the open pull request `number` at `url`, comes to on `read`, made at `now`, and what its agent is
-/// to be told of it, if anything.
 pub(crate) fn weigh(
     watch: &PullRequestWatch,
     read: &Read,
@@ -291,17 +266,13 @@ pub(crate) fn weigh(
     (PullRequestWatch { ended: report.exhausted, ..report.next }, news)
 }
 
-/// What one pull request's read tells its thread's agent: a section of the wake, which ends asking the agent to end
-/// its turn where the watch goes on, and the section in a line for the user.
 pub(crate) struct News {
     text: String,
     summary: String,
     watching: bool,
 }
 
-/// What a read of a watched pull request changes in its thread: the watch `started` began, of the pull request
-/// `number` of `repository` on `host`, now stands as `watch`, the pull request as `snapshot`, and the agent is to be
-/// told `news`, if any. A read that failed leaves the snapshot as it was.
+/// `snapshot` is `None` for a read that failed, which leaves the thread's as it was.
 pub(crate) struct WatchRead {
     pub(crate) host: String,
     pub(crate) repository: String,
@@ -321,8 +292,6 @@ const WATCHING_CLOSING_PLURAL: &str = "Look into each item and act on it as your
     done, and Lithium wakes you on the next change. When you hand the work back to the user, call \
     unwatch_pull_request for each first so the thread no longer shows as working.";
 
-/// The daemon's message to an agent telling it `news` of the pull requests it watches, and that message in a line for
-/// the user; or none for no news. The closing instructions are said once.
 pub(crate) fn wake(news: Vec<News>) -> Option<(String, String)> {
     let watching = news.iter().filter(|news| news.watching).count();
     let summary = news.iter().map(|news| news.summary.as_str()).collect::<Vec<_>>().join("; ");
@@ -336,7 +305,6 @@ pub(crate) fn wake(news: Vec<News>) -> Option<(String, String)> {
     Some((sections.collect::<Vec<_>>().join("\n\n"), summary))
 }
 
-/// The news of `report`, a read of the pull request `number` at `url`, into the base branch `base`.
 fn told(number: u64, url: &str, base: &str, report: &Report) -> News {
     let commit = report.next.head.as_ref().map_or(String::new(), |head| format!(" on {}", &head[..head.len().min(7)]));
     let mut lines = vec![format!("Update on pull request #{number} ({url}), which Lithium is watching for you:")];
@@ -427,8 +395,7 @@ fn listed<T>(items: &[T], line: impl Fn(&T) -> String) -> Vec<String> {
     lines
 }
 
-/// What a comment says, in one line of at most [`SNIPPET`] characters, without what GitHub only renders: its HTML
-/// comments and tags.
+/// Without HTML comments and tags, which GitHub only renders.
 fn snippet(body: &str) -> String {
     let mut text = String::with_capacity(body.len());
     let mut rest = body;
@@ -461,8 +428,7 @@ fn snippet(body: &str) -> String {
     }
 }
 
-/// The length of the HTML tag `text` starts with, if it starts with one GitHub renders, in lowercase, as `Vec<T>`
-/// is no tag.
+/// Only tags GitHub renders, in lowercase, so that `Vec<T>` is no tag.
 fn tag_length(text: &str) -> Option<usize> {
     const TAGS: &[&str] = &[
         "a",
@@ -530,7 +496,6 @@ fn tag_length(text: &str) -> Option<usize> {
     (text.as_bytes()[end] == b'>').then_some(end + 1)
 }
 
-/// The news that the pull request `number` at `url`, as `read`, merged or closed, which ends its watch.
 fn ended(number: u64, url: &str, read: &Read) -> News {
     let merged = read.state == PullRequestState::Merged;
     let how = match merged {
@@ -552,8 +517,6 @@ fn ended(number: u64, url: &str, read: &Read) -> News {
     }
 }
 
-/// The news that the pull request `number` at `url` could not be read [`READ_FAILURE_LIMIT`] times in a row, which
-/// ends its watch.
 fn gave_up(number: u64, url: &str) -> News {
     News {
         text: format!(
@@ -566,32 +529,24 @@ fn gave_up(number: u64, url: &str) -> News {
     }
 }
 
-/// The items of the agent's tool calls, completed since `member`'s watch began, that ran the user's `gh` to merge or
-/// close its pull request, as [`closes`] reads each.
 fn closing_calls(member: &Watched) -> Vec<ItemId> {
     let commands = member.thread.commands_since(member.watch.since).into_iter();
     commands.filter(|(_, call)| closes(call, member.link.number)).map(|(item, _)| item).collect()
 }
 
-/// Whether one of `closing`, the items of the agent's commands to merge or close a pull request, is not among those
-/// `answered`, which had completed by a read that found the pull request open.
 fn unanswered(closing: &[ItemId], answered: &[ItemId]) -> bool {
     closing.iter().any(|item| !answered.contains(item))
 }
 
-/// Whether `call`, a command line the agent ran, ran the user's `gh` to merge or close the pull request `number`,
-/// naming it or naming none, as on the thread's own branch, as T3 Code reads such a command.
+/// Naming none counts too, as `gh` then acts on the thread's own branch.
 fn closes(call: &str, number: u64) -> bool {
     closings(call).any(|named| named.is_none_or(|named| named == number))
 }
 
-/// Whether `call`, a command line the agent ran, ran the user's `gh` to merge or close a pull request, whichever.
 pub(crate) fn closes_any(call: &str) -> bool {
     closings(call).next().is_some()
 }
 
-/// For each command of `call` that runs the user's `gh` to merge or close a pull request, the one it names, if it
-/// names one.
 fn closings(call: &str) -> impl Iterator<Item = Option<u64>> {
     call.split(['\n', ';', '&', '|']).filter_map(|command| {
         // Found among the words between spaces, so that a command a shell is handed whole, as in
@@ -616,10 +571,8 @@ fn closings(call: &str) -> impl Iterator<Item = Option<u64>> {
     })
 }
 
-/// The words of `text` as T3 Code reads a command's, so that a number inside a quoted subject is no word of its own:
-/// each run in double quotes, in which a backslash keeps the character after it, or in single quotes, either running
-/// to the end if it is not closed, or else of other characters than spaces and quotes, a backslash keeping the one
-/// after it; each with whether it is that last, bare kind.
+/// Quotes are read so that a number inside a quoted subject is no word of its own; an unclosed quote runs to the end.
+/// Each word comes with whether it was bare.
 fn shell_words(text: &str) -> Vec<(bool, &str)> {
     let (mut words, mut rest) = (Vec::new(), text.trim_start());
     while let Some(first) = rest.chars().next() {
@@ -639,7 +592,6 @@ fn shell_words(text: &str) -> Vec<(bool, &str)> {
     words
 }
 
-/// The pull request a word of a command names, as `7`, `#7`, `--number=7`, or an address ending `/pull/7`.
 fn named_number(word: &str) -> Option<u64> {
     let digits =
         |text: &str| (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())).then(|| text.parse().ok())?;
@@ -654,42 +606,36 @@ fn named_number(word: &str) -> Option<u64> {
     ["/pull", "/pulls", "/merge_requests"].iter().any(|end| path.ends_with(end)).then(|| digits(number))?
 }
 
-/// Milliseconds since the Unix epoch now.
+/// Milliseconds since the Unix epoch.
 pub(crate) fn now() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The pull request a link names.
 pub(crate) fn target_of(link: &PullRequestLink) -> Option<Target> {
     Target::of(&link.host, &link.repository, link.number)
 }
 
-/// What the daemon keeps in memory of each watched pull request between its looks: the validators of its conditional
-/// requests, when it last read it and for which watches, and how many reads in a row failed.
 #[derive(Default)]
 pub(crate) struct Memory(HashMap<String, Kept>);
 
 #[derive(Default)]
 struct Kept {
     validators: Validators,
-    /// When it was last read, or none where it is to be read on the next look.
+    /// `None` where it is to be read on the next look.
     read_at: Option<u64>,
-    /// The watches it was last read for, by when each began, each with the agent's commands to merge or close it that
-    /// had completed by that read, which found it open or failed: as T3 Code counts such a command only until the read
-    /// at its end, whether or not that read succeeds, they are not taken for what merged or closed it.
+    /// Keyed by when each watch began, with the agent's commands to merge or close that had completed by the last read.
+    /// Such a command counts only until the read at its end, whether or not that read succeeds.
     watches: HashMap<u64, Vec<ItemId>>,
     failures: u32,
 }
 
-/// One watch of a pull request, with the thread that holds it.
 struct Watched {
     thread: Arc<Thread>,
     link: PullRequestLink,
     watch: PullRequestWatch,
 }
 
-/// Looks at every watch every [`SWEEP`], from now on.
 pub(crate) async fn run(daemon: Arc<Daemon>) {
     let mut memory = Memory::default();
     let mut sweeps = tokio::time::interval(SWEEP);
@@ -700,8 +646,6 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
     }
 }
 
-/// Looks, at `now`, at every watch the daemon's threads hold, reading each pull request that changed, or that a watch
-/// is due to read, and records and tells what each read found; a child thread's watch ends unread.
 pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
     let mut groups: Vec<(String, Target, Vec<Watched>)> = Vec::new();
     for thread in daemon.threads() {
@@ -759,7 +703,6 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
         let read = match read(git, &folder, &target).await {
             Ok(read) => read,
             Err(why) => {
-                // As in T3 Code, a command counts only until the read at its end, which failing does not change.
                 kept.watches = answered;
                 // The validators may already have taken the change this read was to see, so the next look reads.
                 kept.read_at = None;
@@ -795,8 +738,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
     }
 }
 
-/// Whether a read failed for GitHub being out of reach or refusing for the moment, which a watch waits out, rather
-/// than for a reason that keeps it from reading at all.
+/// Out of reach or refusing for the moment: a watch waits these out rather than counting them as failures.
 fn out_of_reach(why: &str) -> bool {
     let why = why.to_lowercase();
     ["error connecting to", "rate limit", "http 5", "timeout", "did not finish within", "could not resolve host"]

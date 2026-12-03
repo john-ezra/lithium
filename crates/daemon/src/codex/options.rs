@@ -1,17 +1,13 @@
-//! The options Codex offers beside a model, as T3 Code offers them from Codex's own list of its models: how hard the
-//! model reasons, and the service tier it answers on, a faster one among them where Codex offers one.
-
 use super::protocol::ModelEntry;
 use lithium_protocol::{ModelOption, OptionValue};
 
-/// The ids of the options, by which a selection names them.
+/// A selection names the options by these ids.
 pub(super) const EFFORT: &str = "reasoningEffort";
 pub(super) const SERVICE_TIER: &str = "serviceTier";
 
-/// The id of the service tier Codex runs on unless told otherwise, which Codex's list does not name.
+/// The tier Codex runs on unless told otherwise, which Codex's list does not name.
 const STANDARD: &str = "default";
 
-/// What a reasoning effort is called, as T3 Code calls it, or its own id where T3 Code does not name it.
 fn effort_label(effort: &str) -> &str {
     match effort {
         "none" => "None",
@@ -26,8 +22,6 @@ fn effort_label(effort: &str) -> &str {
     }
 }
 
-/// The options Codex's list offers beside the model `entry`: its reasoning efforts, Codex's default among them, and
-/// its service tiers after the standard one, the default being the one Codex's list says or else the standard.
 pub(super) fn model_options(entry: &ModelEntry) -> Vec<ModelOption> {
     let value = |id: &str, label: &str, description: &str, default: bool| OptionValue {
         id: id.to_owned(),

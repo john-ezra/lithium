@@ -1,8 +1,3 @@
-//! A thread's Git actions, as T3 Code runs them from its Git control: a commit, with a message the user wrote or one
-//! his provider writes, on the branch the folder is on or on a new one named for it; a push; a pull request of the
-//! branch, opened through the user's own `gh`; each of those after the ones before it, as one action; and a pull.
-//! Each says how far it has got as it goes, and what it came to at its end.
-
 mod prompts;
 
 use crate::git::Git;
@@ -19,29 +14,23 @@ use prompts::{CommitAsked, PrAsked, Style};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// What a thread's Git action is carried out with.
 pub(crate) struct Acting {
     pub(crate) git: Git,
     pub(crate) thread: Arc<Thread>,
     pub(crate) heads: Heads,
-    /// Who writes what the action needs written.
     pub(crate) writer: Writer,
 }
 
-/// Why a Git action came to nothing more, for the user.
 pub(crate) struct Failed {
     pub(crate) title: &'static str,
     pub(crate) reason: String,
 }
 
-/// The longest a pull request's title or a commit's subject is shown at the end of an action.
 const SHOWN: usize = 72;
 
-/// The most of the thread's conversation the writing of a pull request is given, its latest part.
+/// In bytes; the latest part is the one kept.
 const THREAD_GIVEN: usize = 16_000;
 
-/// Carries out `act` in the folder of the thread `acting` holds, telling `progress` of each step as it begins, and has
-/// the thread told where its folder stands once it has ended, however it ends.
 pub(crate) async fn act(acting: Acting, act: GitAct, progress: impl Fn(&str)) -> Result<GitDone, Failed> {
     let Acting { git, thread, heads, writer } = acting;
     let folder = PathBuf::from(thread.folder());
@@ -57,10 +46,8 @@ pub(crate) async fn act(acting: Acting, act: GitAct, progress: impl Fn(&str)) ->
     done
 }
 
-/// Tells `tell` where `folder` stands for its Git actions, as [`status`] reads it, at once, from what the repository
-/// holds; and, as T3 Code's status keeps a branch's upstream current, has the upstream fetched meanwhile, as
-/// [`Git::refresh_upstream`] does, and tells once more where a fetch that ends soon leaves the folder standing
-/// otherwise. So no read waits on a remote, and none fails for one.
+/// Tells at once from what the repository holds, and again if the upstream's fetch ends soon and changes that, so that
+/// no read waits on a remote or fails for one.
 pub(crate) async fn tell_status<F: Future<Output = ()>>(
     git: &Git,
     folder: &Path,
@@ -79,12 +66,9 @@ pub(crate) async fn tell_status<F: Future<Output = ()>>(
     }
 }
 
-/// Where `folder` stands for its Git actions, as [`Git::action_status`] reads it, with how its branch's pull request
-/// stands, as T3 Code reads that of GitHub: none for a branch the primary remote does not have, and only an open one
-/// for the default branch. A branch whose commit is the head of a pull request merged into the default branch counts
-/// nothing ahead of it, as a squash or a rebase merge never makes the commit part of the default branch. `syncing`
-/// is told how the lookup found the pull request, which the threads that link it then learn. The error says, for the
-/// user, why Git cannot say where the folder stands; GitHub not saying leaves the pull request unknown.
+/// A branch whose commit is the head of a pull request merged into the default branch counts nothing ahead of it, since
+/// a squash or a rebase merge never makes the commit part of the default branch. GitHub not answering leaves the pull
+/// request unknown.
 async fn status(git: &Git, folder: &Path, syncing: &Syncing) -> Result<GitStatus, String> {
     let mut status = git.action_status(folder).await?;
     let (Some(branch), Some(remote)) = (status.branch.clone(), git.primary_remote(folder).await) else {
@@ -114,7 +98,6 @@ async fn status(git: &Git, folder: &Path, syncing: &Syncing) -> Result<GitStatus
     Ok(status)
 }
 
-/// What a client asked to be run.
 struct Run<'a> {
     action: GitAction,
     message: Option<&'a str>,
@@ -122,19 +105,15 @@ struct Run<'a> {
     files: Option<&'a [String]>,
 }
 
-/// A pull request as its agent wrote it, to be opened of the thread's branch.
 pub(crate) struct Given<'a> {
     pub(crate) title: &'a str,
     pub(crate) body: &'a str,
-    /// The branch it goes into, unless it goes into the branch's own base.
+    /// `None` for the branch's own base.
     pub(crate) base: Option<&'a str>,
     pub(crate) draft: bool,
 }
 
-/// Pushes the folder's branch of the thread `acting` holds where the remote lacks its commits, as the Git action that
-/// opens a pull request does, and opens the pull request `given`, which is linked to the thread, or finds the one open
-/// for the branch, which `given` makes a draft where it asks; and has the thread told where its folder stands once it
-/// has ended, however it ends. The error says, for the agent, why there is none.
+/// The error is read by the agent.
 pub(crate) async fn open_given(acting: Acting, given: Given<'_>) -> Result<Opened, String> {
     let Acting { git, thread, heads, writer } = acting;
     let folder = PathBuf::from(thread.folder());
@@ -144,14 +123,12 @@ pub(crate) async fn open_given(acting: Acting, given: Given<'_>) -> Result<Opene
     opened
 }
 
-/// A commit's message, and the branch it is to go on, if it goes on a new one.
 struct Suggestion {
     subject: String,
     body: String,
     branch: Option<String>,
 }
 
-/// A Git action under way, with what it has read once of the repository.
 struct Action<'a> {
     git: &'a Git,
     folder: &'a Path,
@@ -252,8 +229,7 @@ impl Action<'_> {
         Ok(summary(made_branch, committed, pushed, opened))
     }
 
-    /// The message of a commit of `files`, or of everything, and a branch for it where `with_branch` asks for one:
-    /// `message`, where the user wrote one, and else what the user's provider writes; or `None` where there is nothing to commit.
+    /// `None` where there is nothing to commit.
     async fn suggest(
         &mut self,
         branch: Option<&str>,
@@ -282,8 +258,7 @@ impl Action<'_> {
         Ok(Some(Suggestion { subject, body: said("body").trim().to_owned(), branch }))
     }
 
-    /// Refuses to open a pull request of `branch` into itself, as one of a branch whose pull request would go to the
-    /// branch it is pushed to would be, unless one is open already, before anything is committed or pushed.
+    /// Must run before anything is committed or pushed.
     async fn ensure_head_is_not_base(&mut self, branch: &str, upstream: Option<&str>) -> Result<(), String> {
         let base = self.base(branch, upstream).await;
         if base != branch || github::open_pull_request(self.git, self.folder, branch).await?.is_some() {
@@ -292,7 +267,6 @@ impl Action<'_> {
         Err(format!("{base} is the base branch. Check out a feature branch to create a PR."))
     }
 
-    /// Opens the pull request `given`, as the Git action that opens one does, but with no commit.
     async fn push_and_open(&mut self, given: Given<'_>) -> Result<Opened, String> {
         let status = self.git.branch_state(self.folder).await?;
         let Some(branch) = &status.branch else {
@@ -305,9 +279,6 @@ impl Action<'_> {
         self.open_pull_request(&|_| {}, Some(given)).await
     }
 
-    /// Opens a pull request of the folder's branch, `given` where the agent wrote it and else written by the user's
-    /// provider, and
-    /// links it to the thread; or finds the one open for the branch, which is linked too.
     async fn open_pull_request(
         &mut self,
         progress: &impl Fn(&str),
@@ -315,8 +286,7 @@ impl Action<'_> {
     ) -> Result<Opened, String> {
         let opened = self.find_or_open(progress, given).await?;
         if let Some(mut link) = opened.url.as_deref().and_then(|url| link_to(url, LinkSource::Created)) {
-            // The link reads as GitHub has the pull request from the start; one a failed read leaves unread is read
-            // as any link made unread is.
+            // A failed read leaves the link unread, to be read later as any unread link is.
             if let Some(target) = github::Target::parse(&link.url) {
                 let read = pulls::head_and_snapshot(self.git, self.folder, &target).await;
                 link.snapshot = read.ok().map(|(_, snapshot)| snapshot);
@@ -389,8 +359,6 @@ impl Action<'_> {
         self.create(progress, &base, &branch, &title, &body, false).await
     }
 
-    /// Opens a pull request of `branch` into `base`, titled `title` and described by `body`, as a draft where `draft`
-    /// asks.
     async fn create(
         &self,
         progress: &impl Fn(&str),
@@ -413,9 +381,6 @@ impl Action<'_> {
         })
     }
 
-    /// The branch a pull request of `branch` goes into, as T3 Code finds it: the base recorded for the branch, then
-    /// the branch it tracks where that is another, then GitHub's default branch, then the primary remote's, and else
-    /// `main`.
     async fn base(&self, branch: &str, upstream: Option<&str>) -> String {
         for key in ["t3-merge-base", "gh-merge-base"] {
             if let Some(base) = self.git.setting(self.folder, &format!("branch.{branch}.{key}")).await {
@@ -440,8 +405,6 @@ impl Action<'_> {
         "main".to_owned()
     }
 
-    /// What a pull request into `base` is measured from: the primary remote's copy of it, where the repository has
-    /// one, and else the branch itself.
     async fn range_base(&self, base: &str) -> String {
         if let Some(remote) = self.git.primary_remote(self.folder).await {
             let tracking = format!("refs/remotes/{remote}/{base}");
@@ -452,7 +415,6 @@ impl Action<'_> {
         base.to_owned()
     }
 
-    /// Reads how the repository's commits are written, once for the action.
     async fn read_style(&mut self) {
         if self.style.is_none() {
             let subjects = self.git.recent_subjects(self.folder).await;
@@ -464,7 +426,6 @@ impl Action<'_> {
     }
 }
 
-/// A pull request an action opened, or found open.
 pub(crate) struct Opened {
     pub(crate) created: bool,
     number: Option<u64>,
@@ -472,7 +433,6 @@ pub(crate) struct Opened {
     title: String,
 }
 
-/// The link of the pull request at `url` to a thread, made as `source` says, if `url` is a pull request's address.
 pub(crate) fn link_to(url: &str, source: LinkSource) -> Option<PullRequestLink> {
     let target = github::Target::parse(url)?;
     let repository = target.repository();
@@ -488,7 +448,6 @@ pub(crate) fn link_to(url: &str, source: LinkSource) -> Option<PullRequestLink> 
     })
 }
 
-/// What an action came to, as T3 Code tells the user.
 fn summary(
     branch: Option<String>,
     committed: Option<(String, String)>,
@@ -511,7 +470,6 @@ fn summary(
     GitDone { title, description, branch, pull_request }
 }
 
-/// `text` cut to [`SHOWN`] characters, marked where it was cut, or `None` for none.
 fn shown(text: &str) -> Option<String> {
     if text.is_empty() {
         return None;
@@ -522,7 +480,6 @@ fn shown(text: &str) -> Option<String> {
     Some(format!("{}...", text.chars().take(SHOWN - 3).collect::<String>().trim_end()))
 }
 
-/// A message the user wrote, its first line the subject and the rest the body, or `None` for one with no subject.
 fn own_message(message: &str) -> Option<(String, String)> {
     let message = message.replace("\r\n", "\n");
     let mut lines = message.trim().splitn(2, '\n');
@@ -530,8 +487,6 @@ fn own_message(message: &str) -> Option<(String, String)> {
     (!subject.is_empty()).then(|| (subject.to_owned(), lines.next().unwrap_or_default().trim().to_owned()))
 }
 
-/// `raw` as a part of a branch's name, as T3 Code makes one: lowercase letters, digits, `/`, `_`, and `-`, any run of
-/// anything else one `-`, at most 64 characters, and `update` for nothing.
 pub(crate) fn branch_fragment(raw: &str) -> String {
     let edge = |c: char| matches!(c, '.' | '/' | '_' | '-') || c.is_whitespace();
     let lowered: String = raw.trim().to_lowercase().chars().filter(|c| !matches!(c, '\'' | '"' | '`')).collect();
@@ -550,14 +505,11 @@ pub(crate) fn branch_fragment(raw: &str) -> String {
     if fragment.is_empty() { "update".to_owned() } else { fragment.to_owned() }
 }
 
-/// A branch's name for a change described as `raw`, under `feature/` unless it names a folder of its own.
 fn feature_branch_name(raw: &str) -> String {
     let fragment = branch_fragment(raw);
     if fragment.contains('/') { fragment } else { format!("feature/{fragment}") }
 }
 
-/// `preferred`, as a feature branch's name, with a number after each part of it that a branch among `existing`
-/// already takes, or that a branch is under, for its last.
 fn unused_feature_branch(existing: &[String], preferred: &str) -> String {
     let preferred = preferred.trim();
     let wanted = feature_branch_name(if preferred.is_empty() { "feature/update" } else { preferred });
@@ -580,8 +532,6 @@ fn unused_feature_branch(existing: &[String], preferred: &str) -> String {
     resolved
 }
 
-/// The thread's conversation, the user's messages and the agent's replies, oldest first, its latest part where it is
-/// long.
 fn conversation(thread: &Snapshot) -> String {
     let said: Vec<String> = thread
         .items
@@ -608,7 +558,6 @@ fn conversation(thread: &Snapshot) -> String {
     kept.join("\n\n")
 }
 
-/// What T3 Code calls the program of the agent `agent`, which made a change.
 fn harness(agent: &str) -> &'static str {
     match agent {
         "claude" => "Claude",
@@ -632,7 +581,6 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::broadcast;
 
-    /// A new branch's name never takes one that is there, and never one a branch there is under.
     #[test]
     fn a_feature_branch_takes_a_name_no_branch_has() {
         let existing = ["feature/add-login".to_owned(), "feature/add-login-2".to_owned(), "fix/x/y".to_owned()];
@@ -641,16 +589,12 @@ mod tests {
         assert_eq!(feature_branch_name("  Fix the 'parser'.  "), "feature/fix-the-parser");
     }
 
-    /// Writes the program `name` into `folder`, to run as `script`.
     fn program(folder: &Path, name: &str, script: &str) {
         let path = folder.join(name);
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// Commit, push, and PR, from a branch that tracks the remote's `main`, commits only the files chosen with the
-    /// message the provider wrote from them, publishes the branch under its own name and never to `main`, and opens
-    /// its pull request into `main`, which `gh` is asked to do and nothing else of GitHub.
     #[tokio::test(flavor = "multi_thread")]
     async fn commit_push_and_pr_commits_the_chosen_files_and_publishes_the_branch_under_its_own_name() {
         let directory = TestDirectory::new();

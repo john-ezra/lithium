@@ -1,8 +1,4 @@
-//! `link_pull_request`, `link_pull_requests`, `unlink_pull_request`, `unlink_pull_requests`, and
-//! `list_thread_pull_requests`: an agent keeps a pull request with a thread, or several, takes one away, or those last
-//! read in some state, and lists those a thread holds, as T3 Code's agents do. A link's making waits for nothing of
-//! GitHub: the pull request newly linked is read once it is, by [`crate::sync`], as T3 Code reads a link once it is
-//! made, so that the link says how the pull request stands.
+//! A link's making waits for nothing of GitHub: [`crate::sync`] reads a newly linked pull request once it is linked.
 
 use super::Caller;
 use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
@@ -15,7 +11,6 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
-/// How many of a thread's pull requests one listing gives.
 const PAGE: usize = 50;
 
 pub(super) const LINK: Tool = Tool {
@@ -101,17 +96,14 @@ pub(super) const LIST: Tool = Tool {
     call: list,
 };
 
-/// The schema of a thread's id, which defaults to the caller's.
 fn thread_schema() -> Value {
     json!({"type": "integer", "minimum": 0, "description": "The thread. Defaults to this one."})
 }
 
-/// The schema of a list of pull request states, of at least `fewest`.
 fn states_schema(fewest: usize) -> Value {
     json!({"type": "array", "items": {"type": "string", "enum": ["open", "closed", "merged"]}, "minItems": fewest})
 }
 
-/// The schema of what names a pull request to link: its address, or its repository and number, with its host.
 pub(super) fn target_input() -> Value {
     let mut schema = json!({
         "type": "object",
@@ -129,7 +121,6 @@ pub(super) fn target_input() -> Value {
     schema
 }
 
-/// What names a pull request, and the thread it is of.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Named {
@@ -141,13 +132,11 @@ pub(super) struct Named {
 }
 
 impl Named {
-    /// The thread named, or the caller's.
     pub(super) fn thread(&self, caller: &Caller) -> Result<Arc<Thread>, Failure> {
         thread_of(caller, self.thread_id)
     }
 }
 
-/// The thread `id` names, or the caller's.
 fn thread_of(caller: &Caller, id: Option<u64>) -> Result<Arc<Thread>, Failure> {
     let id = id.map_or(caller.thread, ThreadId);
     caller.daemon.thread(id).ok_or_else(|| match id == caller.thread {
@@ -156,8 +145,6 @@ fn thread_of(caller: &Caller, id: Option<u64>) -> Result<Arc<Thread>, Failure> {
     })
 }
 
-/// The pull request `named` names, as T3 Code finds one: by its address, or by its repository and number on the host
-/// given, or else on the host of the repository of the thread's folder.
 pub(super) async fn target(caller: &Caller, thread: &Thread, named: &Named) -> Result<Target, Failure> {
     if let Some(url) = &named.url {
         return Target::parse(url)
@@ -175,7 +162,6 @@ pub(super) async fn target(caller: &Caller, thread: &Thread, named: &Named) -> R
     Target::of(&host, repository, number).ok_or_else(|| invalid("Pass repository as owner/repo, without the host."))
 }
 
-/// The host of the primary remote of the repository `folder` is in, if it has one Lithium can read.
 async fn remote_host(caller: &Caller, folder: &Path) -> Option<String> {
     let git = caller.daemon.git();
     let remote = git.primary_remote(folder).await?;
@@ -206,7 +192,6 @@ fn link(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> Call
     })
 }
 
-/// The link an agent makes to `target`.
 pub(super) fn agent_link(target: &Target) -> PullRequestLink {
     PullRequestLink {
         host: target.host.clone(),
@@ -259,12 +244,10 @@ fn link_many(caller: Caller, arguments_given: serde_json::Map<String, Value>) ->
     })
 }
 
-/// Whether `one` and `other` name the same pull request.
 fn same(one: &Target, other: &Target) -> bool {
     (&one.host, &one.owner, &one.name, one.number) == (&other.host, &other.owner, &other.name, other.number)
 }
 
-/// The numbers of `targets`, by their repository, in the order each repository first comes.
 fn by_repository(targets: &[&Target]) -> Vec<Value> {
     let mut groups: Vec<(String, String, Vec<u64>)> = Vec::new();
     for target in targets {
@@ -348,7 +331,6 @@ fn list(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> Call
                 .map_err(|_| invalid("This cursor is not from this tool. Pass a nextCursor from its last result."))?,
             None => 0,
         };
-        // One never read is taken as open, as T3 Code takes one.
         let state = |link: &PullRequestLink| link.snapshot.as_ref().map_or(PullRequestState::Open, |read| read.state);
         let linked: Vec<PullRequestLink> = (thread.pull_requests().into_iter())
             .filter(|link| listing.states.as_ref().is_none_or(|states| states.contains(&state(link))))
@@ -359,7 +341,6 @@ fn list(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> Call
     })
 }
 
-/// A linked pull request as a listing of a thread's tells of it.
 fn entry(link: &PullRequestLink) -> Value {
     let source = match link.source {
         LinkSource::Created => "created",

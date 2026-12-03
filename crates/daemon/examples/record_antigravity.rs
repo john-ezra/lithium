@@ -1,12 +1,11 @@
-//! Records a conversation with Antigravity, spoken to `agy acp` over its standard input and output, for the daemon's
-//! tests to replay. It is a developer's tool, run on purpose for a throwaway conversation in a scratch folder about
-//! nothing real; the daemon never records anything.
+//! Records a conversation with Antigravity's `agy acp` for the daemon's tests to replay. Run it for a throwaway
+//! conversation in a scratch folder about nothing real.
 //!
 //! ```sh
 //! cargo run --example record_antigravity -- <recording> <folder> <step>...
 //! ```
 //!
-//! It starts `agy acp` in `<folder>`, opens a new session there, and takes the steps in order:
+//! The steps, taken in order in a new session in `<folder>`:
 //!
 //! - `say=<text>` sends `<text>` as a prompt and reads until the turn ends;
 //! - `cancel=<text>` does too, and cancels the turn once its reply has begun;
@@ -15,10 +14,8 @@
 //! - `wait=<seconds>` reads whatever `agy` writes for that long, with no prompt;
 //! - `restart` ends `agy`, starts it again, and resumes the session.
 //!
-//! The recording is lines of JSON: `{"process": "start"}` as each `agy` starts, then `{"sent": <line>}` for each line
-//! written to it and `{"received": <line>}` for each line it wrote, exactly as written. Requests are numbered from 0
-//! in each process, as the daemon numbers them. Before checking a recording in, read every line of it and replace
-//! whatever identifies the user, the machine, or the account, the folder's path included.
+//! Requests are numbered from 0 in each process, as the daemon numbers them. Before checking a recording in, read every
+//! line of it and replace whatever identifies the user, the machine, or the account, the folder's path included.
 
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -117,7 +114,6 @@ impl<'a> Agy<'a> {
         self.input.write_all(text.as_bytes()).await.map_err(|error| error.to_string())
     }
 
-    /// Sends a request and reads until its response, returning its result.
     async fn call(&mut self, method: &str, params: Value, answers: &mut VecDeque<&str>) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
@@ -160,7 +156,6 @@ impl<'a> Agy<'a> {
         }
     }
 
-    /// The next line `agy` wrote, as JSON, having answered it if it is a request, or `None` once its output ends.
     async fn next(&mut self, answers: &mut VecDeque<&str>) -> Result<Option<Value>, String> {
         let Some(line) = self.output.next_line().await.map_err(|error| error.to_string())? else {
             return Ok(None);
@@ -196,7 +191,6 @@ impl<'a> Agy<'a> {
         Ok(Some(value))
     }
 
-    /// Closes `agy`'s input, reads what it still writes, and waits a few seconds for it to exit before killing it.
     async fn end(mut self) {
         drop(self.input);
         let reading = async {

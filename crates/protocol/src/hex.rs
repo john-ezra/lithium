@@ -1,11 +1,9 @@
-//! Bytes written as lowercase hexadecimal digits, two to a byte, the one form the protocol writes them in.
+//! Lowercase only, the one form the protocol writes bytes in.
 
-/// Writes `bytes` as lowercase hexadecimal digits.
 pub(crate) fn write(bytes: &[u8], formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     bytes.iter().try_for_each(|byte| write!(formatter, "{byte:02x}"))
 }
 
-/// The `N` bytes `text` writes in lowercase hexadecimal digits, if it is exactly that.
 pub(crate) fn parse<const N: usize>(text: &str) -> Option<[u8; N]> {
     let nibble = |digit: u8| match digit {
         b'0'..=b'9' => Some(digit - b'0'),

@@ -1,9 +1,4 @@
-//! How a query matches what is searched by name, as T3 Code's command palette matches it, on both ends: the daemon
-//! finds threads by it, and the interface ranks its commands and projects, and the groups of what it lists, by it.
-//!
-//! Matching ignores case. A word of the query matches best whole, then at the start of a word, then joined to the
-//! next word, then with one letter wrong, and inside a word only in a thread's title and only from four letters;
-//! words in double quotes match only together, as typed.
+//! Shared by the daemon, which finds threads by it, and the interface, which ranks its commands and projects by it.
 
 use crate::{Hint, HintField, Marked, folded};
 
@@ -13,15 +8,15 @@ pub const MID_WORD: f64 = 0.3;
 const TYPO: f64 = 0.45;
 const JOINED_WORDS: f64 = 0.6;
 
-/// Words a phrase-like query carries that a title may leave out.
+/// A phrase-like query carries these, and a title may leave them out.
 const FILLER_WORDS: &[&str] = &["a", "an", "and", "for", "in", "of", "on", "the", "to", "with"];
 
-/// The prefix of the branches the daemon names itself, which nearly every thread in a worktree has, and so tells
-/// threads apart by nothing.
+/// Nearly every thread in a worktree has it, so it tells threads apart by nothing.
 const DAEMON_BRANCHES: &str = "lithium-";
 
-/// The quality below which a match only in keywords holds its group, so that hidden terms never lift a group above
-/// one whose names match; and the fewest meaningful characters of a query that matches a keyword by its start.
+/// `KEYWORD_QUALITY` caps the group of a match only in keywords, so that hidden terms never lift a group above one
+/// whose names match. `KEYWORD_QUERY_LEAST` is the fewest meaningful characters of a query that matches a keyword by
+/// its start.
 const KEYWORD_QUALITY: f64 = 0.65;
 const KEYWORD_QUERY_LEAST: usize = 4;
 
@@ -29,19 +24,16 @@ pub fn alphanumeric(character: char) -> bool {
     character.is_alphanumeric()
 }
 
-/// Whether `character` is an emoji or another symbol, which can be searched for, and so starts a word.
+/// Can be searched for, so it starts a word.
 pub fn symbol(character: char) -> bool {
     matches!(u32::from(character), 0x2190..=0x21FF | 0x2300..=0x23FF | 0x2460..=0x27BF | 0x2900..=0x2BFF | 0x1F000..=0x1FAFF)
 }
 
-/// Whether `character` is a Chinese or Japanese one, each of which starts a word, as such text has no spaces.
+/// Each starts a word, as such text has no spaces.
 pub fn cjk(character: char) -> bool {
     matches!(u32::from(character), 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
 }
 
-/// Whether `character` starts a word after `previous` and `before_previous`: after anything but a letter or a digit,
-/// at a change of case into a capital, at the last capital of an acronym before a lowercase letter, between a digit
-/// and a letter, and at every Chinese or Japanese character; never after an apostrophe within a word.
 pub fn word_start(before_previous: Option<char>, previous: Option<char>, character: char, next: Option<char>) -> bool {
     let after_apostrophe =
         previous.is_some_and(|previous| matches!(previous, '\'' | '’')) && before_previous.is_some_and(alphanumeric);
@@ -56,7 +48,6 @@ pub fn word_start(before_previous: Option<char>, previous: Option<char>, charact
         || cjk(character)
 }
 
-/// Where `needle` is in `haystack`, from `from` on.
 pub fn find(haystack: &[char], needle: &[char], from: usize) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
@@ -64,7 +55,6 @@ pub fn find(haystack: &[char], needle: &[char], from: usize) -> Option<usize> {
     (from..=haystack.len() - needle.len()).find(|&at| haystack[at..].starts_with(needle))
 }
 
-/// Every place `needle` is in `haystack`, overlapping ones included.
 pub fn places<'a>(haystack: &'a [char], needle: &'a [char]) -> impl Iterator<Item = usize> + 'a {
     let mut from = 0;
     std::iter::from_fn(move || {
@@ -74,7 +64,6 @@ pub fn places<'a>(haystack: &'a [char], needle: &'a [char]) -> impl Iterator<Ite
     })
 }
 
-/// A text folded, with where its words start.
 pub struct Field {
     pub text: Vec<char>,
     starts: Vec<bool>,
@@ -96,8 +85,6 @@ impl Field {
         self.starts.get(index).copied().unwrap_or(false)
     }
 
-    /// Where the word at `index` ends: at the next word's start or at the first character that is neither a letter
-    /// nor a digit.
     fn word_end(&self, index: usize) -> usize {
         let mut end = index + 1;
         while end < self.text.len() && !self.starts[end] && alphanumeric(self.text[end]) {
@@ -106,13 +93,11 @@ impl Field {
         end
     }
 
-    /// Whether a match ending at `end` ends a word.
     fn ends_word(&self, end: usize) -> bool {
         end >= self.text.len() || self.starts[end] || !alphanumeric(self.text[end])
     }
 }
 
-/// How well a word of the query matched a field, and where, with the separate stretches of words typed together.
 #[derive(Clone, Debug)]
 struct TokenMatch {
     score: f64,
@@ -121,15 +106,11 @@ struct TokenMatch {
     letters: Option<Vec<(usize, usize)>>,
 }
 
-/// Whether `token` opens with punctuation, as ".ts" does, which brings its own boundary.
+/// As ".ts" does, which brings its own word boundary.
 pub fn own_boundary(token: &[char]) -> bool {
     token.first().is_some_and(|&first| !alphanumeric(first) && !symbol(first))
 }
 
-/// How well `token` matches `field`: whole at a word's start, else at a word's start as the start of a longer word,
-/// else, from four characters and where `mid_word` allows, inside a word; then, in the `primary` field, as words typed
-/// together; then, with `typos`, from three characters and with a letter, as a word with one edit, its first letter
-/// kept but where its first two are swapped.
 fn match_token(field: &Field, token: &[char], typos: bool, primary: bool, mid_word: bool) -> Option<TokenMatch> {
     let mut best: Option<TokenMatch> = None;
     let brings_boundary = own_boundary(token);
@@ -191,8 +172,7 @@ fn match_token(field: &Field, token: &[char], typos: bool, primary: bool, mid_wo
     best
 }
 
-/// Whether `left` and `right` are one substitution, insertion, deletion, or swap of neighbours apart; with
-/// `swap_only`, one swap.
+/// One substitution, insertion, deletion, or swap of neighbours; with `swap_only`, one swap.
 fn within_one_edit(left: &[char], right: &[char], swap_only: bool) -> bool {
     if left.len().abs_diff(right.len()) > usize::from(!swap_only) {
         return false;
@@ -209,8 +189,8 @@ fn within_one_edit(left: &[char], right: &[char], swap_only: bool) -> bool {
     swapped || left == right || left_tail == right_tail || left_tail == right || left == right_tail
 }
 
-/// `token` as whole words typed together at word starts of `field`, as "vscode" for "VS Code". Short words followed by
-/// a short prefix are noise inside a title, so they count only at its start, before three letters, or as a whole word.
+/// As "vscode" for "VS Code". Short words followed by a short prefix are noise inside a title, so they count only at
+/// its start, before three letters, or as a whole word.
 fn joined_words(field: &Field, token: &[char]) -> Option<TokenMatch> {
     let first_start = field.starts.iter().position(|&starts| starts);
     for start in places(&field.text, &token[..1]) {
@@ -250,18 +230,14 @@ fn joined_words(field: &Field, token: &[char]) -> Option<TokenMatch> {
     None
 }
 
-/// A field of what is searched, weighed against the others.
 struct Weighted {
     field: Field,
     weight: f64,
-    /// Where a thread lives, which helps a match without making it strong.
+    /// Helps a match without making it strong.
     context: bool,
-    /// Whether a word may match inside a word here, as only a thread's title allows.
     mid_word: bool,
-    /// Whether only a whole word counts here, as for a short query against a keyword.
     whole_words: bool,
-    /// Whether only a match at a word's start counts here, without typos, as for a keyword, which the user does not
-    /// see and so could not tell why a loose match of it was listed.
+    /// The user does not see a keyword, so could not tell why a loose match of it was listed.
     keyword: bool,
     empty: bool,
 }
@@ -281,7 +257,6 @@ impl Weighted {
     }
 }
 
-/// How well a query matched a thread's fields.
 #[derive(Debug)]
 struct FieldsMatch {
     /// From about 0.3, inside a word, to 1.5, the whole title.
@@ -290,17 +265,14 @@ struct FieldsMatch {
     whole_words: bool,
     /// Every word matched at a word's start, without a typo.
     strong: bool,
-    /// Where the first field matched.
     primary_ranges: Vec<(usize, usize)>,
 }
 
-/// A query between double quotes asks for its words together, as typed.
 fn exact_phrase(query: &str) -> Option<&str> {
     (query.chars().count() > 2 && query.starts_with('"') && query.ends_with('"')).then(|| &query[1..query.len() - 1])
 }
 
-/// How well the folded `query` matches `fields`, the first of which is the name, or `None` if a word of it matches
-/// none: each word's best weighted match, averaged, with a bonus where the name holds the whole query, or is it.
+/// The first of `fields` is the name.
 fn match_fields(query: &str, fields: &[Weighted], typos: bool) -> Option<FieldsMatch> {
     if query.is_empty() {
         return None;
@@ -374,7 +346,6 @@ fn match_fields(query: &str, fields: &[Weighted], typos: bool) -> Option<FieldsM
     Some(FieldsMatch { quality, whole_words: !not_whole, strong, primary_ranges: merged(ranges) })
 }
 
-/// A quoted query: one field must hold its words together, as whole words.
 fn match_exact_phrase(phrase: &str, fields: &[Weighted]) -> Option<FieldsMatch> {
     let words: Vec<Vec<char>> =
         phrase.split(' ').filter(|word| !word.is_empty()).map(|w| w.chars().collect()).collect();
@@ -402,7 +373,6 @@ fn match_exact_phrase(phrase: &str, fields: &[Weighted]) -> Option<FieldsMatch> 
     Some(FieldsMatch { quality: best + bonus, whole_words: best >= WHOLE_WORD, strong: true, primary_ranges })
 }
 
-/// Where `words` stand side by side in `field` as whole words, whatever whitespace is between them.
 fn whole_phrase(field: &Field, words: &[Vec<char>]) -> Option<(usize, usize)> {
     let text = &field.text;
     let brings_boundary = own_boundary(&words[0]);
@@ -428,7 +398,6 @@ fn whole_phrase(field: &Field, words: &[Vec<char>]) -> Option<(usize, usize)> {
     None
 }
 
-/// `ranges` sorted, with those that touch or overlap joined.
 pub fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::new();
@@ -446,34 +415,29 @@ pub fn marked(ranges: &[(usize, usize)]) -> Vec<Marked> {
     ranges.iter().map(|&(start, end)| Marked { start: at(start), end: at(end) }).collect()
 }
 
-/// `query` without the quotes and spaces around it, so that its words never start or end with a quote.
+/// So that its words never start or end with a quote.
 pub fn unwrap_query(query: &str) -> &str {
     query.trim_matches(|character: char| {
         matches!(character, '"' | '\'' | '`' | '“' | '”' | '‘' | '’') || character.is_whitespace()
     })
 }
 
-/// Whether double quotes around the whole of `query` ask for its words together.
 pub fn is_exact(query: &str) -> bool {
     let trimmed = query.trim();
     let double = |character: Option<char>| matches!(character, Some('"' | '“' | '”'));
     trimmed.chars().count() > 2 && double(trimmed.chars().next()) && double(trimmed.chars().last())
 }
 
-/// The words of `query`, folded, one space between each.
 fn fold_query_words(query: &str) -> String {
     let folded: String = unwrap_query(query).chars().map(folded).collect();
     folded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `query` folded, and its words in straight double quotes if it asks for them together; empty where nothing is left
-/// to match.
 pub fn fold_search_query(query: &str) -> String {
     let words = fold_query_words(query);
     if !words.is_empty() && is_exact(query) { format!("\"{words}\"") } else { words }
 }
 
-/// `branch` as it is searched: without the prefix of a branch the daemon named, which would match nearly every thread.
 fn searchable_branch(branch: &str) -> &str {
     match branch.strip_prefix(DAEMON_BRANCHES) {
         Some(number) if !number.is_empty() && number.chars().all(|character| character.is_ascii_digit()) => number,
@@ -481,8 +445,7 @@ fn searchable_branch(branch: &str) -> &str {
     }
 }
 
-/// The folded `query` as a thread's fields are matched against it: without the prefix of a branch the daemon named,
-/// where a word of the query has it, so that it reaches the branch as it is searched.
+/// So that a word naming a daemon's branch reaches the branch as it is searched.
 fn thread_field_query(query: &str) -> String {
     let (phrase, words) = match exact_phrase(query) {
         Some(phrase) => (true, phrase),
@@ -493,7 +456,6 @@ fn thread_field_query(query: &str) -> String {
     if phrase && !stripped.is_empty() { format!("\"{stripped}\"") } else { stripped }
 }
 
-/// How a thread matched.
 pub struct ThreadMatch {
     pub quality: f64,
     pub whole_words: bool,
@@ -501,10 +463,8 @@ pub struct ThreadMatch {
     pub hint: Option<Hint>,
 }
 
-/// How well the thread titled `title`, on `branch`, of the project titled `project`, matches the folded `query`, or
-/// `None` if it does not: its title counts fully, its branch less, and its project least. A query of several words
-/// that its title shows no match of must be held by its branch or its project, past the words the project holds, or
-/// the match is a coincidence and does not count.
+/// A query of several words that the title shows no match of must be held by the branch or the project, past the words
+/// the project holds, or the match is a coincidence and does not count.
 pub fn score_thread(
     query: &str,
     title: &str,
@@ -534,8 +494,6 @@ pub fn score_thread(
     Some(ThreadMatch { quality: matched.quality, whole_words: matched.whole_words, strong: matched.strong, hint })
 }
 
-/// The field that says why a thread matched whose title shows no match: the first of its branch and its project that
-/// holds the whole `query`, else, past the words its project holds, the first that holds the rest.
 fn hint(query: &str, branch: &str, project: &str, typos: bool) -> Option<Hint> {
     let candidates = [(HintField::Branch, branch), (HintField::Project, project)];
     let holds = |text: &str, query: &str| {
@@ -557,8 +515,7 @@ fn hint(query: &str, branch: &str, project: &str, typos: bool) -> Option<Hint> {
     (!rest.is_empty() && rest != query).then(|| hint_for(&rest)).flatten()
 }
 
-/// The class of a match's quality: the whole name, a whole word or a word's start, a typo or words joined, or inside a
-/// word; matches rank by class before anything else, so typing on never reorders them by use.
+/// Matches rank by class before anything else, so typing on never reorders them by use.
 pub fn match_class(quality: f64) -> u8 {
     match quality {
         quality if quality >= WHOLE_NAME => 3,
@@ -568,19 +525,16 @@ pub fn match_class(quality: f64) -> u8 {
     }
 }
 
-/// How a name and its keywords matched a query.
 pub struct TermsMatch {
     pub quality: f64,
-    /// The quality its group ranks by, which is lower where only a keyword matched.
+    /// Lower where only a keyword matched.
     pub group_quality: f64,
     pub strong: bool,
-    /// Where the name matched, in its characters.
+    /// In the name's characters.
     pub ranges: Vec<(usize, usize)>,
 }
 
-/// How well `terms`, a name and then its keywords, match the folded `query`, as T3 Code scores its commands: keywords
-/// count less, and against a short query only whole, so that a common prefix does not list most of them; and a match
-/// only in keywords ranks its group no higher than a weak match of a name.
+/// Keywords count less, and against a short query only whole, so that a common prefix does not list most of them.
 pub fn score_search_terms(query: &str, terms: &[&str], typos: bool) -> Option<TermsMatch> {
     let words = exact_phrase(query).unwrap_or(query);
     let meaningful: Vec<&str> = words.split(' ').filter(|word| !FILLER_WORDS.contains(word)).collect();

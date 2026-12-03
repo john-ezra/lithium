@@ -1,8 +1,4 @@
-//! Lists the folders under a path the user is typing, to browse to the folder of a project to add, as
-//! [`ClientMessage::Browse`] says and T3 Code's `filesystem.browse` lists them. What is read goes to the connection
-//! that asked, and nowhere else: nothing of it is kept or logged.
-//!
-//! [`ClientMessage::Browse`]: lithium_protocol::ClientMessage::Browse
+//! What is read goes to the connection that asked, and nowhere else: nothing of it is kept or logged.
 
 use lithium_protocol::{Folder, Listed};
 use std::io;
@@ -10,19 +6,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// How long a link's target has to say whether it is a folder, so that a link to a network share that does not
-/// answer holds up none of the folders beside it, as T3 Code gives it.
+/// So that a link to a network share that does not answer holds up none of the folders beside it.
 const LINK_WITHIN: Duration = Duration::from_secs(1);
 
-/// The most links whose targets are asked of at once, across every browse. One that does not answer cannot be
-/// stopped, and holds a thread until it does, so beyond these a link is left out, as T3 Code leaves it.
+/// Across every browse. One that does not answer cannot be stopped, and holds a thread until it does, so beyond these a
+/// link is left out.
 const LINKS_AT_ONCE: usize = 2;
 
 static LINKS_ASKED: AtomicUsize = AtomicUsize::new(0);
 
-/// The folders under `path`, as typed, from `from` for a path from `.` or `..`, as [`ClientMessage::Browse`] says.
-///
-/// [`ClientMessage::Browse`]: lithium_protocol::ClientMessage::Browse
 pub(crate) async fn listed(path: String, from: Option<String>) -> Listed {
     let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
     let Some(target) = target(&path, from.as_deref(), home.as_deref()) else {
@@ -73,14 +65,13 @@ pub(crate) async fn listed(path: String, from: Option<String>) -> Listed {
     Listed::Folders { parent, folders }
 }
 
-/// What an entry of a folder is, as the folder says, without following it.
+/// As the folder says, without following it.
 enum Kind {
     Folder,
     Link,
     Other,
 }
 
-/// The entries of `folder` whose names are UTF-8, each with what it is.
 fn entries(folder: &Path) -> io::Result<Vec<(String, Kind)>> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(folder)?.flatten() {
@@ -95,8 +86,7 @@ fn entries(folder: &Path) -> io::Result<Vec<(String, Kind)>> {
     Ok(entries)
 }
 
-/// Whether the link at `path` leads to a folder, which is taken to be not where [`LINKS_AT_ONCE`] are being asked
-/// of already.
+/// Taken to be no folder where [`LINKS_AT_ONCE`] are being asked of already.
 async fn leads_to_folder(path: String) -> bool {
     if LINKS_ASKED.fetch_add(1, Ordering::SeqCst) >= LINKS_AT_ONCE {
         LINKS_ASKED.fetch_sub(1, Ordering::SeqCst);
@@ -110,8 +100,6 @@ async fn leads_to_folder(path: String) -> bool {
     asking.await.unwrap_or(false)
 }
 
-/// The absolute path `path` names, with `~` read as `home`, from `from` if it is a path from `.` or `..`, and with its
-/// `.` and `..` taken away; or None where it names none.
 fn target(path: &str, from: Option<&str>, home: Option<&str>) -> Option<String> {
     let from_here = matches!(path, "." | "..") || path.starts_with("./") || path.starts_with("../");
     let path = match from_here {
@@ -121,7 +109,6 @@ fn target(path: &str, from: Option<&str>, home: Option<&str>) -> Option<String> 
     path.starts_with('/').then(|| normal(&path))
 }
 
-/// `path` with a leading `~` read as `home`.
 fn from_home(path: &str, home: Option<&str>) -> Option<String> {
     match path.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => Some(format!("{}{rest}", home?)),
@@ -129,8 +116,7 @@ fn from_home(path: &str, home: Option<&str>) -> Option<String> {
     }
 }
 
-/// The absolute `path` without its `.` and `..` parts, its empty ones, and a `/` at its end, as Node's
-/// `path.resolve` gives it, without asking the file system.
+/// Without asking the file system.
 fn normal(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {

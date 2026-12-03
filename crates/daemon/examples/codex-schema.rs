@@ -1,17 +1,13 @@
-//! Prints the part of Codex's app-server schema that Lithium speaks, for `bin/codex-schema`, which gives it the
-//! folder `codex app-server generate-json-schema` wrote and what `codex --version` said. Each union of messages
-//! keeps only the methods Lithium speaks, the definitions Lithium reads or writes whole are added, and so is every
-//! definition those refer to, however deeply.
+//! Prints the part of Codex's app-server schema that Lithium speaks, for `bin/codex-schema`.
 //!
 //! cargo run --example codex-schema -- <folder> <version>
 //!
-//! It exits 1 only when the schema lacks a method or definition Lithium speaks, which `bin/codex-schema` reports as
-//! the types no longer matching; when it cannot read the schema at all it exits 2, which compares nothing.
+//! Exits 1 only when the schema lacks a method or definition Lithium speaks, which `bin/codex-schema` reports as the
+//! types no longer matching; exits 2 when it cannot read the schema at all, which compares nothing.
 
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
-/// The unions of messages, each with the methods of it that Lithium speaks.
 const UNIONS: &[(&str, &[&str])] = &[
     (
         "ClientRequest",
@@ -64,7 +60,7 @@ const UNIONS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The answers Lithium reads or writes, which the unions do not name.
+/// Named by none of the unions.
 const ANSWERS: &[&str] = &[
     "InitializeResponse",
     "v2/GetAccountResponse",
@@ -128,8 +124,7 @@ fn main() {
     println!("{}", serde_json::to_string_pretty(&subset).unwrap());
 }
 
-/// Puts every object's members within `value` in name order, so that the same schema is always written the same,
-/// whichever order a build of `serde_json` keeps members in.
+/// So that the same schema is always written the same, whichever order a build of `serde_json` keeps members in.
 fn sorted(value: &mut Value) {
     match value {
         Value::Object(members) => {
@@ -141,7 +136,6 @@ fn sorted(value: &mut Value) {
     }
 }
 
-/// The definition `name`, such as `v2/Thread`, in the bundle, or else the tool stops saying it is missing.
 fn find<'a>(bundle: &'a Value, name: &str) -> &'a Value {
     let pointer = format!("/definitions/{name}");
     bundle.pointer(&pointer).unwrap_or_else(|| {
@@ -169,7 +163,6 @@ fn put(kept: &mut Map<String, Value>, name: &str, definition: Value) {
     }
 }
 
-/// The names of the definitions `schema` refers to, as `v2/Thread` for `#/definitions/v2/Thread`.
 fn refs(schema: &Value) -> Vec<String> {
     let mut found = Vec::new();
     let mut looking = vec![schema];

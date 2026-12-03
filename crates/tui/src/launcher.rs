@@ -1,5 +1,4 @@
-//! A new pane beside the thread, which offers what it can show there, as T3 Code's empty panel offers its surfaces:
-//! each by its letter, or the one marked by enter, and escape closes the pane.
+//! A new pane, which offers what it can show, as T3 Code's empty panel offers its surfaces.
 
 use crate::click::{Click, Clicks};
 use crate::fit::cut_end;
@@ -10,32 +9,23 @@ use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 
-/// What the pane can offer, in the order it offers them, each with its name and the letter that chooses it, as T3
-/// Code's panel names its own.
 const OFFERS: [(Companion, &str, &str); 2] =
     [(Companion::Changes, "Changes", "c"), (Companion::Terminal, "Terminal", "t")];
 
-/// The columns of each row offered, its name and its letter.
 const ROW: usize = 24;
 
-/// What a key in the pane asks of the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Launched {
-    /// To show this in the pane's place.
     Chose(Companion),
-    /// To close the pane.
     Back,
 }
 
-/// The pane that offers what to show in it, hidden until it is open.
 pub struct Launcher {
     pub view: View,
     bar: View,
     title: Text,
-    /// A row for each of [`OFFERS`].
     rows: Vec<Text>,
     room: Room,
-    /// What it offers now, and which of them is marked.
     offered: Vec<Companion>,
     mark: usize,
 }
@@ -58,7 +48,6 @@ impl Launcher {
         Self { view, bar, title, rows, room: room.clone(), offered: Vec::new(), mark: 0 }
     }
 
-    /// Draws the pane offering `offered`, its bar and the row marked `lit` while it has the keys.
     pub fn draw(&mut self, app: &App, offered: Vec<Companion>, lit: bool) {
         let theme = app.theme();
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
@@ -75,8 +64,6 @@ impl Launcher {
         self.offered = offered;
     }
 
-    /// What `key` asks of the screen, if anything: a letter offered or enter chooses, and escape closes the pane;
-    /// up, down, and tab move the mark.
     pub fn key(&mut self, key: &KeyEvent) -> Option<Launched> {
         if key.matches("escape") {
             return Some(Launched::Back);

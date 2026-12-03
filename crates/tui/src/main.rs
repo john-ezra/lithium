@@ -87,7 +87,6 @@ rename, or remove a project. With --on, the thread shown first, and the project 
 member of this machine's group, by the name this machine knows it by, reached through this machine's daemon, and <folder> is a folder there, named by its
 absolute path.";
 
-/// Every way `lithium` is run, then what each does.
 fn usage() -> String {
     let (machines, threads, update) = (machines::SYNOPSIS, thread_command::SYNOPSIS, update::SYNOPSIS);
     let abouts = [ABOUT, machines::ABOUT, thread_command::ABOUT, update::ABOUT];
@@ -131,7 +130,6 @@ fn main() -> ExitCode {
     }
 }
 
-/// Carries out `lithium pair` as the arguments after it say.
 fn pair(args: impl Iterator<Item = OsString>) -> ExitCode {
     let request = match machines::request(args) {
         Ok(request) => request,
@@ -157,7 +155,6 @@ fn pair(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-/// Carries out `lithium thread` as the arguments after it say.
 fn thread(args: impl Iterator<Item = OsString>) -> ExitCode {
     let (on, command) = match thread_command::command(args) {
         Ok(asked) => asked,
@@ -186,7 +183,6 @@ fn thread(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-/// Carries out `lithium update` as the arguments after it say.
 fn update(args: impl Iterator<Item = OsString>) -> ExitCode {
     let yes = match update::command(args) {
         Ok(yes) => yes,
@@ -209,27 +205,26 @@ fn update(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-/// What the program says of `error` when it stops for it, in a line of its own: an error may hold a path or an
-/// argument from outside, which is written to the terminal as text on the screen is.
+/// An error may hold a path or an argument from outside, so it is made printable as text on the screen is.
 fn failure(error: &dyn std::fmt::Display) -> String {
     format!("lithium: {}", fit::printable_line(&error.to_string()))
 }
 
-/// The thread the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
-    /// A new thread, on `agent` if it names one, in the project most recently at work, if there is one.
-    Home { agent: Option<String> },
-    /// The oldest thread of the project of `folder`, an absolute path, or a new thread in it, on `agent` if it names
-    /// one, where it has none or an agent is named.
-    Start { agent: Option<String>, folder: String },
-    /// A thread the daemon has.
+    Home {
+        agent: Option<String>,
+    },
+    /// `folder` is an absolute path.
+    Start {
+        agent: Option<String>,
+        folder: String,
+    },
     Open(ThreadId),
 }
 
 impl Request {
-    /// Reads the arguments after the program's name: the machine whose daemon is asked, if it is another's, and the
-    /// thread. `None` asks for the usage.
+    /// `None` asks for the usage.
     fn from_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<(Option<String>, Self)>, String> {
         let mut on = None;
         let mut agent = None;
@@ -265,7 +260,7 @@ impl Request {
         }
         let Some(folder) = folder else { return Ok(Some((on, Self::Home { agent }))) };
         let folder = PathBuf::from(folder);
-        // The folder of another machine is named as that machine's daemon reads it, from its root.
+        // Another machine's daemon reads the folder from its root, not from this machine's current directory.
         let folder = match on {
             Some(_) if !folder.is_absolute() => {
                 return Err("with --on, the folder is named by its absolute path on that machine".to_owned());
@@ -280,7 +275,6 @@ impl Request {
     }
 }
 
-/// Shows the thread `request` asks for, of the daemon of the machine `on`, if it names one, and else of this one's.
 fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::Error>> {
     // The interface owns the runtime and enters it, so the app's own tasks run on it too.
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
@@ -308,9 +302,9 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
             }
         }
         Request::Start { agent, folder } => {
-            // The daemon names the folder as it names a thread's, with every link in its path resolved.
+            // `project.folder`, not `folder`, is the daemon's name for it, with every link in its path resolved.
             let project = runtime.block_on(link.add_project(&folder))?;
-            // An agent named asks for a new thread on it, which no thread the project has would be.
+            // A named agent asks for a new thread on it, which no existing thread of the project is.
             let first = match agent {
                 Some(_) => None,
                 None => first_thread(&runtime.block_on(link.list())?.1, project.id),
@@ -337,8 +331,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-/// The names of the other members of the group of the daemon at `path` that the interface links to, in the order it
-/// lists them.
+/// In the order the interface lists them.
 async fn paired(path: &Path) -> io::Result<Vec<String>> {
     let mut link = Link::connect_for_machines(path).await?;
     match link.ask(&MachinesRequest::List).await? {
@@ -347,19 +340,13 @@ async fn paired(path: &Path) -> io::Result<Vec<String>> {
     }
 }
 
-/// The thread of the project `project` that `lithium <folder>` opens, as `t3 <path>` opens the first of the project's
-/// threads in T3 Code's index, which holds them least recently changed first: of the threads in `threads` that no
-/// thread delegated a task to and that are not archived, the oldest, as Lithium does not keep when a thread last
-/// changed.
+/// The oldest, where T3 Code opens the least recently changed: Lithium does not keep when a thread last changed.
 fn first_thread(threads: &[ThreadSummary], project: ProjectId) -> Option<ThreadId> {
     let own = |thread: &&ThreadSummary| thread.project == project && thread.parent.is_none();
     let listed = threads.iter().filter(own).filter(|thread| thread.place.archived.is_none());
     listed.map(|thread| thread.id).min_by_key(|id| id.0)
 }
 
-/// Fills `app` with the screen, showing `start`, of the machine `on`, among `machines`, and folders in `home` from a
-/// `~`, and carries what passes between it and each machine's daemon, on the current Tokio runtime: over the link of
-/// `links` to it, if there is one, and over a new connection through the daemon at `path` once there is none.
 fn show(
     app: &App,
     mut made: Vec<(Machine, Link)>,
@@ -373,7 +360,7 @@ fn show(
     for machine in machines.all() {
         match made.iter().position(|(linked, _)| *linked == machine) {
             Some(at) => links.carry(machine, made.swap_remove(at).1),
-            // A machine reached in the background, so that one slow to answer holds up nothing.
+            // In the background, so that a machine slow to answer holds up nothing.
             None => links.link(machine, machines.name(machine)),
         }
     }
@@ -408,7 +395,7 @@ fn show(
     );
 }
 
-/// The time, in seconds since the Unix epoch, by the machine's clock.
+/// In seconds.
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }

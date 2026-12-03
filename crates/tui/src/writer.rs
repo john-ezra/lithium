@@ -1,9 +1,3 @@
-//! The writer, which Settings' Providers shows as a dialog: who writes the text Lithium has written for the user, a new
-//! thread's title, a new worktree's branch's name, a commit's message, and a pull request's title and description, as
-//! T3 Code's one setting of its text generation model offers it: the providers that can write, the models the one
-//! chosen lists, and the options its provider offers beside the model chosen. Each choice goes to the daemon as it is
-//! made, as T3 Code saves a setting as it changes.
-
 use crate::chooser::{Drawn, draw_choices};
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
@@ -18,24 +12,19 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::collections::HashMap;
 
-/// What the user did in the writer.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Wrote {
     Back,
-    /// Chose this to write from now on.
     Chose(Writer),
 }
 
-/// One of the writer's choices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Choice {
     Agent(String),
     Model(Model),
-    /// A value of the option of this id.
     Value(String, OptionValue),
 }
 
-/// The keys that work in the writer, the most important first.
 const KEYS: &[Hint] =
     &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
 
@@ -44,28 +33,18 @@ pub struct WriterPage {
     title: Text,
     rows: View,
     keys: Text,
-    /// What the keys line names, which the keys view lists whole.
     pub named: KeysLine,
-    /// Who writes, and the agents that can, once the daemon has said.
     writer: Option<Writer>,
     writers: Vec<String>,
-    /// The models each agent lists, by its name, once the daemon has said.
     models: HashMap<String, ModelList>,
-    /// The user's accounts with the providers, each the agent of its id.
     accounts: Vec<Account>,
-    /// The name of the machine whose writer shows, where the interface links to more than one.
     machine: Option<String>,
     cursor: Option<Choice>,
-    /// Which of the writer's lines show.
     window: Window<usize>,
-    /// Where it draws.
     room: Room,
 }
 
-/// Who writes once the agent `agent`, an account with the provider named `provider`, is chosen, as T3 Code has each
-/// provider write by default: Codex on its text generation model at low effort, Claude on Haiku, by the name Claude's
-/// own list gives it, which T3 Code takes as an alias of its default, and Antigravity on the model its sessions run
-/// unless told.
+/// `haiku` is the name Claude's own model list gives Haiku, an alias of its default.
 fn provider_default(provider: &str, agent: &str) -> Writer {
     let model = match provider {
         "codex" => Writer::default().model,
@@ -76,7 +55,6 @@ fn provider_default(provider: &str, agent: &str) -> Writer {
 }
 
 impl WriterPage {
-    /// A writer, hidden.
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
@@ -103,13 +81,10 @@ impl WriterPage {
         }
     }
 
-    /// The agent that writes, once the daemon has said.
     pub fn agent(&self) -> Option<String> {
         self.writer.as_ref().map(|writer| writer.agent.clone())
     }
 
-    /// Shows the writer of the machine named `machine` where the interface links to more than one, as its daemon
-    /// `told` of it, if it has, with `accounts`, the machine's, its cursor on the provider that writes.
     pub fn show(
         &mut self,
         app: &App,
@@ -131,17 +106,14 @@ impl WriterPage {
         self.view.visible(false);
     }
 
-    /// Takes it that `writer` writes, and that `writers` can.
     pub fn told(&mut self, writer: Writer, writers: Vec<String>) {
         (self.writer, self.writers) = (Some(writer), writers);
     }
 
-    /// Takes `accounts` as the machine's accounts now.
     pub fn accounts(&mut self, accounts: Vec<Account>) {
         self.accounts = accounts;
     }
 
-    /// The name of the agent `agent`: the account's it is, or else its own.
     fn name<'a>(&'a self, agent: &'a str) -> &'a str {
         self.account(agent).map_or(agent, |account| account.name.as_str())
     }
@@ -150,12 +122,10 @@ impl WriterPage {
         self.accounts.iter().find(|account| account.id == agent)
     }
 
-    /// Takes `models` as what the agent `agent` lists.
     pub fn listed(&mut self, agent: &str, models: ModelList) {
         self.models.insert(agent.to_owned(), models);
     }
 
-    /// Acts on `key`, and says what the user did by it, if anything.
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Wrote> {
         if key.matches("escape") {
             return Some(Wrote::Back);
@@ -180,15 +150,12 @@ impl WriterPage {
         None
     }
 
-    /// Puts the cursor on `row`, if it is one of the choices drawn, as a click on it does, which then does what enter
-    /// does there.
     pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
         let choice = self.window.pointed(row).and_then(|at| self.choices().into_iter().nth(at))?;
         self.cursor = Some(choice);
         Some(Pointed::enter())
     }
 
-    /// Who writes once `choice` is taken, if anything changes.
     fn taking(&self, choice: &Choice) -> Option<Writer> {
         let mut writer = self.writer.clone()?;
         match choice {
@@ -205,8 +172,6 @@ impl WriterPage {
         Some(writer)
     }
 
-    /// The models the agent that writes lists, the id of the one it writes on, which is the model chosen, or else the
-    /// one it lists as running on unless told, as T3 Code marks it, and the options listed with that model.
     fn listing(&self) -> (&[Model], Option<&str>, &[lithium_protocol::ModelOption]) {
         let Some(writer) = &self.writer else { return (&[], None, &[]) };
         match self.models.get(&writer.agent) {
@@ -219,7 +184,6 @@ impl WriterPage {
         }
     }
 
-    /// The choices, in the order of the writer's lines.
     fn choices(&self) -> Vec<Choice> {
         let (models, _, options) = self.listing();
         let agents = self.writers.iter().cloned().map(Choice::Agent);
@@ -230,7 +194,6 @@ impl WriterPage {
         agents.chain(models).chain(values).collect()
     }
 
-    /// Draws the writer as it stands, from the line that keeps the cursor in view.
     pub fn draw(&mut self, app: &App) {
         let theme = app.theme();
         dialog::dress(app, &self.title, None, &self.keys);
@@ -276,7 +239,6 @@ impl WriterPage {
         for option in options {
             lines.push(Drawn::Heading(one_line(app, &option.label)));
             for value in &option.values {
-                // An option with no value chosen holds its default.
                 let chosen = writer.options.get(&option.id).map_or(value.default, |chosen| chosen.id == value.id);
                 let (name, description) = (one_line(app, &value.label), one_line(app, &value.description));
                 lines.push(choice(Choice::Value(option.id.clone(), value.clone()), name, description, chosen));
@@ -293,8 +255,6 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::{ClientMessage, DaemonMessage};
 
-    /// Choosing another provider in the writer has it write at once on what T3 Code has it write on by default, and
-    /// asks which models it offers.
     #[test]
     fn choosing_another_provider_has_it_write_on_its_default_at_once() {
         let (app, sent) = showing(100, 24, earlier());

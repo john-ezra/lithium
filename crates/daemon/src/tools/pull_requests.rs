@@ -1,7 +1,5 @@
-//! The pull request tools of T3 Code, by its names, inputs, and results: an agent reads, lists, opens, edits, answers,
-//! reviews, and merges a pull request of its thread's repository, and reads and re-runs its failed checks, each
-//! through the user's own `gh`, as [`crate::github`] says. Without a `number`, each acts on the pull request of the
-//! thread's branch.
+//! Every tool goes through the user's own `gh`. Without a `number`, a tool acts on the pull request of the thread's
+//! branch.
 
 use super::Caller;
 use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
@@ -16,13 +14,10 @@ use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// What a child thread is told once it has opened or linked a pull request, as its parent learns of it from its report.
 pub(super) const CHILD_REPORT: &str = "End your reply with: PR <full URL>, head <SHA>, checks and reviews <state>.";
 
-/// The most characters of a pull request's conversation, or of its patch, one read gives, near those of a check's log.
 const PAGE_CHARS: usize = 32_000;
 
-/// How many checks' logs are read by default, and at most, by lines from their end.
 const TAIL_LINES: usize = 200;
 const MOST_TAIL_LINES: usize = 2_000;
 
@@ -216,7 +211,6 @@ pub(super) const RERUN: Tool = Tool {
     call: rerun,
 };
 
-/// The schema of a tool's arguments, `properties` and what names the pull request it acts on.
 fn with_target(properties: Value) -> Value {
     let mut properties = properties;
     properties["number"] = json!({"type": "integer", "minimum": 1, "description": "Defaults to the pull request of \
@@ -226,33 +220,27 @@ fn with_target(properties: Value) -> Value {
     json!({"type": "object", "properties": properties, "additionalProperties": false})
 }
 
-/// The failure of a call whose arguments are wrong, in `message`.
 pub(super) fn invalid(message: &str) -> Failure {
     Failure { code: "invalid_request", message: message.to_owned() }
 }
 
-/// The failure of something asked of GitHub, as `why` says.
 fn failed(why: String) -> Failure {
     Failure { code: "github_failed", message: why }
 }
 
-/// The failure of a call that asks for nothing to be done.
 fn nothing(message: &str) -> Failure {
     Failure { code: "nothing_to_do", message: message.to_owned() }
 }
 
-/// `given`, read as the arguments of a tool that takes `T`.
 pub(super) fn arguments<T: DeserializeOwned>(given: Map<String, Value>) -> Result<T, Failure> {
     serde_json::from_value(Value::Object(given))
         .map_err(|error| Failure { code: "invalid_request", message: format!("The arguments are wrong: {error}") })
 }
 
-/// A pull request as every result names it.
 pub(super) fn identity(target: &Target) -> Value {
     json!({"host": target.host, "repository": target.repository(), "number": target.number, "url": target.url})
 }
 
-/// The calling thread, and the folder it works in.
 fn thread_of(caller: &Caller) -> Result<(Arc<Thread>, PathBuf), Failure> {
     let thread = caller
         .daemon
@@ -262,14 +250,12 @@ fn thread_of(caller: &Caller) -> Result<(Arc<Thread>, PathBuf), Failure> {
     Ok((thread, folder))
 }
 
-/// What names the pull request a tool acts on.
 #[derive(Clone, Copy)]
 struct Named<'a> {
     number: Option<u64>,
     repository: Option<&'a str>,
 }
 
-/// The calling thread's folder, and the pull request `named` names, or, with no number, its branch's.
 async fn locate(caller: &Caller, named: Named<'_>) -> Result<(PathBuf, Target), Failure> {
     let (_, folder) = thread_of(caller)?;
     let git = caller.daemon.git();
@@ -310,8 +296,7 @@ enum Section {
     Diff,
 }
 
-/// Where a read goes on from: in the patch, or in the review threads and comments, each by how many were passed, or
-/// none for a list that read did not ask for.
+/// Each count is how many were passed; `None` for a list the read did not ask for.
 #[derive(PartialEq, Eq, Debug)]
 enum Cursor {
     Diff(usize),
@@ -360,7 +345,6 @@ fn read(caller: Caller, given: Map<String, Value>) -> Calling {
             })?),
             None => None,
         };
-        // A cursor goes on with the part it came from, as the read it came from asked for it.
         let sections: Vec<Section> = match &cursor {
             None => asked.include.clone(),
             Some(Cursor::Diff(_)) => vec![Section::Diff],
@@ -432,16 +416,13 @@ fn read(caller: Caller, given: Map<String, Value>) -> Calling {
     })
 }
 
-/// How a pull request's checks stand, as a read sums them up.
 fn checks_summary(checks: &[Check]) -> Value {
     let failed: Vec<&str> = checks.iter().filter(|check| check.failed()).map(|check| check.name.as_str()).collect();
     let pending = checks.iter().filter(|check| matches!(check.status, "pending" | "action-required")).count();
     json!({"passed": checks.len() - failed.len() - pending, "pending": pending, "failed": failed})
 }
 
-/// One page of a pull request's conversation, from the review thread and the comment `start` gives, as T3 Code pages
-/// it: the review threads first, as they hold what an agent acts on, then the comments, up to [`PAGE_CHARS`] in all,
-/// though never fewer than one.
+/// Review threads come first, as they hold what an agent acts on. A page holds at least one item, however long.
 fn conversation(
     detail: &Detail,
     start: (Option<usize>, Option<usize>),
@@ -500,8 +481,6 @@ fn conversation(
     said
 }
 
-/// The page of `patch` from the character `from`, cut at the end of a line near [`PAGE_CHARS`], and where the next
-/// begins, if one does.
 fn patch_page(patch: &str, from: usize) -> (String, Option<usize>) {
     let rest: Vec<char> = patch.chars().skip(from).collect();
     if rest.len() <= PAGE_CHARS {
@@ -883,12 +862,9 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    /// The head of the pull request the stand-in for `gh` tells of.
     const HEAD: &str = "abcdef1234567890abcdef1234567890abcdef12";
     const URL: &str = "https://github.com/Owner/Repo/pull/7";
 
-    /// Stands in for `gh`, logging each call's arguments, as GitHub would answer them for the pull request [`URL`] of
-    /// the branch `work`, opened by `gh pr create` and merged by `gh pr merge`.
     const GH: &str = r#"#!/bin/sh
 echo "$*" >> "$0.log"
 case "$1 $2" in
@@ -904,8 +880,6 @@ case "$1 $2" in
 esac
 "#;
 
-    /// A daemon whose `gh` is [`GH`], and a thread of its whose folder is a clone on the branch `work`, a commit ahead
-    /// of its remote's `main`, with that remote, and the folder `gh` is in.
     async fn served(directory: &TestDirectory) -> (Caller, Arc<Thread>, PathBuf, PathBuf) {
         let root = directory.beside("pulls");
         std::fs::create_dir_all(root.join("bin")).unwrap();
@@ -943,9 +917,6 @@ esac
         std::fs::read_to_string(bin.join("gh.log")).unwrap_or_default()
     }
 
-    /// An agent's pull request of its thread's branch publishes the branch under its own name, is opened with what
-    /// the agent wrote, into the repository's default branch, and is linked to the thread, which keeps the link,
-    /// reading as GitHub has the pull request.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_agents_pull_request_is_opened_of_its_branch_and_linked_to_its_thread() {
         let directory = TestDirectory::new();
@@ -978,7 +949,6 @@ esac
         assert_eq!(held.pull_requests, [link]);
     }
 
-    /// The pull request [`GH`] tells of, as a link keeps it, in `state`.
     fn snapshot(state: PullRequestState) -> PullRequestSnapshot {
         PullRequestSnapshot {
             state,
@@ -990,9 +960,6 @@ esac
         }
     }
 
-    /// A merge is pinned to the head the agent read: one named by a head GitHub no longer has asks GitHub to merge
-    /// nothing, and one named by the head, as its first seven digits, merges only that commit, after which the
-    /// thread's link reads merged.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_merge_is_refused_once_the_head_has_moved_and_pinned_to_the_head_otherwise() {
         let directory = TestDirectory::new();

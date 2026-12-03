@@ -1,7 +1,3 @@
-//! Running scheduled tasks, as T3 Code's `runTask` and `runDueTasks` do: the daemon looks for tasks that are due
-//! every few seconds, and sooner once one is, and runs them one at a time, each by sending its prompt to a new thread
-//! or to the thread it is bound to; it then follows the turn that answers it, for a day at most, to say how it went.
-
 use super::{Schedules, time};
 use crate::child;
 use crate::daemon::{Daemon, Launch, Unlaunched, no_such_thread};
@@ -15,31 +11,23 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 
-/// The longest the daemon waits before it looks for tasks that are due again.
 const TICK: Duration = Duration::from_secs(5);
 
-/// The longest the daemon follows a run's turn to say how it went.
 const FOLLOWED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Why a fixed time's run was passed over.
 const MISSED: &str = "Missed a scheduled run because the daemon was not running at that time.";
 
-/// What started a run.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Trigger {
-    /// Its schedule, as it came due.
     Scheduled,
-    /// The user or an agent, now.
     Manual,
 }
 
-/// What a run came to: the task as it stands after it, and the thread its prompt was sent to, if it was sent.
 pub(crate) struct Ran {
     pub task: ScheduledTask,
     pub thread: Option<ThreadId>,
 }
 
-/// Runs each task of `daemon`'s as it comes due, for as long as the future is polled.
 pub(crate) async fn keep(daemon: Arc<Daemon>) {
     let mut changed = daemon.schedules().follow();
     loop {
@@ -62,9 +50,7 @@ pub(crate) async fn keep(daemon: Arc<Daemon>) {
     }
 }
 
-/// Runs `task`, as `trigger` asks: a run its schedule started does nothing if the task has since been paused,
-/// deleted, or put off, or is running, or, bound to a thread, if its last run's message still waits there. The error
-/// says, for the user, why a run asked for now did not start; a run that started and failed is not one.
+/// An error says why a run did not start; a run that started and failed is not an error.
 pub(crate) async fn run(daemon: &Arc<Daemon>, task: ScheduledTask, trigger: Trigger) -> Result<Ran, String> {
     let schedules = daemon.schedules();
     let manual = trigger == Trigger::Manual;
@@ -137,10 +123,6 @@ pub(crate) async fn run(daemon: &Arc<Daemon>, task: ScheduledTask, trigger: Trig
     Ok(Ran { task, thread: thread.map(|(thread, _)| thread) })
 }
 
-/// Sends the prompt of `task` as `sent`: to the thread it is bound to, which runs on what it holds, or else to a new
-/// thread, started on the task's agent and selection, as a start in its project's folder is, or in a new worktree
-/// of it, so that a task of the threads without a project starts one more of them, in a folder of its own. Returns
-/// the thread; the error says, for the user, why the prompt was not sent.
 async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result<ThreadId, String> {
     if let Some(id) = task.thread {
         let thread = daemon.thread(id).ok_or_else(|| no_such_thread(id))?;
@@ -171,7 +153,6 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
     }
 }
 
-/// Whether the message the last run of `task` sent still waits in the thread `task` is bound to.
 fn still_waits(daemon: &Daemon, task: &ScheduledTask) -> bool {
     let (Some(sent), Some(thread)) = (daemon.schedules().sent(task.id), task.thread.and_then(|id| daemon.thread(id)))
     else {
@@ -180,8 +161,7 @@ fn still_waits(daemon: &Daemon, task: &ScheduledTask) -> bool {
     thread.subscribe().is_some_and(|(snapshot, _)| snapshot.waiting.iter().any(|waiting| waiting.send_id == Some(sent)))
 }
 
-/// Puts off the run of `task`, as it stood, that was due, to its next time after `now`, failed for `error` if one is
-/// given, unless the task has run or changed since.
+/// Unless the task has run or changed since.
 fn reschedule(schedules: &Schedules, task: &ScheduledTask, now: u64, error: Option<&str>) {
     let rescheduled = schedules.change_kept(task.id, |kept| {
         let current = &mut kept.task;
@@ -203,16 +183,13 @@ fn reschedule(schedules: &Schedules, task: &ScheduledTask, now: u64, error: Opti
     }
 }
 
-/// How the turn that answered a run's message ended.
 enum Outcome {
     Completed,
     Failed(&'static str),
     FailedWith(String),
 }
 
-/// Follows the turn that answers the message `sent` in `thread`, which the run of the task `id` that began at
-/// `started` sent, for a day at most, and says in the task how it went: a task that runs once, whose turn completed,
-/// is spent, and removed; its thread stays.
+/// A task that runs once, whose turn completed, is spent and removed; its thread stays.
 async fn follow(daemon: Arc<Daemon>, id: ScheduleId, started: u64, thread: ThreadId, sent: SendId) {
     let Some(thread) = daemon.thread(thread) else { return };
     let Ok(Some(outcome)) = tokio::time::timeout(FOLLOWED_FOR, outcome(&thread, sent)).await else { return };
@@ -238,7 +215,6 @@ async fn follow(daemon: Arc<Daemon>, id: ScheduleId, started: u64, thread: Threa
     }
 }
 
-/// Says the run of the task `id` that `this_run` tells failed, for `error`.
 fn failed(
     schedules: &Schedules,
     id: ScheduleId,
@@ -255,7 +231,6 @@ fn failed(
     })
 }
 
-/// How the turn that answers the message `sent` in `thread` ended, once it has; none if the thread is deleted first.
 async fn outcome(thread: &Thread, sent: SendId) -> Option<Outcome> {
     'followed: loop {
         let (mut snapshot, mut events) = thread.subscribe()?;
@@ -272,8 +247,7 @@ async fn outcome(thread: &Thread, sent: SendId) -> Option<Outcome> {
     }
 }
 
-/// How the turn that answers the message `sent` in `thread` ended, if it has: a message taken out of those that wait
-/// was cancelled, and a turn that ended with a failure or the user's interruption failed.
+/// A message neither waiting nor among the thread's items was taken out of those that wait, so cancelled.
 fn ended(thread: &Snapshot, sent: SendId) -> Option<Outcome> {
     if thread.waiting.iter().any(|waiting| waiting.send_id == Some(sent)) {
         return None;

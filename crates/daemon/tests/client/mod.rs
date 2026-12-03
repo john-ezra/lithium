@@ -1,5 +1,3 @@
-//! A client of the daemon for tests, driving it over its real socket as the interface does.
-
 #![allow(dead_code, reason = "each test file uses its own part")]
 
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest};
@@ -17,21 +15,17 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-/// How long a test waits for what the daemon is to do before taking the test as hung, so that it ends: no claim of how
-/// fast the daemon is, and so far beyond anything a loaded machine takes, an interrupted agent's stopping, in which the
-/// daemon may send nothing, and a refused start's every `git` among it.
+/// No claim of how fast the daemon is: it must outlast an interrupted agent's stopping, in which the daemon may send
+/// nothing, and a refused start's every `git`.
 pub const HUNG: Duration = Duration::from_secs(120);
 
-/// What a message runs on for its agent to ask before it acts, as a new thread's Full access does not.
 pub fn supervised() -> Option<Selection> {
     Some(Selection { mode: RuntimeMode::ApprovalRequired, ..Selection::default() })
 }
 
-/// The name of the socket in a [`SocketPath`]'s folder.
 const SOCKET: &str = "lithiumd.sock";
 
-/// A socket path in a [`TestFolder`] of its own, and every daemon [`start_daemon`] serves at it, which are stopped
-/// when it is dropped, and waited for, before the folder goes.
+/// Every daemon served at it is stopped, and waited for, before the folder goes.
 pub struct SocketPath(pub PathBuf, std::sync::Mutex<Vec<Run>>, TestFolder);
 
 impl SocketPath {
@@ -40,20 +34,18 @@ impl SocketPath {
         Self(folder.socket(SOCKET), Default::default(), folder)
     }
 
-    /// Lithium's home for the daemon, beside the socket, so that no test makes or reads the user's own.
+    /// Beside the socket, so that no test makes or reads the user's own.
     pub fn home(&self) -> PathBuf {
         self.0.parent().unwrap().join("lithium")
     }
 
-    /// The daemon's state directory, in its home.
     pub fn state(&self) -> PathBuf {
         Home::at(self.home()).userdata()
     }
 
-    /// The test's `PATH`, after a folder beside the socket of stand-ins for each provider's program, `node` for
-    /// Claude's adapter, `codex` and `agy`, which end at once, failing. A daemon run as a program asks every provider
-    /// for the user's usage limits as soon as a client lists, and would otherwise start the user's own programs,
-    /// signed in as the user, in the folder the tests run in.
+    /// Stand-ins for each provider's program come first and end at once, failing: a daemon run as a program asks every
+    /// provider for the user's usage limits as soon as a client lists, and would otherwise start the user's own
+    /// programs, signed in as the user.
     pub fn without_providers(&self) -> std::ffi::OsString {
         use std::os::unix::fs::PermissionsExt;
         let stand_ins = self.0.parent().unwrap().join("providers");
@@ -82,25 +74,21 @@ impl Drop for SocketPath {
     }
 }
 
-/// Serves a daemon on `agents` at `path`, whose home is beside the socket, until `path` is dropped.
 pub fn start_daemon(path: &SocketPath, agents: Agents) {
     start_daemon_with(path, agents, isolated_git());
 }
 
-/// Serves a daemon as [`start_daemon`] does, running `git` as `git` says.
 pub fn start_daemon_with(path: &SocketPath, agents: Agents, git: Git) {
     let run = Run::start_with(path, agents, git);
     path.1.lock().unwrap().push(run);
 }
 
-/// Serves a daemon as [`start_daemon`] does, listening for other machines at `listen`.
 pub fn start_daemon_listening(path: &SocketPath, agents: Agents, listen: SocketAddr) {
     let run = Run::start_serving(path, agents, isolated_git(), vec![listen.into()]);
     path.1.lock().unwrap().push(run);
 }
 
-/// The terminals a test's daemon opens, whose shell is `sh` at home beside the socket, so that it reads no one's
-/// start-up files and keeps any history there.
+/// `sh` with its home beside the socket, so that it reads no one's start-up files and keeps any history there.
 pub fn isolated_terminals(path: &SocketPath) -> Terminals {
     let home = path.0.parent().unwrap().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -108,21 +96,18 @@ pub fn isolated_terminals(path: &SocketPath) -> Terminals {
     Terminals::with_shell(["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=$ ", "/bin/sh"])
 }
 
-/// The `git` a test's daemon runs, as [`limited_git`] runs it but given as long as a hung test is for each read,
-/// diff, and taking away of what a start made, so that no test fails only because the machine is slow.
+/// Given [`HUNG`] for each read, diff, and cleanup of a start, so that no test fails only because the machine is slow.
 pub fn isolated_git() -> Git {
     limited_git().with_limit(HUNG)
 }
 
-/// The `git` for a test of the daemon's own limits on Git, which reads no one's settings and is given nothing of the
-/// test's environment but its `PATH`, so that no test reads or depends on the user's settings, nor on what the shell
-/// that runs it sets.
+/// Reads no one's settings and is given nothing of the environment but `PATH`, so that no test depends on the user's
+/// settings or on what the shell that runs it sets.
 pub fn limited_git() -> Git {
     Git::with_settings("/dev/null")
 }
 
-/// A daemon in a runtime of its own, so that ending the run ends everything the daemon started, as the end of its
-/// process would.
+/// In a runtime of its own, so that ending the run ends everything the daemon started, as the end of its process would.
 pub struct Run {
     runtime: tokio::runtime::Runtime,
     store: Store,
@@ -136,7 +121,6 @@ impl Run {
         Self::start_with(path, agents, isolated_git())
     }
 
-    /// Starts a daemon as [`Self::start`] does, running `git` as `git` says.
     pub fn start_with(path: &SocketPath, agents: Agents, git: Git) -> Self {
         Self::start_serving(path, agents, git, Vec::new())
     }
@@ -157,22 +141,15 @@ impl Run {
         self.runtime.block_on(future)
     }
 
-    /// Stops the daemon as a signal does: it stops serving, letting go of every thread no client holds, closes its
-    /// store, so what it held back is written, and the disk has it all, and then ends every `git` and terminal it
-    /// runs. Returns
-    /// whether the store said the disk has every change it recorded.
+    /// Stops the daemon as a signal does. Returns whether the store said the disk has every change it recorded.
     pub fn stop(self) -> bool {
         self.stopping(|| {}, async {}).0
     }
 
-    /// Stops the daemon as [`Self::stop`] does, doing `between` once it has stopped serving and before its store
-    /// closes.
     pub fn stop_doing(self, between: impl FnOnce()) -> bool {
         self.stopping(between, async {}).0
     }
 
-    /// Stops the daemon as [`Self::stop`] does, waiting for `stopping` before the end, as a daemon waits for its
-    /// agents to end their programs, and returns what it came to.
     pub fn stop_after<F: Future>(self, stopping: F) -> F::Output {
         self.stopping(|| {}, stopping).1
     }
@@ -189,11 +166,10 @@ impl Run {
         (saved, stopped)
     }
 
-    /// Ends the daemon as `kill -9` does: what it held back is lost, and only what it had written stays.
+    /// As `kill -9` does: what it held back is lost, and only what it had written stays.
     pub fn kill(self) {}
 }
 
-/// The temporary directory, as the daemon names it once its links are resolved.
 pub fn temp_folder() -> String {
     std::fs::canonicalize(std::env::temp_dir()).unwrap().into_os_string().into_string().unwrap()
 }
@@ -209,7 +185,6 @@ impl Client {
         Self { lines: BufReader::new(reader).lines(), writer }
     }
 
-    /// Connects and exchanges hellos.
     pub async fn join(path: &Path) -> Self {
         let mut client = Self::connect(path).await;
         client.write(&encode(&Hello::current())).await;
@@ -217,8 +192,6 @@ impl Client {
         client
     }
 
-    /// Connects to the daemon at `path` and asks it to link the connection to the daemon of the machine it knows as
-    /// `machine`, returning its answer.
     pub async fn link(path: &Path, machine: &str) -> (Self, MachinesAnswer) {
         let mut client = Self::connect(path).await;
         let link = MachinesRequest::Link { name: machine.to_owned() };
@@ -229,7 +202,6 @@ impl Client {
         (client, answer)
     }
 
-    /// Asks the daemon at `path` `request` of its machines, on a connection of its own, as `lithium pair` does.
     pub async fn ask_machines(path: &Path, request: &MachinesRequest) -> MachinesAnswer {
         let mut client = Self::connect(path).await;
         client.write(&[encode(&MachinesHello::current()), encode(request)].concat()).await;
@@ -238,8 +210,6 @@ impl Client {
         decode(&client.line().await.unwrap()).unwrap()
     }
 
-    /// Links to the daemon of `machine` through the daemon at `path`, as [`Self::link`] does, and exchanges hellos
-    /// with that daemon.
     pub async fn join_on(path: &Path, machine: &str) -> Self {
         let (mut client, answer) = Self::link(path, machine).await;
         assert_eq!(answer, MachinesAnswer::Done);
@@ -248,14 +218,12 @@ impl Client {
         client
     }
 
-    /// Joins and starts a thread on `agent` in `folder`, returning the thread as the daemon started it.
     pub async fn with_thread(path: &Path, agent: &str, folder: &str) -> (Self, Thread) {
         let mut client = Self::join(path).await;
         let thread = client.start(agent, folder).await;
         (client, thread)
     }
 
-    /// Starts a thread on this connection.
     pub async fn start(&mut self, agent: &str, folder: &str) -> Thread {
         self.send(ClientMessage::Start {
             agent: Some(agent.to_owned()),
@@ -268,15 +236,13 @@ impl Client {
         self.opened().await
     }
 
-    /// Follows the daemon's thread `thread` on this connection, returning it as it stands.
     pub async fn open(&mut self, thread: ThreadId) -> Thread {
         self.send(ClientMessage::Open { thread }).await;
         self.opened().await
     }
 
-    /// Follows the daemon's list on this connection, returning it as it stands, once the daemon has said what new
-    /// threads start on, who writes, where threads without a project are kept, which machines it reaches and allows,
-    /// and how its machine can be reached, which come with it.
+    /// Also waits for the messages the daemon sends with the list, such as what new threads start on and which machines
+    /// it reaches.
     pub async fn list(&mut self) -> Vec<ThreadSummary> {
         self.send(ClientMessage::List).await;
         let threads = match self.message().await {
@@ -305,7 +271,6 @@ impl Client {
         }
     }
 
-    /// The next change to a thread in the list this connection follows, passing over those to its projects.
     pub async fn listed(&mut self) -> ThreadSummary {
         loop {
             match self.message().await {
@@ -323,12 +288,10 @@ impl Client {
         }
     }
 
-    /// Sends `text` to `thread` and applies the events of its turn to `thread`.
     pub async fn exchange(&mut self, thread: &mut Thread, text: &str) {
         self.exchange_on(thread, text, None).await;
     }
 
-    /// As [`Self::exchange`], with the message sent to run on `selection`.
     pub async fn exchange_on(&mut self, thread: &mut Thread, text: &str, selection: Option<Selection>) {
         let (text, send_id) = (text.to_owned(), SendId::new().unwrap());
         self.send(ClientMessage::Send {
@@ -345,8 +308,6 @@ impl Client {
         }
     }
 
-    /// Rewinds `thread` to before the turn its message `message` opened, its files too for `files`, and applies the
-    /// rewind to `thread`, failing the test if the daemon refuses it.
     pub async fn rewind(&mut self, thread: &mut Thread, message: ItemId, files: bool) {
         self.send(ClientMessage::Rewind { thread: thread.id, message, files }).await;
         loop {
@@ -368,7 +329,6 @@ impl Client {
         self.writer.write_all(line).await.expect("write");
     }
 
-    /// The next line, or `None` once the daemon closes the connection.
     pub async fn line(&mut self) -> Option<String> {
         tokio::time::timeout(HUNG, self.lines.next_line())
             .await
@@ -380,12 +340,10 @@ impl Client {
         Some(decode(&self.line().await?).expect("decode"))
     }
 
-    /// Reads `thread`'s events, applying each, until no turn runs and no message waits.
     pub async fn settle(&mut self, thread: &mut Thread) {
         self.follow_until(thread, |thread| thread.running_turn.is_none() && thread.waiting.is_empty()).await;
     }
 
-    /// Reads `thread`'s events, applying each, until `until` holds of it.
     pub async fn follow_until(&mut self, thread: &mut Thread, until: impl Fn(&Thread) -> bool) {
         while !until(thread) {
             match self.message().await {
@@ -395,7 +353,6 @@ impl Client {
         }
     }
 
-    /// The thread's events until its turn completes, the completion included.
     pub async fn events_until_turn_completes(&mut self, thread: ThreadId) -> Vec<ThreadEvent> {
         let mut events = Vec::new();
         while !matches!(events.last(), Some(ThreadEvent::TurnCompleted { .. })) {

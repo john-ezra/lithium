@@ -1,6 +1,5 @@
-//! The two service managers a service of the user's login session is installed with: systemd's user manager on
-//! Linux, and launchd on macOS. Both are written here for every system, and the one this system has is chosen as it
-//! runs, so that a build on either checks both.
+//! Both managers are written here for every system, and the one this system has is chosen as it runs, so that a build
+//! on either checks both.
 
 use super::LOGIN;
 use std::os::unix::process::CommandExt;
@@ -13,7 +12,6 @@ pub(super) enum Manager {
     Launchd,
 }
 
-/// The first line of what is written, for whoever reads it.
 const WRITTEN_BY: &str = "Written by `lithiumd service install`, with each of LITHIUM_LISTEN, LITHIUM_HOME, and \
                           LITHIUM_SOCKET that was set where it ran, and LITHIUM_LISTEN=tailscale where that was not \
                           set and Tailscale is installed: to change them, run it again with every one the service \
@@ -24,8 +22,6 @@ impl Manager {
         if cfg!(target_os = "macos") { Self::Launchd } else { Self::Systemd }
     }
 
-    /// Where the service `name` of the user whose home is `home` is installed: in the user's own folder of systemd
-    /// units, or of launchd agents.
     pub(super) fn file(self, home: &Path, name: &str) -> PathBuf {
         match self {
             Self::Systemd => {
@@ -38,7 +34,6 @@ impl Manager {
         }
     }
 
-    /// Where the service's log is read.
     pub(super) fn log(self, home: &Path, name: &str) -> String {
         match self {
             Self::Systemd => format!("journalctl --user -u {name}.service"),
@@ -46,8 +41,6 @@ impl Manager {
         }
     }
 
-    /// What the service `name`, which runs `program` as `lithiumd --login` with the environment variables
-    /// `settings`, is written as.
     pub(super) fn written(
         self,
         home: &Path,
@@ -145,10 +138,9 @@ impl Manager {
         }
     }
 
-    /// Has the service run from boot on, and on after the user's last session ends, which systemd's user manager does
-    /// only for a user who lingers: turns lingering on where it is off, as T3 Code does as it installs, without asking
-    /// for a password, which the system's policy commonly lets users do for themselves, and fails where it cannot.
-    /// launchd has no such thing.
+    /// systemd's user manager runs a service from boot on, and after the user's last session ends, only for a user who
+    /// lingers. Turning lingering on asks for no password where the system's policy lets users do it for themselves, as
+    /// it commonly does. launchd has no such thing.
     pub(super) fn linger(self) -> Result<(), String> {
         let Self::Systemd = self else { return Ok(()) };
         let user = user();
@@ -180,8 +172,6 @@ impl Manager {
         }
     }
 
-    /// Has the service manager take the service `name` as written at `file`, start it at every login, and start it
-    /// now, or again where it runs.
     pub(super) fn start(self, name: &str, file: &Path) -> Result<(), String> {
         match self {
             Self::Systemd => {
@@ -189,10 +179,10 @@ impl Manager {
                 systemctl("have the service start at login", &["--quiet", "enable", &unit(name)])?;
                 self.restart(name, file)
             }
-            // launchd reads an agent's file only as it takes the agent, so the agent is let go and taken again, two
-            // requests, made from a session of their own: the daemon, as it stops, ends the sessions of its
-            // terminals, where this command may run, and this one it does not reach. An agent's command is not so
-            // spared: `claude` ends every process the command started, whatever its session, as it is stopped.
+            // launchd reads an agent's file only as it takes the agent, so the agent is let go and taken again, from a
+            // session of their own: the daemon, as it stops, ends the sessions of its terminals, where this command may
+            // run. An agent's command is not spared: `claude` ends every process the command started, whatever its
+            // session, as it is stopped.
             Self::Launchd => {
                 // A `launchctl disable` the user made would have launchd refuse the agent.
                 _ = quietly(Command::new("launchctl").args(["enable", &target(name)]));
@@ -216,8 +206,6 @@ impl Manager {
         }
     }
 
-    /// Has the service manager start the service `name` again, as it is written at `file`, or start it where it does
-    /// not run.
     pub(super) fn restart(self, name: &str, file: &Path) -> Result<(), String> {
         match self {
             Self::Systemd => {
@@ -230,9 +218,9 @@ impl Manager {
                     .map_err(|error| format!("could not ask launchd for the service: {error}"))?
                     .success();
                 if held {
-                    // One request, which launchd carries out whether or not the command that made it is ended
-                    // first. It starts the agent as launchd last read it, which is as written, since `install`, the
-                    // one command that writes the file, has launchd take the agent again as it does.
+                    // One request, which launchd carries out even if the command that made it is ended first. It starts
+                    // the agent as launchd last read it, which is as written, since `install`, the one command that
+                    // writes the file, has launchd take the agent again.
                     ran("start the service again", Command::new("launchctl").args(["kickstart", "-k", &target(name)]))
                 } else {
                     let file = file.to_str().ok_or("the agent's path is not UTF-8")?;
@@ -242,8 +230,7 @@ impl Manager {
         }
     }
 
-    /// Has the service manager stop the service `name` and forget it, and removes its `file`. Stopping it is the
-    /// last thing done.
+    /// Stopping the service is the last thing done.
     pub(super) fn remove(self, name: &str, file: &Path) -> Result<(), String> {
         let removed =
             || std::fs::remove_file(file).map_err(|error| format!("cannot remove {}: {error}", file.display()));
@@ -266,35 +253,30 @@ impl Manager {
     }
 }
 
-/// Where a launchd agent's standard output and error go, in `home`: launchd keeps no journal, and this is where macOS
-/// keeps a user's logs, as Console shows them.
+/// launchd keeps no journal, and this is where macOS keeps a user's logs, as Console shows them.
 fn log_file(home: &Path, name: &str) -> PathBuf {
     home.join("Library").join("Logs").join(format!("{name}.log"))
 }
 
-/// The systemd unit of the service `name`.
 fn unit(name: &str) -> String {
     format!("{name}.service")
 }
 
-/// The user's launchd domain: the session the user logged in to.
+/// The session the user logged in to.
 fn domain() -> String {
     format!("gui/{}", user())
 }
 
-/// The user this runs as, by the user id.
 fn user() -> String {
     // SAFETY: getuid takes no arguments, touches no memory, and cannot fail.
     unsafe { libc::getuid() }.to_string()
 }
 
-/// The launchd agent `name`, in the user's domain.
 fn target(name: &str) -> String {
     format!("{}/{name}", domain())
 }
 
-/// `value` as systemd reads it back from a unit's file, in an assignment or as a program: its specifiers, which begin
-/// with %, written as text, and the whole quoted, as T3 Code quotes it, where a space would part it or a quote or a
+/// Doubles `%`, which begins a systemd specifier, and quotes the whole where a space would part it or a quote or a
 /// backslash be read as one.
 fn systemd_quoted(value: &str) -> String {
     let value = value.replace('%', "%%");
@@ -305,17 +287,14 @@ fn systemd_quoted(value: &str) -> String {
     }
 }
 
-/// `text`, as a plist's string holds it.
 fn escaped(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// Runs `systemctl --user` with `args`, to do `what`.
 fn systemctl(what: &str, args: &[&str]) -> Result<(), String> {
     ran(what, Command::new("systemctl").arg("--user").args(args))
 }
 
-/// Runs `command`, to do `what`, what it says the user's to read, and fails, saying so, if it fails.
 fn ran(what: &str, command: &mut Command) -> Result<(), String> {
     let shown = std::iter::once(command.get_program())
         .chain(command.get_args())
@@ -329,7 +308,6 @@ fn ran(what: &str, command: &mut Command) -> Result<(), String> {
     }
 }
 
-/// Runs `command` with nothing to read, for what is done as well as it can be.
 fn quietly(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()
 }

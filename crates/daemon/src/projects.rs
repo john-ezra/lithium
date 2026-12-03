@@ -1,9 +1,4 @@
-//! The daemon's projects: the folders the user added, under which its threads are kept, each with a title of the
-//! user's, kept in `projects.json` in the state directory.
-//!
-//! The file is written whole, beside itself and renamed into place, at each change, as T3 Code's projects are few and
-//! change only at the user's word: a project removed leaves nothing of its title or its folder in it. What a later
-//! daemon adds to a project's record, a reader of this version passes over, and a member this one lacks it reads as
+//! What a later daemon adds to a project's record, this version passes over, and a member this one lacks it reads as
 //! not said.
 
 use crate::git::Git;
@@ -16,17 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The version of the file's shape. A daemon refuses a file of another, which it would misread.
+/// A daemon refuses a file of another version, which it would misread.
 const VERSION: u32 = 1;
 
-/// The projects, held as the file holds them, and where each change to them is told.
 pub(crate) struct Projects {
     path: PathBuf,
     held: Mutex<Held>,
     list: Listing,
 }
 
-/// What the file holds.
 #[derive(Default, Serialize, Deserialize)]
 struct Held {
     version: u32,
@@ -38,9 +31,8 @@ struct Held {
 }
 
 impl Projects {
-    /// The projects kept at `path`, none if nothing is there, each change to which is told to `list`. The error says
-    /// why a file that is there cannot be read, which the daemon leaves as it is, since writing over it would lose
-    /// every project it holds.
+    /// A file that is there but cannot be read is left as it is, since writing over it would lose every project it
+    /// holds.
     pub(crate) fn open(path: PathBuf, list: Listing) -> io::Result<Self> {
         let held = match std::fs::read(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -63,32 +55,28 @@ impl Projects {
         Ok(Self { path, held: Mutex::new(held), list })
     }
 
-    /// Every project, in increasing order of id, and what `then` returns, called while no project can change, so that
-    /// each change is either in the projects returned or told after them.
+    /// `then` is called while no project can change, so that each change is either in the projects returned or told
+    /// after them.
     pub(crate) fn listed<T>(&self, then: impl FnOnce() -> T) -> (Vec<Project>, T) {
         let held = self.lock();
         let projects = held.projects.clone();
         (projects, then())
     }
 
-    /// The project `id`, if there is one.
     pub(crate) fn get(&self, id: ProjectId) -> Option<Project> {
         self.lock().projects.iter().find(|project| project.id == id).cloned()
     }
 
-    /// The project of each of `folders`, in their order, each absolute and named with its links resolved: the one that
-    /// has the folder, or else a new one, titled by the folder's last name, which the file keeps before it is told of.
-    /// The error says why the file could not keep the new ones, and then none is made.
+    /// Each of `folders` must be absolute, with its links resolved. The file keeps a new project before it is told of,
+    /// and where it cannot, none is made.
     pub(crate) fn of_folders<'a>(&self, folders: impl IntoIterator<Item = &'a str>) -> io::Result<Vec<Project>> {
         self.titled(folders.into_iter().map(|folder| (folder, title_of(folder))))
     }
 
-    /// The project of `folder`, as [`Self::of_folders`] finds or makes it, a new one titled `title`.
     pub(crate) fn of_folder_titled(&self, folder: &str, title: &str) -> io::Result<Project> {
         self.titled([(folder, title.to_owned())]).map(|mut found| found.remove(0))
     }
 
-    /// The project of each folder, as [`Self::of_folders`] says, a new one under the title that comes with its folder.
     fn titled<'a>(&self, folders: impl IntoIterator<Item = (&'a str, String)>) -> io::Result<Vec<Project>> {
         let mut held = self.lock();
         let (mut found, mut made) = (Vec::new(), Vec::new());
@@ -122,7 +110,6 @@ impl Projects {
         Ok(found)
     }
 
-    /// Renames the project `id` to `title`, without the spaces around it. The error says, for the user, why not.
     pub(crate) fn rename(&self, id: ProjectId, title: &str) -> Result<Project, String> {
         let title = title.trim();
         if title.is_empty() {
@@ -142,7 +129,6 @@ impl Projects {
         Ok(project)
     }
 
-    /// Sets what the new threads of the project `id` start on to `defaults`. The error says, for the user, why not.
     pub(crate) fn set_defaults(&self, id: ProjectId, defaults: Defaults) -> Result<Project, String> {
         let mut held = self.lock();
         let Some(at) = held.projects.iter().position(|project| project.id == id) else {
@@ -158,9 +144,7 @@ impl Projects {
         Ok(project)
     }
 
-    /// Takes it that the project `id` is at work now, as a thread of it started or the user sent a message to one,
-    /// which the file keeps for the list to order the projects by. A file that cannot keep it now keeps it with the
-    /// next change that it can.
+    /// A file that cannot keep it now keeps it with the next change that it can.
     pub(crate) fn touch(&self, id: ProjectId) {
         let mut held = self.lock();
         let Some(project) = held.projects.iter_mut().find(|project| project.id == id) else { return };
@@ -170,7 +154,6 @@ impl Projects {
         let _ = self.list.send(ListChange::Project(project));
     }
 
-    /// Removes the project `id`, which the file then no longer holds. The error says, for the user, why not.
     pub(crate) fn remove(&self, id: ProjectId) -> Result<(), String> {
         let mut held = self.lock();
         let Some(at) = held.projects.iter().position(|project| project.id == id) else {
@@ -185,7 +168,6 @@ impl Projects {
         Ok(())
     }
 
-    /// Puts what `held` holds in the file, in place of what it held.
     fn write(&self, held: &Held) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(held).map_err(io::Error::other)?;
         bytes.push(b'\n');
@@ -198,26 +180,21 @@ impl Projects {
     }
 }
 
-/// The time, in milliseconds since the Unix epoch, by the machine's clock.
+/// Milliseconds since the Unix epoch.
 pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Why the daemon cannot act on the project `id`, which it does not have, in words for the user.
 pub(crate) fn no_such_project(id: ProjectId) -> String {
     format!("this daemon has no project {}", id.0)
 }
 
-/// A new project's title, as T3 Code gives one: the last name in its folder's path, or the path itself for `/`.
 fn title_of(folder: &str) -> String {
     folder.rsplit('/').find(|name| !name.is_empty()).unwrap_or(folder).to_owned()
 }
 
-/// The folder whose project a thread kept before projects were belongs to, which worked in `folder`, in `worktree` if
-/// the daemon made one for it: the folder itself, or, in a worktree, the same folder of the repository it was made
-/// from, whose top holds the repository's Git directory, `.git`, or, for one kept elsewhere, as a submodule's is, is
-/// the folder `git`'s records of it name. A repository whose records name no top, as a bare one's, does not say where
-/// its top is, and the thread's own folder is taken.
+/// Only for a thread kept before projects were. A repository whose records name no top, as a bare one's, gives the
+/// thread's own folder.
 pub(crate) fn home_of(folder: &str, worktree: Option<&Worktree>, git: &Git) -> String {
     let Some(worktree) = worktree else { return folder.to_owned() };
     let repository = Path::new(&worktree.repository);
@@ -237,8 +214,6 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use tokio::sync::broadcast;
 
-    /// A file kept before projects had times loads with none, ordered as added at no known time, and a project at work
-    /// from then on has its time kept, in place of what the file held.
     #[test]
     fn a_file_kept_before_projects_had_times_loads_and_keeps_their_activity_from_then() {
         let directory = TestDirectory::new();

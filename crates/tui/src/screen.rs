@@ -1,21 +1,5 @@
-//! The screen: a thread, and beside it its companions, which show what has changed in the thread's folder, which ctrl+o
-//! opens, or the thread's terminal, which ctrl+] opens, split as [`crate::panes`] says; or a view that takes their place or
-//! shows over them, as the list of the daemon's threads does, which ctrl+t shows, and the chooser of the model the
-//! thread runs on, which alt+m shows, and of its permission mode, which alt+a shows, the agents of the thread, which
-//! ctrl+a shows: the thread it was delegated from and the tasks it delegated, and the Git actions of the thread's
-//! folder, which ctrl+g shows. Ctrl+k shows the search of the daemon's threads over any of them but the terminal, and
-//! ctrl+f opens find on the thread shown, a line above its message box.
-//!
-//! The screen follows the threads under the one shown, the tasks it delegated that have yet to end and theirs, so
-//! that what they ask the user asks on its page too.
-//!
-//! A thread shows as a bar, a row under it of its limits, its conversation, and a message box, whose footer names what
-//! a message sent now runs on and holds the button that sends it, and, where the terminal is wide enough, its details
-//! in a column on the page's right, which say what the row says in its place. A thread yet to start shows, under its
-//! box, the strip of where it is to run: on which machine, in which workspace, from which branch, with which
-//! permissions. The screen decides which shows, and keeps what the connection follows: a thread opened once
-//! stays followed, so going back to it shows it at once, as it stands, and each new connection the link brings after
-//! one drops is asked again for every thread followed.
+//! A thread opened once stays followed, and each new connection is asked again for every thread followed. While the
+//! link to a machine is down nothing is sent to it or kept to send later: what is typed stays in the box.
 
 use crate::accounts::{self, Accounts};
 use crate::actions::{self, Actions};
@@ -77,30 +61,12 @@ use std::net::SocketAddr;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-/// What the screen shows first.
 pub enum Start {
-    /// A thread the daemon has, which the connection follows.
     Thread(Box<Thread>),
-    /// A thread to start in `folder` once its first message is sent, on `agent` if it is named, and else on the agent
-    /// a new thread there starts on.
     New { agent: Option<String>, folder: String },
-    /// A new thread where T3 Code's home starts its draft, on `agent` if it is named: in the first project the group
-    /// lists, once one is known, and else without a project, as [`Screen::find_home`] finds it.
     Home { agent: Option<String> },
 }
 
-/// Fills `app` with the screen, showing `start`, of the daemon of the machine `on`, among `machines`, and folders in
-/// `home`, the home directory, from a `~`, telling how old what it shows is by `now`, which says the time in seconds
-/// since the Unix epoch, telling the user by `notifications` of each thread that comes to want them, drawn in the
-/// colors `look` follows, and showing the columns that `interface` has showing. The screen then follows the
-/// [`DaemonMessage`]s, the [`Disconnected`], and the [`Reconnected`] the app receives, bare from this machine's daemon and inside [`On`] from another's, and hands to
-/// `send` each message the user submits, each interrupt, each answer to a request, and each thread the user opens,
-/// starts, or deletes, with the machine whose daemon it is for: the machine of its thread, or of its row. It follows
-/// the threads that come to it by [`DaemonMessage::Opened`], and the lists that come by [`DaemonMessage::List`], and
-/// asks for neither but on a new connection, which it asks for both again. While the link to a machine is down it
-/// sends that machine nothing and keeps nothing to send it later: what is typed stays in the box. As this machine's
-/// daemon lists the machines it reaches anew, by [`DaemonMessage::Machines`], the screen has `reach` link to each
-/// newly reached and end the link to each no longer reached, and the machines page asks `reach` what it asks of them.
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     app: &App,
@@ -120,38 +86,30 @@ pub fn build(
     app.set_theme(look.theme(app));
     look.follow(app);
     let (width, height) = app.size();
-    // The page's, its lane's, each companion's, the list's, and the details'.
     let (room, lane) = (Room::new(width, height), Room::new(width, height));
     let rooms = Rooms { changes: Room::new(0, height), terminal: Room::new(0, height), launcher: Room::new(0, height) };
     let (threads, beside) = (Room::new(width, height), Room::new(0, height));
-    // Each is cut to fit, so that the bar is a row.
     let title = Text::new(app, "").wrap(WrapMode::None);
     let status = Text::new(app, "").wrap(WrapMode::None);
     let margins = |row: View| row.padding_edge(Edge::Left, LEFT).padding_edge(Edge::Right, RIGHT);
     let bar = margins(View::new(app).row().justify(Justify::SpaceBetween)).child(&title).child(&status);
-    // Quieter than the bar above it, but for a window near its limit, at the row's end.
     let limits = Text::new(app, "").wrap(WrapMode::None);
     let session = margins(View::new(app).row().justify(Justify::End)).child(&limits);
     session.visible(false);
-    // Broken into the rows given it before it is shown.
+    // Broken into rows by hand before it is shown.
     let refusal = Text::new(app, "").wrap(WrapMode::None);
     let refusal_row = margins(View::new(app)).child(&refusal).visible(false);
-    // Alt+Enter is the queue and background sends' alone, and does nothing where neither works, rather than
+    // Alt+Enter is unbound so that it does nothing where neither the queue nor background sends work, rather than
     // OpenTUI's default of submitting.
     let message = Textarea::new(app)
         .bind("enter", EditorAction::Submit)
         .bind("shift+enter", EditorAction::Newline)
         .unbind("alt+enter");
-    // Above the text, the files attached to the message, cut to fit, so that it is a row.
     let tray = Text::new(app, "").wrap(WrapMode::None).visible(false);
-    // In place of the text, on the page of a subagent's child, as T3 Code's bar in place of its composer: what the
-    // subagent runs on and where it stands, cut to fit, and at the row's end, that it runs on its own.
     let subagent_lead = Text::new(app, "").wrap(WrapMode::None);
     let runs_alone = Text::new(app, RUNS_ALONE).wrap(WrapMode::None);
     let subagent_bar =
         View::new(app).row().justify(Justify::SpaceBetween).child(&subagent_lead).child(&runs_alone).visible(false);
-    // Over a new thread's message box, as T3 Code's draft hero over its composer: what the page asks, in the middle,
-    // and the key to start another way, under it, then a row's space.
     let asks = Text::new(app, "").wrap(WrapMode::None);
     let aside = Text::new(app, "").wrap(WrapMode::None);
     let hero = View::new(app)
@@ -163,16 +121,11 @@ pub fn build(
         .child(&asks)
         .child(&aside);
     let clicks = Clicks::default();
-    // Under the text, as T3 Code's composer footer: what a message sent now runs on, and the button that sends it, set
-    // a row apart from the text, as opencode's prompt sets its own.
     let footer = composer::Row::new(app, &clicks);
     footer.view.padding_edge(Edge::Top, page::FOOTER_ROWS - 1);
-    // Raised from the page, with the line of the user's own words down its left side, and nothing under it.
     let message_box =
         theme::block(app).padding_y(1).child(&tray).child(&message).child(&subagent_bar).child(&footer.view);
     let composer = View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&message_box);
-    // Under a new thread's box, as T3 Code's context strip, its words in line with the box's own, and a row apart
-    // from it, as opencode's hints are from its prompt.
     let strip = composer::Row::new(app, &clicks);
     let within = LEFT - BAR - 1;
     strip
@@ -181,15 +134,13 @@ pub fn build(
         .padding_edge(Edge::Left, LEFT)
         .padding_edge(Edge::Right, RIGHT + within)
         .visible(false);
-    // Its row begins and ends a column outside the page's words, for the space that leads the keys and the one that
-    // ends them.
+    // A column outside the page's words at each end, for the space that leads the keys and the one that ends them.
     let cue = Text::new(app, "").wrap(WrapMode::None);
     let cue_row = View::new(app)
         .padding_edge(Edge::Left, LEFT - 1)
         .padding_edge(Edge::Right, RIGHT - 1)
         .child(&cue)
         .visible(false);
-    // The rows under a new thread's message box, which stands in the middle of the page.
     let below = View::new(app).visible(false);
     let others = Text::new(app, "").wrap(WrapMode::None);
     let others_row = margins(View::new(app)).child(&others).visible(false);
@@ -197,7 +148,6 @@ pub fn build(
     let find = FindLine::new(app, &lane);
     let menu = Menu::new(app, &lane, &clicks);
     let body = View::new(app).column();
-    // What shows under the conversation, or around a new thread's message box, in the page's lane.
     let foot = View::new(app)
         .column()
         .child(&others_row)
@@ -206,10 +156,7 @@ pub fn build(
         .child(&composer)
         .child(&strip.view)
         .child(&below)
-        // A popup over what is above it, out of the foot's flow.
         .child(&menu.view);
-    // The bar and what is under it span the page, as T3 Code's header does, and so does the conversation, as
-    // opencode's session transcript does.
     let page = View::new(app)
         .column()
         .grow(1.0)
@@ -229,7 +176,6 @@ pub fn build(
     let changes = Changes::new(app, &rooms.changes, named(), &clicks);
     let terminal = TerminalPage::new(app, &rooms.terminal, &clicks);
     let launcher = Launcher::new(app, &rooms.launcher, &clicks);
-    // Every other view shows over the page as a dialog, in the dialogs' own room.
     let popup = Layer::new(app, &clicks, dialog::VIEW);
     let dialog = popup.room();
     let chooser = Chooser::new(app, dialog, named(), &clicks);
@@ -252,8 +198,6 @@ pub fn build(
     let aside_keys = named();
     aside_keys.clicked_in(&aside);
     let details = Details::new(app, &beside);
-    // Under the panes, the lines between them, and each companion where the panes split the middle; over them, why a
-    // split was refused.
     let rules = Text::new(app, "").wrap(WrapMode::None).absolute().position(Edge::Left, 0).position(Edge::Top, 0);
     let refused_text = Text::new(app, "").wrap(WrapMode::None);
     let refused = View::new(app).absolute().height(1).z_index(1).child(&refused_text).visible(false);
@@ -271,7 +215,7 @@ pub fn build(
     }
     app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
     app.root().add(&popup.view);
-    // What the list asks shows over everything, as it asks only while it has the keyboard.
+    // Added last, over everything, as it asks only while it has the keyboard.
     app.root().add(&list.popup.view);
     let mut following = HashSet::new();
     let homing = matches!(start, Start::Home { .. });
@@ -424,16 +368,14 @@ pub fn build(
         send: Box::new(send),
         reach,
     }));
-    // The page the screen starts on is the first that back can go to.
+    // So that the page the screen starts on is the first that back can go to.
     screen.borrow_mut().moved_to_page();
     screen.borrow_mut().reveal(app);
-    // What the session row and the details say of the limits ages as time passes.
     app.set_interval(AGES_EVERY, {
         let screen = Rc::downgrade(&screen);
         move |cx| {
             if let Some(screen) = screen.upgrade() {
                 let mut screen = screen.borrow_mut();
-                // When each task runs next is said by how far off it is, which ages too.
                 if screen.over == Some(Over::Schedules) {
                     screen.draw_over(cx.app());
                 } else {
@@ -443,8 +385,6 @@ pub fn build(
         }
     });
 
-    // The machines page says how long each code has left and each machine has been connected, as T3 Code counts them,
-    // and the agents of the thread shown how long each has run.
     app.set_interval(COUNTS_EVERY, {
         let screen = Rc::downgrade(&screen);
         move |cx| {
@@ -458,7 +398,6 @@ pub fn build(
         }
     });
 
-    // A change to the keybindings file binds its keys at once, and the keys lines name them.
     app.set_interval(KEYS_EVERY, {
         let screen = Rc::downgrade(&screen);
         move |cx| {
@@ -472,8 +411,6 @@ pub fn build(
         }
     });
 
-    // The branch a new thread's folder is on is read again while its page shows, as T3 Code's server watches the
-    // folder's HEAD while a draft shows it, so that a checkout made elsewhere shows before the thread starts there.
     app.set_interval(HEADS_EVERY, {
         let screen = Rc::downgrade(&screen);
         move |_| {
@@ -503,7 +440,6 @@ pub fn build(
         let screen = screen.clone();
         move |_, typed: &Typed| {
             let mut screen = screen.borrow_mut();
-            // What is typed while the link is down, or once the terminal no longer shows or runs, goes nowhere.
             if screen.reachable() && screen.terminal.takes(typed) {
                 let on = screen.on;
                 (screen.send)(on, typed.into());
@@ -554,8 +490,6 @@ pub fn build(
         let screen = screen.clone();
         move |cx, _, _| screen.borrow_mut().redraw(cx.app())
     });
-    // A terminal that says its colors changed is asked for them again, and the screen follows what it answers, as it
-    // follows each switch of Omarchy's theme.
     app.on_color_scheme(|cx| cx.app().refresh_palette());
     app.on_palette({
         let screen = screen.clone();
@@ -565,7 +499,8 @@ pub fn build(
         let screen = screen.clone();
         move |cx, Switched: &Switched| screen.borrow_mut().retheme(cx.app())
     });
-    // Reached by every paste, after the widget with focus, if one has it; while the terminal opens, none has.
+    // Runs after the widget with focus, if one has it; while the terminal is open none has, so its pastes arrive only
+    // here.
     app.on_paste({
         let screen = screen.clone();
         move |cx, text| {
@@ -595,14 +530,14 @@ pub fn build(
             }
         }
     });
-    // Reached by each mouse event once the widgets under the pointer have had it, unless one took it for itself, as
-    // the terminal and a conversation that scrolls do.
+    // Runs once the widgets under the pointer have had the event, unless one took it, as the terminal and a scrolling
+    // conversation do.
     app.on_mouse({
         let (screen, drawing) = (screen.clone(), Rc::new(Cell::new(false)));
         move |cx, event| {
             let then = screen.borrow_mut().mouse(cx.app(), event);
             match then {
-                // Pressed once the mouse event is done with, as a key that comes from the terminal is.
+                // Deferred until the mouse event is done with, as a key from the terminal is.
                 Some(Then::Press(key)) => cx.app().defer(move |cx| cx.app().dispatch(Event::Key(key))),
                 // Drawn once, with the next frame, however many turns of the wheel come before it.
                 Some(Then::Draw) if !drawing.replace(true) => {
@@ -617,7 +552,8 @@ pub fn build(
             }
         }
     });
-    // Before the message box takes the paste as text: one that names files, or is long, attaches them instead.
+    // Runs before the message box takes the paste as text, so that a paste naming files, or a long one, can attach
+    // instead.
     message.on_paste({
         let screen = screen.clone();
         move |cx, text| {
@@ -635,7 +571,8 @@ pub fn build(
         let screen = screen.clone();
         move |cx, _, _| screen.borrow_mut().follow_box(cx.app(), false)
     });
-    // A change the screen makes itself, as it opens either, finds the screen in use, and waits for nothing.
+    // A change the screen makes itself, as it opens either, finds the screen borrowed and is skipped, waiting for
+    // nothing.
     screen.borrow().search.on_typed(after_pause(
         &screen,
         search::PAUSE,
@@ -668,8 +605,7 @@ pub fn build(
     message.focus();
 }
 
-/// What has typing in the screen's search or find number its change by `typed`, and, once typing has paused for
-/// `pause` after it, has `due` act on that change, which it does only if it is the last.
+/// `due` acts on a change only if it is the last, once typing has paused for `pause`.
 fn after_pause(
     screen: &Rc<RefCell<Screen>>,
     pause: Duration,
@@ -690,69 +626,44 @@ fn after_pause(
     }
 }
 
-/// What is left to do once a mouse event the screen acted on is done with.
 enum Then {
-    /// Press the key.
     Press(KeyEvent),
-    /// Draw what shows where the wheel has left its rows.
     Draw,
 }
 
-/// What the clipboard gave when ctrl+v read it for an image.
 struct Clipped(ClipboardOutcome);
 
-/// That [`REWIND_WITHIN`] has passed since the rewind of a thread to before a message was asked here.
+/// Sent once [`REWIND_WITHIN`] has passed since a rewind of a thread to before a message was asked.
 struct RewindLate(ThreadAt, ItemId);
 
-/// The thread the screen shows.
 enum Shown {
-    /// A thread the daemon has, and its conversation.
     Thread(Rc<RefCell<Conversation>>),
-    /// A thread yet to start.
     New(New),
 }
 
-/// A view that takes the place of the panes, or shows over them, while it shows, which then has every key the app does
-/// not act on itself, and which gives the panes back as they were, with what was typed for the thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Over {
-    /// The daemon's threads.
     List,
-    /// What the thread shown is to run on.
     Chooser,
-    /// The branches the thread shown, yet to start, can start on.
     Branches,
-    /// The thread the thread shown was delegated from, and the tasks it delegated.
     Agents,
-    /// The Git actions of the folder of the thread shown.
     Actions,
-    /// T3 Code's question to rewind the thread shown to before one of its messages.
     Rewind,
-    /// The Linear issues of the teams the projects are bound to.
     Issues,
-    /// The search of the daemon's threads.
     Search,
-    /// Every key, which shows in the search's view.
     Keys,
-    /// The user's accounts with the providers.
     Accounts,
-    /// The daemon's scheduled tasks.
     Schedules,
-    /// Who writes the text Lithium has written for the user.
     Writer,
-    /// The machines this one reaches and those it allows.
     Machines,
-    /// Settings' sections, or the choices of one, which reach every view above that is a setting.
     Settings,
 }
 
 impl Over {
-    /// Whether it shows as a dialog over the panes, which stay where they were behind it, rather than in their place.
     fn pops_up(self) -> bool {
         self != Self::List
     }
 
-    /// Whether it is about the thread shown, and so goes when the thread does.
     fn is_about_the_thread(self) -> bool {
         match self {
             Self::List
@@ -769,71 +680,51 @@ impl Over {
     }
 }
 
-/// A thread yet to start in `folder`, which its first message starts.
 struct New {
     folder: String,
-    /// The agent the user named for it, on the command line or by choosing one of its models, which goes before
-    /// every default.
+    /// Outranks every default.
     named: Option<String>,
-    /// The agent of the page it was asked for from, and what that page's thread runs on if it runs on the same agent,
-    /// which come after the project's own default, as T3 Code carries them.
+    /// Ranks below the project's own default.
     carried: Option<Box<(String, Option<Selection>)>>,
     stage: Stage,
-    /// The model, and its options, that the user chose for it, which go with it, and which its first message carries.
     choice: Option<Box<Selection>>,
-    /// The mode the user chose for it, if they have, which goes with it wherever it moves, as T3 Code's draft holds
-    /// a runtime mode apart from its model; until then it starts in the mode of its machine's new threads.
+    /// `None` until the user chooses: the mode of its machine's new threads.
     mode: Option<RuntimeMode>,
-    /// Whether it plans, if the user chose, held apart from its mode as T3 Code holds a draft's interaction mode.
     plan: Option<bool>,
-    /// The branch the user chose for a new worktree of it to start from, as T3 Code's draft holds its branch.
     base: Option<String>,
 }
 
 impl New {
-    /// The thread yet to start in `folder`, on `agent` if it is named, its first message being typed, with nothing
-    /// chosen for it.
     fn named(agent: Option<String>, folder: String) -> Self {
         let stage = Stage::Typing;
         Self { folder, named: agent, carried: None, stage, choice: None, mode: None, plan: None, base: None }
     }
 
-    /// The thread yet to start in `folder`, asked for from a page on `agent`, whose thread runs on `selection`.
     fn carried(agent: Option<String>, selection: Option<Selection>, folder: String) -> Self {
         Self { carried: agent.map(|agent| Box::new((agent, selection))), ..Self::named(None, folder) }
     }
 }
 
-/// How far a new thread has come.
 enum Stage {
-    /// Its first message is being typed.
     Typing,
-    /// The daemon is starting it, or is to be asked again once the link is back. The thread shows until the daemon
-    /// answers.
     Starting(Box<Starting>),
 }
 
-/// A new thread's start, as it was sent, and its first message, which the thread is sent once started.
 struct Starting {
     start: SendId,
-    /// The agent it starts on, if the daemon has said which agents there are, and else its first.
+    /// `None` where the daemon has yet to list its agents, which then starts it on its first.
     agent: Option<String>,
-    /// What its first message runs on, if its agent takes the user's choice.
+    /// `None` where its agent does not take the user's choice.
     selection: Option<Box<Selection>>,
     worktree: Option<NewWorktree>,
     first: String,
-    /// The files attached to the first message.
     files: Vec<Upload>,
     first_id: SendId,
-    /// Whether another new thread shows once it has started, as T3 Code's start in background has it.
     then_new: bool,
-    /// Whether it starts without a project, and so in a folder the daemon names by its first message.
     alone: bool,
 }
 
 impl Starting {
-    /// The start of a new thread on `agent`, running on `selection`, `worktree` as asked, whose first message is
-    /// `first`, with `files` attached, each named anew, or why the system gave nothing to name them by.
     fn new(
         (agent, selection): (Option<String>, Option<Selection>),
         worktree: Option<NewWorktree>,
@@ -846,7 +737,6 @@ impl Starting {
         Ok(Self { start, agent, selection, worktree, first, files, first_id, then_new: false, alone: false })
     }
 
-    /// The start, for the new thread in `folder`, as it is sent each time.
     fn message(&self, folder: &str) -> ClientMessage {
         let (agent, folder, worktree) = (self.agent.clone(), folder.to_owned(), self.worktree.clone());
         let first = self.alone.then(|| self.first.clone());
@@ -854,426 +744,277 @@ impl Starting {
     }
 }
 
-/// A message handed to the link for a thread, named as it was sent, which the daemon has yet to show it took. It is
-/// sent again by the same name to each new connection until the daemon shows it took it, which drops a repeat.
+/// Sent again under the same `send_id` to each new connection until the daemon shows it took it; the daemon drops a
+/// repeat.
 struct Submitted {
     send_id: SendId,
     text: String,
-    /// The files attached to it, which go with it each time it is sent.
     files: Vec<Upload>,
-    /// What it was sent to run on, as the choice in force then.
     selection: Option<Selection>,
-    /// The turn it was sent into, which it joins if that turn still runs, and else waits for its own.
+    /// Joins this turn if it still runs, and else waits for its own.
     steer: Option<ItemId>,
-    /// Whether the connection now up took it, and else it is to be sent again to the next.
     handed: bool,
 }
 
 impl Submitted {
-    /// The message, for the thread `thread`, as it is sent each time.
     fn message(&self, thread: ThreadId) -> ClientMessage {
         let (text, send_id, selection, steer) = (self.text.clone(), self.send_id, self.selection.clone(), self.steer);
         ClientMessage::Send { thread, text, send_id, selection, steer, attachments: self.files.clone() }
     }
 }
 
-/// Where the thread shown stands for the keys of its waiting messages.
 #[derive(Clone, Copy, Default)]
 struct Queue {
-    /// A turn runs, which a message can be sent into.
     turn: bool,
-    /// A message of the user's waits.
     waits: bool,
-    /// The box edits a waiting message.
     editing: bool,
-    /// A message waits held, which enter on an empty box resumes.
     held: bool,
 }
 
-/// How the user ends the edit of a waiting message.
 #[derive(Clone, Copy)]
 enum Edited {
-    /// The message takes what the box holds.
     Saved,
-    /// The message stays as it was.
     Cancelled,
-    /// The message goes, never to be sent.
     Removed,
-    /// The message takes what the box holds and joins the turn that runs.
     SentNow,
 }
 
-/// What was typed for a page that no longer holds it and was not sent, which the screen keeps until the user puts it
-/// in a box, and `whose` page it was, in words for the user.
 struct Kept {
     text: String,
-    /// The files attached to it.
     files: Vec<Upload>,
     whose: String,
 }
 
-/// What was typed in the message box of a thread followed and not shown, and not sent, and what its page says of it.
 #[derive(Default)]
 struct Draft {
-    /// What the box held before an edit of a waiting message, if one goes with it.
+    /// With an `edit`, what the box held before that edit began.
     text: String,
-    /// The files attached to it.
     files: Vec<Upload>,
     notes: Vec<String>,
-    /// The edit of a waiting message that the box held as its page went, which comes back with the page, as T3 Code
-    /// keeps an edit across going to another thread.
     edit: Option<Edit>,
 }
 
-/// An edit of a waiting message, kept while its thread does not show.
 struct Edit {
     message: ItemId,
-    /// The message's text as the edit began.
     original: String,
     typed: String,
 }
 
-/// What a daemon offers to run threads on, as it said in listing its threads.
 #[derive(Default)]
 struct Offered {
-    /// The daemon's agents, the first of which a new thread starts on where nothing else says which.
+    /// The first is the one a new thread starts on where nothing else says which.
     agent_names: Vec<String>,
-    /// The agents that take the user's choice of what they run on.
     choosing: Vec<String>,
-    /// What the daemon remembers of the user's choices on each agent, which a new thread starts on.
     remembered: BTreeMap<String, Remembered>,
-    /// The agent the user last sent a message on, which a new thread starts on where nothing before it says.
     last_agent: Option<String>,
-    /// The permission mode a new thread starts in where its project names none.
     default_mode: RuntimeMode,
-    /// The user's accounts with the providers, each the agent of its id.
     accounts: Vec<Account>,
-    /// Who writes the text Lithium has written for the user, and the agents that can, once the daemon has said.
     writer: Option<(lithium_protocol::Writer, Vec<String>)>,
-    /// The daemon's scratch folder, where it offers threads without a project, which are known by starting in it.
+    /// Threads without a project are known by starting in it.
     scratch: Option<String>,
-    /// The models each agent lists, as the daemon last said, for the options of the model a thread runs on that the
-    /// session row names, or nothing for an agent whose models are asked for and not yet answered.
+    /// `None` for an agent whose models are asked for and not yet answered.
     models: BTreeMap<String, Option<ModelList>>,
 }
 
 impl Offered {
-    /// The name of the account a thread names as its agent `agent`, or `agent` itself for one that is no account.
     fn name_of<'a>(&'a self, agent: &'a str) -> &'a str {
         self.accounts.iter().find(|account| account.id == agent).map_or(agent, |account| account.name.as_str())
     }
 
-    /// The agents the model picker offers the models of, for what is on `own`, if anything is: those of the user's
-    /// accounts that take the user's choice, as T3 Code's picker offers its provider instances, and `own`, so that the
-    /// built-in test agent is offered only where it was asked for.
+    /// `own` is included so that the built-in test agent is offered only where it was asked for.
     fn offered_to_choose(&self, own: Option<&str>) -> Vec<String> {
         let offered =
             |agent: &&String| Some(agent.as_str()) == own || self.accounts.iter().any(|account| account.id == **agent);
         self.choosing.iter().filter(offered).cloned().collect()
     }
 
-    /// Each account's name by its id, which is the name of its agent.
     fn names(&self) -> BTreeMap<String, String> {
         self.accounts.iter().map(|account| (account.id.clone(), account.name.clone())).collect()
     }
 }
 
-/// What the screen has asked a daemon to open, which it answers in the order asked.
 enum Opening {
-    /// A thread it has, chosen in the list.
     Thread(ThreadId),
-    /// The new thread shown, which the daemon is starting.
     Start,
-    /// A thread followed before the link dropped, opened again on the new connection to catch up with it.
     Again(ThreadId),
-    /// A thread the user deleted, which the daemon answers by [`DaemonMessage::Deleted`].
     Delete(ThreadId),
-    /// The folder the user added as a project, as sent, which the daemon answers by [`DaemonMessage::Project`].
     AddProject(String),
-    /// The project of the threads without a project, asked for to show a new thread in it, which the daemon answers
-    /// by [`DaemonMessage::Project`].
     NoProject,
-    /// A project the user renamed, which the daemon answers by [`DaemonMessage::Project`].
     RenameProject,
-    /// A project whose defaults for new threads the user set, which the daemon answers by [`DaemonMessage::Project`].
     SetDefaults,
-    /// A project the user removed, which the daemon answers by [`DaemonMessage::ProjectRemoved`].
     RemoveProject(ProjectId),
-    /// A thread the user organized, as `change` asked, which the daemon answers by [`DaemonMessage::Organized`].
     Organize(ThreadId, Organize),
-    /// A thread without a project the user turned into a project, by its title as it was then, which the daemon
-    /// answers by [`DaemonMessage::Project`].
     ProjectFromThread(String),
-    /// A change to the accounts, which the daemon answers by [`DaemonMessage::AccountChanged`].
     ChangeAccount,
 }
 
-/// Why the daemon will not answer what it was asked on a connection that ended.
 const DROPPED: &str = "the link to the daemon dropped before it answered";
 
-/// Why the daemon no longer has a thread it deleted, as the page and what is kept of the thread say.
 const DELETED: &str = "this conversation was deleted";
 
-/// Where the thread shown stands, in the bar, while a rewind asked here has yet to be answered, in T3 Code's words.
 const REWINDING: &str = "rewinding conversation";
 
-/// How long a rewind asked here is waited on before its thread takes messages again, as long as T3 Code waits.
 const REWIND_WITHIN: Duration = Duration::from_secs(120);
 
-/// What the page says of a rewind it gave up waiting on, in T3 Code's words.
 const REWIND_LATE: &str = "Timed out waiting for the thread to rewind.";
 
-/// What the page says once the link will not come back, of what it put back in the box that the daemon had yet to
-/// show it took: a message, or a new thread's start.
 const GAVE_UP: &str = "The link to the daemon dropped for good before the daemon showed it took what is back in the box. \
                        The daemon may or may not have it, so look before sending it again.";
 
-/// What a new thread's page asks over its message box, before the title of its project, in T3 Code's words.
 const BUILD_IN: &str = "What should we build in ";
 
-/// The rows over a new thread's message box that say what the page asks: what it asks, the key to start another
-/// way, and a row's space.
+/// What the page asks, the key to start another way, and a blank row.
 const HERO_ROWS: u16 = 3;
 
-/// The rows of the strip under a new thread's message box: an empty one between it and the box, and its own.
+/// A blank row between the strip and the box, and the strip's own.
 const STRIP_ROWS: u16 = 2;
 
-/// The rows above and below a new thread's message box, of the `rows` its conversation would have, so that the box
-/// stands in the middle of them, as T3 Code's draft hero has its composer, with room above it for what the page asks:
-/// none below where there is no room for that.
 fn around_box(rows: u16) -> (u16, u16) {
     let above = if rows < HERO_ROWS { rows } else { (rows / 2).max(HERO_ROWS) };
     (above, rows - above)
 }
 
-/// The thread shown, the others followed, the list, and the widgets that show them.
 struct Screen {
     shown: Shown,
-    /// Whether the page is a new thread the screen showed with no project to start it in, which goes where T3 Code's
-    /// home starts its draft as soon as that is known, as [`Screen::find_home`] says, until another page shows.
     homing: bool,
-    /// What shows in the place of the panes or over them as a dialog, if anything does, which has the keyboard.
     over: Option<Over>,
-    /// What a dialog was opened over, which stays in sight under it: the list. None while no dialog shows, or one
-    /// shows over the panes.
+    /// Only ever the list. `None` while no dialog shows, or one shows over the panes.
     under: Option<Over>,
-    /// Every other thread the screen follows, as its daemon last told it.
     followed: HashMap<ThreadAt, Thread>,
-    /// The threads the connections follow, the shown thread or those in `followed`, which their daemons have opened on
-    /// them. Nothing about a thread is sent until its connection follows it, as a daemon that came back on other
-    /// state may have another conversation under the same number.
+    /// Nothing about a thread is sent until its connection follows it, as a daemon that came back on other state may
+    /// have another conversation under the same number.
     following: HashSet<ThreadAt>,
-    /// The messages handed to the link for each thread that its daemon has yet to show it took, in the order sent,
-    /// each settled by the thread's holding its name. It is the one place that knows of them until then.
+    /// In the order sent, each settled once the thread holds its `send_id`. Until then this is the only record of them.
     submitted: HashMap<ThreadAt, Vec<Submitted>>,
-    /// What each machine's daemon has yet to answer, in the order asked.
+    /// A daemon answers in the order asked.
     opening: HashMap<Machine, VecDeque<Opening>>,
-    /// The thread chosen in the list that the user waits there to see, until it shows or the user leaves the list.
     wanted: Option<ThreadAt>,
-    /// The prompt Up or Down last put in the box, of the thread it was put there for.
     recalled: Option<(ThreadAt, recall::Position)>,
-    /// What was typed in the message box of each thread followed and not shown, and not sent.
     drafts: HashMap<ThreadAt, Draft>,
-    /// What was typed for each thread and not sent, as this machine keeps it across restarts.
     kept_drafts: Drafts,
-    /// What the user chose in the chooser for each thread to run on, which each message sent from the thread's page
-    /// carries until the daemon takes one that carried it. A message sent with none runs on what the thread holds.
+    /// Carried by each message sent from the thread's page until the daemon takes one that carried it.
     chosen: HashMap<ThreadAt, Selection>,
-    /// What the page shown says, under the bar, of what is in its box: what was put in it, or why nothing was sent.
-    /// They stay until a message is sent from it.
     notes: Vec<String>,
-    /// What was typed for pages that no longer hold it, oldest first, which no page can drop: a thread's the daemon
-    /// no longer has, or a new thread's left before it started. Every page says so until ctrl+r puts it in its box.
+    /// Oldest first. No page can drop them: they belong to a thread the daemon no longer has, or a new thread left
+    /// before it started.
     kept: Vec<Kept>,
-    /// What each machine's daemon offers to run threads on, as it last said.
     offered: HashMap<Machine, Offered>,
-    /// The project whose defaults for new threads the chooser shows, while it shows them.
     defaults_of: Option<ProjectAt>,
     list: List,
-    /// The panes, as they are split, and which has the keys while nothing over them does.
     panes: Panes,
-    /// Where the panes were last laid out in the middle.
     laid: frame::Laid,
     changes: Changes,
     terminal: TerminalPage,
     launcher: Launcher,
     rooms: Rooms,
-    /// The lines between the panes.
     rules: Text,
-    /// Over the top of the pane that has the keys, why it was not split, until the next key or click.
+    /// Why the pane that has the keys was not split, until the next key or click.
     refused: View,
     refused_text: Text,
     chooser: Chooser,
-    /// The branches a thread yet to start can start on, or its new worktree from.
     branch_picker: BranchPicker,
     agents: Agents,
     actions: Actions,
     rewind: Rewind,
-    /// Each rewind asked of a daemon and not yet answered, by its thread and the message it rewinds to before, with
-    /// that message's prompt, which goes back to the thread's box once the thread is rewound, as T3 Code tracks a
-    /// rewind by its thread, and the timer that gives up on it after [`REWIND_WITHIN`].
+    /// The prompt of the message rewound to before, which goes back to the box once the thread is rewound, and the
+    /// timer that gives up after [`REWIND_WITHIN`].
     rewinding: HashMap<(ThreadAt, ItemId), (String, TimerId)>,
     issues: Issues,
-    /// The machine whose Linear connection and issues the issues view holds: the page's when it last showed.
     issues_on: Machine,
     search: Search,
-    /// The view the search shows over, which stays as it was, in sight under it or unseen in the panel it took, for
-    /// escape to give back, and what had the keyboard in it.
+    /// With what had the keyboard in it, for escape to give back.
     searched_from: Option<(Over, Option<AnyWidget>)>,
-    /// Where the keys view was opened, while it shows.
     keys_from: Option<KeysFrom>,
-    /// What find is to look for in a thread chosen in the search once it shows, from the message that matched.
     find_after: Option<(ThreadAt, String, ItemId)>,
     accounts: Accounts,
-    /// The machine whose accounts the accounts view shows: the page's when it last showed.
     accounts_on: Machine,
     schedules: Schedules,
-    /// The machine whose scheduled tasks the view holds.
     schedules_on: Machine,
-    /// The machines whose scheduled tasks the screen follows, which it does once the view has first shown there, each
-    /// with the tasks and the time zone its daemon last told, once it has.
+    /// Followed once the view has first shown there; `None` until its daemon has told the tasks and its time zone.
     schedules_of: HashMap<Machine, Option<(Vec<ScheduledTask>, String)>>,
     writer: WriterPage,
-    /// The machine whose writer the writer view shows.
     writer_on: Machine,
     machines_page: MachinesPage,
     settings_view: Settings,
-    /// Whether Settings was opened from the list, which closing it gives back, rather than from the page.
     settings_from_list: bool,
-    /// The home directory, which folders show from as `~`.
     home: Option<String>,
     machines: Machines,
-    /// The machine of the page shown, whose daemon has its thread or will start it, as T3 Code's composer names the
-    /// environment a thread runs on.
     on: Machine,
-    /// Why the link to each machine's daemon is down, while it is.
     disconnected: HashMap<Machine, Disconnected>,
-    /// What the screen's colors are drawn from.
     look: Look,
-    /// Along the top, where the thread stands.
     bar: View,
     title: Text,
     status: Text,
-    /// Under the bar, the session row: how full the thread's context is, and the user's limits on the account it runs
-    /// under, as the daemon last heard of them.
     session: View,
     limits: Text,
-    /// What the session row was last given to say.
     session_said: RefCell<SessionSaid>,
-    /// Whether the page, as last laid out, has room for the session row, whether it says anything or not.
     session_room: Cell<bool>,
-    /// On the page's right, where the terminal is wide enough, the details of the thread shown.
     details: Details,
-    /// Whether the details, as last drawn, say all that the session row would, which is then not drawn.
+    /// The details then say all the session row would, so the row is not drawn.
     detailed: Cell<bool>,
-    /// The time, in seconds since the Unix epoch.
+    /// Seconds since the Unix epoch.
     now: Rc<dyn Fn() -> u64>,
     composer: View,
     message_box: View,
-    /// Under the text in the message box, what a message sent now runs on, and the button that sends it.
     footer: composer::Row,
-    /// Under a new thread's message box, where it is to run.
     strip: composer::Row,
-    /// Where each folder a new thread was shown in stands in Git, by its machine, as its daemon last said.
     heads: HashMap<(Machine, String), GitStanding>,
-    /// The folder a daemon was last asked where it stands in Git, by its machine, until it answers.
     head_asked: Option<(Machine, String)>,
-    /// The branches of the repository of each folder a new thread was shown in, by its machine, as its daemon last
-    /// listed them, and the folders it has yet to answer for.
     branches: HashMap<(Machine, String), BranchList>,
     branches_asked: HashSet<(Machine, String)>,
-    /// The folder a daemon is moving to another branch for the new thread shown, by its machine, and the branch the
-    /// strip names meanwhile, as T3 Code's names the branch it checks out until it has.
     switching: Option<(Machine, String, String)>,
-    /// Above the message box, while the page is in the middle of something that has keys of its own, such as find or
-    /// an edit, the row that names them, and the row that holds it.
     cue: Text,
     cue_row: View,
-    /// Over a new thread's message box, the view that says what the page asks, and the key to start another way.
     hero: View,
     asks: Text,
     aside: Text,
-    /// What names the key the aside does, which a click on it presses.
     aside_keys: KeysLine,
-    /// The rows under a new thread's message box, which bring the box up to the middle of the page.
     below: View,
     message: Textarea,
-    /// The files attached to the message in the box shown, in the order attached.
     attached: Vec<Upload>,
-    /// Above the text in the message box, what `attached` holds.
     tray: Text,
-    /// In the message box of a subagent's child, which takes no message, in its text's place: what the subagent runs
-    /// on and where it stands, the lead, and that it runs on its own.
     subagent_bar: View,
     subagent_lead: Text,
     runs_alone: Text,
-    /// Above the message box, while other threads ask the user's permission: how many, and the key to see them, and
-    /// the row that holds it.
     others: Text,
     others_row: View,
-    /// Above the message box of a new thread, whether it is to start in a new worktree.
     choice: Choice,
-    /// Above the message box of a thread, the line find is typed in, while it is open.
     find: FindLine,
-    /// Counts each change typed in the find line, and the last that find has looked for.
+    /// Numbers each change typed in the find line; `find_ran` is the last that find has looked for.
     find_typed: u64,
     find_ran: u64,
-    /// Above the message box, the menu of what the word being typed may be: a command, a skill, or a file.
     menu: Menu,
-    /// The rows the menu was given as the page was last laid out.
     menu_rows: Cell<u16>,
-    /// Where the conversation of a thread the daemon has shows.
     body: View,
-    /// Everything that shows the thread, its pane, which the list takes the place of, or shows beside.
     page: View,
-    /// What shows beside the threads column: the panes, or the view in their place.
     main: View,
-    /// What shows over the whole screen, the page behind it: the views that are dialogs.
     popup: Layer,
-    /// The room of the page, the thread's pane.
     room: Room,
-    /// The room of the page's lane, which the message box and what shows with it keep to.
     lane: Room,
-    /// What shows under the conversation, in the page's lane.
     foot: View,
-    /// The list's room: the threads column, or else the whole terminal.
     threads: Room,
-    /// The details' room: the details column, of no columns where it does not show.
     beside: Room,
-    /// How the terminal's columns were last shared out.
     columns: Columns,
-    /// Which columns the user has showing, which hiding or showing one keeps.
     interface: Interface,
-    /// Under the bar, what the page says of the daemon: why the link to it is down, or that it does not yet follow
-    /// the thread shown; and the page's notes of what is in its box.
     refusal: Text,
     refusal_row: View,
-    /// The last turn of the thread shown to end as the user had it on screen, once one has.
+    /// The last turn of the thread shown to end while the user had it on screen.
     visited: Option<ItemId>,
-    /// The threads shown, in the order they were, which back and forward step through, as T3 Code's step through
-    /// its history; where among them the page is; and where back or forward goes, until it shows.
+    /// `history_at` is where the page is among them; `stepping` is where back or forward goes, until that thread shows.
     history: Vec<ThreadAt>,
     history_at: usize,
     stepping: Option<usize>,
-    /// Whether the terminal has the user's focus, as it says, which it is taken to until it says otherwise.
+    /// Taken as focused until the terminal says otherwise.
     focused: bool,
-    /// What each widget says the mouse does on it.
     clicks: Clicks,
-    /// What a click does where the left button went down, if anything, and the cell it went down in, while the
-    /// button is down.
     pressed: Option<(Option<Click>, (u16, u16))>,
     notifications: Notifications,
-    /// The keys that run the commands, as the table binds them, and the keybindings file over it.
     keys: Rc<RefCell<Keys>>,
-    /// The keys that work on the page now, which the keys view lists whole, and the row above the message box that
-    /// names those of what the page is in the middle of.
     named: KeysLine,
     send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
     reach: Box<dyn Reach>,
 }
 
-/// What the interface says it did to `column` where nothing on screen shows it: that the user now has it showing, if
-/// `shows`, or hidden.
 fn column_said(column: Column, shows: bool) -> String {
     let name = match column {
         Column::Threads => "projects",
@@ -1285,17 +1026,14 @@ fn column_said(column: Column, shows: bool) -> String {
     }
 }
 
-/// What the page says of a first message sent to start a new thread in a new worktree before the branch it starts
-/// from is known, as the branches it would start from by default have yet to be listed.
 const BRANCHES_LOADING: &str = "The branches are still loading; send once the new worktree's base branch shows.";
 
-/// What the page says of a first message sent while the folder of its new thread moves to `branch`.
 fn still_switching(branch: &str) -> String {
     format!("The folder is still switching to {branch}; send once it has.")
 }
 
-/// Whether `command` is of the page's commands whose keys act before find's and the menu's, and are the message box's
-/// at no time, which take their keys even where they do nothing then.
+/// Their keys act before find's and the menu's and never reach the message box, even where the command does nothing
+/// then.
 fn page_first(command: Command) -> bool {
     use Command::*;
     matches!(
@@ -1333,7 +1071,7 @@ fn page_first(command: Command) -> bool {
     )
 }
 
-/// The commands of the panes, which work in every pane, the terminal too.
+/// They work in every pane, the terminal too.
 const PANE_COMMANDS: [Command; 10] = [
     Command::NextPane,
     Command::PreviousPane,
@@ -1347,30 +1085,23 @@ const PANE_COMMANDS: [Command; 10] = [
     Command::ResizePane(Toward::Down),
 ];
 
-/// The cells a key moves an edge of a pane by, as tmux's resize-pane keys with alt do.
+/// As tmux's resize-pane keys with alt move an edge.
 const RESIZE_STEP: u16 = 5;
 
-/// Whether `command` is of the page's commands whose keys act once find and an edit of a waiting message have had
-/// theirs, and pass on to the conversation and the message box where they do nothing then.
+/// Commands whose keys act only after find and an edit of a waiting message have had them, and otherwise pass on to the
+/// conversation and the message box.
 fn page_then(command: Command) -> bool {
     use Command::*;
     matches!(command, Image | Queue | SendNow | EditQueued | Stop | Steps | SendAndNew | SendInBackground)
 }
 
-/// How what is typed in the message box is sent.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sending {
-    /// Into the turn that runs, if one does, as enter sends it.
     Steering,
-    /// After the turn that runs, as the queue key sends it.
     Queued,
-    /// As enter sends it, and then a new thread in its project shows in its place, as T3 Code's send and start new
-    /// thread does, and its start in background, which is what this is of a new thread's first message.
     ThenNew,
 }
 
-/// The command whose key shows `over`, and gives the page back there, as escape does, if one does; for the chooser,
-/// what `chooser` shows.
 fn shown_by(over: Over, chooser: &Chooser) -> Option<Command> {
     match over {
         Over::Chooser if chooser.shows_modes_only() => Some(Command::Mode),
@@ -1389,22 +1120,18 @@ fn shown_by(over: Over, chooser: &Chooser) -> Option<Command> {
     }
 }
 
-/// The room of each companion, which its view draws in.
 struct Rooms {
     changes: Room,
     terminal: Room,
     launcher: Room,
 }
 
-/// The keys of the view the keys view was opened over that are its own and no command, as they stood then.
 struct KeysFrom {
-    /// The heading they are listed under.
     heading: &'static str,
-    /// The keys, as its keys line named them, whether the line had room for them or not.
+    /// Including those the keys line had no room for.
     own: Vec<Hint>,
 }
 
-/// The headings the keys view lists every command under, by where it works.
 const PLACES: [(Place, &str); 4] = [
     (Place::Anywhere, "Anywhere but the terminal"),
     (Place::Page, "On a thread's page"),
@@ -1412,33 +1139,23 @@ const PLACES: [(Place, &str); 4] = [
     (Place::List, "In the projects list"),
 ];
 
-/// `text` with its first letter a capital, as the commands' titles have theirs.
 fn capitalized(text: &str) -> String {
     let mut letters = text.chars();
     letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
 }
 
-/// The most lines of the message box's text that show at once.
 const MESSAGE_LINES: u16 = 8;
 
-/// What the message box says to type while it is empty.
 const PLACEHOLDER: &str = "Message the agent";
 
-/// What the message box of a subagent's child says in place of taking a message, as T3 Code's says.
 const RUNS_ALONE: &str = "Runs on its own";
 
-/// What the message box says to type while it is empty and a request asks that enter denies with the words typed.
 const WORDS_PLACEHOLDER: &str = "Send feedback to deny this request";
 
-/// The least of a project's title the bar shows, cut, rather than none of it.
 const PROJECT_LEAST: usize = 12;
 
-/// The least of the title the bar shows, cut, rather than none of it, and beside a project, rather than no project.
 const TITLE_LEAST: usize = 2;
 
-/// Where the subagent whose child `thread` is stands, as its bar says, in the words its task's card uses: running
-/// while its child's turn runs, and once it ends, how, as that turn ended, as T3 Code's bar takes it from the child's
-/// last turn.
 fn ran(thread: &Thread) -> &'static str {
     let stopped = thread.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
     match thread.state() {
@@ -1449,11 +1166,6 @@ fn ran(thread: &Thread) -> &'static str {
     }
 }
 
-/// The thread's `title`, and after it the title of its `project`, its `branch`, and its `agent`, each led by what
-/// parts it from the one before, for a bar with `room` columns for them, as many as fit in that order of importance: the agent gives way first; then the project is cut, down to the
-/// least of it, before the branch gives way, whole; then the project is cut again; and on a bar too narrow for the
-/// least of it, with the separator and some of the title beside it, the title is all there is, if there is room for
-/// the least of it.
 fn bar(app: &App, title: &str, project: &str, branch: &str, agent: &str, room: usize) -> (String, String) {
     let rest = [project, branch, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     let after =
@@ -1473,17 +1185,12 @@ fn bar(app: &App, title: &str, project: &str, branch: &str, agent: &str, room: u
     (if whole || room >= TITLE_LEAST { cut_end(app, title, room) } else { String::new() }, String::new())
 }
 
-/// What the bar says of a pull request its thread shows: its number, how it stands, once it has been read, and that
-/// the thread watches it.
 fn pull_request_named(link: &PullRequestLink, theme: &Theme) -> String {
     let stands = link.standing().map_or(String::new(), |standing| format!(" {}", standing_word(standing, theme).0));
     let watched = if link.watching().is_some() { ", watched" } else { "" };
     format!("PR #{}{stands}{watched}", link.number)
 }
 
-/// `title` and `project` for `room` columns, with what parts them between: whole if they fit, and else the project takes up to half, whole if it
-/// fits there and else cut, and the title the rest, cut too; or nothing if that leaves too little of the project to
-/// tell it by, or no room beside it for the separator and the least of the title.
 fn with_project(app: &App, title: &str, project: &str, room: usize) -> Option<(String, String)> {
     if columns(app, title) + 3 + columns(app, project) <= room {
         return Some((title.to_owned(), project.to_owned()));
@@ -1497,34 +1204,24 @@ fn with_project(app: &App, title: &str, project: &str, room: usize) -> Option<(S
     Some((cut_end(app, title, room.saturating_sub(3 + columns(app, &project))), project))
 }
 
-/// What the session row says: how full the context is and the limits.
 type SessionSaid = Vec<Span<'static>>;
 
-/// How often the session row says again how long ago the limits were heard, and how long until they reset.
 const AGES_EVERY: Duration = Duration::from_secs(30);
 
-/// How often the machines page, while it shows, says again the times it counts.
 const COUNTS_EVERY: Duration = Duration::from_secs(1);
 
-/// How often the keybindings file is looked at for a change, which T3 Code's server watches for.
 const KEYS_EVERY: Duration = Duration::from_secs(1);
 
-/// How often the folder of a new thread shown is asked where it stands in Git, which T3 Code's server watches for.
 const HEADS_EVERY: Duration = Duration::from_secs(2);
 
-/// The columns a model's name or a mode is cut to, so that the beginning of a long one, as a cloud provider's model
-/// identifier is, shows where the footer has room for it.
+/// So the start of a long name, such as a cloud provider's model identifier, still fits the footer.
 const SETTING_MOST: usize = 24;
 
-/// What the session row says, in `room` columns, of the context and the limits: as much as fits of what `said` says of
-/// them, in one order at every width, so that a narrower row never shows what a wider one did not: first those `said`
-/// has give way, and then those it keeps, one by one.
+/// Forms are tried in one order at every width, so a narrower row never shows what a wider one did not.
 fn session<'a>(app: &App, said: &'a Said, room: usize) -> Option<&'a Form> {
     said.fuller.iter().chain(&said.kept).find(|form| form.columns(app) <= room)
 }
 
-/// What a message sent now from the page would run on, as the footer and the details say it: the model, its options,
-/// how hard it reasons first, and the permission mode, with Plan where it is on.
 struct RunsOn {
     model: String,
     options: Vec<String>,
@@ -1532,28 +1229,21 @@ struct RunsOn {
 }
 
 impl RunsOn {
-    /// The model and its options, as the details say them.
     fn model_and_options(&self) -> String {
         let parts = [&self.model].into_iter().chain(&self.options).filter(|part| !part.is_empty());
         parts.map(String::as_str).collect::<Vec<_>>().join(" · ")
     }
 }
 
-/// What the send button stands for, as T3 Code's primary action does.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Primary {
-    /// Stops the turn that runs, while the box has nothing to send.
     Stop,
-    /// Saves the edit of a waiting message.
     Save,
-    /// Releases the messages held, while the box has nothing to send.
     Resume,
     Send,
-    /// Nothing to send, dimmed.
     Idle,
 }
 
-/// The button's mark for `primary`, as T3 Code's icons are drawn.
 fn primary_mark(primary: Primary) -> &'static str {
     match primary {
         Primary::Stop => "■",
@@ -1563,16 +1253,12 @@ fn primary_mark(primary: Primary) -> &'static str {
     }
 }
 
-/// What parts a label of the strip from the one before it.
 const STRIP_LEAD: &str = " │ ";
 
-/// The word for the link to the daemon while it is down, which the bar and the list show in place of where the thread
-/// or the list stands.
 fn down_word(disconnected: &Disconnected) -> &'static str {
     if disconnected.retrying { "reconnecting" } else { "disconnected" }
 }
 
-/// What the page says, under its bar, of the link to the daemon while it is down.
 fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) -> String {
     let reason = shown_reason(app, reason);
     match retrying {
@@ -1587,14 +1273,12 @@ fn down_said(app: &App, Disconnected { reason, retrying, .. }: &Disconnected) ->
 }
 
 impl Screen {
-    /// Follows what the daemon of `machine` said, `message`.
     fn heard(&mut self, app: &App, machine: Machine, message: &DaemonMessage) {
-        // Told by a link ended as its machine was forgotten, before it ended.
+        // Sent by a link that ended when its machine was forgotten.
         if !self.machines.has(machine) {
             return;
         }
-        // A message waiting is the one change of a thread's copy, besides a copy replacing it, that settles what
-        // was handed to the daemon.
+        // Besides a snapshot replacing the copy, only a waiting message settles what was handed to the daemon.
         if let DaemonMessage::Event { thread, event: ThreadEvent::MessageWaiting { send_id: Some(taken), .. } } =
             message
         {
@@ -1610,8 +1294,8 @@ impl Screen {
                     self.rewound(app, At::new(machine, *thread), *message, None);
                 }
                 self.follow_edit(app);
-                // Words sent as a reply, or with a denial, leave the box only once the thread has taken them, so
-                // an answer refused loses nothing typed.
+                // Words sent as a reply, or with a denial, leave the box only once the thread has taken them, so an
+                // answer refused loses nothing typed.
                 if let ThreadEvent::Replied { reply: Reply::Wrote(words), .. }
                 | ThreadEvent::Answered { answer: Answer::DenyWith(words), .. } = event
                     && self.message.text() == *words
@@ -1650,7 +1334,6 @@ impl Screen {
                 if self.switching.as_ref().is_some_and(|(switching, ..)| *switching == machine) {
                     self.switching = None;
                 }
-                // Asked again on each connection, as a thread's own folder is read again as it is opened.
                 if machine == self.on {
                     self.ask_head();
                 }
@@ -1797,7 +1480,7 @@ impl Screen {
                 if machine == self.on && self.terminal.thread() == Some(*thread) =>
             {
                 self.terminal.take(app, *following, event);
-                // What the daemon sends first is what the terminal has the keys by, once it has them.
+                // The terminal can take the keys only once the daemon has sent it something.
                 if self.keys_in() == Some(Companion::Terminal) {
                     self.terminal.focus();
                 }
@@ -1825,7 +1508,6 @@ impl Screen {
                 if self.head_asked.as_ref() == Some(&at) {
                     self.head_asked = None;
                 }
-                // Listed once the strip names a branch, as T3 Code lists them as its selector shows.
                 let shown = machine == self.on && self.shown_folder().as_ref() == Some(folder);
                 if shown && matches!(standing, GitStanding::At(_)) && !self.branches.contains_key(&at) {
                     self.ask_branches();
@@ -1854,7 +1536,7 @@ impl Screen {
                     self.notes.retain(|note| *note != still_switching(&branch));
                 }
                 if machine == self.on && self.shown_folder().as_ref() == Some(folder) {
-                    // Which branch is the folder's own has changed, and so may what a new worktree starts from.
+                    // The folder's own branch has changed, and with it what a new worktree may start from.
                     self.ask_branches();
                     if let Some(refused) = refused {
                         self.note(shown_reason(app, refused));
@@ -1905,40 +1587,34 @@ impl Screen {
             DaemonMessage::Machines { members, dialed_at, codes } if machine == Machine::HERE => {
                 self.machines_listed(app, members, dialed_at, codes);
             }
-            // Of the pairings of another machine's daemon, which this one has no say in.
+            // Of another machine's daemon's pairings, which this one has no say in.
             DaemonMessage::Machines { .. } => {}
         }
         if !matches!(message, DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. }) {
             self.follow_delegated(app);
         }
-        // What Settings' choices show may be any of what a daemon tells.
+        // Settings' choices may show anything a daemon tells.
         if self.over == Some(Over::Settings) {
             self.draw_over(app);
         }
         self.visit();
     }
 
-    /// Acts on `key` before the message box sees it, and says whether it did: in the view that shows in the place of
-    /// the panes or over them, if one does, and else in the pane that has the keys: in the companion, or the page's
-    /// commands, as the table of [`keys`] binds them, backspace in an empty box, which takes the last file attached
-    /// away, the keys of an edit of a waiting message, a new thread's worktree choice, and the conversation's keys.
+    /// Says whether it took the key, which the message box then does not see.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
         }
         self.refused.visible(false);
-        // The app's own key that ends it.
         if key.matches("ctrl+c") {
             self.kept_drafts.flush();
         }
-        // As T3 Code opens its command palette from anywhere but the terminal.
         if let Pressed::Runs(_) = self.command_key(app, key, |command| keys::entry_of(command).place == Place::Anywhere)
         {
             return true;
         }
         if let Some(over) = self.over {
-            // Tab moves the keyboard to the next widget on screen, which under a dialog may be one it dims, as under
-            // what the list asks.
+            // Tab moves focus to the next widget on screen, which under a dialog may be one the dialog dims.
             let asks = over.pops_up() || (over == Over::List && self.list.asks_the_user());
             let leaves = asks && (key.matches("tab") || key.matches("shift+tab"));
             return self.over_key(app, over, key) || leaves;
@@ -1967,7 +1643,6 @@ impl Screen {
         if self.find.is_open() {
             return self.find_key(app, key);
         }
-        // As a file attached is the box's first part, backspace at the start of an empty box takes the last away.
         if self.unattaches() && key.matches("backspace") {
             self.attached.pop();
             self.refresh(app);
@@ -1976,7 +1651,7 @@ impl Screen {
         if self.edit_key(app, key) {
             return true;
         }
-        // Choosing among the steps has every key until it ends, but the one that ends it.
+        // Choosing among the steps takes every key until it ends, but the one that ends it.
         let choosing = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().chooses_steps());
         let commands: fn(Command) -> bool = if choosing { |command| command == Command::Steps } else { page_then };
         if let Pressed::Runs(_) = self.command_key(app, key, commands) {
@@ -1998,7 +1673,6 @@ impl Screen {
             }
             Shown::New(_) => return false,
         };
-        // As T3 Code refuses words for a request while files are attached to them, which stay in the box.
         let words = key.matches("enter") && !self.message.text().trim().is_empty();
         if words && !self.attached.is_empty() && conversation.borrow().takes_words() {
             self.note("Send approval feedback without attachments or added context.".to_owned());
@@ -2031,14 +1705,8 @@ impl Screen {
         }
     }
 
-    /// Acts on what the mouse did, and says what is left to do for it, if anything is. A click is the left button
-    /// pressed and let go on the same thing with no text selected between, so that selecting text to copy it stays
-    /// what it was, and it does what the widget under it says a click does. A click on a key that a keys line names
-    /// presses the key, and one on a row does what the key that chooses does with the mark there. The left button
-    /// pressed in a pane gives it the keys, and a click on a pane takes the keyboard back from the threads beside it,
-    /// as the key that hides them does, so that a click in the message box finds it with the keyboard, and a click on
-    /// the threads gives it to them, where the key that shows them would, so that their keys work after it. The wheel
-    /// moves the rows of the view the pointer is over; over a conversation or the message box it is theirs already.
+    /// A click is the left button pressed and let go on the same thing with no text selected between, so that selecting
+    /// text to copy it is not taken for a click.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<Then> {
         let on = self.clicks.under(event);
         match event.kind {
@@ -2057,8 +1725,8 @@ impl Screen {
             _ => return None,
         }
         let (pressed, at) = self.pressed.take()?;
-        // Pressed again where it just was, the button selects the word there, which nobody dragged over: on a thing
-        // a click acts on, that is a second click, and the word is let go.
+        // A press where the last one was selects the word there without a drag; on something a click acts on, that is a
+        // second click, so the selection is cleared.
         let again = on.is_some() && at == (event.x, event.y);
         if pressed != on || !(again || app.selected_text().is_none()) {
             return None;
@@ -2077,14 +1745,11 @@ impl Screen {
         if beside && self.over == Some(Over::List) && !self.list.asks_the_user() && self.works(app, Command::Threads) {
             self.run(app, Command::Threads);
         } else if event.x < self.columns.threads && self.over.is_none() && self.works(app, Command::Threads) {
-            // The mark stays on the row clicked, and goes elsewhere where the key that shows them puts it.
             match listed {
                 Some(_) => self.cover(app, Over::List),
                 None => self.show_list(app),
             }
         }
-        // A row of the threads does what enter does there, as T3 Code's sidebar opens a thread whatever has the
-        // focus.
         if let Some(pointed) = listed {
             if let Pointed::Press(key) = pointed {
                 self.list_key(app, &key);
@@ -2102,9 +1767,8 @@ impl Screen {
         }
     }
 
-    /// Puts the mark on `row` in the view that drew it, as a click on it does, and says what the click then comes to,
-    /// as the view says, if anything is left of it. Every view that shows rows but the threads, which [`Self::mouse`]
-    /// takes, has the keyboard, so the key that chooses there reaches it.
+    /// Every view with rows but the threads, which [`Self::mouse`] takes, has the keyboard, so the key that chooses
+    /// reaches it.
     fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
         match self.over {
             None => match self.keys_in() {
@@ -2128,8 +1792,6 @@ impl Screen {
         }
     }
 
-    /// Puts the mark on `row` on the page, as [`Self::point`] does: in the menu above the message box, or among the
-    /// rows of the question that asks.
     fn point_page(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
         if let Some(pointed) = self.menu.point(row) {
             return Some(pointed);
@@ -2148,10 +1810,6 @@ impl Screen {
         Some(Pointed::Marked)
     }
 
-    /// Acts on `key` in the view `over`, which shows in the place of the panes or over them, and says whether it did, as
-    /// each view does every key but the app's own, ctrl+c. The key of the command that shows a view is handed to it as
-    /// such, for it to give the panes back by, as it does by escape; and in the list, the keys that hide and show a
-    /// column do, whatever the list asks.
     fn over_key(&mut self, app: &App, over: Over, key: &KeyEvent) -> bool {
         let shown_by = shown_by(over, &self.chooser);
         let others: &[Command] = match over {
@@ -2190,18 +1848,11 @@ impl Screen {
         }
     }
 
-    /// Acts on `key` in the companion, which has the keys, and says whether it did, as it does every key but the app's
-    /// own, ctrl+c, and in the terminal those its shell takes: all but the keys of the panes, and the key of the
-    /// command that opened it, which closes it, as escape does what has changed and the new pane; in what has changed
-    /// and the new pane, the keys of the list and of what they open too; and in the terminal, the key that closes its
-    /// shell, which asks whether to, and the question then has every key.
     fn companion_key(&mut self, app: &App, companion: Companion, key: &KeyEvent) -> bool {
         if companion == Companion::Terminal
             && let Some(closes) = self.terminal.answer(key)
         {
             let thread = self.terminal.thread().filter(|_| closes);
-            // The daemon ends it, and tells every client of the thread once it has; the pane goes at once, as T3
-            // Code's drawer does.
             match thread.is_some_and(|thread| (self.send)(self.on, ClientMessage::CloseTerminal { thread })) {
                 true => self.close_companion(app, Companion::Terminal),
                 false => self.draw_terminal(app),
@@ -2247,14 +1898,11 @@ impl Screen {
         }
     }
 
-    /// What `key` does among `commands` where the page's keys act now, as [`Keys::pressed`] says, `works` saying of
-    /// each of them whether it works now.
     fn pressed(&self, key: &KeyEvent, works: impl Fn(Command) -> Option<bool>) -> Pressed {
         let context = self.context();
         self.keys.borrow().pressed(key, self.place(), works, |name| context.holds(name))
     }
 
-    /// Runs the command among `commands` that `key` runs now, if it runs one, and says what the key does.
     fn command_key(&mut self, app: &App, key: &KeyEvent, commands: impl Fn(Command) -> bool) -> Pressed {
         let pressed = self.pressed(key, |command| commands(command).then(|| self.works(app, command)));
         if let Pressed::Runs(command) = pressed {
@@ -2263,12 +1911,10 @@ impl Screen {
         pressed
     }
 
-    /// Where the keys of the screen act now, for the table: the list where it shows, and else the page.
     fn place(&self) -> Place {
         if self.over == Some(Over::List) { Place::List } else { Place::Page }
     }
 
-    /// What the names a keybinding's `when` may test hold now, as T3 Code's context has them.
     fn context(&self) -> keys::Context {
         let thread = match &self.shown {
             Shown::Thread(conversation) => Some(conversation.borrow()),
@@ -2288,7 +1934,6 @@ impl Screen {
         }
     }
 
-    /// Whether `command`, of those the page or the screen's views run, does anything now.
     fn works(&self, app: &App, command: Command) -> bool {
         let reachable = self.reachable();
         let thread = match &self.shown {
@@ -2336,7 +1981,6 @@ impl Screen {
             Command::Find => thread.is_some(),
             Command::Git => thread.is_some() && !self.alone(),
             Command::Worktree => choosing && self.offers_workspace(),
-            // As T3 Code offers to change only an unsent draft's machine, and only where it has more than one.
             Command::Host | Command::CycleHost => choosing && self.run_on().len() > 1,
             Command::Branch => reachable && choosing && self.picks_branch(),
             Command::Issues => reachable,
@@ -2355,21 +1999,16 @@ impl Screen {
             Command::Back => !self.starting() && self.step_to(true).is_some(),
             Command::Forward => !self.starting() && self.step_to(false).is_some(),
             Command::Jump(row) => !self.starting() && self.list.nth_thread(row, self.shown_id()).is_some(),
-            // The list's own, which [`List::works`] says of.
+            // The list's own, which [`List::works`] answers for.
             _ => false,
         }
     }
 
-    /// Whether the list is the one to say of `command` and to run it: while it has the keyboard, every command but
-    /// those that work anywhere, those that hide and show a column, and Settings, which are the screen's wherever its
-    /// keys act.
     fn lists(&self, command: Command) -> bool {
         let own = matches!(command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings);
         self.place() == Place::List && keys::entry_of(command).place != Place::Anywhere && !own
     }
 
-    /// The machine a thread without a project would start on now, if one can be started: as T3 Code chooses among
-    /// those that offer them, this machine first, then the machine of the page shown, and then the only one that does.
     fn starts_alone(&self) -> Option<Machine> {
         if self.starting() || self.keys_in() == Some(Companion::Terminal) {
             return None;
@@ -2382,8 +2021,7 @@ impl Screen {
         first.or(if let [only] = offering[..] { Some(only) } else { None })
     }
 
-    /// Whether the page shown is of a thread without a project, started or not, which is one whose project has its
-    /// daemon's scratch folder, as T3 Code knows its own.
+    /// A thread without a project is one whose project is its daemon's scratch folder.
     fn alone(&self) -> bool {
         let Some(scratch) = self.offered(self.on).and_then(|offered| offered.scratch.as_deref()) else { return false };
         match &self.shown {
@@ -2395,7 +2033,6 @@ impl Screen {
         }
     }
 
-    /// Runs `command`, which works now, as its key does where the page's keys act.
     fn run(&mut self, app: &App, command: Command) {
         if self.lists(command) {
             let (folder, agent, project) = self.here();
@@ -2410,7 +2047,7 @@ impl Screen {
             Command::ThreadsColumn => self.toggle_column(app, Column::Threads),
             Command::DetailsColumn => self.toggle_column(app, Column::Details),
             Command::Settings => self.open_settings(app, None),
-            // The list's own, which the palette runs from a page: the list shows, and runs it.
+            // The list's own, run from the palette on a page: the list shows, and runs it.
             Command::AddProject => {
                 self.show_list(app);
                 self.run(app, command);
@@ -2424,7 +2061,6 @@ impl Screen {
                 }
             }
             Command::Kept => self.take_kept(app),
-            // As T3 Code's toggles close the panel that shows what they open, wherever the keys are.
             Command::Changes if self.panes.shows(Companion::Changes) => self.close_companion(app, Companion::Changes),
             Command::Terminal if self.panes.shows(Companion::Terminal) => {
                 self.close_companion(app, Companion::Terminal);
@@ -2458,7 +2094,6 @@ impl Screen {
                     self.reveal(app);
                 }
             }
-            // As T3 Code asks before it closes one. One that no longer runs has nothing to close but its pane.
             Command::TerminalClose if !self.terminal.may_run() => self.close_companion(app, Companion::Terminal),
             Command::TerminalClose => {
                 if self.reachable() {
@@ -2479,7 +2114,6 @@ impl Screen {
             }
             Command::Host => self.show_run_context(app),
             Command::Branch => self.show_branch_picker(app),
-            // As T3 Code's cycles through the machines in the order its menu lists them.
             Command::CycleHost => {
                 let machines = self.run_on();
                 let at = machines.iter().position(|(machine, _)| *machine == self.on).unwrap_or_default();
@@ -2490,7 +2124,6 @@ impl Screen {
             Command::Issues => self.show_issues(app, Issues::show),
             Command::Image => {
                 app.read_clipboard_as(&attach::CLIPBOARD_IMAGES, |cx, outcome| {
-                    // Back to the screen, which the read began inside of.
                     let _ = cx.app().proxy().send(Clipped(outcome));
                 });
             }
@@ -2540,13 +2173,11 @@ impl Screen {
         }
     }
 
-    /// Whether the message box holds something to send: words, or a file attached.
     fn typed_any(&self) -> bool {
         !self.message.text().trim().is_empty() || !self.attached.is_empty()
     }
 
-    /// Where in the history back, or else forward, goes, if anywhere: from a new thread's page, which the history does
-    /// not hold, back goes to the thread it came from.
+    /// A new thread's page is not in the history; back from it goes to the thread it came from.
     fn step_to(&self, back: bool) -> Option<usize> {
         let at = self.history_at;
         let on = self.shown_id().is_some_and(|shown| self.history.get(at) == Some(&shown));
@@ -2558,9 +2189,6 @@ impl Screen {
         }
     }
 
-    /// Takes it that the page shown has changed, for back and forward, as a browser's history takes a page: a thread's
-    /// goes after the one it came from, in place of those the user had gone back from, but where back or forward
-    /// brought it; a new thread's goes nowhere, but leaves nothing to go forward to.
     fn moved_to_page(&mut self) {
         let Some(shown) = self.shown_id() else {
             self.history.truncate(self.history_at + 1);
@@ -2580,18 +2208,15 @@ impl Screen {
         self.history_at = self.history.len() - 1;
     }
 
-    /// Whether backspace now takes away the last file attached: one is, and the box it types in is empty.
     fn unattaches(&self) -> bool {
         !self.attached.is_empty() && self.attaching() && self.message.text().is_empty()
     }
 
-    /// Whether files may be attached in the message box: it has the keyboard, and edits no waiting message, whose
-    /// files stay as they were sent.
+    /// A waiting message's files stay as they were sent, so none attach while editing one.
     fn attaching(&self) -> bool {
         self.message.is_focused() && self.editing().is_none()
     }
 
-    /// Attaches the image the clipboard gave, as `outcome`, to the message in the box shown, or says why not.
     fn clipped(&mut self, app: &App, outcome: ClipboardOutcome) {
         match attach::clipboard_image(outcome, &self.attached) {
             Ok(image) => self.attached.push(image),
@@ -2600,8 +2225,7 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Takes `text`, pasted into the message box, as [`attach::pasted`] says, and says whether it attached it, or
-    /// what it named, in place of typing it in.
+    /// Says whether it attached the text, or what it named, in place of typing it in.
     fn paste(&mut self, app: &App, text: &str) -> bool {
         if self.editing().is_some() {
             return false;
@@ -2616,11 +2240,7 @@ impl Screen {
         true
     }
 
-    /// Puts in the box the prompt `direction` steps to among those the user sent in the thread shown, as T3 Code's
-    /// composer does, and says whether it did; if not, the key moves the cursor. It steps only while no question asks,
-    /// since the box may be replying to it, and only from an empty box or one that holds the prompt last recalled
-    /// here, with the cursor on its first row going back or its last going forward. The cursor ends at the prompt's
-    /// end.
+    /// Not while a question asks, since the box may be replying to it.
     fn recall(&mut self, direction: Direction) -> bool {
         let Shown::Thread(conversation) = &self.shown else { return false };
         let conversation = conversation.borrow();
@@ -2639,8 +2259,7 @@ impl Screen {
         true
     }
 
-    /// Whether the message box's cursor is on its first row, going back, or its last, going forward, as the box wraps
-    /// its text, with nothing selected; an empty box is on both.
+    /// Rows as the box wraps its text; an empty box is on both.
     fn at_edge(&self, direction: Direction) -> bool {
         let text = self.message.text();
         if text.is_empty() {
@@ -2659,15 +2278,11 @@ impl Screen {
         on_edge && view.selection().ok().flatten().is_none_or(|(start, end)| start == end)
     }
 
-    /// Has the menu follow the message box as it stands, as [`Self::follow_menu`] does, then shows the page as it is
-    /// now.
     fn follow_box(&mut self, app: &App, edited: bool) {
         self.follow_menu(edited);
         self.refresh(app);
     }
 
-    /// Has the menu follow the message box as it stands, `edited` or with only its cursor moved, and asks the daemon
-    /// what the menu that shows needs.
     fn follow_menu(&mut self, edited: bool) {
         let context = self.menu_context();
         let (text, cell) = (self.message.text(), self.message.cursor_offset());
@@ -2683,8 +2298,6 @@ impl Screen {
         }
     }
 
-    /// What the menus may offer on the page shown, or `None` where they offer nothing, as on a new thread whose first
-    /// message has been sent, or while the daemon cannot be asked.
     fn menu_context(&self) -> Option<menu::Context> {
         if !self.reachable() || self.starting() {
             return None;
@@ -2694,7 +2307,6 @@ impl Screen {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                // As T3 Code's, while no turn works, whatever its tasks do.
                 let at_rest = thread.running_turn.is_none() && thread.state() != ThreadState::Working;
                 let compacts = at_rest && !thread.items.is_empty();
                 menu::Context { agent: Some(thread.agent.clone()), folder: thread.folder.clone(), chooses, compacts }
@@ -2706,10 +2318,6 @@ impl Screen {
         })
     }
 
-    /// Shows where the thread stands in the bar, and in the terminal's while it shows, or the link while it is down,
-    /// what the page says of the daemon, the notice of other threads that ask, and above the message box the keys of what
-    /// the page is in the middle of; takes the keys that work now but for those that answer a request, which the panel
-    /// names, for the keys view; and shares the page's rows among them.
     fn refresh(&self, app: &App) {
         let theme = app.theme();
         self.dress(app);
@@ -2734,7 +2342,6 @@ impl Screen {
                 let project = self.list.on(self.on).project(thread.project);
                 let (project, agent) = (project.map(|project| project.title.clone()), thread.agent.clone());
                 let (title, branch) = (self.titled(thread), branch_shown(app, thread.head.as_ref(), thread.worktree));
-                // Beside the branch, as T3 Code shows a thread's issues and its pull requests among its details.
                 let badge = issues::badge(&thread.issues);
                 let pulls = thread.shown_pull_requests().iter().map(|link| pull_request_named(link, &theme));
                 let branch = [branch, one_line(app, &badge)].into_iter().chain(pulls);
@@ -2758,7 +2365,6 @@ impl Screen {
             }
         };
         let alone = self.alone();
-        // As T3 Code's header names the project of a thread without one, whatever the user has titled it.
         let project = if alone { Some(NO_PROJECT.to_owned()) } else { project };
         let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
         let commands = match &self.shown {
@@ -2772,7 +2378,6 @@ impl Screen {
             }
             Shown::New(_) => (false, None),
         };
-        // In the color the list gives where the thread stands, and a link that is down in a warning's.
         let status_color = match (&self.shown, self.disconnected.contains_key(&self.on)) {
             (_, true) => theme.warning,
             (Shown::Thread(conversation), false) if !self.rewinding_shown() => {
@@ -2780,7 +2385,6 @@ impl Screen {
             }
             _ => theme.muted,
         };
-        // The commands the agent left running count after its state, as the list's row counts them.
         let status = match self.disconnected.get(&self.on) {
             Some(disconnected) => down_word(disconnected).to_owned(),
             None => {
@@ -2789,7 +2393,6 @@ impl Screen {
                 [Some(state), running, terminal].into_iter().flatten().collect::<Vec<_>>().join(" · ")
             }
         };
-        // As T3 Code's composer names the machine a thread runs on, wherever there is more than one.
         let status = match self.machines.several() {
             true => format!("on {} · {status}", one_line(app, self.machines.name(self.on))),
             false => status,
@@ -2799,7 +2402,6 @@ impl Screen {
         let agent = self.offered(self.on).map_or(agent.as_str(), |offered| offered.name_of(&agent));
         let (title, agent) = (one_line(app, &title), one_line(app, agent));
         let title = if title.is_empty() { "new thread" } else { &title };
-        // As T3 Code's header names a thread's project by its title, and its folder nowhere.
         let project = one_line(app, &project.unwrap_or_default());
         // The bar's margins, and a gap before the status.
         let room = width.saturating_sub(margins + 2 + columns(app, &status));
@@ -2815,19 +2417,13 @@ impl Screen {
         let choosing = self.to_start();
         let worktree = choosing && self.choice.is_on() && self.offers_workspace();
         let naming = choosing && self.choice.has_keyboard();
-        // The views of a thread the daemon has, which it is asked for, and those of them that are of its repository.
         let views = reachable && self.shown_id().is_some();
         let git = views && !alone;
         let Queue { turn, waits, editing, held } = queue;
-        // As T3 Code's page of a subagent's child has a bar in place of its composer, which opens the parent.
         let subagent = self.subagent_parent().is_some();
         let queue = reachable && !editing && !subagent;
-        // As T3 Code's composer takes no message while a rewind runs.
         let sends = reachable && !naming && !self.rewinding_shown() && !subagent && !self.unplaced();
-        // As T3 Code's send button turns to Resume thread while the queue is held and the composer has nothing to send.
         let resumes = held && self.message.text().trim().is_empty() && self.attached.is_empty();
-        // As T3 Code's primary action: Stop while a turn can be stopped and there is nothing to send, else what enter
-        // does in the box.
         let sendable = self.typed_any();
         let primary = match () {
             () if queue && (stops || running) && !sendable && !editing => Primary::Stop,
@@ -2840,8 +2436,6 @@ impl Screen {
         let works = |command| self.works(app, command);
         let named = |command: Command, word: &'static str| bindings.hint(command, word, works);
         let key = |command: Command| named(command, keys::entry_of(command).hint);
-        // The keys of what the page is in the middle of, which the row above the message box names, as T3 Code says
-        // above its composer that a queued message is being edited and offers to cancel it.
         let cue = [
             (sends && editing).then(|| Hint::own("enter", "save")),
             (reachable && editing).then(|| Hint::own("esc", "cancel")),
@@ -2891,7 +2485,6 @@ impl Screen {
             (sends && choosing).then(|| key(Command::SendInBackground)).flatten(),
             (sends && queue && views).then(|| key(Command::SendAndNew)).flatten(),
         ];
-        // As T3 Code's draft hero offers, under what it asks, to start without a project.
         let aside =
             (choosing && !alone).then(|| named(Command::NewWithoutProject, "start without a project")).flatten();
         let threads_key = bindings.key_of(Command::Threads, works);
@@ -2899,7 +2492,6 @@ impl Screen {
         let menu = (self.menu.is_open() && self.menu_rows.get() > 0).then_some(&self.menu);
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.takes(&hint.key));
         let finding = self.find.is_open() && self.shown_id().is_some();
-        // Every key that works now, for the keys view, and those of them the row above the message box names.
         let (hints, cue): (Vec<Hint>, Vec<Hint>) = match (among_steps, finding) {
             (Some(enter), _) => {
                 let cue = vec![Hint::own("↑↓", "step"), Hint::own("enter", enter), Hint::own("esc", "back")];
@@ -2920,12 +2512,10 @@ impl Screen {
         if let Shown::Thread(conversation) = &self.shown {
             self.find.show_count(app, conversation.borrow().found());
         }
-        // The page's keys are named only while it has the keyboard, as they act only then.
         let (hints, cue, aside) = match self.over.is_none() && self.keys_in().is_none() {
             true => (hints, cue, aside),
             false => (Vec::new(), Vec::new(), None),
         };
-        // What shows in the lane is cut to the lane.
         let width = usize::from(self.lane.width());
         let room = width.saturating_sub(margins);
         self.asks.set_text(self.asks(app, room));
@@ -2969,8 +2559,6 @@ impl Screen {
         }
     }
 
-    /// Has the session row say what the thread shown runs on and its limits, in a terminal `width` columns wide, and
-    /// says whether it has anything to say.
     fn say_session(&self, app: &App, width: usize) -> bool {
         let said = self.session_says(app, width);
         let says = !said.is_empty();
@@ -2979,9 +2567,8 @@ impl Screen {
         says
     }
 
-    /// Has the details say what they say of the page shown, if they show, and says whether they then say all that
-    /// the session row would: the page leaves the row out there, and draws it where the column does not show, or is
-    /// too short for all of it, so that the limits are in view either way.
+    /// Says whether the details said all the session row would, so the row is drawn only where they did not and the
+    /// limits stay in view.
     fn say_details(&self, app: &App) -> bool {
         if self.columns.details == 0 {
             return false;
@@ -3000,8 +2587,6 @@ impl Screen {
         self.details.draw(app, &said)
     }
 
-    /// What the session row would say now of the thread shown, in a terminal `width` columns wide: nothing of a thread
-    /// yet to start.
     fn session_says(&self, app: &App, width: usize) -> SessionSaid {
         let Shown::Thread(conversation) = &self.shown else { return Vec::new() };
         let conversation = conversation.borrow();
@@ -3009,36 +2594,28 @@ impl Screen {
         let theme = app.theme();
         let said = limits::said(&thread.limits, (self.now)(), &theme);
         let said = limits::with_context(said, thread.context, &theme);
-        // The row's margins.
         session(app, &said, width.saturating_sub(usize::from(LEFT + RIGHT)))
             .map(|form| form.0.clone())
             .unwrap_or_default()
     }
 
-    /// The model, with its options, and the mode that the page shown says its thread runs on, which the footer, the
-    /// strip, and the details all say from here, so that they cannot differ: nothing for a new thread whose agent takes
-    /// no choice, or is yet to be named.
+    /// The footer, the strip, and the details all take it from here, so they cannot differ.
     fn runs_on(&self, app: &App) -> Option<RunsOn> {
         let shown = |part: Option<&str>| part.map(|part| cut_end(app, &one_line(app, part), SETTING_MOST));
         let listed = self.shown_agent().and_then(|agent| self.offered(self.on)?.models.get(&agent)?.as_ref());
-        // The model the agent runs on where none is chosen, as it lists them.
         let default = || match listed? {
             ModelList::Listed { models, default, .. } => {
                 models.iter().find(|model| Some(&model.id) == default.as_ref()).map(|model| model.name.as_str())
             }
             ModelList::Unavailable { .. } => None,
         };
-        // A thread whose agent takes the user's choice shows what a message sent now would run on, with the model the
-        // program says it runs on where none is chosen, or else the one its agent lists as its default.
         let chosen = |Selection { model, mode, plan, options }: Selection, reported: Option<&str>| {
             let mode = chooser::mode_name(mode);
             let mode = if plan { format!("{mode} · {}", chooser::PLAN) } else { mode.to_owned() };
             let id = model.as_ref().map(|model| model.id.as_str()).or(reported);
             let name = model.as_ref().map(|model| model.name.as_str()).or(reported);
             let model = shown(name).or_else(|| shown(default())).unwrap_or_default();
-            // As T3 Code names the options beside the model: how hard it reasons always, as chosen or else as it is
-            // unchosen, and each other only where chosen otherwise than it would be unchosen, which is all that can be
-            // said until the model's options are listed.
+            // Until the model's options are listed, only options chosen otherwise than their default can be named.
             let values: Vec<&OptionValue> = match listed.map_or(&[][..], |listed| listed.options_of(id)) {
                 [] => options.values().filter(|value| !value.default).collect(),
                 offered => offered
@@ -3082,9 +2659,6 @@ impl Screen {
         }
     }
 
-    /// Has the footer of the message box say what a message sent now runs on, as T3 Code's composer footer does, and its
-    /// button stand for `primary`; and the strip under a new thread's box say where the thread is to run, as T3 Code's
-    /// context strip does: each in `room` columns, each label a click on which presses the key that chooses it.
     fn say_composer(&self, app: &App, primary: Primary, room: usize) {
         let runs_on = self.runs_on(app);
         let bindings = self.keys.borrow();
@@ -3101,10 +2675,8 @@ impl Screen {
         let mut left = Vec::new();
         if let Some(RunsOn { model, options, mode }) = &runs_on {
             left.extend(label(model, theme.foreground, "", key(Command::Model), 0));
-            // A click on how hard it reasons opens the picker there, where a key does, and else on the model.
             let effort = key(Command::Effort).or_else(|| key(Command::Model));
             left.extend(label(&options.join(" · "), theme.muted, " · ", effort, 2));
-            // A new thread's permissions are in its strip, as T3 Code has them.
             if new.is_none() {
                 left.extend(label(mode, theme.muted, " · ", key(Command::Mode), 3));
             }
@@ -3122,7 +2694,6 @@ impl Screen {
         let button = Label { text: primary_mark(primary).to_owned(), color, lead: "", key: pressed, gives_way: 0 };
         self.footer.show(app, left, vec![button], room);
         let Some(new) = new.filter(|new| !new.folder.is_empty()) else { return };
-        // As T3 Code shows the machine wherever there is a choice of it, or it is another than this one.
         let host = key(Command::Host);
         let shows_machine = self.on != Machine::HERE || self.run_on().len() > 1;
         let (mut left, mut right) = (Vec::new(), Vec::new());
@@ -3144,26 +2715,19 @@ impl Screen {
         self.strip.show(app, left, right, room);
     }
 
-    /// Where the folder of the new thread `new` stands in Git, as the daemon of the page last said, once it has.
     fn head_of(&self, new: &New) -> Option<&GitStanding> {
         self.heads.get(&(self.on, new.folder.clone()))
     }
 
-    /// The folder the new thread shown is to start in, if it has one.
     fn shown_folder(&self) -> Option<String> {
         let Shown::New(new) = &self.shown else { return None };
         (!new.folder.is_empty()).then(|| new.folder.clone())
     }
 
-    /// The branches of the repository of the folder of the new thread `new`, as the daemon of the page last listed
-    /// them, once it has.
     fn branches_of(&self, new: &New) -> Option<&BranchList> {
         self.branches.get(&(self.on, new.folder.clone()))
     }
 
-    /// Asks the daemon of the page for the branches of the repository of the folder of the new thread shown, as T3
-    /// Code's branch picker lists them while the strip shows and again as it opens, unless they are asked for already,
-    /// the thread has no project, or the link is down.
     fn ask_branches(&mut self) {
         let Some(folder) = self.shown_folder().filter(|_| !self.alone() && self.up(self.on)) else { return };
         let at = (self.on, folder);
@@ -3173,9 +2737,7 @@ impl Screen {
         }
     }
 
-    /// The branch a new worktree of the new thread `new` starts from, as T3 Code's draft holds it: the one the user
-    /// chose, or else the repository's default branch, or else the folder's own, as the daemon lists them; or, until it
-    /// has, none, for the commit the folder is at.
+    /// None, until the daemon has listed the branches, stands for the commit the folder is at.
     fn base_of(&self, new: &New) -> Option<String> {
         if let Some(base) = &new.base {
             return Some(base.clone());
@@ -3186,14 +2748,11 @@ impl Screen {
         found.map(|branch| branch.name.clone())
     }
 
-    /// The branch the daemon of the page is moving the folder of the new thread `new` to, if it is.
     fn switching_of(&self, new: &New) -> Option<&str> {
         let (machine, folder, branch) = self.switching.as_ref()?;
         (*machine == self.on && *folder == new.folder).then_some(branch.as_str())
     }
 
-    /// What the strip says of the branch of the new thread `new`, in a repository, as T3 Code's branch selector names
-    /// it: the branch a new worktree starts from, or else the branch the folder is on, or is being moved to.
     fn strip_branch(&self, app: &App, new: &New) -> Option<String> {
         let Some(GitStanding::At(head)) = self.head_of(new) else { return None };
         if self.choice.is_on() {
@@ -3203,12 +2762,9 @@ impl Screen {
         Some(self.switching_of(new).map_or_else(|| branch_shown(app, Some(head), false), str::to_owned))
     }
 
-    /// Why the first message of the new thread shown cannot start it now, in words for the user, if it cannot: while
-    /// its folder is moving to another branch, as T3 Code's draft takes a branch only once Git has checked it out, the
-    /// thread would start in the checkout as it was, and have it change under it; and in a new worktree of a
-    /// repository, or of a folder Git has yet to say is one, until the branch it starts from is known, as T3 Code
-    /// refuses to send in New worktree mode without a base branch, since it would start from the commit the folder is
-    /// at. A folder Git says is in no repository, or cannot say of, is the daemon's to refuse.
+    /// A thread waits while its folder moves to another branch, which would change under it, and in a new worktree
+    /// until its base branch is known, without which it would start from the folder's commit. A folder outside any
+    /// repository is the daemon's to refuse.
     fn start_waits(&self, app: &App) -> Option<String> {
         let Shown::New(new) = &self.shown else { return None };
         if let Some(branch) = self.switching_of(new) {
@@ -3221,7 +2777,6 @@ impl Screen {
         Some(match self.branches_of(new) {
             None => BRANCHES_LOADING.to_owned(),
             Some(BranchList::Listed { .. }) => "Select a base branch before sending in New worktree mode.".to_owned(),
-            // As T3 Code's picker lists them again as it opens, and its draft can start in the current checkout.
             Some(BranchList::Unsaid { reason }) => {
                 let keys = self.keys.borrow();
                 let works = |command| self.works(app, command);
@@ -3233,16 +2788,12 @@ impl Screen {
         })
     }
 
-    /// Whether the new thread shown may choose its branch, as T3 Code's branch selector offers it: where it may choose
-    /// its workspace, in a repository, while no move of its folder to another branch is under way.
     fn picks_branch(&self) -> bool {
         let Shown::New(new) = &self.shown else { return false };
         let in_repository = matches!(self.head_of(new), Some(GitStanding::At(_)));
         self.offers_workspace() && in_repository && self.switching_of(new).is_none()
     }
 
-    /// Shows the branch picker over the new thread shown, with the cursor on the branch the strip names, and asks its
-    /// daemon for the branches anew, as T3 Code's picker lists them again as it opens.
     fn show_branch_picker(&mut self, app: &App) {
         let Shown::New(new) = &self.shown else { return };
         let base = self.choice.is_on();
@@ -3257,9 +2808,6 @@ impl Screen {
         self.draw_over(app);
     }
 
-    /// Acts on `key` while the branch picker shows, and says whether it did: a key it does not take is what is typed.
-    /// A branch chosen for a new worktree is the one it starts from; one chosen in the folder's own checkout, or one
-    /// to make there, the daemon is asked to move the folder to, as T3 Code's picker checks one out.
     fn branches_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         let folder = self.shown_folder().map(|folder| (self.on, folder));
         let listed = folder.and_then(|folder| self.branches.get(&folder));
@@ -3282,9 +2830,7 @@ impl Screen {
         true
     }
 
-    /// Asks the daemon of the page to move the folder of the new thread shown to `branch`, or to make it there, with
-    /// `create`, the strip naming it as `shown` until the daemon has answered, as T3 Code's names the branch it checks
-    /// out.
+    /// The strip names the branch as `shown` until the daemon has answered.
     fn switch_folder(&mut self, app: &App, branch: String, shown: String, create: bool) {
         self.reveal(app);
         let Some(folder) = self.shown_folder() else { return };
@@ -3294,18 +2840,14 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Whether the new thread shown may choose its workspace, as T3 Code offers it: in a project, which a thread
-    /// without one is not, whose folder is in a Git repository, or may be while its daemon has yet to say, or cannot.
-    /// A new worktree chosen stays offered, to be taken back, where its daemon says since that there is none, and
-    /// goes with the first message, for the daemon to refuse, rather than start the thread in the folder unasked.
+    /// A new worktree already chosen stays offered where the daemon later says there is no repository, and goes with
+    /// the first message for the daemon to refuse, rather than start the thread in the folder unasked.
     fn offers_workspace(&self) -> bool {
         let Shown::New(new) = &self.shown else { return false };
         let outside = self.head_of(new) == Some(&GitStanding::Outside);
         !new.folder.is_empty() && !self.alone() && (!outside || self.choice.is_on())
     }
 
-    /// Asks the daemon of the page where the folder of the new thread shown stands in Git, for its strip, as T3 Code's
-    /// server reports the branch of a draft's folder, unless it is a thread without a project, or the link is down.
     fn ask_head(&mut self) {
         let Shown::New(new) = &self.shown else { return };
         if new.folder.is_empty() || self.alone() || !self.up(self.on) {
@@ -3317,19 +2859,12 @@ impl Screen {
         }
     }
 
-    /// Asks again where the folder of the new thread shown stands in Git, while its page shows and the last ask has
-    /// been answered.
     fn look_at_head(&mut self) {
         if self.head_asked.is_none() && self.page_shows() {
             self.ask_head();
         }
     }
 
-    /// The machines the new thread shown can start on, each with the folder it would start in there, as T3 Code's
-    /// `useLogicalProjectEnvironments` lists them: for a thread without a project, each machine whose daemon offers
-    /// threads without one, while it can be reached, and else each machine with a project in the group of the
-    /// thread's, in its first such project; the page's own machine among them, in the thread's own folder; this machine
-    /// first, then the others by name.
     fn run_on(&self) -> Vec<(Machine, String)> {
         let Shown::New(new) = &self.shown else { return Vec::new() };
         if new.folder.is_empty() {
@@ -3349,8 +2884,6 @@ impl Screen {
         machines
     }
 
-    /// Shows, over the page, where the new thread shown is to run: the machines it can start on, and its workspace
-    /// where it may choose one, as T3 Code's run context menu does.
     fn show_run_context(&mut self, app: &App) {
         let machines = self.run_on().into_iter().map(|(machine, _)| (machine, self.machines.name(machine).to_owned()));
         let (machines, on) = (machines.collect(), self.on);
@@ -3359,10 +2892,6 @@ impl Screen {
         self.cover_with_chooser(app, Choosing::RunOn { machines, on, worktree });
     }
 
-    /// Moves the new thread shown, yet to start, to `machine`, to start in `folder` there, as T3 Code retargets a
-    /// draft to another machine: what is typed and attached stays, and so do the worktree asked for and the mode
-    /// chosen; the agent named for it, with the model chosen on it, and the agent of the page it was asked for from go
-    /// with it where that machine's daemon runs them, and else it starts on the model a new thread there would.
     fn move_new(&mut self, app: &App, machine: Machine, folder: String) {
         if machine == self.on || !self.to_start() {
             return;
@@ -3375,9 +2904,9 @@ impl Screen {
         if let Shown::New(new) = &mut self.shown {
             (new.folder, new.named, new.choice, new.carried, new.base) = (folder, named, choice, carried, None);
         }
-        // Chosen, the machine no longer follows where T3 Code's home would start a draft.
+        // A machine chosen by hand no longer follows the default one.
         self.homing = false;
-        // A command a daemon offers in a folder is its own.
+        // The menu's commands are the old daemon's, offered in its folder.
         self.menu.forget();
         self.on = machine;
         self.ask_shown_models();
@@ -3385,8 +2914,6 @@ impl Screen {
         self.redraw(app);
     }
 
-    /// Says again how long each task of the thread shown that runs has run, as time passes, wherever it is said: on
-    /// its card, in the details, and in the agents' view. A thread with none running is left as it is.
     fn count_running(&mut self, app: &App) {
         let Shown::Thread(conversation) = &self.shown else { return };
         let conversation = conversation.clone();
@@ -3403,11 +2930,8 @@ impl Screen {
         }
     }
 
-    /// Has the details and the session row say again what they say of the limits, as time has aged it, if the page
-    /// shows: the details, if they show, and the row, if they leave it to be drawn, the page has room for it, and
-    /// what it would say has changed. The rest of the page is left as it is, unless the row comes to say something
-    /// where it said nothing, or the other way round, which changes the rows the page shares out. While a view covers
-    /// the page, both are said again as the page shows again.
+    /// Leaves the rest of the page as it is, unless the session row appears or disappears, which changes how the page
+    /// shares its rows.
     fn age(&self, app: &App) {
         if !self.page_shows() {
             return;
@@ -3431,8 +2955,6 @@ impl Screen {
         }
     }
 
-    /// What the page says of the daemon, under the bar: why the link to it is down, and else that it does not yet
-    /// follow the thread shown; and the page's notes of what is in its box.
     fn about_daemon(&self, app: &App) -> Option<String> {
         let link = match self.disconnected.get(&self.on) {
             Some(disconnected) => Some(down_said(app, disconnected)),
@@ -3455,35 +2977,26 @@ impl Screen {
         (!about.is_empty()).then(|| about.join("\n"))
     }
 
-    /// Whether the daemon can be asked about the thread shown: the link is up, and the connection follows the thread
-    /// if the daemon has it.
     fn reachable(&self) -> bool {
         !self.disconnected.contains_key(&self.on) && self.shown_id().is_none_or(|id| self.following.contains(&id))
     }
 
-    /// Whether the link to the daemon of `machine` is up.
     fn up(&self, machine: Machine) -> bool {
         !self.disconnected.contains_key(&machine)
     }
 
-    /// What the daemon of `machine` has yet to answer, in the order asked.
+    /// Answered in the order asked.
     fn opening(&mut self, machine: Machine) -> &mut VecDeque<Opening> {
         self.opening.entry(machine).or_default()
     }
 
-    /// Whether the daemon of `machine` has yet to answer the open of its thread `id`.
     fn opening_thread(&self, machine: Machine, id: ThreadId) -> bool {
         let asked = |opening: &Opening| matches!(opening, Opening::Thread(asked) if *asked == id);
         self.opening.get(&machine).is_some_and(|opening| opening.iter().any(asked))
     }
 
-    /// Gives each part of the page the rows [`page::share`] decides it gets of what there is to show: the bar, the
-    /// `session` row if it has anything to say, the thread's conversation and its request, the new thread's worktree choice, what is said `about` the daemon, the
-    /// notice if there is to be one, the `cue` row if it names any key, and the message box. A part given none is not
-    /// drawn.
     fn lay_out(&self, app: &App, about: Option<&str>, notice: bool, cue: bool, session: bool) {
         let (width, height) = self.room.size();
-        // The refusal's margins.
         let room = usize::from(width).saturating_sub(usize::from(LEFT + RIGHT));
         let refusal = about.map(|about| (about, wrapped(app, about, room)));
         let conversation = match &self.shown {
@@ -3491,17 +3004,16 @@ impl Screen {
             Shown::New(_) => None,
         };
         let inside = self.lane.width().saturating_sub(BLOCK_SIDES);
-        // Cut to one line of the box, so that an empty box, which is measured by it, wants one.
+        // Cut to one line, since an empty box is measured by its placeholder and should want one row.
         let words = conversation.is_some_and(|conversation| conversation.borrow().takes_words());
         let placeholder = if words { WORDS_PLACEHOLDER } else { PLACEHOLDER };
         self.message.placeholder(cut_end(app, placeholder, usize::from(inside)));
         let typed = self.message.view().measure(u32::from(inside), u32::from(MESSAGE_LINES));
-        // A subagent's child takes no message, and its box holds its one row of the bar in the text's place.
         let subagent = self.subagent_parent().is_some();
         let tray = u16::from(!subagent && !self.attached.is_empty() && self.editing().is_none());
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
-        // The menu covers what asks, which then neither shows nor answers, as its keys must be seen to act. It does not
-        // show while find has the keyboard, as it then takes no key.
+        // While the menu shows, what asks neither shows nor answers, since its keys must be seen to act. The menu takes
+        // no key while find is open, so it does not show then.
         let menu = if self.find.is_open() { 0 } else { self.menu.wants() };
         let wants = page::Wants {
             session,
@@ -3531,7 +3043,6 @@ impl Screen {
         let refusal = refusal.map(|(refusal, _)| wrapped_within(app, refusal, room, usize::from(given.refusal)));
         self.refusal.set_text(refusal.unwrap_or_default().join("\n"));
         self.refusal_row.height(given.refusal).visible(given.refusal > 0);
-        // As T3 Code's draft shows its strip under the box, for a new thread with a folder to start in.
         let unplaced = self.unplaced();
         let stripped = conversation.is_none() && !unplaced && given.message > 0 && given.conversation >= STRIP_ROWS;
         let strip = if stripped { STRIP_ROWS } else { 0 };
@@ -3553,7 +3064,6 @@ impl Screen {
         self.cue_row.height(given.cue).visible(given.cue > 0);
         self.choice.lay_out(app, if conversation.is_none() { given.choice } else { 0 });
         self.find.lay_out(app, if conversation.is_some() { given.choice } else { 0 });
-        // The menu floats on the message box, over what is above it but the bar.
         let composer = if given.message > 0 { given.message + page::BOX_ROWS + given.footer } else { 0 };
         let over = height.saturating_sub(given.bar + composer + strip + below);
         let menu = if composer > 0 && over > menu::AROUND { menu.min(over - menu::AROUND) } else { 0 };
@@ -3564,15 +3074,12 @@ impl Screen {
         let labels: Vec<String> = self.attached.iter().map(attach::upload_label).collect();
         let labels: Vec<String> = labels.iter().map(|label| format!("[{label}]")).collect();
         self.tray.set_text(cut_end(app, &labels.join(" "), usize::from(inside))).visible(tray > 0);
-        // As T3 Code's home shows no composer until it knows where its draft starts, a new thread with no folder yet
-        // takes no message.
         self.message.height(given.message - tray).visible(!subagent && !unplaced);
         self.subagent_bar.visible(subagent);
         self.footer.view.height(given.footer).visible(given.footer > 0);
         self.message_box.height(given.message + page::BOX_ROWS + given.footer);
         self.composer.visible(given.message > 0 && !unplaced);
-        // A widget hidden loses the keyboard, which the message box has whenever the page has it but while the branch
-        // of a worktree is typed, or find is open, or the page is a subagent's child, which takes no message.
+        // A hidden widget loses the keyboard, so the message box is given it again whenever it should have it.
         let naming = self.choice.has_keyboard();
         let takes = !naming && !self.find.is_open() && !subagent && !unplaced;
         let keys = self.over.is_none() && self.keys_in().is_none();
@@ -3581,7 +3088,6 @@ impl Screen {
         }
     }
 
-    /// The thread shown, if it is one its daemon has.
     fn shown_id(&self) -> Option<ThreadAt> {
         match &self.shown {
             Shown::Thread(conversation) => Some(At::new(self.on, conversation.borrow().thread().id)),
@@ -3589,7 +3095,6 @@ impl Screen {
         }
     }
 
-    /// The conversation of the thread `id`, if it is the thread shown.
     fn conversation_of(&self, id: ThreadAt) -> Option<Rc<RefCell<Conversation>>> {
         match &self.shown {
             Shown::Thread(conversation) if self.shown_id() == Some(id) => Some(conversation.clone()),
@@ -3597,19 +3102,14 @@ impl Screen {
         }
     }
 
-    /// Whether the new thread shown has yet to be sent its first message, and has a folder to start in.
     fn to_start(&self) -> bool {
         matches!(&self.shown, Shown::New(New { folder, stage: Stage::Typing, .. }) if !folder.is_empty())
     }
 
-    /// Whether the page is a new thread with no folder yet to start in, which takes no message.
     fn unplaced(&self) -> bool {
         matches!(&self.shown, Shown::New(new) if new.folder.is_empty())
     }
 
-    /// What the new thread shown asks over its message box, in T3 Code's words, in `room` columns: what to build in its
-    /// project, by its title where that fits, or what to work on without one; or, with no folder yet, nothing while a
-    /// machine has yet to list its projects, and else that a project is to be added.
     fn asks(&self, app: &App, room: usize) -> Vec<Span<'static>> {
         let Shown::New(new) = &self.shown else { return Vec::new() };
         let project = self.list.project_in(self.on, &new.folder).map(|project| one_line(app, &project.title));
@@ -3625,24 +3125,20 @@ impl Screen {
         vec![cut_end(app, asks, room).into()]
     }
 
-    /// Whether the new thread shown has been sent its first message, and the daemon has yet to start it.
     fn starting(&self) -> bool {
         matches!(self.shown, Shown::New(New { stage: Stage::Starting(_), .. }))
     }
 
-    /// Shows `thread`, which the daemon of `machine` has, in place of the thread shown.
     fn show_thread(&mut self, app: &App, machine: Machine, thread: Thread) {
-        // A conversation of its own, so that a request of the thread before cannot pass for one of this thread's, nor
-        // its answer keys act here before this thread's own moment.
         let reachable = self.following.contains(&At::new(machine, thread.id));
         let children = Children::new(machine, self.machines.clone());
+        // A conversation of its own, so that a request of the thread before cannot pass for one of this thread's, nor
+        // its answer keys act here early.
         let conversation =
             Conversation::new(app, &self.room, thread, reachable, children, &self.clicks, self.now.clone());
         self.show_page(app, machine, Shown::Thread(conversation));
     }
 
-    /// Shows `shown`, of `machine`, in place of the thread shown, which stays followed with what was typed for it and
-    /// what its page says of that, or which is forgotten if it had yet to start.
     fn show_page(&mut self, app: &App, machine: Machine, shown: Shown) {
         self.homing = false;
         let edited = match &self.shown {
@@ -3686,7 +3182,7 @@ impl Screen {
                 }
                 self.followed.insert(id, left);
             }
-            // A new thread's page goes with nothing to keep it, so the screen keeps what was typed on it.
+            // Nothing else keeps a new thread's page, so what was typed on it is kept here.
             Shown::New(new) if !typed.text.is_empty() || !typed.files.is_empty() => {
                 let (agent, folder) = (self.new_agent(left_on, &new), new.folder);
                 let place = self.place_of(app, left_on, &folder, agent.as_deref());
@@ -3710,21 +3206,12 @@ impl Screen {
         self.find_waiting(app);
     }
 
-    /// Shows the list in place of the thread, choosing the first thread that asks the user's permission, if another
-    /// does, and else the thread shown.
     fn show_list(&mut self, app: &App) {
         let (folder, agent, project) = self.here();
         self.list.choose(&self.list_here(&folder, agent.as_deref(), project));
         self.cover(app, Over::List);
     }
 
-    /// Shares the terminal's columns out as [`frame::share`] decides, among the threads, which show beside the panes
-    /// wherever they are behind them, the panes beside them, and the details, each column only if the user has it
-    /// showing, and gives each its room. The list is the threads column where that has columns, and else the whole
-    /// screen while it has the keyboard. The panes share the middle as [`frame::lay_out`] decides, a companion that
-    /// shows alone under the thread's bar and session row, which [`Self::lay_out`] gives it the rest of the rows under.
-    /// A companion that does not show keeps its room's rows, and no columns. A dialog leaves what it shows over as it
-    /// was, and is fitted to the whole terminal.
     fn frame(&mut self, app: &App) {
         let (width, height) = app.size();
         let listing = self.beneath() == Some(Over::List);
@@ -3742,7 +3229,7 @@ impl Screen {
         let thread = self.laid.area(Pane::Thread).unwrap_or_default();
         self.room.set(thread.width, height);
         self.fit_lane();
-        // Over the companion that covers it, the page holds its bar and its session row, as its lay-out gives them.
+        // A companion that covers the thread's pane leaves it its bar and its session row.
         let page_height = if self.thread_covered() { Length::from(thread.height) } else { Length::Auto };
         self.page.grow(0.0).width(thread.width).height(page_height);
         for companion in [Companion::Changes, Companion::Terminal, Companion::Launcher] {
@@ -3772,7 +3259,6 @@ impl Screen {
         self.list.popup.fit(app, width, height);
     }
 
-    /// The view of `companion`, and its room.
     fn companion_view(&self, companion: Companion) -> (&View, &Room) {
         match companion {
             Companion::Changes => (&self.changes.view, &self.rooms.changes),
@@ -3781,7 +3267,6 @@ impl Screen {
         }
     }
 
-    /// Gives the page's lane its columns, as [`frame::lane`] decides for the thread shown.
     fn fit_lane(&self) {
         let (page, height) = self.room.size();
         let (before, lane) = frame::lane(page, matches!(self.shown, Shown::New(_)));
@@ -3791,8 +3276,6 @@ impl Screen {
         }
     }
 
-    /// What shows under a dialog, or else what has the keyboard: the page, as none, or the view in its place, or the
-    /// list.
     fn beneath(&self) -> Option<Over> {
         match self.over {
             Some(over) if over.pops_up() => self.under,
@@ -3800,9 +3283,6 @@ impl Screen {
         }
     }
 
-    /// Hides `column` if the user has it showing, and shows it if not, which is kept, and shares the terminal's
-    /// columns out again. Where that changes nothing on screen, as on a terminal too narrow for the column, what has
-    /// the keyboard says what was done.
     fn toggle_column(&mut self, app: &App, column: Column) {
         let columns = |shared: Columns| match column {
             Column::Threads => shared.threads,
@@ -3811,7 +3291,6 @@ impl Screen {
         let (were, shows) = (columns(self.columns), self.interface.toggle(column));
         self.frame(app);
         let said = (columns(self.columns) == were).then(|| column_said(column, shows));
-        // What was said of the column before holds no longer.
         self.notes.retain(|note| *note != column_said(column, !shows));
         match (self.over, said) {
             (Some(Over::List), Some(said)) => self.list.say(said),
@@ -3822,7 +3301,6 @@ impl Screen {
         self.draw(app);
     }
 
-    /// Whether the page is on screen: with nothing in its place, under a dialog or not, or beside the list.
     fn page_shows(&self) -> bool {
         match self.beneath() {
             None => true,
@@ -3831,7 +3309,6 @@ impl Screen {
         }
     }
 
-    /// Draws the threads as they stand, if they show: beside the page, or in its place.
     fn draw_threads(&mut self, app: &App) {
         if self.columns.threads == 0 && self.beneath() != Some(Over::List) {
             return;
@@ -3841,14 +3318,11 @@ impl Screen {
         self.list.draw(app, &here);
     }
 
-    /// Shows `over` in the place of the panes or over them, in the place of the view that shows. The list takes the
-    /// keyboard, and the place of the panes only where the threads have no column beside them.
     fn cover(&mut self, app: &App, over: Over) {
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, false);
         }
         match self.over.replace(over) {
-            // A dialog shows over what it was opened from, the list without the keyboard.
             Some(shown) if over.pops_up() && !shown.pops_up() => {
                 if shown == Over::List {
                     self.list.hide();
@@ -3871,15 +3345,13 @@ impl Screen {
         }
         self.frame(app);
         self.draw_threads(app);
-        // The page beside the threads or behind a dialog no longer names its keys.
         if over == Over::List || over.pops_up() {
             self.refresh(app);
         }
-        // The companion beside the threads or behind a dialog no longer has the keys.
         self.draw_companions(app);
         match over {
             Over::List => {}
-            // The picker is shown, and given the keyboard, once it covers the page.
+            // Shown, and given the keyboard, once it covers the page.
             Over::Chooser | Over::Branches => {}
             Over::Agents => {
                 let (title, agents) = self.agents_of().unwrap_or_default();
@@ -3891,7 +3363,7 @@ impl Screen {
                     self.rewind.show(app, conversation.borrow().thread());
                 }
             }
-            // The palette and the keys view are shown, and given the keyboard, once they cover the page.
+            // Shown, and given the keyboard, once they cover the page.
             Over::Search | Over::Keys => {}
             Over::Accounts => {
                 self.accounts_on = self.on;
@@ -3928,7 +3400,6 @@ impl Screen {
         }
     }
 
-    /// Shows Settings over the page or the list, whichever has the keyboard, on its sections, and opens `at` if given.
     fn open_settings(&mut self, app: &App, at: Option<Section>) {
         self.settings_from_list = self.over == Some(Over::List);
         self.settings_view.open(at.unwrap_or(Section::General));
@@ -3939,32 +3410,25 @@ impl Screen {
         }
     }
 
-    /// Shows Settings again as they were left, over what they were opened from, from one of the views apart they
-    /// reach.
     fn back_to_settings(&mut self, app: &App) {
-        // The archive shows in the list, which goes with it when Settings were opened over the page.
         if self.over == Some(Over::List) && !self.settings_from_list {
             self.reveal(app);
         }
         self.cover(app, Over::Settings);
     }
 
-    /// Shows Settings at Projects, on the project `id`, with what its new threads start on, as T3 Code's project menu
-    /// opens its project settings.
     fn project_settings(&mut self, app: &App, id: ProjectAt) {
         self.open_settings(app, Some(Section::Projects));
         self.settings_view.choose(Act::Project(id));
         self.settings_act(app, Act::Project(id));
     }
 
-    /// Acts on `key` while Settings show, and says whether it did, as they do every key.
     fn settings_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         let chosen = self.settings_view.key(key, back);
         self.settings_chose(app, chosen);
         true
     }
 
-    /// Does what the user chose in Settings, if anything.
     fn settings_chose(&mut self, app: &App, chosen: Option<settings::Chosen>) {
         match chosen {
             Some(settings::Chosen::Close) if self.settings_from_list => self.show_list(app),
@@ -3975,7 +3439,6 @@ impl Screen {
         }
     }
 
-    /// Shows the view apart that a section of Settings shows in, in Settings' place, from which escape comes back.
     fn show_apart(&mut self, app: &App, apart: Apart) {
         match apart {
             Apart::Keys => self.show_search(app, Over::Keys),
@@ -3994,8 +3457,6 @@ impl Screen {
         }
     }
 
-    /// Does what a choice in Settings does: takes the colors the interface follows, the way of telling the user of
-    /// threads that want them, or the mode new threads start in, sent to the daemon of the page shown, or shows the view of the choice in Settings' place.
     fn settings_act(&mut self, app: &App, act: Act) {
         match act {
             Act::Notify(mode) => {
@@ -4022,12 +3483,10 @@ impl Screen {
         self.draw_over(app);
     }
 
-    /// The name of `machine`, for a view that acts on it alone to say so, where the interface links to more than one.
     fn machine_named(&self, app: &App, machine: Machine) -> Option<String> {
         self.machines.several().then(|| one_line(app, self.machines.name(machine)))
     }
 
-    /// What Settings' choices show: what the interface and the daemon of the page shown hold now, and every project.
     fn settings_held(&self, app: &App) -> settings::Held {
         let offered = self.offered(self.on);
         let projects = self.machines.all().flat_map(|machine| {
@@ -4050,9 +3509,7 @@ impl Screen {
         }
     }
 
-    /// Shows the issues view, as `show` shows it, of the page's machine, giving the daemon what it asks.
     fn show_issues(&mut self, app: &App, show: fn(&mut Issues) -> issues::Asked) {
-        // As the scheduled tasks view does, so that nothing of another machine's shows or is acted on here.
         if std::mem::replace(&mut self.issues_on, self.on) != self.on {
             self.issues.forget();
         }
@@ -4061,15 +3518,12 @@ impl Screen {
         self.issues_asked(app, Some(asked));
     }
 
-    /// Acts on `key` while the machines page is shown, and says whether it did, as it does every key: what it asks
-    /// goes to this machine's daemon, and escape goes back to Settings.
     fn machines_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let chosen = self.machines_page.key(key);
         self.machines_chose(app, chosen);
         true
     }
 
-    /// Acts on what the user chose on the machines page, if anything.
     fn machines_chose(&mut self, app: &App, chosen: Option<machines_page::Chosen>) {
         match chosen {
             Some(machines_page::Chosen::Back) => self.back_to_settings(app),
@@ -4081,14 +3535,12 @@ impl Screen {
         }
     }
 
-    /// Asks this machine's daemon each of `asks`, numbered, for the machines page.
     fn machines_ask(&mut self, asks: Vec<(u64, MachinesRequest)>) {
         for (request, asked) in asks {
             self.reach.ask(request, asked);
         }
     }
 
-    /// Hands the machines page what this machine's daemon answered it.
     fn machines_answered(&mut self, app: &App, answered: Answered) {
         self.machines_page.answered(app, answered);
         if self.over == Some(Over::Machines) {
@@ -4096,9 +3548,6 @@ impl Screen {
         }
     }
 
-    /// Takes the other members of the group, `members`, where the group dials this machine, `dialed_at`, and its codes
-    /// yet to be used, `codes`, as the daemon lists them now: each member newly added, switched on, or dialable is
-    /// linked to as one whose link has dropped is, and each removed, switched off, or no longer dialable is let go of.
     /// A machine whose daemon refused this one's link is linked to again, as the change may be its learning that this
     /// one is a member.
     fn machines_listed(&mut self, app: &App, members: &[Member], dialed_at: &[SocketAddr], codes: &[UnusedCode]) {
@@ -4127,11 +3576,6 @@ impl Screen {
         self.redraw(app);
     }
 
-    /// Lets go of everything the screen holds of `machine`, which this one no longer reaches, ending its link first,
-    /// as T3 Code forgets the pairing and the cached threads of an environment removed. What was typed for it, sent or
-    /// not, that its daemon never showed it took is kept, as it is of a thread a daemon no longer has. A page of it
-    /// gives way to T3 Code's home among the machines left, `after`, and the machines page or the list, if either
-    /// showed over it, shows again.
     fn forget_machine(&mut self, app: &App, machine: Machine, after: &Machines) {
         self.reach.unlink(machine);
         let why = format!("this machine no longer reaches {}", one_line(app, self.machines.name(machine)));
@@ -4176,8 +3620,6 @@ impl Screen {
         (self.history_at, self.stepping) = (kept_through.saturating_sub(1), None);
     }
 
-    /// Acts on `key` while the writer is shown, and says whether it did, as it does every key: a choice goes to the
-    /// daemon at once, asking which models a provider newly chosen offers, and escape goes back to Settings.
     fn writer_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let (agent, on) = (self.writer.agent(), self.writer_on);
         match self.writer.key(app, key) {
@@ -4194,16 +3636,11 @@ impl Screen {
         true
     }
 
-    /// What the thread shown runs on and its agent, if the chooser can show for it: if its agent takes the user's
-    /// choice of what it runs on, the thread is not starting, and the daemon can be asked.
     fn choosing(&self) -> Option<(Selection, String)> {
         let chooses = self.reachable() && !self.starting();
         Some((self.selection().filter(|_| chooses)?, self.shown_agent()?))
     }
 
-    /// Shows the model picker over the page, if the chooser can show: the models of the thread's agent, or, for a
-    /// thread that has not started, of every agent that takes the choice, as T3 Code offers every provider until a
-    /// thread starts; with its cursor on how hard the model reasons if `effort`.
     fn show_models(&mut self, app: &App, effort: bool) {
         let Some((selection, agent)) = self.choosing() else { return };
         let (agents, reported) = match &self.shown {
@@ -4220,15 +3657,12 @@ impl Screen {
         self.cover_with_chooser(app, Choosing::Model { agents, agent, selection, reported, effort });
     }
 
-    /// Shows the permission modes and Plan over the page, if the chooser can show.
     fn show_modes(&mut self, app: &App) {
         let Some((selection, agent)) = self.choosing() else { return };
         self.defaults_of = None;
         self.cover_with_chooser(app, Choosing::Mode { agent, selection });
     }
 
-    /// Shows the chooser in Settings' place, on what the new threads of the project `id` start on, if its daemon can
-    /// be told.
     fn show_defaults(&mut self, app: &App, id: ProjectAt) {
         let Some(project) = self.list.on(id.machine).project(id.id).filter(|_| self.up(id.machine)) else { return };
         let defaults = project.defaults.clone();
@@ -4241,13 +3675,10 @@ impl Screen {
         self.cover_with_chooser(app, Choosing::Defaults { title, agents, defaults, mode });
     }
 
-    /// The machine whose daemon the chooser chooses on: the one of the project whose defaults it shows, or else the
-    /// page's.
     fn chooser_on(&self) -> Machine {
         self.defaults_of.map_or(self.on, |project| project.machine)
     }
 
-    /// Shows the chooser on `choosing`, asking the daemon of its machine which models each agent it offers lists.
     fn cover_with_chooser(&mut self, app: &App, choosing: Choosing) {
         let on = self.chooser_on();
         self.cover(app, Over::Chooser);
@@ -4260,8 +3691,6 @@ impl Screen {
         }
     }
 
-    /// Shows the Git actions of the folder of the thread shown over the page, asking the daemon where the folder
-    /// stands, if a thread the daemon has shows and the daemon can be asked.
     fn show_actions(&mut self, app: &App) {
         if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
             let request = self.actions.show(thread);
@@ -4272,7 +3701,6 @@ impl Screen {
         }
     }
 
-    /// The agent of the thread shown, once the daemon has said which a new thread starts on.
     fn shown_agent(&self) -> Option<String> {
         match &self.shown {
             Shown::Thread(conversation) => Some(conversation.borrow().thread().agent.clone()),
@@ -4280,7 +3708,6 @@ impl Screen {
         }
     }
 
-    /// Acts on `key` while the chooser is shown, and says whether it did, as it does every key.
     fn chooser_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         match self.chooser.key(app, key, back) {
             Some(Chose::Took { agent, selection, part }) => {
@@ -4316,8 +3743,6 @@ impl Screen {
         true
     }
 
-    /// Holds `selection`, on `agent`, as what the thread shown runs on from its next message: of a thread yet to
-    /// start, only the `part` of it the user chose.
     fn take_choice(&mut self, agent: String, selection: Selection, part: Part) {
         match (&mut self.shown, part) {
             (Shown::Thread(conversation), _) => {
@@ -4330,9 +3755,8 @@ impl Screen {
         }
     }
 
-    /// What a message sent now from the page shown would run on, if the thread's agent takes the user's choice: what
-    /// the user chose here, or else what the last message waiting was sent to run on, or else what the thread holds,
-    /// as the daemon hands each its turn in order; or, for a new thread, what it starts on.
+    /// What the last waiting message was sent to run on comes before what the thread holds, as the daemon hands each
+    /// its turn in order.
     fn selection(&self) -> Option<Selection> {
         match &self.shown {
             Shown::Thread(conversation) => {
@@ -4354,14 +3778,11 @@ impl Screen {
         }
     }
 
-    /// What the daemon of `machine` offers to run threads on, once it has said.
     fn offered(&self, machine: Machine) -> Option<&Offered> {
         self.offered.get(&machine)
     }
 
-    /// Asks the daemon of the page shown, once, for the models of the page's agent if it takes the user's choice, so
-    /// that the session row can name the options of the model it runs on as they are listed. Only the agent shown is
-    /// asked, as the chooser asks only when it opens, since a provider may start its program to list them.
+    /// Only the agent shown is asked, since a provider may start its program to list its models.
     fn ask_shown_models(&mut self) {
         let Some(agent) = self.shown_agent() else { return };
         let Some(offered) = self.offered.get_mut(&self.on) else { return };
@@ -4373,9 +3794,6 @@ impl Screen {
         }
     }
 
-    /// The agent the new thread `new`, on `machine`, starts on, once its daemon has said which agents there are, in
-    /// T3 Code's order: the one the user named for it; the agent of its project's own default model; the agent of the
-    /// page it was asked for from; the agent last used; and the daemon's first.
     fn new_agent(&self, machine: Machine, new: &New) -> Option<String> {
         let offered = self.offered(machine);
         let names = offered.map_or(&[][..], |offered| &offered.agent_names[..]);
@@ -4389,11 +3807,6 @@ impl Screen {
             .or_else(|| names.first().cloned())
     }
 
-    /// What a new thread on `machine` on `agent` in `folder` starts on with nothing chosen for it, if the agent takes
-    /// the user's choice, in T3 Code's order: the model and options of its project's own default, if it is on the
-    /// agent; what the thread it was asked from runs on, as `carried`; and what the daemon remembers of the user's
-    /// choices on the agent. It starts in its project's own mode, or else the mode for new threads, and keeps Plan as
-    /// it is carried.
     fn starts_on(&self, machine: Machine, agent: &str, folder: &str, carried: Option<&Selection>) -> Option<Selection> {
         let offered = self.offered(machine)?;
         if !offered.choosing.iter().any(|choosing| choosing == agent) {
@@ -4412,13 +3825,10 @@ impl Screen {
         Some(Selection { mode: mode.unwrap_or(offered.default_mode), plan, ..started })
     }
 
-    /// What the project of `folder` on `machine` says its new threads start on, if the list has it.
     fn project_defaults(&self, machine: Machine, folder: &str) -> Defaults {
         self.list.project_in(machine, folder).map(|project| project.defaults.clone()).unwrap_or_default()
     }
 
-    /// Takes `accounts` as what the daemon of `machine` now has, handing them to the accounts view if it shows that
-    /// machine's.
     fn accounts_listed(&mut self, app: &App, machine: Machine, accounts: &[Account]) {
         self.offered.entry(machine).or_default().accounts = accounts.to_vec();
         if machine == self.accounts_on {
@@ -4432,8 +3842,6 @@ impl Screen {
         }
     }
 
-    /// Acts on `key` while the accounts show, and says whether it did, as it does every key: a change chosen goes to
-    /// the daemon, if it can be told, and escape goes back to Settings.
     fn accounts_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         match self.accounts.key(app, key, back) {
             Some(accounts::Chosen::Change(change)) => {
@@ -4451,28 +3859,20 @@ impl Screen {
         true
     }
 
-    /// Acts on `key` while the agents of the thread shown show, and says whether it did, as it does every key: enter
-    /// opens the thread chosen, x stops it, if it runs and the daemon can be told, and escape goes back.
-    /// Whether ctrl+e may show T3 Code's question to rewind the thread shown: the daemon can be asked, no turn runs, as
-    /// T3 Code offers it only then, and the thread has a message of the user's that opened a turn.
     fn rewinds(&self) -> bool {
         let Shown::Thread(conversation) = &self.shown else { return false };
         let conversation = conversation.borrow();
         let thread = conversation.thread();
         let idle = thread.running_turn.is_none() && thread.waiting.is_empty();
-        // As T3 Code rewinds no subagent's child, whose conversation is its provider's.
+        // A subagent's child is not rewound: its conversation is its provider's.
         let own = self.subagent_parent().is_none();
         self.reachable() && idle && own && !Rewind::messages(thread).is_empty() && !self.rewinding_shown()
     }
 
-    /// Whether a rewind asked here of the thread shown has yet to be answered, while which T3 Code's composer takes no
-    /// message and starts no other rewind.
     fn rewinding_shown(&self) -> bool {
         self.shown_id().is_some_and(|shown| self.rewinding.keys().any(|(thread, _)| *thread == shown))
     }
 
-    /// Acts on `key` while the question to rewind the thread shown shows, and says whether it did, as it does every
-    /// key: a rewind chosen is asked of the daemon, and the thread shows again.
     fn rewind_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         match self.rewind.key(app, key, back) {
             Some(rewind::Chosen::Rewind { thread, message, files, prompt }) => {
@@ -4491,8 +3891,6 @@ impl Screen {
         true
     }
 
-    /// Says why the subagent of the task `task` of the thread `id` was not stopped, `reason`, as the daemon says: in
-    /// the agents' view, if it shows that thread's, and else on the thread's page.
     fn not_stopped(&mut self, app: &App, id: ThreadAt, task: u32, reason: &str) {
         if self.over == Some(Over::Agents) && self.shown_id() == Some(id) {
             self.agents.not_stopped(task, reason);
@@ -4502,9 +3900,6 @@ impl Screen {
         }
     }
 
-    /// Takes it that the thread `id` was rewound to before `message`, as the daemon says, or not, for `refused`: the
-    /// prompt of a rewind asked here goes back to the thread's box below what it holds, as T3 Code puts it back, or
-    /// the page says why not.
     fn rewound(&mut self, app: &App, id: ThreadAt, message: ItemId, refused: Option<&str>) {
         let Some((prompt, late)) = self.rewinding.remove(&(id, message)) else { return };
         app.cancel_timer(late);
@@ -4525,8 +3920,6 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Gives up waiting on the rewind of the thread `id` to before `message`, if it is still waited on, as T3 Code
-    /// gives up on one: the thread takes messages again, and the page says why.
     fn rewind_late(&mut self, app: &App, id: ThreadAt, message: ItemId) {
         if self.rewinding.remove(&(id, message)).is_some() {
             self.tell(id, REWIND_LATE);
@@ -4534,8 +3927,6 @@ impl Screen {
         }
     }
 
-    /// Gives the scheduled tasks view the tasks of the page's machine, as Linear's view acts there, asking its daemon to
-    /// tell them the first time: it tells of each change from then on.
     fn schedules_here(&mut self) {
         let on = self.on;
         if !self.schedules_of.contains_key(&on) && self.reachable() && (self.send)(on, ClientMessage::Schedules) {
@@ -4550,8 +3941,6 @@ impl Screen {
         }
     }
 
-    /// Acts on `key` while the scheduled tasks show, and says whether the view took it: a key it does not take goes on
-    /// to the field of a new task being typed in. Each act the view asks for is sent to the daemon.
     fn schedules_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if self.schedules.passes(key) {
             return false;
@@ -4602,8 +3991,6 @@ impl Screen {
         true
     }
 
-    /// Acts on `key` while the Git actions of the thread's folder show, and says whether the view took it: a key it
-    /// does not take goes on to the commit message being typed. Each action the view asks for is sent to the daemon.
     fn actions_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         let (took, asked) = self.actions.key(app, key, self.reachable(), back);
         match asked {
@@ -4624,17 +4011,13 @@ impl Screen {
         took
     }
 
-    /// A new thread in `folder`, asked for from the page shown, which is on `agent`: as T3 Code carries the model, its
-    /// options, and Plan of the thread shown into a new thread on the same agent.
     fn new_from_here(&self, machine: Machine, agent: Option<String>, folder: String) -> New {
-        // Another machine's daemon may not run the agent, and a new thread there then falls back as any does.
         let offered = |agent: &String| self.offered(machine).is_some_and(|offered| offered.agent_names.contains(agent));
         let agent = agent.filter(|agent| machine == self.on || offered(agent));
         let carried = self.selection().filter(|_| agent.is_some() && agent == self.shown_agent());
         New::carried(agent, carried, folder)
     }
 
-    /// Acts on `key` while the issues show, as the view takes every key but the app's own.
     fn issues_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         let (thread, linked, project) = self.issues_here();
         let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
@@ -4643,7 +4026,6 @@ impl Screen {
         true
     }
 
-    /// Does what the issues asked, and draws them if they still show.
     fn issues_asked(&mut self, app: &App, asked: Option<issues::Asked>) {
         match asked {
             Some(issues::Asked::Back) if self.issues.shows_key() => return self.back_to_settings(app),
@@ -4670,14 +4052,11 @@ impl Screen {
         }
     }
 
-    /// Takes what the daemon answered to the issues' request numbered `request`.
     fn linear_said(&mut self, app: &App, request: u64, answer: &lithium_protocol::LinearAnswer) {
         let asked = self.issues.answered(request, answer);
         self.issues_asked(app, asked);
     }
 
-    /// The thread shown, if the daemon has it, with the issues linked to it, and the project of the page, by its id
-    /// and title, for the issues.
     fn issues_here(&self) -> (Option<ThreadId>, Vec<lithium_protocol::IssueLink>, Option<(ProjectId, String)>) {
         let (folder, _, project) = self.here();
         let project = project.map(|project| project.id);
@@ -4691,8 +4070,6 @@ impl Screen {
         (self.shown_id().map(|shown| shown.id), linked, project)
     }
 
-    /// Hands the Git actions what the daemon said, by `taking`, which says whether an action ended, after which the
-    /// folder is read again, and draws them if they show.
     fn git_said(&mut self, app: &App, taking: impl FnOnce(&mut Actions) -> bool) {
         if taking(&mut self.actions)
             && self.reachable()
@@ -4708,10 +4085,6 @@ impl Screen {
         }
     }
 
-    /// The title of the thread shown, and its agents, for the agents' view and the details, as T3 Code's lineage lists
-    /// them: the thread it was delegated from, while the daemon has it, and then its children, each the child of the
-    /// tasks it delegated or of its agent's subagents, one row however many tasks it ran, standing as the latest of
-    /// them, newest first.
     fn agents_of(&self) -> Option<(String, Lineage)> {
         let Shown::Thread(conversation) = &self.shown else { return None };
         let conversation = conversation.borrow();
@@ -4723,7 +4096,6 @@ impl Screen {
             let (state, stops, subagent) = ("parent", false, false);
             Some(Agent { thread, task, state, stops, subagent, title, runs_on, ran })
         });
-        // A child stands as its latest task, in the place of its first.
         let mut children: Vec<&Task> = Vec::new();
         for task in &thread.tasks {
             match children.iter_mut().find(|child| child.child == task.child && child.machine == task.machine) {
@@ -4753,21 +4125,16 @@ impl Screen {
         Some((thread.title().into_owned(), Lineage::new(parent.into_iter().collect(), children.collect())))
     }
 
-    /// Where the children of the tasks of a thread of the machine of the page shown are.
     fn children(&self) -> Children {
         Children::new(self.on, self.machines.clone())
     }
 
-    /// The thread the thread shown is the child of a subagent of, which its provider runs and which takes no message,
-    /// if it is one.
     fn subagent_parent(&self) -> Option<ThreadAt> {
         let Shown::Thread(conversation) = &self.shown else { return None };
         let from = conversation.borrow().thread().delegated_from.clone()?;
         from.native.then(|| At::new(self.on, from.thread))
     }
 
-    /// Whether the thread shown was delegated from another, or has delegated a task, so that its agents' view has
-    /// something to show.
     fn has_agents(&self) -> bool {
         let Shown::Thread(conversation) = &self.shown else { return false };
         let conversation = conversation.borrow();
@@ -4775,8 +4142,6 @@ impl Screen {
         thread.delegated_from.is_some() || !thread.tasks.is_empty()
     }
 
-    /// The title `thread` shows by in its bar: its own, and for a child thread, after it, the thread it was delegated
-    /// from, while the daemon has it.
     fn titled(&self, thread: &Thread) -> String {
         let parent = thread.delegated_from.as_ref().and_then(|from| self.list.summary(At::new(self.on, from.thread)));
         match parent {
@@ -4785,14 +4150,11 @@ impl Screen {
         }
     }
 
-    /// Follows each thread under the one shown, the child of each task it delegated that has yet to end, and theirs,
-    /// asking the daemon to open each the connection does not follow yet; and has the thread's page ask what each
-    /// asks, in the order of the tasks, the nearest first.
     fn follow_delegated(&mut self, app: &App) {
         let Shown::Thread(conversation) = &self.shown else { return };
         let conversation = conversation.clone();
         let unended = |thread: &Thread| -> Vec<ThreadId> {
-            // A child on another machine asks there, where its machine's threads show.
+            // A child on another machine asks on that machine's page.
             let here = |task: &&Task| task.ended.is_none() && task.machine.is_none();
             thread.tasks.iter().filter(here).map(|task| task.child).collect()
         };
@@ -4825,8 +4187,6 @@ impl Screen {
         }
     }
 
-    /// Opens the terminal of the thread shown beside it, asking the daemon for it at the room it has there, if the
-    /// thread is one the daemon has and the daemon can be asked.
     fn show_terminal(&mut self, app: &App) {
         if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
             self.open_companion(app, Companion::Terminal);
@@ -4836,15 +4196,11 @@ impl Screen {
         }
     }
 
-    /// Opens `companion` in the new pane, if one offers what to show, and else beside the pane that has the keys, and
-    /// gives it the keys.
     fn open_companion(&mut self, app: &App, companion: Companion) {
         self.panes.open(companion);
         self.reveal(app);
     }
 
-    /// Closes the pane of `companion`, if it is open, and gives its room, and the keys if it had them, to the pane
-    /// beside it.
     fn close_companion(&mut self, app: &App, companion: Companion) {
         if self.panes.close(companion) {
             self.release_companion(companion);
@@ -4852,8 +4208,7 @@ impl Screen {
         self.reveal(app);
     }
 
-    /// Lets go of `companion`, which is no longer open. A terminal goes on in the daemon, which is told the interface
-    /// no longer follows it.
+    /// A terminal goes on in the daemon, which is told the interface no longer follows it.
     fn release_companion(&mut self, companion: Companion) {
         if companion == Companion::Terminal
             && let Some(leave) = self.terminal.leave().filter(|_| self.up(self.on))
@@ -4862,8 +4217,6 @@ impl Screen {
         }
     }
 
-    /// Splits the pane that has the keys along `axis`, as [`Panes::split`] does, a new pane after it that offers what
-    /// to show, if there is something to offer and room for it; else says, over the pane, why not.
     fn split(&mut self, app: &App, axis: Axis) {
         let (width, height) = app.size();
         let (columns, rows) = frame::least(&self.panes.split_of(axis, Companion::Launcher));
@@ -4895,14 +4248,12 @@ impl Screen {
         self.refused.position(Edge::Left, x).position(Edge::Top, y).width(width).bg(theme.surface).visible(true);
     }
 
-    /// What a new pane offers to show: what is not open and can show now, in the order it offers them.
     fn offers(&self, app: &App) -> Vec<Companion> {
         let offered = [(Companion::Changes, Command::Changes), (Companion::Terminal, Command::Terminal)].into_iter();
         let offers = offered.filter(|(companion, command)| !self.panes.shows(*companion) && self.works(app, *command));
         offers.map(|(companion, _)| companion).collect()
     }
 
-    /// Shows what was chosen in the new pane in its place, as the key that opens it does.
     fn launch(&mut self, app: &App, launched: Option<Launched>) {
         match launched {
             Some(Launched::Back) => self.close_companion(app, Companion::Launcher),
@@ -4912,7 +4263,6 @@ impl Screen {
         }
     }
 
-    /// The companion that has the keys, if one does and nothing over the panes has them.
     fn keys_in(&self) -> Option<Companion> {
         match self.panes.keys() {
             Pane::Companion(companion) if self.over.is_none() => Some(companion),
@@ -4920,14 +4270,12 @@ impl Screen {
         }
     }
 
-    /// Gives `pane` the keys, if it is open, and the keyboard with them where nothing over the panes has it.
     fn keys_to(&mut self, app: &App, pane: Pane) {
         if self.panes.give(pane) && self.over.is_none() {
             self.reveal(app);
         }
     }
 
-    /// The pane the mouse event `event` is in, if it is in one that shows with no dialog over it.
     fn pane_at(&self, event: &MouseEvent) -> Option<Pane> {
         let listed_over = self.beneath() == Some(Over::List) && self.columns.threads == 0;
         if self.over.is_some_and(Over::pops_up) || listed_over {
@@ -4940,22 +4288,16 @@ impl Screen {
         })
     }
 
-    /// Whether a companion covers the thread's pane, which then shows no more than its bar and its session row over
-    /// it: the companion has the keys, and shows alone.
     fn thread_covered(&self) -> bool {
         self.laid.alone && matches!(self.panes.keys(), Pane::Companion(_))
     }
 
-    /// The terminal has taken the keyboard, as a click on it gives it: the terminal's pane takes the keys with it.
     fn terminal_focused(&mut self, app: &App) {
         if self.panes.shows(Companion::Terminal) && self.terminal.has_focus() {
             self.keys_to(app, Pane::Companion(Companion::Terminal));
         }
     }
 
-    /// Puts `shown`, of `machine`, on the page in place of what was there, which it gives back. A view over the page
-    /// that is about the thread goes, since the thread it is about is no longer the one shown, as do the companions,
-    /// and the page shows in their place.
     fn replace_shown(&mut self, app: &App, machine: Machine, shown: Shown) -> Shown {
         // Hidden first, so that what it tells the daemon as it goes reaches the daemon of its own thread.
         let about = self.over.filter(|over| over.is_about_the_thread());
@@ -4967,37 +4309,32 @@ impl Screen {
         for companion in &companions {
             self.release_companion(*companion);
         }
-        // What a dialog that went showed over goes with it.
         if let Some(under) = self.under.filter(|under| self.over.is_none() || under.is_about_the_thread()) {
             self.under = None;
             self.hide(under);
         }
         let was = std::mem::replace(&mut self.shown, shown);
         self.fit_lane();
-        // A command a daemon offers in a folder is its own, though another's has a folder of the same path.
+        // The menu's commands are one daemon's, though another machine may have a folder of the same path.
         if machine != self.on {
             self.menu.forget();
         }
         self.on = machine;
         self.ask_shown_models();
-        // Find is the thread's it was opened on.
         self.find.close();
         self.visited = None;
         self.moved_to_page();
         if about.is_some() || (!companions.is_empty() && self.over.is_none()) {
             self.reveal(app);
         } else {
-            // Under the list, or a dialog that stays, the companions that went leave their room to the thread's pane.
             if !companions.is_empty() {
                 self.frame(app);
             }
-            // The threads mark the thread now shown as the one open.
             self.draw_threads(app);
         }
         was
     }
 
-    /// Hides `over`, which no longer shows.
     fn hide(&mut self, over: Over) {
         match over {
             Over::List => self.list.hide(),
@@ -5011,8 +4348,6 @@ impl Screen {
             Over::Search | Over::Keys => {
                 self.search.hide();
                 self.keys_from = None;
-                // A dialog the search showed in place of goes with it, where escape did not give it back; what shows
-                // under it stays for what comes next.
                 if let Some((from, _)) = self.searched_from.take()
                     && Some(from) != self.under
                 {
@@ -5026,15 +4361,12 @@ impl Screen {
         }
     }
 
-    /// Draws the views in the place of the panes and over them, as they stand: what a dialog shows over, then what has
-    /// the keyboard.
     fn draw_over(&mut self, app: &App) {
         for view in [self.under, self.over].into_iter().flatten() {
             self.draw_view(app, view);
         }
     }
 
-    /// Draws each companion open, as it stands.
     fn draw_companions(&mut self, app: &App) {
         for companion in self.panes.companions() {
             let lit = self.keys_in() == Some(companion);
@@ -5066,7 +4398,6 @@ impl Screen {
         }
     }
 
-    /// Draws `view`, in the place of the panes or over them, as it stands.
     fn draw_view(&mut self, app: &App, view: Over) {
         let down = self.disconnected.get(&self.on).map(down_word);
         match view {
@@ -5122,14 +4453,13 @@ impl Screen {
         }
     }
 
-    /// Draws the terminal page for the thread shown, whose bar says where the thread stands, as the page's does.
     fn draw_terminal(&self, app: &App) {
         if let Shown::Thread(conversation) = &self.shown {
             let conversation = conversation.borrow();
             let thread = conversation.thread();
             let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
             let (bindings, works) = (self.keys.borrow(), |command| self.works(app, command));
-            // Named as the keys act in the terminal, whether it has the keys or not.
+            // Named as they act in the terminal, whether it has the keys or not.
             let works = |command| match command {
                 Command::TerminalClose => true,
                 command => works(command),
@@ -5144,8 +4474,6 @@ impl Screen {
         }
     }
 
-    /// Shows the panes, in the place of the view that shows there if one does, and gives the keyboard to the pane that
-    /// has the keys: the thread's, with the conversation on it on screen, or the companion.
     fn reveal(&mut self, app: &App) {
         self.wanted = None;
         if let Some(over) = self.over.take() {
@@ -5165,7 +4493,7 @@ impl Screen {
             None => self.message.focus(),
             Some(Companion::Changes | Companion::Launcher) => app.blur(),
             Some(Companion::Terminal) => {
-                // While it opens it has no widget to have the keyboard, and the screen keeps its keys.
+                // While it opens the terminal has no widget to take the keyboard, so the screen keeps its keys.
                 app.blur();
                 self.terminal.focus();
             }
@@ -5177,10 +4505,8 @@ impl Screen {
         self.find_home(app);
     }
 
-    /// Tells the daemon the user has seen how the last turn of the thread shown ended, as T3 Code records a visit, if
-    /// the thread is on screen, not covered by the list, in a terminal with the user's focus, and the daemon can be
-    /// told; and if the turn ended unseen since the thread last came on screen so, so that a thread marked unread as
-    /// it shows stays so until it is shown again or another turn ends.
+    /// Sent once per turn ended, so that a thread marked unread as it shows stays so until it is shown again or another
+    /// turn ends.
     fn visit(&mut self) {
         let Shown::Thread(conversation) = &self.shown else { return };
         let covered = self.beneath() == Some(Over::List) && self.columns.threads == 0;
@@ -5203,13 +4529,11 @@ impl Screen {
         self.visited = ended;
     }
 
-    /// Where the page shown is, for the list: in `folder`, on `agent`, and in `project`, as [`Screen::here`] has them.
     fn list_here<'a>(&self, folder: &'a str, agent: Option<&'a str>, project: Option<ProjectAt>) -> Here<'a> {
         let alone = self.starts_alone().is_some();
         Here { machine: self.on, thread: self.shown_id(), folder, agent, project, alone }
     }
 
-    /// Where the page shown is: its folder, its agent, and its project, if it is a thread its daemon has.
     fn here(&self) -> (String, Option<String>, Option<ProjectAt>) {
         match &self.shown {
             Shown::Thread(conversation) => {
@@ -5223,8 +4547,6 @@ impl Screen {
         }
     }
 
-    /// Acts on `key` while the list is shown, and says whether it did, as it does every key but those it passes on
-    /// to what it asks the user to type.
     fn list_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if self.list.passes(key) {
             return false;
@@ -5236,7 +4558,6 @@ impl Screen {
         true
     }
 
-    /// Does what the user chose in the list, if anything, and draws it as it then stands.
     fn list_chose(&mut self, app: &App, chosen: Option<Chosen>) {
         match chosen {
             Some(Chosen::Open(id)) => self.open(app, id),
@@ -5310,8 +4631,6 @@ impl Screen {
         self.list_changed(app);
     }
 
-    /// Acts on `key` while what changed in the thread's folder has the keys, and says whether it did, as it does every
-    /// key.
     fn changes_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         match self.changes.key(app, key, back) {
             Some(Asked::Back) => self.close_companion(app, Companion::Changes),
@@ -5326,8 +4645,6 @@ impl Screen {
         true
     }
 
-    /// Asks the daemon what has changed in the folder of `thread`, which the changes then show being read, or why
-    /// they cannot be.
     fn read_changes(&mut self, app: &App, thread: ThreadAt) {
         let turns = match self.conversation_of(thread) {
             Some(conversation) => {
@@ -5343,8 +4660,6 @@ impl Screen {
         }
     }
 
-    /// Takes what the daemon `said` of what changed in a thread's folder for the request numbered `request`, which
-    /// shows if it answers the latest.
     fn answered(&mut self, app: &App, request: u64, said: Result<&lithium_protocol::Diff, &String>) {
         let open = self.panes.shows(Companion::Changes);
         if self.changes.answered(app, request, said.map_err(String::as_str)) && open {
@@ -5352,8 +4667,6 @@ impl Screen {
         }
     }
 
-    /// Takes the whole of the content kept by `sha256`, or why it cannot be read, as the daemon answered, which the
-    /// conversation shown asked for if it shows it.
     fn took_content(&mut self, app: &App, sha256: ContentHash, content: Result<&String, &String>) {
         if let Shown::Thread(conversation) = &self.shown {
             let content = content.map(String::as_str).map_err(String::as_str);
@@ -5361,9 +4674,8 @@ impl Screen {
         }
     }
 
-    /// Shows the thread `id`, at once if the screen follows it already, asking the daemon to look where its folder
-    /// stands now, as opening it does, else once the daemon has opened it. A thread the connection does not follow
-    /// yet is not asked about, as the daemon may no longer have it; opening it again looks for itself.
+    /// A thread the connection does not follow yet is not asked to look, as the daemon may no longer have it; opening
+    /// it looks for itself.
     fn open(&mut self, app: &App, id: ThreadAt) {
         let on = id.machine;
         if self.shown_id() == Some(id) || self.followed.contains_key(&id) {
@@ -5385,17 +4697,11 @@ impl Screen {
         }
     }
 
-    /// Follows `thread`, which the daemon opened as the screen asked, and shows it if the user waits for it in the
-    /// list. A thread started is the new thread shown, which becomes it, with whatever has been typed since, and is
-    /// sent its first message. A thread opened again that is the one the screen held, as [`same`] tells, takes its
-    /// place; one that is not is another thread, so the one held is let go and the daemon's is followed as one never
-    /// opened. What the daemon has yet to show it took is sent again, in order and by the same names.
     fn opened(&mut self, app: &App, machine: Machine, thread: Thread) {
         let id = At::new(machine, thread.id);
         self.following.insert(id);
         match self.opening(machine).pop_front() {
             Some(Opening::Start) => {
-                // The choice was the new thread's, which is now started.
                 self.choice.reset();
                 let agent = thread.agent.clone();
                 let children = Children::new(machine, self.machines.clone());
@@ -5408,8 +4714,6 @@ impl Screen {
                         _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
                     };
                 self.reveal(app);
-                // What the new thread was to start on, or, where its start named no agent, what a new thread on the
-                // agent it started on starts on, is the thread's now, and its first message carries it.
                 if let Some(selection) =
                     selection.map(|selection| *selection).or_else(|| self.starts_on(machine, &agent, &folder, None))
                 {
@@ -5445,8 +4749,7 @@ impl Screen {
                         (self.send)(machine, follow);
                     }
                 }
-                // Caught up, so what the thread does not hold it has yet to take: the daemon takes it once, however
-                // many times it comes.
+                // The daemon takes each message once, however many times it comes.
                 for untaken in self.submitted.get_mut(&id).into_iter().flatten().filter(|sent| !sent.handed) {
                     untaken.handed = (self.send)(machine, untaken.message(id.id));
                 }
@@ -5457,9 +4760,8 @@ impl Screen {
         }
     }
 
-    /// Puts `thread`, as the daemon sends it whole, in place of the screen's copy of it, shown or followed, which is
-    /// the one way a copy is replaced: what it holds settles what was handed to the daemon for it, and a rewind asked
-    /// here that it shows done, whose event came in what the screen fell behind on or while the link was down.
+    /// The one way a held copy is replaced, so it settles what was handed to the daemon and any rewind asked here that
+    /// it shows done, whose event may have been missed while behind or while the link was down.
     fn install(&mut self, app: &App, machine: Machine, thread: Thread) {
         let id = At::new(machine, thread.id);
         if self.held(id).is_none() {
@@ -5485,7 +4787,6 @@ impl Screen {
         }
     }
 
-    /// What the screen holds of the thread `id`, shown or followed.
     fn held(&self, id: ThreadAt) -> Option<Thread> {
         match self.conversation_of(id) {
             Some(conversation) => Some(conversation.borrow().thread().clone()),
@@ -5493,10 +4794,6 @@ impl Screen {
         }
     }
 
-    /// Takes `project`, as the daemon answers the addition or the renaming asked first. A project added while the
-    /// user waits in the list shows, as T3 Code shows it: its newest thread, if it has one, and else a new thread in
-    /// it, on the agent of the page shown. The project of the threads without a project shows a new thread in it, as
-    /// T3 Code's does, wherever it was asked for from.
     fn project_answered(&mut self, app: &App, machine: Machine, project: Project) {
         let asked = self.opening(machine).pop_front();
         let (id, folder) = (At::new(machine, project.id), project.folder.clone());
@@ -5510,7 +4807,7 @@ impl Screen {
                     self.list.choose_project(id);
                 }
             },
-            // The new thread being started, which holds its first message, keeps the page.
+            // A new thread being started holds its first message, so it keeps the page.
             Some(Opening::NoProject) if !self.starting() => {
                 let new = self.new_from_here(machine, agent, folder);
                 self.show_page(app, machine, Shown::New(new));
@@ -5522,9 +4819,6 @@ impl Screen {
         self.list_changed(app);
     }
 
-    /// Takes it that the project `id` is gone, before the list forgets it. A new thread shown in it gives way to where
-    /// T3 Code goes once the project of the draft shown is removed, its home, as [`Screen::show_home`] shows it. The
-    /// list stays, if it shows.
     fn project_gone(&mut self, app: &App, id: ProjectAt) {
         let Shown::New(New { named, carried, folder, .. }) = &self.shown else { return };
         if id.machine != self.on || self.list.project_in(id.machine, folder).is_none_or(|project| project.id != id.id) {
@@ -5538,9 +4832,6 @@ impl Screen {
         }
     }
 
-    /// Shows a new thread where T3 Code's home starts its draft, on the agent `named` or `carried` name, as a new
-    /// thread carries them: in the project first in the list but `besides`, or else in none yet, which
-    /// [`Screen::find_home`] finds once the list holds only what is left.
     fn show_home(
         &mut self,
         app: &App,
@@ -5554,15 +4845,8 @@ impl Screen {
         self.homing = home.is_none();
     }
 
-    /// Moves the new thread shown, while it is one with no project the screen showed and nothing is typed in its box,
-    /// to where T3 Code's home starts its draft: the project first in the list, as soon as any machine lists one, and
-    /// else, once every machine reached has listed none, a thread without a project, on the machine that would start
-    /// one. As T3 Code's home waits for every machine before it says there is no project, the page asks nothing until
-    /// then. A page without a project moves on to a project listed later, and one in a project stays. Nothing moves
-    /// while a view shows in the page's place or over it.
     fn find_home(&mut self, app: &App) {
         let Shown::New(New { named, carried, folder, stage: Stage::Typing, .. }) = &self.shown else { return };
-        // As T3 Code starts its draft only while its home still shows, a view over the page holds it until it goes.
         if !self.homing || self.over.is_some() || !self.message.text().is_empty() || !self.attached.is_empty() {
             return;
         }
@@ -5585,13 +4869,10 @@ impl Screen {
         self.homing = alone;
     }
 
-    /// Whether a machine the screen reaches has yet to list its projects on the connection it is on.
     fn unlisted(&self) -> bool {
         self.machines.all().any(|machine| self.up(machine) && !self.list.has_listed(machine))
     }
 
-    /// Says why the daemon would not open or start what the screen `asked` for, where the user waits for it: on the
-    /// new thread shown, with its first message back in the box above whatever has been typed since, or in the list.
     /// A thread followed before the link dropped that the daemon will not open again is one it no longer has.
     fn refused(&mut self, app: &App, machine: Machine, asked: Opening, reason: &str) {
         match asked {
@@ -5650,8 +4931,6 @@ impl Screen {
         self.list_changed(app);
     }
 
-    /// Takes it that the daemon could not keep the message named `send_id` for the thread `id`, for `reason`: its text
-    /// is back in the thread's box, as text to send again as a new message, and the page says why.
     fn not_kept(&mut self, app: &App, id: ThreadAt, send_id: SendId, reason: &str) {
         let Some(submitted) = self.submitted.get_mut(&id) else { return };
         let Some(at) = submitted.iter().position(|submitted| submitted.send_id == send_id) else { return };
@@ -5664,8 +4943,6 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Says that the daemon did not change a waiting message of the thread `id` as asked, as it had left the queue,
-    /// for `reason`, and puts the edit refused, `text`, back in the thread's box, so that what was typed is not lost.
     fn not_changed(&mut self, app: &App, id: ThreadAt, text: Option<&str>, reason: &str) {
         let reason = shown_reason(app, reason);
         match text {
@@ -5678,8 +4955,6 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Lets go of the thread `id`, which has been deleted, as of any thread the daemon no longer has, once the
-    /// connection no longer follows it.
     fn gone(&mut self, app: &App, id: ThreadAt) {
         if let Some(started_by) = self.held(id).and_then(|thread| thread.started_by) {
             self.kept_drafts.forget(started_by);
@@ -5689,8 +4964,6 @@ impl Screen {
         self.list_changed(app);
     }
 
-    /// Takes the new thread shown back to being typed, as the daemon has not started it, with its first message back in
-    /// the box and `note` saying why.
     fn start_refused(&mut self, app: &App, note: String) {
         let Shown::New(New { stage, .. }) = &mut self.shown else {
             unreachable!("a thread starts only from the new thread shown, which shows until it has")
@@ -5704,8 +4977,6 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Puts what the daemon has yet to show it took for the thread `id` back in its box, as text to send again as new
-    /// messages, once nothing is to send it again, and has the page say so.
     fn give_back(&mut self, app: &App, id: ThreadAt) {
         let (texts, files) = unsent(self.submitted.remove(&id));
         if !texts.is_empty() {
@@ -5715,8 +4986,8 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Settles what was handed to the daemon for the thread `id` that the thread now shows it `holds`. The daemon has
-    /// what was chosen with a message it took, which from then is what the thread runs on.
+    /// A choice carried by a message the daemon took is from then what the thread runs on, so it is no longer held
+    /// here.
     fn settle(&mut self, id: ThreadAt, holds: impl Fn(SendId) -> bool) {
         let Some(submitted) = self.submitted.get_mut(&id) else { return };
         let chosen = self.chosen.get(&id);
@@ -5731,32 +5002,24 @@ impl Screen {
         }
     }
 
-    /// Sends `text`, typed in the box of the thread `id`, with `files` attached, as a new message, into the turn
-    /// `steer` names if it is given, or says why the system gave nothing to name it by.
     fn submit(&mut self, id: ThreadAt, text: &str, files: Vec<Upload>, steer: Option<ItemId>) -> io::Result<()> {
         let send_id = SendId::new()?;
         let selection = self.chosen.get(&id).cloned();
         let submitted = Submitted { send_id, text: text.to_owned(), files, selection, steer, handed: false };
         let handed = (self.send)(id.machine, submitted.message(id.id));
         self.submitted.entry(id).or_default().push(Submitted { handed, ..submitted });
-        // The user's message releases what is held, as in T3 Code; the daemon leaves that to the client that knows a
-        // person sent it.
+        // The daemon leaves releasing held messages to the client, which knows a person sent this one.
         if self.holds_queue() {
             (self.send)(id.machine, ClientMessage::Resume { thread: id.id });
         }
         Ok(())
     }
 
-    /// Whether the thread shown holds messages, which the user may resume.
     fn holds_queue(&self) -> bool {
         matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().holds_queue())
     }
 
-    /// Sends `text`, typed in the box: as the first message of the new thread shown, or as a message of the thread
-    /// shown, which joins the turn that runs if `steer`, as T3 Code sends one by default, and else waits for a turn
-    /// of its own; or, while the box edits a waiting message, saves the edit.
     fn send_typed(&mut self, app: &App, text: &str, how: Sending) {
-        // A message that cannot reach the daemon stays in the box rather than vanish.
         let empty = text.trim().is_empty() && (self.attached.is_empty() || self.editing().is_some());
         if !self.reachable() || self.starting() || self.rewinding_shown() || self.unplaced() {
             return;
@@ -5780,13 +5043,14 @@ impl Screen {
         };
         let alone = self.alone();
         let files = self.attached.clone();
-        // What a new thread starts on is settled as its first message is sent, and holds however often it is sent.
+        // What a new thread starts on is settled as its first message is sent, and holds however often it is sent
+        // again.
         let starts = match &self.shown {
             Shown::New(new) => (self.new_agent(self.on, new), self.selection()),
             Shown::Thread(_) => (None, None),
         };
-        // What is sent and not taken, the connection having ended, is sent again on the next, as is what the
-        // daemon has yet to show it took.
+        // What is sent and not taken, the connection having ended, is sent again on the next, as is what the daemon has
+        // yet to show it took.
         let sent = match &mut self.shown {
             Shown::New(New { folder, stage, .. }) => {
                 Starting::new(starts, worktree, text, files).map(|mut starting| {
@@ -5819,8 +5083,6 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Shows a new thread in the project of the thread shown, on its agent, as T3 Code's new thread in the active
-    /// project does.
     fn new_in_project(&mut self, app: &App) {
         let (folder, agent, project) = self.here();
         let project = project.and_then(|project| self.list.on(project.machine).project(project.id));
@@ -5829,7 +5091,6 @@ impl Screen {
         self.show_page(app, self.on, Shown::New(new));
     }
 
-    /// Releases the messages held in the thread shown, as T3 Code's Resume thread does.
     fn resume(&mut self, app: &App) {
         let Shown::Thread(conversation) = &self.shown else { return };
         let thread = conversation.borrow().thread().id;
@@ -5837,23 +5098,18 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// The thread shown and the waiting message its box edits, if it edits one.
     fn editing(&self) -> Option<(ThreadId, ItemId)> {
         let Shown::Thread(conversation) = &self.shown else { return None };
         let conversation = conversation.borrow();
         conversation.editing().map(|editing| (conversation.thread().id, editing.message))
     }
 
-    /// Acts on `key` while the box edits one of the user's waiting messages, as T3 Code's buttons for it act, and says
-    /// whether it did: enter saves the edit, escape cancels it, and ctrl+x removes the message.
     fn edit_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let Shown::Thread(conversation) = &self.shown else { return false };
-        // Choosing among the steps has every key until it ends.
         if !self.reachable() || conversation.borrow().chooses_steps() || self.editing().is_none() {
             return false;
         }
         if key.matches("enter") {
-            // As T3 Code saves an edit of a waiting message before the box's words can answer a request.
             let text = self.message.text();
             self.send_typed(app, &text, Sending::Queued);
         } else if key.matches("escape") {
@@ -5866,7 +5122,6 @@ impl Screen {
         true
     }
 
-    /// Sends the waiting message the box edits, as saved, or else the one that waited first, into the turn that runs.
     fn send_now(&mut self, app: &App) {
         let Shown::Thread(conversation) = &self.shown else { return };
         if self.editing().is_some() {
@@ -5881,7 +5136,6 @@ impl Screen {
         }
     }
 
-    /// Ends the edit of a waiting message, as `how` says, and puts back in the box what it held before.
     fn end_edit(&mut self, app: &App, how: Edited) {
         let Shown::Thread(conversation) = &self.shown else { return };
         let (thread, running) = {
@@ -5906,9 +5160,6 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Ends the edit in the box of the thread shown if the message edited no longer waits, as when its turn started:
-    /// what was typed for it stays in the box, to be sent as a new message, if it was changed and the box held nothing
-    /// before, as T3 Code keeps it, and else the box holds again what it held before.
     fn follow_edit(&mut self, app: &App) {
         let Shown::Thread(conversation) = &self.shown else { return };
         let Some(Editing { original, draft, .. }) = conversation.borrow_mut().edit_gone(app) else { return };
@@ -5917,10 +5168,6 @@ impl Screen {
         }
     }
 
-    /// What the box of the thread shown holds as it comes back with `edit`, an edit of a waiting message that went with
-    /// it, over `draft`, what the box held before the edit: the edit, taken up again, if the message still waits; or
-    /// else, if the edit changed it, what was typed for it above the draft, as an edit the daemon refused is, which the
-    /// page says; or else the draft.
     fn edit_again(&mut self, app: &App, Edit { message, original, typed }: Edit, draft: String) -> String {
         let Shown::Thread(conversation) = &self.shown else { return draft };
         if conversation.borrow().thread().users_waiting(message) {
@@ -5934,14 +5181,12 @@ impl Screen {
         above(vec![typed], &draft)
     }
 
-    /// Empties the box shown, of its text and the files attached.
     fn empty_box(&mut self) {
         self.message.set_text("");
         self.attached.clear();
         self.follow_menu(false);
     }
 
-    /// What the box of the thread `id`, or of the page shown if none, holds.
     fn box_text(&self, id: Option<ThreadAt>) -> String {
         match id {
             Some(id) if self.shown_id() != Some(id) => self.drafts.get(&id).map(|draft| draft.text.clone()),
@@ -5950,8 +5195,6 @@ impl Screen {
         .unwrap_or_default()
     }
 
-    /// Has the page of the thread `id` say `note`, once: the page shown, if it is, and else the thread's when it
-    /// shows.
     fn tell(&mut self, id: ThreadAt, note: &str) {
         match self.shown_id() == Some(id) {
             true => self.note(note.to_owned()),
@@ -5964,8 +5207,6 @@ impl Screen {
         }
     }
 
-    /// Puts `texts`, with `files` attached, in the box of the thread `id`, or of the page shown if none, above what
-    /// else it holds.
     fn put_in_box(&mut self, id: Option<ThreadAt>, texts: Vec<String>, mut files: Vec<Upload>) {
         let text = above(texts, &self.box_text(id));
         let attached = match id {
@@ -5987,7 +5228,6 @@ impl Screen {
         *attached = files;
     }
 
-    /// Puts the first of what the screen keeps in the box shown, which then says whose it was.
     fn take_kept(&mut self, app: &App) {
         if self.kept.is_empty() {
             return;
@@ -5998,7 +5238,6 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// `folder`, on `machine`, as the user knows it, and `agent`, if known, as a thread's place is named.
     fn place_of(&self, app: &App, machine: Machine, folder: &str, agent: Option<&str>) -> String {
         let folder = self.folder_on(app, machine, folder);
         match agent {
@@ -6007,7 +5246,6 @@ impl Screen {
         }
     }
 
-    /// `folder`, as the user knows it, and the machine it is on if that is another than this one.
     fn folder_on(&self, app: &App, machine: Machine, folder: &str) -> String {
         let folder = one_line(app, &folder_as_shown(folder, self.home.as_deref()));
         match self.machines.paired_name(machine) {
@@ -6016,17 +5254,13 @@ impl Screen {
         }
     }
 
-    /// Has the page shown say `note`, once.
     fn note(&mut self, note: String) {
         if !self.notes.contains(&note) {
             self.notes.push(note);
         }
     }
 
-    /// Lets go of what the screen held of the thread `id`, which the daemon no longer has, for `why`, in words for
-    /// the user, and of everything held for it. What was typed for it, sent or not, that the daemon never showed it
-    /// took is kept by the screen, saying whose it was, until the user puts it in a box. If it shows, its page becomes
-    /// a new thread where it worked.
+    /// For a thread the daemon no longer has. `why` is in words for the user.
     fn let_go(&mut self, app: &App, id: ThreadAt, why: String) {
         self.chosen.remove(&id);
         let (mut texts, mut files) = unsent(self.submitted.remove(&id));
@@ -6036,7 +5270,7 @@ impl Screen {
                 texts.push(self.message.text());
                 files.append(&mut self.attached);
                 self.body.clear();
-                // A thread without a project worked in a folder of its own, and a new one in its place takes another.
+                // A thread without a project worked in a folder of its own, so the new one in its place takes another.
                 let scratch = self.offered(id.machine).and_then(|offered| offered.scratch.clone());
                 let folder = scratch.filter(|_| self.alone()).unwrap_or_else(|| thread.folder.clone());
                 self.replace_shown(app, id.machine, Shown::New(New::named(Some(thread.agent.clone()), folder)));
@@ -6070,11 +5304,8 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Takes it that the link to the daemon is down, as `disconnected` says. The connection that ended will answer
-    /// nothing it was asked: an open the user waits for is refused, and a thread opened again is opened again on the
-    /// next connection, which follows nothing until it is asked. What the daemon has yet to show it took, a start
-    /// among it, is sent again on that connection, or, if none is to come, goes back in the box it came from. A rewind
-    /// asked is still waited on, until its thread, opened again, shows it done, or [`REWIND_WITHIN`] passes.
+    /// The connection that ended answers nothing it was asked: an open waiting on it is refused, and what the daemon
+    /// had yet to show it took is sent again on the next connection or, if none is to come, given back.
     fn disconnect(&mut self, app: &App, machine: Machine, disconnected: Disconnected) {
         if !self.machines.has(machine) {
             return;
@@ -6122,15 +5353,12 @@ impl Screen {
         if machine == Machine::HERE {
             self.machines_page.daemon_lost();
         }
-        // A machine that will not list now holds up no home.
+        // A machine that is down no longer holds up `find_home`, which waits for every machine to list.
         self.find_home(app);
         self.redraw(app);
     }
 
-    /// Takes it that the link is back, on a new connection that follows nothing, and asks it for the list, and for
-    /// every thread the screen follows, the one shown first, each to take the place of what the screen holds of it;
-    /// and sends again the start of the new thread shown, if the daemon has yet to answer it. The terminal shown, if
-    /// one is, is followed again only once the daemon has said its thread is the one shown.
+    /// The terminal shown is followed again once its thread is opened again, not here.
     fn reconnect(&mut self, app: &App, machine: Machine) {
         if !self.machines.has(machine) {
             return;
@@ -6160,10 +5388,7 @@ impl Screen {
         self.redraw(app);
     }
 
-    /// Shows `which` of the palette and the keys view over the page or the view that shows, which escape goes back
-    /// to. A view stays as it is under it, as T3 Code's palette leaves what it covers in place: the page, the list,
-    /// the changes, and the terminal in sight, and a dialog, in the panel the two take, unseen. Where the other of the
-    /// two shows, it goes first, so that this one shows over what that one covered.
+    /// The other of the palette and the keys view goes first, so that this one shows over what that one covered.
     fn show_search(&mut self, app: &App, which: Over) {
         if matches!(self.over, Some(Over::Search | Over::Keys)) {
             self.leave_search(app);
@@ -6197,10 +5422,8 @@ impl Screen {
         self.draw_over(app);
     }
 
-    /// The keys of the view that has the keyboard now that are its own, for the keys view, which lists every command
-    /// apart from them.
     fn keys_here(&self) -> KeysFrom {
-        // Find's keys take those that answer what the thread asks.
+        // While find is open its keys take the place of those that answer what the thread asks.
         let finding = self.over.is_none() && self.keys_in().is_none() && self.find.is_open();
         let (heading, hints) = match self.over {
             // The terminal's keys are its shell's.
@@ -6221,13 +5444,12 @@ impl Screen {
             Some(Over::Writer) => ("Here, in the writer", self.writer.named.all()),
             Some(Over::Machines) => ("Here, among the machines", self.machines_page.named.all()),
             Some(Over::Settings) => ("Here, in Settings", self.settings_view.named.all()),
-            // These give way before this is asked.
+            // `show_search` puts these away before this is asked.
             Some(Over::Search | Over::Keys) => ("Here", Vec::new()),
         };
         KeysFrom { heading, own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
     }
 
-    /// The keys that answer what the thread on the page asks, as its panel names them.
     fn answer_hints(&self) -> Vec<Hint> {
         match &self.shown {
             Shown::Thread(conversation) => conversation.borrow().answer_hints().to_vec(),
@@ -6235,9 +5457,6 @@ impl Screen {
         }
     }
 
-    /// What the keys view lists: first the keys of the view it was opened over that are its own, which change with
-    /// the view, and then every command, the same wherever it was opened, under where it works, as T3 Code lists its
-    /// keybindings in groups, by every key bound to it now, a row for each as T3 Code has a row for each binding.
     fn keys_listed(&self) -> Vec<search::Section> {
         let Some(from) = &self.keys_from else { return Vec::new() };
         let bindings = self.keys.borrow();
@@ -6251,7 +5470,7 @@ impl Screen {
                     words: [entry.hint, entry.name].into_iter().chain(entry.keywords.iter().copied()).collect(),
                 }
             };
-            // Each key bound to it, whatever else that key runs where something else works now.
+            // Every key bound to it, even one that runs something else where that works now.
             let bounds = bindings.bounds(entry.command, |_| false);
             match bounds.is_empty() {
                 true => vec![row(None)],
@@ -6272,7 +5491,6 @@ impl Screen {
         sections
     }
 
-    /// The view that shows `over`.
     fn view_of(&self, over: Over) -> &View {
         match over {
             Over::List => &self.list.view,
@@ -6291,8 +5509,6 @@ impl Screen {
         }
     }
 
-    /// The commands the palette offers where it is opened: each it lists that works there, named for what it would do
-    /// there now, with the key that runs it there.
     fn palette_commands(&self, app: &App) -> Vec<search::Offered> {
         let place = self.place();
         let works = |command| self.works(app, command);
@@ -6306,7 +5522,6 @@ impl Screen {
         offered.collect()
     }
 
-    /// What the palette calls `command` where the screen's keys act now, which names what it would do.
     fn command_title(&self, app: &App, command: Command) -> &'static str {
         match command {
             Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
@@ -6317,7 +5532,6 @@ impl Screen {
         }
     }
 
-    /// Hides the palette or the keys view, giving back what it showed in place of as it was, or else the page.
     fn leave_search(&mut self, app: &App) {
         let Some((over, focused)) = self.searched_from.take() else { return self.reveal(app) };
         self.hide(Over::Search);
@@ -6337,22 +5551,20 @@ impl Screen {
             app.focus(&focused);
         }
         self.draw_over(app);
-        // The page beside the threads has its room beside the details again.
+        // The page beside the threads gets back its room beside the details.
         if self.page_shows() {
             self.refresh(app);
         }
     }
 
-    /// Acts on `key` while the palette or the keys view shows, and says whether it did: a key it does not take is
-    /// typed.
     fn search_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         let Some(chosen) = self.search.key(key, &self.list.on(self.on), back) else { return false };
         match chosen {
             Some(search::Chosen::Back) => self.leave_search(app),
-            // A command runs where the palette was opened: in the list, or else on the page.
             Some(search::Chosen::Run(command)) => {
                 self.leave_search(app);
-                // One that works anywhere runs over the view the palette covered.
+                // A command runs where the palette was opened, in the list or else on the page, but one that works
+                // anywhere runs over the view the palette covered.
                 let anywhere = keys::entry_of(command).place == Place::Anywhere;
                 if self.over.is_some_and(|over| over != Over::List) && !anywhere {
                     self.reveal(app);
@@ -6370,14 +5582,12 @@ impl Screen {
                     self.open_settings(app, Some(section));
                 }
             }
-            // As ctrl+t does, the new thread being started, which holds its first message, keeps the page.
+            // The new thread being started holds its first message, so it keeps the page, as with ctrl+t.
             Some(search::Chosen::Open(_) | search::Chosen::Find { .. } | search::Chosen::Project(_))
                 if self.starting() =>
             {
                 self.draw_over(app)
             }
-            // As T3 Code opens a project chosen in its palette: at its latest thread that is neither settled nor
-            // archived, among its own machine's, and only where it has none at a new thread.
             Some(search::Chosen::Project(project)) => {
                 let project = At::new(self.on, project);
                 let folder = self.list.on(self.on).project(project.id).map(|project| project.folder.clone());
@@ -6409,8 +5619,6 @@ impl Screen {
         true
     }
 
-    /// Asks the daemon of the page's machine to search for what is typed in the search, for its change numbered
-    /// `typed`, if that is the last, and draws the search.
     fn search_due(&mut self, app: &App, typed: u64) {
         if let Some(ask) = self.search.due(typed)
             && !(self.up(self.on) && (self.send)(self.on, ask))
@@ -6422,8 +5630,6 @@ impl Screen {
         }
     }
 
-    /// Says, where the user waits to open it, why the daemon would not open the thread chosen: in the search, while
-    /// it shows, and else in the list.
     fn refuse_open(&mut self, app: &App, reason: &str) {
         self.find_after = None;
         if self.over == Some(Over::Search) {
@@ -6434,9 +5640,6 @@ impl Screen {
         }
     }
 
-    /// Opens find on the thread shown, if a thread the daemon has shows, holding `query` if one is given, and looks
-    /// for what it holds: from the message `from`, if one is given, and else from the top of what shows. Opened
-    /// already, it looks again from there.
     fn open_find(&mut self, app: &App, query: Option<&str>, from: Option<ItemId>) {
         let Shown::Thread(conversation) = &self.shown else { return };
         self.find.open(query);
@@ -6445,7 +5648,6 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Opens find on the thread chosen in the search, once it shows, at the message that matched there.
     fn find_waiting(&mut self, app: &App) {
         if let Some((thread, query, item)) = self.find_after.take() {
             if self.shown_id() == Some(thread) && self.over.is_none() {
@@ -6456,14 +5658,11 @@ impl Screen {
         }
     }
 
-    /// Takes it that what is typed in the find line has changed, and says the number of the change.
     fn find_changed(&mut self) -> u64 {
         self.find_typed += 1;
         self.find_typed
     }
 
-    /// Has find look for what is typed in its line, for the change numbered `typed`, if that is the last and find
-    /// has yet to look for it.
     fn find_due(&mut self, app: &App, typed: u64) {
         if typed != self.find_typed || self.find_ran == typed || !self.find.is_open() {
             return;
@@ -6475,9 +5674,6 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Acts on `key` while find is open, and says whether it did: enter steps to the next match and shift+enter to
-    /// the one before, once find has looked for what was typed last; escape closes find; and the conversation's
-    /// scrolling keys scroll it. Every other key is typed in the line.
     fn find_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let Shown::Thread(conversation) = &self.shown else { return false };
         let conversation = conversation.clone();
@@ -6506,8 +5702,6 @@ impl Screen {
         true
     }
 
-    /// Redraws what shows the list: the threads, if they show, the palette, and the thread's word of the others that
-    /// ask; and tells the user of each thread that has come to want them.
     fn list_changed(&mut self, app: &App) {
         self.find_home(app);
         self.browse();
@@ -6522,8 +5716,6 @@ impl Screen {
         self.refresh(app);
     }
 
-    /// Asks the daemon of the machine the list asks for a folder of for the folders under what is typed, where the list
-    /// has yet to ask for them.
     fn browse(&mut self) {
         let Some((machine, asks)) = self.list.browse() else { return };
         if !(self.up(machine) && (self.send)(machine, asks)) {
@@ -6531,13 +5723,12 @@ impl Screen {
         }
     }
 
-    /// Takes it that the user changed what is typed in the list.
     fn list_typed(&mut self, app: &App) {
         self.list.typed_anew();
         self.list_changed(app);
     }
 
-    /// Colors the screen's own widgets in the theme in force, those whose colors stay as they are drawn.
+    /// Only the widgets whose colors stay as they are drawn.
     fn dress(&self, app: &App) {
         let theme = app.theme();
         for quiet in [&self.title, &self.status, &self.tray, &self.runs_alone, &self.aside, &self.cue] {
@@ -6552,14 +5743,11 @@ impl Screen {
         self.message.in_theme(&theme);
     }
 
-    /// The message box's edge: lit unless a companion beside it has the keys, whose bar is lit then instead, so that
-    /// one pane at a time shows it has them.
     fn box_edge(&self, theme: &Theme) -> Color {
         if matches!(self.panes.keys(), Pane::Companion(_)) { theme.border } else { theme.accent }
     }
 
-    /// Draws everything in the theme [`Look`] gives now, where that is not the one in force: what shows, and the
-    /// conversation, the terminal, and each view as it next shows.
+    /// Each view takes the new theme as it next shows.
     fn retheme(&mut self, app: &App) {
         let theme = self.look.theme(app);
         if theme == app.theme() {
@@ -6573,13 +5761,11 @@ impl Screen {
         self.redraw(app);
     }
 
-    /// Shares the terminal's columns out again, and redraws all that shows, as for a terminal of a new size.
     fn redraw(&mut self, app: &App) {
         self.frame(app);
         self.draw(app);
     }
 
-    /// Draws the threads, the panes, and whatever shows in their place or over them, each in the room it has.
     fn draw(&mut self, app: &App) {
         if self.beneath() != Some(Over::List) {
             self.draw_threads(app);
@@ -6590,8 +5776,6 @@ impl Screen {
     }
 }
 
-/// `texts`, each on lines of its own, above `typed`.
-/// The texts of `submitted`, what was sent and not taken, and all the files attached to them, in order.
 fn unsent(submitted: Option<Vec<Submitted>>) -> (Vec<String>, Vec<Upload>) {
     let (mut texts, mut files) = (Vec::new(), Vec::new());
     for sent in submitted.into_iter().flatten() {
@@ -6630,8 +5814,6 @@ mod tests {
         assert!(!app.render().text().contains("What is two plus two?"));
     }
 
-    /// A paste of a file's path, as a terminal pastes a file dropped on it, attaches the file, as a paste of 32 KiB of
-    /// text attaches the text, and the message sent carries both rather than the paste's text.
     #[test]
     fn a_pasted_path_and_a_long_paste_are_attached_to_the_message_sent() {
         let (app, sent) = screen();
@@ -6661,8 +5843,6 @@ mod tests {
         assert_eq!((typed.as_str(), &attachments[..]), ("Look", &[image, text][..]));
     }
 
-    /// What was typed for a thread and not sent is in its box when the interface starts again, kept on quitting
-    /// though typing had not paused; once sent, it is not.
     #[test]
     fn a_threads_draft_is_in_its_box_after_the_interface_quits_and_starts_again_until_it_is_sent() {
         let directory = TestDirectory::new("drafts");
@@ -6682,8 +5862,6 @@ mod tests {
         assert!(!typed(&open().0), "the draft sent is back in the box");
     }
 
-    /// Up puts the prompts the user sent back in the box, newest first, and Down goes forward again, past the newest
-    /// to an empty box, as T3 Code's composer does; but Up never takes the place of what the user is typing.
     #[test]
     fn up_recalls_the_prompts_sent_newest_first_and_never_replaces_what_is_typed() {
         let mut thread = earlier();
@@ -6710,12 +5888,10 @@ mod tests {
         app.press("enter");
 
         let texts = ["Second", "A draft", "Fresh"];
-        // The turn the second message opened runs still, so each goes into it.
+        // The turn the second message opened still runs, so each goes into it.
         assert_eq!(unnamed(&sent.borrow()), texts.map(|text| message_into(THREAD, text, ItemId(2))));
     }
 
-    /// While a menu shows, enter chooses from it rather than sending what is half typed: the file chosen is mentioned
-    /// in its place, and only the next enter sends the message, the mention in it.
     #[test]
     fn enter_in_an_open_menu_mentions_the_file_and_sends_nothing() {
         let (app, sent) = screen();
@@ -6741,9 +5917,6 @@ mod tests {
         assert_eq!(sends(&sent.borrow()), [message(THREAD, "Read [main.rs](src/main.rs) please")]);
     }
 
-    /// The bar names the thread's project by its title, as T3 Code's header does, never its folder, and follows where
-    /// Git says the folder stands, as the daemon tells it: a branch, a commit off every branch, a worktree the daemon
-    /// made, and nothing at all for a folder in no repository.
     #[test]
     fn the_bar_names_the_project_and_follows_the_branch_git_says_the_folder_is_on() {
         let list = || {
@@ -6785,8 +5958,6 @@ mod tests {
         assert_eq!(worktree_gone, "new thread · Lithium · worktree · test idle");
     }
 
-    /// However narrow the terminal, the bar is one row, and where the thread stands shows at its end, cut there if it
-    /// must be, set off from whatever of the title shows.
     #[test]
     fn the_bar_is_one_row_and_its_state_is_never_run_into() {
         let mut thread = Thread::new(THREAD, "test", "/");
@@ -6809,15 +5980,13 @@ mod tests {
             let before = bar.strip_suffix(status.as_str()).unwrap_or_else(|| panic!("{width}: {bar:?}\n{frame}"));
             assert!(before.ends_with(' '), "{width}: the state was run into: {bar:?}");
             assert!(!before.trim().starts_with('·'), "{width}: a separator with no title: {bar:?}");
-            // The session row, if there is room for it, says only that the limits are not yet known.
+            // Skips the session row, which here says only that the limits are not yet known.
             let mut under = frame.lines().skip(1).map(str::trim_start).skip_while(|row| row.starts_with("limits:"));
             let under = under.next().unwrap();
             assert!(under.starts_with("No"), "{width}: the bar took two rows\n{frame}");
         }
     }
 
-    /// While the link is down the page says so under its bar, and why, and that it is reconnecting; nothing is sent,
-    /// and what is typed stays in the box. The list says it is reconnecting too.
     #[test]
     fn while_the_link_is_down_the_page_says_why_and_that_it_reconnects_and_a_message_stays_in_the_box() {
         let (app, sent) = asked();
@@ -6840,8 +6009,6 @@ mod tests {
         assert_eq!(rows(&list)[0], "Projects reconnecting", "{list}");
     }
 
-    /// The keys view names a command by the key that runs it now: one the keybindings file has rebound shows by the
-    /// key bound, and not by the table's, which no longer runs it.
     #[test]
     fn the_keys_view_names_a_rebound_command_by_the_key_bound_and_not_the_default() {
         rebind(r#"[{ "key": "alt+d", "command": "diff.toggle" }]"#);
@@ -6855,8 +6022,6 @@ mod tests {
         assert!(!keys.contains("ctrl+o"), "the default key is still named:\n{keys}");
     }
 
-    /// Opens the thread numbered `thread`, titled `title`, from the palette, as the daemon answers its request numbered
-    /// `request` for the title typed.
     fn palette_open(app: &TestApp, title: &str, thread: u64, request: u64) {
         use lithium_protocol::FoundThread;
         app.press("ctrl+k");
@@ -6868,7 +6033,6 @@ mod tests {
         app.press("enter");
     }
 
-    /// `thread` changed by `events`.
     fn changed(mut thread: Thread, events: &[ThreadEvent]) -> Thread {
         for event in events {
             thread.apply(event);
@@ -6876,7 +6040,6 @@ mod tests {
         thread
     }
 
-    /// The thread [`earlier`] once another exchange has happened in it.
     fn earlier_and_meanwhile() -> Thread {
         changed(
             earlier(),
@@ -6903,8 +6066,6 @@ mod tests {
         )
     }
 
-    /// Beside the page the threads mark the row of the thread the page shows, and the mark follows to a thread opened
-    /// from them.
     #[test]
     fn the_threads_beside_the_page_mark_the_thread_it_shows_and_follow_one_opened_from_them() {
         let (app, _) = listing(120, 24, threads());
@@ -6925,10 +6086,6 @@ mod tests {
         assert!(matches!(&marked(&opened)[..], [row] if row.ends_with("Write the notes")), "{opened}");
     }
 
-    /// Once the link is back the screen asks the new connection for the list and for each thread it follows, the one
-    /// shown first; each, opened again, takes the place of what the screen held of it, so that what happened
-    /// meanwhile shows, once, and a turn that ended meanwhile shows as ended; and the thread not shown shows so at
-    /// once when it is gone back to.
     #[test]
     fn once_the_link_is_back_each_thread_followed_is_opened_again_and_shows_what_happened_meanwhile_once() {
         let (app, sent) = listing(80, 30, threads());
@@ -6984,8 +6141,6 @@ mod tests {
         assert!(!other.contains("ctrl+y"), "the request that ended meanwhile still asks:\n{other}");
     }
 
-    /// The thread [`earlier`] once its next turn has put `questions` to the user, as the item 3, which `replies`
-    /// have been given to, in order.
     fn questioning(questions: Vec<Question>, replies: &[Reply]) -> Thread {
         let mut events = vec![
             ThreadEvent::MessageWaiting {
@@ -7008,9 +6163,6 @@ mod tests {
         changed(earlier(), &events)
     }
 
-    /// A reply handed to the link that the daemon never took is let go without words, as an answer to a request is:
-    /// once caught up the question still asks, the words typed are still in the box, and the keys reply again after
-    /// their moment.
     #[test]
     fn a_reply_lost_as_the_link_drops_leaves_the_question_asking_and_the_words_in_the_box() {
         let (app, sent) = questioned(80, 30, vec![library()]);
@@ -7037,8 +6189,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [reply.clone(), ClientMessage::List, open, reply]);
     }
 
-    /// Questions replied to while the link was down continue the copy held, and once caught up the next question
-    /// asks, its mark on its first row, whatever row was marked before, and its keys act after their moment.
     #[test]
     fn questions_replied_to_while_the_link_was_down_show_the_next_once_caught_up_with_a_fresh_mark() {
         let (app, sent) = questioned(80, 30, vec![features(), library()]);
@@ -7064,8 +6214,6 @@ mod tests {
         assert_eq!(sent.borrow().last(), Some(&reply));
     }
 
-    /// Until the thread shown is caught up on the new connection, which then follows it, nothing is sent to it, and
-    /// the page says why; the keys that answer a request act once it has shown again for a moment.
     #[test]
     fn until_the_thread_shown_is_caught_up_nothing_is_sent_to_it_and_its_keys_act_after_their_moment() {
         let (app, sent) = asked();
@@ -7108,7 +6256,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow())[2..], [allow, send]);
     }
 
-    /// A thread the daemon holds, numbered `id`, in `folder`, whose one message, `text`, has been answered.
     fn asked_in(id: u64, folder: &str, text: &str) -> Thread {
         let thread = Thread::new(ThreadId(id), "test", folder);
         changed(
@@ -7136,9 +6283,9 @@ mod tests {
         )
     }
 
-    /// What the page says under its bar, its rows joined as [`wrapped`] broke them: between words, or after a slash.
+    /// Rows are joined as [`wrapped`] broke them: between words, or after a slash.
     fn under_bar(frame: &str) -> String {
-        // A thread's session row, which for the threads here says no more than that their limits are not yet known.
+        // Skips the session row, which for these threads says only that the limits are not yet known.
         let session = |row: &&str| row.trim().starts_with("limits:");
         let rows: Vec<&str> =
             frame.lines().skip(1).skip_while(session).take_while(|row| !row.trim().is_empty()).collect();
@@ -7147,8 +6294,7 @@ mod tests {
         rows.join(" ").replace("/ ", "/")
     }
 
-    /// The screen once the link has dropped and come back, and the new connection has listed `threads`, and their
-    /// projects, with the project of [`PROJECT`] among them, which stays once its threads are gone.
+    /// The project of [`PROJECT`] stays listed once its threads are gone.
     fn back(app: &TestApp, threads: Vec<lithium_protocol::ThreadSummary>) {
         app.proxy().send(dropped()).unwrap();
         app.proxy().send(Reconnected).unwrap();
@@ -7169,10 +6315,6 @@ mod tests {
             .unwrap();
     }
 
-    /// A daemon back on the same socket with another store numbers its own threads as the last did. What it opens
-    /// as the thread shown, but made by another start, is another thread: the screen lets its copy go and says
-    /// so, sends nothing to the other, and keeps what was typed, which ctrl+r puts in the box of the new thread its
-    /// page becomes, where the one let go worked; the other shows, as a thread never opened, once chosen in the list.
     #[test]
     fn a_thread_the_daemon_opens_again_of_another_start_than_the_one_shown_is_another_and_takes_nothing() {
         let started_by = Some(SendId::new().unwrap());
@@ -7221,9 +6363,6 @@ mod tests {
         );
     }
 
-    /// A thread the daemon says it does not have is forgotten: what was typed for it is kept, it is never asked for
-    /// again by itself, and a thread the daemon later gives its number is that thread,
-    /// asked for once on each new connection.
     #[test]
     fn a_thread_the_daemon_does_not_have_is_forgotten_and_its_number_is_free_for_a_thread_of_the_daemons() {
         let (app, sent) = screen();
@@ -7253,7 +6392,6 @@ mod tests {
         assert_eq!(besides_visits(&sent.borrow()[before..]), [ClientMessage::List, open]);
     }
 
-    /// A thread the daemon starts with the number of one it no longer has is followed once, as it is the only one.
     #[test]
     fn a_thread_started_with_the_number_of_one_forgotten_is_asked_for_once_on_the_next_connection() {
         let (app, sent) = screen();
@@ -7274,8 +6412,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow())[before..], [ClientMessage::List, ClientMessage::Open { thread: THREAD }]);
     }
 
-    /// What was typed for a thread followed and not shown that the daemon no longer has is kept, which the page shown
-    /// says, naming whose it was, and goes in its box only by ctrl+r.
     #[test]
     fn what_was_typed_for_a_thread_not_shown_that_the_daemon_no_longer_has_is_kept_and_the_page_shown_says_so() {
         let (app, sent) = listing(80, 30, threads());
@@ -7305,8 +6441,6 @@ mod tests {
         assert_eq!(sent.borrow().iter().filter(|sent| matches!(sent, ClientMessage::Send { .. })).count(), 0);
     }
 
-    /// A message the user submits that the connection, already ended, does not take waits for the link to come back,
-    /// and is sent then, once, by the name it was first sent with; nothing is back in the box.
     #[test]
     fn a_message_the_link_did_not_send_is_sent_again_by_its_name_once_the_link_is_back() {
         let (app, sent) = screen();
@@ -7329,9 +6463,6 @@ mod tests {
         assert!(!boxed(&caught_up).contains("Not taken"), "{caught_up}");
     }
 
-    /// A message written to a connection that dropped before the daemon showed it took it is taken if the thread,
-    /// once caught up, holds a message of its name, and else is sent again by that name, which the daemon takes once
-    /// however many times it comes. A message of the same text that another client sent does not pass for it.
     #[test]
     fn a_message_the_daemon_had_not_shown_it_took_as_the_link_dropped_is_sent_again_unless_the_thread_holds_its_name() {
         let asked = |held: &dyn Fn(SendId) -> Option<SendId>| {
@@ -7376,8 +6507,6 @@ mod tests {
         }
     }
 
-    /// A message the daemon could not keep, which it says it did not take, is back in the box at once, saying so, and
-    /// waits on nothing more: it is not sent again once the link is back, nor given back a second time.
     #[test]
     fn a_message_the_daemon_could_not_keep_is_back_in_the_box_saying_so_and_is_not_sent_again() {
         let (app, sent) = screen();
@@ -7404,8 +6533,6 @@ mod tests {
         }
     }
 
-    /// A new thread's first message, sent once the daemon had started it, that the daemon had not shown it took as
-    /// the link dropped, is sent again by its name once the thread, caught up, shows it has yet to take it.
     #[test]
     fn a_new_threads_first_message_cut_off_by_a_drop_is_sent_again_once_the_thread_shows_it_never_came() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
@@ -7426,9 +6553,6 @@ mod tests {
         assert!(!boxed(&frame).contains("Hello"), "the first message is back in the box:\n{frame}");
     }
 
-    /// The daemon's whole thread, as a client that fell behind is sent it, settles what was handed to the daemon as
-    /// every other copy of a thread does: a message it holds by its name was taken, and is no longer waited on, so a
-    /// link that then drops for good gives nothing back.
     #[test]
     fn a_snapshot_settles_what_was_handed_to_the_daemon_as_a_catch_up_does() {
         let (app, sent) = screen();
@@ -7468,8 +6592,6 @@ mod tests {
         assert!(!boxed(&ended).contains("Asked before"), "a message the snapshot settled was given back:\n{ended}");
     }
 
-    /// A link that will not come back can never show whether the daemon took what it was last handed, so that goes
-    /// back in its box at once, saying so.
     #[test]
     fn a_link_refused_for_good_gives_back_what_the_daemon_had_not_shown_it_took() {
         let (app, _) = screen();
@@ -7484,8 +6606,6 @@ mod tests {
         assert!(rows(&frame).join(" ").contains("may or may not have it"), "{frame}");
     }
 
-    /// What was typed for a thread the daemon no longer has is kept by the screen, whatever shows as it is let go and
-    /// wherever the user goes next, until the user puts it in a box: the list, a thread chosen there, a new thread.
     #[test]
     fn what_was_typed_for_a_thread_let_go_behind_the_list_is_kept_wherever_the_user_goes_next() {
         let kept = "Kept: what you had typed for the thread “Earlier question”, in ~/project, which the daemon no \
@@ -7516,7 +6636,6 @@ mod tests {
         }
     }
 
-    /// Each text kept keeps its own word of whose it was, however many are kept, and keeps it in the box it is put in.
     #[test]
     fn each_text_kept_says_whose_it_was_for_as_long_as_it_is_kept_or_in_the_box() {
         let (app, _) = listing(80, 30, threads());
@@ -7547,8 +6666,6 @@ mod tests {
         assert!(in_order(&boxed(&taken), &["Typed for the notes", "Typed for the earlier thread"]), "{taken}");
     }
 
-    /// What was typed on a new thread's page, which no thread keeps, is kept by the screen once the user goes
-    /// elsewhere, and a thread that had no message yet is named by its folder and agent.
     #[test]
     fn what_was_typed_for_a_new_thread_left_or_one_with_no_message_yet_is_kept_and_named_by_what_it_has() {
         let (app, _) = new_thread(Some("test"), PROJECT);
@@ -7586,9 +6703,6 @@ mod tests {
         assert!(rows(&gone).join(" ").contains(said), "{gone}");
     }
 
-    /// A reason from the daemon or the system shows as everything else from outside does, its control characters
-    /// and escape sequences read as a terminal would leave them, so that it never cuts off or runs into the
-    /// interface's own words, and is measured as it shows.
     #[test]
     fn a_reason_from_outside_shows_cleaned_and_never_cuts_off_what_is_said_around_it() {
         let reason = "cut\roff\tby \x1b]0;payload\x07this";
@@ -7608,9 +6722,6 @@ mod tests {
         assert!(list.contains("Cannot open it: off by this"), "{list}");
     }
 
-    /// What the daemon had yet to answer when the link dropped is answered on no connection: a new thread it was
-    /// starting goes on starting, and its start is sent again, by the same name, once the link is back, which the
-    /// daemon answers with the thread it started, if it did, and the thread is sent its first message.
     #[test]
     fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_sent_again_once_the_link_is_back() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
@@ -7662,8 +6773,7 @@ mod tests {
         assert_eq!(sent[0], sent[2], "the start was sent again by another name");
     }
 
-    /// The thread `id` as the daemon opens it, as the thread 4 of [`threads`] is: its turn asks to write the notes, as
-    /// the item 2, through its call, the item 1.
+    /// Matches the thread 4 of [`threads`].
     fn notes(id: u64) -> Thread {
         let mut thread = Thread::new(ThreadId(id), "test", PROJECT);
         for event in [
@@ -7697,15 +6807,11 @@ mod tests {
         thread
     }
 
-    /// The row directly above the message box, trimmed.
     fn above_box(frame: &str) -> &str {
         let rows: Vec<&str> = frame.lines().collect();
         rows[box_top(frame).unwrap() - 1].trim()
     }
 
-    /// Ctrl+t from a thread chooses, in the list, the first other thread that asks, and enter opens it once the
-    /// daemon has. Its answer keys act only once its request has shown for a moment, as on any thread, though the
-    /// thread shown before asked as it does, by a request of the same id, for long enough.
     #[test]
     fn ctrl_t_chooses_the_thread_that_asks_and_enter_opens_it_once_the_daemon_has() {
         let (app, sent) = showing(80, 24, notes(4));
@@ -7743,8 +6849,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow())[1..], [allow]);
     }
 
-    /// A request's answer keys act only once it has been on screen, unchanged, for a moment: time behind the list does
-    /// not count, for a request that came or changed there.
     #[test]
     fn a_request_that_comes_while_the_list_shows_is_not_answered_until_it_has_shown_for_a_moment() {
         let (app, sent) = screen_of_height(30);
@@ -7772,8 +6876,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow())[..], [allow]);
     }
 
-    /// Coming back to a request from the list, whichever way, starts its moment over, though it had shown long
-    /// enough before.
     #[test]
     fn coming_back_to_a_request_from_the_list_starts_its_moment_over_whichever_way_it_comes_back() {
         for back in ["escape", "ctrl+t", "enter"] {
@@ -7781,7 +6883,7 @@ mod tests {
             app.proxy().send(DaemonMessage::ProjectListed { project: project(PROJECT) }).unwrap();
             app.proxy().send(listed(summary(1, PROJECT, "Earlier question", ThreadState::Asking))).unwrap();
             settled(&app);
-            // Choosing the thread asks the daemon to look where it stands, which answers nothing.
+            // Choosing the thread asks the daemon to look where it stands, which is not an answer.
             let answers = || -> Vec<ClientMessage> {
                 sent.borrow().iter().filter(|sent| matches!(sent, ClientMessage::Answer { .. })).cloned().collect()
             };
@@ -7798,9 +6900,6 @@ mod tests {
         }
     }
 
-    /// A thread opened once stays followed: going back to it shows at once what happened while it was away, and
-    /// what was typed for each thread waits in its own box. Choosing a thread asks the daemon only to look where its
-    /// folder stands now, as opening one does, whether it was away or shown.
     #[test]
     fn going_back_to_a_thread_shows_at_once_what_happened_while_away_and_what_was_typed_for_it() {
         let (app, sent) = listing(80, 24, threads());
@@ -7838,8 +6937,6 @@ mod tests {
         assert!(boxed(&again).contains("For the notes") && !again.contains("Half a thought"), "{again}");
     }
 
-    /// While another thread asks the user's permission, the thread shown says so above its message box, with the key
-    /// that shows the list, however quiet it is itself; a request of its own is not another's.
     #[test]
     fn while_another_thread_asks_the_thread_shown_says_so_above_its_message_box() {
         let alone = vec![summary(1, PROJECT, "Earlier question", ThreadState::Asking)];
@@ -7864,8 +6961,6 @@ mod tests {
         assert_eq!(above_box(&none), "", "{none}");
     }
 
-    /// Has the daemon of `app` say that the folder of the new thread shown is in a repository on `main`, its only
-    /// branch and its default, which a new worktree of it then starts from.
     fn in_repository(app: &TestApp) {
         let head = GitStanding::At(Head::Branch("main".to_owned()));
         app.proxy().send(DaemonMessage::Head { folder: PROJECT.to_owned(), standing: head }).unwrap();
@@ -7875,7 +6970,6 @@ mod tests {
         settled(app);
     }
 
-    /// A screen that shows a new thread, yet to start, on `agent` in `folder`.
     fn new_thread(agent: Option<&str>, folder: &str) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         starting(80, 24, Start::New { agent: agent.map(str::to_owned), folder: folder.to_owned() })
     }
@@ -7901,14 +6995,11 @@ mod tests {
         }
     }
 
-    /// The row above the message box, which shows the worktree choice while it is made.
     fn choice(frame: &str) -> String {
         let top = box_top(frame).unwrap_or_else(|| panic!("no box:\n{frame}"));
         frame.lines().nth(top - 1).unwrap().split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    /// A new thread shows before it starts, with its folder and agent, and starts with the first message sent to it,
-    /// which the daemon is sent once it has started the thread. Until then another message stays in the box.
     #[test]
     fn a_new_thread_starts_with_its_first_message_which_the_daemon_is_sent_once_the_thread_has_started() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
@@ -7945,8 +7036,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow())[1..], [send("Hello"), send("And then")]);
     }
 
-    /// A new thread that names no agent, where nothing else says which, starts on the daemon's first, which it shows
-    /// once the daemon has said which that is, and its start names.
     #[test]
     fn a_new_thread_that_names_no_agent_shows_the_daemons_first_once_the_daemon_has_named_it() {
         let (app, sent) = new_thread(None, PROJECT);
@@ -7971,8 +7060,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow())[..], [start(Some("claude"), PROJECT)]);
     }
 
-    /// A new thread the daemon will not start says why, and its first message goes back in the box, above anything
-    /// typed since, to send again. So does one whose link drops for good before the daemon answers.
     #[test]
     fn a_new_thread_the_daemon_will_not_start_says_why_and_keeps_its_first_message() {
         let (app, sent) = new_thread(Some("nope"), PROJECT);
@@ -8003,9 +7090,6 @@ mod tests {
         assert!(boxed(&back).contains("Hello"), "the first message is lost:\n{back}");
     }
 
-    /// Ctrl+g chooses to start the new thread in a new worktree of its folder's repository, on a branch whose name the
-    /// user types, tab or enter going on to the message, which starts the thread there. Until the daemon answers, which
-    /// may wait on Git fetching what the worktree needs, the thread shows starting, in the worktree it asked for.
     #[test]
     fn ctrl_g_starts_the_new_thread_in_a_new_worktree_on_the_branch_typed() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
@@ -8030,8 +7114,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("feat/login"), Some("main"))]);
     }
 
-    /// A branch left empty, or only spaces, is the daemon's to name, and ctrl+g again starts the thread in the folder
-    /// itself, with the message box to type in.
     #[test]
     fn a_worktree_branch_left_empty_is_the_daemons_to_name_and_ctrl_g_again_takes_the_worktree_away() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
@@ -8055,9 +7137,7 @@ mod tests {
         assert_eq!(unnamed(&sent_without.borrow()), [start(Some("test"), PROJECT)]);
     }
 
-    /// A new worktree chosen while the daemon has yet to say where the folder stands in Git goes with the first
-    /// message whatever it says then, whether Git could not say or the folder is in no repository, for the daemon to
-    /// refuse: started in the folder itself, the thread's work would land in the user's own checkout unasked.
+    /// Started in the folder itself, the thread's work would land in the user's own checkout unasked.
     #[test]
     fn a_new_worktree_chosen_before_git_answers_goes_with_the_first_message_whatever_git_says() {
         for standing in [GitStanding::Unsaid, GitStanding::Outside] {
@@ -8073,8 +7153,6 @@ mod tests {
         }
     }
 
-    /// A start in a worktree the daemon refuses keeps its choice, to send again as it was or to change; a new thread
-    /// chosen afterwards starts in its folder itself until ctrl+g says otherwise.
     #[test]
     fn a_start_in_a_worktree_the_daemon_refuses_keeps_its_choice_and_a_new_thread_starts_without_one() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
@@ -8101,8 +7179,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [start_in_worktree(Some("main"), Some("main"))]);
     }
 
-    /// A thread chosen in the search while a new thread starts in a worktree does not take the new thread's place, as
-    /// ctrl+t does not, so the first message and its files reach the thread once the daemon has started it.
     #[test]
     fn a_thread_chosen_in_the_search_while_a_new_thread_starts_leaves_its_first_message_to_reach_it() {
         let (app, sent) = listing(100, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
@@ -8127,8 +7203,6 @@ mod tests {
         assert_eq!(attachments[0].bytes, Bytes(pasted.into_bytes()));
     }
 
-    /// A thread started in a worktree that the daemon no longer has once the link is back becomes a new thread where
-    /// it worked, which, like any new thread, starts in its folder itself until ctrl+g says otherwise.
     #[test]
     fn a_thread_started_in_a_worktree_and_let_go_becomes_a_new_thread_without_the_worktree_choice() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
@@ -8150,9 +7224,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()).last(), Some(&start(Some("test"), PROJECT)));
     }
 
-    /// An edit of a waiting message goes with its thread when another thread shows, and is in the box again on coming
-    /// back while the message waits, to save; once the message no longer waits, what was typed for it is in the box
-    /// above what the box held before the edit, and the page says so.
     #[test]
     fn an_edit_of_a_waiting_message_outlasts_opening_another_thread_and_is_kept_once_the_message_has_gone() {
         let others = vec![
@@ -8196,8 +7267,6 @@ mod tests {
         assert!(!gone.contains("editing"), "the edit outlived its message:\n{gone}");
     }
 
-    /// A thread chosen in the list shows once the daemon has opened it only if the user still waits for it there: not
-    /// if another has been chosen since, nor if the user has gone back and come again.
     #[test]
     fn a_thread_opened_shows_only_if_it_is_still_the_one_the_user_waits_for() {
         let (app, sent) = listing(80, 24, threads());
@@ -8247,9 +7316,6 @@ mod tests {
         assert!(lists(&after_going_back), "{after_going_back}");
     }
 
-    /// N in the list shows a new thread in the folder of the thread chosen, on the agent of the thread shown, not the
-    /// one chosen; escape goes back to the thread shown before; and keys typed in the list type nothing, but ctrl+c,
-    /// which quits there too.
     #[test]
     fn n_in_the_list_shows_a_new_thread_where_the_thread_chosen_works_and_escape_goes_back() {
         let mut threads = threads();
@@ -8281,8 +7347,6 @@ mod tests {
         assert!(app.is_quitting(), "ctrl+c in the list did not quit");
     }
 
-    /// Once the daemon is gone the list says so, and a thread not opened before cannot be, while one opened before
-    /// still shows, as it last stood; and a thread the daemon will not open says why in the list.
     #[test]
     fn a_thread_that_cannot_be_opened_says_why_in_the_list_and_one_opened_before_still_shows() {
         let (app, sent) = listing(80, 24, threads());
@@ -8308,10 +7372,6 @@ mod tests {
         assert!(rows(&shown)[0].starts_with("Earlier question · project · test reconnecting"), "{shown}");
     }
 
-    /// A turn the thread's agent starts by itself draws in the page as any turn does, its reason where a message
-    /// would be, in the rows the page gives the conversation; and while another thread asks, as one woken in the
-    /// background may, the page says so above its message box, beside the woken turn's own request too, on a
-    /// terminal as tall as the page needs and on one too short for it.
     #[test]
     fn a_woken_turn_draws_in_its_page_and_the_notice_shows_while_a_thread_woken_elsewhere_asks() {
         let why = "Background command \"Wait\" completed";
@@ -8349,8 +7409,6 @@ mod tests {
 
     const LONG: &str = "Run cargo test --workspace --all-targets in /home/someone/project and write down the results";
 
-    /// The screen of a thread whose running turn asks permission for the long command [`LONG`], as the item 4, on a
-    /// terminal 30 by `height`, once the request has asked for a moment; another thread asks too if `notice`.
     fn asked_long(height: u16, notice: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(30, height, earlier());
         for message in [
@@ -8370,14 +7428,10 @@ mod tests {
         (app, sent)
     }
 
-    /// Whether a row of the panel ends in an ellipsis, as the request's line does where it is cut.
     fn cut_in_panel(frame: &str) -> bool {
         frame.lines().any(|row| row.trim_start().starts_with('┃') && row.trim_end().ends_with('…'))
     }
 
-    /// On a terminal too short for the keys that answer a request whole, they do nothing and nothing names them;
-    /// the request's line is cut to the rows there are. Given their rows again, they act once they have shown for a
-    /// moment.
     #[test]
     fn on_a_terminal_too_short_for_the_keys_they_do_nothing_and_nothing_names_them() {
         let (app, sent) = asked_long(7, false);
@@ -8403,7 +7457,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow())[..], [deny]);
     }
 
-    /// A thread on Claude in a long folder on a branch, running on `settings` and with `limits`.
     fn in_session(settings: Settings, limits: Limits) -> Thread {
         let mut thread = Thread::new(THREAD, "claude", "/home/someone/Projects/Apps/Lithium");
         let text = "Fix the flaky test in the socket module".to_owned();
@@ -8428,8 +7481,7 @@ mod tests {
         }
     }
 
-    /// A window `minutes` long, of the use of `models` alone if any, heard a minute before [`EPOCH`], resetting
-    /// `resets` seconds after it.
+    /// `resets` is seconds after [`EPOCH`].
     fn heard_of(minutes: u32, models: Option<Models>, used: Option<u8>, resets: Option<u64>) -> Heard {
         let window = Window { minutes: NonZeroU32::new(minutes).unwrap(), models };
         let used = used.map(|used| Used::try_from(used).unwrap());
@@ -8440,9 +7492,6 @@ mod tests {
         heard_of(minutes, None, Some(used), Some(resets))
     }
 
-    /// Where the program moves its session into another mode by itself, as Claude does on a request allowed for the
-    /// session, the message box says the mode the next message would run in, which is the session's; one sent in
-    /// another mode opens another session, so the box says that mode once a message waits to run in it.
     #[test]
     fn the_row_says_the_mode_the_session_moved_itself_into_until_a_message_waits_in_another() {
         let said = |words: &str, mode: RuntimeMode| Settings {
@@ -8478,8 +7527,6 @@ mod tests {
         assert!(chosen.contains("Full access"), "{chosen}");
     }
 
-    /// A limit says how old it is once that matters, and when its window resets, as time passes; once a window has
-    /// reset, what was heard of it no longer holds, and it says so.
     #[test]
     fn a_limit_says_how_old_it_is_once_that_matters_and_its_reset_draws_nearer_as_time_passes() {
         let limits = Limits::Heard { windows: vec![heard(300, 12, 2 * 3600 + 900)] };
@@ -8496,9 +7543,6 @@ mod tests {
         assert_eq!(shown, expected);
     }
 
-    /// The thread shown, deleted from this client or another, is let go as any thread the daemon no longer has: its
-    /// page becomes a new thread where it worked and says why, and what was typed for it, and sent to it and not
-    /// shown taken, is kept, which ctrl+r puts in the box.
     #[test]
     fn a_thread_deleted_while_it_shows_is_let_go_and_what_was_typed_for_it_is_kept() {
         let (app, sent) = listing(80, 24, threads());
@@ -8524,8 +7568,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [send, start(Some("test"), PROJECT)]);
     }
 
-    /// A thread followed and not shown that is deleted is let go too: what was typed for it is kept, and going back
-    /// to it asks the daemon for it, which no longer has it, rather than show the conversation the screen held.
     #[test]
     fn a_thread_followed_and_not_shown_that_is_deleted_is_let_go_and_its_draft_kept() {
         let (app, sent) = listing(80, 24, threads());
@@ -8550,8 +7592,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [open(4), open(1)]);
     }
 
-    /// A deletion confirmed in the list is sent to the daemon, whose answer comes in the order asked, so an open asked
-    /// after it is answered as the open it is.
     #[test]
     fn a_deletion_confirmed_is_sent_and_answered_in_the_order_asked() {
         let (app, sent) = listing(80, 24, threads());
@@ -8575,10 +7615,6 @@ mod tests {
         assert!(!refused.contains("Write the notes"), "{refused}");
     }
 
-    /// After the link comes back, the list holds numbers from the connection that ended until the daemon lists its
-    /// threads again, and a daemon back on other state may hold another conversation under one, so nothing is
-    /// deleted by them: a deletion asked for then says why it waits, and once the daemon has listed its threads it
-    /// deletes the thread it listed.
     #[test]
     fn nothing_is_deleted_by_a_number_from_before_the_link_came_back_until_the_daemon_lists_its_threads() {
         let (app, sent) = listing(80, 24, threads());
@@ -8617,8 +7653,6 @@ mod tests {
         assert_eq!(sent.borrow().last(), Some(&ClientMessage::Delete { thread: ThreadId(4), remove_worktree: false }));
     }
 
-    /// A thread that delegated the task "Write the notes" to the thread 5, which asks permission to write notes.txt,
-    /// and that child, as the daemon has them, with the list that names both.
     fn delegating() -> (Thread, Thread, DaemonMessage) {
         let mut parent = earlier();
         parent.tasks.push(lithium_protocol::Task {
@@ -8660,8 +7694,6 @@ mod tests {
         )
     }
 
-    /// A child's permission request asks on its parent's page too, led by the child's title, and the answer keys
-    /// there answer it in the child; once the child holds an answer, from any page, it asks there no more.
     #[test]
     fn a_childs_request_asks_on_its_parents_page_and_is_answered_in_the_child() {
         let (parent, child, list) = delegating();
@@ -8685,9 +7717,6 @@ mod tests {
         assert!(!after.contains("Write notes.txt"), "{after}");
     }
 
-    /// The threads ctrl+k finds for what was typed: asked for once typing pauses, and shown only as the daemon
-    /// answers the last request, however late an answer to one before comes. Enter on a thread whose message matched
-    /// opens it with find looking for the match there.
     #[test]
     fn ctrl_k_shows_what_the_daemon_found_for_the_last_query_and_opens_a_message_match_at_find() {
         use lithium_protocol::{FoundMessage, FoundThread};
@@ -8736,9 +7765,6 @@ mod tests {
         assert!(rows(&opened).iter().any(|row| row == "Find notes 1/2"), "{opened}");
     }
 
-    /// Ctrl+f finds what is typed in the conversation as it reads, in the user's messages and in a reply's prose,
-    /// starting at what shows, and enter steps to each match after, round from the last to the first, marking it more
-    /// strongly than the rest and scrolling the conversation to it.
     #[test]
     fn ctrl_f_steps_through_each_match_in_the_conversation_round_from_the_last_scrolling_to_it() {
         let (app, _) = showing(100, 24, earlier());
@@ -8759,7 +7785,6 @@ mod tests {
         }
         settled(&app);
         let active = app.app().theme().warning;
-        // The row the match stepped to is marked on, and the count.
         let stepped = || {
             let frame = settled(&app);
             let capture = app.render();
@@ -8793,9 +7818,6 @@ mod tests {
         }
     }
 
-    /// A turn that ends while the list covers the thread, a dialog over the list or not, is unseen there, done in
-    /// its row, until the thread shows again, when the daemon is told it was seen; and a thread marked unread as it
-    /// shows stays so on showing again.
     #[test]
     fn a_turn_that_ends_unseen_shows_done_until_its_thread_shows_and_one_marked_unread_stays_so() {
         let (app, sent) = listing(80, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
@@ -8829,9 +7851,6 @@ mod tests {
         assert_eq!(marked, [ClientMessage::MarkUnread { thread: THREAD }], "the mark did not stay");
     }
 
-    /// Once chosen, the bell rings for each change that brings a thread to want the user, a turn completed or failed
-    /// or a request, and a desktop notification names each, but only while the terminal is not focused, and never of
-    /// a thread first seen.
     #[test]
     fn the_user_is_told_of_each_thread_that_comes_to_want_them_as_they_chose() {
         let (app, _) = listing(80, 24, threads());
@@ -8857,7 +7876,6 @@ mod tests {
         assert_eq!(told(), ["bell"]);
     }
 
-    /// Moves the list's cursor to the row that holds `title`.
     fn choose(app: &TestApp, title: &str) {
         let chosen = |frame: &str| rows(frame).into_iter().any(|row| row.starts_with('›') && row.contains(title));
         for key in std::iter::repeat_n("up", 12).chain(std::iter::repeat_n("down", 24)) {
@@ -8869,9 +7887,6 @@ mod tests {
         panic!("no row holds {title:?}:\n{}", settled(app));
     }
 
-    /// Each machine's threads show in the one list, a thread numbered as another machine's thread is named by its
-    /// machine, and what is done on a row goes to that row's machine; while one machine is down, the others' threads
-    /// still open, and their requests still count.
     #[test]
     fn two_machines_threads_show_together_each_acted_on_at_its_own_machine_and_one_down_leaves_the_other() {
         let (app, machines, sent) = among(100, 24, Start::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
@@ -8907,9 +7922,6 @@ mod tests {
         assert_eq!(sent.borrow().last(), Some(&(Machine::HERE, ClientMessage::Open { thread: ThreadId(2) })));
     }
 
-    /// A thread delegated to on another machine has no row of its own while the thread that delegated it is listed,
-    /// whose row stands for it, as T3 Code's sidebar lists no subagent, though neither is on this machine; and it has
-    /// one where that thread is not listed, as one archived or deleted is not.
     #[test]
     fn a_child_on_another_machine_has_no_row_while_its_parent_is_listed_and_one_once_it_is_not() {
         const APP: &str = "/Users/someone/app";
@@ -8950,8 +7962,6 @@ mod tests {
         assert!(unlisted.contains("Port the app"), "{unlisted}");
     }
 
-    /// A thread delegated to on another machine asks there, not on its parent's page, so while it asks the parent's
-    /// page says another thread is asking, as for any thread but those whose requests the page asks itself.
     #[test]
     fn a_child_on_another_machine_that_asks_is_told_of_on_its_parents_page() {
         let (app, machines, _) = among(100, 24, Start::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
@@ -8971,10 +7981,6 @@ mod tests {
         assert_eq!(above_box(&shown), "another thread is asking · ctrl+t", "{shown}");
     }
 
-    /// Every machine's "No project" shows as one group, holding each machine's threads, and what is done in it goes
-    /// to one machine: a key on a thread to that thread's machine, though another machine's thread there has its
-    /// number, and a key on the group's row to the "No project" of the machine of the page shown, though the other
-    /// machine's has its number too.
     #[test]
     fn what_is_done_in_the_one_no_project_group_goes_to_the_machine_of_the_thread_or_of_the_page_shown() {
         const SCRATCH: &str = "/home/someone/.lithium/scratch";
@@ -9023,8 +8029,6 @@ mod tests {
         assert_eq!(sent.borrow().last(), Some(&(mini, renamed)));
     }
 
-    /// The projects of one repository on two machines show as one group, holding the threads of both, each naming its
-    /// machine; a project whose daemon names no repository for it stays a group of its own, though it is titled alike.
     #[test]
     fn the_projects_of_one_repository_on_two_machines_show_as_one_group_and_one_without_a_remote_stays_apart() {
         let (app, machines, _) = among(100, 24, Start::Thread(Box::new(earlier())), &["mini"], |_| Machine::HERE);
@@ -9068,11 +8072,8 @@ mod tests {
         assert!(under.iter().any(|row| row.contains("Port the app") && row.ends_with("mini")), "{grouped}");
     }
 
-    /// A new thread moved to another machine before its first message starts on that machine, in its folder of the
-    /// project, with what was typed for it, and in the mode chosen for it though that machine has not its agent, or,
-    /// with only a model or Plan chosen, in that machine's mode for new threads: the page's own machine and folder
-    /// would put the work in the wrong place, and a wider mode than chosen or set there would let the agent act
-    /// unasked.
+    /// In the page's own machine and folder the work would land in the wrong place, and a wider mode than chosen would
+    /// let the agent act unasked.
     #[test]
     fn a_new_thread_moved_to_another_machine_starts_there_in_that_machines_folder_and_mode() {
         let cases = [
@@ -9167,8 +8168,6 @@ mod tests {
         }
     }
 
-    /// Ctrl+L on a thread of another machine shows nothing of this machine's Linear connection and issues while that
-    /// machine's are read, and no key acts on them there: x disconnects nothing, and l links nothing.
     #[test]
     fn the_issues_of_one_machine_neither_show_nor_act_on_another_machines_thread_of_the_same_number() {
         use lithium_protocol::{Binding, IssueRow, LinearAnswer, LinearAsk, LinearStatus, TeamIssues};
@@ -9229,9 +8228,6 @@ mod tests {
         assert!(!sent.borrow()[asked..].iter().any(acted), "{:?}", &sent.borrow()[asked..]);
     }
 
-    /// With A and B members and a thread of each listed, under the same number, removing A while the interface runs
-    /// leaves B the machine it was: A's rows go and B's stay, and a key on B's thread or its project, and a message in
-    /// B's thread once open, go to B's daemon. B listed at another address then is still the machine it was.
     #[test]
     fn a_machine_removed_leaves_each_other_machine_acted_on_at_its_own_daemon() {
         let (app, machines, sent) = among(100, 24, Start::Thread(Box::new(earlier())), &["A", "B"], |_| Machine::HERE);
@@ -9288,8 +8284,6 @@ mod tests {
         assert!(moved.contains("Fix the site"), "{moved}");
     }
 
-    /// The cells a named key takes are reckoned apart from the text of its line, in the page's row above the message
-    /// box and in a line of a view's own, so a line laid out otherwise would leave a click pressing the key beside it.
     #[test]
     fn a_click_on_a_key_named_in_a_keys_line_presses_that_key() {
         let (app, _) = listing(80, 24, threads());
@@ -9310,9 +8304,7 @@ mod tests {
         assert!(keys.contains("Search keys"), "{keys}");
     }
 
-    /// A reply is acted on by the agent and cannot be taken back, so only a click on a choice replies: a press let
-    /// go off the choice does not, though the button let go is told to the widget it went down on wherever the
-    /// pointer is by then; and neither does a press made before the choices act, let go once they do.
+    /// A reply is acted on by the agent and cannot be taken back.
     #[test]
     fn a_choice_replies_only_to_a_click_made_once_it_acts_and_let_go_on_it() {
         let (app, sent) = questioned_unarmed(80, 30, vec![library()]);
@@ -9339,8 +8331,6 @@ mod tests {
         );
     }
 
-    /// What a dialog dims stays in sight, but a click on it only puts the dialog away: a click on a choice of the
-    /// question behind it does not reply, which the agent would act on.
     #[test]
     fn a_click_on_what_a_dialog_dims_puts_the_dialog_away_and_replies_to_nothing() {
         let (app, sent) = questioned(120, 30, vec![library()]);

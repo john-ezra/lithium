@@ -7,33 +7,25 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-/// The longest text, in bytes, kept whole in a conversation. Longer text, and content that is not text, is kept
-/// in a file of its own. A file costs a filesystem block or more and a lookup to read, which is not worth paying
-/// for a tool's usual few lines; at this size the text is already more than a screen.
 pub(crate) const INLINE_LIMIT: usize = 8 * 1024;
 
-/// The most of a long text, in bytes, that its conversation keeps as a preview.
 pub(crate) const PREVIEW_LIMIT: usize = 512;
 
-/// What a file whose name starts so holds is still being written, and is never referred to.
+/// A file whose name starts so is still being written, and is never referred to.
 const INCOMING: &str = ".incoming-";
 
-/// Content kept once each, in files named by the content's SHA-256, and which threads refer to each. A file the user
-/// attached keeps the extension of its name after the hash, as `<sha256>.png`, so that an agent handed its path reads it
-/// as the kind of file it is; the same content attached under names of other extensions is a file for each.
+/// A file the user attached keeps its name's extension after the hash, as `<sha256>.png`, so that an agent handed its
+/// path reads it as the kind of file it is.
 pub(super) struct Content {
     directory: PathBuf,
-    /// Held from finding that a content's file is missing until the file is on disk under its name and the thread
-    /// that keeps it is noted as referring to it, and while a file no thread refers to is removed, so that no
-    /// content is removed that a thread has just been handed.
+    /// Held from finding a content's file missing until it is on disk and its thread noted as referring to it, and
+    /// while an unreferred file is removed, so that no content is removed that a thread has just been handed.
     state: Mutex<State>,
 }
 
 struct State {
-    /// The number of the next incoming file.
     next: u64,
-    /// The content each thread file may refer to, by the thread, as read when the daemon started, and since kept. A
-    /// thread that is not here, such as one deleted, keeps nothing.
+    /// A thread that is not here, such as one deleted, keeps nothing.
     threads: HashMap<ThreadId, HashSet<ContentHash>>,
 }
 
@@ -44,8 +36,7 @@ impl State {
 }
 
 impl Content {
-    /// Opens the content in `directory`, the store's own, removing what a daemon that died left half written. Only the
-    /// store's holder may call it, so no other daemon is writing there.
+    /// Only the store's holder may call it, so that no other daemon is writing there.
     pub(super) fn open(directory: PathBuf) -> io::Result<Self> {
         for entry in std::fs::read_dir(&directory)? {
             let entry = entry?;
@@ -56,7 +47,6 @@ impl Content {
         Ok(Self { directory, state: Mutex::new(State { next: 0, threads: HashMap::new() }) })
     }
 
-    /// Notes that the thread file of `thread` refers to `referred`.
     pub(super) fn note(&self, thread: ThreadId, referred: HashSet<ContentHash>) {
         self.lock().threads.entry(thread).or_default().extend(referred);
     }
@@ -66,13 +56,11 @@ impl Content {
         self.state.lock().expect("the content store is consistent")
     }
 
-    /// Notes `thread`, just made, which refers to nothing yet, as one that may keep content.
     pub(super) fn begin(&self, thread: ThreadId) {
         self.lock().threads.entry(thread).or_default();
     }
 
-    /// Keeps `bytes`, whose media type is `media_type`, for `thread`, and returns how a conversation refers to them.
-    /// The error says why they were not kept, as for a thread deleted. Blocks on the disk.
+    /// Blocks on the disk.
     pub(super) fn keep(&self, thread: ThreadId, media_type: &str, bytes: Vec<u8>) -> io::Result<Attachment> {
         let media_type = media_type.to_owned();
         // A tool's input, kept as the JSON it was given in, reads as text does.
@@ -88,9 +76,7 @@ impl Content {
         Ok(Attachment::Stored { media_type, sha256, size: bytes.len() as u64, preview })
     }
 
-    /// Keeps the file `upload` the user attached to a message for `thread`, always in a file of its own, which the
-    /// agent is pointed to, and returns how the conversation refers to it. The error says why it was not kept. Blocks
-    /// on the disk.
+    /// Blocks on the disk.
     pub(super) fn keep_upload(&self, thread: ThreadId, upload: Upload) -> io::Result<Attachment> {
         let Upload { name, media_type, bytes, pasted } = upload;
         let bytes = bytes.0;
@@ -99,8 +85,6 @@ impl Content {
         Ok(Attachment::File { name, media_type, sha256, size: bytes.len() as u64, pasted })
     }
 
-    /// Has `bytes`, whose SHA-256 is `sha256`, on disk as the file `name`, unless they already are, and notes that
-    /// `thread` refers to them. The error says why they were not, as for a thread deleted.
     fn hold(&self, thread: ThreadId, sha256: ContentHash, name: &str, bytes: &[u8]) -> io::Result<()> {
         let path = self.directory.join(name);
         let mut state = self.lock();
@@ -115,19 +99,17 @@ impl Content {
         Ok(())
     }
 
-    /// Where the file the user attached that `attachment` refers to is kept, if it is one.
     pub(super) fn path(&self, attachment: &Attachment) -> Option<PathBuf> {
         let Attachment::File { name, sha256, .. } = attachment else { return None };
         Some(self.directory.join(file_name(sha256, name)))
     }
 
-    /// The content kept as `hash`, whole. Blocks on the disk.
+    /// Blocks on the disk.
     pub(super) fn read(&self, hash: &ContentHash) -> io::Result<Vec<u8>> {
         std::fs::read(self.directory.join(hash.to_string()))
     }
 
-    /// Forgets `thread`, which keeps nothing more, and removes each content file it referred to that no other thread
-    /// does. Blocks on the disk.
+    /// Blocks on the disk.
     pub(super) fn forget(&self, thread: ThreadId) {
         let mut state = self.lock();
         let referred = state.threads.remove(&thread).unwrap_or_default();
@@ -135,14 +117,13 @@ impl Content {
         self.remove(unreferred);
     }
 
-    /// Removes every content file no thread file refers to, as a daemon that stopped between removing a thread's
-    /// file and its content leaves. Blocks on the disk.
+    /// Blocks on the disk.
     pub(super) fn sweep(&self) -> io::Result<()> {
         let state = self.lock();
         self.remove_where(|hash| !state.refer_to(hash))
     }
 
-    /// Removes the files of `contents`, none of which a thread refers to. Called with the content store held.
+    /// Called with the content store held.
     fn remove(&self, contents: HashSet<ContentHash>) {
         if contents.is_empty() {
             return;
@@ -152,8 +133,7 @@ impl Content {
         }
     }
 
-    /// Removes every content file whose hash `unreferred` says no thread refers to, under whatever extension. Called
-    /// with the content store held.
+    /// Called with the content store held.
     fn remove_where(&self, unreferred: impl Fn(&ContentHash) -> bool) -> io::Result<()> {
         for entry in std::fs::read_dir(&self.directory)? {
             let path = entry?.path();
@@ -172,9 +152,8 @@ impl Content {
         Ok(())
     }
 
-    /// Writes `bytes` to `path` so that `path` never names less than all of them, and is on disk before any
-    /// conversation refers to it, even across a power cut. Unlike a thread's file, a content file is written once,
-    /// so the sync this costs is paid once for each content, however often it is kept.
+    /// `path` never names less than all of `bytes`, and is on disk before any conversation refers to it, even across a
+    /// power cut.
     fn write(&self, next: &mut u64, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let incoming = self.directory.join(format!("{INCOMING}{next}"));
         *next += 1;
@@ -194,8 +173,6 @@ impl Content {
     }
 }
 
-/// The name of the file that keeps `sha256` for a file the user attached as `name`: the hash, then the extension of
-/// `name`, lowercased, where it is one of up to ten letters and digits, as T3 Code keeps an attachment's.
 fn file_name(sha256: &ContentHash, name: &str) -> String {
     let extension = Path::new(name).extension().and_then(|extension| extension.to_str()).map(str::to_lowercase);
     let extension = extension.filter(|extension| {
@@ -207,13 +184,12 @@ fn file_name(sha256: &ContentHash, name: &str) -> String {
     }
 }
 
-/// Has the disk keep what has been made, renamed, and removed in `directory`.
 pub(super) fn sync_directory(directory: &Path) -> io::Result<()> {
     File::open(directory)?.sync_all()
 }
 
-/// Every SHA-256 written in `bytes`: each run of exactly 64 lowercase hexadecimal digits, read so whether or not the
-/// line holding it is JSON this daemon reads, so that what a thread file refers to is found whatever version wrote it.
+/// Read whether or not the line holding it is JSON this daemon reads, so that what a thread file refers to is found
+/// whatever version wrote it.
 pub(super) fn mentions(bytes: &[u8]) -> HashSet<ContentHash> {
     bytes
         .split(|byte| !matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
@@ -222,7 +198,6 @@ pub(super) fn mentions(bytes: &[u8]) -> HashSet<ContentHash> {
         .collect()
 }
 
-/// The longest run of whole UTF-8 characters, at most [`PREVIEW_LIMIT`] bytes, that `bytes` open with.
 fn opening(bytes: &[u8]) -> &str {
     let head = &bytes[..bytes.len().min(PREVIEW_LIMIT)];
     match std::str::from_utf8(head) {
@@ -239,7 +214,6 @@ pub(super) mod tests {
     use lithium_protocol::SendId;
     use std::os::unix::fs::MetadataExt;
 
-    /// The store in `directory`, opened, and a thread it has made, to keep content for.
     fn keeping(directory: &TestDirectory) -> (Store, ThreadId) {
         let store = Store::open(&directory.0).unwrap();
         let thread = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap().thread.id;

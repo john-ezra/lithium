@@ -1,38 +1,6 @@
-//! What the daemon keeps on disk, in Lithium's home, laid out as T3 Code lays out its own:
-//!
-//! ```text
-//! userdata/              the daemon's state, private to the user, and the interface's own files
-//! worktrees/<repository>/<branch>
-//!                        each Git worktree the daemon made for a thread, by its repository's name and its branch's
-//!                        as it was made, each made a folder's own name
-//! scratch/               the folders of the threads without a project, made with the first of them
-//! ```
-//!
-//! The state, in `userdata`:
-//!
-//! ```text
-//! lock                   held by the one daemon using the directory
-//! threads/<id>.jsonl     each thread: a header line, then the changes that made it, one per line, only appended
-//! content/<sha256>       an image or a long output, kept once however many conversations refer to it
-//! last-thread            the highest id a thread has been given, once a thread has been deleted
-//! machines/              this machine's key and its pairings with others, which the daemon's pairing keeps
-//! projects.json          the projects, the folders the user added, which the daemon's projects keep
-//! accounts.json          the user's accounts with the providers, with the values of their variables and their API
-//!                        keys, which the daemon's accounts keep
-//! accounts/<id>/         an account's own folder, for a provider's program that keeps a sign-in of its own there
-//! remembered             what the user last sent on each agent, and the agent last sent on, which new threads start
-//!                        on, as JSON, replaced whole
-//! defaults.json          the permission mode new threads start in, replaced whole
-//! schedules.json         the scheduled tasks, which the daemon's schedules keep, replaced whole at each change
-//! writer.json            who writes the text Lithium has written for the user, as the user chose, replaced whole
-//! ```
-//!
-//! A thread's file is its only copy. Loading a thread replays its changes, and every later change is appended,
-//! so nothing on disk is ever rewritten. Each change that starts or ends a turn or an item holds when it happened,
-//! by the daemon's clock as it was recorded, so that a thread loaded holds the times it was made with; one recorded
-//! before the daemon kept times holds none. Deleting a thread removes its file, and each content file no other thread
-//! refers to, and leaves no other trace of it. `last-thread` holds a number alone, so that the id of a thread deleted
-//! is never given again in this directory, though it was the highest.
+//! A thread's file is its only copy, and it is only ever appended to, never rewritten. Deleting a thread removes its
+//! file and each content file no other thread refers to, and leaves no other trace. `last-thread` exists so that a
+//! deleted thread's id, even the highest, is never given again.
 
 mod content;
 mod journal;
@@ -53,21 +21,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
-/// What a thread file's header names as its format. A file that names another is not a Lithium thread.
 const FORMAT: &str = "lithium-thread";
 
-/// The version of the thread file's shape. Any change this daemon's readers would misread raises it, including a
-/// change to how the protocol writes a `ThreadEvent`, which is how the file writes each change clients see. A member
-/// that a reader of the same version can do without raises nothing, as a worktree's or a start's in the header, or a
-/// message's identifier in the change that it waits: such a reader passes over what it does not know of a line.
+/// Raise it for any change this daemon's readers would misread, including to how the protocol writes a `ThreadEvent`. A
+/// member a reader of the same version can do without raises nothing, since readers pass over what they do not know of
+/// a line.
 pub const VERSION: u32 = 4;
 
-/// The largest id a thread or an item may have, and so the largest a file may name. It is the largest integer a
-/// JavaScript number holds exactly, so a web client reads every id right, and counting on from it cannot reach the
-/// end of a `u64`, so choosing the next id never overflows.
+/// The largest integer a JavaScript number holds exactly, so a web client reads every id right, and counting on from it
+/// cannot overflow a `u64`.
 const MAX_ID: u64 = (1 << 53) - 1;
 
-/// The daemon's state, in Lithium's home, open for use. Clones share it.
 #[derive(Clone)]
 pub struct Store(Arc<Inner>);
 
@@ -85,88 +49,63 @@ struct Inner {
     schedules: PathBuf,
     content: Content,
     next_thread: AtomicU64,
-    /// Where the highest id given is written, and the highest written there, held while it is written.
     last_thread: (PathBuf, Mutex<u64>),
     journals: Mutex<Vec<journal::Shared>>,
-    /// Whether the store is open. Read while the store writes, so that closing waits for those writes and nothing
-    /// is written after it.
+    /// Read-locked while the store writes, so that closing waits for those writes and nothing is written after it.
     open: RwLock<bool>,
-    /// What keeps other daemons out until the store is gone. A closed store keeps it, so that the directory is not
-    /// given up while what the daemon started is still ending.
+    /// A closed store keeps it, so that the directory is not given up while what the daemon started is still ending.
     _lock: Lock,
 }
 
-/// The lock on a state directory's `lock` file, held from when it is taken until this is dropped, whether the store
-/// it was taken for opened or was refused.
 struct Lock(File);
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        // Dropping the file is not enough. The lock belongs to the open file description, which a child this
-        // process is starting shares through its copy of the descriptor until its exec closes that copy, and until
-        // then another daemon is refused the directory. Unlocking frees it at once, and fails only for a descriptor
-        // that is not open, when no lock is held.
+        // Dropping the file is not enough: the lock belongs to the open file description, which a child being started
+        // shares until its exec closes its copy, and until then another daemon is refused the directory.
         let _ = self.0.unlock();
     }
 }
 
-/// A thread as its file holds it: resumed, to record what happens next to its file, or dropped.
 pub(crate) struct LoadedThread {
     pub thread: Thread,
-    /// The id the thread's next item takes, above every item the thread has had.
     pub next_item: u64,
-    /// What the thread's agent last kept, if it has kept anything.
     pub kept: Option<String>,
-    /// How the thread began, as its file records it.
     pub origin: Origin,
-    /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
-    /// over and before the agent took it up.
+    /// Set when the daemon stopped after handing the message over and before the agent took it up.
     pub handed: Option<ItemId>,
     pub activity: Activity,
     file: ThreadFile,
 }
 
-/// A thread as its file holds it, with the journal that records what happens next to that file.
 pub(crate) struct StoredThread {
     pub thread: Thread,
-    /// The id the thread's next item takes, above every item the thread has had.
     pub next_item: u64,
-    /// What the thread's agent last kept, if it has kept anything.
     pub kept: Option<String>,
-    /// How the thread began, as its file records it.
     pub origin: Origin,
-    /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
-    /// over and before the agent took it up.
     pub handed: Option<ItemId>,
     pub activity: Activity,
     pub journal: Journal,
 }
 
-/// What a thread's file records, besides its agent and its folder, of how the thread began.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Origin {
-    /// The worktree the daemon made for the thread, if it made one.
     pub worktree: Option<Worktree>,
-    /// The commit the thread's folder was at when the thread started, if Git could say, which what has changed in
-    /// the folder is told from.
+    /// What has changed in the folder is measured from it.
     pub started_at: Option<String>,
-    /// The project the thread started in, which a thread kept before projects were does not record.
+    /// None in a thread kept before projects existed.
     pub project: Option<ProjectId>,
 }
 
-/// A worktree the daemon made for a thread when it started, as the thread's file records it, so that the daemon knows
-/// what it made and may undo.
+/// Recorded so that the daemon knows what it made and may undo.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Worktree {
-    /// The worktree's top folder.
     pub path: String,
-    /// The branch the daemon made for it.
     pub branch: String,
-    /// The Git directory of the repository it is a worktree of, which all its worktrees share.
+    /// The repository's common Git directory, shared by all its worktrees.
     pub repository: String,
 }
 
-/// A thread file this daemon cannot read, and why. The file is left as it is.
 #[derive(Debug)]
 pub(crate) struct LoadError {
     path: PathBuf,
@@ -181,7 +120,6 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-/// A thread file's first line.
 #[derive(Serialize, Deserialize)]
 struct Header {
     format: String,
@@ -189,85 +127,71 @@ struct Header {
     id: ThreadId,
     agent: String,
     folder: String,
-    /// Whether the file records what the user has seen of the thread. The thread of a file kept before it did, until
-    /// one is recorded, counts as seen through its last turn to end, so that its history is not shown as unseen.
+    /// A file kept before this was recorded counts as seen through its last turn to end, so that its history is not
+    /// shown as unseen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     visits: bool,
-    /// The worktree `folder` is in, if the daemon made it for the thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree: Option<Worktree>,
-    /// As [`Origin::started_at`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     started_at: Option<String>,
-    /// What the start that made the thread was named by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     send_id: Option<SendId>,
-    /// The task the thread was started for, if it is a child thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delegated_from: Option<DelegatedFrom>,
-    /// As [`Origin::project`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project: Option<ProjectId>,
-    /// As [`Activity::made`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     made: Option<u64>,
 }
 
-/// The part of a header every version shares, read first so that a file of another version is named as one.
+/// Read first, so that a file of another version is reported as one.
 #[derive(Deserialize)]
 struct Identity {
     format: String,
     version: u32,
 }
 
-/// One line of a thread file after the header.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Change {
-    /// A change clients see too.
     Thread(ThreadEvent),
     Kept(Kept),
     HandedOver(HandedOver),
     Activity(Activity),
 }
 
-/// What the thread's agent asked to keep, such as a provider's session, which replaces what it kept before. Only
-/// the daemon reads it, and it hands it to the agent that answers the thread when the thread is next loaded.
+/// Only the daemon reads it. Each replaces the one before.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename = "agent_kept")]
 pub(crate) struct Kept {
     pub kept: String,
 }
 
-/// That the daemon is handing the waiting message `message` to the thread's agent, recorded before the agent is given
-/// it, so that a daemon that stops before the agent takes it up never gives it again. The message's turn opens in the
-/// conversation, with a change clients see, once the agent takes it up. Only the daemon reads it.
+/// Recorded before the agent is given the message, so that a daemon that stops before the agent takes it up never gives
+/// it again. Only the daemon reads it.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename = "handed_over")]
 pub(crate) struct HandedOver {
     pub message: ItemId,
 }
 
-/// When a thread was made and last sent a message, which a thread's file keeps for telling a pull request of its
-/// branch from one of an earlier use of the branch's name, and for how often to look the branch up, as T3 Code keeps
-/// them of a thread. As a line of the file it holds when the thread was last sent a message, written at each, so that
-/// the last one stands, and a file kept before these were holds none. Only the daemon reads it.
+/// A line of the thread's file, written at each message sent, so that the last one stands. Only the daemon reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Activity {
-    /// Checked as a line is read, as a tag on the struct would not be, so that a line of no kind the daemon knows does
-    /// not read as this one.
+    /// Checked as the line is read, which a tag on the struct would not be, so that a line of an unknown kind does not
+    /// read as this one.
     #[serde(rename = "type")]
     kind: ActivityLine,
-    /// When the thread was made, in milliseconds since the Unix epoch, by the daemon's clock, as the next is, which
-    /// the file's header holds.
+    /// Milliseconds since the Unix epoch by the daemon's clock, as is `resumed`. The file's header holds it, not this
+    /// line.
     #[serde(skip)]
     pub made: Option<u64>,
-    /// When someone last sent the thread a message: the user, an agent, or a scheduled task, and not the daemon.
+    /// Set by the user, an agent, or a scheduled task, never by the daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed: Option<u64>,
 }
 
-/// The kind of an [`Activity`] line, as the files that hold one name it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum ActivityLine {
     #[default]
@@ -276,22 +200,19 @@ enum ActivityLine {
 }
 
 impl Activity {
-    /// When the thread was last made or sent a message. None of a thread whose file keeps neither.
+    /// `None` for a thread whose file keeps neither.
     pub(crate) fn latest(self) -> Option<u64> {
         self.made.max(self.resumed)
     }
 
-    /// This, with the thread last sent a message at `at`.
     pub(crate) fn resumed_at(self, at: u64) -> Self {
         Self { resumed: Some(at), ..self }
     }
 }
 
 impl Store {
-    /// Opens the state in Lithium's home `home`, making the home if it is missing, and in it the state directory,
-    /// private to this user whether it is new or not, and the folder for worktrees. The home and that folder are left
-    /// as the user's settings make them, as T3 Code leaves its own. While the store is open no other may open the
-    /// same home; trying is a `WouldBlock` error.
+    /// The state directory is made private to this user whether it is new or not. While the store is open no other may
+    /// open the same home; trying is a `WouldBlock` error.
     pub fn open(home: &Path) -> io::Result<Self> {
         let home = Home::at(home);
         let directory = &home.userdata();
@@ -323,7 +244,7 @@ impl Store {
         let defaults = directory.join("defaults.json");
         let writer = directory.join("writer.json");
         let schedules = directory.join("schedules.json");
-        // What a daemon that died as it wrote any of them left.
+        // Left by a daemon that died as it wrote one of them.
         let _ = std::fs::remove_file(incoming(&projects));
         let _ = std::fs::remove_file(incoming(&accounts));
         let _ = std::fs::remove_file(incoming(&schedules));
@@ -357,10 +278,8 @@ impl Store {
         })))
     }
 
-    /// Writes what every thread the store has opened holds back, whether or not the thread is still held, and waits
-    /// until the disk has every thread's file, syncing each this daemon has changed since it was last synced. Each
-    /// thread records nothing once its file is saved. Another daemon may open the directory once every clone of the
-    /// store is gone. Returns whether the disk has every change the store recorded; each it lacks is said on stderr.
+    /// Another daemon may open the directory only once every clone of the store is gone. Returns whether the disk has
+    /// every change the store recorded.
     pub fn close(&self) -> bool {
         let mut open = self.0.open.write().expect("the store's state is consistent");
         let journals = std::mem::take(&mut *self.0.journals.lock().expect("the list of journals is consistent"));
@@ -369,17 +288,13 @@ impl Store {
         saved
     }
 
-    /// The store, kept open until the guard is dropped, or the error that it has closed.
     fn writing(&self) -> io::Result<RwLockReadGuard<'_, bool>> {
         let open = self.0.open.read().expect("the store's state is consistent");
         if *open { Ok(open) } else { Err(io::Error::other("the state has closed")) }
     }
 
-    /// Reads every thread file, each once, and hands `each` the thread it holds, read back as [`Self::load`] says,
-    /// or why it cannot be, in increasing order of id. Once every file has been read, the stored content none refers
-    /// to is removed, as a daemon that stopped part way through deleting a thread leaves; a file that holds no thread
-    /// this daemon can load, as one of a later version, still keeps what it refers to. Must be called before any
-    /// thread is deleted. The error is the failure to list the thread files. Blocks on the disk.
+    /// Must be called before any thread is deleted, since it ends by removing content no thread file refers to. A file
+    /// this daemon cannot load, as one of a later version, still keeps what it refers to. Blocks on the disk.
     pub(crate) fn load_threads(&self, mut each: impl FnMut(Result<LoadedThread, LoadError>)) -> io::Result<()> {
         for id in thread_ids(&self.0.threads)? {
             let path = self.thread_path(id);
@@ -397,59 +312,46 @@ impl Store {
         Ok(())
     }
 
-    /// Where the daemon keeps this machine's key and its pairings.
     pub(crate) fn machines(&self) -> &Path {
         &self.0.machines
     }
 
-    /// Where the daemon keeps its projects.
     pub(crate) fn projects(&self) -> &Path {
         &self.0.projects
     }
 
-    /// Where the daemon keeps the user's accounts with the providers.
     pub(crate) fn accounts(&self) -> &Path {
         &self.0.accounts
     }
 
-    /// Where the daemon keeps each account's own folder, by the account's id.
     pub(crate) fn profiles(&self) -> &Path {
         &self.0.profiles
     }
 
-    /// Where the daemon keeps what it remembers of the user's choices for new threads.
     pub(crate) fn remembered(&self) -> &Path {
         &self.0.remembered
     }
 
-    /// Where the daemon keeps the user's key for Linear, and the teams each project's issues come from.
     pub(crate) fn linear(&self) -> &Path {
         &self.0.linear
     }
 
-    /// Where the daemon keeps the permission mode new threads start in.
     pub(crate) fn defaults(&self) -> &Path {
         &self.0.defaults
     }
 
-    /// Where the daemon keeps who writes the text Lithium has written for the user.
     pub(crate) fn writer(&self) -> &Path {
         &self.0.writer
     }
 
-    /// Where the daemon keeps its scheduled tasks.
     pub(crate) fn schedules(&self) -> &Path {
         &self.0.schedules
     }
 
-    /// Lithium's home, which holds this state, the worktrees the daemon makes, and the threads without a project.
     pub(crate) fn home(&self) -> &Home {
         &self.0.home
     }
 
-    /// Starts a new, empty thread answered by the agent registered as `agent`, working in `folder`, which began as
-    /// `origin` says, with an id no thread has had, for the start its client named `send_id`. The error says why none
-    /// was started, and then no file of it is read as a thread.
     pub(crate) fn create(
         &self,
         agent: &str,
@@ -466,13 +368,10 @@ impl Store {
         }
     }
 
-    /// An id no thread has had, which no other thread is given, for a thread made later with [`Self::create_child`].
     pub(crate) fn reserve(&self) -> io::Result<ThreadId> {
         self.next_id()
     }
 
-    /// Starts the thread `id`, which [`Self::reserve`] gave, as [`Self::create`] does, as the child thread of the task
-    /// `from` names, its first message, `first`, waiting in it as its file is first kept.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_child(
         &self,
@@ -488,7 +387,6 @@ impl Store {
         self.make(&open, id, agent, folder, origin, send_id, Some((from, first)))
     }
 
-    /// The next id to give a thread.
     fn next_id(&self) -> io::Result<ThreadId> {
         let given = self
             .0
@@ -497,8 +395,6 @@ impl Store {
         Ok(ThreadId(given.map_err(|_| io::Error::other(format!("every thread id up to {MAX_ID} is taken")))?))
     }
 
-    /// Makes the file of the thread `id`, as [`Self::create`] and [`Self::create_child`] say, failing with
-    /// `AlreadyExists` where a file has that id, while the store is held `open`.
     #[allow(clippy::too_many_arguments)]
     fn make(
         &self,
@@ -533,8 +429,8 @@ impl Store {
             lines.extend(encode(&Change::Thread(first.clone())));
         }
         if let Err(error) = (&file).write_all(&lines) {
-            // Without its header whole the file is no thread, which the daemon, starting, says of it and leaves
-            // it, whether or not it goes.
+            // A file without its whole header is reported and left alone when the daemon starts, so this removal may
+            // fail.
             let _ = std::fs::remove_file(&path);
             return Err(error);
         }
@@ -565,8 +461,6 @@ impl Store {
         })
     }
 
-    /// Reads the thread `id` back from its file, as [`Self::load_threads`] does each, noting nothing of what it refers
-    /// to.
     #[cfg(test)]
     pub(crate) fn load(&self, id: ThreadId) -> Result<LoadedThread, LoadError> {
         let path = self.thread_path(id);
@@ -576,15 +470,12 @@ impl Store {
         }
     }
 
-    /// All that the file at `path` among the thread files holds.
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         let _open = self.writing()?;
         std::fs::read(path)
     }
 
-    /// The thread `id` as `contents`, all that its file at `path` held, say, as [`replay`] reads them. A last line
-    /// cut short, by a crash in the middle of writing it, is passed over, and cut away once the thread is resumed and
-    /// records a change.
+    /// A last line cut short by a crash is passed over, and cut away once the thread records a change.
     fn loaded(id: ThreadId, path: PathBuf, contents: Vec<u8>) -> Result<LoadedThread, LoadError> {
         let refuse = |reason: String| LoadError { path: path.clone(), reason };
         if id.0 > MAX_ID {
@@ -597,8 +488,6 @@ impl Store {
         Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, file })
     }
 
-    /// Goes on recording the thread `loaded` in its file. Once the store has closed, the thread records nothing, as any
-    /// thread then does.
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
         let LoadedThread { thread, next_item, kept, origin, handed, activity, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
@@ -608,48 +497,37 @@ impl Store {
         StoredThread { thread, next_item, kept, origin, handed, activity, journal: self.journal(&open, file) }
     }
 
-    /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
-    /// [`content::INLINE_LIMIT`] bytes stays in the conversation whole. Anything else is kept in a file named by its
-    /// SHA-256, written under another name and renamed into place once it is on disk, so a file under a real name is
-    /// always whole; content already kept is not written again. Longer text keeps its opening as a preview. Only a
-    /// thread the store has made or loaded, and not deleted, keeps content, which it is then noted to refer to.
-    /// Blocks on the disk.
+    /// Only a thread the store has made or loaded, and not deleted, keeps content. Blocks on the disk.
     pub(crate) fn keep(&self, thread: ThreadId, media_type: &str, bytes: Vec<u8>) -> io::Result<Attachment> {
         let _open = self.writing()?;
         self.0.content.keep(thread, media_type, bytes)
     }
 
-    /// Keeps the file `upload` the user attached to a message for `thread`, which an agent is then pointed to, in a
-    /// file named by its SHA-256 and the extension of its name, as [`Self::keep`] keeps content, and however small.
-    /// Blocks on the disk.
+    /// Kept in a file however small, since the agent is pointed to it. Blocks on the disk.
     pub(crate) fn keep_upload(&self, thread: ThreadId, upload: Upload) -> io::Result<Attachment> {
         let _open = self.writing()?;
         self.0.content.keep_upload(thread, upload)
     }
 
-    /// Where the file the user attached that `attachment` refers to is kept, if it is one.
     pub(crate) fn path_of(&self, attachment: &Attachment) -> Option<PathBuf> {
         self.0.content.path(attachment)
     }
 
-    /// The content kept as `hash`, whole. Blocks on the disk.
+    /// Blocks on the disk.
     pub(crate) fn kept(&self, hash: &ContentHash) -> io::Result<Vec<u8>> {
         let _open = self.writing()?;
         self.0.content.read(hash)
     }
 
-    /// Removes every stored content file no thread file refers to. Blocks on the disk.
+    /// Blocks on the disk.
     fn sweep(&self) -> io::Result<()> {
         let _open = self.writing()?;
         self.0.content.sweep()
     }
 
-    /// Deletes the thread `id`, whose journal is `journal`, from disk: once its id is written as given, so that no
-    /// thread is given it again, its file is removed, as the journal's [`Journal::remove`] says, and its removal
-    /// synced to disk, and then each content file no other thread refers to is removed. A crash before the file's removal is on disk leaves the thread whole, its file being written only by
-    /// appending; one after leaves at most content no thread refers to, which the next daemon's [`Self::sweep`]
-    /// removes. Where the removal cannot be synced, or a content file cannot be removed, the thread is deleted all the
-    /// same. The error says why nothing was deleted. Blocks on the disk.
+    /// The id is written as given first, so that no thread is given it again. A crash before the file's removal is on
+    /// disk leaves the thread whole; one after leaves at most content no thread refers to, which the next daemon's
+    /// [`Self::sweep`] removes. Blocks on the disk.
     pub(crate) fn delete(&self, id: ThreadId, journal: &Journal) -> io::Result<()> {
         let _open = self.writing()?;
         self.write_last_thread()?;
@@ -662,8 +540,6 @@ impl Store {
         Ok(())
     }
 
-    /// Writes the highest id given to a thread so far in `last-thread`, unless it holds that already, in a file
-    /// renamed into its place once on disk, so that it is never found cut short.
     fn write_last_thread(&self) -> io::Result<()> {
         let (path, written) = &self.0.last_thread;
         let mut written = written.lock().expect("the last thread's id is consistent");
@@ -680,8 +556,6 @@ impl Store {
         self.0.threads.join(format!("{}.jsonl", id.0))
     }
 
-    /// A journal over `file`, which this store closes, or which records nothing if the store, held as `open` while
-    /// the journal is made, has closed already.
     fn journal(&self, open: &RwLockReadGuard<'_, bool>, file: ThreadFile) -> Journal {
         let (journal, shared) = Journal::new(file);
         if **open {
@@ -693,14 +567,11 @@ impl Store {
     }
 }
 
-/// Where a file at `path` is written before it is renamed into place.
 fn incoming(path: &Path) -> PathBuf {
     path.with_extension("incoming")
 }
 
-/// Puts `bytes` at `path` in place of whatever is there, so that `path` never names less than all of them, even across
-/// a power cut: they are written to a file beside it, made private to the user, synced, and renamed over `path`, and
-/// then the directory is synced. What a failure leaves of that file is removed.
+/// `path` never names less than all of `bytes`, even across a power cut.
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let incoming = incoming(path);
     let write = || {
@@ -723,9 +594,7 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
-/// The id `last-thread`, at `path`, says was the highest given, or 0 if it is not there. Any other it cannot read an
-/// id from is refused, since a guess could give a deleted thread's id to another; it is only ever renamed into
-/// place whole, so only something other than the daemon leaves it so.
+/// Anything else unreadable is refused, since a guess could give a deleted thread's id to another.
 fn read_last_thread(path: &Path) -> io::Result<u64> {
     let why = match std::fs::read(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -750,7 +619,6 @@ fn read_last_thread(path: &Path) -> io::Result<u64> {
     ))
 }
 
-/// The directory `name` of the state `directory`, made private to the user if it is missing.
 fn private_directory(directory: &Path, name: &str) -> io::Result<PathBuf> {
     let path = directory.join(name);
     match DirBuilder::new().mode(0o700).create(&path) {
@@ -759,36 +627,28 @@ fn private_directory(directory: &Path, name: &str) -> io::Result<PathBuf> {
     }
 }
 
-/// The thread a file in the directory of threads is named for, if it is: only a name of an id as the id is written,
-/// as `12.jsonl` and never `012.jsonl`, so that no two files claim one thread.
+/// Only the id as it is written, as `12.jsonl` and never `012.jsonl`, so that no two files claim one thread.
 fn thread_id(name: &std::ffi::OsStr) -> Option<ThreadId> {
     let stem = name.to_str()?.strip_suffix(".jsonl")?;
     stem.parse::<u64>().ok().filter(|id| id.to_string() == stem).map(ThreadId)
 }
 
-/// The thread `id` as its file's `contents` hold them, read as the daemon reads the file back, or why they hold no
-/// thread, for a tool that follows a thread the daemon is writing. A last line the daemon has yet to finish is passed
-/// over.
+/// For a tool that follows a thread the daemon is writing; a last line the daemon has yet to finish is passed over.
 pub fn read_thread(id: ThreadId, contents: &[u8]) -> Result<Thread, String> {
     replay(id, contents).map(|replayed| replayed.thread)
 }
 
-/// What a thread file holds.
 struct Replayed {
     thread: Thread,
-    /// One more than the largest id any item the file holds a change of was given, rewound since or not, so that no
-    /// id is given again.
+    /// Counts items rewound since, so that no id is given again.
     next_item: u64,
     kept: Option<String>,
     origin: Origin,
     handed: Option<ItemId>,
     activity: Activity,
-    /// The length of the file's whole lines, all that was read.
     whole: usize,
 }
 
-/// Reads the thread `id` back from its file's `contents` by replaying its changes, passing over a last line cut
-/// short, or says why they hold no thread.
 fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
     let whole = contents.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
     let text = std::str::from_utf8(&contents[..whole]).map_err(|_| "it is not UTF-8 text".to_owned())?;
@@ -861,7 +721,6 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
     Ok(Replayed { thread, next_item, kept, origin, handed, activity, whole })
 }
 
-/// The ids of the thread files in `threads`, in increasing order, each named as [`thread_id`] says.
 fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
     let mut ids = Vec::new();
     for entry in std::fs::read_dir(threads)? {
@@ -879,12 +738,9 @@ pub(crate) mod tests {
 
     use lithium_testing::TestFolder;
 
-    /// The most a path inside a [`TestDirectory`] may add to its own, so that a socket may be bound at it.
+    /// Kept short so that a socket may be bound at any path inside.
     const LONGEST_INSIDE: usize = 32;
 
-    /// A test's home for Lithium, `0`, which is left for the store to make, inside a [`TestFolder`] of the test's
-    /// own, so that whatever the test keeps [beside](Self::beside) the home goes with it, and a socket may be bound
-    /// at any path of up to [`LONGEST_INSIDE`] bytes in it.
     pub(crate) struct TestDirectory(pub PathBuf, TestFolder);
 
     impl TestDirectory {
@@ -893,18 +749,14 @@ pub(crate) mod tests {
             Self(own.path().join("lithium"), own)
         }
 
-        /// The state directory, in the home.
         pub(crate) fn state(&self) -> PathBuf {
             Home::at(&self.0).userdata()
         }
 
-        /// A path named `name` outside the home, which goes with the test directory.
         pub(crate) fn beside(&self, name: &str) -> PathBuf {
             self.1.path().join(name)
         }
 
-        /// The path `inside` the test directory at which a socket is bound or reached, as [`TestFolder::socket`]
-        /// hands it out.
         #[track_caller]
         pub(crate) fn socket(&self, inside: &str) -> PathBuf {
             self.1.socket(inside)
@@ -914,29 +766,24 @@ pub(crate) mod tests {
             self.state().join(format!("threads/{id}.jsonl"))
         }
 
-        /// The lines of thread `id`'s file after its header.
         pub(crate) fn changes(&self, id: u64) -> Vec<String> {
             let text = std::fs::read_to_string(self.thread_file(id)).unwrap();
             text.lines().skip(1).map(str::to_owned).collect()
         }
     }
 
-    /// The store in `directory`, opened and started as a daemon starts it, every thread file read and none kept.
     pub(crate) fn started(directory: &TestDirectory) -> Store {
         let store = Store::open(&directory.0).unwrap();
         store.load_threads(drop).unwrap();
         store
     }
 
-    /// A thread file's header line for thread `id`, on the `test` agent in `/`, in format `version`, as the daemon
-    /// writes one now.
     pub(super) fn header(id: u64, version: u32) -> String {
         format!(
             "{{\"format\":\"lithium-thread\",\"version\":{version},\"id\":{id},\"agent\":\"test\",\"folder\":\"/\",\"visits\":true}}\n"
         )
     }
 
-    /// The lines of a thread with one complete exchange, and that thread.
     fn one_exchange() -> (String, Thread) {
         let lines = [
             r#"{"type":"message_waiting","item":0,"text":"Hi"}"#,
@@ -1010,8 +857,6 @@ pub(crate) mod tests {
         (lines.map(|line| format!("{line}\n")).concat(), thread)
     }
 
-    /// A thread kept before visits were recorded has its history read, where one kept since shows its last turn's end
-    /// unseen until the user sees it.
     #[test]
     fn a_thread_kept_before_visits_were_recorded_reads_back_as_seen_and_one_kept_since_as_it_was_seen() {
         let (changes, _) = one_exchange();
@@ -1038,8 +883,6 @@ pub(crate) mod tests {
         assert_eq!(stored.next_item, 2);
     }
 
-    /// A waiting message's id is taken when it is sent, before the items of the turn running then, so the next id
-    /// must lie above it too, or a later item would share it.
     #[test]
     fn the_next_item_takes_an_id_above_every_item_and_every_message_still_waiting() {
         let directory = TestDirectory::new();
@@ -1076,8 +919,6 @@ pub(crate) mod tests {
         assert_eq!(kept, [r#"{"type":"agent_kept","kept":"first"}"#, r#"{"type":"agent_kept","kept":"second"}"#]);
     }
 
-    /// A new thread's file is its header, which names the start that made it, so that a daemon that comes back
-    /// knows that start sent again for the one it made.
     #[tokio::test]
     async fn a_new_thread_is_its_header_alone_naming_its_start_and_reads_back_empty() {
         let directory = TestDirectory::new();
@@ -1118,8 +959,6 @@ pub(crate) mod tests {
         assert_eq!(text, whole + "{\"type\":\"turn_completed\"}\n");
     }
 
-    /// The commit a thread's folder was at when it started is kept in its header, and reads back with it; a thread
-    /// that has none, as one started where Git could say nothing, reads back with none.
     #[tokio::test]
     async fn the_commit_a_thread_started_at_is_kept_in_its_header_and_reads_back() {
         let directory = TestDirectory::new();
@@ -1144,9 +983,6 @@ pub(crate) mod tests {
         assert_eq!(store.load(ThreadId(2)).unwrap().origin.started_at, None);
     }
 
-    /// A thread's file as daemons before worktrees wrote it, whose header has no worktree, still loads: as the thread
-    /// it was, in no worktree the daemon made. A daemon of that time reads a file with a worktree as one in none,
-    /// since it reads past what it does not know of a header, and it neither writes a header nor removes a worktree.
     #[tokio::test]
     async fn a_file_written_before_worktrees_loads_as_a_thread_in_no_worktree() {
         let directory = TestDirectory::new();
@@ -1174,10 +1010,6 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(directory.thread_file(1)).unwrap(), contents);
     }
 
-    /// Only the last line can be torn by a crash; any other line that cannot be read means the file is not what
-    /// this daemon wrote, and replaying around it would misread the thread.
-    /// The refusal goes to the daemon's log, which holds no conversation content, so it says what kind of line
-    /// could not be read and where, never what the line held.
     #[test]
     fn a_refused_file_is_reported_by_where_and_how_it_is_unreadable_never_by_what_it_holds() {
         let directory = TestDirectory::new();
@@ -1259,8 +1091,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// An id read from disk is never trusted to have room after it: one bad file must not stop the daemon, and
-    /// every healthy thread with it.
     #[tokio::test]
     async fn a_file_whose_ids_leave_no_room_after_them_is_refused_and_the_rest_load() {
         let directory = TestDirectory::new();
@@ -1292,8 +1122,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A thread's file is found by its id's own name, so another spelling of the same number would be a second file
-    /// claiming the thread.
     #[test]
     fn only_a_file_named_for_an_id_as_the_id_is_written_is_a_thread() {
         let directory = TestDirectory::new();
@@ -1308,8 +1136,7 @@ pub(crate) mod tests {
         assert_eq!(loaded, [Some(ThreadId(1))]);
     }
 
-    /// A program this process is starting, held between its fork and its exec, when it holds a copy of every
-    /// descriptor the process had as it forked, until it is let go.
+    /// A child held between its fork and its exec, holding a copy of every descriptor the process had as it forked.
     struct Starting {
         forked: [libc::c_int; 2],
         go: [libc::c_int; 2],
@@ -1351,8 +1178,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Opens the store in `directory`, ends it with `end` while a program this process is starting holds a copy
-    /// of every descriptor the process has, and opens the directory again before the program runs.
     fn reopen_while_a_program_starts(directory: &Path, end: impl FnOnce(Store) -> Option<Store>) -> io::Result<Store> {
         let first = Store::open(directory).unwrap();
         let starting = Starting::new();
@@ -1363,10 +1188,6 @@ pub(crate) mod tests {
         reopened
     }
 
-    /// Starting a program copies every descriptor the process has into the child, and the copies last until the
-    /// program runs. A store that is gone must give its directory up all the same, so that a daemon restarted at
-    /// once never finds it in use. One that has only closed keeps it, since what its daemon started may still be
-    /// ending.
     #[test]
     fn a_store_frees_its_directory_once_gone_even_while_a_program_is_starting_and_not_once_only_closed() {
         let directory = TestDirectory::new();
@@ -1400,7 +1221,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A thread kept by `store` that refers to `image`, which it keeps, and the image's file.
     fn showing(directory: &TestDirectory, store: &Store, image: &[u8]) -> (ThreadId, Journal, PathBuf) {
         let StoredThread { thread, journal, .. } =
             store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
@@ -1411,9 +1231,6 @@ pub(crate) mod tests {
         (thread.id, journal, file)
     }
 
-    /// The case the outline names: two conversations show the same image, which is one file. Deleting one leaves
-    /// the image for the other, and deleting the other takes it, whether the threads were made by this store or
-    /// read back by one opened since.
     #[tokio::test]
     async fn an_image_two_threads_show_stays_until_both_are_deleted_whether_or_not_the_store_was_opened_since() {
         for reopened in [false, true] {
@@ -1442,8 +1259,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A client that still holds a deleted thread's id must never be shown another conversation under it, nor a
-    /// provider's session be resumed under it, so no id is given twice, though the thread deleted had the highest.
     #[tokio::test]
     async fn a_deleted_threads_id_is_never_given_again_though_it_was_the_highest() {
         let directory = TestDirectory::new();
@@ -1474,9 +1289,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A daemon that stopped after a thread's file was removed, and before its content was, leaves content no thread
-    /// refers to, which the next daemon removes. Content a thread file it cannot load refers to stays, as one a later
-    /// daemon wrote, so that a daemon run after a newer one leaves the newer one's threads whole.
     #[tokio::test]
     async fn content_no_thread_file_refers_to_is_swept_and_content_one_it_cannot_load_refers_to_stays() {
         let directory = TestDirectory::new();
@@ -1488,7 +1300,7 @@ pub(crate) mod tests {
             std::fs::remove_file(directory.thread_file(orphaned.0)).unwrap();
             (orphan, kept)
         };
-        // Of a later version, which this daemon refuses, yet refers to the second image as that version writes it.
+        // Of a later version, which this daemon refuses, yet refers to the second image.
         let later =
             format!("{}{{\"refers_to\":\"{}\"}}\n", header(2, VERSION + 1), kept.file_name().unwrap().display());
         std::fs::write(directory.thread_file(2), later).unwrap();
@@ -1502,8 +1314,6 @@ pub(crate) mod tests {
         assert!(kept.exists(), "content a thread file of a later version refers to was removed");
     }
 
-    /// Once every id has been given, a start is refused and takes none, so `last-thread`, written as a thread is
-    /// deleted, holds an id its reader takes, and the daemon starts again on the state.
     #[tokio::test]
     async fn a_start_refused_for_want_of_an_id_takes_none_and_the_state_opens_again() {
         let directory = TestDirectory::new();
@@ -1523,9 +1333,6 @@ pub(crate) mod tests {
         assert!(Store::open(&directory.0).is_ok(), "the state no longer opens");
     }
 
-    /// A `last-thread` the daemon cannot read an id from is refused, since a guess could give a deleted thread's id
-    /// to another, and the refusal says what the user can do. What a daemon that died as it wrote the file left
-    /// beside it is removed, and the file read as it was.
     #[tokio::test]
     async fn a_damaged_last_thread_is_refused_saying_what_to_do_and_one_left_half_written_is_passed_over() {
         let directory = TestDirectory::new();

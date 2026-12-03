@@ -1,39 +1,29 @@
-//! The words a thread's page gives the user's usage limits on its agent's provider account, as the daemon last heard
-//! of them, and how full the thread's context window is: for its session row from the fullest to the least, to choose
-//! among as its room allows, and for its details a window at a time, in the same words and colours.
-
 use crate::fit::columns;
 use lithium_protocol::{Context, Heard, Limits, Models};
 use opentui::prelude::*;
 use opentui::style::Span;
 use std::cmp::Reverse;
 
-/// How old a report of the limits is before the page says how old, since a number that old may no longer hold.
 const OLD_AFTER: u64 = 15 * 60;
 
-/// How much of a window is used before it shows in the colour of a warning, as Claude Code warns.
+/// Claude Code warns from here.
 const NEAR: u8 = 75;
 
-/// What says that nothing has been heard yet, of the limits or of how full the context window is.
 pub const NOT_YET_KNOWN: &str = "not yet known";
 
-/// What says of the limits that the agent's provider offers no way to hear of them.
 const NO_SOURCE: &str = "no source";
 
-/// What says of the limits that the agent's provider, asked, said none.
 const NOT_AVAILABLE: &str = "not available";
 
-/// The ways to say a thread's limits, each fullest first, and each the same as the one before it or less of it.
+/// Each list runs fullest first, each form saying no more than the one before it.
 pub struct Said {
-    /// Those that give way before the model and the mode do.
+    /// Give way before the model and the mode do.
     pub fuller: Vec<Form>,
-    /// Those the row keeps after the model and the mode have given way: of limits heard, the most used window, with
-    /// how old the report is once that matters, since a number shown without its age would seem to hold now, and
-    /// last that window alone.
+    /// Kept after the model and the mode have given way. The age stays with the number while it matters, since a number
+    /// without its age would seem to hold now.
     pub kept: Vec<Form>,
 }
 
-/// One way to say the limits, a window at a time, each in its colour.
 #[derive(Clone)]
 pub struct Form(pub Vec<Span<'static>>);
 
@@ -43,11 +33,7 @@ impl Form {
     }
 }
 
-/// The ways to say `limits` at `now`, in seconds since the Unix epoch, in the theme's muted colour. Limits heard give
-/// way first by when each window resets, and with that a window that says nothing else; then by every window but the
-/// most used; and then, once the model and the mode have, by how old the report is. Words that say nothing is known of
-/// the limits give way before the model and the mode. A window near its limit is in the colour of a warning, and one at
-/// its limit in the colour of an error.
+/// `now` is seconds since the Unix epoch.
 pub fn said(limits: &Limits, now: u64, theme: &Theme) -> Said {
     let words = |text: &str| Said { fuller: vec![Form(vec![text.to_owned().fg(theme.muted)])], kept: Vec::new() };
     let windows = match limits {
@@ -57,7 +43,7 @@ pub fn said(limits: &Limits, now: u64, theme: &Theme) -> Said {
         Limits::Heard { windows } => windows,
     };
     let windows: Vec<Window> = windows.iter().map(|heard| Window::of(heard, now)).collect();
-    // The first of the most used, as a window whose use is not known comes after every other.
+    // `Reverse` puts a window whose use is unknown after every other.
     let Some(most) = windows.iter().min_by_key(|window| Reverse(window.used)) else {
         return Said { fuller: Vec::new(), kept: Vec::new() };
     };
@@ -76,25 +62,19 @@ pub fn said(limits: &Limits, now: u64, theme: &Theme) -> Said {
     }
 }
 
-/// A window of the limits, as a thread's details say it.
 pub struct Gauge {
     pub name: String,
-    /// How much of it is used, in percent, and the colour that says so, where that is known and still holds.
+    /// Percent; `None` where unknown or the window has reset since.
     pub used: Option<(u8, Color)>,
-    /// When it resets, or that it has, where the provider said when.
     pub reset: Option<String>,
 }
 
-/// What a thread's details say of its limits.
 pub enum Gauged {
-    /// That nothing is known of them, and why.
     Unknown(&'static str),
-    /// Each window heard, and how long ago the oldest of them was, once that matters.
     Heard { windows: Vec<Gauge>, age: Option<String> },
 }
 
-/// What a thread's details say of `limits` at `now`, in seconds since the Unix epoch: every window, each in the words
-/// and the colour [`said`] gives it.
+/// `now` is seconds since the Unix epoch.
 pub fn gauged(limits: &Limits, now: u64, theme: &Theme) -> Gauged {
     let windows = match limits {
         Limits::NoSource => return Gauged::Unknown(NO_SOURCE),
@@ -112,17 +92,12 @@ pub fn gauged(limits: &Limits, now: u64, theme: &Theme) -> Gauged {
     Gauged::Heard { windows: windows.into_iter().map(gauge).collect(), age }
 }
 
-/// How full a context window is, as the session row and a thread's details both say it.
 pub struct Fill {
-    /// The tokens used, as T3 Code writes a count.
     pub used: String,
-    /// Where the provider says the window's size: the size, likewise; how full the window is, in percent, at most a
-    /// hundred, as T3 Code has it; and the colour that says so, of a warning from 80% full and of an error from 90%,
-    /// as T3 Code colours it.
+    /// The window's size, the percent used, and its colour; `None` where the provider gives no size.
     pub of: Option<(String, u8, Color)>,
 }
 
-/// How full `context` is.
 pub fn fill(Context { used, size }: Context, theme: &Theme) -> Fill {
     let of = size.filter(|size| *size > 0).map(|size| {
         let full = (used as f64 / size as f64 * 100.0).round().min(100.0) as u8;
@@ -136,9 +111,7 @@ pub fn fill(Context { used, size }: Context, theme: &Theme) -> Fill {
     Fill { used: tokens(used), of }
 }
 
-/// `said`, with how full the context window is in front of the fullest of it, as the fullest of all, so that it gives
-/// way first. It says the tokens used, against the window's size where that is known, as T3 Code says them, in the
-/// colour [`fill`] gives it.
+/// The context goes in front of the fullest form, so it gives way first.
 pub fn with_context(mut said: Said, context: Option<Context>, theme: &Theme) -> Said {
     let Some(context) = context else { return said };
     let (words, color) = match fill(context, theme) {
@@ -154,8 +127,6 @@ pub fn with_context(mut said: Said, context: Option<Context>, theme: &Theme) -> 
     said
 }
 
-/// A count of tokens, as T3 Code writes one: whole under a thousand, in thousands with a tenth under ten thousand,
-/// in whole thousands under a million, and in millions with a tenth from there.
 fn tokens(count: u64) -> String {
     let tenths = |value: f64, unit: &str| format!("{}{unit}", format!("{value:.1}").trim_end_matches(".0"));
     if count < 1_000 {
@@ -169,7 +140,6 @@ fn tokens(count: u64) -> String {
     }
 }
 
-/// `windows`, each in the words `said` gives it.
 fn form(windows: &[&Window], theme: &Theme, said: fn(&Window) -> String) -> Form {
     let mut spans = Vec::new();
     for window in windows {
@@ -181,7 +151,6 @@ fn form(windows: &[&Window], theme: &Theme, said: fn(&Window) -> String) -> Form
     Form(spans)
 }
 
-/// The colour of a window `used` percent used: of a warning near its limit, and of an error at it.
 fn color(used: Option<u8>, theme: &Theme) -> Color {
     match used {
         Some(100..) => theme.error,
@@ -190,23 +159,20 @@ fn color(used: Option<u8>, theme: &Theme) -> Color {
     }
 }
 
-/// How long ago the oldest of `windows` was heard, once that matters.
 fn age(windows: &[&Window], now: u64) -> Option<String> {
     let oldest = windows.iter().map(|window| window.heard).min().unwrap_or(now);
     let age = now.saturating_sub(oldest);
     (age >= OLD_AFTER).then(|| format!("{} ago", duration(age)))
 }
 
-/// `form`, which says `windows`, and how long ago the oldest of them was heard, once that matters.
 fn aged(Form(mut spans): Form, windows: &[&Window], now: u64, theme: &Theme) -> Form {
     spans.extend(age(windows, now).map(|age| format!(" ({age})").fg(theme.muted)));
     Form(spans)
 }
 
-/// A window, as the page says it.
 struct Window {
     name: String,
-    /// How much is used, unless the provider did not say, or the window has reset since.
+    /// Percent; `None` where the provider did not say or the window has reset since.
     used: Option<u8>,
     resets: Reset,
     heard: u64,
@@ -215,12 +181,10 @@ struct Window {
 enum Reset {
     Unknown,
     In(u64),
-    /// What was heard of the window no longer holds.
     Passed,
 }
 
 impl Window {
-    /// The window `heard` at `now`.
     fn of(Heard { limit, heard }: &Heard, now: u64) -> Self {
         let used = limit.used().map(|used| used.percent());
         let (used, resets) = match limit.resets() {
@@ -240,12 +204,10 @@ impl Window {
         Self { name: format!("{}{models}", length(window.minutes.get())), used, resets, heard: *heard }
     }
 
-    /// Whether it says more of itself than when it resets.
     fn says_more_than_its_reset(&self) -> bool {
         self.used.is_some() || matches!(self.resets, Reset::Passed)
     }
 
-    /// When it resets, or that it has, where the provider said when.
     fn reset(&self) -> Option<String> {
         match self.resets {
             Reset::Unknown => None,
@@ -254,7 +216,6 @@ impl Window {
         }
     }
 
-    /// The window's name, how much of it is used, and when it resets.
     fn whole(&self) -> String {
         match (self.used, self.reset()) {
             (Some(used), Some(reset)) => format!("{} {used}%, {reset}", self.name),
@@ -262,7 +223,6 @@ impl Window {
         }
     }
 
-    /// The window's name and how much of it is used, or else when it resets, or that it has.
     fn used(&self) -> String {
         match (self.used, self.reset()) {
             (Some(used), _) => format!("{} {used}%", self.name),
@@ -272,7 +232,6 @@ impl Window {
     }
 }
 
-/// A window `minutes` long, in the fewest words: in days, hours, or minutes, whichever it is whole in.
 fn length(minutes: u32) -> String {
     match minutes {
         minutes if minutes % (24 * 60) == 0 => format!("{}d", minutes / (24 * 60)),
@@ -281,8 +240,6 @@ fn length(minutes: u32) -> String {
     }
 }
 
-/// `seconds` in one unit, rounded down: in days from two days, in hours from two hours, and else in minutes, at least
-/// one.
 pub(crate) fn duration(seconds: u64) -> String {
     match (seconds / 86_400, seconds / 3600, seconds / 60) {
         (days, ..) if days >= 2 => format!("{days}d"),
@@ -306,7 +263,6 @@ mod tests {
         Heard { limit: Limit::new(window, used, resets.map(|resets| NOW + resets)).unwrap(), heard: NOW - ago }
     }
 
-    /// Each way to say the limits, as its words and the colour of each window in it, fullest first.
     fn shown(app: &App, windows: Vec<Heard>) -> Vec<(String, Vec<Option<Color>>)> {
         let said = said(&Limits::Heard { windows }, NOW, &app.theme());
         assert_eq!(said.kept.len(), 2, "limits heard gave way before the model and the mode");
@@ -322,8 +278,6 @@ mod tests {
         shown(app, windows).into_iter().map(|(text, _)| text).collect()
     }
 
-    /// A window near its limit takes the theme's warning colour and one at it the error's, and nothing else of the
-    /// limits is louder than the theme's muted colour; the most used window is the one kept last.
     #[test]
     fn a_window_near_or_at_its_limit_alone_takes_the_colour_that_says_so() {
         let app = TestApp::new(80, 10);
@@ -349,10 +303,6 @@ mod tests {
         assert_eq!(near[1].1, [muted, warning]);
     }
 
-    /// What the provider left out is not said and never shown as nothing used; a window that has reset says so; a
-    /// window that says only when it resets gives way with the reset times; and the age of the oldest window said
-    /// shows once it is a quarter of an hour old, in every form but the last, and counts only the windows the form
-    /// says.
     #[test]
     fn a_window_says_only_what_was_heard_of_it_that_still_holds() {
         let app = TestApp::new(80, 10);
@@ -374,7 +324,6 @@ mod tests {
         );
     }
 
-    /// Limits of which nothing is known but when they reset are said by when the first resets, and that is kept.
     #[test]
     fn a_window_that_says_only_when_it_resets_is_kept_when_no_window_says_more() {
         let app = TestApp::new(80, 10);
@@ -387,7 +336,6 @@ mod tests {
         );
     }
 
-    /// A window is named by its length in the fewest words, and by the models it alone counts.
     #[test]
     fn a_window_is_named_by_its_length_and_the_models_it_counts() {
         let names: Vec<String> = [(10_080, None), (300, None), (90, None), (1440, Some(Models::Opus))]

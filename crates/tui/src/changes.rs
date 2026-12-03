@@ -1,12 +1,6 @@
-//! What has changed in a thread's folder, which ctrl+o opens beside the thread: since when, the files that changed
-//! with how many lines each gained and lost, and the change of the file chosen, in one column or side by side. Left and
-//! right choose instead one turn's own changes, as T3 Code's list of turns does, and back to all since the start.
-//!
-//! The daemon reads what changed when asked, and the view shows that until it is asked again. What the daemon sends is
-//! from outside, so it is cleaned where it enters the view, once, and the view's own words are built only of what is
-//! clean: the commit, each path, and a reason as one line each, as they are taken, and each line of a change, from
-//! the folder, as [`printable`] leaves it, broken to fit, its every space kept, as it is laid out in rows. Only the
-//! rows that fit are given widgets, so a change of thousands of lines costs what a screenful does.
+//! What the daemon sends is from outside, so it is cleaned once, where it enters the view: the commit, each path, and a
+//! reason as one line each as they are taken, and each line of a change through [`printable`] as it is laid out in
+//! rows. Only the rows that fit are given widgets, so a change of thousands of lines costs what a screenful does.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::fit::{broken, columns, cut_end, cut_start, one_line, printable, shown_reason, wrapped};
@@ -22,30 +16,22 @@ use opentui::prelude::*;
 use opentui::style::Span;
 use opentui::widget::DiffColors;
 
-/// The fewest columns a terminal needs for a change to show side by side: two halves of an 80-column terminal's
-/// gutters and code each, of at least 36 columns of code.
 pub const SIDE_BY_SIDE_LEAST: u16 = 80;
 
-/// What the screen is to do for a key in the view.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
-    /// Go back to the thread.
     Back,
-    /// Ask the daemon what changed in the thread's folder again.
     Read,
 }
 
-/// What the view knows of the changes of the thread it shows them for.
 enum State {
     Reading,
     Read(Diff),
-    /// Why there are none to show, in the interface's words, the daemon's after them.
     Refused(String),
 }
 
 pub struct Changes {
     pub view: View,
-    /// Along the top, what the changes are of and where reading them stands.
     bar: View,
     title: Text,
     status: Text,
@@ -54,42 +40,30 @@ pub struct Changes {
     rule: Text,
     rows: View,
     keys: Text,
-    /// What the keys line names, which the keys view lists whole.
     pub named: KeysLine,
-    /// The thread whose changes show, and what is known of them.
     thread: Option<ThreadAt>,
-    /// The turns of the thread that have ended, by the item that opened each, the oldest first, and the one whose own
-    /// changes show, if one is chosen rather than all since the start.
+    /// By the item that opened each, the oldest first.
     turns: Vec<ItemId>,
     turn: Option<ItemId>,
     state: State,
-    /// The number of the latest request for them, the only one whose answer is taken.
     asked: u64,
-    /// The path of the file chosen as they are read again, which stays chosen if it is among them, as the daemon
-    /// sent it, since two paths may show alike.
+    /// As the daemon sent it, since two paths may show alike once cleaned.
     keep: Option<String>,
-    /// The paths of the files read, as the daemon sent them, in their order.
     sent: Vec<String>,
-    /// The file chosen, and which of its rows show.
     chosen: usize,
     change: Window,
-    /// Which of the files show in their list.
     listed: Window<usize>,
     side_by_side: bool,
-    /// The rows of the file chosen, as last laid out, for the width and the way they were laid out for.
     laid: Option<Laid>,
-    /// Where it draws.
     room: Room,
 }
 
-/// How many rows of the page each part of the view gets, but the bar, the notes, and the keys.
 struct Parts {
     listed: usize,
     rule: bool,
     change: usize,
 }
 
-/// The rows of one file's change, laid out for a width, in one column or side by side.
 struct Laid {
     file: usize,
     width: u16,
@@ -98,17 +72,19 @@ struct Laid {
     rows: Vec<Row>,
 }
 
-/// A line's number in a file, as a hunk counts it: from its header's, read as no more than `u32::MAX`, one more for each
-/// line after it, of which a hunk holds fewer than a `usize` counts, so that no count overflows.
+/// A header's number is read as no more than `u32::MAX`, and a hunk holds fewer lines than a `usize` counts, so no
+/// count overflows.
 type Number = u64;
 
-/// A row of a file's change as it shows.
 enum Row {
-    /// A hunk's opening line, or what is said of a change that does not show.
     Whole(String, Tone),
-    /// One piece of a line in one column, with the lines it is in the file before and after, on its first piece.
-    Line { old: Option<Number>, new: Option<Number>, kind: Kind, text: String },
-    /// Side by side: what was on the left, and what is on the right.
+    /// Numbers only on a line's first piece.
+    Line {
+        old: Option<Number>,
+        new: Option<Number>,
+        kind: Kind,
+        text: String,
+    },
     Pair(Option<Half>, Option<Half>),
 }
 
@@ -123,7 +99,7 @@ enum Kind {
     Context,
     Added,
     Removed,
-    /// A line Git adds of the one before it, that it has no line break at its end.
+    /// Git's note that the line before it has no line break at its end.
     Note,
 }
 
@@ -133,14 +109,12 @@ enum Tone {
     Said,
 }
 
-/// A line of a file's hunks, as Git writes it.
 enum Hunked<'a> {
     Header { old: Number, new: Number, text: &'a str },
     Line(Kind, &'a str),
 }
 
 impl Changes {
-    /// A view of no changes, hidden.
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").bold().wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
@@ -189,9 +163,7 @@ impl Changes {
         }
     }
 
-    /// Shows the changes of `thread`, whose ended turns are `turns`, as being read, from the first file once they are,
-    /// unless they are its again, and gives the number of the request that reads them, the one answer to which is
-    /// taken, and the turn whose own changes they are, if one is chosen and still in the thread.
+    /// Returns the request's number, and the turn chosen if it is still in the thread.
     pub fn reading(&mut self, thread: ThreadAt, turns: Vec<ItemId>) -> (u64, Option<ItemId>) {
         if self.thread == Some(thread) {
             if let State::Read(_) = &self.state {
@@ -210,9 +182,7 @@ impl Changes {
         (self.asked, self.turn)
     }
 
-    /// Takes what the daemon said of the changes for the request numbered `request`, if it is the latest and not yet
-    /// answered, and says whether it is. The file chosen stays chosen, if it is still among them, and else the one now
-    /// in its row.
+    /// Returns whether it was taken: only the latest request's first answer is.
     pub fn answered(&mut self, app: &App, request: u64, said: Result<&Diff, &str>) -> bool {
         if request != self.asked || !matches!(self.state, State::Reading) {
             return false;
@@ -230,14 +200,12 @@ impl Changes {
         true
     }
 
-    /// Takes it that the daemon will not answer what is being read, for `why`.
     pub fn unanswered(&mut self, app: &App, why: &str) {
         if matches!(self.state, State::Reading) {
             self.state = refused(app, why);
         }
     }
 
-    /// Acts on `key`, and says what the screen is to do for it, if anything.
     pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Asked> {
         if key.matches("escape") || back {
             return Some(Asked::Back);
@@ -294,23 +262,17 @@ impl Changes {
         None
     }
 
-    /// Chooses the file on `row`, if it is one of the files listed, as a click on it does, and no more: its change
-    /// shows from its first row, as tab leaves it.
     pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
         self.chosen = self.listed.pointed(row)?;
         self.change.to_first();
         Some(Pointed::Marked)
     }
 
-    /// Shows the files and the change of the one chosen from their first rows.
     fn to_first(&self) {
         self.change.to_first();
         self.listed.to_first();
     }
 
-    /// How the page's rows go, but the bar's, the notes', and the keys': to the list of files, a third of them at
-    /// most but always the file chosen, then the rule, then the change of the file chosen; or, with no row left for
-    /// the change, all to the list, with no rule above nothing.
     fn parts(&self, app: &App) -> Parts {
         let (width, height) = self.room.size();
         let notes = self.notes(app, width).len();
@@ -326,7 +288,6 @@ impl Changes {
         }
     }
 
-    /// How many files the changes hold, none until they are read.
     fn files_read(&self) -> usize {
         match &self.state {
             State::Read(diff) => diff.files.len(),
@@ -334,18 +295,13 @@ impl Changes {
         }
     }
 
-    /// Whether the change of a file shows side by side: if asked, and the terminal is wide enough.
     fn shows_side_by_side(&self, width: u16) -> bool {
         self.side_by_side && width >= SIDE_BY_SIDE_LEAST
     }
 
-    /// What the view says under its bar, in lines of the page's width: that the changes are from the commit the
-    /// folder is at now, each bound that cut them, and that a terminal too narrow shows one column. A page too short
-    /// for them all whole keeps a line, cut to fit, of each that says the changes shown are not all of them, and
-    /// nothing of the others, so that the change gives way before they do; and one too short even for those, as many
-    /// as leave a row for the bar and one for the keys.
+    /// Notes that say the changes shown are not all of them never give way: on a short page each keeps one line, cut to
+    /// fit, and the change gives way instead.
     fn notes(&self, app: &App, width: u16) -> Vec<String> {
-        // Each that says the changes shown are not all of them.
         let mut partial = Vec::new();
         if let State::Read(diff) = &self.state {
             if let Since::Now(_) = diff.since {
@@ -380,12 +336,11 @@ impl Changes {
         partial.iter().take(fits).map(|note| cut_end(app, note, room)).collect()
     }
 
-    /// The rows the keys take, as last drawn, and one before they ever are.
+    /// One before they are first drawn.
     fn keys_rows(&self) -> usize {
         self.named.rows().max(1)
     }
 
-    /// The keys that work in the view now, with `threads`, `terminal`, and `panes` as [`Self::draw`] has them.
     fn key_names(&mut self, app: &App, reachable: bool, [threads, terminal, panes]: &[Option<Hint>; 3]) -> Vec<Hint> {
         let (width, files, parts) = (self.room.width(), self.files_read(), self.parts(app));
         let scrolls = parts.change > 0 && self.chosen_rows(app) > parts.change;
@@ -405,11 +360,6 @@ impl Changes {
         keys.into_iter().flatten().collect()
     }
 
-    /// Draws the view as it stands, with the word for the link to the daemon while it is `down`, and the keys that
-    /// read the changes again and open the thread's terminal only while the daemon is `reachable`. `others` name the
-    /// keys that show the list, open the terminal in its place, and give the next pane the keys, as the keys line names
-    /// them, where a key does. The bar is `lit` while the view's pane has the keys, as the row chosen is, and is a
-    /// panel's otherwise.
     pub fn draw(&mut self, app: &App, down: Option<&str>, reachable: bool, lit: bool, others: [Option<Hint>; 3]) {
         let theme = app.theme();
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
@@ -447,7 +397,8 @@ impl Changes {
             .set_text(notes.join("\n"))
             .height(u16::try_from(notes.len()).unwrap_or(0))
             .visible(!notes.is_empty());
-        // Whether the change scrolls depends on the rows the keys leave it, and the keys name it only where it does.
+        // The keys name scrolling only where the change scrolls, which depends on the rows the keys leave it, so they
+        // are named again if their rows changed.
         let rows = self.keys_rows();
         let keys = self.key_names(app, reachable, &others);
         self.keys.set_text(self.named.row(app, keys, usize::from(width)));
@@ -484,7 +435,6 @@ impl Changes {
         self.draw_change(app, parts.change);
     }
 
-    /// The turn the item `turn` opened as the title names it: the latest, as T3 Code names it, or by its number.
     fn turn_name(&self, turn: ItemId) -> String {
         match self.turns.iter().position(|opened| *opened == turn) {
             Some(at) if at + 1 == self.turns.len() => "the latest turn".to_owned(),
@@ -493,7 +443,6 @@ impl Changes {
         }
     }
 
-    /// Draws the list of files in `room` rows, from the one that keeps the file chosen in view.
     fn draw_files(&mut self, app: &App, room: usize) {
         let theme = app.theme();
         let State::Read(diff) = &self.state else { return };
@@ -523,8 +472,7 @@ impl Changes {
         }
     }
 
-    /// How many rows the change of the file chosen takes, laying it out first if it has not been for this width and
-    /// way; none if no file is chosen.
+    /// Lays the change out first if it has not been for this width and way.
     fn chosen_rows(&mut self, app: &App) -> usize {
         let State::Read(diff) = &self.state else { return 0 };
         let Some(file) = diff.files.get(self.chosen) else { return 0 };
@@ -540,7 +488,6 @@ impl Changes {
         self.laid.as_ref().map_or(0, |laid| laid.rows.len())
     }
 
-    /// Draws the change of the file chosen in `room` rows, from the first shown, as [`Self::chosen_rows`] laid it out.
     fn draw_change(&mut self, app: &App, room: usize) {
         if self.chosen_rows(app) == 0 {
             return;
@@ -551,7 +498,6 @@ impl Changes {
         }
     }
 
-    /// The widget that shows `row` of `laid`.
     fn drawn(&self, app: &App, laid: &Laid, row: &Row) -> View {
         let theme = app.theme();
         let colors = &crate::theme::diff(&theme);
@@ -589,7 +535,6 @@ impl Changes {
         line
     }
 
-    /// The widget that shows one side of a row side by side, `width` columns wide: `half` of a line, or nothing.
     fn pane(&self, app: &App, laid: &Laid, half: Option<&Half>, width: usize) -> View {
         let theme = app.theme();
         let colors = &crate::theme::diff(&theme);
@@ -611,14 +556,12 @@ impl Changes {
     }
 }
 
-/// The columns of the left and the right side of a row side by side, on a page `width` columns wide: all inside its
-/// margins but the three that part them.
+/// The 5 is the two margins and the three columns that part the sides.
 fn halves(width: u16) -> (usize, usize) {
     let inside = usize::from(width).saturating_sub(5);
     (inside / 2, inside - inside / 2)
 }
 
-/// `bytes` as a size the user reads.
 fn size(bytes: u64) -> String {
     match bytes {
         bytes if bytes >= 1024 * 1024 && bytes % (1024 * 1024) == 0 => format!("{} MiB", bytes / (1024 * 1024)),
@@ -627,8 +570,6 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// How `file`'s lines changed, as its row in the list of files says it: how many it gained and lost, or that it is
-/// binary; or nothing where that is not known.
 fn counts(file: &FileDiff) -> String {
     match (&file.lines, &file.contents) {
         (Some(lines), _) => format!("+{} -{}", lines.added, lines.removed),
@@ -637,7 +578,6 @@ fn counts(file: &FileDiff) -> String {
     }
 }
 
-/// `file`'s path, after the path it had for a file Git takes as renamed or copied.
 fn path_shown(file: &FileDiff) -> String {
     match &file.from {
         Some(from) => format!("{from} → {}", file.path),
@@ -645,8 +585,6 @@ fn path_shown(file: &FileDiff) -> String {
     }
 }
 
-/// `diff` as the view keeps it, each piece of text in it that a sentence or a row is built of as [`one_line`] leaves
-/// it: the commit and every path. The lines of each change are cleaned as each is laid out in rows of its own.
 fn cleaned(app: &App, diff: &Diff) -> Diff {
     let since = match &diff.since {
         Since::Started(commit) => Since::Started(one_line(app, commit)),
@@ -665,12 +603,10 @@ fn cleaned(app: &App, diff: &Diff) -> Diff {
     Diff { since, files, cut: diff.cut.clone() }
 }
 
-/// That the changes cannot show, for `reason`, from outside, as [`shown_reason`] leaves it.
 fn refused(app: &App, reason: &str) -> State {
     State::Refused(format!("Cannot show the changes: {}", shown_reason(app, reason)))
 }
 
-/// The letter for `change`, as Git's own short status names it, and its color.
 fn letter(change: Change, theme: &Theme, colors: &DiffColors) -> (&'static str, Color) {
     match change {
         Change::Added => ("A", colors.added_sign),
@@ -692,7 +628,6 @@ fn background(kind: Kind, colors: &DiffColors) -> Color {
     }
 }
 
-/// The sign of a line of `kind`, on its first piece, or the space in its place.
 fn sign(kind: Kind, first: bool, colors: &DiffColors) -> Span<'static> {
     match (kind, first) {
         (Kind::Added, true) => "+ ".fg(colors.added_sign),
@@ -708,7 +643,6 @@ fn text_span(text: &str, kind: Kind, theme: &Theme) -> Span<'static> {
     }
 }
 
-/// What is said of a file whose change shows no lines, if its change does not show.
 fn said(file: &FileDiff) -> Option<String> {
     Some(match &file.contents {
         Contents::Hunks(hunks) if !hunks.is_empty() => return None,
@@ -727,7 +661,6 @@ fn said(file: &FileDiff) -> Option<String> {
     })
 }
 
-/// The rows of `file`'s change, the `number` in its list, for a page `width` columns wide, side by side if asked.
 fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: bool) -> Laid {
     let inside = usize::from(width).saturating_sub(2);
     let laid = |digits, rows| Laid { file: number, width, side_by_side, digits, rows };
@@ -776,7 +709,6 @@ fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: 
     laid(digits, rows)
 }
 
-/// A line on one side of a change side by side, with its number on that side, if it has one.
 #[derive(Clone, Copy)]
 struct Side<'a> {
     number: Option<Number>,
@@ -784,9 +716,6 @@ struct Side<'a> {
     text: &'a str,
 }
 
-/// The rows of `hunked` side by side, in `inside` columns, with `room` columns of text on the left and on the
-/// right: each context line on both sides, each line removed on the left beside each line added in its place on the
-/// right, and each line broken to fit, beside as many rows as the other side's takes.
 fn pair_rows(app: &App, hunked: &[Hunked], inside: usize, room: (usize, usize), rows: &mut Vec<Row>) {
     let (mut old, mut new) = (0, 0);
     // The lines removed and added since the last line on both sides, which pair up once the next comes.
@@ -817,7 +746,7 @@ fn pair_rows(app: &App, hunked: &[Hunked], inside: usize, room: (usize, usize), 
                 added.push(Side { number: Some(new), kind: Kind::Added, text });
                 new += 1;
             }
-            // Of the line before it, on its side, or on both after a line on both.
+            // Belongs to the line before it: on its side, or on both after a line on both.
             Hunked::Line(Kind::Note, text) => {
                 let note = Side { number: None, kind: Kind::Note, text };
                 match (removed.is_empty(), added.is_empty()) {
@@ -838,8 +767,6 @@ fn pair_rows(app: &App, hunked: &[Hunked], inside: usize, room: (usize, usize), 
     flush(&mut removed, &mut added, rows);
 }
 
-/// The rows of a `left` and a `right` line side by side, each broken to its side's `room`, the side with fewer pieces
-/// left empty beside the other's.
 fn pair(app: &App, left: Option<Side>, right: Option<Side>, room: (usize, usize), rows: &mut Vec<Row>) {
     let pieces = |side: Option<Side>, room: usize| -> Vec<Half> {
         let Some(Side { number, kind, text }) = side else { return Vec::new() };
@@ -855,7 +782,6 @@ fn pair(app: &App, left: Option<Side>, right: Option<Side>, room: (usize, usize)
     }
 }
 
-/// The lines of `hunks`, as Git writes them in a unified diff.
 fn hunked(hunks: &str) -> Vec<Hunked<'_>> {
     hunks
         .split_inclusive('\n')
@@ -869,18 +795,17 @@ fn hunked(hunks: &str) -> Vec<Hunked<'_>> {
                 };
                 Hunked::Header { old: number('-').unwrap_or(0), new: number('+').unwrap_or(0), text: line }
             }
-            // Each mark Git starts a line with is one byte, which is all that is taken off.
+            // Each mark Git starts a line with is one byte.
             Some(b'+') => Hunked::Line(Kind::Added, &line[1..]),
             Some(b'-') => Hunked::Line(Kind::Removed, &line[1..]),
             Some(b' ') => Hunked::Line(Kind::Context, &line[1..]),
             Some(b'\\') => Hunked::Line(Kind::Note, line),
-            // A line Git would not write, which shows whole.
+            // A line Git would not write, shown whole.
             _ => Hunked::Line(Kind::Context, line),
         })
         .collect()
 }
 
-/// The digits of the longest line number of `hunked`, and never fewer than one.
 fn digits(hunked: &[Hunked]) -> usize {
     let (mut most, mut old, mut new) = (1, 0, 0);
     for line in hunked {
@@ -922,7 +847,6 @@ mod tests {
 
     const LIB: &str = "@@ -1,4 +1,5 @@\n use std::io;\n-fn main() {}\n+fn main() {\n+    run();\n+}\n \n fn run() {}\n";
 
-    /// Changes of three files: one changed, one new that Git does not track, and a picture.
     fn changed() -> Diff {
         Diff {
             since: Since::Started("abc1234".to_owned()),
@@ -935,7 +859,6 @@ mod tests {
         }
     }
 
-    /// A screen `width` by `height` showing [`earlier`], on which ctrl+o was pressed and the daemon answered `said`.
     fn shown(width: u16, height: u16, said: Result<Diff, &str>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(width, height, earlier());
         app.press("ctrl+o");
@@ -943,7 +866,6 @@ mod tests {
         (app, sent)
     }
 
-    /// The number of the last request for the changes the screen sent.
     fn asked(sent: &RefCell<Vec<ClientMessage>>) -> u64 {
         let request = sent.borrow().iter().rev().find_map(|message| match message {
             ClientMessage::Diff { request, .. } => Some(*request),
@@ -952,12 +874,10 @@ mod tests {
         request.expect("the changes were asked for")
     }
 
-    /// The daemon answering the last request for the changes with `said`.
     fn answer(app: &TestApp, sent: &RefCell<Vec<ClientMessage>>, said: Result<Diff, &str>) -> String {
         answer_to(app, asked(sent), said)
     }
 
-    /// The daemon answering the request numbered `request` with `said`.
     fn answer_to(app: &TestApp, request: u64, said: Result<Diff, &str>) -> String {
         let answer = match said {
             Ok(diff) => DaemonMessage::Diff { thread: THREAD, request, diff },
@@ -967,8 +887,6 @@ mod tests {
         settled(app)
     }
 
-    /// ctrl+o asks the daemon what changed in the thread shown, each time it opens; Esc, or ctrl+o again, closes it,
-    /// and the thread keeps what was typed for it.
     #[test]
     fn ctrl_o_asks_for_the_threads_changes_and_closing_them_keeps_what_was_typed() {
         let (app, sent) = showing(COVERED, 24, earlier());
@@ -995,8 +913,6 @@ mod tests {
         assert!(again.contains("Earlier answer") && again.contains("Half typed"), "{again}");
     }
 
-    /// Every line of a change shows as a terminal would leave it, with no escape sequence reaching the terminal and a
-    /// tab as spaces, and a line too long for its row goes on in the rows after it, every column of it shown once.
     #[test]
     fn a_line_shows_cleaned_and_a_long_line_goes_on_in_the_rows_after_it() {
         let long = "#".repeat(150);
@@ -1014,8 +930,6 @@ mod tests {
         assert_eq!(frame.matches('#').count(), 150, "{frame}");
     }
 
-    /// The view says what it cannot show and why: nothing changed, the daemon's reason, a thread with no starting
-    /// commit, and each bound that cut the changes.
     #[test]
     fn the_view_says_what_it_cannot_show_and_why() {
         let nothing = Diff { since: Since::Started("abc1234".to_owned()), files: vec![], cut: vec![] };
@@ -1037,8 +951,6 @@ mod tests {
         }
     }
 
-    /// A note that says the changes shown are not all of them never gives way: on a page too short for every note
-    /// whole, each such note keeps a line, cut to fit, and the change gives way first.
     #[test]
     fn a_note_that_says_the_changes_are_not_all_shown_keeps_a_line_on_any_page() {
         let mut cut = changed();
@@ -1052,8 +964,6 @@ mod tests {
         }
     }
 
-    /// Only the answer to the latest request shows: one to a request asked before it, as r or Esc and ctrl+o ask
-    /// again before the first answer, is not taken, whichever comes first.
     #[test]
     fn only_the_answer_to_the_latest_request_shows() {
         let (app, sent) = showing(COVERED, 24, earlier());
@@ -1071,8 +981,6 @@ mod tests {
         assert_eq!(late, after_newer);
     }
 
-    /// After r, the file chosen stays chosen by its path, wherever it now is among the files, and else the one now
-    /// in its row.
     #[test]
     fn the_file_chosen_stays_chosen_by_its_path_when_the_changes_are_read_again() {
         let (app, sent) = shown(COVERED, 24, Ok(changed()));
@@ -1090,7 +998,6 @@ mod tests {
         assert!(gone.contains("› A logo.png"), "{gone}");
     }
 
-    /// An answer that will not come, as the link drops, is said to be lost, and r reads again once the link is back.
     #[test]
     fn an_answer_the_link_lost_says_so_and_r_reads_again_once_it_is_back() {
         let (app, sent) = showing(COVERED, 24, earlier());
@@ -1110,8 +1017,6 @@ mod tests {
         assert!(matches!(sent.borrow().last(), Some(ClientMessage::Diff { thread: THREAD, .. })));
     }
 
-    /// Changes of 5,000 lines across `files` files, in each half removed and half added in their place, after ten
-    /// lines that stay.
     fn five_thousand_lines(files: usize) -> Diff {
         let each = 5000 / files / 2;
         let files = (0..files)
@@ -1134,10 +1039,7 @@ mod tests {
         Diff { since: Since::Started("abc1234".to_owned()), files, cut: vec![] }
     }
 
-    /// Measures, rather than checks, how long the changes take to show at [`COVERED`] by 40: from ctrl+o to the first screen of
-    /// [`five_thousand_lines`], across 50 files and in one, decoded from the line the daemon sends as the link decodes
-    /// it, and each key after that scrolls, chooses a file, or shows the change another way. `bin/measure` runs it, in
-    /// release.
+    /// `bin/measure` runs it, in release.
     #[test]
     #[ignore = "a measurement, which bin/measure runs"]
     fn measure_the_time_to_show_and_scroll_the_changes() {

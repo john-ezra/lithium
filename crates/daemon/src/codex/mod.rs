@@ -1,10 +1,4 @@
-//! Codex, reached through `codex app-server`, which speaks JSON-RPC over its standard input and output. Everything
-//! Lithium decides about Codex is decided here: how a conversation is started and resumed, when Codex asks before
-//! it acts, and how its requests are answered.
-//!
-//! Each thread has an app-server of its own while it is in use, started as the thread's first message is sent, and
-//! kept from turn to turn while it is well. One that is not resumes the thread's conversation by Codex's id for it,
-//! which the thread's record keeps.
+//! Codex, reached through `codex app-server`, which speaks JSON-RPC over its standard input and output.
 
 mod ask;
 mod commands;
@@ -54,8 +48,6 @@ use subagents::Natives;
 use tokio::process::Command;
 use translate::{Step, Translator};
 
-/// What Codex may do without asking in `mode`, as T3 Code tells it: its approval policy, who reviews what it asks, and
-/// its sandbox.
 fn policy(mode: RuntimeMode) -> (AskForApproval, ApprovalsReviewer, SandboxPolicy) {
     match mode {
         RuntimeMode::ApprovalRequired => (AskForApproval::Untrusted, ApprovalsReviewer::User, SandboxPolicy::ReadOnly),
@@ -77,8 +69,7 @@ fn policy(mode: RuntimeMode) -> (AskForApproval, ApprovalsReviewer, SandboxPolic
     }
 }
 
-/// How Lithium begins a session with an app-server: it takes Codex's experimental fields, as T3 Code does, for the
-/// collaboration mode that puts a turn in Plan.
+/// The experimental fields carry the collaboration mode that puts a turn in Plan.
 fn initialize() -> ClientRequest {
     let client_info = ClientInfo { name: "lithium".to_owned(), version: env!("CARGO_PKG_VERSION").to_owned() };
     ClientRequest::Initialize(InitializeParams {
@@ -87,44 +78,33 @@ fn initialize() -> ClientRequest {
     })
 }
 
-/// What Codex is told of a request that Lithium does not put to the user.
 const UNANSWERABLE: &str = "Lithium does not answer this request.";
 
-/// What Codex is told of a request whose parameters Lithium cannot read.
 const UNREADABLE: &str = "Lithium cannot read this request.";
 
-/// The daemon's tools that Codex is to call only directly, never from code it runs, which would call one that waits
-/// as a nested call and poll it.
+/// Never called from code Codex runs, which would call one that waits as a nested call and poll it.
 const DIRECT_ONLY: &[&str] = &["delegate_task"];
 
-/// Starts an app-server for a thread, or for none, in the given folder, holding what it is handed for as long as it
-/// runs, started as the account's setup says.
 type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
     + Sync;
 
-/// Why an app-server started only to ask has no session to ask in.
 enum Unbegun {
     Unstarted,
     Refused,
 }
 
-/// How the daemon reaches Codex: how it starts an app-server for a thread, and the bridge to the daemon's tools, if
-/// Codex is offered them.
 #[derive(Clone)]
 pub struct Codex {
     launch: Arc<Launch>,
     groups: Groups,
     bridge: Option<Bridge>,
-    /// How the account's app-servers are started.
     launching: Launching,
 }
 
 impl Codex {
-    /// Reaches Codex through the app-servers `launch` makes.
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static) -> Self {
-        // An app-server with no process of its own has no program to hold a token for, so any it is handed is dead
-        // at once.
+        // With no process of its own, it has nothing to hold a token for, so any it is handed is dead at once.
         let launch = move |_, _, _, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
             let server = launch();
             Box::pin(async { server })
@@ -132,9 +112,6 @@ impl Codex {
         Self { launch: Arc::new(launch), groups: Groups::default(), bridge: None, launching: Launching::default() }
     }
 
-    /// Reaches Codex through app-server processes, each started from the command `command` makes, in the thread's
-    /// folder, with `environment` alone, under the account's variables, and with the account's launch arguments
-    /// after the command's own.
     pub fn spawning(
         command: impl Fn() -> Command + Send + Sync + 'static,
         environment: impl IntoIterator<Item = (OsString, OsString)>,
@@ -155,21 +132,16 @@ impl Codex {
         Self { launch: Arc::new(launch), groups, bridge: None, launching: Launching::default() }
     }
 
-    /// Offers Codex the daemon's tools, through `bridge`, which each conversation an app-server starts or resumes
-    /// starts as tool servers, with a token made as the app-server starts and live until its process group has
-    /// ended. Only an app-server [`Self::spawning`] starts holds its token, as one [`Self::new`] makes has no process
-    /// of its own.
+    /// Each token lives until its app-server's process group has ended.
     pub fn offering(self, bridge: Bridge) -> Self {
         Self { bridge: Some(bridge), ..self }
     }
 
-    /// This Codex, for an account whose app-servers are started as `launching` says at the time.
     pub fn on(&self, launching: Launching) -> Self {
         Self { launching, ..self.clone() }
     }
 
-    /// The `codex` on `PATH`, as the user runs it, with the sign-in and settings it has: it runs in the thread's
-    /// folder, in the daemon's whole environment.
+    /// The user's own program, run as the user runs it, so it gets the daemon's whole environment.
     pub fn installed() -> Self {
         let codex = || {
             let mut codex = Command::new("codex");
@@ -179,19 +151,14 @@ impl Codex {
         Self::spawning(codex, std::env::vars_os())
     }
 
-    /// Starts no more app-servers, and ends every one this Codex started that is still running, and everything those
-    /// started, asking them first, and returns once they and every one already being ended have.
     pub async fn stop(&self) {
         self.groups.stop().await;
     }
 
-    /// Kills every app-server this Codex started that has not been reaped, and everything in its group, at once.
     pub fn kill_now(&self) {
         self.groups.kill_all();
     }
 
-    /// How Codex lists the models it offers: as an app-server started only to ask says, in the daemon's own folder,
-    /// for no thread, every page of them.
     pub fn lister(&self) -> Lister {
         let codex = self.clone();
         Arc::new(move || {
@@ -200,9 +167,7 @@ impl Codex {
         })
     }
 
-    /// How Codex is asked for the user's usage limits outside any turn, as T3 Code asks: an app-server started only
-    /// to ask, for no thread, is asked who is signed in, and, for a ChatGPT account, the only kind a plan's limits
-    /// apply to, what the limits stand at.
+    /// Only a ChatGPT account has a plan's limits, so no other is asked for them.
     pub fn asker(&self) -> Asker {
         let codex = self.clone();
         Arc::new(move || {
@@ -223,8 +188,7 @@ impl Codex {
         Some(translate::limits(limits.codex()?)).filter(|windows| !windows.is_empty())
     }
 
-    /// An app-server started only to ask, in the daemon's own folder, for no thread, which has begun a session, so
-    /// that the next request it is sent is the one numbered 1.
+    /// Its session begun, so the next request it is sent is numbered 1.
     async fn asking(&self) -> Result<Adapter, Unbegun> {
         let here = std::env::current_dir().map_err(|_| Unbegun::Unstarted)?;
         let setup = self.launching.now();
@@ -269,8 +233,6 @@ impl Codex {
         ModelList::Listed { models, options, default, resolved: BTreeMap::new() }
     }
 
-    /// How Codex lists the commands and skills it offers a message in a folder: its commands, and the skills an
-    /// app-server started only to ask says the folder has, read from disk again, as T3 Code asks for them.
     pub fn commander(&self) -> Commander {
         let codex = self.clone();
         Arc::new(move |folder| {
@@ -287,8 +249,7 @@ impl Codex {
         })
     }
 
-    /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `conversation`,
-    /// Codex's id for the thread's conversation, if it has one.
+    /// `folder` is absolute and valid UTF-8.
     pub fn agent(&self, folder: &Path, conversation: Option<String>) -> CodexAgent {
         CodexAgent {
             codex: self.clone(),
@@ -303,50 +264,37 @@ impl Codex {
     }
 }
 
-/// Codex, answering one thread in one conversation of its own.
 pub struct CodexAgent {
     codex: Codex,
     folder: PathBuf,
-    /// Codex's id for the conversation, kept once a turn of it has started, by which a later app-server resumes it.
     conversation: Option<String>,
-    /// The app-server of the last turn, kept only while it is known to be well.
+    /// Kept only while it is known to be well.
     server: Option<Server>,
     allowed: Allowed,
-    /// The thread, once a turn of it has run here.
     thread: Option<ThreadId>,
-    /// The turns this agent has run, by the item that opened each, oldest first, with Codex's id for the first turn
-    /// of its own each started, if Codex took the message up.
+    /// Each by the item that opened it, oldest first, with Codex's id for the first turn of its own it started, if
+    /// Codex took the message up.
     turns: Vec<(ItemId, Option<String>)>,
-    /// Where Codex's subagents are told of, once a turn of the thread has run here.
     subagents: Option<Subagents>,
 }
 
-/// An app-server that has a conversation loaded.
 struct Server {
     adapter: Adapter,
-    /// Codex's id for the conversation.
     conversation: String,
-    /// What Codex's user agent says of its version, if it says.
+    /// From Codex's user agent.
     version: Option<String>,
-    /// The model Codex said the conversation runs on as it loaded it, if it said.
     model: Option<String>,
-    /// Whether the daemon's tools are attached to the conversation.
     tools: bool,
-    /// The id the next request is sent as.
     next: i64,
-    /// Where the conversation's goal stands, as Codex last said, or `None` while it has none.
     goal: Option<GoalStatus>,
-    /// The subagents Codex runs in the app-server, which run no more once it is dropped.
+    /// They run no more once the app-server is dropped.
     natives: Natives,
-    /// The commands Codex left running in the app-server's background terminals, which run no more once it is
-    /// dropped.
+    /// They run no more once the app-server is dropped.
     commands: Commands,
 }
 
-/// The commands Codex left running in background terminals after the turns that started them, each by Codex's id
-/// for it, oldest first, and where they are told, once a turn has run in the app-server. Codex leaves such a
-/// command's item open past its turn, and says it completed only once the command ends, between turns or in a later
-/// turn, as T3 Code finds a command whose background terminal is still alive.
+/// Codex leaves a background command's item open past its turn, and completes it only once the command ends, between
+/// turns or in a later turn.
 #[derive(Default)]
 struct Commands {
     running: Vec<(String, BackgroundCommand)>,
@@ -354,7 +302,6 @@ struct Commands {
 }
 
 impl Commands {
-    /// Takes `left`, the commands a turn that has ended started and Codex has yet to say ended, as running.
     fn left(&mut self, left: &[(String, String)]) {
         let new: Vec<_> =
             left.iter().filter(|(id, _)| !self.running.iter().any(|(running, _)| running == id)).collect();
@@ -365,7 +312,6 @@ impl Commands {
         self.tell();
     }
 
-    /// Hears `notification`, which may say that one of them ended.
     fn hear(&mut self, notification: &Notification) {
         let Notification::ItemCompleted(ItemNotification { item, .. }) = notification else { return };
         let Some(ended) = translate::command_id(item) else { return };
@@ -383,30 +329,23 @@ impl Commands {
     }
 }
 
-/// What starts a turn of Codex's.
 #[derive(Clone, Copy)]
 enum Begin<'a> {
-    /// The user's message, as `turn/start` sends it.
     Message(&'a str),
-    /// A turn with no input, as `turn/start` resumes a goal.
+    /// `turn/start` with no input resumes a goal.
     Resume,
-    /// Compacting the conversation, as `thread/compact/start` asks, which Codex runs as a turn it names as it starts.
+    /// Codex runs it as a turn it names only as it starts it.
     Compact,
 }
 
-/// How long a turn that ends while the conversation's goal is active waits for Codex to start the goal's next turn,
-/// which it does at once, as T3 Code waits.
 const GOAL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Server {
-    /// The id the next request is sent as.
     fn next_id(&mut self) -> i64 {
         self.next += 1;
         self.next - 1
     }
 
-    /// Asks Codex to start a turn as `begin` says, for the message `turn` answers, with what it attaches, on what the
-    /// user chose, returning the request's id and the answer Codex owes it.
     async fn start(&mut self, turn: &mut Turn, begin: Begin<'_>) -> Result<(RequestId, Owed), TurnFailed> {
         let input = match begin {
             Begin::Message(text) => input(text, turn.attachments()).await?,
@@ -451,7 +390,6 @@ impl Server {
         Ok((RequestId::Number(id), owed))
     }
 
-    /// Sends `text` into the running turn, which Codex named `turn`, and returns the request's id.
     fn steer(&mut self, turn: &str, input: Vec<UserInput>) -> RequestId {
         let params = TurnSteerParams { thread_id: self.conversation.clone(), expected_turn_id: turn.to_owned(), input };
         let id = self.next_id();
@@ -459,14 +397,11 @@ impl Server {
         RequestId::Number(id)
     }
 
-    /// Sends `request`, and reads Codex's answer, which it owes at once, as [`call`] does.
     async fn call<T: DeserializeOwned>(&mut self, request: ClientRequest) -> Result<T, Unanswered> {
         let id = self.next_id();
         call(&mut self.adapter, id, request, STARTING).await
     }
 
-    /// Sets the conversation's goal to `status`, and to `objective` if one is given, and returns the request's id,
-    /// whose answer says where the goal then stands.
     fn set_goal(&mut self, objective: Option<String>, status: GoalStatus) -> RequestId {
         let params = ThreadGoalSetParams { thread_id: self.conversation.clone(), objective, status: Some(status) };
         let id = self.next_id();
@@ -474,7 +409,6 @@ impl Server {
         RequestId::Number(id)
     }
 
-    /// Interrupts the turn Codex named `turn` of the conversation `conversation`, and returns the request's id.
     fn interrupt(&mut self, conversation: String, turn: String) -> RequestId {
         let params = TurnInterruptParams { thread_id: conversation, turn_id: turn };
         let id = self.next_id();
@@ -482,8 +416,7 @@ impl Server {
         RequestId::Number(id)
     }
 
-    /// Interrupts the thread's own turn `turn`, and every subagent's turn that runs under it, as T3 Code's stop does,
-    /// since Codex goes on with them; returns the id of the request that interrupts the thread's.
+    /// Codex goes on with subagents' turns when their parent's is interrupted.
     fn stop(&mut self, turn: String) -> RequestId {
         let interrupt = self.interrupt(self.conversation.clone(), turn.clone());
         self.natives.stop(&turn);
@@ -491,23 +424,18 @@ impl Server {
         interrupt
     }
 
-    /// Hears `notification`, of the thread's own conversation, as [`Natives::hear_own`] does, and for whether it says
-    /// a command left running ended.
     fn hear_own(&mut self, about: &About, notification: &Notification) {
         self.commands.hear(notification);
         self.natives.hear_own(about, notification);
         self.interrupt_late();
     }
 
-    /// Hears `notification`, of the conversation `about` names, which is not the thread's own, as [`Natives::hear`]
-    /// does, and returns Codex's ids for the requests it says Codex no longer waits on.
     fn hear_of_subagent(&mut self, about: &About, notification: Notification) -> Vec<RequestId> {
         let resolved = self.natives.hear(about, notification);
         self.interrupt_late();
         resolved
     }
 
-    /// Interrupts the subagents' turns that run under a stopped turn, as [`Natives::late`] gives them.
     fn interrupt_late(&mut self) {
         for (conversation, turn) in self.natives.late() {
             self.interrupt(conversation, turn);
@@ -515,8 +443,6 @@ impl Server {
     }
 }
 
-/// What a turn hands Codex of the message `text` and the files `attached` to it, as T3 Code hands it: the text,
-/// pointing Codex to every file, then each image of a type Codex takes, inline, as the URL of its data.
 async fn input(text: &str, attached: &[Attached]) -> Result<Vec<UserInput>, TurnFailed> {
     let text = attachments::with_paths(text, attached);
     let mut input: Vec<UserInput> = (!text.is_empty()).then_some(UserInput::Text { text }).into_iter().collect();
@@ -527,8 +453,6 @@ async fn input(text: &str, attached: &[Attached]) -> Result<Vec<UserInput>, Turn
     Ok(input)
 }
 
-/// What Lithium says, after a failure that may be Codex not following the protocol Lithium speaks, of the Codex
-/// it follows and of the one it met, whose version is `met`, if it said.
 fn versions(met: Option<&str>) -> String {
     match met {
         Some(met) => format!("Lithium follows {SCHEMA_OF}, and this is Codex {met}."),
@@ -536,7 +460,6 @@ fn versions(met: Option<&str>) -> String {
     }
 }
 
-/// Answers Codex's request `id`, of the kind `kind`, as denied, or refuses it if Lithium does not answer its kind.
 fn turn_away(adapter: &mut Adapter, id: &RequestId, kind: Option<Asking>) {
     match kind {
         Some(kind) => adapter.send(&protocol::answer(id, &ask::denial(kind))),
@@ -547,25 +470,19 @@ fn turn_away(adapter: &mut Adapter, id: &RequestId, kind: Option<Asking>) {
     }
 }
 
-/// Refuses Codex's request `id`, whose parameters Lithium cannot read, as `error` says.
 fn refuse_unreadable(adapter: &mut Adapter, id: &RequestId, error: &DecodeError) {
     eprintln!("lithiumd: refused a request of Codex's that Lithium cannot read, which is {error}");
     adapter.send(&protocol::refusal(id, INVALID_PARAMS, UNREADABLE));
 }
 
-/// Why a request of the handshake has no answer to go on with.
 enum Unanswered {
     Refused(RpcError),
-    /// Codex answered with what Lithium cannot read.
     Unreadable,
-    /// The app-server stopped first, or was stopped, having written in place of the answer what Lithium cannot read
-    /// or given none in time, as these words say, which end with what it wrote to its stderr if it stopped by itself.
+    /// Words for the user, ending with what the app-server wrote to its stderr if it stopped by itself.
     Stopped(String),
 }
 
-/// Sends `request` to `adapter` as the request `id`, and reads Codex's answer, which Codex owes at once, passing over
-/// what Codex tells meanwhile and turning away what it asks. `doing` says, for the user, when Codex was asked, should it
-/// stop or not answer.
+/// Codex owes the answer at once. `doing` says, for the user, when Codex was asked.
 async fn call<T: DeserializeOwned>(
     adapter: &mut Adapter,
     id: i64,
@@ -602,19 +519,15 @@ async fn call<T: DeserializeOwned>(
     }
 }
 
-/// When Codex is asked what it is asked as an app-server starts, as [`call`] says it.
 const STARTING: &str = "as it started";
 
-/// Why a message is not sent to a Codex nobody is signed in to, and what to do.
 const NOBODY_SIGNED_IN: &str =
     "Nobody is signed in to Codex: sign in by running `codex`, then send this message again.";
 
-/// How a turn fails whose message did not reach Codex, as `why` says.
 fn unsent(why: impl std::fmt::Display) -> TurnFailed {
     TurnFailed(format!("This message did not reach Codex. {why}"))
 }
 
-/// How a turn fails whose answer to `turn/start` had not come when it was due.
 fn late() -> TurnFailed {
     let secs = ANSWER_WITHIN.as_secs();
     TurnFailed(format!(
@@ -624,9 +537,6 @@ fn late() -> TurnFailed {
 }
 
 impl Codex {
-    /// A new app-server for `thread`, with the thread's conversation loaded: `conversation` resumed, if Codex has
-    /// one, or else one started in `folder`; and what Codex says the conversation runs on. Codex's subagents in it
-    /// are told of through `subagents`.
     async fn connect(
         &self,
         thread: ThreadId,
@@ -708,10 +618,9 @@ impl Codex {
     }
 }
 
-/// The daemon's tools as Codex is to start them for a conversation, which it needs again each time an app-server
-/// resumes it: `tools` as the server `lithium`, less what Codex is to call only directly, and again as
-/// `lithium-direct`, with only that, kept out of the code Codex runs and out of the tools it holds back until asked
-/// for. Each is set by its own path, so that the user's own tool servers stay.
+/// Codex needs this again each time an app-server resumes the conversation. `lithium-direct` is kept out of the code
+/// Codex runs and out of the tools it holds back until asked for. Each server is set by its own path, so the user's own
+/// tool servers stay.
 fn config(tools: &tools::Server) -> protocol::Config {
     let env: serde_json::Map<_, _> = tools.env.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
     let server = json!({"command": tools.command, "args": tools.args, "env": env});
@@ -726,10 +635,8 @@ fn config(tools: &tools::Server) -> protocol::Config {
     ])
 }
 
-/// What a turn tells Codex beside the user's input, as T3 Code tells it: `guidance`, its sections under numbered keys,
-/// since Codex gives the entries in the order of their keys, and then where it runs. It goes with every turn, and not
-/// as instructions to the developer, which the text of a collaboration mode from Codex's catalogue of models would
-/// override. Codex 0.171 and later keep it in the conversation's history as they compact it.
+/// Keys are numbered since Codex gives the entries in the order of their keys. Sent with every turn, not as developer
+/// instructions, which a collaboration mode's text from Codex's model catalogue would override.
 fn additional_context(guidance: &Guidance) -> BTreeMap<String, AdditionalContextEntry> {
     let sections = guidance.orchestration().into_iter().enumerate();
     let sections = sections.map(|(at, section)| (format!("lithium_orchestration_{:02}", at + 1), section.to_owned()));
@@ -739,21 +646,15 @@ fn additional_context(guidance: &Guidance) -> BTreeMap<String, AdditionalContext
         .collect()
 }
 
-/// A message handed to an app-server to start a turn with.
 struct Delivered {
     server: Server,
-    /// The id of the request that started the turn.
     started: RequestId,
-    /// The answer Codex owes that request.
     owed: Owed,
 }
 
 impl CodexAgent {
-    /// An app-server that has been written `text`, the message `turn` answers, whole, to start a turn with: the one
-    /// kept from the last turn, unless it is known or found to have ended, or else a new one; or `None` if the user
-    /// interrupts the turn before then, which ends the wait there, sending nothing more and letting go of the
-    /// app-server, which has not read all of the message. The message is written whole once, whichever it is, and
-    /// writing it is part of the time Codex has to answer it.
+    /// `None` if the user interrupts first, letting go of the app-server, which has not read all of the message.
+    /// Writing the message counts toward the time Codex has to answer it.
     async fn deliver(&mut self, turn: &mut Turn, begin: Begin<'_>) -> Result<Option<Delivered>, TurnFailed> {
         if let Some(mut server) = self.server.take()
             && server.adapter.written().await.is_some()
@@ -788,7 +689,6 @@ impl CodexAgent {
         }
     }
 
-    /// A new app-server for the thread, with its conversation loaded, or `None` if the user interrupts the turn first.
     async fn connect(&mut self, turn: &mut Turn) -> Result<Option<Server>, TurnFailed> {
         let connecting =
             self.codex.connect(turn.thread(), &self.folder, self.conversation.as_deref(), self.subagents.clone());
@@ -800,8 +700,6 @@ impl CodexAgent {
         Ok(Some(server))
     }
 
-    /// The app-server kept from the last turn, unless it is known or found to have ended, or else a new one; or `None`
-    /// if the user interrupts the turn first.
     async fn ready(&mut self, turn: &mut Turn) -> Result<Option<Server>, TurnFailed> {
         if let Some(mut server) = self.server.take()
             && server.adapter.written().await.is_some()
@@ -811,8 +709,6 @@ impl CodexAgent {
         self.connect(turn).await
     }
 
-    /// Does what the `/goal` message `turn` answers asks, as T3 Code does: shows the goal; clears or pauses it; or
-    /// sets it, or resumes it, and starts a turn on it, which goes on for as long as Codex works on the goal.
     async fn goal(&mut self, command: GoalCommand, turn: &mut Turn) -> Result<(), TurnFailed> {
         if let GoalCommand::Set(objective) = &command
             && let Some(why) = commands::too_long(objective)
@@ -852,8 +748,6 @@ impl CodexAgent {
         Ok(())
     }
 
-    /// Starts a turn as `begin` says and follows it, activating the conversation's goal once Codex names the turn,
-    /// if `activate`.
     async fn run(&mut self, turn: &mut Turn, begin: Begin<'_>, activate: bool) -> Result<(), TurnFailed> {
         let Some(Delivered { mut server, started, owed }) = self.deliver(turn, begin).await? else {
             return Ok(());
@@ -887,9 +781,7 @@ impl CodexAgent {
         outcome
     }
 
-    /// Has Codex drop its conversation's history from the turn `to` opened on, as T3 Code does: from the first turn
-    /// of Codex's own that turn and those after it started, in the kept app-server or a new one that resumes the
-    /// conversation. When none started one, Codex's conversation is already as it was before that turn.
+    /// A turn that started none of Codex's own left Codex's conversation as it was.
     async fn revert(&mut self, to: ItemId) -> Result<(), NotRewound> {
         let (Some(at), Some(thread)) = (self.turns.iter().position(|(opening, _)| *opening == to), self.thread) else {
             return Err(NotRewound::Cannot(NOT_RUN_HERE.to_owned()));
@@ -937,23 +829,18 @@ impl CodexAgent {
     }
 }
 
-/// When Codex is asked to drop its conversation's later history, as [`call`] says it.
 const REVERTING: &str = "as it was asked to take the conversation back";
 
-/// Why Codex's conversation cannot be taken back to before a turn: the daemon does not know Codex's turns from that one
-/// on, as for a turn that ran before the daemon started.
 const NOT_RUN_HERE: &str = "the daemon does not know Codex's turns from that message on, as it does not for a turn \
                             before the daemon started";
 
-/// What a `/goal` message came to: done, perhaps with a reply for the user, or a turn to start, with the text it
-/// starts with, if any.
+/// `Done` may carry a reply for the user; `Started` carries the text the turn starts with, if any.
 enum Changed {
     Done(Option<String>),
     Started(Option<String>),
 }
 
-/// Makes the calls to Codex that `command` needs, as T3 Code makes them, returning what it came to, or why it failed
-/// and whether the app-server is still well.
+/// The error's `bool` says whether the app-server is still well.
 async fn goal_calls(server: &mut Server, command: &GoalCommand) -> Result<Changed, (bool, TurnFailed)> {
     let thread = |server: &Server| ThreadParams { thread_id: server.conversation.clone() };
     let set = |server: &Server, objective: Option<String>, status| ThreadGoalSetParams {
@@ -1000,76 +887,47 @@ async fn goal_calls(server: &mut Server, command: &GoalCommand) -> Result<Change
     }
 }
 
-/// A turn being followed: its app-server, which is the turn's alone until Codex ends the turn, so that dropping the
-/// turn ends it, and what Codex has said of the turn so far.
-///
-/// Whose a message is is judged first, by Codex's ids in it alone, before anything else in it is read. Only Codex's
-/// answer to `turn/start` names the turn, since it answers this call and so cannot be another turn's. What is of
-/// another conversation, or, once the turn is named, of another turn, is passed over whatever else it holds, and a
-/// request declined, so that nothing of Codex's waits on it. What is of this conversation before the turn is named
-/// may be of this turn or of another, so it is held, in order, and judged once the turn is named. Only kinds of
-/// message that are of a turn are held: any other is dealt with as it comes, and a request of a kind Lithium does
-/// not answer is refused at once.
-///
-/// Codex owes the answer to `turn/start` at once, and the turn cannot go on without it, so no answer by the time it
-/// is due ends the turn, and so does an interrupt before it comes, which has no turn to name to Codex. The app-server,
-/// which may have begun the turn, is dropped with it.
+/// Owns the app-server until Codex ends the turn, so dropping it ends the turn. Unless `named_by_start`, only the
+/// answer to `turn/start` names the turn, since it answers this call. What is of this conversation before then may be
+/// another turn's, so it is held in order and judged once the turn is named. Codex owes that answer at once, so its
+/// absence when due ends the turn.
 struct Following<'t> {
     server: Server,
     turn: &'t mut Turn,
-    /// The id of the request that started the turn.
     started: RequestId,
-    /// The answer Codex owes to `turn/start`, until it comes.
     owed: Option<Owed>,
-    /// Whether the turn is named by Codex as it starts it, and not by the answer to the request that started it, as
-    /// a compaction is, and the goal's next turn.
+    /// Codex names a compaction, and a goal's next turn, as it starts it, not in its answer to the request.
     named_by_start: bool,
-    /// Whether the conversation's goal is to be made active once Codex names the turn.
     activate: bool,
-    /// The request that makes the goal active, until Codex answers it.
     activating: Option<RequestId>,
-    /// When the wait for the goal's next turn ends, while the turn waits for it.
+    /// When Codex must have started the goal's next turn.
     continuing: Option<tokio::time::Instant>,
-    /// What Codex wrote of the conversation before it named the turn, in order, not yet judged.
     held: VecDeque<Incoming>,
-    /// The translation of the turn, once Codex has named it.
     translator: Option<Translator>,
-    /// Codex's id for the first turn of its own the turn started, once Codex has named it.
+    /// Codex's id for the first of its own turns this turn started.
     named: Option<String>,
     items: HashMap<String, OpenItem>,
-    /// The requests put to the user that Codex waits on, by Codex's id for each: the request's item, and what it
-    /// asks.
     asked: HashMap<RequestId, (OpenItem, Asked)>,
-    /// What the user has allowed for the session.
     allowed: &'t mut Allowed,
     interrupted: bool,
-    /// The id of the request that interrupted the turn, once sent.
     interrupt: Option<RequestId>,
-    /// The ids of the requests that sent messages into the turn, until Codex answers them.
     steering: Vec<RequestId>,
-    /// How the turn ended, once Codex has ended it, while Codex still owes an answer in `steering`, which may say it
-    /// did not take a message, as it does not one sent as the turn ended.
+    /// Held while answers in `steering` are owed, since Codex may say it did not take a message sent as the turn ended.
     ended: Option<Ending>,
 }
 
-/// How following a turn ends.
 struct Followed {
-    /// The app-server, if it is well, to be kept for the next turn.
     server: Option<Server>,
-    /// Codex's id for the first turn of its own the turn started, if Codex took the message up.
     named: Option<String>,
     outcome: Result<(), TurnFailed>,
 }
 
-/// How a turn ended, and whether its app-server is still well.
 struct Ending {
     well: bool,
     outcome: Result<(), TurnFailed>,
 }
 
 impl Following<'_> {
-    /// Follows the turn until Codex ends it or the app-server fails, passing on the user's interrupt and answers,
-    /// and keeping `conversation`, once Codex has taken the message.
     async fn run(mut self, conversation: &mut Option<String>) -> Followed {
         loop {
             let held = if self.translator.is_some() { self.held.pop_front() } else { None };
@@ -1094,9 +952,7 @@ impl Following<'_> {
         Followed { server: ending.well.then_some(self.server), named: self.named, outcome: ending.outcome }
     }
 
-    /// The next message Codex writes, having passed on meanwhile what the user did; `None` if what came was the
-    /// user's, or a line passed over; or how the turn ends, if the user's interrupt ends it, or the app-server stopped
-    /// or did not answer `turn/start` as it owes.
+    /// `None` if what came was the user's, or a line passed over.
     async fn next(&mut self) -> Result<Option<Incoming>, Ending> {
         let continuing = self.continuing;
         let waited = tokio::time::sleep_until(continuing.unwrap_or_else(tokio::time::Instant::now));
@@ -1127,7 +983,6 @@ impl Following<'_> {
         }
     }
 
-    /// The turn ends as one Lithium cannot follow, and its app-server is dropped, which ends it.
     fn unfollowable(&self) -> Ending {
         let why = format!(
             "Codex wrote what Lithium cannot follow, so this turn was stopped. {}",
@@ -1136,7 +991,6 @@ impl Following<'_> {
         Ending { well: false, outcome: Err(TurnFailed(why)) }
     }
 
-    /// Judges what Codex wrote, returning how the turn ended if it did.
     async fn judge(&mut self, incoming: Incoming, conversation: &mut Option<String>) -> Option<Ending> {
         let conversation_of = self.server.conversation.clone();
         let ours = |about: &About| about.conversation.as_deref() == Some(conversation_of.as_str());
@@ -1211,7 +1065,7 @@ impl Following<'_> {
                     None
                 }
             },
-            // The account's, which is no conversation's, and tells nothing of the turn.
+            // Of the account, which is no conversation's.
             Incoming::Notification { kind, message } if kind.place() == Place::Account => {
                 self.hear(kind, &message);
                 None
@@ -1245,7 +1099,6 @@ impl Following<'_> {
         }
     }
 
-    /// Whose a message is that Codex says is `about` what it names, naming its turn at `place`.
     fn whose(&self, about: &About, place: Place) -> Whose {
         let Some(conversation) = about.conversation.as_deref() else { return Whose::Another };
         if conversation != self.server.conversation {
@@ -1265,8 +1118,6 @@ impl Following<'_> {
         }
     }
 
-    /// Reads the whole of `message`, a notification of this turn of the kind `kind`, and takes what it tells,
-    /// returning how the turn ended if it did.
     async fn tell(&mut self, kind: Telling, message: &Unread) -> Option<Ending> {
         let notification = match kind.read(message) {
             Ok(notification) => notification,
@@ -1285,8 +1136,6 @@ impl Following<'_> {
         None
     }
 
-    /// Reads the whole of `message`, a notification of the kind `kind` of a subagent's conversation, or of one that may
-    /// be, and takes what it tells. One Lithium cannot read is passed over, and the turn goes on.
     fn tell_of_subagent(&mut self, kind: Telling, message: &Unread) {
         let notification = match kind.read(message) {
             Ok(notification) => notification,
@@ -1300,8 +1149,6 @@ impl Following<'_> {
         }
     }
 
-    /// Reads the whole of `message`, a notification of the kind `kind` about the account Codex runs under, and passes
-    /// on what it says of the account's limits. One Lithium cannot read tells nothing, and the turn goes on.
     fn hear(&mut self, kind: Telling, message: &Unread) {
         match kind.read(message) {
             Ok(Notification::RateLimitsUpdated(updated)) => self.turn.limits(translate::limits(updated.rate_limits)),
@@ -1310,7 +1157,6 @@ impl Following<'_> {
         }
     }
 
-    /// Takes Codex's answer to `turn/start`, returning how the turn ended if it did.
     fn answered(
         &mut self,
         outcome: Result<Box<RawValue>, RpcError>,
@@ -1337,8 +1183,6 @@ impl Following<'_> {
         None
     }
 
-    /// The turn is the one Codex named `turn`, so Codex has taken the message up: the turn opens, the conversation is
-    /// kept, and what was held is judged next.
     fn name(&mut self, turn: String, conversation: &mut Option<String>) {
         self.turn.taken_up();
         // Not before: Codex cannot resume a conversation that has no turn yet.
@@ -1354,13 +1198,11 @@ impl Following<'_> {
         }
     }
 
-    /// Whether Codex goes on with the conversation's goal once a turn ends, starting its next turn: the goal is
-    /// active, or is being made active.
+    /// Codex starts the goal's next turn itself once a turn ends while the goal is active.
     fn goal_goes_on(&self) -> bool {
         self.server.goal == Some(GoalStatus::Active) || self.activating.is_some()
     }
 
-    /// Pauses the conversation's goal, if Codex would go on with it, so that it starts no turn of its own.
     fn pause_goal(&mut self) {
         if self.goal_goes_on() {
             self.activating = None;
@@ -1369,7 +1211,7 @@ impl Following<'_> {
         }
     }
 
-    /// Answers every request still open, held or put to the user, as denied, so that nothing of Codex's waits on one.
+    /// Denies every open request, so that nothing of Codex's waits on one.
     fn close(&mut self) {
         for incoming in self.held.drain(..) {
             if let Incoming::Request { id, kind, .. } = incoming {
@@ -1381,10 +1223,7 @@ impl Following<'_> {
         }
     }
 
-    /// Passes on what the user did, returning how the turn ends if it ends now: an interrupt before Codex has named the
-    /// turn has no turn to name to Codex, and ends it at once, as does one after Codex has ended it. Once the user has
-    /// interrupted, the requests still open can no longer be answered, and are denied. A message sent into the turn
-    /// goes to Codex once Codex has named the turn, and until the turn ends or is interrupted, as T3 Code sends one.
+    /// An interrupt before Codex has named the turn has no turn to name to Codex, so it ends the turn at once.
     async fn act(&mut self, action: FromUser) -> Option<Ending> {
         match action {
             FromUser::Interrupt if self.ended.is_some() => return self.ended.take(),
@@ -1421,8 +1260,8 @@ impl Following<'_> {
                     let attached = self.turn.attached(&message.attachments);
                     let input = match input(&message.text, &attached).await {
                         Ok(input) => input,
-                        // The message is the turn's now, so it goes, pointing Codex to every file, as Codex would
-                        // find no file whose stored copy cannot be read.
+                        // The message is the turn's now, so it goes without the image inline, pointing Codex to every
+                        // file.
                         Err(TurnFailed(_)) => {
                             eprintln!("lithiumd: steered Codex without an image inline, which could not be read");
                             vec![UserInput::Text { text: attachments::with_paths(&message.text, &attached) }]
@@ -1435,7 +1274,6 @@ impl Following<'_> {
         None
     }
 
-    /// Takes one step of the turn, returning how the turn ended if it did.
     async fn take(&mut self, step: Step) -> Option<Result<(), TurnFailed>> {
         match step {
             Step::Start { key, kind, text } => {
@@ -1479,13 +1317,13 @@ impl Following<'_> {
                 if let Some(translator) = &self.translator {
                     self.server.commands.left(translator.running_commands());
                 }
-                // Codex has resolved every request of the turn by now; any still open is answered all the same, so
-                // that nothing of Codex's could wait on it.
+                // Codex has resolved every request of the turn by now; any still open is denied all the same, so
+                // nothing could wait on it.
                 if !self.asked.is_empty() {
                     eprintln!("lithiumd: denied a request still open when Codex's turn ended");
                 }
                 self.close();
-                // Codex starts the goal's next turn itself, which goes on as this one, as T3 Code holds it.
+                // Codex starts the goal's next turn itself, and it goes on as this one.
                 if outcome.is_ok() && !self.interrupted && self.goal_goes_on() {
                     self.translator = None;
                     self.named_by_start = true;
@@ -1498,9 +1336,6 @@ impl Following<'_> {
         None
     }
 
-    /// Reads the whole of Codex's request `id`, `message`, a request of this turn of the kind `kind`, and puts it to
-    /// the user, or turns it away: one Lithium cannot read, refused, and any once the user has interrupted the turn,
-    /// declined.
     async fn ask(&mut self, id: RequestId, kind: Asking, message: &Unread) {
         let request = match kind.read(message) {
             Ok(request) => request,
@@ -1509,7 +1344,6 @@ impl Following<'_> {
         let Some(own) = self.translator.as_ref().filter(|_| !self.interrupted) else {
             return turn_away(&mut self.server.adapter, &id, Some(kind));
         };
-        // A subagent's request is put to the user in this turn, as T3 Code puts it in the top-level parent's.
         let conversation = message.about.conversation.as_deref().unwrap_or_default();
         let translator = match conversation == self.server.conversation {
             true => Some(own),
@@ -1529,21 +1363,15 @@ impl Following<'_> {
     }
 }
 
-/// Whose a message is.
 enum Whose {
-    /// This turn's.
     Ours,
-    /// Of a subagent's conversation, or of a turn starting in a conversation that may be one's, once Codex has named
-    /// the turn.
+    /// Of a subagent's conversation, or of a turn in a conversation that may be one's, once Codex has named this turn.
     Subagent,
-    /// Of this conversation, before Codex has named the turn, so that it may be this turn's or another's.
     Unnamed,
-    /// Another turn's or another conversation's.
     Another,
 }
 
-/// What `waiting` comes to, or `None` if the user interrupts the turn first, which ends the wait there, `waiting`
-/// being dropped with whatever it holds. Nothing has been put to the user yet, so nothing else comes from the user.
+/// Other actions from the user are discarded: nothing has been put to the user yet, so none can come.
 async fn until_interrupted<T>(turn: &mut Turn, waiting: impl Future<Output = T>) -> Option<T> {
     let interrupted = async { while turn.from_user().await != FromUser::Interrupt {} };
     tokio::select! {
@@ -1553,7 +1381,6 @@ async fn until_interrupted<T>(turn: &mut Turn, waiting: impl Future<Output = T>)
     }
 }
 
-/// Hands `item` the text `content`, or else says in its place why the daemon could not keep it.
 async fn attach(turn: &mut Turn, item: &OpenItem, content: String) {
     if let Err(error) = turn.attach(item, "text/plain", content.into_bytes()).await {
         let missing = format!("The daemon could not keep this text: {error}");
@@ -1581,7 +1408,6 @@ impl Agent for CodexAgent {
             self.thread = Some(turn.thread());
             self.subagents = Some(turn.subagents());
             self.turns.push((turn.opening(), None));
-            // A message that attaches files is an ordinary prompt, as T3 Code reads one.
             let bare = turn.attachments().is_empty();
             if let Some(command) = commands::goal(text).filter(|_| bare) {
                 return self.goal(command, turn).await;
@@ -1591,9 +1417,6 @@ impl Agent for CodexAgent {
         })
     }
 
-    /// Reads what the kept app-server writes between turns, turning away what Codex asks, until it ends, when it is
-    /// dropped, and the next message starts another, which resumes the conversation. A turn Codex starts by itself
-    /// between turns is passed over, but what Codex says of its subagents, which go on, is heard.
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(async move {
             loop {
@@ -1651,7 +1474,7 @@ impl Agent for CodexAgent {
         })
     }
 
-    /// Codex drops a conversation's history from any turn on, as T3 Code rewinds it.
+    /// Codex drops a conversation's history from any turn on.
     fn rewinds(&self) -> bool {
         true
     }
@@ -1685,8 +1508,8 @@ mod tests {
         assert_eq!(json!(input), json!(wanted));
     }
 
-    /// The lines with which Codex 0.999.0, with someone signed in, answers the first `n` requests of a conversation it
-    /// starts as "conversation", the fourth naming the turn "turn", each as a write of its own.
+    /// The first `n` answers of a signed-in Codex starting "conversation", each a write of its own; the fourth names
+    /// the turn "turn".
     fn answers(n: usize) -> Vec<Vec<u8>> {
         let written = [
             r#"{"id":0,"result":{"userAgent":"lithium/0.999.0 (stand-in)"}}"#,
@@ -1697,12 +1520,10 @@ mod tests {
         written[..n].iter().map(|answer| format!("{answer}\n").into_bytes()).collect()
     }
 
-    /// Codex's answer to the request `id` that starts the turn `turn`.
     fn naming(id: i64, turn: &str) -> Vec<u8> {
         line(&json!({"id": id, "result": {"turn": {"id": turn, "items": [], "status": "inProgress", "error": null}}}))
     }
 
-    /// Codex's word that the turn `turn` of "conversation" has ended well.
     fn completed(turn: &str) -> Vec<u8> {
         let turn = json!({"id": turn, "items": [], "status": "completed", "error": null});
         line(&json!({"method": "turn/completed", "params": {"threadId": "conversation", "turn": turn}}))
@@ -1712,13 +1533,11 @@ mod tests {
         format!("{message}\n").into_bytes()
     }
 
-    /// A Codex whose app-servers play `scripts`, as [`playing`] says, noting in `sent` and `let_go` what it does.
     fn codex(scripts: Vec<Script>, sent: &Arc<Mutex<Vec<Vec<String>>>>, let_go: &Arc<AtomicUsize>) -> CodexAgent {
         let launch = playing("Codex's app-server", scripts, Arc::clone(sent), Arc::clone(let_go));
         Codex::new(launch).agent(Path::new("/"), None)
     }
 
-    /// Returns once `let_go` counts `count`, or fails the test if it has not within a second.
     async fn let_go_of(let_go: &AtomicUsize, count: usize) {
         let counted = async {
             while let_go.load(Ordering::SeqCst) < count {
@@ -1728,10 +1547,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), counted).await.expect("the app-server was not let go");
     }
 
-    /// Codex owes at once the answer to each request of its handshake and to `turn/start`, so one that has not come
-    /// once it is due will not come: the turn ends then, without waiting on the user, saying what did not come and
-    /// whether the message was sent, and the app-server is let go. Before the message is sent, it is said to have not
-    /// reached Codex; after, that it may have.
     #[tokio::test(start_paused = true)]
     async fn an_answer_codex_owes_that_has_not_come_when_due_ends_the_turn_and_codex_is_stopped() {
         let unstarted = "This message did not reach Codex. Codex did not answer for 60 seconds as it started, so \
@@ -1752,8 +1567,6 @@ mod tests {
         }
     }
 
-    /// Once Codex has named the turn, what it owed has come, and the model may work for as long as it takes: a turn
-    /// that Codex says nothing more of long after the answer is due goes on.
     #[tokio::test(start_paused = true)]
     async fn silence_once_codex_has_named_the_turn_does_not_end_it() {
         let (sent, let_go) = (Arc::default(), Arc::default());
@@ -1765,8 +1578,6 @@ mod tests {
         assert_eq!(let_go.load(Ordering::SeqCst), 0, "the app-server was let go while its turn ran");
     }
 
-    /// A message that waits behind a turn whose answer from Codex did not come in time is sent once, to a new
-    /// app-server, which resumes the same conversation, the turn before having been named.
     #[tokio::test(start_paused = true)]
     async fn a_message_behind_a_turn_whose_answer_did_not_come_goes_once_to_a_new_app_server_in_the_conversation() {
         let first = [answers(3), vec![[naming(3, "turn"), completed("turn")].concat()]].concat();
@@ -1799,7 +1610,6 @@ mod tests {
         );
     }
 
-    /// Codex's word, of "conversation", that it has started the turn `turn`, says `text` in it, and has completed it.
     fn worked(turn: &str, text: &str) -> Vec<u8> {
         let params = |extra: Value| {
             let mut params = json!({"threadId": "conversation", "turnId": turn});
@@ -1816,15 +1626,12 @@ mod tests {
         .concat()
     }
 
-    /// The methods of the requests each app-server was sent, in order.
     fn methods(sent: &Mutex<Vec<Vec<String>>>) -> Vec<Vec<String>> {
         let sent = sent.lock().unwrap();
         let method = |line: &String| serde_json::from_str::<Value>(line).unwrap()["method"].as_str().map(str::to_owned);
         sent.iter().map(|lines| lines.iter().filter_map(method).collect()).collect()
     }
 
-    /// `/compact` alone asks Codex to compact the conversation, as T3 Code asks it, and the turn is the compaction,
-    /// which Codex names only as it starts it, ending once Codex completes it.
     #[tokio::test(start_paused = true)]
     async fn compact_alone_compacts_the_conversation_in_a_turn_codex_names_as_it_starts_it() {
         let compacted = [line(&json!({"id": 3, "result": {}})), worked("compaction", "Compacted")].concat();
@@ -1840,9 +1647,6 @@ mod tests {
         assert_eq!(methods(&sent)[0][4..], ["thread/compact/start"].map(str::to_owned));
     }
 
-    /// A goal set with `/goal` is set paused, then started on in a turn of T3 Code's words, and made active once Codex
-    /// has named that turn; the turns Codex starts by itself for the goal go on as the same turn, which ends once
-    /// Codex starts no next one in time, pausing the goal, so that it is not left working unseen.
     #[tokio::test(start_paused = true)]
     async fn a_goal_goes_on_through_the_turns_codex_starts_for_it_and_is_paused_once_it_starts_none() {
         let goal = |status: &str| {
@@ -1884,8 +1688,6 @@ mod tests {
         assert_eq!(lines[6]["params"]["input"][0]["text"], json!(started));
     }
 
-    /// Codex is the user's own program, run as the user runs it, so it is given the daemon's whole environment and
-    /// nothing else.
     #[tokio::test]
     async fn an_app_server_is_started_in_the_whole_environment_it_is_given_under_its_accounts_own() {
         let environment = [
@@ -1923,12 +1725,11 @@ mod tests {
             .chain(["CODEX_HOME=/home/someone/second", "OPENAI_API_KEY=k", "-c", "model=\"a b\""].map(String::from))
             .collect();
         expected.sort();
-        // What `sh` sets of itself is no one's.
+        // `sh` sets these itself.
         given.retain(|line| !["PWD=", "SHLVL=", "_="].iter().any(|own| line.starts_with(own)));
         assert_eq!(given, expected);
     }
 
-    /// Codex runs in the thread's folder, as the user would run it there.
     #[tokio::test]
     async fn an_app_server_is_started_in_the_threads_folder() {
         let folder = std::env::temp_dir().canonicalize().unwrap();
@@ -1939,7 +1740,6 @@ mod tests {
         assert_eq!(server.line().await.unwrap().as_deref(), folder.to_str());
     }
 
-    /// A thread whose folder is gone says so, not that there is no `codex`.
     #[tokio::test]
     async fn a_thread_whose_folder_is_gone_says_so() {
         let gone = std::env::temp_dir().join("lithium-no-such-folder-for-codex");

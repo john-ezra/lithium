@@ -1,6 +1,4 @@
-//! Claude, reached through a thin adapter that hosts Anthropic's Agent SDK and passes its messages on as lines of
-//! JSON. Everything Lithium decides about Claude is decided here: the options the adapter hands the SDK, and
-//! what each SDK message means for the conversation.
+//! The adapter stays thin: everything Lithium decides about Claude is decided here.
 
 mod attach;
 mod commands;
@@ -41,33 +39,26 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use translate::{Answered, Between, Key, NamelessFailure, Step, Taking, Translator};
 
-/// What Claude is told when the user denies it permission.
 const DENIED: &str = "The user denied permission to use this tool.";
 
-/// What Claude is told of a permission request that comes when no turn is running to ask it in, as one a subagent
-/// of Claude's makes in the background, or that is still open when Claude ends its turn.
+/// A request a subagent makes in the background can come, or stay open, while no turn runs.
 const UNASKABLE: &str = "The user cannot be asked while no turn is running.";
 
-/// What Claude is told of questions it asks when no turn is running to ask them in, or that are still open when it
-/// ends its turn, so that the user may still read them, in what Claude says next.
+/// So that the user may still read them, in what Claude says next.
 const UNASKABLE_QUESTIONS: &str = "The user cannot be asked while no turn is running. Ask them in your reply instead.";
 
-/// What Claude is told when the user denies it permission with `words`, as T3 Code tells it.
 fn denied_with(words: &str) -> String {
     format!("The user declined this tool call and said:\n{}", words.trim())
 }
 
-/// The answer to the adapter's permission request `id` that denies it, telling Claude `why`.
 fn denial(id: u64, why: &str) -> Value {
     json!({"type": "permission_result", "id": id, "result": {"behavior": "deny", "message": why}})
 }
 
-/// What Claude is told as it asks to leave plan mode, its plan having been shown to the user.
 const PLAN_SHOWN: &str = "Lithium showed the user your proposed plan. Stop here and wait for the user's feedback or \
                           implementation request in a later turn.";
 
-/// What Claude is told of a command that Claude Code's check of removals flagged while it bypasses permissions,
-/// which is denied, with Claude Code's `warning`.
+/// For a command Claude Code's check of removals flagged while it bypasses permissions.
 fn removal_denied(warning: &str) -> String {
     format!(
         "Claude Code's removal safety check denied this command; the user did not reject it. The command did not run. \
@@ -77,42 +68,32 @@ fn removal_denied(warning: &str) -> String {
     )
 }
 
-/// Why a turn fails whose model Claude Code would not change to, before its message is sent.
 const MODEL_REFUSED: &str = "Claude Code would not change to the model chosen, so this message was not sent. Send it \
                              again to try once more, or choose another model.";
 
-/// Why a turn fails where Claude Code would not change to the effort or the fast mode chosen.
 const FLAGS_REFUSED: &str = "Claude Code would not change to the reasoning or the fast mode chosen, so this message was \
                              not sent. Send it again to try once more, or choose otherwise.";
 
-/// Why a turn fails that would end what Claude runs in the background, by replacing its program to change its mode.
 const BACKGROUND_BLOCKS: &str = "Claude is still running background agents or commands, and this change of mode would \
                                  end them. Wait for them to finish, then send the message again.";
 
-/// How long Claude Code has to start, from when its adapter is started until the adapter says the SDK has seen it
-/// start, as T3 Code bounds the SDK's `initializationResult()`, which the SDK leaves unbounded: as long as Claude Code
-/// can take on a heavily loaded machine, and short of for ever, as when a prompt only its own machine shows holds it.
+/// The SDK leaves `initializationResult()` unbounded, and a prompt shown only on Claude Code's own machine can hold it
+/// for ever.
 const STARTS_WITHIN: Duration = Duration::from_secs(5 * 60);
 
-/// What a thread says while Claude Code starts, and while its first request has had no answer, in T3 Code's words.
 const LAUNCHING: &str = "Starting Claude";
 const CONNECTING: &str = "Connecting to Claude";
 
-/// Why a turn fails whose Claude Code did not start within [`STARTS_WITHIN`], twice, in T3 Code's words.
 const NOT_STARTED: &str =
     "Claude timed out while starting up. Retry the turn; if it keeps failing, check Claude and the server logs.";
 
-/// What a thread says, once, where Claude Code was asked to bypass permissions and answered with another mode.
 const NOT_BYPASSING: &str =
     "Lithium could not confirm Claude bypass permissions here, so Full access is running with approval checks.";
 
-/// The permission modes of Claude Code's that Lithium asks for by name.
 const BYPASS: &str = "bypassPermissions";
 const PLAN: &str = "plan";
 const AUTO: &str = "auto";
 
-/// The permission mode Claude Code runs in for what the user chose: plan while the user plans first, and otherwise
-/// Claude Code's mode for the runtime mode.
 fn permission_mode(selection: &Selection) -> &'static str {
     if selection.plan {
         return PLAN;
@@ -125,16 +106,14 @@ fn permission_mode(selection: &Selection) -> &'static str {
     }
 }
 
-/// The runtime mode Claude Code's permission mode `mode` is, as [`permission_mode`] puts each, if it puts one so.
 fn runtime_mode(mode: &str) -> Option<RuntimeMode> {
     RuntimeMode::ALL
         .into_iter()
         .find(|runtime| permission_mode(&Selection { mode: *runtime, ..Selection::default() }) == mode)
 }
 
-/// What an adapter runs on: the model, by the name the SDK sets it by, or none for Claude Code's own; the permission
-/// mode, which a query takes as it starts; and the effort and fast mode, where they are chosen, or else Claude Code's
-/// own settings for them.
+/// The permission mode is taken only as a query starts. A model, effort, or fast mode of `None` leaves it to Claude
+/// Code's own settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct On {
     model: Option<String>,
@@ -149,8 +128,6 @@ impl On {
         Self { mode: permission_mode(&selection), model, effort, fast }
     }
 
-    /// The flag settings that set Claude Code running to the effort and fast mode of this, as the SDK takes them, the
-    /// fast mode, where none is chosen, being left to Claude Code's own settings.
     fn flags(&self) -> Value {
         let mut flags = json!({"fastMode": self.fast});
         if let Some(effort) = &self.effort {
@@ -160,68 +137,55 @@ impl On {
     }
 }
 
-/// The answer to the adapter's permission request `id` that allows the tool, to run with `input`.
 fn allowing(id: u64, input: Value) -> Value {
     json!({"type": "permission_result", "id": id, "result": {"behavior": "allow", "updatedInput": input}})
 }
 
-/// The answer to the adapter's permission request `id` that allows the tool, to run with `input`, and makes the
-/// permission updates `updates` for the rest of the session.
 fn allowing_for_session(id: u64, input: Value, updates: Value) -> Value {
     let mut allowing = allowing(id, input);
     allowing["result"]["updatedPermissions"] = updates;
     allowing
 }
 
-/// What Claude has asked the user and the user has yet to answer: the adapter's request, the input Claude asked
-/// the tool to run with, and the permission updates that allow it for the session, if Claude Code offers them.
+/// `for_session` holds the permission updates that allow it for the session, where Claude Code offers them.
 struct Asked {
     request: u64,
     input: Value,
     for_session: Option<Value>,
-    /// Whether it is questions, asked with Claude's question tool, rather than a request for permission.
+    /// Asked with Claude's question tool, rather than a request for permission.
     questions: bool,
 }
 
 impl Asked {
-    /// The answer that denies it, since no turn is running in which the user could be asked.
     fn unaskable(&self) -> Value {
         denial(self.request, if self.questions { UNASKABLE_QUESTIONS } else { UNASKABLE })
     }
 }
 
-/// The adapter's folder, as the build names it: absolute for a build that runs where it was built, and relative to the
-/// folder the program is in for an install.
+/// Absolute for a build that runs where it was built, and relative to the program's folder for an install.
 const ADAPTER_DIR: &str = env!(
     "LITHIUM_CLAUDE_ADAPTER_DIR",
     "the repository's .cargo/config.toml sets LITHIUM_CLAUDE_ADAPTER_DIR, for a build run in the repository"
 );
 
-/// The adapter this program starts, `main.js` in the folder its build names, which, where that folder is relative, is
-/// taken from the folder this program is in, with every link in its path resolved, since a tool manager may start it
-/// through a link.
+/// Every link in the program's path is resolved, since a tool manager may start it through a link.
 pub fn adapter() -> io::Result<PathBuf> {
     let program = std::fs::canonicalize(std::env::current_exe()?)?;
     // An absolute folder takes the place of the program's in the join.
     Ok(program.parent().expect("a program is a file in a folder").join(ADAPTER_DIR).join("main.js"))
 }
 
-/// The only variables of the daemon's environment an adapter process is started with. The adapter is Lithium's
-/// own part, so Lithium chooses its environment, and no switch of Node's or the SDK's that would have it write
-/// what it handles somewhere is ever in it. `claude`, the provider's own program, is given the daemon's whole
-/// environment instead, through the SDK's `env` option.
+/// No switch of Node's or the SDK's that would have the adapter write what it handles somewhere may ever be in it.
+/// `claude` is given the daemon's whole environment instead, through the SDK's `env` option.
 const ADAPTER_ENVIRONMENT: &[&str] = &[
     // By which `node` is found: without it, a `node` outside the system's own folders, as mise installs it, is not.
     "PATH",
 ];
 
-/// Starts an adapter for a thread, or for none, holding what it is handed for as long as the adapter's program runs.
+/// Holds what it is handed for as long as the adapter's program runs.
 type Launch =
     dyn Fn(Option<ThreadId>, Option<Issued>) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>> + Send + Sync;
 
-/// How the daemon reaches Claude: how it starts an adapter for a thread, which `claude` program the SDK drives, the
-/// environment `claude` runs in, if the adapter is not to hand it its own, and the bridge to the daemon's tools, if
-/// Claude is offered them.
 #[derive(Clone)]
 pub struct Claude {
     launch: Arc<Launch>,
@@ -229,25 +193,20 @@ pub struct Claude {
     environment: Option<Map<String, Value>>,
     groups: Groups,
     bridge: Option<Bridge>,
-    /// How the account's `claude` is started.
     launching: Launching,
-    /// How long Claude Code has to start, as [`STARTS_WITHIN`] says.
     starts_within: Duration,
 }
 
-/// Which `claude` the SDK drives.
 #[derive(Clone)]
 enum Program {
-    /// This one, or the SDK's own copy if there is none.
+    /// Or the SDK's own copy if `None`.
     Given(Option<String>),
-    /// The one on `PATH` as a turn starts, or the SDK's own copy if there is none, so that nothing is looked for
-    /// until a thread needs it.
+    /// Looked for as each turn starts, so that nothing is looked for until a thread needs it; the SDK's own copy if
+    /// there is none.
     OnPath,
 }
 
 impl Claude {
-    /// Reaches Claude through the adapters `launch` makes, each driving `program`, or the SDK's own copy of
-    /// `claude` if there is none, in the environment the adapter has.
     pub fn new(launch: impl Fn() -> io::Result<Adapter> + Send + Sync + 'static, program: Option<String>) -> Self {
         // An adapter with no process of its own has no program to hold a token for, so any it is handed is dead at
         // once.
@@ -266,9 +225,6 @@ impl Claude {
         }
     }
 
-    /// Reaches Claude through adapter processes, each started from the command `command` makes, if it can, with only
-    /// the [`ADAPTER_ENVIRONMENT`] of `environment`, and driving `program`, or the SDK's own copy of `claude` if there
-    /// is none, in the whole of `environment`.
     pub fn spawning(
         command: impl Fn() -> io::Result<Command> + Send + Sync + 'static,
         environment: impl IntoIterator<Item = (OsString, OsString)>,
@@ -309,41 +265,30 @@ impl Claude {
         }
     }
 
-    /// Offers Claude the daemon's tools, through `bridge`, which each adapter tells `claude` to start as a tool server
-    /// named `lithium`, with a token made as the adapter starts and live until its process group has ended, and
-    /// whose tools it lets Claude call without asking. Only an adapter [`Self::spawning`] starts holds its token, as
-    /// one [`Self::new`] makes has no process of its own.
+    /// Each adapter's token is made as it starts and lives until its process group has ended.
     pub fn offering(self, bridge: Bridge) -> Self {
         Self { bridge: Some(bridge), ..self }
     }
 
-    /// This Claude, giving Claude Code `within` to start, in place of [`STARTS_WITHIN`].
     pub fn starts_within(self, within: Duration) -> Self {
         Self { starts_within: within, ..self }
     }
 
-    /// This Claude, for an account whose `claude` is started as `launching` says at the time, with the account's
-    /// variables over the environment it has and the account's launch arguments.
+    /// `launching` is read as each adapter starts, the account's variables over the environment it has.
     pub fn on(&self, launching: Launching) -> Self {
         Self { launching, ..self.clone() }
     }
 
-    /// Starts no more adapters, and ends every adapter this Claude started that is still running, and everything
-    /// those started, asking them first, and returns once they and every adapter already being ended have. A daemon
-    /// that stops waits for it, so that nothing outlives it.
     pub async fn stop(&self) {
         self.groups.stop().await;
     }
 
-    /// Kills every adapter this Claude started that has not been reaped, and everything in its group, at once, for
-    /// a daemon that cannot wait any longer for them to end.
     pub fn kill_now(&self) {
         self.groups.kill_all();
     }
 
-    /// The [`adapter`] this program starts, run by the `node` on `PATH`, driving the `claude` on `PATH`, whose login
-    /// it reuses. The adapter is found once, here, since a program whose file has since been replaced, as a build
-    /// replaces it, can no longer say where it is.
+    /// The adapter is found once, here, since a program whose file a build has since replaced can no longer say where
+    /// it is.
     pub fn installed() -> Self {
         let adapter = adapter().map_err(|error| error.kind());
         let node = move || {
@@ -354,8 +299,6 @@ impl Claude {
         Self { program: Program::OnPath, ..Self::spawning(node, std::env::vars_os(), None) }
     }
 
-    /// How Claude lists the models it offers: as its own program says, from an adapter started only to ask, in the
-    /// daemon's own folder, for no thread, which is sent no prompt.
     pub fn lister(&self) -> Lister {
         let claude = self.clone();
         Arc::new(move || {
@@ -387,10 +330,8 @@ impl Claude {
         })
     }
 
-    /// How Claude is asked for the user's usage limits outside any turn, as T3 Code asks: through the SDK's usage
-    /// call, of an adapter started only to ask, in the daemon's own folder, for no thread, which is sent no prompt. As
-    /// T3 Code's does, the session it starts runs none of the user's hooks and none of their tool servers, and is not
-    /// kept, since it is started again every few minutes and is no conversation.
+    /// Its session runs none of the user's hooks or tool servers and is not kept, since it is started again every few
+    /// minutes and is no conversation.
     pub fn asker(&self) -> Asker {
         let claude = self.clone();
         Arc::new(move || {
@@ -420,8 +361,6 @@ impl Claude {
         }
     }
 
-    /// How Claude lists the commands and skills it offers a message in a folder: as its own program says there, from
-    /// an adapter started only to ask, for no thread, which is sent no prompt.
     pub fn commander(&self) -> Commander {
         let claude = self.clone();
         Arc::new(move |folder: &Path| {
@@ -445,8 +384,7 @@ impl Claude {
         })
     }
 
-    /// An agent for a thread whose folder is `folder`, an absolute path that is valid UTF-8, resuming `session`, the
-    /// identifier of the thread's session, if it has one.
+    /// `folder` must be absolute and valid UTF-8.
     pub fn agent(&self, folder: &Path, session: Option<String>) -> ClaudeAgent {
         ClaudeAgent {
             claude: self.clone(),
@@ -464,7 +402,6 @@ impl Claude {
     }
 }
 
-/// The first executable file called `name` in a folder on `PATH`.
 fn find_program(name: &str) -> Option<String> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|folder| folder.join(name))
@@ -476,91 +413,75 @@ fn find_program(name: &str) -> Option<String> {
         .ok()
 }
 
-/// Claude, answering one thread in one session. The session's identifier is kept, in memory and in the thread's
-/// record, so that an adapter started again for the thread, by this daemon or a later one, resumes the same
-/// conversation.
+/// The session's identifier is kept in the thread's record, so that an adapter started again, by this daemon or a later
+/// one, resumes the same conversation.
 pub struct ClaudeAgent {
     claude: Claude,
     folder: PathBuf,
     session: Option<String>,
-    /// The adapter of the last turn, kept only when that turn ended as Claude said it did, or was set aside.
+    /// Kept only when the last turn ended as Claude said it did, or was set aside.
     kept: Option<Kept>,
-    /// The identifier of the message handed to Claude whose turn was set aside, as Claude began a turn of its own
-    /// before taking it up. Its turn comes next, and the message is not written again: if the adapter it went to has
-    /// gone, no one knows whether Claude took it.
+    /// The message whose turn was set aside, as Claude began a turn of its own before taking it up. Its turn comes
+    /// next, and the message is not written again: if the adapter it went to has gone, no one knows whether Claude took
+    /// it.
     handed: Option<String>,
-    /// Whether the thread has said that Claude Code would not bypass permissions, which it says once.
+    /// The thread says so once.
     not_bypassing: bool,
-    /// The turns this agent has run, by the item that opened each, oldest first, with the last message of Claude's own
-    /// in each, where the conversation stood as it ended, if Claude wrote one.
+    /// Oldest first, each with Claude's last message in it, where the conversation stood as it ended.
     turns: Vec<(ItemId, Option<String>)>,
-    /// The message of Claude's own the conversation was taken back to, at which the next adapter resumes the session,
-    /// until Claude writes a message after it.
+    /// The next adapter resumes the session here, until Claude writes a message after it.
     resume_at: Option<String>,
-    /// How much of the session's requests, in bytes, the messages the daemon has sent take, by which an image
-    /// attached is handed to Claude inline only while the requests have room for it. Counted while the daemon runs.
+    /// In bytes, counted only while the daemon runs. An image goes inline only while the session's requests have room
+    /// for it.
     sent: u64,
-    /// The size of each model's context window, by the model's name, as Claude Code's results last said.
+    /// By model name, as Claude Code's results last said.
     windows: HashMap<String, u64>,
-    /// The model of Claude's last request, and how many tokens of its window that request filled.
+    /// The model of Claude's last request, and the tokens of its window that request filled.
     used: Option<(String, u64)>,
 }
 
-/// What an adapter that runs a thread's session tells of the thread, which a turn hands it.
 struct Told {
     subagents: Subagents,
     account: Account,
     commands: Background,
 }
 
-/// An adapter kept from the last turn, with what it wrote that is still to be read, which goes with it.
+/// What it wrote that is still to be read goes with it.
 struct Kept {
     adapter: Adapter,
     /// What it was started on, or set to since.
     on: On,
-    /// The permission mode Claude Code last said it runs in, if it has said since the adapter started.
+    /// If it has said since the adapter started.
     said: Option<String>,
-    /// How many calls the daemon has made of it, by which each is told from the others.
+    /// Each call is told from the others by this count.
     calls: u64,
-    /// What the next turn reads before the adapter's next line: the lines of a turn Claude began by itself before
-    /// taking up the message handed over, or the line with which Claude took the message up into a turn of its own.
+    /// Read by the next turn before the adapter's next line: the lines of a turn Claude began by itself before taking
+    /// up the message handed over, or the line with which it took the message up into a turn of its own.
     held: VecDeque<String>,
-    /// What Claude has said, since it last began a turn, of each task of its own that ended, in words for the user:
-    /// why the next turn began, if Claude began it by itself.
+    /// In words for the user, since Claude last began a turn: why the next turn began, if Claude began it by itself.
     notified: Vec<String>,
-    /// Whether Claude runs work of its own in the background, as Claude Code last said.
     background: bool,
-    /// Where the commands Claude runs in the background are told, if the adapter runs a thread's session. It goes with
-    /// the adapter, whose program runs them, and they with it.
+    /// Goes with the adapter, whose program runs the commands, and they with it.
     commands: Option<Background>,
-    /// Claude's subagents in the adapter's session, as what it has written that the daemon has read tells of them.
     natives: subagents::Natives,
-    /// The usage call last made of the adapter, whose answer is heard as the adapter is read.
     usage: usage::Usage,
-    /// Claude Code's ids for the subagents the daemon asks the session to stop, which go to the adapter as it is read.
+    /// They go to the adapter as it is read.
     stopping: mpsc::UnboundedReceiver<String>,
-    /// How far Claude Code has come in starting, as what the adapter has written that the daemon has read tells.
     starting: Starting,
 }
 
-/// How far the Claude Code an adapter drives has come in starting, as T3 Code follows the start of Claude's: from
-/// when the adapter is started until the SDK says Claude Code has started, whatever Claude Code writes meanwhile, as of
-/// its hooks, and from Claude Code's first request to Claude until anything comes of it. Only a new process's first
-/// request is part of its start.
+/// From the adapter's start until the SDK says Claude Code has started, whatever Claude Code writes meanwhile, as of
+/// its hooks; then from its first request to Claude until anything comes of it. Only a new process's first request is
+/// part of its start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Starting {
-    /// The adapter, started then, has yet to say that the SDK says Claude Code has started.
     Launching { since: Instant },
-    /// Claude Code has started, and has yet to send its first request.
     Started,
-    /// Claude Code has sent its first request, and has written nothing since.
     Connecting,
-    /// Claude Code's start is over.
     Over,
 }
 
 impl Starting {
-    /// How far Claude Code has come once its adapter has written `line`.
     fn after(self, line: &str) -> Self {
         match self {
             Self::Launching { .. } if translate::initialized(line) => Self::Started,
@@ -570,7 +491,6 @@ impl Starting {
         }
     }
 
-    /// What a thread says of it while there is something to say, in T3 Code's words.
     fn words(self) -> Option<&'static str> {
         match self {
             Self::Launching { .. } => Some(LAUNCHING),
@@ -579,7 +499,7 @@ impl Starting {
         }
     }
 
-    /// Returns once Claude Code has had `within` to start and has not, or, once it has started, never.
+    /// Never, once it has started.
     async fn overdue(self, within: Duration) {
         match self {
             Self::Launching { since } => tokio::time::sleep_until(since + within).await,
@@ -589,8 +509,6 @@ impl Starting {
 }
 
 impl Kept {
-    /// The adapter `adapter`, started on `on`, which tells the thread of Claude's subagents and its commands, and the
-    /// account of the thread's agent of its limits, if it runs a thread's session.
     fn new(adapter: Adapter, on: On, told: Option<Told>) -> Self {
         let (stops, stopping) = mpsc::unbounded_channel();
         let (subagents, account, commands) = match told {
@@ -614,15 +532,13 @@ impl Kept {
         }
     }
 
-    /// Hears `line`, which the adapter wrote, for what it says of Claude's subagents, the account's limits, and Claude
-    /// Code's start, which may come at any time.
+    /// What the adapter writes of subagents, limits, and Claude Code's start may come at any time.
     fn heard(&mut self, line: &str) {
         self.natives.hear(line);
         self.usage.hear(line);
         self.starting = self.starting.after(line);
     }
 
-    /// Asks Claude Code for the limits on the account, as [`usage`] says, if the adapter runs a thread's session.
     fn ask_usage(&mut self) {
         let id = self.calls + 1;
         if let Some(call) = self.usage.ask(id) {
@@ -631,16 +547,14 @@ impl Kept {
         }
     }
 
-    /// Asks Claude Code to stop its task `task`, a subagent, as T3 Code asks it, which Claude Code then says has ended
-    /// as it says of any task. The adapter's answer says no more, and is passed over as late.
+    /// The adapter's answer says no more, and is passed over as late.
     fn stop_task(&mut self, task: String) {
         self.natives.stopping(&task);
         self.calls += 1;
         self.adapter.send(&json!({"type": "stop_task", "id": self.calls, "task_id": task, "fields": []}));
     }
 
-    /// Whether its adapter still runs and has not reported its own failure in what it has written and is yet to be
-    /// read, having taken from that what Claude runs in the background.
+    /// Whether the adapter still runs and has not reported its own failure in what is yet to be read.
     async fn caught_up(&mut self) -> bool {
         let Some(written) = self.adapter.written().await else { return false };
         // Each list Claude Code gives is the whole of it, so the last is all that counts.
@@ -659,8 +573,6 @@ impl Kept {
         true
     }
 
-    /// Takes what Claude runs in the background to be `background`, as Claude Code says it now, telling the thread of
-    /// its commands.
     fn backgrounded(&mut self, background: translate::Background) {
         self.background = background.works;
         if let Some(commands) = &self.commands {
@@ -668,20 +580,17 @@ impl Kept {
         }
     }
 
-    /// Whether it may run a turn on `on`: a permission mode is taken only as a query starts, so it must have started in
-    /// the mode, and not have gone into plan mode by itself since, as Claude does where its leaving plan is denied; and
-    /// an effort, once set, is cleared, for Claude Code to go back to its own settings, only by a new query.
+    /// A permission mode is taken only as a query starts, and Claude goes into plan mode by itself where its leaving
+    /// plan is denied. An effort, once set, is cleared only by a new query.
     fn runs(&self, on: &On) -> bool {
         let clears_effort = self.on.effort.is_some() && on.effort.is_none();
         self.on.mode == on.mode && (self.said.as_deref() != Some(PLAN) || on.mode == PLAN) && !clears_effort
     }
 
-    /// The permission mode Claude Code runs in, as it last said, or else as it was started in.
     fn mode(&self) -> &str {
         self.said.as_deref().unwrap_or(self.on.mode)
     }
 
-    /// Sets the model Claude runs on to `model`, unless it runs on it, and says whether Claude runs on it now, or
     /// `None` if the adapter did not answer, when it is to be let go.
     async fn set_model(&mut self, model: &Option<String>) -> Option<bool> {
         if self.on.model == *model {
@@ -698,8 +607,6 @@ impl Kept {
         Some(true)
     }
 
-    /// Sets the effort and fast mode Claude runs with to those of `on`, unless it runs with them, as [`Self::set_model`]
-    /// says.
     async fn set_flags(&mut self, on: &On) -> Option<bool> {
         if (&self.on.effort, self.on.fast) == (&on.effort, on.fast) {
             return Some(true);
@@ -715,7 +622,7 @@ impl Kept {
         Some(true)
     }
 
-    /// What the adapter's call `call`, asking for `fields`, came to, or `None` if it did not answer or was refused.
+    /// `None` if it did not answer or was refused.
     async fn listed(&mut self, call: &str, fields: &[&str]) -> Option<Value> {
         match self.call(json!({"type": call, "fields": fields})).await {
             Some(Answered::With(listed)) => Some(listed),
@@ -723,8 +630,6 @@ impl Kept {
         }
     }
 
-    /// The content of the user message `text`, with each of Claude's skills it names run as Claude Code runs one,
-    /// as [`commands::content`] says, asking the adapter which skills Claude has only where `text` names any.
     async fn content(&mut self, text: &str) -> Value {
         if !commands::names_skills(text) {
             return json!(text);
@@ -736,9 +641,8 @@ impl Kept {
         commands::content(text, &skills)
     }
 
-    /// How the adapter answers `call`, between turns, an answer it owes at once, as [`Adapter::ask`] says, or `None` if
-    /// it does not answer. What it writes meanwhile is read as between turns, but for a turn Claude begins, which is
-    /// held for the turn.
+    /// `None` if it does not answer. What the adapter writes meanwhile is read as between turns, but a turn Claude
+    /// begins is held for the turn.
     async fn call(&mut self, mut call: Value) -> Option<Answered> {
         self.calls += 1;
         let id = self.calls;
@@ -768,8 +672,7 @@ impl Kept {
         }
     }
 
-    /// Does what `between`, a line Claude's adapter wrote between turns, asks, but for a turn it begins and its failure,
-    /// which are its reader's.
+    /// But for a turn it begins and its failure, which are its reader's.
     fn hear(&mut self, between: Between) {
         match between {
             Between::Notified(why) => self.notified.push(why),
@@ -787,11 +690,7 @@ impl Kept {
         }
     }
 
-    /// The next line: one held, or else the adapter's next, having passed on meanwhile what the user does: an
-    /// interrupt, the user's answers to what Claude has asked in the turn `reading` reads, by the item that asks
-    /// each, and a stop of a subagent; or else a message the user sends into the turn, or word that Claude Code has
-    /// had `within` to start and has not. The turn shows how far Claude Code has come in starting meanwhile, and
-    /// shows it again, as the line changes it, before anything of the line is reported.
+    /// Shows how far Claude Code has come in starting before anything of the line is reported.
     async fn line(&mut self, turn: &mut Turn, reading: &mut Reading, within: Duration) -> Next {
         turn.starting(self.starting.words());
         if let Some(line) = self.held.pop_front() {
@@ -854,53 +753,38 @@ impl Kept {
         }
     }
 
-    /// Why Claude started a turn by itself, in words for the user: what it said of the tasks of its own that ended
-    /// since it last began a turn, if anything.
     fn why_woken(&mut self) -> String {
         let notified = std::mem::take(&mut self.notified);
         if notified.is_empty() { WOKEN.to_owned() } else { notified.join("\n") }
     }
 }
 
-/// What a turn has read so far.
 struct Reading {
     translator: Translator,
     items: HashMap<Key, OpenItem>,
-    /// What the user has yet to answer, by the item that asks it.
     asked: HashMap<ItemId, Asked>,
-    /// The text of each message sent into the turn, by the identifier it was sent with.
+    /// By the identifier it was sent with.
     steers: HashMap<String, String>,
 }
 
-/// What comes next for a turn, as [`Kept::line`] says.
 enum Next {
-    /// A line held for the turn, or the adapter's next.
     Line(String),
-    /// The adapter's output has ended.
     Ended,
-    /// The user interrupted the turn once Claude had ended it but for a message sent into it, so nothing more of it
-    /// comes.
+    /// Interrupted once Claude had ended the turn but for a message sent into it, so nothing more of it comes.
     Interrupted,
-    /// The user sends the waiting message of this id into the turn.
     Steer(ItemId),
-    /// Claude Code did not start in time.
     NotStarted,
 }
 
-/// Where a line leaves the turn that read it.
 enum Read {
-    /// Going on.
     On,
-    /// Claude ended it, as the result says.
     Ended(Result<(), String>),
-    /// The adapter failed, as it says.
     AdapterFailed(String),
 }
 
-/// The identifier the user's message `message` in `thread` is sent to Claude with, by which Claude says which turn
-/// answers it: a UUID of version 8, the version whose maker chooses its bits, made of the two ids, so that no two
-/// messages of a thread, and so of a session, share one. Ids reach neither 2^60 for a thread nor 2^62 for an item,
-/// the bits the UUID has for them.
+/// Claude names the turn that answers a message by this. A UUID of version 8, whose maker chooses its bits, made of
+/// both ids so that no two messages of a thread share one. Ids reach neither 2^60 for a thread nor 2^62 for an item,
+/// the bits it has for them.
 fn message_uuid(thread: ThreadId, message: ItemId) -> String {
     let (thread, message) = (u128::from(thread.0), u128::from(message.0));
     let uuid = (thread >> 12 & 0xffff_ffff_ffff) << 80
@@ -912,14 +796,10 @@ fn message_uuid(thread: ThreadId, message: ItemId) -> String {
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
-/// The user message whose content is `content`, sent with the identifier `uuid`, by which Claude names it.
 fn user_message(content: Value, uuid: &str) -> Value {
     json!({"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": null, "uuid": uuid})
 }
 
-/// What a turn says, as T3 Code says it, of the message `text` sent into it that Claude had not said it took up when
-/// the turn ended: by the user's interrupt, after which the adapter is let go so that Claude never answers it, or
-/// as the adapter stopped.
 fn unread(text: &str) -> String {
     format!(
         "Claude did not confirm reading the message sent into this turn before the turn ended, so it may not have read \
@@ -927,21 +807,17 @@ fn unread(text: &str) -> String {
     )
 }
 
-/// How a turn Claude starts by itself opens, when Claude has said nothing of why.
 const WOKEN: &str = "Claude started this turn by itself.";
 
 impl ClaudeAgent {
-    /// The options for the SDK's `query()`, which the adapter passes on untouched, to run on `on`, with the daemon's
-    /// tools as the tool server `tools`, if Claude is offered them; or, for the user, why the text the account's launch
-    /// arguments add to Claude's prompt cannot be had.
+    /// The adapter passes them to the SDK's `query()` untouched. The error is for the user.
     fn options(&self, on: &On, tools: Option<&Server>) -> Result<Value, String> {
         let setup = self.claude.launching.now();
         // Claude Code holds a tool server's tools back until Claude loads them by its ToolSearch.
         let held_back = if tools.is_some() { Tools::Deferred } else { Tools::Absent };
-        // The model and effort can change within the session, after these options are sent, so Claude is told of
-        // neither, as T3 Code tells it.
+        // The model and effort can change within the session after these options are sent, so Claude is told of
+        // neither.
         let guidance = Guidance { harness: "Claude Code", model: None, effort: None, tools: held_back }.text();
-        // The user's own text comes last, as T3 Code puts it.
         let appended = match launch::appended(&setup.arguments, &self.folder)? {
             Some(text) => format!("{guidance}\n\n{text}"),
             None => guidance,
@@ -949,8 +825,7 @@ impl ClaudeAgent {
         let mut options = json!({
             "cwd": self.folder,
             "includePartialMessages": true,
-            // As `claude` itself behaves in the folder: its own prompt, with Lithium's guidance added, and the user's,
-            // project's and local settings.
+            // As `claude` itself behaves in the folder.
             "systemPrompt": {"type": "preset", "preset": "claude_code", "append": appended},
             "settingSources": ["user", "project", "local"],
             // Claude Code asks, through the adapter's permission callback, before whatever its settings and its mode do
@@ -1005,11 +880,7 @@ impl ClaudeAgent {
         Ok(options)
     }
 
-    /// An adapter that has taken `prompt`, the message `turn` answers, as the user message identified as `uuid`, on
-    /// what the user chose: the one kept from the last turn, unless it is known to have ended or reported its own
-    /// failure since, or cannot run in the mode chosen, or else a new one, which resumes the session if there is one.
-    /// The message is written once, whichever it is. The turn fails, and the adapter is kept, where Claude Code would
-    /// not change to the model chosen, or where a new adapter would end what Claude runs in the background.
+    /// The message is written once, whichever adapter it goes to.
     async fn deliver(&mut self, turn: &mut Turn, prompt: &str, uuid: &str) -> Result<Kept, TurnFailed> {
         let message = |content: Value| user_message(content, uuid);
         let prompt = &attachments::with_paths(prompt, turn.attachments());
@@ -1068,17 +939,9 @@ impl ClaudeAgent {
         }
     }
 
-    /// Reports the turn `kept`'s lines describe, the one that answers the message sent with the identifier
-    /// `answering`, or else one Claude started by itself, until Claude ends it, which keeps the adapter for the next
-    /// turn, or the adapter fails, passing on the user's interrupt and answers. Until then the adapter is this
-    /// future's alone, so that dropping the future ends it.
-    ///
-    /// The message's turn opens once Claude takes the message up. Until then, what Claude writes is read as
-    /// [`translate::taking`] says: as between turns, but for a turn Claude begins meanwhile, whose lines are held
-    /// until one says whose it is. A turn that is another's sets the message's turn aside, and the adapter is kept
-    /// with that turn's lines held for it, the message handed over still. A turn Claude started by itself ends where
-    /// Claude takes up a message handed over before it, folding the message into it, and the message's turn goes on
-    /// from there.
+    /// Until it returns the adapter is this future's alone, so that dropping the future ends it. Until Claude takes the
+    /// message up, what it writes is read as [`translate::taking`] says, and a turn it begins meanwhile is held until a
+    /// line says whose it is.
     async fn follow(&mut self, mut kept: Kept, turn: &mut Turn, answering: Option<String>) -> Result<(), Unfinished> {
         let mut reading = Reading {
             translator: Translator::answering(answering.clone()),
@@ -1164,11 +1027,8 @@ impl ClaudeAgent {
         }
     }
 
-    /// Gives Claude the waiting message `message`, which the user sends into the turn `reading` reads, once the thread
-    /// has recorded it as the turn's, as T3 Code steers one: built as the message that opens a turn is, with the files
-    /// attached to it, and the priority `next`, for Claude Code to take up at its next chance, ahead of what waits in
-    /// its queue. A skill it names is not run, since only the adapter can say which skills Claude has, and it answers
-    /// that only between turns.
+    /// With the priority `next`, for Claude Code to take up at its next chance, ahead of its queue. A skill it names is
+    /// not run, since only the adapter can say which skills Claude has, and it answers that only between turns.
     async fn steer(&mut self, kept: &mut Kept, reading: &mut Reading, turn: &mut Turn, message: ItemId) {
         let Some(steer) = turn.steer(message) else { return };
         let attached = turn.attached(&steer.attachments);
@@ -1189,11 +1049,9 @@ impl ClaudeAgent {
         kept.adapter.send(&line);
     }
 
-    /// Ends the turn `reading` has read as Claude ended it, with `outcome`, keeping `kept` for the next turn, and asking
-    /// it, as T3 Code asks Claude Code, for the limits on the account, which the turn's own lines cannot all name;
-    /// unless the user interrupted the turn while a message sent into it was unread, which Claude Code would answer
-    /// next, as it keeps what waits in its queue through an interrupt: the turn says so, and the adapter is let go, as
-    /// T3 Code lets Claude go whenever the user stops a turn.
+    /// Asks for the account's limits, which the turn's own lines cannot all name. After an interrupt with a message
+    /// sent into the turn still unread, the adapter is let go instead, since Claude Code keeps its queue through an
+    /// interrupt and would answer it next.
     fn ended(
         &mut self,
         mut kept: Kept,
@@ -1217,7 +1075,6 @@ impl ClaudeAgent {
         outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)))
     }
 
-    /// Reports what `line`, which `kept` wrote, says of the turn `reading` has read so far.
     async fn read(&mut self, reading: &mut Reading, kept: &mut Kept, turn: &mut Turn, line: &str) -> Read {
         let steps = reading.translator.read(line).unwrap_or_else(|error| {
             eprintln!("lithiumd: skipped a line from Claude's adapter, which is {error}");
@@ -1260,7 +1117,7 @@ impl ClaudeAgent {
                     eprintln!("lithiumd: denied a command Claude Code's check of removals flagged");
                     kept.adapter.send(&denial(request, &removal_denied(&warning)));
                 }
-                // In Auto the user chose not to be asked, so what Claude Code would ask is allowed, as T3 Code allows it.
+                // In Auto the user chose not to be asked, so what Claude Code would ask is allowed.
                 Step::Ask { request, input, .. } if kept.on.mode == AUTO => {
                     kept.adapter.send(&allowing(request, input));
                 }
@@ -1340,9 +1197,7 @@ impl ClaudeAgent {
     }
 }
 
-/// Denies what Claude `asked` that the user has yet to answer, as a request a subagent of Claude's makes in the
-/// background, still open as Claude's turn ends: it can no longer be asked, and what made it would wait for an answer
-/// for ever.
+/// It can no longer be asked, and what made it would wait for an answer for ever.
 fn deny_open(adapter: &mut Adapter, asked: HashMap<ItemId, Asked>) {
     for asked in asked.into_values() {
         if asked.questions {
@@ -1354,8 +1209,6 @@ fn deny_open(adapter: &mut Adapter, asked: HashMap<ItemId, Asked>) {
     }
 }
 
-/// Says in the turn `reading` has read, of each message sent into it that Claude has yet to take up, that Claude may
-/// not have read it.
 fn say_unread(turn: &mut Turn, reading: &Reading) {
     for text in reading.translator.unread().iter().filter_map(|message| reading.steers.get(message)) {
         let notice = turn.start_item(ItemKind::Notice, &unread(text));
@@ -1363,7 +1216,6 @@ fn say_unread(turn: &mut Turn, reading: &Reading) {
     }
 }
 
-/// Hands `item` the content, or else says in its place why the daemon could not keep it.
 async fn attach(turn: &mut Turn, item: &OpenItem, media_type: &str, content: Vec<u8>) {
     if let Err(error) = turn.attach(item, media_type, content).await {
         // Short text stays in the conversation, which keeping it there cannot fail.
@@ -1372,31 +1224,28 @@ async fn attach(turn: &mut Turn, item: &OpenItem, media_type: &str, content: Vec
     }
 }
 
-/// A turn that ended before Claude ended it well.
 enum Unfinished {
-    /// Claude ended it as failed, for this reason, which is the whole of it.
     Failed(TurnFailed),
-    /// Its adapter stopped first: why, as the adapter says, and what Claude Code said of a failure of its own, in a
-    /// result that names no message, before the adapter stopped.
-    Stopped { why: TurnFailed, nameless: Option<NamelessFailure> },
-    /// Claude Code did not start within the time it has, and its adapter has been let go.
+    /// With what Claude Code said of a failure of its own, in a result that names no message, before the adapter
+    /// stopped.
+    Stopped {
+        why: TurnFailed,
+        nameless: Option<NamelessFailure>,
+    },
     NotStarted,
 }
 
-/// How a turn fails when the adapter that had been handed its message stopped before Claude took it up.
 const STOPPED: &str = "Claude's adapter stopped before the turn finished.";
 
-/// How a turn fails when Claude Code refused to start, which it does before it reads a message.
+/// Claude Code refuses before it reads a message.
 const REFUSED: &str = "Claude Code did not start, so this message did not reach Claude.";
 
 impl Unfinished {
-    /// A turn whose adapter stopped, as its adapter says `why`, once `translator` had read what it wrote.
     fn stopped(why: String, translator: &Translator) -> Self {
         Self::Stopped { why: TurnFailed(why), nameless: translator.nameless_failure().cloned() }
     }
 
-    /// Why the turn, which answers the user's message, failed, in words for the user. What Claude Code said of its own
-    /// failure says more than how its adapter stopped.
+    /// What Claude Code said of its own failure says more than how its adapter stopped.
     fn reason(self) -> TurnFailed {
         match self {
             Self::Failed(why) | Self::Stopped { why, nameless: None } => why,
@@ -1408,7 +1257,6 @@ impl Unfinished {
         }
     }
 
-    /// Why the turn, which Claude started by itself and so answers no message, failed, in words for the user.
     fn why(self) -> TurnFailed {
         match self {
             Self::Failed(why) | Self::Stopped { why, .. } => why,
@@ -1418,7 +1266,7 @@ impl Unfinished {
 }
 
 impl Agent for ClaudeAgent {
-    /// Claude Code tells of the limits on a claude.ai plan in the turns it runs, and as asked after each.
+    /// Claude Code tells of a claude.ai plan's limits in its turns, and when asked after each.
     fn hears_limits(&self) -> bool {
         true
     }
@@ -1450,9 +1298,8 @@ impl Agent for ClaudeAgent {
                 _ => self.deliver(turn, prompt, &uuid).await?,
             };
             match self.follow(kept, turn, Some(uuid.clone())).await {
-                // As T3 Code opens Claude once more when it does not start, resuming the same session, if there is
-                // one, so that nothing of the conversation is lost. Claude Code that never started never read the
-                // message, which a new adapter is handed once more.
+                // Opened once more, resuming the same session, so that nothing of the conversation is lost. Claude Code
+                // that never started never read the message, so a new adapter is handed it again.
                 Err(Unfinished::NotStarted) => {
                     self.sent = sent;
                     let kept = self.deliver(turn, prompt, &uuid).await?;
@@ -1464,12 +1311,9 @@ impl Agent for ClaudeAgent {
         })
     }
 
-    /// Reads what the kept adapter writes between turns until Claude starts a turn by itself, leaving that turn's
-    /// first line for the turn to read, and passing on meanwhile each stop of a subagent the user asks for, as one in
-    /// the background runs between turns. An adapter that ends or fails meanwhile is dropped, with all it wrote, and
-    /// the next message starts another, which resumes the session. While a message handed to Claude waits for its
-    /// turn, that turn reads what Claude writes, so Claude has woken only if it began a turn of its own before taking
-    /// the message up, whose lines are held.
+    /// An adapter that ends or fails meanwhile is dropped with all it wrote, and the next message starts another, which
+    /// resumes the session. While a handed message waits for its turn, that turn reads what Claude writes, so Claude
+    /// has woken here only if it began a turn of its own before taking the message up.
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(async move {
             loop {
@@ -1514,14 +1358,13 @@ impl Agent for ClaudeAgent {
         })
     }
 
-    /// Claude Code resumes a session at any message of Claude's own in its transcript, as T3 Code rewinds it.
+    /// Claude Code resumes a session at any message of Claude's own in its transcript.
     fn rewinds(&self) -> bool {
         true
     }
 
-    /// Ends the kept adapter, so that the next one resumes the session at the last message of Claude's own of the
-    /// turn before the one `to` opened, as T3 Code does; or, before the first turn, starts a session afresh. The later
-    /// turns stay in Claude Code's transcript, off the conversation's path.
+    /// The next adapter resumes at Claude's last message of the turn before `to`'s, or, before the first turn, starts
+    /// afresh. The later turns stay in Claude Code's transcript, off the conversation's path.
     fn rewind(&mut self, to: ItemId, kept: usize) -> RewindFuture<'_> {
         Box::pin(async move {
             let at = self.turns.iter().position(|(opening, _)| *opening == to);
@@ -1544,8 +1387,6 @@ impl Agent for ClaudeAgent {
     }
 }
 
-/// Why Claude's conversation cannot be taken back to before a turn: the daemon heard of no message of Claude's own as
-/// the turn before it ended, as when that turn ran before the daemon started.
 const NO_CURSOR: &str = "no message of Claude's was recorded for the turn before that message, as there is none for a \
                          turn before the daemon started";
 
@@ -1553,8 +1394,7 @@ const NO_CURSOR: &str = "no message of Claude's was recorded for the turn before
 mod tests {
     use super::*;
 
-    /// A Claude whose adapters print the environment they are started in as their output, from a daemon whose
-    /// environment holds `PATH`, a variable no one reads, and a switch of the SDK's.
+    /// From a daemon whose environment holds `PATH`, a variable no one reads, and a switch of the SDK's.
     fn printing_its_environment() -> Claude {
         let environment = [
             ("PATH".into(), std::env::var_os("PATH").unwrap()),
@@ -1584,9 +1424,9 @@ mod tests {
         assert_eq!(given["PATH"], json!(std::env::var("PATH").unwrap()));
     }
 
-    /// Options of `query()` that turn on the SDK's or `claude`'s debug output, or pass `claude` or its runtime flags,
-    /// which could. `stderr` and `spawnClaudeCodeProcess` take functions, which a line of JSON cannot carry, and are
-    /// listed so that nothing ever tries.
+    /// Options of `query()` that turn on the SDK's or `claude`'s debug output, or pass flags that could. `stderr` and
+    /// `spawnClaudeCodeProcess` take functions, which a line of JSON cannot carry, and are listed so that nothing ever
+    /// tries.
     const DEBUGGING: &[&str] =
         &["debug", "debugFile", "extraArgs", "executableArgs", "stderr", "spawnClaudeCodeProcess"];
 
@@ -1601,8 +1441,6 @@ mod tests {
         assert!(set.is_empty(), "set {set:?}");
     }
 
-    /// Each message's id spends every bit a UUID of version 8 leaves its maker on the thread and the item, so the
-    /// highest of both still makes a well-formed UUID and two messages differing in any of those bits never share one.
     #[test]
     fn a_message_is_sent_with_a_uuid_of_version_8_made_of_its_thread_and_its_own_id() {
         let (highest_thread, highest_item) = (ThreadId((1 << 60) - 1), ItemId((1 << 62) - 1));

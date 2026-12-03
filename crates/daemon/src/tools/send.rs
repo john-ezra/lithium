@@ -1,6 +1,3 @@
-//! `thread_send`: an agent sends a message to a thread, as the user would, which is how it follows up with a child
-//! thread it delegated to.
-
 use super::Caller;
 use super::delegate::NEXT;
 use super::mcp::{Access, Calling, Failure, Tool};
@@ -9,7 +6,7 @@ use crate::thread::Sent;
 use lithium_protocol::{SendId, ThreadId};
 use serde_json::{Map, Value, json};
 
-/// The longest message an agent may send, in characters.
+/// In characters.
 const MESSAGE_LIMIT: usize = 120_000;
 
 pub(super) const TOOL: Tool = Tool {

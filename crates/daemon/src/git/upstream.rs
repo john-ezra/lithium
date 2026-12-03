@@ -1,16 +1,6 @@
-//! The fetch that keeps a branch's upstream current, as T3 Code's status keeps one. Asked how a thread's folder
-//! stands for its Git actions, the daemon fetches from the remote the folder's branch has its upstream on, unless it
-//! fetched from that remote in the last [`FRESH`], so that how far the branch is behind is told from what the remote
-//! has now, with no pull. A folder on no branch, or on a branch with no upstream on a remote, is fetched for from
-//! nowhere.
-//!
-//! The fetch is the user's own Git reaching the remote his settings name, and brings the remote's branches up to
-//! date in the repository as his own `git fetch` of it would, with no tag and no `FETCH_HEAD`, changing nothing in
-//! the folder. It asks the user nothing, as no `git` of the daemon's does, nor has Git's Credential Manager ask; one
-//! that needs a password no helper gives fails at once. A fetch that fails is not tried again for [`COOLDOWN`], and
-//! for twice as long after each further failure, up to [`COOLDOWN_MOST`]. It goes on whatever becomes of the read
-//! that started it, at most [`FETCHES_AT_ONCE`] at a time, each ended after [`FETCH_LIMIT`]; a fetch ended part way
-//! leaves what it had downloaded for Git's own housekeeping, as the user's own interrupted fetch does.
+//! The one `git` the daemon runs unasked that reaches a remote. It changes nothing in the folder and asks the user
+//! nothing: a fetch that needs a password no helper gives fails at once. A fetch goes on whatever becomes of the read
+//! that started it.
 
 use super::{Git, PRINTED, Purpose};
 use std::collections::HashMap;
@@ -21,25 +11,20 @@ use std::time::Duration;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
-/// How long after a fetch from a remote no other is started from it.
+/// After a fetch from a remote, no other is started from it for this long.
 const FRESH: Duration = Duration::from_secs(15);
 
-/// How long what waits on a fetch waits for it to end.
 const AWAITED: Duration = Duration::from_secs(5);
 
-/// The longest a fetch may take before it is ended.
 pub(super) const FETCH_LIMIT: Duration = Duration::from_secs(5 * 60);
 
-/// How long after a fetch that failed no other is started from its remote, which doubles with each further failure,
-/// up to [`COOLDOWN_MOST`].
+/// Doubles with each further failure, up to [`COOLDOWN_MOST`].
 const COOLDOWN: Duration = Duration::from_secs(30);
 const COOLDOWN_MOST: Duration = Duration::from_secs(15 * 60);
 
-/// How many fetches run at once, however many folders are asked of.
 const FETCHES_AT_ONCE: usize = 4;
 
-/// The fetches of branches' upstreams, under way and lately ended, each by its repository's Git directory, which all
-/// its worktrees share, and its remote's name.
+/// Keyed by the repository's Git directory, which all its worktrees share, and the remote's name.
 pub(super) struct Refreshes {
     held: Mutex<HashMap<(String, String), Held>>,
     fetching: Arc<Semaphore>,
@@ -53,16 +38,13 @@ impl Default for Refreshes {
 
 #[derive(Default)]
 struct Held {
-    /// The fetch under way, which says whether it worked once it has ended.
+    /// `None` until it ends, then whether it worked.
     running: Option<watch::Receiver<Option<bool>>>,
-    /// When another may start, after one that ended.
     not_before: Option<Instant>,
-    /// How many in a row have failed.
     failures: u32,
 }
 
 impl Refreshes {
-    /// Takes that the fetch `key` names ended, having worked or not.
     fn ended(&self, key: &(String, String), fetched: bool) {
         let mut held = self.held.lock().expect("the fetches are consistent");
         let Some(held) = held.get_mut(key) else { return };
@@ -76,11 +58,9 @@ impl Refreshes {
     }
 }
 
-/// A fetch of a branch's upstream under way.
 pub(crate) struct Refreshing(watch::Receiver<Option<bool>>);
 
 impl Refreshing {
-    /// Waits for the fetch to end, and says whether it did within [`AWAITED`], and worked.
     pub(crate) async fn landed(mut self) -> bool {
         let ended = tokio::time::timeout(AWAITED, self.0.wait_for(Option::is_some)).await;
         ended.is_ok_and(|ended| ended.is_ok_and(|fetched| *fetched == Some(true)))
@@ -88,9 +68,8 @@ impl Refreshing {
 }
 
 impl Git {
-    /// Has the upstream of the branch `folder` is on fetched, as this module says, and gives the fetch under way, the
-    /// one this starts or one started before; or `None` where none is, as for a remote fetched from too lately.
-    /// Must be called inside a Tokio runtime.
+    /// `None` where no fetch is under way, as for a remote fetched from too lately. Must be called inside a Tokio
+    /// runtime.
     pub(crate) async fn refresh_upstream(&self, folder: &Path) -> Option<Refreshing> {
         let read = |args: &'static [&'static str]| self.run(folder, Purpose::Read, PRINTED, args);
         let said = |ran: super::Ran| (ran.code == Some(0)).then(|| ran.value().to_owned());
@@ -129,7 +108,6 @@ impl Git {
         Some(Refreshing(running))
     }
 
-    /// Fetches the branches of `remote` into the repository `folder` is in, and says whether Git did.
     async fn fetch(&self, folder: &Path, remote: &str) -> bool {
         let _fetching = self.refreshes.fetching.acquire().await.expect("the fetches are never closed");
         let fetching = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", remote];

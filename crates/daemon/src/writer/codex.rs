@@ -1,7 +1,3 @@
-//! Codex writing, as T3 Code runs it: `codex exec` once, on the model chosen where Codex offers it, in a sandbox that
-//! only reads, keeping no session, with none of the user's tool servers, plugins, apps, or hooks, and answering in the
-//! shape a schema gives, which it writes to a file.
-
 use super::{WRITING_LIMIT, Write, Writing, given, said, variables};
 use crate::accounts::Launching;
 use crate::git::Git;
@@ -13,20 +9,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long Codex may take to list the user's tool servers.
 const LISTING_LIMIT: Duration = Duration::from_secs(10);
 
-/// The settings that keep plugins and apps, which bring tool servers of their own, from the writing, given last so
-/// that they outrank the user's.
+/// Plugins and apps bring tool servers of their own. Given last, so that they outrank the user's settings.
 const NO_PLUGINS: [&str; 6] =
     ["--config", "features.connectors=false", "--config", "features.plugins=false", "--config", "features.apps=false"];
 
-/// The effort Codex reasons at where none is chosen, as T3 Code's.
 const EFFORT: &str = "low";
 
-/// How Codex writes, run as the user's own program by `git`, as `gh` is, as the account `launching` starts it: under
-/// its variables, and with those of its launch arguments that `codex exec` shares, as T3 Code runs an instance's,
-/// saying why it did not with the account's values hidden.
 pub fn codex(git: &Git, launching: Launching) -> Write {
     let git = git.clone();
     Arc::new(move |writing| {
@@ -37,7 +27,6 @@ pub fn codex(git: &Git, launching: Launching) -> Write {
     })
 }
 
-/// How the account Codex writes under starts it.
 struct Account {
     variables: Vec<(String, OsString)>,
     arguments: Vec<String>,
@@ -51,8 +40,7 @@ async fn write(git: &Git, account: &Account, writing: Writing) -> Result<Value, 
     let cannot = |error: std::io::Error| format!("the daemon cannot hand Codex what to write: {error}");
     std::fs::write(&schema_file, schema.to_string()).map_err(cannot)?;
     std::fs::write(&prompt_file, &prompt).map_err(cannot)?;
-    // A model this account cannot run, as T3 Code's text generation model on a ChatGPT sign-in, is left to Codex's
-    // own, and the options chosen for it with it.
+    // A model this account cannot run is left to Codex's own, and the options chosen for it with it.
     let offered = match models().await {
         ModelList::Listed { models, .. } => model.filter(|model| models.iter().any(|listed| listed.id == *model)),
         ModelList::Unavailable { .. } => None,
@@ -109,7 +97,6 @@ async fn write(git: &Git, account: &Account, writing: Writing) -> Result<Value, 
     serde_json::from_str(&written).map_err(|_| "Codex returned invalid structured output.".to_owned())
 }
 
-/// The tool servers the user's settings for Codex turn on, by name, as `codex mcp list` says, or none where it cannot.
 async fn enabled_servers(git: &Git, account: &Account, folder: &Path) -> Vec<String> {
     let mut args = shared(&account.arguments, &LISTING);
     args.extend(NO_PLUGINS.iter().copied().chain(["mcp", "list", "--json"]).map(String::from));
@@ -122,18 +109,17 @@ async fn enabled_servers(git: &Git, account: &Account, folder: &Path) -> Vec<Str
     listed.iter().filter(|server| enabled(server)).filter_map(named).collect()
 }
 
-/// The setting that turns `servers` off, by a table whose entries merge with the user's, or `None` for none.
+/// A table whose entries merge with the user's.
 fn servers_off(servers: &[String]) -> Option<String> {
     let entries: Vec<String> = servers.iter().map(|name| format!("{}={{enabled=false}}", json!(name))).collect();
     (!entries.is_empty()).then(|| format!("mcp_servers={{{}}}", entries.join(",")))
 }
 
-/// Which of an account's launch arguments a command of Codex's other than its app server takes, as T3 Code filters
-/// them for it: the switches, the flags with the value after them, and the flags with their value after `=`.
+/// Which of an account's launch arguments a Codex command other than its app server takes.
 struct Shared {
     switches: &'static [&'static str],
     valued: &'static [&'static str],
-    /// The features it is never to turn on, which an argument turning one on is dropped for.
+    /// Features never to be turned on; an argument turning one on is dropped.
     off: &'static [&'static str],
 }
 
@@ -149,7 +135,6 @@ const LISTING: Shared = Shared {
     off: &["apps", "connectors", "plugins"],
 };
 
-/// Those of `arguments` that the command `shared` describes takes, as T3 Code keeps them, in their order.
 fn shared(arguments: &[String], shared: &Shared) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
     let mut arguments = arguments.iter().peekable();
@@ -184,7 +169,7 @@ fn shared(arguments: &[String], shared: &Shared) -> Vec<String> {
         .collect()
 }
 
-/// Whether `argument` sets a whole table of tool servers, which replaces one given before it.
+/// A whole table replaces one given before it.
 fn sets_servers(argument: &str) -> bool {
     argument.match_indices("mcp_servers").any(|(at, name)| {
         let before = argument[..at].chars().next_back();

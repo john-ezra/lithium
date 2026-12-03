@@ -1,13 +1,6 @@
-//! The details of the thread on the page, in a column on its right, as T3 Code's thread details card sits beside its
-//! chat: its title, what a message sent now would run on, how full its context window is, the user's usage limits, its
-//! pull requests, its agents, and the commands its agent left running, a blank row between them, and none of them drawn that has nothing to say. On the page
-//! of a thread yet to start, the limits are those of each of the user's accounts on the page's machine, as T3 Code's
-//! usage page shows every provider's, so that they can be read before any thread runs.
-//!
-//! The column only shows, and takes no key. It says what the session row says, in the session row's words, so where
-//! it says all of that, the page leaves the row out; and where it has too few rows for all of that, it leaves all of
-//! it to the row, so that nothing is said twice. What a message runs on it says in the words of the message box,
-//! which says it too.
+//! The column takes no key. It says what the session row says, in the row's words: where it says all of that, the page
+//! leaves the row out, and where it has too few rows for all of it, it leaves all of it to the row, so that nothing is
+//! said twice.
 
 use crate::agents::{self, Agent, Lineage};
 use crate::fit::{columns, cut_end, one_line, wrapped_within};
@@ -19,61 +12,50 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 
-/// What the column has to say.
 pub struct Said<'a> {
-    /// The thread on the page, if it is one its daemon has, and not one yet to start.
+    /// None for a thread yet to start.
     pub thread: Option<&'a Thread>,
-    /// The model, with its options, and the mode that a message sent now would run on, each as the message box says
-    /// it, if the page says either.
+    /// Each in the message box's words.
     pub runs_on: Option<(String, String)>,
-    /// The thread's agents, as the agents' view lists them.
     pub agents: Lineage,
-    /// The user's accounts on the page's machine, whose limits show where the page has no thread.
+    /// Their limits show only where the page has no thread.
     pub accounts: &'a [Account],
-    /// The time, in seconds since the Unix epoch.
+    /// Seconds since the Unix epoch.
     pub now: u64,
 }
 
 pub struct Details {
     pub view: View,
     text: Text,
-    /// Where it draws.
     room: Room,
 }
 
-/// The columns on each side of what the column says, as opencode's side panel has them.
+/// As opencode's side panel has them.
 const MARGIN: u16 = 2;
 
-/// What names a thread yet to start.
 const NEW: &str = "New thread";
 
-/// The most rows a title takes, and the model with its options.
 const TITLE_ROWS: usize = 2;
 const MODEL_ROWS: usize = 2;
 
-/// The most pull requests that show before the rest are counted. T3 Code's card shows one and opens the rest by a
-/// button, which the column has no key for.
+/// More than T3 Code's one, since T3 Code opens the rest by a button, which the column has no key for.
 const PULL_REQUESTS_MOST: usize = 3;
 
-/// The most commands that show before the rest are counted.
 const COMMANDS_MOST: usize = 4;
 
-/// The columns of an agent's mark, and the gap after it.
+/// The mark and the gap after it.
 const MARK_COLUMNS: usize = 2;
 
-/// A row of the column.
 type Line = Vec<Span<'static>>;
 
-/// A part of the column: a heading, and what shows under it.
 struct Section {
-    /// The rows that show whole, or not at all.
+    /// Shown whole, or not at all.
     head: Vec<Line>,
-    /// A list's entries, each in its rows, after the head: as many show as fit, at most `most`, and a last row counts
-    /// the rest, `indent` columns in.
+    /// As many show as fit, at most `most`, and a last row `indent` columns in counts the rest.
     entries: Vec<Vec<Line>>,
     most: usize,
     indent: usize,
-    /// The rows that show whole after the list, or not at all.
+    /// Shown whole after the list, or not at all.
     tail: Vec<Line>,
     /// Whether the session row says it too.
     in_session: bool,
@@ -87,10 +69,8 @@ impl Details {
         Self { view, text, room: room.clone() }
     }
 
-    /// Says `said` in the room it has, and says whether what the session row would say is in it. The sections keep
-    /// their order, and where the rows run out the last give way: a list shows the entries that fit and counts the
-    /// rest, and a section with no room for its head, or for one entry under it, is not drawn, nor any after it.
-    /// Where that would leave out any of what the session row says, all of that is left to the row.
+    /// Returns whether what the session row would say is in it. Where the rows run out the last sections give way, and
+    /// where that would leave out any of what the session row says, all of that is left to the row.
     pub fn draw(&self, app: &App, said: &Said) -> bool {
         let theme = app.theme();
         self.view.bg(theme.surface);
@@ -112,12 +92,11 @@ impl Details {
 }
 
 impl Section {
-    /// A section that shows whole, or not at all.
     fn whole(head: Vec<Line>, in_session: bool) -> Self {
         Self { head, entries: Vec::new(), most: 0, indent: 0, tail: Vec::new(), in_session }
     }
 
-    /// The rows it shows in `room` rows, if it shows in so few.
+    /// None if it cannot show in `room` rows.
     fn within(&self, pen: &Pen, room: usize) -> Option<Vec<Line>> {
         let room = room.checked_sub(self.head.len() + self.tail.len())?;
         let mut lines = self.head.clone();
@@ -140,17 +119,14 @@ impl Section {
     }
 }
 
-/// What the column's rows are written with.
 struct Pen<'a> {
     app: &'a App,
     theme: &'a Theme,
-    /// The columns of a row.
     inside: usize,
 }
 
 impl Pen<'_> {
-    /// The rows of as many of `sections` as show in `rows` rows, from the first, a blank row between two, and how many
-    /// of them that is.
+    /// Returns the rows, and how many sections they hold.
     fn fitted(&self, sections: &[Section], rows: usize) -> (Vec<Line>, usize) {
         let (mut lines, mut drawn): (Vec<Line>, usize) = (Vec::new(), 0);
         for section in sections {
@@ -164,7 +140,6 @@ impl Pen<'_> {
         (lines, drawn)
     }
 
-    /// The sections that have something to say of `said`, in the order they show.
     fn sections(&self, said: &Said) -> Vec<Section> {
         let thread = said.thread;
         let sections = [
@@ -225,9 +200,6 @@ impl Pen<'_> {
         Some(Section::whole(head, true))
     }
 
-    /// The limits of each of `accounts` that has any to say, each under its name: those heard, and that they are not
-    /// yet known while its provider has yet to say. An account whose provider has no way to say them, or said none,
-    /// as one not signed in does, is left out, as T3 Code's usage page leaves out a provider it cannot read.
     fn accounts_limits(&self, accounts: &[Account], now: u64) -> Option<Section> {
         let theme = self.theme;
         let entry = |account: &Account| {
@@ -248,7 +220,6 @@ impl Pen<'_> {
         (!listed.entries.is_empty()).then_some(listed)
     }
 
-    /// The rows of each of `windows`: its name, how much of it is used and a meter of that, and when it resets.
     fn gauges(&self, windows: Vec<Gauge>) -> Vec<Line> {
         let muted = self.theme.muted;
         let mut rows = Vec::new();
@@ -278,10 +249,7 @@ impl Pen<'_> {
         (!listed.entries.is_empty()).then_some(listed)
     }
 
-    /// The thread's agents, as T3 Code's lineage lists them: its heading, saying how many run, the thread it was
-    /// delegated from and its children that have yet to end, six at most, and then a line for those that ended, which
-    /// the column only counts, since it takes no key to open them. Where there is nothing but that line, it names
-    /// itself, with no heading, as T3 Code's does.
+    /// Ended children are only counted, since the column takes no key to open them.
     fn agents(&self, lineage: &Lineage) -> Option<Section> {
         if lineage.is_empty() {
             return None;
@@ -297,7 +265,6 @@ impl Pen<'_> {
                 _ => Stands::In(ThreadState::Idle),
             };
             let mark = format!("{:MARK_COLUMNS$}", stands.mark()).fg(stands.word(theme).1);
-            // As T3 Code's row ends: how long it ran, or where it failed, that it did.
             let end = match agent.ran_for() {
                 Some(ran) => ran.fg(theme.muted),
                 None if agent.state == "failed" => agent.state.fg(theme.error),
@@ -337,8 +304,6 @@ impl Pen<'_> {
         Some(Section { head, entries, most, indent: MARK_COLUMNS, tail, in_session: false })
     }
 
-    /// The commands the thread's agent left running in the background, each in its provider's words, as T3 Code's
-    /// thread names each that runs, under a heading that counts them.
     fn commands(&self, thread: &Thread) -> Option<Section> {
         let theme = self.theme;
         let entry = |command: &BackgroundCommand| {
@@ -351,17 +316,14 @@ impl Pen<'_> {
         (!listed.entries.is_empty()).then_some(listed)
     }
 
-    /// A section's heading, `name`, with `right` at the row's end.
     fn heading(&self, name: &'static str, right: Option<Span<'static>>) -> Line {
         self.spread(name.fg(self.theme.foreground).bold(), right)
     }
 
-    /// `text` in the muted colour, cut to a row.
     fn muted(&self, text: &str) -> Line {
         vec![cut_end(self.app, text, self.inside).fg(self.theme.muted)]
     }
 
-    /// `left` at the row's start, cut where it would run into `right`, and `right` at the row's end.
     fn spread(&self, left: Span<'static>, right: Option<Span<'static>>) -> Line {
         let beside = right.as_ref().map_or(0, |right| columns(self.app, &right.content) + 1);
         let cut = cut_end(self.app, &left.content, self.inside.saturating_sub(beside));
@@ -371,8 +333,6 @@ impl Pen<'_> {
         [left].into_iter().chain(right.into_iter().flatten()).collect()
     }
 
-    /// A meter the row's width, `percent` of it in `color` and the rest in the theme's track: where anything is used,
-    /// at least a column, as T3 Code's bar keeps a sliver.
     fn meter(&self, percent: u8, color: Color) -> Line {
         let used = (self.inside * usize::from(percent.min(100)) + 50) / 100;
         let used = used.max(usize::from(percent > 0)).min(self.inside);

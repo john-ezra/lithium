@@ -1,7 +1,5 @@
-//! The `git` of a thread's Git actions, as T3 Code runs them: what a commit would hold, read in an index and object
-//! store of the daemon's own so that reading it changes nothing of the repository; the commit itself, and a new
-//! branch for one; and the push and the pull. Only [`Git::push`] and [`Git::pull`] reach a remote, as the user's own
-//! Git, under his settings; every other `git` here reaches none, as the daemon's own reads do.
+//! Only [`Git::push`] and [`Git::pull`] reach a remote; every other `git` here reaches none. A draft is staged in an
+//! index and object store of the daemon's own, so that reading it changes nothing of the repository.
 
 use super::{Git, PRINTED, Purpose, Ran, STATUS_PRINTED};
 use crate::child::group::{Kept, Written};
@@ -14,41 +12,35 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-/// The most the daemon reads of a patch it hands the user's provider to write from, past which the rest is left out
-/// and the patch says so, as T3 Code bounds what it reads of one.
 const PATCH_PRINTED: usize = 1024 * 1024;
 
-/// The most the daemon reads of what a program a Git action asks of prints, which is a list or a few lines.
 const PROGRAM_PRINTED: usize = 1024 * 1024;
 
-/// The names a repository's default branch is taken to have, the first that is there, where its primary remote records
-/// none, as a repository made with `git init` and pushed, never cloned, does not.
+/// Tried in order where the primary remote records no default branch, as for a repository made with `git init` and
+/// pushed, never cloned.
 pub(crate) const DEFAULT_BRANCHES: [&str; 2] = ["main", "master"];
 
-/// What a draft of a commit holds: its files with the lines each gains and loses, Git's list of them with how each
-/// changes, and its patch, which is read only when asked for.
+/// `patch` is empty unless asked for.
 pub(crate) struct Staged {
     pub(crate) files: Vec<ChangedFile>,
     pub(crate) summary: String,
     pub(crate) patch: String,
 }
 
-/// What a range of commits holds, for the user's provider to write a pull request from.
 pub(crate) struct Range {
     pub(crate) commits: String,
     pub(crate) stat: String,
     pub(crate) patch: String,
 }
 
-/// What a push came to.
 pub(crate) enum Pushed {
-    /// The branch went to `upstream`, as `origin/feature`.
-    Pushed { upstream: String },
-    /// The upstream had every commit already.
+    /// As `origin/feature`.
+    Pushed {
+        upstream: String,
+    },
     UpToDate,
 }
 
-/// What a pull came to: whether the branch moved, and the upstream it came from.
 pub(crate) struct Pulled {
     pub(crate) moved: bool,
     pub(crate) branch: String,
@@ -56,15 +48,12 @@ pub(crate) struct Pulled {
 }
 
 impl Git {
-    /// Where `folder` stands in Git for its Git actions, read from what the repository holds now. The error says, for
-    /// the user, why Git cannot say.
     pub(crate) async fn action_status(&self, folder: &Path) -> Result<GitStatus, String> {
         let mut read = self.branch_state(folder).await?;
         read.files = self.draft(folder, None, false).await?.map(|staged| staged.files).unwrap_or_default();
         Ok(read)
     }
 
-    /// Where the folder's branch stands, as [`Self::action_status`] says, but for what a commit would hold.
     pub(crate) async fn branch_state(&self, folder: &Path) -> Result<GitStatus, String> {
         let status = ["status", "--porcelain=v2", "--branch", "--untracked-files=no"];
         let status = self.run(folder, Purpose::Read, STATUS_PRINTED, status).await?;
@@ -102,7 +91,6 @@ impl Git {
             }
             None => 0,
         };
-        // A branch with no upstream is ahead by what it has that its base has not, as T3 Code counts it.
         if read.upstream.is_none() {
             read.ahead = against_base;
         }
@@ -110,10 +98,6 @@ impl Git {
         Ok(read)
     }
 
-    /// What the branch `branch` is measured against, as T3 Code finds it: the first of the base recorded for it, the
-    /// primary remote's default branch, as last fetched, and [`DEFAULT_BRANCHES`], that is another branch than
-    /// `branch`, as the primary remote last had it where it has it and else as the repository has it; or `None` for
-    /// none.
     async fn comparison_base(
         &self,
         folder: &Path,
@@ -137,8 +121,6 @@ impl Git {
         None
     }
 
-    /// What a commit of `files`, or of everything, would hold now, staged in an index and object store of the daemon's
-    /// own beside the repository's, with its patch where `patch` is asked for, or `None` where it would hold nothing.
     pub(crate) async fn draft(
         &self,
         folder: &Path,
@@ -190,8 +172,7 @@ impl Git {
         Ok(Some(staged))
     }
 
-    /// Commits `files`, or everything, with `subject` and `body`, running the repository's hooks as the user's own
-    /// `git commit` does, and says the commit's id, or `None` where there was nothing to commit.
+    /// Runs the repository's hooks, as the user's own `git commit` does. `None` where there was nothing to commit.
     pub(crate) async fn commit_changes(
         &self,
         folder: &Path,
@@ -240,8 +221,8 @@ impl Git {
         Ok(Some(head.succeeded("Git cannot say which commit it made")?.value().to_owned()))
     }
 
-    /// The unmerged files that still hold a merge's conflict markers, as T3 Code tells them: those in which Git reports
-    /// both an opening and a closing marker, since a lone `=======` may be the file's own, as a heading's underline.
+    /// Only files with both an opening and a closing marker count, since a lone `=======` may be the file's own, as a
+    /// heading's underline.
     async fn unresolved_conflicts(&self, folder: &Path) -> Result<Vec<String>, String> {
         let unmerged = ["-c", "diff.relative=false", "diff", "--name-only", "--diff-filter=U", "-z"];
         let unmerged = self.run(folder, Purpose::Draft, STATUS_PRINTED, unmerged).await?;
@@ -271,8 +252,8 @@ impl Git {
                 empty_tree = Some(hashed.await?.succeeded("Git cannot name the empty tree")?.value().to_owned());
             }
             let empty_tree = empty_tree.as_deref().unwrap_or_default();
-            // Git numbers the lines it reports as its filters give them, which a diff of the file from nothing prints;
-            // it is read in full, as T3 Code reads it, so that a large resolved file can still be committed.
+            // Git numbers the lines it reports as its filters give them, which a diff of the file from nothing prints.
+            // Read in full so that a large resolved file can still be committed.
             let whole = ["-c", "diff.relative=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text"];
             let whole = whole.into_iter().chain([empty_tree, "--", spec]);
             let whole = self.run(folder, Purpose::Draft, usize::MAX, whole).await?;
@@ -292,7 +273,6 @@ impl Git {
         Ok(conflicted)
     }
 
-    /// Every local branch's name.
     pub(crate) async fn branch_names(&self, folder: &Path) -> Result<Vec<String>, String> {
         let branches = ["for-each-ref", "--format=%(refname:short)", "refs/heads/"];
         let branches = self.run(folder, Purpose::Read, super::BRANCHES_PRINTED, branches).await?;
@@ -300,14 +280,12 @@ impl Git {
         Ok(branches.stdout.lines().map(str::to_owned).collect())
     }
 
-    /// Makes the branch `name` at the commit the folder is at, and moves the folder to it, keeping what it holds.
     pub(crate) async fn switch_to_new(&self, folder: &Path, name: &str) -> Result<(), String> {
         let switching = ["switch", "--quiet", "-c", name];
         self.run(folder, Purpose::Act, PRINTED, switching).await?.succeeded("Git would not make the branch")?;
         Ok(())
     }
 
-    /// The remote a branch with no upstream is pushed to: `origin` if there is one, and else the first remote.
     pub(crate) async fn primary_remote(&self, folder: &Path) -> Option<String> {
         let remotes = self.run(folder, Purpose::Read, PRINTED, ["remote"]).await.ok()?;
         let remotes: Vec<&str> = remotes.stdout.lines().filter(|remote| !remote.is_empty()).collect();
@@ -315,14 +293,11 @@ impl Git {
         primary.map(str::to_owned)
     }
 
-    /// The repository the folder is a clone of, as [`lithium_protocol::ProjectRepository`] names it, from the address
-    /// of its primary remote, if it has one that is not a path on this machine.
     pub(crate) async fn repository(&self, folder: &Path) -> Option<String> {
         let remote = self.primary_remote(folder).await?;
         repository_of(&self.setting(folder, &format!("remote.{remote}.url")).await?)
     }
 
-    /// The default branch of `remote`, as its `HEAD` was last fetched, if Git knows it.
     pub(crate) async fn default_branch(&self, folder: &Path, remote: &str) -> Option<String> {
         let head = format!("refs/remotes/{remote}/HEAD");
         let head = ["rev-parse", "--verify", "--quiet", "--symbolic-full-name", &head];
@@ -330,7 +305,6 @@ impl Git {
         head.value().strip_prefix(&format!("refs/remotes/{remote}/")).map(str::to_owned)
     }
 
-    /// Whether `reference` names a commit the repository has.
     pub(crate) async fn has(&self, folder: &Path, reference: &str) -> bool {
         let at = format!("{reference}^{{commit}}");
         let at =
@@ -338,13 +312,11 @@ impl Git {
         at.await.is_ok_and(|ran| ran.code == Some(0))
     }
 
-    /// The setting `key`, if the repository or the user sets it.
     pub(crate) async fn setting(&self, folder: &Path, key: &str) -> Option<String> {
         let set = self.run(folder, Purpose::Read, PRINTED, ["config", "--get", key]).await.ok()?;
         (set.code == Some(0)).then(|| set.value().to_owned()).filter(|value| !value.is_empty())
     }
 
-    /// The subjects of the last twenty commits but merges, newest first, which show the repository's style.
     pub(crate) async fn recent_subjects(&self, folder: &Path) -> Vec<String> {
         let log = ["log", "-n", "20", "--no-merges", "--no-show-signature", "--pretty=format:%s"];
         let log = self.run(folder, Purpose::Read, PRINTED, log).await;
@@ -352,13 +324,11 @@ impl Git {
         lines.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect()
     }
 
-    /// The top folder of the repository `folder` is in.
     pub(crate) async fn top(&self, folder: &Path) -> Option<PathBuf> {
         let top = self.run(folder, Purpose::Read, PRINTED, ["rev-parse", "--show-toplevel"]).await.ok()?;
         (top.code == Some(0)).then(|| PathBuf::from(top.value()))
     }
 
-    /// What the commits from `base` to the folder's commit hold.
     pub(crate) async fn range(&self, folder: &Path, base: &str) -> Result<Range, String> {
         let (commits, changes) = (format!("{base}..HEAD"), format!("{base}...HEAD"));
         let log = ["log", "--oneline", "--no-color", "--no-decorate", "--no-show-signature", "--end-of-options"];
@@ -373,10 +343,8 @@ impl Git {
         Ok(Range { commits, stat, patch })
     }
 
-    /// Pushes the folder's branch, `branch`, as T3 Code does: to its upstream where that is a branch of the same
-    /// name, and otherwise to the primary remote, or the upstream's, under its own name, which then becomes its
-    /// upstream, keeping the branch it tracked before as its base for a pull request, under the setting `gh` reads one
-    /// from; or says the remote has every commit already.
+    /// Where the branch takes a new upstream, the one it tracked before is recorded as its pull request base under
+    /// `gh-merge-base`, the setting `gh` reads.
     pub(crate) async fn push(&self, folder: &Path, branch: &str) -> Result<Pushed, String> {
         let status = self.branch_state(folder).await?;
         let remote = self.setting(folder, &format!("branch.{branch}.remote")).await;
@@ -422,9 +390,8 @@ impl Git {
         Ok(Pushed::Pushed { upstream: format!("{remote}/{target}") })
     }
 
-    /// Whether a push to `remote` goes only to the place it is fetched from, which a branch fetched from it can only
-    /// then say has every commit already: a fetch reads the remote's first URL, where a push writes to each of its push
-    /// URLs, or else to each of its URLs.
+    /// A fetch reads the remote's first URL, where a push writes to each of its push URLs, or else each of its URLs, so
+    /// a fetched branch shows the remote has every commit only when the two agree.
     async fn pushes_only_to_fetch_url(&self, folder: &Path, remote: &str) -> bool {
         let fetched = self.run(folder, Purpose::Read, PRINTED, ["remote", "get-url", "--", remote]).await;
         let pushed = self.run(folder, Purpose::Read, PRINTED, ["remote", "get-url", "--push", "--all", "--", remote]);
@@ -434,7 +401,6 @@ impl Git {
         fetched.code == Some(0) && pushed.code == Some(0) && one_line && pushed.stdout == fetched.stdout
     }
 
-    /// Whether `reference` names a commit that has the folder's.
     async fn contains_head(&self, folder: &Path, reference: &str) -> bool {
         if !self.has(folder, reference).await {
             return false;
@@ -443,7 +409,6 @@ impl Git {
         self.run(folder, Purpose::Read, PRINTED, contains).await.is_ok_and(|ran| ran.code == Some(0))
     }
 
-    /// Fast-forwards the folder's branch to its upstream, as `git pull --ff-only` does.
     pub(crate) async fn pull(&self, folder: &Path) -> Result<Pulled, String> {
         let status = self.branch_state(folder).await?;
         let Some(branch) = status.branch else { return Err("Cannot pull from detached HEAD.".to_owned()) };
@@ -461,11 +426,6 @@ impl Git {
 }
 
 impl Git {
-    /// Runs `program`, a program of the user's own that a Git action asks of, as `gh` or `codex`, found on the daemon's
-    /// `PATH`, in `folder`, in the daemon's environment as `git` is, but for the variables that name another
-    /// repository, with `given` besides, with `input` on its standard input, or nothing, in a session of its own among
-    /// those the daemon ends as it stops, until it ends or `limit` has passed, keeping the first [`PROGRAM_PRINTED`]
-    /// bytes of what it prints and the end of what it says. The error says, for the user, why it could not run or was ended.
     pub(crate) async fn program(
         &self,
         program: &'static str,
@@ -478,7 +438,6 @@ impl Git {
         self.program_keeping(program, folder, args, input, given, limit, PROGRAM_PRINTED).await
     }
 
-    /// Runs `program` as [`Self::program`] does, keeping the first `kept` bytes of what it prints.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn program_keeping(
         &self,
@@ -518,13 +477,12 @@ impl Git {
     }
 }
 
-/// `files`, paths from the top of the repository, each as a pathspec Git takes as written, from the top.
+/// `files` are paths from the repository's top, taken literally.
 fn pathspecs(files: &[String]) -> Vec<String> {
     files.iter().map(|file| format!(":(top,literal){file}")).collect()
 }
 
-/// What `git diff --numstat -z` lists: each file, and the lines it adds and takes away, which a binary file shows as
-/// `-`, counted as none.
+/// A binary file shows `-`, counted as none.
 fn numstat(listed: &str) -> Vec<ChangedFile> {
     listed
         .split('\0')
@@ -541,9 +499,8 @@ fn numstat(listed: &str) -> Vec<ChangedFile> {
         .collect()
 }
 
-/// The repository a remote's address `url` names, as `host/path` in lowercase: from `scheme://user@host/path`, or
-/// Git's `user@host:path`, without the user, a trailing `.git`, or slashes at either end. An address that is a path on
-/// this machine names none, as one such path names unrelated repositories on two machines.
+/// As `host/path` in lowercase, without the user, a trailing `.git`, or slashes at either end. An address that is a
+/// path on this machine names none, since one such path names unrelated repositories on two machines.
 fn repository_of(url: &str) -> Option<String> {
     let url = url.trim();
     let (host, path) = match url.split_once("://") {
@@ -561,13 +518,11 @@ fn repository_of(url: &str) -> Option<String> {
     (!host.is_empty() && !path.is_empty()).then(|| format!("{host}/{path}").to_lowercase())
 }
 
-/// A finished `git`, read as [`Git::run`] reads one, though it printed more than was kept.
 pub(super) fn ran(written: Written) -> Ran {
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
     Ran { code: written.status.code(), stdout: text(written.stdout), stderr: text(written.stderr) }
 }
 
-/// What a `git` that reads printed, with a mark where the daemon stopped reading it.
 fn cut(written: Written) -> Result<String, String> {
     let was_cut = written.cut;
     let read = ran(written);
@@ -577,7 +532,6 @@ fn cut(written: Written) -> Result<String, String> {
     Ok(format!("{}\n\n[truncated]", read.stdout))
 }
 
-/// A folder of the daemon's own, private to the user, which goes when this is dropped.
 pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
@@ -607,8 +561,6 @@ mod tests {
     use super::*;
     use crate::store::tests::TestDirectory;
 
-    /// Committing everything in the middle of a merge whose conflicts are unresolved records nothing and leaves the
-    /// conflicts as they were, where staging the files would take their markers as the resolution.
     #[tokio::test(flavor = "multi_thread")]
     async fn committing_everything_refuses_a_merge_whose_conflicts_still_hold_their_markers() {
         let directory = TestDirectory::new();
@@ -644,8 +596,6 @@ mod tests {
         assert_eq!(git(&folder, &["diff", "--name-only", "--diff-filter=U"]), "notes.txt");
     }
 
-    /// A pushed branch a commit ahead of `main` has that commit to put in a pull request in a repository made with
-    /// `git init` and pushed, whose remote records no default branch, as T3 Code counts it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pushed_branch_counts_its_commits_ahead_of_main_where_the_remote_names_no_default_branch() {
         let directory = TestDirectory::new();

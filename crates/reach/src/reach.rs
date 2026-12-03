@@ -2,56 +2,57 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-/// One thing a program asked the kernel for that the check judges: a file, another program, a socket, an address, or
-/// a call the observer refuses or denies. It is recorded when asked, so an attempt that fails is recorded as one that
-/// succeeds.
+/// Recorded when asked, so an attempt that fails is recorded as one that succeeds.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reach {
-    /// A file asked to be opened.
-    Open { path: Named },
-    /// A program asked to be started.
-    Exec { path: Named },
-    /// A socket made, of the address family numbered `family`.
-    Socket { family: i32 },
-    /// An address a socket was connected or sent to, by the call that named it.
-    Address { call: &'static str, address: Address },
-    /// A call the rules refuse, and why.
-    Refused { call: String, why: &'static str },
-    /// A call the observer made fail before the kernel ran it, as a kernel without it fails it, so that it reached
-    /// nothing.
-    Denied { call: &'static str },
-    /// What the observer could not see, and why, said in full, so that what the program reached there is unknown.
-    Unseen { what: String },
+    Open {
+        path: Named,
+    },
+    Exec {
+        path: Named,
+    },
+    Socket {
+        family: i32,
+    },
+    Address {
+        call: &'static str,
+        address: Address,
+    },
+    Refused {
+        call: String,
+        why: &'static str,
+    },
+    /// Made to fail before the kernel ran it, so it reached nothing.
+    Denied {
+        call: &'static str,
+    },
+    Unseen {
+        what: String,
+    },
 }
 
-/// A reach, and the program whose process made it: the file the process ran, as the kernel names it, or `None` if
-/// the observer could not learn it, which is reached as [`Reach::Unseen`] besides.
+/// `by` is `None` when the observer could not learn the program, which is also recorded as [`Reach::Unseen`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reached {
     pub by: Option<PathBuf>,
     pub reach: Reach,
 }
 
-/// A path as a program named it, made absolute, and where it really leads.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Named {
-    /// The path as named, with `.` and `..` taken by name alone.
+    /// With `.` and `..` taken by name alone.
     pub written: PathBuf,
-    /// The path the kernel reaches by it: every link followed and each `..` taken as it takes them, as far as the
-    /// path exists, and the rest as written.
+    /// Every link followed and each `..` taken as the kernel takes them, as far as the path exists, and the rest as
+    /// written.
     pub leads_to: PathBuf,
 }
 
-/// Where a socket reaches.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Address {
-    /// A Unix socket at a path in the filesystem.
     Unix(Named),
-    /// A Unix socket in Linux's abstract namespace, by its name, which is empty for an unnamed socket.
+    /// Empty for an unnamed socket.
     Abstract(Vec<u8>),
-    /// An Internet address and port.
     Inet(SocketAddr),
-    /// An address of the family numbered here, which the observer does not decode.
     Other(i32),
 }
 

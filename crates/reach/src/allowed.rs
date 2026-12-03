@@ -1,41 +1,24 @@
-//! What Lithium's programs may reach, in one place, so that they connect to nothing off the machine but what the
-//! user set them up to reach, and open none of another tool's files. The check's conversation sets up nothing to
-//! reach, its repository having no remote and its thread no pull request, so here that is nothing at all:
-//!
-//! - a socket they make is of the Unix or the Internet family;
-//! - an address they connect or send to is the daemon's own socket, where it really is;
-//! - a file they open in the user's home directory, where other tools keep theirs, is in Lithium's home, which holds
-//!   its state, the worktrees it makes, and the folders of the threads without a project, or in the thread's folder,
-//!   the socket's directory, a program the check runs, or the folder a program's own library is in, both as the path
-//!   is written and where it leads; anything outside the home directory is theirs to open. The `git` the daemon runs
-//!   is not judged by this rule, since Lithium puts no fence around Git;
-//! - nothing the observer refuses for hiding an open or a connection from it, and nothing it cannot see.
-//!
-//! A call none of these judges is allowed.
+//! The check's conversation sets up nothing to reach, its repository having no remote and its thread no pull request,
+//! so nothing but the daemon's own socket may be connected to. Any file outside the home directory may be opened;
+//! inside it, where other tools keep theirs, only Lithium's places. Lithium puts no fence around Git, so what the `git`
+//! the daemon runs opens is not judged.
 
 use crate::reach::{Address, Reach, Reached};
 use lithium_protocol::Home;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// Where the check runs the programs.
 #[derive(Clone)]
 pub struct Places {
-    /// The user's home directory.
     pub home: PathBuf,
-    /// Lithium's home.
     pub lithium: Home,
-    /// The daemon's socket.
     pub socket: PathBuf,
-    /// The folder the thread works in.
     pub folder: PathBuf,
-    /// The programs the check runs, each a file or a directory it runs from, with everything in it.
+    /// Each a file or a directory it runs from, with everything in it.
     pub programs: Vec<PathBuf>,
-    /// The folders the programs' own libraries are in, where their builds have the loader find them, as the
-    /// interface finds OpenTUI's, with everything in each.
+    /// Where their builds have the loader find them, as the interface finds OpenTUI's.
     pub libraries: Vec<PathBuf>,
-    /// The `git` the daemon runs, and Git's own directory of programs, each a file or a directory with everything in
-    /// it: what a process running one of them opens is not judged.
+    /// What a process running one of them opens is not judged.
     pub git: Vec<PathBuf>,
 }
 
@@ -43,7 +26,6 @@ pub struct Allowed {
     places: Places,
 }
 
-/// A reach that is not allowed, the program that made it, and why.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Breach {
     pub by: Option<PathBuf>,
@@ -62,7 +44,6 @@ impl Allowed {
         Self { places }
     }
 
-    /// Why `reach`, made by the program `by`, is not allowed, if it is not.
     pub fn judge(&self, by: Option<&Path>, reach: &Reach) -> Option<String> {
         let places = &self.places;
         match reach {
@@ -89,7 +70,6 @@ impl Allowed {
         }
     }
 
-    /// Everything in `reaches` that is not allowed, each once for each program that made it.
     pub fn breaches(&self, reaches: &[Reached]) -> Vec<Breach> {
         let mut breaches: Vec<Breach> = Vec::new();
         for Reached { by, reach } in reaches {
@@ -102,7 +82,6 @@ impl Allowed {
         breaches
     }
 
-    /// Whether `path` is in the home directory and in none of the places there that are Lithium's.
     fn fenced(&self, path: &Path) -> bool {
         let places = &self.places;
         let own = [&places.folder].into_iter().chain(&places.programs).chain(&places.libraries);

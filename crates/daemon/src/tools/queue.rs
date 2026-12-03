@@ -1,7 +1,4 @@
-//! `queue` and `pending_request`: an agent manages the messages that wait in a thread, and answers the questions a
-//! thread's agent asks the user, as T3 Code's `t3_queue` and `t3_pending_request` do. A queued message is a run
-//! queued, named by the message's id; a question is named by the id of the item that asks it. Both act on the
-//! calling thread unless `threadId` names another.
+//! A queued message is named by its message's id; a question by the id of the item that asks it.
 
 use super::Caller;
 use super::arguments::{count, invalid, item, needed, number, object, one_of, text, thread};
@@ -13,12 +10,10 @@ use lithium_protocol::{ItemId, ItemKind, ItemState, Question, Reply, Thread as S
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
-/// How much of a queued message a list gives, and a read.
 const LISTED_CHARS: usize = 1_000;
 const READ_CHARS: usize = 16_000;
-/// How many queued messages a list gives unless asked for fewer, and at most.
 const LIST_LIMIT: (usize, usize) = (20, 100);
-/// The longest text an edit may give a queued message, in characters.
+/// In characters.
 const TEXT_LIMIT: usize = 100_000;
 
 const QUEUE_ACTIONS: &[&str] = &["list", "read", "edit", "cancel", "reorder", "promote_to_steer"];
@@ -85,7 +80,6 @@ pub(super) const PENDING_REQUEST: Tool = Tool {
     call: pending_request,
 };
 
-/// The thread a call names by `threadId`, or the caller's own: to act on, where the call acts.
 fn target(caller: &Caller, arguments: &Map<String, Value>, acts: bool) -> Result<Arc<Thread>, Failure> {
     let id = thread(arguments, "threadId")?.unwrap_or(caller.thread);
     if acts { caller.acting_on(id) } else { caller.thread(id) }
@@ -95,8 +89,7 @@ fn gone(thread: &Thread) -> Failure {
     Failure { code: "thread_not_found", message: format!("Thread {} is no longer available.", thread.id().0) }
 }
 
-/// The user's messages that wait in `thread`, in the order they are to be sent; not the daemon's, which tell the
-/// agent of ended tasks.
+/// The user's messages only; the daemon's own, which tell the agent of ended tasks, are left out.
 fn queued(thread: &Snapshot) -> Vec<(ItemId, String)> {
     let users = thread.waiting.iter().filter(|message| thread.users_waiting(message.id));
     users.map(|message| (message.id, message.text.clone())).collect()
@@ -127,7 +120,7 @@ fn queue(caller: Caller, arguments: Map<String, Value>) -> Calling {
         }
         let refused = |message| Failure { code: "orchestration_error", message };
         found.ok_or_else(|| refused(format!("Queued run {} is not queued.", run.0)))?;
-        // The agent may have been handed it as the change was asked, which then changes nothing, as the thread says.
+        // The agent may have been handed it since the check above, and then the change does nothing.
         let unchanged = |reason| refused(format!("Queued run {} was not changed: {reason}.", run.0));
         match action {
             "edit" => {
@@ -172,7 +165,6 @@ fn queue(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-/// What `answer` replies to `question`: the options it names by their labels, or else words of the agent's own.
 fn reply(question: &Question, answer: &Value) -> Result<Reply, Failure> {
     let place = |label: &str| question.choices.iter().position(|choice| choice.label == label).map(|at| at as u32);
     let answer = match answer {
@@ -224,7 +216,6 @@ fn pending_request(caller: Caller, arguments: Map<String, Value>) -> Calling {
         }
         let answers = Some(object(&arguments, "answers")?).filter(|answers| !answers.is_empty());
         let answers = needed(answers, "answers")?;
-        // Replied in their order, from the first without a reply, as far as the answers go.
         let Some((first, _)) = asked.next() else {
             return Err(invalid("The user-input request was already answered.".to_owned()));
         };

@@ -1,6 +1,3 @@
-//! Renaming, pinning, settling, and archiving threads, over the daemon's real socket, as the interface asks for them,
-//! and the titles the user's provider writes for them.
-
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
@@ -14,8 +11,6 @@ fn agents() -> Agents {
     Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::ZERO)))
 }
 
-/// Asks the daemon to make `change` to `thread`, and returns its answer, passing over the thread's events and the
-/// list's changes that come meanwhile.
 async fn organize(client: &mut Client, thread: ThreadId, change: Organize) -> DaemonMessage {
     client.send(ClientMessage::Organize { thread, change }).await;
     loop {
@@ -27,8 +22,6 @@ async fn organize(client: &mut Client, thread: ThreadId, change: Organize) -> Da
     }
 }
 
-/// What the user gives a thread to be kept as is the thread's own, kept in its file, so a daemon that comes back
-/// lists it as it was: renamed and pinned, or settled and archived.
 #[test]
 fn how_the_user_organized_a_thread_is_kept_and_listed_after_the_daemon_restarts() {
     let path = SocketPath::new();
@@ -65,8 +58,6 @@ fn how_the_user_organized_a_thread_is_kept_and_listed_after_the_daemon_restarts(
     assert!(archived.place.settled.is_some() && archived.place.archived.is_some(), "{archived:?}");
 }
 
-/// A settled thread that takes a message is active again, as in T3 Code, so that its turn shows among the project's
-/// active threads; an archived one takes no message until it is unarchived.
 #[test]
 fn a_settled_thread_sent_a_message_is_active_again_and_an_archived_one_takes_none() {
     let path = SocketPath::new();
@@ -108,8 +99,6 @@ fn a_settled_thread_sent_a_message_is_active_again_and_an_archived_one_takes_non
     });
 }
 
-/// A new thread is titled by the user's provider from its first message, as it is sent, the title taken as T3 Code
-/// takes it, without the quotes around it; a later message titles it no more.
 #[test]
 fn a_new_thread_is_titled_from_its_first_message_and_from_no_later_one() {
     let path = SocketPath::new();
@@ -137,8 +126,6 @@ fn a_new_thread_is_titled_from_its_first_message_and_from_no_later_one() {
     assert!(asked[0].ends_with("User message:\nFix the flaky test in CI"), "{}", asked[0]);
 }
 
-/// Asked to, the user's provider titles a thread again from its conversation, given the title it has, in place of the
-/// one the user gave it, as T3 Code's menu of a thread does.
 #[test]
 fn a_thread_titled_again_takes_the_title_written_from_its_conversation_over_the_users() {
     let path = SocketPath::new();

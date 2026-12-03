@@ -1,13 +1,10 @@
-//! The service of the user's login session, as `lithiumd service install` writes it.
-
 use lithium_testing::TestFolder;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// A service installed from a program reached through a link, as mise reaches a tool through its link for the version
-/// asked for, which an upgrade moves to the new version's folder, runs the program through that link, so that started
-/// again after an upgrade it runs the new version, and never goes on running the old one.
+/// mise reaches a tool through a link that an upgrade moves to the new version's folder, so a service run through the
+/// link runs the new version once started again.
 #[test]
 fn a_service_installed_from_a_program_reached_through_a_link_runs_it_through_the_link() {
     let folder = TestFolder::new("lithiumd-service-test", 0);
@@ -16,8 +13,8 @@ fn a_service_installed_from_a_program_reached_through_a_link_runs_it_through_the
     symlink(env!("CARGO_BIN_EXE_lithiumd"), version.join("bin").join("lithiumd")).unwrap();
     symlink("1.0.0", folder.path().join("installs").join("latest")).unwrap();
     let reached = folder.path().join("installs").join("latest").join("bin").join("lithiumd");
-    // Stand-ins for the service managers, and for logind, which says the user lingers, so that the user's own are
-    // left alone.
+    // Stand-ins for the service managers, and for logind saying the user lingers, so that the user's own are left
+    // alone.
     let managers = folder.path().join("managers");
     std::fs::create_dir(&managers).unwrap();
     for (manager, script) in [("systemctl", "exit 0"), ("launchctl", "exit 0"), ("loginctl", "echo yes")] {
@@ -49,7 +46,6 @@ fn a_service_installed_from_a_program_reached_through_a_link_runs_it_through_the
     assert!(!written.iter().any(named_version), "the service names the version's own folder: {written:?}");
 }
 
-/// Every file in `folder` and in the folders in it.
 fn files_in(folder: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(folder)
         .unwrap()

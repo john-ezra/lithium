@@ -1,9 +1,4 @@
-//! Links, as the protocol crate's `machines` documentation describes them: the link this daemon makes for a client of
-//! its own to a member, unless that member is switched off here or cannot be dialed, each of which ends as the member
-//! is switched off or removed, the links members make to this one, whether a link stands now between each member and
-//! this machine, either way, and when one last came to, which is kept with the member, and the carrying of a
-//! connection's bytes over either. Each link that comes to stand is a time to exchange rosters with its member, where
-//! this daemon has yet to give it its present roster. Nothing that passes over a link is kept or logged.
+//! Nothing that passes over a link is kept or logged.
 
 use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
 use super::roster::Roster;
@@ -19,44 +14,36 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
-/// How long this daemon gives each address of a machine it links to, or exchanges with, from dialing to the end of the
-/// handshake.
+/// For each address, from dialing to the end of the handshake.
 pub(super) const LINKED_WITHIN: Duration = Duration::from_secs(10);
 
-/// How long this daemon waits to dial again a machine that closed the handshake, before taking it that the machine does
-/// not hold this one.
 const CLOSED_AGAIN_AFTER: Duration = Duration::from_secs(1);
 
-/// How many bytes of a link's connection may wait between the link and the daemon serving it.
+/// Bytes of a link's connection that may wait between the link and the daemon serving it.
 const BETWEEN: usize = 64 * 1024;
 
-/// A link whose handshake has ended.
 pub(crate) struct Channel {
     stream: TcpStream,
     transport: snow::TransportState,
-    /// For a link this daemon made: what ends it, whoever carries it, as the machine it is to is switched off.
+    /// For a link this daemon made: ends it, whoever carries it, as the machine it is to is switched off.
     cut: Option<oneshot::Receiver<()>>,
-    /// For a link this daemon made: the link counted as standing, for as long as it is carried.
+    /// For a link this daemon made: counts it as standing for as long as it is carried.
     standing: Option<Standing>,
 }
 
-/// A member a link stands with now, either way.
 pub(super) struct Seen {
     key: PublicKey,
-    /// How many stand.
     links: usize,
 }
 
-/// A link between a member and this machine, either way, counted among those that stand for as long as this lasts.
+/// Counted among the links that stand for as long as this lasts.
 pub(super) struct Standing {
     machines: Arc<Machines>,
     key: PublicKey,
 }
 
 impl Standing {
-    /// Counts a link come to stand with the member whose key is `key`, and, where none stood, keeps the time and tells
-    /// of it; and exchanges rosters with that member where it has yet to be given this daemon's present one. The link
-    /// stands whether or not the time could be kept.
+    /// The link stands whether or not the time could be kept.
     fn begin(machines: Arc<Machines>, key: PublicKey) -> Self {
         let first = {
             let mut seen = lock(&machines.seen);
@@ -99,13 +86,11 @@ impl Drop for Standing {
     }
 }
 
-/// What the log last said of each machine whose link failed, by its name or the address it came from, so that one
-/// tried again and again for the same reason is written of once, and once more as it comes through.
+/// So that a machine tried again and again for the same reason is written of once, and once more as it comes through.
 #[derive(Default)]
 pub(super) struct Failures(Mutex<HashMap<String, String>>);
 
 impl Failures {
-    /// Writes `said` of `with`, unless it is what was last written of it.
     pub(super) fn failed(&self, with: &str, said: String) {
         let mut last = lock(&self.0);
         if last.get(with) != Some(&said) {
@@ -114,7 +99,6 @@ impl Failures {
         }
     }
 
-    /// Writes what `said` gives, where a failure was last written of `with`, which has come through.
     pub(super) fn through(&self, with: &str, said: impl FnOnce() -> String) {
         if lock(&self.0).remove(with).is_some() {
             eprintln!("lithiumd: {}", said());
@@ -122,34 +106,30 @@ impl Failures {
     }
 }
 
-/// Why a machine gave no link. It keeps what went wrong apart from where it was tried, since the two have different
-/// readers: the user, who gave Lithium the machine's addresses, is told both, and an agent, whose every word goes on to
-/// its provider, is told what went wrong by the machine's name alone. Nothing else reads the addresses out of it.
+/// Keeps what went wrong apart from where it was tried: the user, who gave Lithium the machine's addresses, is told
+/// both, and an agent, whose every word goes on to its provider, only what went wrong by the machine's name. Nothing
+/// else reads the addresses out of it.
 pub(crate) struct NoLink(Why);
 
 enum Why {
-    /// This machine makes none, for a reason whose words say nothing of where a machine is.
+    /// Its words say nothing of where a machine is.
     Unmade(String),
-    /// The machine `name` gave none at the addresses `tried`: one that refused this machine, alone, or each that did
-    /// not answer.
+    /// One address that refused this machine, alone, or each that did not answer.
     Tried { name: String, tried: Vec<(SocketAddr, Fault)> },
 }
 
-/// What went wrong at one address of a machine.
 pub(super) enum Fault {
-    /// Nothing there took the connection.
     Unreached(io::Error),
-    /// The handshake failed.
     Failed(io::Error),
-    /// What answered there closed the handshake, as a machine does that does not allow this one.
+    /// As a machine does that does not allow this one.
     NotAllowed,
-    /// It took longer than [`LINKED_WITHIN`].
+    /// Took longer than [`LINKED_WITHIN`].
     Silent,
 }
 
 impl NoLink {
-    /// Whether asking again gives none either, until the user changes something: this machine makes none, or that
-    /// one refused it. A machine that only did not answer may answer later.
+    /// Whether asking again gives none either until the user changes something. A machine that only did not answer may
+    /// answer later.
     pub(crate) fn lasting(&self) -> bool {
         match &self.0 {
             Why::Unmade(_) => true,
@@ -157,18 +137,16 @@ impl NoLink {
         }
     }
 
-    /// What the user is told: what went wrong, and where.
     pub(super) fn for_user(&self) -> MachinesAnswer {
         let reason = self.says(true);
         if self.lasting() { MachinesAnswer::Refused { reason } } else { MachinesAnswer::Unreachable { reason } }
     }
 
-    /// What an agent is told: what went wrong, with nothing of where the machine is.
+    /// With nothing of where the machine is.
     pub(crate) fn for_agent(&self) -> String {
         self.says(false)
     }
 
-    /// What went wrong, saying where only if `placed`.
     fn says(&self, placed: bool) -> String {
         match &self.0 {
             Why::Unmade(why) => why.clone(),
@@ -186,7 +164,6 @@ impl NoLink {
 }
 
 impl Fault {
-    /// What went wrong linking with the machine `name`, and at which address where `at` gives it.
     fn says(&self, name: &str, at: Option<SocketAddr>) -> String {
         let place = at.map(|address| format!(" at {address}"));
         let at = place.as_deref().unwrap_or_default();
@@ -206,8 +183,7 @@ impl Fault {
 }
 
 impl Machines {
-    /// A link to the member `name`, at the first of its addresses that answers, or why there is none. The link ends,
-    /// wherever it has got to, once the member is switched off or removed.
+    /// The link ends, wherever it has got to, once the member is switched off or removed.
     pub(crate) async fn link(self: &Arc<Self>, name: &str) -> Result<Channel, NoLink> {
         let unmade = |why| NoLink(Why::Unmade(why));
         let (key, addresses, cut) = {
@@ -271,17 +247,15 @@ impl Machines {
         Err(none)
     }
 
-    /// Answers the link another machine opens with `stream`, whose first byte has been read: the link once its
-    /// handshake proves the key of a member, with that key, or none, having sent nothing.
+    /// `stream`'s first byte has been read. `None`, having sent nothing, unless the handshake proves the key of a
+    /// member.
     pub(super) async fn linked(&self, stream: TcpStream) -> io::Result<Option<(Channel, PublicKey)>> {
         let accepted = self.accept(LINK, stream, |roster, caller| roster.is_member(caller)).await?;
         Ok(accepted
             .map(|(stream, transport, caller)| (Channel { stream, transport, cut: None, standing: None }, caller)))
     }
 
-    /// Answers a connection whose first byte, `first`, has been read, and whose handshake proves the caller's key, as a
-    /// link's does: the connection once its handshake ends, with the caller's key, where `takes`, given the roster,
-    /// takes that key, or none, having sent nothing.
+    /// `None`, having sent nothing, unless `takes`, given the roster, takes the caller's key.
     pub(super) async fn accept(
         &self,
         first: u8,
@@ -311,8 +285,7 @@ impl Machines {
         Ok(Some((stream, transport, caller)))
     }
 
-    /// Keeps now, with the member whose key is `key`, as when it last connected, as T3 Code writes it to a client's
-    /// session each time the client comes to be connected. A machine no longer a member has nothing kept.
+    /// Keeps nothing for a machine no longer a member.
     fn connected(&self, key: PublicKey) -> Result<(), String> {
         self.rewrite(|roster| {
             if let Some(local) = roster.local_mut(&key) {
@@ -323,8 +296,6 @@ impl Machines {
         .map(|_| ())
     }
 
-    /// Hands `serve` the connection the link `channel` from the member whose key is `caller` carries, and carries it
-    /// until either end closes or that machine is removed.
     pub(super) fn serve_link(
         self: &Arc<Self>,
         channel: Channel,
@@ -352,18 +323,16 @@ impl Machines {
         links.push((caller, carrying));
     }
 
-    /// Whether a link stands now between the member whose key is `key` and this machine, either way.
     pub(super) fn standing(&self, key: &PublicKey) -> bool {
         lock(&self.seen).iter().any(|seen| seen.key == *key)
     }
 
-    /// Ends every link this daemon holds to the machine whose key is `key`, and each it is still making.
+    /// Ends also each link it is still making.
     pub(super) fn cut_links(&self, key: PublicKey) {
         // Dropped, each ends the link that holds its other half.
         lock(&self.held).retain(|(to, _)| *to != key);
     }
 
-    /// Ends every link the machine whose key is `key` holds to this one.
     pub(super) fn end_links(&self, key: PublicKey) {
         lock(&self.links).retain(|(caller, link)| {
             let kept = *caller != key;
@@ -375,10 +344,8 @@ impl Machines {
     }
 }
 
-/// Dials `address` and makes the handshake of a connection whose first byte is `first`, a link or one between members,
-/// with the machine whose key is `target`, as the machine whose key is `own`: the connection once the handshake ends,
-/// or what went wrong. What answers and closes the handshake has not taken this machine, as a machine of whose group it
-/// is not a member does, and one of an earlier Lithium that knows no such connection.
+/// A machine that closes the handshake has not taken this one, as one of whose group this is not a member does, and as
+/// one of an earlier Lithium that knows no such connection does.
 pub(super) async fn dial(
     first: u8,
     address: SocketAddr,
@@ -398,9 +365,8 @@ pub(super) async fn dial(
     Ok((stream, transport))
 }
 
-/// Carries a connection over `channel`: what `reader` gives, sealed, to the other machine, and what the other machine
-/// sends, opened, to `writer`, until both ways have ended, or either fails or the other machine falls silent, or, for a
-/// link this daemon made, the machine it is to is switched off or removed.
+/// Carries until both ways have ended, either fails, the other machine falls silent, or, for a link this daemon made,
+/// that machine is switched off or removed.
 pub(crate) async fn carry(
     channel: Channel,
     mut reader: impl AsyncRead + Unpin,

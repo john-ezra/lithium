@@ -2,15 +2,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::error::Category;
 
-/// Encodes `message` as one line: its JSON and a newline. Compact JSON escapes every newline inside a string, so
-/// the newline at the end is the only one.
+/// Compact JSON escapes every newline inside a string, so the newline at the end is the only one.
 pub fn encode(message: &impl Serialize) -> Vec<u8> {
     let mut line = serde_json::to_vec(message).expect("protocol messages have string keys and always encode");
     line.push(b'\n');
     line
 }
 
-/// Decodes one line, with or without its newline.
+/// With or without its newline.
 pub fn decode<T: DeserializeOwned>(line: &str) -> Result<T, DecodeError> {
     serde_json::from_str(line).map_err(|error| DecodeError {
         failure: match error.classify() {
@@ -24,8 +23,8 @@ pub fn decode<T: DeserializeOwned>(line: &str) -> Result<T, DecodeError> {
     })
 }
 
-/// A line that is not what it was decoded as: how it fails and where, and never what it held, which may be
-/// conversation. It is described as what the line is, as in "line 3 is not JSON at column 12".
+/// Never holds what the line held, which may be conversation. Its text completes a sentence about the line, as in "line
+/// 3 is not JSON at column 12".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeError {
     failure: Failure,

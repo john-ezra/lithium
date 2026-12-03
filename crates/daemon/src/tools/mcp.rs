@@ -1,12 +1,6 @@
-//! The Model Context Protocol, as much of it as a server of tools alone speaks: the session's opening, `ping`, the
-//! listing of its tools, and their calls, over JSON-RPC 2.0, with the errors JSON-RPC names for a line that is no
-//! message, a method it does not have, and a call it cannot take. It says the tools change never, and asks nothing of
-//! the program that calls them.
-//!
-//! A call of a tool succeeds with what the tool says as structured content, and the same as text for a program that
-//! reads no structured content; it fails, as the tool's own failure, with the failure's code and message as text
-//! alone, `{"code":...,"message":...}`. A call of a tool that acts is refused so, with [`NOT_ACTIVE`], unless its
-//! thread runs a turn as it starts; a tool that only reads may be called at any time.
+//! A call succeeds with structured content, and the same as text for a program that reads no structured content. It
+//! fails as the tool's own failure, its code and message as text alone. A call of a tool that acts is refused with
+//! [`NOT_ACTIVE`] unless its thread runs a turn as it starts.
 
 use super::{
     Caller, capabilities, delegate, environments, issues, launch, links, pull_requests, queue, schedule, send, threads,
@@ -19,54 +13,43 @@ use serde_json::{Map, Value, json};
 use std::future::Future;
 use std::pin::Pin;
 
-/// The versions of the protocol the daemon speaks, latest first: the session is held in the one the program asks
-/// for if it is among them, and else in the latest, which the program may then refuse. Nothing the daemon serves
-/// differs between them but structured content, which a program of an earlier version passes over.
+/// Latest first. The session is held in the one the program asks for if it is listed, and else in the latest. Only
+/// structured content differs between them, which a program of an earlier version passes over.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// JSON-RPC's errors.
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-/// The code of the failure of a call from a thread that runs no turn.
 pub(super) const NOT_ACTIVE: &str = "parent_not_active";
 
-/// A tool the daemon serves, as programs are told of it, and what calling it does.
 pub(super) struct Tool {
     pub name: &'static str,
     pub title: &'static str,
     pub description: &'static str,
-    /// The JSON Schema of its arguments.
     pub input: fn() -> Value,
     pub access: Access,
-    /// Whether it reaches beyond Lithium, as a pull request's tools reach GitHub.
     pub open_world: bool,
     pub call: fn(Caller, Map<String, Value>) -> Calling,
 }
 
-/// Whether a tool acts, and so is answered only within a turn of the calling thread.
 pub(super) enum Access {
-    /// It changes nothing, so that a program may call it as freely as it reads, and at any time.
     Reads,
     Acts,
-    /// It acts for the calls of which this says so, and else only reads, as T3 Code's tools whose actions read or
-    /// write are taken.
     ActsWhen(fn(&Map<String, Value>) -> bool),
 }
 
-/// What a call comes to: what the tool says, or how it failed.
 pub(super) type Calling = Pin<Box<dyn Future<Output = Result<Value, Failure>> + Send>>;
 
-/// A call's failure, which the program is told of as the tool's: a code it may act on, and words for the model.
+/// Told to the program as the tool's own: a code it may act on, and words for the model.
 #[derive(Serialize)]
 pub(super) struct Failure {
     pub code: &'static str,
     pub message: String,
 }
 
-/// Every tool the daemon serves, in the order they are listed.
+/// In the order they are listed.
 const TOOLS: &[Tool] = &[
     capabilities::TOOL,
     environments::TOOL,
@@ -109,20 +92,18 @@ const TOOLS: &[Tool] = &[
     schedule::RUN_NOW,
 ];
 
-/// The tools served to a thread that was not delegated, after the others, as a child's parent owns its pull requests.
+/// Not served to a child thread, whose parent owns its pull requests.
 const PARENTS_TOOLS: &[Tool] = &[watching::WATCH, watching::UNWATCH];
 
-/// The tools served to a child thread, if `child`, or else to one that was not delegated.
 fn served(child: bool) -> impl Iterator<Item = &'static Tool> {
     TOOLS.iter().chain(PARENTS_TOOLS.iter().filter(move |_| !child))
 }
 
-/// Whether the daemon serves a tool named `name`.
 pub(crate) fn serves(name: &str) -> bool {
     served(false).any(|tool| tool.name == name)
 }
 
-/// A request's id, as the protocol has them: a number or a string, never `null`.
+/// Never `null`.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub(super) enum Id {
@@ -130,17 +111,12 @@ pub(super) enum Id {
     Text(String),
 }
 
-/// What a line the program sent asks of the daemon.
 pub(super) enum Incoming {
-    /// What the daemon answers it with at once.
     Answer(Value),
-    /// A call of `tool`, to be answered with what it comes to.
     Call { id: Id, tool: &'static Tool, arguments: Map<String, Value> },
-    /// Nothing that is answered.
     Nothing,
 }
 
-/// What `line`, from a child thread if `child`, asks of the daemon.
 pub(super) fn read(line: &str, child: bool) -> Incoming {
     let message = match jsonrpc::read::<Id>(line, Some("2.0")) {
         Ok(message) => message,
@@ -156,7 +132,6 @@ pub(super) fn read(line: &str, child: bool) -> Incoming {
     }
 }
 
-/// What the request `method`, with `params`, from a child thread if `child`, asks.
 fn request(id: Id, method: &str, params: Option<&RawValue>, child: bool) -> Incoming {
     let answer = match method {
         "initialize" => {
@@ -199,7 +174,6 @@ fn request(id: Id, method: &str, params: Option<&RawValue>, child: bool) -> Inco
     Incoming::Answer(json!({"jsonrpc": "2.0", "id": id, "result": answer}))
 }
 
-/// `tool` as the listing of tools describes it.
 fn listed(tool: &Tool) -> Value {
     json!({
         "name": tool.name,
@@ -210,8 +184,6 @@ fn listed(tool: &Tool) -> Value {
     })
 }
 
-/// The answer to the call `id` of `tool` from `caller` with `arguments`, once the tool has answered: refused if the
-/// tool acts and the caller's thread runs no turn as it starts.
 pub(super) async fn call(caller: Caller, id: Id, tool: &'static Tool, arguments: Map<String, Value>) -> Value {
     let acts = match tool.access {
         Access::Reads => false,
@@ -238,7 +210,6 @@ pub(super) async fn call(caller: Caller, id: Id, tool: &'static Tool, arguments:
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-/// The error answering the request `id`, or one whose id could not be read.
 fn error(id: Option<&Id>, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
@@ -247,8 +218,8 @@ fn error(id: Option<&Id>, code: i64, message: &str) -> Value {
 mod tests {
     use super::*;
 
-    /// A program that first tries to discover a server before opening a session, as Claude Code does, is told the
-    /// daemon has no such method, which is what has it open the session the way the daemon speaks.
+    /// Claude Code tries to discover a server before opening a session, and opens it the daemon's way only once told
+    /// there is no such method.
     #[test]
     fn a_discovery_of_the_server_is_a_method_it_does_not_have() {
         let Incoming::Answer(answer) =

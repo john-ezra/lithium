@@ -1,15 +1,5 @@
-//! The group of machines this one belongs to, as the protocol crate's `machines` documentation describes it: the codes
-//! this daemon makes, kept in memory alone, listed while they are good and unused, and revoked on request; the
-//! listeners at which other machines pair with this one, link to it, and exchange rosters with it; the pairing this
-//! daemon makes with another's code, and the pairing over Tailscale, as [`tailnet`] says, each of which makes the other
-//! machine a member; the roster, kept in `machines` in the state directory, as [`files`] says, whose one rule
-//! [`roster`] holds, and which changes here alone and only as [`Machines::rewrite`] changes it, which ends every link
-//! to and from a machine that leaves the group, tells the clients following the list, and exchanges with each member
-//! not yet given the change; the exchanges, as [`exchange`] says; the links, as [`link`] says, with whether one stands
-//! now between each member and this machine; the switching of a member off, which leaves this daemon no link to it;
-//! how other machines can reach this one, which has the daemon listen or not, and from which this machine's own
-//! entry takes where it listens, as [`reachable`] says; and the group's agent links, each machine's kept by it alone and
-//! read of a member, or set on it, only by asking it, as [`agent_links`] says.
+//! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. Each machine's agent links
+//! are kept by it alone, and are read or set on a member only by asking it.
 
 mod agent_links;
 mod exchange;
@@ -44,88 +34,62 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-/// What a request that names no member is refused with.
 const NOT_A_MEMBER: &str = "this machine's group has no machine by that name";
 
-/// How long a code is good for once it is made.
 const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
-/// How long a connection another machine opens has to finish its handshake, whatever its kind.
 const HANDSHAKE_WITHIN: Duration = Duration::from_secs(5);
 
-/// How long this daemon gives a pairing it makes, from dialing to the answer.
 const PAIRED_WITHIN: Duration = Duration::from_secs(10);
 
-/// How long the daemon waits before it tries again to listen at an address it could not, as one Tailscale has yet
-/// to bring up.
+/// Tailscale may not have brought the address up yet.
 const LISTEN_AGAIN_AFTER: Duration = Duration::from_secs(5);
 
-/// This machine's group, the codes it has made, and its links.
 pub(crate) struct Machines {
     directory: PathBuf,
     lifetime: Duration,
-    /// The codes made and not yet used, each good until its time by the wall clock, which goes on while the machine
-    /// sleeps.
+    /// Each is good until its time by the wall clock, which goes on while the machine sleeps.
     codes: Mutex<Vec<Code>>,
-    /// The number of the last code made.
     coded: AtomicU64,
     /// Held while the key is made, and while the roster is read and written again.
     writing: Mutex<()>,
-    /// The addresses the daemon listens at now.
     listening: Mutex<Vec<SocketAddr>>,
-    /// The links members hold to this one, by the key of the member that holds each.
     links: Mutex<Vec<(PublicKey, JoinHandle<()>)>>,
-    /// The links this daemon holds to members, and those it is making, by the key of the member each is to: what ends
-    /// each once dropped, whoever carries it.
+    /// Includes links being made. Dropping a sender ends its link, whoever carries it.
     held: Mutex<Vec<(PublicKey, oneshot::Sender<()>)>>,
-    /// The members being switched off now, by their names, from before the tasks delegated to each are told to stop
-    /// until it is off.
+    /// From before the tasks delegated to each are told to stop until it is off.
     going_off: Mutex<Vec<String>>,
-    /// Each member a link stands with now, either way, with how many, kept nowhere else.
+    /// Kept nowhere else.
     seen: Mutex<Vec<link::Seen>>,
-    /// Told each time the roster changes, a code is made, used, or revoked, and a link comes to stand with a member
-    /// where none stood or the last that stood ends, so that a client following the list shows the group and the codes
-    /// as they are.
+    /// Told when the roster changes, a code is made, used, or revoked, or a member's first link comes to stand or its
+    /// last ends.
     changed: watch::Sender<()>,
-    /// How other machines can reach this one.
     reachable: reachable::Setting,
     exchanges: Exchanges,
-    /// What the log last said of the links this daemon made to each member that failed, by the member's name.
     dialed: link::Failures,
-    /// What the log last said of the connections other machines made to this one that failed, by the address each
-    /// came from.
     answered: link::Failures,
 }
 
-/// What came of a client's request: an answer, or, for a link, the link made.
 pub(crate) enum Answered {
     Said(MachinesAnswer),
     Linked(Channel),
 }
 
-/// What a change to the roster came to.
 struct Rewritten<T> {
-    /// What the change gave.
     value: T,
-    /// The roster after it.
     roster: Roster,
-    /// The number of the roster present after it.
     present: u64,
-    /// Whether it changed anything kept.
     changed: bool,
 }
 
-/// What a connection another machine opened came to, once its handshake ended.
 enum Heard {
-    /// A link from a member, with its key.
     Link(Channel, PublicKey),
-    /// A connection between members.
     Group(Grouped),
-    /// A pairing, which ends with its handshake, or a connection refused.
+    /// A pairing, which ends with its handshake, or a refused connection.
     Nothing,
 }
 
-/// A member being switched off, which [`Machines::going_off`] says of it for as long as this lasts.
+/// While this lives, [`Machines::going_off`] reports the member.
 struct GoingOff<'a> {
     machines: &'a Machines,
     name: &'a str,
@@ -155,7 +119,6 @@ struct Code {
 }
 
 impl Machines {
-    /// The machines kept in `directory`.
     pub(crate) fn new(directory: PathBuf) -> Self {
         Self {
             directory,
@@ -176,13 +139,10 @@ impl Machines {
         }
     }
 
-    /// What tells of each change to what [`Self::told`] gives from now on.
     pub(crate) fn follow(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
 
-    /// The group, as the daemon tells its local clients of it, and as [`MachinesRequest::List`] answers it: each
-    /// member, where the group dials this machine, and each code yet to be used; or why the roster cannot be read.
     pub(crate) fn told(&self) -> Result<lithium_protocol::DaemonMessage, String> {
         match self.list()? {
             MachinesAnswer::Machines { members, dialed_at, codes } => {
@@ -192,7 +152,6 @@ impl Machines {
         }
     }
 
-    /// Each other member of the group, as [`Self::told`] lists them.
     pub(crate) fn members(&self) -> Result<Vec<Member>, String> {
         match self.list()? {
             MachinesAnswer::Machines { members, .. } => Ok(members),
@@ -200,15 +159,11 @@ impl Machines {
         }
     }
 
-    /// Whether the member `name` is being switched off now: the tasks delegated to it are being told to stop, and it
-    /// is not yet off.
     pub(crate) fn going_off(&self, name: &str) -> bool {
         lock(&self.going_off).iter().any(|going| going == name)
     }
 
-    /// Carries out `request` from a local client. Before a member is switched off, `telling` tells it to stop the
-    /// tasks delegated to it, given its name, and says how many it took the stop of and how many it did not, within a
-    /// time it bounds.
+    /// Before a member is switched off, `telling` tells it to stop the tasks delegated to it, within a time it bounds.
     pub(crate) async fn answer(
         self: &Arc<Self>,
         request: MachinesRequest,
@@ -270,7 +225,6 @@ impl Machines {
         Ok(MachinesAnswer::Code { id, code, seconds: self.lifetime.as_secs(), listening })
     }
 
-    /// The codes made that are good still and yet to be used, letting go of those run out.
     fn unused(&self) -> Vec<UnusedCode> {
         let mut codes = lock(&self.codes);
         let now = SystemTime::now();
@@ -280,8 +234,7 @@ impl Machines {
         codes.iter().map(unused).collect()
     }
 
-    /// Revokes the code numbered `id`: a pairing that opened with it and has yet to end is refused, as one whose code
-    /// was used meanwhile is.
+    /// A pairing that opened with the code and has yet to end is refused too.
     fn revoke(&self, id: u64) -> Result<MachinesAnswer, String> {
         let revoked = {
             let mut codes = lock(&self.codes);
@@ -294,8 +247,6 @@ impl Machines {
         Ok(MachinesAnswer::Done)
     }
 
-    /// Switches the member `name` on or off, ending, as it goes off, every link this daemon holds to it, and tells of
-    /// it whether or not that changed anything, so that whoever asked hears how it stands.
     fn switch(&self, name: &str, on: bool) -> Result<(), String> {
         let key = self.change(|roster| {
             let (key, local) = roster.member_mut(name).ok_or(NOT_A_MEMBER)?;
@@ -308,7 +259,6 @@ impl Machines {
         Ok(())
     }
 
-    /// Whether this machine's agents may work on the member `name`, or `None` where no member is named so.
     pub(crate) fn agent_link(&self, name: &str) -> Result<Option<bool>, String> {
         Ok(self.roster()?.member(name).map(|(_, local)| local.agent_link))
     }
@@ -335,8 +285,6 @@ impl Machines {
         Ok(MachinesAnswer::Done)
     }
 
-    /// The group as it stands: each member, with whether a link stands with it now, where the group dials this
-    /// machine, and the codes yet to be used.
     fn list(&self) -> Result<MachinesAnswer, String> {
         let roster = self.roster()?;
         let members = roster
@@ -357,7 +305,6 @@ impl Machines {
         Ok(MachinesAnswer::Machines { members, dialed_at, codes: self.unused() })
     }
 
-    /// Removes the member `name` from the group, and tells it so, once, where it can be dialed and is switched on.
     fn forget(&self, name: &str) -> Result<MachinesAnswer, String> {
         let (key, told_at) = self.change(|roster| {
             let (entry, local) = roster.member(name).ok_or(NOT_A_MEMBER)?;
@@ -369,7 +316,6 @@ impl Machines {
         Ok(MachinesAnswer::Done)
     }
 
-    /// This machine's key, made the first time it is needed.
     fn key(&self) -> Result<PrivateKey, String> {
         let _writing = lock(&self.writing);
         if let Some(key) = files::read_key(&self.directory).map_err(said)? {
@@ -380,16 +326,11 @@ impl Machines {
         Ok(key)
     }
 
-    /// The roster as it is kept.
     fn roster(&self) -> Result<Roster, String> {
         files::read_group(&self.directory).map(Roster::new).map_err(said)
     }
 
-    /// Changes the roster by `change`, the one way it changes: with this machine's own entry taking where it listens,
-    /// as [`reachable`] says, kept where anything changed, and the clients following the list told, every link to and
-    /// from a machine that is no longer a member ended, and, where an entry changed, an exchange asked for with each
-    /// member yet to be given the roster now present. Where `change` refuses, or the roster cannot be kept, nothing
-    /// changes.
+    /// The one way the roster changes. Where `change` refuses, or the roster cannot be kept, nothing changes.
     fn rewrite<T>(&self, change: impl FnOnce(&mut Roster) -> Result<T, String>) -> Result<Rewritten<T>, String> {
         let (rewritten, gone, revised) = {
             let _writing = lock(&self.writing);
@@ -420,8 +361,7 @@ impl Machines {
         Ok(rewritten)
     }
 
-    /// Changes the roster as [`Self::rewrite`] does, for a client's request, which tells the clients following the
-    /// list whether or not it changed anything, so that whoever asked hears how it stands.
+    /// Tells the clients even when nothing changed, so that whoever asked hears how it stands.
     fn change<T>(&self, change: impl FnOnce(&mut Roster) -> Result<T, String>) -> Result<T, String> {
         let rewritten = self.rewrite(change)?;
         if !rewritten.changed {
@@ -430,10 +370,7 @@ impl Machines {
         Ok(rewritten.value)
     }
 
-    /// Listens for other machines at `place`, as `first`, the first try at it, left it, until `stop` ends, trying again
-    /// while it cannot be listened at, and answers each connection, handing `serve` the connection each link carries,
-    /// to serve as a client's. Every connection it accepted and has yet to hand on is ended, whatever stage it is at,
-    /// before it returns.
+    /// Every connection accepted and not yet handed on is ended before this returns.
     async fn listen(
         self: Arc<Self>,
         place: Listen,
@@ -449,8 +386,6 @@ impl Machines {
         accepted.shutdown().await;
     }
 
-    /// Listens at `place`, as [`Self::listen`] does, answering each connection on a task among `accepted`, for as long
-    /// as the future runs.
     async fn answer_at(
         self: &Arc<Self>,
         place: Listen,
@@ -478,7 +413,6 @@ impl Machines {
                         let (machines, serve) = (self.clone(), serve.clone());
                         accepted.spawn(async move {
                             let from = from.ip().to_string();
-                            // A connection that has not finished its handshake in time is dropped, which closes it.
                             let failed = match tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await {
                                 Ok(Ok(Heard::Link(channel, caller))) => {
                                     return machines.serve_link(channel, caller, &serve);
@@ -505,7 +439,6 @@ impl Machines {
         }
     }
 
-    /// Hears a machine that pairs with this one, links to it, or exchanges with it, until its handshake ends.
     async fn hear(&self, mut stream: TcpStream) -> io::Result<Heard> {
         Ok(match stream.read_u8().await? {
             PAIRING => self.paired(stream).await.map(|()| Heard::Nothing)?,
@@ -518,8 +451,7 @@ impl Machines {
         })
     }
 
-    /// Hears a machine that pairs with one of the codes made here, and grants it if it proves one. One that proves
-    /// none is sent nothing.
+    /// A machine that proves no code is sent nothing.
     async fn paired(&self, mut stream: TcpStream) -> io::Result<()> {
         let first = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
         let Some((psk, mut handshake)) = self.opened(&first)? else { return Ok(()) };
@@ -533,8 +465,6 @@ impl Machines {
         stream.shutdown().await
     }
 
-    /// The pre-shared key of the code still good with which `first`, a caller's first message, was made, and the
-    /// handshake that read it.
     fn opened(&self, first: &[u8]) -> io::Result<Option<([u8; 32], snow::HandshakeState)>> {
         let mut codes = lock(&self.codes);
         let now = SystemTime::now();
@@ -552,9 +482,6 @@ impl Machines {
         Ok(None)
     }
 
-    /// Uses the code whose pre-shared key is `psk`, making `caller` a member under the name the code was made for, or
-    /// that name numbered where a member has come to have it meanwhile, or by the name it has where it is a member
-    /// already, and says whether it is one: not if the code was used meanwhile, or the roster could not be kept.
     fn grant(&self, psk: &[u8; 32], caller: PublicKey) -> bool {
         let code = {
             let mut codes = lock(&self.codes);
@@ -565,7 +492,7 @@ impl Machines {
         if expires <= SystemTime::now() {
             return false;
         }
-        // The code is used whatever came of it, which the change tells.
+        // The code is used whatever comes of the change, which tells the clients so.
         let kept = self.change(|roster| roster.join(caller, Naming::Found(name), None).map_err(str::to_owned));
         kept.map(|_| true).unwrap_or_else(|error| {
             eprintln!("lithiumd: cannot keep the pairing another machine made: {error}");
@@ -574,8 +501,6 @@ impl Machines {
     }
 }
 
-/// Pairs with the daemon at `address`, as the machine whose key is `own`, proving `psk`, and returns the far
-/// machine's key once it keeps this one as a member.
 async fn call(address: SocketAddr, own: &PrivateKey, psk: &[u8; 32]) -> Result<PublicKey, String> {
     let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
     let mut stream = TcpStream::connect(address).await.map_err(|error| format!("cannot reach {address}: {error}"))?;
@@ -614,7 +539,7 @@ fn said(error: io::Error) -> String {
     error.to_string()
 }
 
-/// `time` in seconds since the Unix epoch, as the protocol says a time.
+/// In seconds, as the protocol gives a time.
 fn since_epoch(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
@@ -623,17 +548,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A place at which the daemon listens for other machines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listen {
-    /// An IP address and a port.
     At(SocketAddr),
-    /// This machine's address on the tailnet, as its Tailscale gives it, at a port.
     Tailscale { port: u16 },
 }
 
-/// The word `LITHIUM_LISTEN` takes for this machine's address on the tailnet, alone for [`SHARED_PORT`] or followed by
-/// a colon and another port.
 pub(crate) const TAILSCALE: &str = "tailscale";
 
 impl From<SocketAddr> for Listen {
@@ -642,11 +562,9 @@ impl From<SocketAddr> for Listen {
     }
 }
 
-/// A listener, and where it listens, or, for the log, why there is none yet.
 type Bound = Result<(TcpListener, SocketAddr), String>;
 
 impl Listen {
-    /// A listener at this place, as [`Bound`] says.
     async fn bind(self) -> Bound {
         let cannot = |why: &dyn std::fmt::Display| match self {
             Self::At(address) => {
@@ -660,7 +578,6 @@ impl Listen {
             Self::At(address) => address,
             Self::Tailscale { port } => {
                 let status = tailscale::status().await.map_err(|why| cannot(&why))?;
-                // Its IPv4 address, as T3 Code takes only those.
                 let address = status.addresses.into_iter().find(IpAddr::is_ipv4);
                 SocketAddr::new(address.ok_or_else(|| cannot(&tailscale::Unavailable::NoAddress))?, port)
             }
@@ -671,8 +588,6 @@ impl Listen {
     }
 }
 
-/// The places at which other machines pair with this one: those `LITHIUM_LISTEN` names, separated by spaces or
-/// commas, each an IP address and a port or [`TAILSCALE`], or none where it is unset.
 pub fn listen_addresses() -> Result<Vec<Listen>, String> {
     let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else { return Ok(Vec::new()) };
     let listen = listen.into_string().map_err(|_| "LITHIUM_LISTEN is not UTF-8")?;

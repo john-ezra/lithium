@@ -1,5 +1,4 @@
-//! What Codex's notifications mean for the conversation, as steps the agent takes, keyed by Codex's ids for its
-//! items. Nothing here reads or writes the pipes, so a session's notifications can be checked in order, alone.
+//! Reads and writes no pipes, so a session's notifications can be checked in order, alone.
 
 use super::protocol::{
     Approval, ApprovalName, CommandAction, FileChange, ItemNotification, LimitId, McpResult, Notification,
@@ -11,7 +10,6 @@ use lithium_protocol::{Context, ItemKind, Limit, Setting, Settings, Used, Window
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
-/// What the agent does to the turn.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
     Start {
@@ -23,12 +21,10 @@ pub enum Step {
         key: String,
         text: String,
     },
-    /// What the tool call `key` was asked to do, whole.
     Input {
         key: String,
         given: Given,
     },
-    /// Text content for the item, such as what a command wrote.
     Attach {
         key: String,
         content: String,
@@ -39,23 +35,19 @@ pub enum Step {
     Fail {
         key: String,
     },
-    /// Codex no longer waits for the answer to its request `id`, as it does not once the turn has moved on.
+    /// Codex stops waiting for the answer to request `id` once the turn has moved on.
     Resolved(RequestId),
-    /// Codex ended the turn: completed, or not, for the reason given in words for the user.
+    /// The error is the reason in words for the user.
     Ended(Result<(), String>),
-    /// Codex confirmed what the conversation runs on now, as a turn started on another model or mode changes it.
+    /// Codex sends this when a turn started on another model or mode changes what the conversation runs on.
     Settled(Settings),
-    /// How much of the model's context window the conversation fills, as Codex last said.
     Context(Context),
 }
 
-/// What Codex, as it loaded the conversation, said it runs on, in the thread's words.
 pub fn settings(loaded: &ThreadResponse) -> Settings {
     running(loaded.model.as_deref(), loaded.approval_policy.as_ref(), loaded.sandbox.as_ref())
 }
 
-/// What a conversation runs on, in the thread's words: the model, and as its mode the approval policy and the
-/// sandbox, each as far as Codex said it in a way Lithium knows.
 fn running(model: Option<&str>, policy: Option<&Approval>, sandbox: Option<&Sandbox>) -> Settings {
     let policy = policy.and_then(|policy| match policy {
         Approval::Named(ApprovalName::Untrusted) => Some("untrusted"),
@@ -76,10 +68,8 @@ fn running(model: Option<&str>, policy: Option<&Approval>, sandbox: Option<&Sand
     Settings { model: model.and_then(Setting::new), mode, runtime_mode: None, plan: false }
 }
 
-/// The windows `snapshot` tells of, each by its length, if they are of Codex's own limit. Those of the other limits a
-/// plan may have are not shown, since nothing but the name Codex gives such a limit, which Lithium does not take,
-/// would tell their windows from its own. A window whose length Codex does not say could not be told from the
-/// others either, and is left out, as is one that says nothing that can be shown.
+/// Only Codex's own limit: a plan's other limits could be told from it only by their names, which Lithium does not
+/// take. Windows are known by length, so one without a length is left out.
 pub fn limits(snapshot: RateLimitSnapshot) -> Vec<Limit> {
     let RateLimitSnapshot { limit_id, primary, secondary } = snapshot;
     if limit_id.is_some_and(|id| id != LimitId::Codex) {
@@ -94,25 +84,20 @@ pub fn limits(snapshot: RateLimitSnapshot) -> Vec<Limit> {
     primary.into_iter().chain(secondary).filter_map(said).collect()
 }
 
-/// The translation of one turn's notifications, once Codex has named the turn, each known to be the turn's.
 pub struct Translator {
-    /// Codex's id for the turn.
     turn: String,
     texts: HashMap<String, Text>,
-    /// The tool calls started and not yet ended, each with the title it was started with, the whole of what it does,
-    /// as [`whole`] gives it, and the input it was last given.
+    /// Each with the title it started with, the whole of what it does as [`whole`] gives it, and the input it was last
+    /// given.
     calls: HashMap<String, (String, Vec<String>, Option<Given>)>,
-    /// What Codex last said of a failure it is not trying again, why the turn fails if Codex gives no reason of its
-    /// own.
+    /// The last failure Codex is not retrying: the turn's reason for failing when its end gives none.
     error: Option<String>,
-    /// The compactions of the conversation's context started and not yet ended, by their ids.
     compacting: HashSet<String>,
-    /// The commands started and not yet ended, each by its id, with what it runs, oldest first.
+    /// Oldest first.
     commands: Vec<(String, String)>,
 }
 
-/// A message or reasoning summary as far as it has been shown. It becomes an item only once it holds more than
-/// whitespace, so neither an empty message nor reasoning with no summary makes one.
+/// Becomes an item only once it holds more than whitespace, so reasoning with no summary makes none.
 struct Text {
     kind: ItemKind,
     shown: String,
@@ -137,9 +122,8 @@ impl Text {
         }
     }
 
-    /// Shows the rest of `whole`, the item's whole text, and ends it. A whole text that does not go on from what was
-    /// streamed is shown whole if nothing was shown yet; once something was, it cannot be shown by adding to it, and
-    /// what was shown stands.
+    /// A shown item can only be added to, so a whole text that does not go on from what was streamed is dropped once
+    /// anything was shown.
     fn settle(mut self, key: &str, whole: &str, steps: &mut Vec<Step>) {
         match whole.strip_prefix(self.shown.as_str()) {
             Some(rest) => self.show(key, rest, steps),
@@ -155,18 +139,15 @@ impl Text {
     }
 }
 
-/// How reasoning's summary parts are joined, as one item of thinking.
 const PARTS: &str = "\n\n";
 
 impl Translator {
-    /// The translation of the turn Codex named `turn`.
     pub fn new(turn: String) -> Self {
         let (texts, calls, compacting) = (HashMap::new(), HashMap::new(), HashSet::new());
         Self { turn, texts, calls, error: None, compacting, commands: Vec::new() }
     }
 
-    /// The commands the turn started that have yet to end, each by its id, with what it runs, oldest first: those
-    /// Codex leaves running in a background terminal once the turn ends, and says ended only as they end.
+    /// Codex leaves these running in a background terminal once the turn ends, and says each ended only as it ends.
     pub fn running_commands(&self) -> &[(String, String)] {
         &self.commands
     }
@@ -196,7 +177,7 @@ impl Translator {
             Notification::Error(error) if !error.will_retry => self.error = Some(error.error.message),
             Notification::ServerRequestResolved(resolved) => steps.push(Step::Resolved(resolved.request_id)),
             Notification::TurnCompleted(completed) => {
-                // A compaction that fails can end the turn without Codex saying it ended, as T3 Code finds.
+                // A compaction that fails can end the turn without Codex saying the compaction ended.
                 let ended = match completed.turn.status {
                     TurnStatus::Interrupted => Compacted::Stopped,
                     _ => Compacted::Failed(None),
@@ -272,10 +253,10 @@ impl Translator {
                     self.commands.retain(|(running, _)| running != ended);
                 }
                 let Some((id, title)) = call(item) else { return };
-                // A call Codex ends without having said it started is shown whole as it ends.
+                // Codex may end a call it never said started.
                 self.start_call(id, title, item, steps);
                 let started = self.calls.remove(id).and_then(|(_, _, input)| input);
-                // Codex says only as a web search ends what it searched for.
+                // Codex says what a web search searched for only as it ends.
                 if let Some(given) = given(item).filter(|given| started.as_ref() != Some(given)) {
                     steps.push(Step::Input { key: id.to_owned(), given });
                 }
@@ -296,8 +277,6 @@ impl Translator {
         text.settle(id, &whole, steps);
     }
 
-    /// The title of the tool call `id`, if the turn has started it and it has not ended, and the whole of what it
-    /// does, which its title may be cut from.
     pub fn call(&self, id: &str) -> Option<(&str, &[String])> {
         self.calls.get(id).map(|(title, held, _)| (title.as_str(), held.as_slice()))
     }
@@ -315,13 +294,11 @@ impl Translator {
     }
 }
 
-/// The steps that show the compaction `key` ended as `ended`.
 fn compacted(key: String, ended: &Compacted, steps: &mut Vec<Step>) {
     steps.push(Step::Start { key: key.clone(), kind: ItemKind::Compaction, text: ended.words() });
     steps.push(if ended.failed() { Step::Fail { key } } else { Step::Complete { key } });
 }
 
-/// The id and title of `item`, if it is a tool call: what it runs, edits, or looks at, on one line.
 fn call(item: &ThreadItem) -> Option<(&str, String)> {
     Some(match item {
         ThreadItem::CommandExecution { id, command, command_actions, .. } => {
@@ -335,7 +312,6 @@ fn call(item: &ThreadItem) -> Option<(&str, String)> {
     })
 }
 
-/// The id of `item`, if it runs a command.
 pub fn command_id(item: &ThreadItem) -> Option<&str> {
     match item {
         ThreadItem::CommandExecution { id, .. } => Some(id),
@@ -343,7 +319,6 @@ pub fn command_id(item: &ThreadItem) -> Option<&str> {
     }
 }
 
-/// `verb` followed by the first line of `subject` with something on it, if it has one.
 fn titled(verb: &str, subject: &str) -> String {
     match first_line(subject) {
         Some(line) => format!("{verb} {line}").trim_start().to_owned(),
@@ -351,7 +326,7 @@ fn titled(verb: &str, subject: &str) -> String {
     }
 }
 
-/// What a command runs, as the one command Codex parsed out of the shell that runs it, or else the shell's command.
+/// `actions` is Codex's parse of the shell command; one action means the shell runs one command.
 pub fn command_title(command: &str, actions: &[CommandAction]) -> String {
     match actions {
         [action] => action.command.clone(),
@@ -359,7 +334,6 @@ pub fn command_title(command: &str, actions: &[CommandAction]) -> String {
     }
 }
 
-/// The title of a change to `changes`: the first file it edits, and how many more.
 pub fn edit_title(changes: &[FileChange]) -> String {
     match changes {
         [] => "Edit files".to_owned(),
@@ -368,18 +342,15 @@ pub fn edit_title(changes: &[FileChange]) -> String {
     }
 }
 
-/// Each change to a file, as the file's path and then what changes in it.
 pub fn changes_text(changes: &[FileChange]) -> Vec<String> {
     changes.iter().map(|change| format!("{}\n{}", change.path, change.diff)).collect()
 }
 
-/// The first line of `text` with something on it, without the space around it.
 pub fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
-/// The whole of what the tool call `item` does, in lines, for a request about it to show: every line of the command
-/// it runs, or each change it makes.
+/// What a request about the call shows.
 fn whole(item: &ThreadItem) -> Vec<String> {
     match item {
         ThreadItem::CommandExecution { command, .. } => vec![format!("command: {command}")],
@@ -388,8 +359,6 @@ fn whole(item: &ThreadItem) -> Vec<String> {
     }
 }
 
-/// What the tool call `item` was asked to do, in the form T3 Code keeps for each kind of call: a command's whole
-/// command line, the files an edit changes, and what any other call was given, as Codex gives it.
 fn given(item: &ThreadItem) -> Option<Given> {
     Some(match item {
         ThreadItem::CommandExecution { command, .. } => Given::Command(command.clone()),
@@ -414,7 +383,6 @@ fn status(item: &ThreadItem) -> Option<ToolStatus> {
     }
 }
 
-/// What a tool call that has ended holds: what a command wrote, what an edit changed, or what an MCP tool returned.
 fn contents(item: &ThreadItem) -> Vec<String> {
     match item {
         ThreadItem::CommandExecution { aggregated_output: Some(output), .. } if !output.is_empty() => {
@@ -436,8 +404,6 @@ mod tests {
     use crate::codex::protocol::{Incoming, Notification};
     use serde_json::{Value, json};
 
-    /// The mode joins the approval policy and the sandbox in words for the user, leaving out either Codex said in a
-    /// way Lithium does not know; a conversation loaded saying neither has no mode.
     #[test]
     fn the_mode_codex_loads_a_conversation_in_is_its_approval_policy_and_its_sandbox() {
         let mode = |answer: Value| {
@@ -478,9 +444,6 @@ mod tests {
         );
     }
 
-    /// A window of Codex's own limit is known by its length, and one Codex gives no length is left out; a use below
-    /// none and a reset before the epoch are not said, and a window left with nothing to say is not shown; and a
-    /// window of another limit is never shown, whatever Codex calls it.
     #[test]
     fn only_a_window_of_codexs_own_limit_is_shown_by_its_length_and_what_it_says() {
         let window = |used: i64, minutes: Option<i64>, resets: i64| RateLimitWindow {
@@ -561,8 +524,6 @@ mod tests {
         notifications.into_iter().flat_map(|notification| translator.read(notification)).collect()
     }
 
-    /// A message streams in pieces once it holds more than whitespace, and its whole text adds only what the pieces
-    /// left out.
     #[test]
     fn a_message_streams_from_its_first_visible_piece_and_its_whole_text_adds_what_is_missing() {
         let mut translator = named();
@@ -588,8 +549,6 @@ mod tests {
         );
     }
 
-    /// What the conversation fills of its window is the total of the last request, against the model's window where
-    /// Codex says it, as T3 Code reads it, and not what the whole thread has used.
     #[test]
     fn the_context_used_is_the_last_requests_total_against_the_models_window() {
         let usage = |window: Value| {
@@ -628,7 +587,6 @@ mod tests {
         assert_eq!(steps, []);
     }
 
-    /// Each part of a reasoning summary follows the last after a blank line, in one item of thinking.
     #[test]
     fn a_reasoning_summary_shows_as_one_item_of_thinking_its_parts_apart() {
         let mut translator = named();
@@ -664,8 +622,6 @@ mod tests {
         })
     }
 
-    /// A command shows as what Codex parsed out of the shell that runs it, is given the shell's whole command line,
-    /// and holds what it wrote once it ends.
     #[test]
     fn a_command_shows_what_it_runs_and_ends_holding_what_it_wrote() {
         let mut translator = named();
@@ -723,8 +679,6 @@ mod tests {
         );
     }
 
-    /// An MCP tool call shows as the server and the tool, and ends holding the text the tool returned, or failed,
-    /// holding why; blocks that are not text are left out.
     #[test]
     fn an_mcp_tool_call_shows_its_server_and_tool_and_ends_holding_its_text_or_why_it_failed() {
         let call = |status: &str, result: Value, error: Value| {
@@ -790,7 +744,6 @@ mod tests {
         );
     }
 
-    /// The end of the turn ends it, and its reason says why it failed.
     #[test]
     fn the_end_of_the_turn_ends_it_and_its_reason_says_why_it_failed() {
         let completed = |status: &str, error: Value| {

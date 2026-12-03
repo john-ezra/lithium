@@ -1,53 +1,51 @@
-//! What passes between a client and a thread's terminal, which runs on the daemon's machine.
-//!
-//! What a terminal's programs write and what is typed into them are bytes, not text: a program may write any byte,
-//! and part of a character in one write and the rest in the next. A line of JSON carries a string of Unicode
-//! characters, so the bytes travel as [`Bytes`], written in Base64, which takes four characters for every three bytes
-//! whatever the bytes are. Written as a JSON string of characters, each control byte a terminal's output is full of
-//! would take the six characters of its escape, and a byte that is not part of a whole UTF-8 character could not be
-//! carried at all.
+//! A terminal's bytes travel as [`Bytes`], in Base64, because a program may write any byte, and part of a character in
+//! one write and the rest in the next. A JSON string could not carry a byte that is not part of a whole UTF-8
+//! character, and would take six characters for each control byte.
 
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 
-/// Bytes, as a JSON string of their Base64, with padding, in the standard alphabet.
+/// Base64 in the standard alphabet, with padding.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Bytes(pub Vec<u8>);
 
-/// A terminal, as its daemon names it. A daemon names the terminals it starts by a count that each of its runs begins
-/// at a point of its own, chosen at random, so that two terminals of one daemon's state are named alike, whichever run
-/// started them, only by a chance too small to matter, and a client that follows one again after the daemon has
-/// restarted is not given another in its place.
+/// Each run of a daemon starts its count at a random point, so that a client that follows a terminal again after a
+/// restart is not given another in its place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TerminalId(pub u64);
 
-/// The columns and rows of a terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSize {
     pub cols: u16,
     pub rows: u16,
 }
 
-/// A change to a thread's terminal, as a connection that follows it is told.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TerminalEvent {
-    /// The terminal `terminal` as it stands, `size` columns and rows: written to a fresh terminal of that size,
-    /// `screen` draws what it shows, where its cursor is, and the modes its programs set, as the keys they take. It
-    /// replaces whatever the connection showed of the terminal, and the output after it goes on from it.
-    Screen { terminal: TerminalId, size: TerminalSize, screen: Bytes },
-    /// What the terminal's programs wrote, in the order they wrote it.
-    Output { bytes: Bytes },
-    /// The terminal is now `size` columns and rows, as the connection whose room it takes asked. The output after it
-    /// is drawn at that size.
-    Resized { size: TerminalSize },
-    /// The terminal's shell exited, and what was left running in its session was ended; or, as the answer to a
-    /// connection that asked to follow it, it had already. Nothing more comes of it. A connection that followed it as
-    /// it ended was sent it as it stood then, just before.
+    /// Written to a fresh terminal of `size`, `screen` draws what it shows, where its cursor is, and the modes its
+    /// programs set. It replaces whatever the connection showed of the terminal, and the output after it goes on from
+    /// it.
+    Screen {
+        terminal: TerminalId,
+        size: TerminalSize,
+        screen: Bytes,
+    },
+    Output {
+        bytes: Bytes,
+    },
+    /// The output after it is drawn at that size.
+    Resized {
+        size: TerminalSize,
+    },
+    /// Also the answer to a connection that asks to follow a terminal already ended. A connection that followed it as
+    /// it ended was sent its screen just before.
     Ended,
-    /// No terminal could be opened for the thread, for `reason`, in words for the user.
-    Failed { reason: String },
+    /// `reason` is in words for the user.
+    Failed {
+        reason: String,
+    },
 }
 
 impl std::fmt::Debug for Bytes {
@@ -57,7 +55,6 @@ impl std::fmt::Debug for Bytes {
 }
 
 impl Bytes {
-    /// The bytes in Base64, with padding, in the standard alphabet, as they travel.
     pub fn base64(&self) -> String {
         encode(&self.0)
     }
@@ -71,7 +68,6 @@ impl From<&[u8]> for Bytes {
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// `bytes` in Base64, with padding.
 fn encode(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -84,7 +80,6 @@ fn encode(bytes: &[u8]) -> String {
     text
 }
 
-/// The bytes `text` holds in Base64, with padding, or `None` if it holds anything else.
 fn decode(text: &str) -> Option<Vec<u8>> {
     let text = text.as_bytes();
     if !text.len().is_multiple_of(4) {
@@ -137,7 +132,6 @@ impl<'de> Deserialize<'de> for Bytes {
 mod tests {
     use super::*;
 
-    /// The examples RFC 4648 gives, and every byte there is, which go there and back unchanged.
     #[test]
     fn bytes_travel_as_base64_and_come_back_as_they_were() {
         let examples =
@@ -159,7 +153,6 @@ mod tests {
         }
     }
 
-    /// A terminal's bytes are content, so a line holding bytes that cannot be read is described without them.
     #[test]
     fn bytes_that_cannot_be_read_are_refused_without_saying_what_they_were() {
         let line = r#"{"type":"output","bytes":"MARKER-7Q"}"#;

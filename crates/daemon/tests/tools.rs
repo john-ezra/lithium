@@ -1,7 +1,5 @@
-//! The daemon's tools, reached as a provider's program reaches them: through the real bridge, `lithiumd tools`,
-//! started with what the daemon told the provider's program to start it with, and over the daemon's real socket. Small
-//! shell scripts stand in for Claude's adapter, Codex's app-server, and `agy acp`, so that each program the daemon
-//! starts is a process whose group it ends.
+//! Small shell scripts stand in for Claude's adapter, Codex's app-server, and `agy acp`, so that each program the
+//! daemon starts is a process whose group it ends.
 
 mod client;
 mod repository;
@@ -24,26 +22,16 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-/// The bridge, the daemon's own program in its tools mode.
 const BRIDGE: &str = env!("CARGO_BIN_EXE_lithiumd");
 
-/// What the stand-in for Claude's adapter is sent to hold its turn open until the user interrupts it, rather than
-/// end it at once, to exit once it has ended its turn, and to stop in the middle of it, having replied and then
-/// written [`STDERR`] to its stderr.
 const HOLD: &str = "Hold the turn.";
 const EXIT: &str = "Exit after the turn.";
 const STOP: &str = "Stop in the middle of the turn.";
 const STDERR: &str = "Only stderr holds this.";
 
-/// The model the stand-in for Claude's adapter says every turn runs on, and the name Claude's list gives it.
 const RUNS_ON: &str = "stand-in-model";
 const LISTED_AS: &str = "stand-in";
 
-/// Stands in for Claude's adapter: records the options it was started with in the file `$1`, whole once there, and
-/// answers each message with the turn that takes it up, as the adapter passes on what Claude Code says, on the model
-/// and in the mode the turn's first line names. A turn of [`HOLD`] ends only once the daemon writes the adapter
-/// another line, as it does when the user interrupts, and the stand-in exits once a turn of [`EXIT`] ends, or when its
-/// input does, and in the middle of a turn of [`STOP`]. The daemon's calls for the account's usage limits go unanswered.
 const STAND_IN: &str = r#"
 OPTIONS=$1
 read -r options || exit 0
@@ -62,9 +50,6 @@ while read -r message; do
 done
 "#;
 
-/// Stands in for `codex app-server`: answers the handshake, records the line that starts the conversation in the file
-/// `$1`, and the line that starts the last turn in `$1.turn`, each whole once there, and holds each turn open until the
-/// user interrupts it.
 const CODEX: &str = r#"
 OPTIONS=$1
 while read -r line; do
@@ -88,8 +73,6 @@ while read -r line; do
 done
 "#;
 
-/// Stands in for `agy acp`: agrees version 1, records the line that opens the session in the file `$1`, whole once
-/// there, and begins to answer the prompt, holding the turn open until the user interrupts it.
 const AGY: &str = r#"
 OPTIONS=$1
 read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}'
@@ -103,7 +86,6 @@ read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancel
 while read -r _; do :; done
 "#;
 
-/// The command that runs the stand-in `script`, recording in the options file of the daemon at `path`.
 fn stand_in(script: &'static str, path: &SocketPath) -> impl Fn() -> Command + Send + Sync + 'static {
     let options = options_file(path);
     move || {
@@ -113,14 +95,10 @@ fn stand_in(script: &'static str, path: &SocketPath) -> impl Fn() -> Command + S
     }
 }
 
-/// The file a stand-in records what it was started with in, beside the daemon's socket.
 fn options_file(path: &SocketPath) -> PathBuf {
     path.0.with_file_name("options")
 }
 
-/// The agents of a daemon at `path` whose `claude` runs the stand-in, offered the daemon's tools through the bridge,
-/// and takes the user's choice of what it runs on, listing [`LISTED_AS`] as standing for [`RUNS_ON`], and the test
-/// agent, waiting `piece` before each piece of its reply, with the Claude, to stop.
 fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     let agents = Agents::new();
     let bridge = Bridge::new(agents.tools(), BRIDGE.into(), path.0.clone()).unwrap();
@@ -141,19 +119,16 @@ fn agents(path: &SocketPath, piece: Duration) -> (Agents, Claude) {
     (agents, claude)
 }
 
-/// The test's own `PATH`, by which the stand-ins find what they run.
 fn path_variable() -> (std::ffi::OsString, std::ffi::OsString) {
     ("PATH".into(), std::env::var_os("PATH").unwrap())
 }
 
-/// Serves a daemon at `path` whose agents are [`agents`], until the test's runtime ends.
 fn start_daemon(path: &SocketPath) -> Claude {
     let (agents, claude) = agents(path, Duration::from_millis(5));
     client::start_daemon(path, agents);
     claude
 }
 
-/// Waits for `ready` to hold, failing the test once it has not for as long as a hung test is given.
 async fn until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>) -> T {
     let waited = async {
         loop {
@@ -166,28 +141,23 @@ async fn until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>) -> T {
     tokio::time::timeout(HUNG, waited).await.unwrap_or_else(|_| panic!("never {what}"))
 }
 
-/// What the daemon last started the stand-in with, once the stand-in has recorded it.
 async fn options(path: &SocketPath) -> Value {
     let options = until("started an adapter", async || std::fs::read_to_string(options_file(path)).ok()).await;
     serde_json::from_str(options.trim_end()).unwrap()
 }
 
-/// The tool server the daemon last told the stand-in to start.
 async fn server(path: &SocketPath) -> Value {
     options(path).await["mcpServers"]["lithium"].clone()
 }
 
-/// The token in the tool server `server`.
 fn token_of(server: &Value) -> String {
     server["env"]["LITHIUM_TOOLS"].as_str().unwrap().to_owned()
 }
 
-/// A client of a thread on Claude, which has sent it `text`, with the thread.
 async fn sent(path: &Path, text: &str) -> (Client, Thread) {
     sent_to(path, "claude", text).await
 }
 
-/// A client of a thread on `agent`, which has sent it `text`, with the thread.
 async fn sent_to(path: &Path, agent: &str, text: &str) -> (Client, Thread) {
     let (mut client, thread) = Client::with_thread(path, agent, &temp_folder()).await;
     send(&mut client, &thread, text).await;
@@ -212,7 +182,6 @@ async fn send_on(client: &mut Client, thread: &Thread, text: &str, selection: Op
         .await;
 }
 
-/// Interrupts the turn that runs, or is to, once it opens, and waits for the turn to end.
 async fn interrupt(client: &mut Client, thread: &mut Thread) {
     client.follow_until(thread, |thread| thread.running_turn.is_some()).await;
     let turn = thread.running_turn.unwrap();
@@ -220,7 +189,6 @@ async fn interrupt(client: &mut Client, thread: &mut Thread) {
     client.follow_until(thread, |thread| thread.running_turn.is_none()).await;
 }
 
-/// The bridge, started as `server` says a provider's program starts it, and nothing else of the test's environment.
 struct Bridged {
     child: Child,
     input: ChildStdin,
@@ -239,7 +207,6 @@ impl Bridged {
         Self::spawn(command)
     }
 
-    /// The bridge, with `token`, for the daemon at `path`.
     fn with_token(path: &SocketPath, token: &str) -> Self {
         let mut command = Command::new(BRIDGE);
         command.arg("tools").env_clear().env("LITHIUM_SOCKET", &path.0).env("LITHIUM_TOOLS", token);
@@ -258,12 +225,10 @@ impl Bridged {
         self.input.flush().await.unwrap();
     }
 
-    /// The next line the bridge passes on, or `None` once it has ended its output.
     async fn line(&mut self) -> Option<String> {
         tokio::time::timeout(HUNG, self.output.next_line()).await.expect("the bridge said nothing").unwrap()
     }
 
-    /// Sends the request `method` with `params`, and returns the answer to it.
     async fn ask(&mut self, method: &str, params: Value) -> Value {
         self.next += 1;
         let id = self.next;
@@ -273,7 +238,6 @@ impl Bridged {
         answer
     }
 
-    /// Opens the session as a provider's program does.
     async fn initialize(&mut self) -> Value {
         let params = json!({
             "protocolVersion": "2025-06-18",
@@ -285,27 +249,21 @@ impl Bridged {
         answer
     }
 
-    /// Calls `orchestrator_capabilities`, after opening the session.
     async fn capabilities(&mut self) -> Value {
         self.initialize().await;
         self.ask("tools/call", json!({"name": "orchestrator_capabilities", "arguments": {}})).await
     }
 
-    /// Calls `delegate_task` with `arguments`, in a session already open.
     async fn delegate(&mut self, arguments: Value) -> Value {
         self.ask("tools/call", json!({"name": "delegate_task", "arguments": arguments})).await["result"].clone()
     }
 
-    /// How the bridge ended, once it has.
     async fn ended(mut self) -> ExitStatus {
         drop(self.input);
         tokio::time::timeout(HUNG, self.child.wait()).await.expect("the bridge never ended").unwrap()
     }
 }
 
-/// A provider's program reaches the daemon's tools through the bridge it is told to start, and the one tool there
-/// answers with the calling thread's agent and what it runs on, and with every agent a child could run on, each with
-/// a note for the model.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what_it_can_delegate_to() {
     let path = SocketPath::new();
@@ -352,9 +310,6 @@ async fn a_program_reaches_the_daemons_tools_through_the_bridge_and_is_told_what
     interrupt(&mut client, &mut thread).await;
 }
 
-/// Codex's app-server starts a conversation with the daemon's tools as two tool servers, both the bridge with one
-/// live token, one of them for the tools Codex is to call only directly, and each turn with Lithium's guidance in
-/// entries Codex takes whole; and a call through the bridge is answered for the thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_is_given_the_daemons_tools_and_a_call_from_it_is_answered() {
     let path = SocketPath::new();
@@ -391,8 +346,6 @@ async fn codex_is_given_the_daemons_tools_and_a_call_from_it_is_answered() {
     interrupt(&mut client, &mut thread).await;
 }
 
-/// `agy acp` opens a session with the daemon's tools as the tool server `lithium`, the bridge with a live token; and
-/// a call through it is answered for the thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn antigravity_is_given_the_daemons_tools_and_a_call_from_it_is_answered() {
     let path = SocketPath::new();
@@ -421,7 +374,6 @@ async fn antigravity_is_given_the_daemons_tools_and_a_call_from_it_is_answered()
     interrupt(&mut client, &mut thread).await;
 }
 
-/// The bridge is refused, before anything after its opening is read, for a token the daemon never issued.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_the_daemon_never_issued_is_refused() {
     let path = SocketPath::new();
@@ -434,11 +386,9 @@ async fn a_token_the_daemon_never_issued_is_refused() {
     assert_eq!(bridge.ended().await.code(), Some(1));
 }
 
-/// The environment variable that has a copy of this test's own process hold the conversation whose log it checks.
+/// Has a copy of this test's own process hold the conversation whose log it checks.
 const CONVERSING: &str = "LITHIUM_TEST_TOOLS_CONVERSING";
 
-/// The token a program is given is a secret: after a conversation whose turn calls the tools, it is in no file
-/// under the daemon's state directory, and nowhere in what the daemon or the bridge wrote to stderr.
 #[test]
 fn the_token_is_in_no_file_of_the_state_and_nowhere_in_the_log() {
     if let Some(state) = std::env::var_os(CONVERSING) {
@@ -483,7 +433,6 @@ fn the_token_is_in_no_file_of_the_state_and_nowhere_in_the_log() {
     }
 }
 
-/// Copies the directory `from`, and everything under it, to `to`.
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -497,7 +446,6 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// Every file under `directory`.
 fn files_under(directory: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(directory).unwrap() {
@@ -507,14 +455,12 @@ fn files_under(directory: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The task a delegation started, as its call answered.
 fn started(answer: &Value) -> (u64, ThreadId) {
     assert_eq!(answer["isError"], false, "{answer}");
     let said = &answer["structuredContent"];
     (said["taskId"].as_u64().unwrap(), ThreadId(said["childThreadId"].as_u64().unwrap()))
 }
 
-/// The text of the daemon's message in `thread` telling its agent of the task `task`, once one has been answered.
 fn told(thread: &Thread, task: u32) -> Option<String> {
     let Some(Delivery::Wake(message)) = thread.task(task)?.delivered else { return None };
     let at = thread.items.iter().position(|item| item.id == message)?;
@@ -522,9 +468,6 @@ fn told(thread: &Thread, task: u32) -> Option<String> {
     answered.then(|| thread.items[at].text.clone())
 }
 
-/// A task delegated to the test agent runs as a child thread of its own, and once the child has replied, its reply
-/// is kept in the parent's own record, and the parent, idle once its turn ends, is woken with it: the daemon's
-/// message telling of it is answered by the parent's agent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delegated_tasks_result_reaches_the_parents_record_and_wakes_it() {
     let path = SocketPath::new();
@@ -554,9 +497,6 @@ async fn a_delegated_tasks_result_reaches_the_parents_record_and_wakes_it() {
     );
 }
 
-/// A task's result says its child ran on another model than the one asked for only where it did: a model the
-/// provider's program names otherwise than its list does is the model asked for, and one the list does not give for
-/// it is another.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_result_says_its_child_ran_another_model_only_where_the_providers_list_does_not_give_it_for_the_one_asked() {
     let path = SocketPath::new();
@@ -581,13 +521,10 @@ async fn a_result_says_its_child_ran_another_model_only_where_the_providers_list
     assert!(mismatched.starts_with("Requested model another") && mismatched.contains(RUNS_ON), "{mismatched}");
 }
 
-/// Serves a daemon at `path` and one at `far`, which the first reaches as "Mac mini", with its agent link on, and
-/// returns the first's Claude, to stop, a client of the far daemon, and a project the far daemon has.
 async fn reaching(path: &SocketPath, far: &SocketPath) -> (Claude, Client, Project) {
     reaching_at(path, far, "127.0.0.1:0".parse().unwrap()).await
 }
 
-/// Serves the two daemons as [`reaching`] does, the far one listening for other machines at `listen`.
 async fn reaching_at(path: &SocketPath, far: &SocketPath, listen: SocketAddr) -> (Claude, Client, Project) {
     let reached = paired_with(path, far, listen).await;
     let turned = Client::ask_machines(&path.0, &agent_link(true)).await;
@@ -595,12 +532,10 @@ async fn reaching_at(path: &SocketPath, far: &SocketPath, listen: SocketAddr) ->
     reached
 }
 
-/// The agent link to "Mac mini" turned on, or off.
 fn agent_link(on: bool) -> MachinesRequest {
     MachinesRequest::SetAgentLink { from: None, to: Some("Mac mini".to_owned()), on }
 }
 
-/// Serves the two daemons as [`reaching_at`] does, the first having paired with the far one and done nothing more.
 async fn paired_with(path: &SocketPath, far: &SocketPath, listen: SocketAddr) -> (Claude, Client, Project) {
     let claude = start_daemon(path);
     client::start_daemon_listening(far, agents(far, Duration::from_millis(5)).0, listen);
@@ -619,7 +554,6 @@ async fn paired_with(path: &SocketPath, far: &SocketPath, listen: SocketAddr) ->
     (claude, there, project)
 }
 
-/// The code a daemon at `path` listening for other machines made for `name`, and where it listens, once it does.
 async fn code_from(path: &SocketPath, name: &str) -> (PairingCode, SocketAddr) {
     let allow = MachinesRequest::Allow { name: name.to_owned() };
     until("listened for other machines", async || match Client::ask_machines(&path.0, &allow).await {
@@ -629,10 +563,6 @@ async fn code_from(path: &SocketPath, name: &str) -> (PairingCode, SocketAddr) {
     .await
 }
 
-/// An agent is offered a member, and may delegate there, only while its own machine's agent link to it is on, which
-/// a third member can turn, as T3 Code's settings link one environment to another: a machine just paired is neither,
-/// as T3 Code's newly saved environment has no peer link. What the third reports of the machine's agent links is what
-/// that machine holds.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_works_only_on_a_member_its_own_machines_agent_link_lets_it_which_any_member_can_turn() {
     let (here, far, third) = (SocketPath::new(), SocketPath::new(), SocketPath::new());
@@ -666,11 +596,9 @@ async fn an_agent_works_only_on_a_member_its_own_machines_agent_link_lets_it_whi
         let links = answer["result"]["structuredContent"]["links"].as_array().cloned().unwrap_or_default();
         links.iter().map(|link| link["environmentId"].as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>()
     };
-    // From the third, which knows the far machine by the name the machine whose agents work gave it.
+    // The third knows the far machine by the name the machine whose agents work gave it.
     let turn =
         |on| MachinesRequest::SetAgentLink { from: Some("Framework".to_owned()), to: Some("Mac mini".to_owned()), on };
-    // What the third says the machine whose agents work holds, and what that machine says it holds, each by whether
-    // its agent link to the far machine is on, and to the third.
     let held = async || {
         let asked = MachinesRequest::AgentLinks { machine: Some("Framework".to_owned()) };
         let row = match Client::ask_machines(&third.0, &asked).await {
@@ -704,9 +632,6 @@ async fn an_agent_works_only_on_a_member_its_own_machines_agent_link_lets_it_whi
     assert_eq!(off, ((Some(false), Some(false)), (Some(false), Some(false))));
 }
 
-/// Switching a machine off tells it to stop the task an agent delegated there whose turn runs, which ends
-/// interrupted there and cancelled here, in words that say why; a task delegated to it then is refused; and the same
-/// task is taken once the machine is switched on.
 #[tokio::test(flavor = "multi_thread")]
 async fn switching_a_machine_off_tells_the_task_delegated_there_to_stop_and_refuses_another_until_it_is_on() {
     let (path, far) = (SocketPath::new(), SocketPath::new());
@@ -742,10 +667,6 @@ async fn switching_a_machine_off_tells_the_task_delegated_there_to_stop_and_refu
     assert_eq!(taken["isError"], false, "{taken}");
 }
 
-/// A task delegated to a paired machine runs there as an ordinary thread of that machine's daemon, on its agent and
-/// in its project, and nothing of it is kept here but the task, which the parent's summary names, so that a list
-/// shows that thread under the parent; once it has replied, its reply ends the task in the parent's record and wakes
-/// the parent, as a child of its own would.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_the_parent() {
     let (path, far) = (SocketPath::new(), SocketPath::new());
@@ -776,10 +697,7 @@ async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_th
     assert_eq!(here[0].remote_children, [named]);
 }
 
-/// A paired machine's address, which the user gave Lithium to reach it, is in nothing an agent reads, since that goes
-/// on to its provider: not in what cancelling a task there saves, nor in what each tool that names the machine answers,
-/// while the machine does not answer, and not in what a task followed there fails with, nor in the wake that tells of
-/// it, once the machine answers and no longer allows this one.
+/// What an agent reads goes on to its provider, so a paired machine's address must be in none of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paired_machines_address_is_in_nothing_an_agent_reads() {
     let (path, far) = (SocketPath::new(), SocketPath::new());
@@ -820,7 +738,6 @@ async fn a_paired_machines_address_is_in_nothing_an_agent_reads() {
     client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;
 
     let results = thread.tasks.iter().map(|task| format!("{:?}", task.ended.as_ref().unwrap().result));
-    // The wake among them.
     let conversation = thread.items.iter().map(|item| item.text.clone());
     read.extend(results.chain(conversation));
     let (ip, port) = (address.ip().to_string(), address.port().to_string());
@@ -829,8 +746,6 @@ async fn a_paired_machines_address_is_in_nothing_an_agent_reads() {
     assert_eq!(thread.task(2).unwrap().ended.as_ref().unwrap().status, TaskStatus::Failed);
 }
 
-/// A message to a child whose task has ended, from the user and then from its parent through `thread_send`, is each
-/// time a new task of the parent's, which ends once the child has answered it and wakes the parent again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_to_a_finished_child_from_the_user_or_its_parent_is_a_new_task_that_wakes_the_parent() {
     let path = SocketPath::new();
@@ -874,8 +789,6 @@ async fn a_message_to_a_finished_child_from_the_user_or_its_parent_is_a_new_task
     assert_eq!(thread.tasks.len(), 3);
 }
 
-/// A child asked for in a mode broader than its parent's is refused, saying why, and starts nothing; one that asks
-/// for no mode runs in its parent's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_child_asked_for_in_a_broader_mode_than_its_parents_is_refused() {
     let path = SocketPath::new();
@@ -902,8 +815,6 @@ async fn a_child_asked_for_in_a_broader_mode_than_its_parents_is_refused() {
     interrupt(&mut client, &mut thread).await;
 }
 
-/// A thread an agent launches on another agent answers the message it was launched with, as a run the agent can wait
-/// on, and its reply is what reading the thread gives.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_an_agent_launches_answers_its_message_and_is_waited_on_and_read() {
     let path = SocketPath::new();
@@ -933,9 +844,6 @@ async fn a_thread_an_agent_launches_answers_its_message_and_is_waited_on_and_rea
     assert_eq!(items[1]["runId"], launched["runId"], "{read}");
 }
 
-/// A thread an agent in a project launches with `scratch` belongs to no project of the user's, and works in a new
-/// folder of its own inside the scratch folder: never in the caller's folder, where `scratch` passed over would have
-/// it work, nor in the scratch folder itself, beside every other thread's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_an_agent_launches_without_a_project_works_in_a_new_folder_of_its_own() {
     let path = SocketPath::new();
@@ -962,7 +870,6 @@ async fn a_thread_an_agent_launches_without_a_project_works_in_a_new_folder_of_i
     assert_ne!(alone.project, thread.project);
 }
 
-/// Messages an agent reorders in a thread's queue are given to its agent in their new order.
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_messages_an_agent_reorders_are_sent_in_their_new_order() {
     let path = SocketPath::new();
@@ -989,8 +896,6 @@ async fn queued_messages_an_agent_reorders_are_sent_in_their_new_order() {
     assert_eq!(sent.collect::<Vec<_>>(), [HOLD, "C", "B", "A"]);
 }
 
-/// A daemon stopped while a child runs comes back with the child's turn failed, as every such turn is, and so its
-/// task failed, with why, and the parent woken with that.
 #[test]
 fn a_daemon_stopped_while_a_child_runs_comes_back_with_the_task_failed_and_the_parent_told() {
     let path = SocketPath::new();
@@ -1027,8 +932,6 @@ fn a_daemon_stopped_while_a_child_runs_comes_back_with_the_task_failed_and_the_p
     assert!(woken.starts_with(&format!("Delegated task 1 (Say hello.) in child thread {} [failed]:", child.0)));
 }
 
-/// The stand-in thread a delegation of [`HOLD`] to Claude started from the bridge `bridge`, whose turn holds, with
-/// the bridge its own program was given and a client that follows it.
 async fn holding_child(path: &SocketPath, bridge: &mut Bridged) -> (ThreadId, Bridged, Client, Thread) {
     std::fs::remove_file(options_file(path)).unwrap();
     let (_, child) =
@@ -1042,8 +945,7 @@ async fn holding_child(path: &SocketPath, bridge: &mut Bridged) -> (ThreadId, Br
     (child, bridge, client, thread)
 }
 
-/// Gives `repository` a checkout that, once it has begun, as the file this returns first says, waits for the file it
-/// returns second to be made.
+/// Returns the file made once the checkout has begun, and the file it then waits for.
 fn slow_checkout(path: &SocketPath, repository: &Path) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let (began, release) = (path.0.with_file_name("checking-out"), path.0.with_file_name("release"));
@@ -1056,9 +958,6 @@ fn slow_checkout(path: &SocketPath, repository: &Path) -> (PathBuf, PathBuf) {
     (began, release)
 }
 
-/// The user's stop of a thread stops the tree it delegated to, three deep: every turn in it ends interrupted, a
-/// message waiting in a child is never sent to its agent and shows as stopped, a child whose worktree is still being
-/// made never starts, each task ends with that, and nothing wakes the thread stopped, nor the child between.
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_a_thread_stops_the_tasks_it_delegated_down_the_tree_and_wakes_none() {
     const FOLLOW_UP: &str = "And then this.";
@@ -1109,8 +1008,6 @@ async fn stopping_a_thread_stops_the_tasks_it_delegated_down_the_tree_and_wakes_
     assert!(listed.iter().all(|summary| summary.id != unmade.child), "the child was started: {listed:?}");
 }
 
-/// A child whose provider's program stops in the middle of a turn gives its parent what it had replied in that turn
-/// and that the program stopped, and none of what the program wrote to its stderr, which the child's own thread shows.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_child_whose_program_stops_tells_its_parent_nothing_the_program_wrote_to_its_stderr() {
     let path = SocketPath::new();
@@ -1132,7 +1029,6 @@ async fn a_child_whose_program_stops_tells_its_parent_nothing_the_program_wrote_
     interrupt(&mut client, &mut thread).await;
 }
 
-/// A child deleted before its task ends ends the task as stopped, and the parent, idle, is woken with that.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_child_ends_its_task_as_stopped_and_wakes_the_parent() {
     let path = SocketPath::new();
@@ -1152,8 +1048,6 @@ async fn deleting_a_child_ends_its_task_as_stopped_and_wakes_the_parent() {
     assert!(told(&thread, 1).unwrap().starts_with(&format!("Delegated task 1 (Child) in child thread {}", child.0)));
 }
 
-/// A child delegated with `isolation` 'worktree' works in a new worktree at the commit its parent's folder is at,
-/// holding none of the edits the parent's folder has not committed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_child_in_a_worktree_works_at_its_parents_commit_without_its_uncommitted_edits() {
     let path = SocketPath::new();
@@ -1179,8 +1073,6 @@ async fn a_child_in_a_worktree_works_at_its_parents_commit_without_its_uncommitt
     interrupt(&mut client, &mut thread).await;
 }
 
-/// A child delegated with `isolation` 'worktree' from a folder Git cannot make a worktree of is never started, and
-/// its task fails, saying why in Git's words.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worktree_git_refuses_fails_the_task_with_gits_reason() {
     let path = SocketPath::new();
@@ -1202,14 +1094,11 @@ async fn a_worktree_git_refuses_fails_the_task_with_gits_reason() {
     interrupt(&mut client, &mut thread).await;
 }
 
-/// The key the user gives for Linear in these tests, which only the stand-in for Linear is to see.
 const LINEAR_KEY: &str = "lin_api_stand-in-key-7Q";
 
-/// What the stand-in for Linear's API was asked: each request's `authorization` header and its GraphQL body.
+/// Each request's `authorization` header and its GraphQL body.
 type Asked = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
 
-/// Stands in for Linear's GraphQL API on the loopback address, answering each operation the daemon makes as Linear
-/// would for a workspace of two teams, OPS and ENG, each with an issue, and recording what it was asked.
 async fn linear_stand_in() -> (String, Asked) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/graphql", listener.local_addr().unwrap());
@@ -1257,7 +1146,6 @@ async fn linear_stand_in() -> (String, Asked) {
     (url, asked)
 }
 
-/// An issue of the stand-in's, in the team `team`, as Linear's fields for it read.
 fn linear_issue(team: &str, number: u64, updated: &str) -> Value {
     let identifier = format!("{team}-{number}");
     json!({
@@ -1317,7 +1205,6 @@ fn linear_answer(body: &Value) -> Value {
     json!({"data": data})
 }
 
-/// What the daemon answers a client's ask of Linear with, the client's other messages passed over.
 async fn linear_ask(client: &mut Client, request: u64, ask: LinearAsk) -> (LinearAnswer, String) {
     client.send(ClientMessage::Linear { request, ask }).await;
     loop {
@@ -1330,18 +1217,12 @@ async fn linear_ask(client: &mut Client, request: u64, ask: LinearAsk) -> (Linea
     }
 }
 
-/// Calls the tool `name` with `arguments`, in a session already open, and gives what it said, failing the test if it
-/// failed.
 async fn issue_tool(bridge: &mut Bridged, name: &str, arguments: Value) -> Value {
     let answer = bridge.ask("tools/call", json!({"name": name, "arguments": arguments})).await;
     assert_eq!(answer["result"]["isError"], false, "{name}: {answer}");
     answer["result"]["structuredContent"].clone()
 }
 
-/// The user gives the daemon a key for Linear and binds the thread's project to two teams; an agent then lists the
-/// issues of both, reads one, files one in the first team, comments on one in the team its key names, and links it to
-/// its thread, each reaching Linear with the user's key, which the user's client is never sent and only the user can
-/// read where it is kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_lists_reads_files_and_comments_on_its_projects_linear_issues_with_the_users_key() {
     let (url, asked) = linear_stand_in().await;

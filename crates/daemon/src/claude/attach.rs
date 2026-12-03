@@ -1,18 +1,11 @@
-//! What Claude is handed of the files the user attaches to a message, as T3 Code hands them.
-
 use crate::attachments::Attached;
 use serde_json::{Value, json};
 
-/// The most of a Claude session's requests, in bytes, that images handed to Claude inline may take, as T3 Code keeps
-/// it: Base64 adds a third to an image, and the Messages API takes requests of up to 32 MB.
+/// Across a session's requests. Base64 adds a third to an image, and the Messages API takes requests of up to 32 MB.
 pub const INLINE_BYTES: u64 = 28 * 1024 * 1024;
 
-/// The content of a user message for Claude, as T3 Code makes it, from `text`, the content Claude is to be given for
-/// the message's text, which points Claude to every file `attached` to it, as [`with_paths`](crate::attachments::with_paths)
-/// writes it, and may end in a skill for Claude Code to run: `text` as it is where nothing is attached, and else
-/// its blocks with each image of a type Claude takes inline before the last of them, as Claude Code runs a skill only
-/// where it starts the last block, while the session's requests have room for it, by `used`, which counts what the
-/// session has been sent. An image of a type Claude does not take fails the message, as in T3 Code.
+/// Each image goes before the last block, since Claude Code runs a skill only where it starts the last block. `used`
+/// counts what the session has been sent.
 pub async fn content(text: Value, attached: &[Attached], used: &mut u64) -> Result<Value, String> {
     if attached.is_empty() {
         *used += json_size(&text);

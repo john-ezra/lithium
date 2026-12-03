@@ -1,6 +1,4 @@
-//! Antigravity's agent, driven over the daemon's real socket. Sessions recorded with `agy acp` replay through
-//! stand-ins that read what the daemon writes and write what `agy` wrote, scripted stand-ins play what a recording
-//! cannot show, and a small shell script stands in for an `agy` process.
+//! Recorded `agy acp` sessions replay through stand-ins; scripted stand-ins play what a recording cannot show.
 
 mod client;
 
@@ -22,25 +20,18 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::process::Command;
 use tokio::sync::Notify;
 
-/// The folder the recordings were made in, which stands in them for the folder of the thread replaying them.
+/// Stands in, in the recordings, for the folder of the thread replaying them.
 const RECORDED_FOLDER: &str = "/tmp/lithium-recording";
 
-/// One step a stand-in for `agy acp` takes.
 #[derive(Clone, Debug)]
 enum Step {
-    /// Reads a line, which the daemon should have written as this one.
     Expect(Value),
-    /// Reads a line, whatever it is.
     Take,
-    /// Writes this line.
     Write(String),
-    /// Waits until the test says to go on.
     Until(Arc<Notify>),
-    /// Closes its input and output, as a process that exits does.
     Exit,
 }
 
-/// What a stand-in was started with: the folder, and every line the daemon wrote to it, in order.
 #[derive(Clone, Debug, Default)]
 struct Launched {
     folder: PathBuf,
@@ -49,7 +40,6 @@ struct Launched {
 
 type Given = Arc<Mutex<Vec<Launched>>>;
 
-/// An Antigravity whose processes each play the next of `processes`, and what each was given.
 fn scripted(processes: Vec<Vec<Step>>) -> (Antigravity, Given) {
     let processes = Mutex::new(VecDeque::from(processes));
     let given = Given::default();
@@ -73,8 +63,6 @@ fn scripted(processes: Vec<Vec<Step>>) -> (Antigravity, Given) {
     (Antigravity::new(launch), given)
 }
 
-/// Plays one process's steps, and then reads what the daemon still writes until it closes the input, keeping the
-/// output open as long.
 async fn play(steps: Vec<Step>, input: DuplexStream, mut output: DuplexStream, given: Given, launch: usize) {
     let mut lines = BufReader::new(input).lines();
     let read = async |lines: &mut tokio::io::Lines<BufReader<DuplexStream>>| {
@@ -104,15 +92,12 @@ async fn play(steps: Vec<Step>, input: DuplexStream, mut output: DuplexStream, g
     while read(&mut lines).await {}
 }
 
-/// The lines `steps` expect the daemon to write.
 fn expected(steps: &[Step]) -> Vec<Value> {
     steps.iter().filter_map(|step| if let Step::Expect(line) = step { Some(normal(line)) } else { None }).collect()
 }
 
-/// `line` for comparing with what these tests expect: with what is said of the client's capabilities as the protocol
-/// reads it, whether every capability Lithium does not offer is said to be off or left out, and without Lithium's
-/// guidance, which a session is opened with where `agy` adds it to the session's prompt, and whose words are the
-/// daemon's and not these tests' to hold.
+/// Capabilities Lithium does not offer compare equal whether said off or left out, and Lithium's guidance is dropped:
+/// its words are the daemon's, not these tests' to hold.
 fn normal(line: &Value) -> Value {
     let mut line = line.clone();
     if line["method"] == "initialize" {
@@ -125,12 +110,10 @@ fn normal(line: &Value) -> Value {
     line
 }
 
-/// The lines the daemon wrote to its `launch`th process, as [`normal`] puts them.
 fn sent(given: &Given, launch: usize) -> Vec<Value> {
     given.lock().unwrap()[launch].sent.iter().map(normal).collect()
 }
 
-/// The processes of the recording `name`, under the fixtures, with the thread's folder for the recording's.
 fn recorded(name: &str) -> Vec<Vec<Step>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/antigravity/lithium").join(name);
     let recording = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
@@ -151,7 +134,6 @@ fn recorded(name: &str) -> Vec<Vec<Step>> {
     processes
 }
 
-/// The texts of the prompts `steps` expect.
 fn prompts(steps: &[Step]) -> Vec<String> {
     let prompts = expected(steps).into_iter().filter(|line| line["method"] == "session/prompt");
     prompts.map(|line| line["params"]["prompt"][0]["text"].as_str().unwrap().to_owned()).collect()
@@ -166,7 +148,6 @@ fn agents(antigravity: &Antigravity) -> Agents {
     )
 }
 
-/// Starts a thread on Antigravity and sends it `prompts` one turn apart, returning the thread after them.
 async fn converse(path: &Path, prompts: &[String]) -> Thread {
     let (mut client, mut thread) = Client::with_thread(path, "antigravity", &temp_folder()).await;
     for prompt in prompts {
@@ -175,7 +156,6 @@ async fn converse(path: &Path, prompts: &[String]) -> Thread {
     thread
 }
 
-/// Serves a daemon on `antigravity` and holds a conversation of `prompts` with it.
 async fn conversed(antigravity: &Antigravity, prompts: &[&str]) -> Thread {
     let path = SocketPath::new();
     client::start_daemon(&path, agents(antigravity));
@@ -183,7 +163,6 @@ async fn conversed(antigravity: &Antigravity, prompts: &[&str]) -> Thread {
     converse(&path.0, &prompts).await
 }
 
-/// The conversation as kinds, texts, and whether each item failed, after checking every item has ended.
 fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
     assert!(
         thread.running_turn.is_none() && thread.items.iter().all(|item| item.state != ItemState::Open),
@@ -211,8 +190,6 @@ async fn a_recorded_turn_streams_antigravitys_reply_in_a_session_opened_in_the_t
     assert_eq!(given.lock().unwrap()[0].folder, Path::new(&temp_folder()));
 }
 
-/// A client following the list is told the commands a session reports in its thread's folder as soon as it reports
-/// them, as T3 Code tells its clients, so that what it was told before the session began does not stand.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_following_the_list_is_told_the_commands_a_session_reports_as_it_reports_them() {
     let first = recorded("resume_after_restart.jsonl").remove(0);
@@ -241,8 +218,6 @@ async fn a_client_following_the_list_is_told_the_commands_a_session_reports_as_i
     assert_eq!(names, ["compact", "schedule"]);
 }
 
-/// The client capabilities Lithium declares: none, so that Antigravity reads and writes the user's files and runs
-/// commands itself, as its own settings allow, and never through Lithium.
 #[tokio::test(flavor = "multi_thread")]
 async fn lithium_offers_antigravity_neither_the_users_files_nor_a_terminal() {
     let first = recorded("resume_after_restart.jsonl").remove(0);
@@ -264,9 +239,6 @@ async fn lithium_offers_antigravity_neither_the_users_files_nor_a_terminal() {
     assert_eq!(initialize["params"].get("clientInfo"), None);
 }
 
-/// A daemon that stops and comes back resumes the thread's session in a new `agy`, which answers knowing what was
-/// said before, and the conversation shows each reply once: resuming replays nothing. The thread says what the session
-/// runs on as Antigravity said it opening the session, after the restart too, and says Antigravity tells of no limits.
 #[test]
 fn a_session_resumes_in_a_new_agy_after_the_daemon_restarts_and_its_history_is_not_shown_again() {
     let [first, second]: [Vec<Step>; 2] = recorded("resume_after_restart.jsonl").try_into().unwrap();
@@ -313,8 +285,6 @@ fn a_session_resumes_in_a_new_agy_after_the_daemon_restarts_and_its_history_is_n
     assert_eq!((&thread.settings, &thread.limits), (&settings, &Limits::NoSource));
 }
 
-/// An interrupt reaches Antigravity as the protocol cancels a turn, and the turn ends once Antigravity says it has
-/// stopped, keeping what it showed; the session goes on in the same `agy`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_message_goes_to_the_same_agy() {
     let mut process = recorded("cancel_mid_reply.jsonl").remove(0);
@@ -359,8 +329,6 @@ async fn a_recorded_interrupt_cancels_the_turn_in_antigravity_and_the_next_messa
     assert_eq!(given.lock().unwrap().len(), 1, "another agy was started");
 }
 
-/// Replays the recording of two turns that each ask permission once, answering the first request with `answers[0]`
-/// and the second with `answers[1]`, and returns the thread, after checking the daemon wrote the recording's lines.
 async fn replay_answering(answers: [Answer; 2]) -> Thread {
     let process = recorded("permission_allowed_then_denied.jsonl").remove(0);
     let (prompts, expected) = (prompts(&process), expected(&process));
@@ -391,9 +359,6 @@ async fn replay_answering(answers: [Answer; 2]) -> Thread {
     thread
 }
 
-/// Each request shows the call it is about and the input it would run with, and holds the user's answer, which
-/// reaches Antigravity as the option that allows the call once or rejects it once. Allowed, the call runs; denied, it
-/// fails, and Antigravity ends the turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn recorded_requests_allowed_once_and_denied_once_reach_antigravity_as_its_options_for_them() {
     let thread = replay_answering([Answer::Allow, Answer::Deny]).await;
@@ -428,8 +393,6 @@ async fn recorded_requests_allowed_once_and_denied_once_reach_antigravity_as_its
     assert!(returned(5).contains("user denied permission"), "{}", returned(5));
 }
 
-/// Antigravity's `schedule` waits within the turn that asked for it, and what the schedule runs comes in that same
-/// turn, the reply going on beside the call: Antigravity starts no turn by itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_schedule_runs_within_the_turn_that_asked_for_it() {
     let process = recorded("scheduled_reply.jsonl").remove(0);
@@ -448,9 +411,6 @@ async fn a_recorded_schedule_runs_within_the_turn_that_asked_for_it() {
     assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
 }
 
-/// Antigravity's subagents are no calls in its conversation: each runs as a child of the thread holding what it was
-/// asked, and, since Antigravity tells nothing more of one, ends as the turn that started it ends, as T3 Code ends
-/// them, so that none still shows as running once that turn has ended well.
 #[tokio::test(flavor = "multi_thread")]
 async fn antigravitys_subagents_run_as_children_that_end_with_the_turn_that_started_them() {
     let process = recorded("subagents_in_parallel.jsonl").remove(0);
@@ -479,8 +439,6 @@ async fn antigravitys_subagents_run_as_children_that_end_with_the_turn_that_star
     assert_eq!(asked, [prompt("a.txt"), prompt("b.txt")]);
 }
 
-// Scripted processes, for what no recording shows. Their session is "s".
-
 const SESSION: &str = "s";
 
 fn answer(id: i64, result: Value) -> String {
@@ -504,7 +462,6 @@ fn ended(id: i64, reason: &str) -> String {
     answer(id, json!({"stopReason": reason}))
 }
 
-/// What `agy` answers to `initialize`: it speaks version `version`, and resumes sessions.
 fn initialized(version: u64) -> String {
     answer(
         0,
@@ -512,18 +469,15 @@ fn initialized(version: u64) -> String {
     )
 }
 
-/// A process that opens a new session, or resumes one if `resumes`.
 fn ready(resumes: bool) -> Vec<Step> {
     let opened = if resumes { answer(1, json!({})) } else { answer(1, json!({"sessionId": SESSION})) };
     vec![Step::Take, Step::Write(initialized(1)), Step::Take, Step::Write(opened)]
 }
 
-/// A turn that answers the prompt with the id `id` by replying `text`.
 fn turn(id: i64, text: &str) -> Vec<Step> {
     vec![Step::Take, Step::Write(chunk(SESSION, text)), Step::Write(ended(id, "end_turn"))]
 }
 
-/// The methods of the lines the daemon wrote to its `launch`th process, or what it answered.
 fn methods(given: &Given, launch: usize) -> Vec<String> {
     let lines = given.lock().unwrap()[launch].sent.clone();
     lines
@@ -532,15 +486,12 @@ fn methods(given: &Given, launch: usize) -> Vec<String> {
         .collect()
 }
 
-/// How a turn fails when Antigravity is not signed in.
 const SIGN_IN: &str = "Antigravity is not signed in, so it did not take this message. Run `agy` in a terminal and sign \
                        in there, then send the message again.";
 
-/// How a turn fails when Antigravity no longer has the thread's session.
 const LOST: &str = "Antigravity no longer has this thread's session, so it did not take this message. Send it again to \
                     carry on in a new session, which will not know what was said before.";
 
-/// How a turn fails when `agy` stops while answering.
 const STOPPED: &str = "Antigravity stopped before the turn finished.";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -586,8 +537,6 @@ async fn an_agy_that_exits_between_turns_is_started_again_and_resumes_the_sessio
     assert_eq!(methods(&given, 1), ["initialize", "session/resume", "session/prompt"]);
 }
 
-/// Lithium never sends a message twice. An `agy` that was written a message and stopped before anything came back
-/// for it fails the turn, and the message is not sent again, whether that `agy` was new or kept from the turn before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_agy_stopped_without_answering_fails_its_turn_as_unanswered_and_is_never_sent_again() {
     let new = [ready(false), vec![Step::Take, Step::Exit]].concat();
@@ -626,9 +575,6 @@ async fn an_agy_that_will_not_start_fails_the_turn_and_says_why() {
     assert_eq!(conversation(&thread)[1..], [(Failure, "Antigravity would not start: no such program", false)]);
 }
 
-/// Lithium can tell how `agy` speaks the protocol from its answer to the first call, before it has been sent a
-/// message: one that speaks another version, or answers in a way the protocol does not say, fails the turn at once,
-/// the message unsent, and the next message starts another.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_that_cannot_be_followed_fails_the_turn_at_once_without_being_sent_the_message() {
     let unfollowable = "Antigravity did not answer as the Agent Client Protocol says, so Lithium cannot follow it, \
@@ -660,8 +606,6 @@ async fn an_agy_that_cannot_be_followed_fails_the_turn_at_once_without_being_sen
     }
 }
 
-/// Signing in is the user's, in `agy` itself: Lithium starts none of Antigravity's ways of signing in, and the turn
-/// says what to do.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_that_is_not_signed_in_fails_the_turn_saying_how_to_sign_in_and_lithium_signs_in_to_nothing() {
     let refused = [
@@ -678,8 +622,6 @@ async fn an_agy_that_is_not_signed_in_fails_the_turn_saying_how_to_sign_in_and_l
     assert_eq!(methods(&given, 0), ["initialize", "session/new"]);
 }
 
-/// A session Antigravity no longer has is forgotten, and the next message opens a new one; one it fails to resume
-/// for any other reason is kept, and the next message tries it again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_antigravity_no_longer_has_is_replaced_and_one_it_failed_to_resume_is_tried_again() {
     let resumed = |code, message| {
@@ -714,7 +656,6 @@ async fn a_session_antigravity_no_longer_has_is_replaced_and_one_it_failed_to_re
     assert_eq!(opened, ["session/new", "session/resume", "session/resume", "session/new"]);
 }
 
-/// An `agy` that only loads sessions replays the session's history as it loads it, which the thread already shows.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_loaded_rather_than_resumed_replays_nothing_into_the_conversation() {
     let loads = answer(0, json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}));
@@ -748,11 +689,6 @@ async fn a_session_loaded_rather_than_resumed_replays_nothing_into_the_conversat
     assert_eq!(methods(&given, 1), ["initialize", "session/load", "session/prompt"]);
 }
 
-/// What `agy` writes that Lithium does not know is passed over by itself, and the rest of the turn still shows: a
-/// line that is not JSON-RPC, an update of an unknown kind, and a request for a method Lithium does not serve, which
-/// is answered as one, since `agy` waits for every answer. A reason for ending the turn that Lithium does not know
-/// fails the turn, saying so, rather than passing for success, and a request still open then is answered as
-/// cancelled. The session goes on in the same `agy`.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_agy_writes_that_lithium_does_not_know_is_passed_over_and_an_unknown_end_fails_the_turn() {
     let permission = json!({"jsonrpc": "2.0", "id": "p", "method": "session/request_permission", "params": {
@@ -800,8 +736,6 @@ async fn what_agy_writes_that_lithium_does_not_know_is_passed_over_and_an_unknow
     assert_eq!(given.lock().unwrap().len(), 1, "another agy was started");
 }
 
-/// A subagent still running when the user stops its turn ends stopped, as T3 Code settles it, whether Antigravity then
-/// ends the turn as if nothing happened or never answers the cancel, so that the daemon ends the turn without it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_running_as_the_user_stops_its_turn_ends_stopped() {
     let launch = update(
@@ -834,7 +768,6 @@ async fn a_subagent_running_as_the_user_stops_its_turn_ends_stopped() {
     }
 }
 
-/// A request open as the user interrupts is answered as cancelled, after the turn is cancelled, as the protocol says.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
     let call =
@@ -886,8 +819,6 @@ async fn a_request_open_as_the_user_interrupts_is_answered_as_cancelled() {
     assert_eq!(sent[4], json!({"jsonrpc": "2.0", "id": 4, "result": {"outcome": {"outcome": "cancelled"}}}));
 }
 
-/// The model, mode, and thinking level a message is sent on are set on the session before the prompt, by the
-/// session's own options for them, as T3 Code sets them.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_model_mode_and_thinking_a_message_is_sent_on_are_set_on_the_session_before_its_prompt() {
     let choices =
@@ -937,8 +868,6 @@ async fn the_model_mode_and_thinking_a_message_is_sent_on_are_set_on_the_session
     assert_eq!(sent[5]["method"], "session/prompt");
 }
 
-/// The thread runs on what Antigravity confirms the session was set to for a message, not on what the session opened
-/// on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_runs_on_what_antigravity_confirms_for_its_message() {
     let options = |model: &str, mode: &str| {
@@ -975,8 +904,6 @@ async fn a_thread_runs_on_what_antigravity_confirms_for_its_message() {
     );
 }
 
-/// In Full access, where a new thread starts, a call `agy` asks permission for is allowed once without asking the
-/// user, as T3 Code allows it.
 #[tokio::test(flavor = "multi_thread")]
 async fn in_full_access_a_call_is_allowed_once_without_asking() {
     let process = [
@@ -1000,8 +927,6 @@ async fn in_full_access_a_call_is_allowed_once_without_asking() {
     );
 }
 
-/// A request that offers no option for the user's answer, as one allowed once that offers no allowing once, is
-/// answered as cancelled, which allows nothing, rather than with an option that allows more than the user did.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled() {
     let permission = json!({"jsonrpc": "2.0", "id": 4, "method": "session/request_permission", "params": {
@@ -1036,8 +961,6 @@ async fn a_request_with_no_option_for_the_users_answer_is_answered_as_cancelled(
     assert_eq!(sent[3], json!({"jsonrpc": "2.0", "id": 4, "result": {"outcome": {"outcome": "cancelled"}}}));
 }
 
-/// A permission request of `agy`'s, with the id `id`, about the call `call`, offering to allow it once and to reject
-/// it once.
 fn permission(id: Value, call: Value) -> String {
     json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
         "sessionId": SESSION, "toolCall": call,
@@ -1045,12 +968,10 @@ fn permission(id: Value, call: Value) -> String {
     .to_string()
 }
 
-/// The answer that allows nothing, to the request whose id is `id`.
 fn cancelled(id: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}})
 }
 
-/// The lines the daemon wrote to its `launch`th process, once there are `count` of them, or after five seconds.
 async fn received(given: &Given, launch: usize, count: usize) -> Vec<Value> {
     for _ in 0..50 {
         if given.lock().unwrap()[launch].sent.len() >= count {
@@ -1061,9 +982,6 @@ async fn received(given: &Given, launch: usize, count: usize) -> Vec<Value> {
     given.lock().unwrap()[launch].sent.clone()
 }
 
-/// A message sent into the running turn reaches an `agy` that steers as a prompt of its own, whose answer, and not
-/// the first prompt's, ends the turn, and what Antigravity streams next answers it, after it in the conversation. An
-/// `agy` older than 1.5.0, which refuses a prompt while one runs, is sent none, and the message waits for its turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_sent_into_the_turn_goes_to_an_agy_that_steers_as_the_prompt_that_ends_it() {
     for version in ["1.5.19", "1.4.2"] {
@@ -1134,8 +1052,6 @@ async fn a_message_sent_into_the_turn_goes_to_an_agy_that_steers_as_the_prompt_t
     }
 }
 
-/// A command reaches Antigravity as the user wrote it, though the session has been told nothing of Lithium yet and has
-/// the daemon's tools, since `agy` runs a command only where the prompt starts with it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_is_sent_to_antigravity_as_the_user_wrote_it() {
     let path = SocketPath::new();
@@ -1151,8 +1067,6 @@ async fn a_command_is_sent_to_antigravity_as_the_user_wrote_it() {
     assert_eq!(blocks, [&json!([{"type": "text", "text": "/compact"}])], "{prompts:?}");
 }
 
-/// An `agy` that adds to a session's own prompt is handed Lithium's guidance as it opens the session, new and resumed,
-/// since nothing else tells the agent of Lithium.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_that_adds_to_a_sessions_prompt_is_opened_with_lithiums_guidance() {
     let adds = json!({"antigravity": {"systemPrompt": {"append": true}}});
@@ -1178,7 +1092,6 @@ async fn an_agy_that_adds_to_a_sessions_prompt_is_opened_with_lithiums_guidance(
     }
 }
 
-/// A request still open as Antigravity ends its turn is answered as cancelled then, with no further message sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_open_as_the_turn_ends_is_answered_as_cancelled_without_waiting_for_the_next_message() {
     let process = [
@@ -1201,8 +1114,6 @@ async fn a_request_open_as_the_turn_ends_is_answered_as_cancelled_without_waitin
     assert_eq!(received(&given, 0, 4).await[3..], [cancelled(json!("p"))]);
 }
 
-/// Between turns, a permission request `agy` makes is answered as cancelled at once, since no turn can put it to the
-/// user, and a request for a method Lithium does not serve is refused, as during a turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_agy_makes_between_turns_is_answered_at_once() {
     let between = Arc::new(Notify::new());
@@ -1234,8 +1145,6 @@ async fn a_request_agy_makes_between_turns_is_answered_at_once() {
     );
 }
 
-/// The protocol lets `agy` answer a call with a result of `null`, as it may answer `session/resume`, which is an
-/// answer like any other.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_resumed_with_a_null_result_is_resumed() {
     let first = [ready(false), turn(2, "One"), vec![Step::Exit]].concat();
@@ -1252,8 +1161,6 @@ async fn a_session_resumed_with_a_null_result_is_resumed() {
     assert_eq!(methods(&given, 1), ["initialize", "session/resume", "session/prompt"]);
 }
 
-/// A permission prompt shows what it would allow: what the call's updates said of its input when the request itself
-/// names only the call, or else that Antigravity has not said.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_given() {
     let call = update(
@@ -1310,8 +1217,6 @@ async fn a_request_shows_the_input_its_calls_updates_gave_or_else_says_none_was_
     assert_eq!(sent[3]["result"]["outcome"], json!({"outcome": "selected", "optionId": "allow"}));
 }
 
-/// A session Antigravity says at the prompt it no longer has is forgotten, as when it says so at resuming, and the
-/// next message opens a new one in a new `agy`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_lost_at_the_prompt_is_replaced_by_the_next_message() {
     let first = [ready(false), vec![Step::Take, Step::Write(refusal(2, -32002, "Session not found: s"))]].concat();
@@ -1332,8 +1237,6 @@ async fn a_session_lost_at_the_prompt_is_replaced_by_the_next_message() {
     assert_eq!(methods(&given, 1), ["initialize", "session/new", "session/prompt"]);
 }
 
-/// Whether an `agy` that said at the prompt it is not signed in would see a sign-in made since in another, the
-/// protocol does not say, so the next message goes to a new one, which resumes the session.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_not_signed_in_at_the_prompt_is_let_go_and_the_next_message_starts_another() {
     let first = [ready(false), vec![Step::Take, Step::Write(refusal(2, -32000, "Authentication required"))]].concat();
@@ -1354,9 +1257,6 @@ async fn an_agy_not_signed_in_at_the_prompt_is_let_go_and_the_next_message_start
     assert_eq!(methods(&given, 1), ["initialize", "session/resume", "session/prompt"]);
 }
 
-/// Once anything of a turn has arrived, Antigravity took the message, so a refusal of the prompt then says it stopped
-/// partway, and never that the message was not taken. A resource not found then is an ordinary failure, since the
-/// protocol uses it for more than sessions: the session is kept, and the next message goes to the same `agy`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resource_not_found_after_the_turn_began_fails_it_partway_and_keeps_the_session() {
     let missing = json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32002, "message": "Resource not found",
@@ -1384,7 +1284,6 @@ async fn a_resource_not_found_after_the_turn_began_fails_it_partway_and_keeps_th
     assert_eq!(given.lock().unwrap().len(), 1, "another agy was started");
 }
 
-/// With no `agy` on the daemon's `PATH`, the turn says so, in the user's words.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_missing_from_the_path_fails_the_turn_saying_so() {
     let antigravity = Antigravity::spawning(|| Command::new("lithium-no-such-program"));
@@ -1401,11 +1300,8 @@ async fn an_agy_missing_from_the_path_fails_the_turn_saying_so() {
     );
 }
 
-/// A stand-in for `agy acp`, in POSIX sh, whose way of behaving is its first argument: it opens session "s", and
-/// answers the first prompt by starting a process that would outlive it, writing its own id, that process's, and its
-/// folder to the file named by its second argument, and replying in part; then `hangs` waits for ever, noting in
-/// the file named with `.asked` that it was asked to end, if it is, and `floods` ends the turn well and then writes updates of another session without pause until it has
-/// read the next prompt, which it answers with "Two"; a line the flood was cut off in ends there, and is not JSON.
+/// The first argument is the mode, `hangs` or `floods`; the second names the file it notes its id, its child's, and its
+/// folder in. A line the flood was cut off in ends at the next newline and is not JSON.
 const STAND_IN: &str = r#"
 MODE=$1 OUT=$2
 exec 2> /dev/null
@@ -1429,7 +1325,6 @@ fi
 while :; do sleep 1; done
 "#;
 
-/// An Antigravity whose processes are [`STAND_IN`]s behaving as `mode`, noting what they start in `out`.
 fn stand_in(mode: &str, out: &Path) -> Antigravity {
     let (mode, out) = (mode.to_owned(), out.to_owned());
     Antigravity::spawning(move || {
@@ -1439,8 +1334,7 @@ fn stand_in(mode: &str, out: &Path) -> Antigravity {
     })
 }
 
-/// The stand-in's own id and the id of the process it started, which are killed once the test is over, so that a
-/// test that fails leaves nothing behind, and the folder it was started in.
+/// Killed once the test is over, so that a test that fails leaves nothing behind.
 struct Started {
     group: libc::pid_t,
     child: libc::pid_t,
@@ -1464,7 +1358,6 @@ impl Drop for Started {
     }
 }
 
-/// Whether the process `pid` has gone within five seconds.
 async fn gone(pid: libc::pid_t) -> bool {
     for _ in 0..50 {
         // SAFETY: a signal of 0 is never sent; kill only checks that the process exists.
@@ -1476,8 +1369,6 @@ async fn gone(pid: libc::pid_t) -> bool {
     false
 }
 
-/// `agy` runs in the thread's folder, in a process group of its own, so a daemon that stops ends it and whatever it
-/// started, such as a command it runs, asking first, and nothing outlives the daemon.
 #[test]
 fn agy_runs_in_the_threads_folder_and_a_daemon_that_stops_ends_it_and_what_it_started() {
     let path = SocketPath::new();
@@ -1509,9 +1400,6 @@ fn agy_runs_in_the_threads_folder_and_a_daemon_that_stops_ends_it_and_what_it_st
     assert!(out.with_extension("asked").exists(), "agy was not asked to end");
 }
 
-/// An `agy` that takes the user's interrupt and says nothing more is ended, with what it started, once Antigravity
-/// has had its time to stop, and the next message goes to a new `agy`, which this stand-in cannot resume the session
-/// in.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_started_and_the_next_goes_to_a_new_one() {
     let path = SocketPath::new();
@@ -1546,7 +1434,6 @@ async fn an_agy_that_does_not_stop_when_interrupted_is_ended_with_what_it_starte
     assert!(out.with_extension("asked").exists(), "agy was not asked to end");
 }
 
-/// However fast `agy` writes between turns, through a real pipe, the next message is answered by its own turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_is_answered_while_agy_writes_without_pause_between_turns() {
     let path = SocketPath::new();

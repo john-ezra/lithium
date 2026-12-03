@@ -1,6 +1,4 @@
-//! `watch_pull_request` and `unwatch_pull_request`: an agent has the daemon watch a pull request for its thread, and
-//! stops it, as T3 Code's agents do; [`crate::watch`] says what a watch does. A child thread is told of neither, as
-//! its parent owns the pull request.
+//! A child thread is offered neither tool: its parent owns the pull request.
 
 use super::Caller;
 use super::links::{Named, agent_link, kept_not, target, target_input};
@@ -50,11 +48,9 @@ pub(super) const UNWATCH: Tool = Tool {
     call: unwatch,
 };
 
-/// Why a child thread cannot watch, in T3 Code's words.
 const FROM_CHILD: &str = "This thread is a subagent, so it cannot watch pull requests. Its parent thread owns the pull \
                           request: finish your task and report back instead.";
 
-/// What an agent is to do once checks already pass as the watch begins.
 const CHECKS_ALREADY_PASSED: &str = "Checks already pass on this head, so no wake will come for them. Act on that \
                                      now; the watch still wakes you on later changes.";
 
@@ -90,7 +86,7 @@ fn watch(caller: Caller, mut arguments_given: Map<String, Value>) -> Calling {
                 "This PR is already {state}, so there is nothing to watch. Report that and end your turn."
             ));
         };
-        // One read closed is read again, as it may have been reopened.
+        // Only a merged one ends here: one read closed may have been reopened.
         if before
             .as_ref()
             .and_then(|link| link.snapshot.as_ref())
@@ -109,7 +105,7 @@ fn watch(caller: Caller, mut arguments_given: Map<String, Value>) -> Calling {
             said["watching"] = json!(true);
             return Ok(said);
         }
-        // A read that fails leaves the watch to read the pull request at the next look.
+        // A failed read is left to the watch's next look.
         let folder = PathBuf::from(thread.folder());
         let read = read(caller.daemon.git(), &folder, &target).await.ok();
         if let Some(read) = read.as_ref().filter(|read| read.state != PullRequestState::Open) {
@@ -127,8 +123,7 @@ fn watch(caller: Caller, mut arguments_given: Map<String, Value>) -> Calling {
         );
         let snapshot = read.as_ref().map(Read::snapshot);
         thread.begin_watch(agent_link(&target), begun.clone(), snapshot).map_err(kept_not)?;
-        // The read is the watch's first, which T3 Code makes as the watch begins, so that checks finishing before
-        // the next look are news.
+        // The watch's first read, so that checks finishing before the next look are news.
         if let Some(read) = &read {
             let (watch, news) = watch::weigh(&begun, read, number, &target.url, now);
             thread.read_watches(vec![WatchRead {
@@ -183,8 +178,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
-    /// Stands in for `gh`, logging each call's arguments: GraphQL is answered with `pull.json` beside it, and a REST
-    /// read with GitHub's head and the validator `"v1"`, or with GitHub's 304 where that validator is sent.
     const GH: &str = r#"#!/bin/sh
 echo "$*" >> "$0.log"
 case "$1 $2" in
@@ -199,8 +192,6 @@ esac
 
     const URL: &str = "https://github.com/owner/repo/pull/7";
 
-    /// The pull request as GitHub's GraphQL tells of it, in the state `state`, its one check `build` as `check`, and
-    /// its reviews `reviews`.
     fn pull(state: &str, check: Value, reviews: Value) -> String {
         let pull = json!({
             "state": state, "title": "Add the greeting", "isDraft": false, "headRefName": "work",
@@ -215,8 +206,6 @@ esac
         json!({"__typename": "CheckRun", "name": "build", "status": "IN_PROGRESS"})
     }
 
-    /// A daemon of `agents` whose `gh` is [`GH`], in a folder of `directory`, with a thread whose agent has called
-    /// [`WATCH`] on the pull request at [`URL`], open with its check running; and the folder of the stand-in.
     async fn watching(directory: &TestDirectory, agents: Agents) -> (Arc<Daemon>, Arc<Thread>, Value, PathBuf) {
         let root = directory.beside("watch");
         let (folder, bin) = (root.join("folder"), root.join("bin"));
@@ -242,9 +231,6 @@ esac
         snapshot.watch_wakes.iter().map(|wake| wake.summary.clone()).collect()
     }
 
-    /// A watched pull request wakes its thread's agent once with what changed since the watch began, the failure of a
-    /// check that was running then and a review by someone else, and an unchanged one, which GitHub answers with 304
-    /// alone, is not read again and wakes nothing more.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_watched_pull_request_wakes_its_thread_once_for_each_change() {
         let directory = TestDirectory::new();
@@ -273,8 +259,7 @@ esac
         assert_eq!(reads(), 2, "the start read and the first look's alone");
     }
 
-    /// An agent that runs `gh pr merge` on the pull request watched, which leaves it open, as on a base with a merge
-    /// queue.
+    /// Leaves the pull request open, as a base with a merge queue would.
     struct Merging;
 
     impl Agent for Merging {
@@ -289,8 +274,6 @@ esac
         }
     }
 
-    /// The agent's `gh pr merge` that a read after it finds left the pull request open, as one queued or left to merge
-    /// later, did not merge it: the merge that comes later wakes the thread.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_merge_the_agent_only_queued_wakes_its_thread_when_it_merges() {
         let directory = TestDirectory::new();

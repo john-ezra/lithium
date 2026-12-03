@@ -1,15 +1,10 @@
-//! What a client asks of the daemon's connection to Linear, as T3 Code's settings ask of its server's tracker and its
-//! issues page lists the issues of every project bound to a team.
-
 use super::issues;
 use crate::daemon::{Daemon, no_such_thread};
 use lithium_protocol::{IssueLink, IssueLinkSource, IssueListState, LinearAnswer, LinearAsk, TeamIssues};
 use std::sync::Arc;
 
-/// How many issues of each team a listing holds, as T3 Code's issues page reads them.
 const PAGE: u32 = 50;
 
-/// What comes of `ask`.
 pub(crate) async fn answer(daemon: Arc<Daemon>, ask: LinearAsk) -> LinearAnswer {
     let linear = daemon.linear().clone();
     let status = |done: Result<lithium_protocol::LinearStatus, String>| match done {

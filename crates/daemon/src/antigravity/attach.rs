@@ -1,7 +1,3 @@
-//! What Antigravity is handed of the files the user attaches to a message, as T3 Code hands them: the message's text
-//! points to every file, and each file Antigravity says it takes in a prompt, within the sizes T3 Code allows, follows
-//! as a block of its own. The rest Antigravity reads by its path with its own tools.
-
 use crate::agent::TurnFailed;
 use crate::attachments::{Attached, with_paths};
 use agent_client_protocol_schema::v1::{
@@ -11,7 +7,7 @@ use agent_client_protocol_schema::v1::{
 use lithium_protocol::Bytes;
 use std::path::Path;
 
-/// What Antigravity says, in answer to `initialize`, it takes in a prompt besides text.
+/// As Antigravity says in answer to `initialize`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Prompts {
     pub image: bool,
@@ -20,7 +16,6 @@ pub(crate) struct Prompts {
     pub embedded: bool,
 }
 
-/// The image types Antigravity takes inline, as T3 Code lists them.
 const IMAGES: &[&str] = &["image/bmp", "image/jpeg", "image/png", "image/webp"];
 
 const AUDIO: &[&str] = &[
@@ -37,7 +32,6 @@ const AUDIO: &[&str] = &[
     "audio/webm",
 ];
 
-/// The types besides `text/` that are text, as T3 Code lists them.
 const TEXT_TYPES: &[&str] = &[
     "application/json",
     "application/ld+json",
@@ -49,7 +43,6 @@ const TEXT_TYPES: &[&str] = &[
     "application/x-sh",
 ];
 
-/// The extensions of files that are text, as T3 Code lists them.
 const TEXT_EXTENSIONS: &[&str] = &[
     "txt", "md", "mdx", "json", "jsonl", "yaml", "yml", "toml", "xml", "csv", "tsv", "js", "jsx", "mjs", "cjs", "ts",
     "tsx", "html", "css", "scss", "less", "py", "rs", "go", "java", "kt", "swift", "c", "h", "cc", "cpp", "hpp", "cs",
@@ -60,11 +53,10 @@ const MIB: u64 = 1024 * 1024;
 const IMAGE_MOST: u64 = 10 * MIB;
 const AUDIO_MOST: u64 = 20 * MIB;
 const TEXT_MOST: u64 = MIB;
-/// The most a message's blocks of files may hold in all, which a PDF may take alone.
+/// In all, for a message's blocks of files; a PDF may take it alone.
 const ALL_MOST: u64 = 50 * MIB;
 
-/// The prompt for the message `text` and the files `attached` to it, for an Antigravity that takes what `prompts`
-/// says. An image larger than Antigravity takes fails the message, as in T3 Code.
+/// An image larger than Antigravity takes fails the message.
 pub(crate) async fn prompt(
     text: &str,
     attached: &[Attached],
@@ -136,7 +128,7 @@ pub(crate) async fn prompt(
     Ok(blocks)
 }
 
-/// `bytes` as text: UTF-16 where a byte order mark says so, and else UTF-8, holding no NUL; or `None` if it is not.
+/// UTF-16 where a byte order mark says so, and else UTF-8 holding no NUL.
 fn decoded(bytes: &[u8]) -> Option<String> {
     let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|pair| unit(*pair)).collect();
@@ -150,8 +142,6 @@ fn decoded(bytes: &[u8]) -> Option<String> {
     (!text.contains('\0')).then_some(text)
 }
 
-/// The `file:` URL of `path`, an absolute path, each byte outside the characters a path may hold as they are written
-/// as `%` and its two hexadecimal digits.
 fn file_url(path: &Path) -> String {
     let mut url = String::from("file://");
     for &byte in path.as_os_str().as_encoded_bytes() {
@@ -170,7 +160,6 @@ mod tests {
     use crate::attachments::tests::{PIXELS, image, pointed};
     use crate::store::tests::TestDirectory;
 
-    /// An image goes inline to an Antigravity that says it takes images, and to one that does not only by its path.
     #[tokio::test]
     async fn an_image_attached_goes_to_antigravity_as_it_says_it_takes_them() {
         let directory = TestDirectory::new();

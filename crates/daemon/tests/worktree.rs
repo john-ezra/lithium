@@ -1,9 +1,5 @@
-//! Threads in Git repositories, served over a real Unix socket: started in a new worktree the daemon makes with the
-//! user's own `git`, from the branch the user chose, and showing the branch their folder is on; and the folder of a
-//! thread yet to start moved to another branch. Each repository is made for its test, with settings of
-//! its own, and the daemon's `git` reads no one's; and every program a test starts, the daemon and its `git` among
-//! them, starts from an environment of the test's own, so no test reads or depends on the user's Git settings, nor on
-//! what the shell that runs it sets.
+//! Every program a test starts, the daemon and its `git` among them, starts from an environment of the test's own, so
+//! no test depends on the user's Git settings or on what the shell that runs it sets.
 
 mod client;
 mod repository;
@@ -19,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// An agent that answers every message with the folder it was made for.
 struct Where(PathBuf);
 
 impl Agent for Where {
@@ -36,13 +31,10 @@ fn agents() -> Agents {
     Agents::new().register("where", |folder, _| Box::new(Where(folder.to_owned())))
 }
 
-/// Where the daemon serving at `path` makes worktrees of the repository named `name`, its links resolved.
 fn worktrees(path: &SocketPath, name: &str) -> PathBuf {
     std::fs::canonicalize(path.home()).unwrap().join("worktrees").join(name)
 }
 
-/// Starts a thread on `where` in `folder` with `worktree`, and returns what the daemon answers, passing over the events
-/// of the threads the client follows, which may come first.
 async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>) -> DaemonMessage {
     let folder = text(folder).to_owned();
     client
@@ -62,8 +54,6 @@ async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>
     }
 }
 
-/// Starts a thread on `where` in a new worktree of `folder`'s repository, on `branch` if it names one, and returns
-/// it as the daemon started it.
 async fn start_in_worktree(client: &mut Client, folder: &Path, branch: Option<&str>) -> Thread {
     let worktree = NewWorktree { branch: branch.map(str::to_owned), base: None };
     match start(client, folder, Some(worktree)).await {
@@ -72,7 +62,6 @@ async fn start_in_worktree(client: &mut Client, folder: &Path, branch: Option<&s
     }
 }
 
-/// Why the daemon would not start a thread on `where` in a new worktree of `folder`'s repository, on `branch`.
 async fn refused(client: &mut Client, folder: &Path, branch: Option<&str>) -> String {
     let worktree = NewWorktree { branch: branch.map(str::to_owned), base: None };
     match start(client, folder, Some(worktree)).await {
@@ -85,14 +74,12 @@ fn branch(name: &str) -> Option<Head> {
     Some(Head::Branch(name.to_owned()))
 }
 
-/// Reads `thread`'s events, applying each, until Git's word on its folder is `head`.
 async fn until_on(client: &mut Client, thread: &mut Thread, head: Option<Head>) {
     client.follow_until(thread, |thread| thread.head == head).await;
 }
 
-/// Reads `thread`'s events as [`until_on`] does, for a daemon that holds a read of where a folder stands to its own
-/// limit, which a slow machine can pass: the read is then given up on, the folder stands nowhere, and there is
-/// nothing more to tell, so the client looks at the thread again whenever a second passes with no event.
+/// A slow machine can pass the daemon's limit on a read of where a folder stands, after which there is nothing more to
+/// tell, so the client looks again whenever a second passes with no event.
 async fn until_on_asking(client: &mut Client, thread: &mut Thread, head: Option<Head>) {
     let hung = std::time::Instant::now() + HUNG;
     while thread.head != head {
@@ -105,8 +92,6 @@ async fn until_on_asking(client: &mut Client, thread: &mut Thread, head: Option<
     }
 }
 
-/// What each part of the daemon's state holds: its threads' files, and the folders made for worktrees, each named by
-/// its repository's folder and its own.
 fn kept(path: &SocketPath) -> (Vec<String>, Vec<String>) {
     let names = |folder: PathBuf| -> Vec<String> {
         let mut names: Vec<String> = match std::fs::read_dir(folder) {
@@ -148,10 +133,6 @@ async fn a_thread_started_in_a_worktree_works_there_on_a_new_branch_from_the_rep
     assert!(listed.contains(&format!("worktree {}\n", first.folder)), "Git does not know the worktree:\n{listed}");
 }
 
-/// The branch the daemon names for a new worktree is named again by the user's provider from the thread's first
-/// message before the agent is given it, under `lithium/`, as T3 Code names it under `t3/`; where the provider names
-/// none, the branch keeps the daemon's name, which the turn says first, and the agent is given the message all the
-/// same.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_worktrees_branch_is_named_from_the_first_message_and_keeps_its_name_where_none_is_written() {
     let path = SocketPath::new();
@@ -193,8 +174,6 @@ async fn a_new_worktrees_branch_is_named_from_the_first_message_and_keeps_its_na
     assert_eq!(branches, "lithium-1\nlithium/fix-the-flaky-test\nmain");
 }
 
-/// A worktree is the user's work, not the thread's record, so deleting the thread leaves it exactly as it was: its
-/// folder and all in it, its branch, and Git's record of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_thread_started_in_a_worktree_leaves_the_worktree_its_branch_and_gits_record_of_it() {
     let path = SocketPath::new();
@@ -233,8 +212,6 @@ async fn deleting_a_thread_started_in_a_worktree_leaves_the_worktree_its_branch_
     assert_eq!(std::fs::read_to_string(worktree.join("notes.md")).unwrap(), "Work in progress\n");
 }
 
-/// What the daemon answers when asked whether deleting `thread` could remove its worktree, passing over the events of
-/// the threads the client follows, which may come first.
 async fn removable(client: &mut Client, thread: ThreadId) -> Option<Removable> {
     client.send(ClientMessage::Worktree { thread }).await;
     loop {
@@ -246,8 +223,6 @@ async fn removable(client: &mut Client, thread: ThreadId) -> Option<Removable> {
     }
 }
 
-/// Deletes `thread`, removing its worktree if `remove_worktree`, and returns why the worktree was not removed, if it
-/// was not, once the daemon has answered that the thread is deleted.
 async fn delete(client: &mut Client, thread: ThreadId, remove_worktree: bool) -> Option<String> {
     client.send(ClientMessage::Delete { thread, remove_worktree }).await;
     loop {
@@ -259,10 +234,6 @@ async fn delete(client: &mut Client, thread: ThreadId, remove_worktree: bool) ->
     }
 }
 
-/// Deleting a thread could remove only a worktree the daemon made for it that no other thread works in, and the
-/// daemon says what removing it would lose, as `git status` counts it: changed paths, and paths Git does not track,
-/// a folder of them as one. A thread in a plain folder, one in a worktree another thread works in, and one the
-/// daemon does not have, have none.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_could_remove_only_a_worktree_no_other_thread_works_in_and_says_what_it_would_lose() {
     let path = SocketPath::new();
@@ -302,8 +273,6 @@ async fn a_delete_could_remove_only_a_worktree_no_other_thread_works_in_and_says
     assert_eq!(unknown, None);
 }
 
-/// Deleting a thread with its worktree removes the worktree's folder, whatever it holds, and Git's record of it, and
-/// keeps its branch.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_thread_with_its_worktree_removes_the_folder_and_gits_record_and_keeps_the_branch() {
     let path = SocketPath::new();
@@ -327,8 +296,6 @@ async fn deleting_a_thread_with_its_worktree_removes_the_folder_and_gits_record_
     assert_eq!(git(&project, &["rev-parse", "refs/heads/lithium-1"]), commit, "the branch went");
 }
 
-/// A worktree already gone, its folder removed by hand, is removed all the same: Git forgets it, and the deletion
-/// says nothing of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worktree_already_gone_counts_as_removed_and_git_forgets_it() {
     let path = SocketPath::new();
@@ -347,8 +314,6 @@ async fn a_worktree_already_gone_counts_as_removed_and_git_forgets_it() {
     assert!(git(&project, &["branch", "--list", "lithium-1"]).contains("lithium-1"), "the branch went");
 }
 
-/// A worktree Git will not remove, as one locked, is left as it was, the thread deleted all the same, and the answer
-/// says it was not removed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worktree_git_will_not_remove_is_left_and_the_thread_is_deleted_all_the_same() {
     let path = SocketPath::new();
@@ -367,8 +332,6 @@ async fn a_worktree_git_will_not_remove_is_left_and_the_thread_is_deleted_all_th
     assert!(client.list().await.is_empty(), "the thread is still listed");
 }
 
-/// A worktree starts from the branch the user chose for it, not from the commit the repository's own folder is at,
-/// which stays where it was.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worktree_starts_from_the_branch_chosen_for_it() {
     let path = SocketPath::new();
@@ -392,8 +355,6 @@ async fn a_worktree_starts_from_the_branch_chosen_for_it() {
     assert_eq!(git(&project, &["symbolic-ref", "--short", "HEAD"]), "main", "the repository's own folder moved");
 }
 
-/// A move of a folder to another branch that would overwrite what the user has not committed is refused in Git's
-/// words, and the folder keeps its changes and its branch.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_switch_git_refuses_keeps_the_folders_changes_and_says_why() {
     let path = SocketPath::new();
@@ -420,8 +381,6 @@ async fn a_switch_git_refuses_keeps_the_folders_changes_and_says_why() {
     assert_eq!(git(&project, &["symbolic-ref", "--short", "HEAD"]), "main");
 }
 
-/// A branch the user names is made as named, and its folder takes the name with each slash a hyphen, or that and a
-/// number where a folder of that name is there already.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worktree_takes_the_branch_the_user_names_and_a_folder_named_for_it_that_no_folder_has() {
     let path = SocketPath::new();
@@ -439,8 +398,6 @@ async fn a_worktree_takes_the_branch_the_user_names_and_a_folder_named_for_it_th
     assert_eq!(flat.folder, text(&made.join("feat-login-2")));
 }
 
-/// A start Git refuses, or that has nothing to start from, says why, and leaves nothing it made: no thread, no
-/// folder for the worktree, no worktree, and no branch.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_that_cannot_make_its_worktree_says_why_and_leaves_nothing_behind() {
     let path = SocketPath::new();
@@ -495,7 +452,6 @@ async fn a_start_that_cannot_make_its_worktree_says_why_and_leaves_nothing_behin
     assert_eq!(git(&project, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
 }
 
-/// A thread the daemon cannot keep, once it has made the worktree, takes the worktree and its branch away again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_whose_thread_cannot_be_kept_takes_away_the_worktree_it_made() {
     use std::os::unix::fs::PermissionsExt;
@@ -517,8 +473,6 @@ async fn a_start_whose_thread_cannot_be_kept_takes_away_the_worktree_it_made() {
     assert_eq!(git(&project, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
 }
 
-/// A folder below the repository's top is where the user means to work, so the agent works in the same folder of the
-/// new worktree.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_started_from_a_folder_below_the_top_works_in_the_same_folder_of_its_worktree() {
     let path = SocketPath::new();
@@ -535,8 +489,6 @@ async fn a_thread_started_from_a_folder_below_the_top_works_in_the_same_folder_o
     assert!(folder.join("lib.rs").is_file(), "the worktree does not hold the folder's files");
 }
 
-/// A worktree is one of its repository's, so a worktree started from another is another of the same repository, from
-/// the commit the folder it was started from is at.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worktree_started_from_a_worktree_is_another_of_the_same_repository() {
     let path = SocketPath::new();
@@ -558,7 +510,6 @@ async fn a_worktree_started_from_a_worktree_is_another_of_the_same_repository() 
     assert!(listed.contains(&format!("worktree {}\n", second.folder)), "{listed}");
 }
 
-/// Two starts that each leave the branch to the daemon at once get a branch each.
 #[tokio::test(flavor = "multi_thread")]
 async fn starts_at_once_that_leave_the_branch_to_the_daemon_each_get_one_of_their_own() {
     let path = SocketPath::new();
@@ -575,9 +526,6 @@ async fn starts_at_once_that_leave_the_branch_to_the_daemon_each_get_one_of_thei
     assert_eq!(folders, [made.join("lithium-1"), made.join("lithium-2")].map(|folder| text(&folder).to_owned()));
 }
 
-/// The branch a thread shows is what Git says now, not what it said when the thread started: the agent, or the user,
-/// may switch it. It is read again when a turn ends, and shows in the thread and in the list; a folder on no branch
-/// shows the commit it is at, and a folder in no repository shows nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_shows_the_branch_git_says_its_folder_is_on_as_each_turn_ends() {
     let path = SocketPath::new();
@@ -606,9 +554,6 @@ async fn a_thread_shows_the_branch_git_says_its_folder_is_on_as_each_turn_ends()
     assert!(!thread.worktree, "a thread in the repository's own folder is in no worktree the daemon made");
 }
 
-/// A thread started in a worktree reopens there after the daemon restarts, still marked as in a worktree the daemon
-/// made, from the record its file keeps of what was made: the worktree, its branch, and its repository, which
-/// reopening leaves as it was.
 #[test]
 fn a_thread_in_a_worktree_reopens_there_after_a_restart_marked_by_the_record_its_file_keeps() {
     let path = SocketPath::new();
@@ -646,8 +591,6 @@ fn a_thread_in_a_worktree_reopens_there_after_a_restart_marked_by_the_record_its
     assert!(!contents.contains("head_changed"), "where the folder stood in Git was kept in the thread's file");
 }
 
-/// A worktree deleted by hand leaves its thread, which shows no branch once Git can say none, and answers a message by
-/// saying its folder is not there, without sending it to the agent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_whose_worktree_was_deleted_by_hand_says_so_and_sends_the_agent_nothing() {
     let path = SocketPath::new();
@@ -671,15 +614,12 @@ async fn a_thread_whose_worktree_was_deleted_by_hand_says_so_and_sends_the_agent
     assert!(thread.worktree, "the thread forgot the daemon made its worktree");
 }
 
-/// The daemon itself, `lithiumd`, to serve at `path` with its home beside the socket, as [`known`] runs it, but with
-/// no provider's program on its `PATH`.
 fn lithiumd(path: &SocketPath) -> Command {
     let mut command = known(env!("CARGO_BIN_EXE_lithiumd"));
     command.env("LITHIUM_HOME", path.home()).env("LITHIUM_SOCKET", &path.0).env("PATH", path.without_providers());
     command
 }
 
-/// The daemon itself, serving at `path`, as [`lithiumd`] runs it with `environment` besides; ended when dropped.
 struct Daemon(std::process::Child);
 
 impl Daemon {
@@ -703,9 +643,6 @@ impl Drop for Daemon {
     }
 }
 
-/// The repository `git` acts on is the one the thread's folder is in, whatever the daemon's environment says: a
-/// daemon started where `GIT_DIR` names another, as from inside a Git hook, still makes the worktree, and reads the
-/// branch, of the folder's own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_daemon_whose_environment_names_another_repository_still_makes_the_worktree_in_the_folders_own() {
     let path = SocketPath::new();
@@ -738,18 +675,14 @@ async fn a_daemon_whose_environment_names_another_repository_still_makes_the_wor
     until_on_asking(&mut client, &mut thread, branch("feat/here")).await;
 }
 
-/// The file the scripts of a test write a line to each time one runs, beside the daemon's socket.
 fn marks(path: &SocketPath) -> PathBuf {
     path.0.parent().unwrap().join("ran")
 }
 
-/// What ran of the scripts [`script`] wrote for the daemon at `path`, a line each time one ran, in order.
 fn ran(path: &SocketPath) -> Vec<String> {
     std::fs::read_to_string(marks(path)).unwrap_or_default().lines().map(str::to_owned).collect()
 }
 
-/// An executable script beside the daemon's socket named `name`, which writes `name` to [`marks`] when it runs, and
-/// then runs `then`.
 fn script(path: &SocketPath, name: &str, then: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let file = path.0.parent().unwrap().join(format!("{name}.sh"));
@@ -759,7 +692,6 @@ fn script(path: &SocketPath, name: &str, then: &str) -> PathBuf {
     file
 }
 
-/// Gives `repository` the hook `name`, which marks that it ran, and then runs `then`.
 fn hook(path: &SocketPath, repository: &Path, name: &str, then: &str) {
     let script = script(path, name, then);
     let hooks = PathBuf::from(git(repository, &["rev-parse", "--path-format=absolute", "--git-common-dir"]));
@@ -767,16 +699,14 @@ fn hook(path: &SocketPath, repository: &Path, name: &str, then: &str) {
     std::fs::copy(script, hooks.join("hooks").join(name)).unwrap();
 }
 
-/// A repository beside the daemon's socket named `name`, as [`repository`] makes one, that serves partial clones.
 fn origin(path: &SocketPath, name: &str) -> PathBuf {
     let origin = repository(path, name);
     git(&origin, &["config", "uploadpack.allowFilter", "true"]);
     origin
 }
 
-/// A clone named `name`, beside the daemon's socket, of `origin`, made with `filter`, as a partial clone is, and with
-/// no files checked out, so that a checkout has Git fetch what the filter left out from the clone's remote. The remote
-/// answers by running `answers`, which marks first that it was asked, as `asked`.
+/// No files are checked out, so that a checkout has Git fetch what the filter left out from the clone's remote. The
+/// remote answers by running `answers`, which first marks that it was asked, as `asked`.
 fn partial_clone_of(path: &SocketPath, origin: &Path, name: &str, filter: &str, asked: &str, answers: &str) -> PathBuf {
     let beside = path.0.parent().unwrap();
     let url = format!("file://{}", origin.display());
@@ -787,18 +717,11 @@ fn partial_clone_of(path: &SocketPath, origin: &Path, name: &str, filter: &str, 
     clone
 }
 
-/// A clone, beside the daemon's socket, of a repository with one commit, made without the contents of any file, as
-/// a partial clone is, and with no files checked out, so that a checkout has Git fetch them from the clone's remote.
-/// Asking the remote for anything marks that it was asked, as `remote`.
 fn partial_clone(path: &SocketPath) -> PathBuf {
     let origin = origin(path, "origin");
     partial_clone_of(path, &origin, "partial", "blob:none", "remote", r#"exec git-upload-pack "$@""#)
 }
 
-/// A worktree the user asks for is made as the user's own `git worktree add` would make it, remote and all: of a
-/// partial clone, with the contents it lacks fetched from the clone's remote, from the repository's top, or from a
-/// folder below it in a clone that lacks even the folder. Reading where the worktree stands afterwards asks the
-/// remote for nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worktree_of_a_partial_clone_is_made_with_what_it_lacks_fetched_from_its_remote() {
     let path = SocketPath::new();
@@ -826,9 +749,6 @@ async fn a_worktree_of_a_partial_clone_is_made_with_what_it_lacks_fetched_from_i
     assert_eq!(ran(&path).len(), asked, "reading where a worktree stands asked its remote");
 }
 
-/// Making a worktree is a checkout, which runs what the repository sets up for one, as the user's own `git worktree
-/// add` does: its checkout hook and its filters, programs Git starts. Git's fsmonitor, which only speeds up later
-/// commands, is neither asked nor started.
 #[tokio::test(flavor = "multi_thread")]
 async fn making_a_worktree_runs_the_repositorys_checkout_hook_and_filters_but_no_fsmonitor() {
     let path = SocketPath::new();
@@ -850,20 +770,15 @@ async fn making_a_worktree_runs_the_repositorys_checkout_hook_and_filters_but_no
     let thread = start_in_worktree(&mut client, &project, None).await;
     let other = start_in_worktree(&mut client, &monitored, None).await;
 
-    // Git says it is watching only by its status, as its words for it may change.
     let watching = git_in(Path::new(&other.folder)).args(["fsmonitor--daemon", "status"]).output().unwrap();
-    // Stopped before anything is asserted, so that a failure leaves nothing watching.
     let _ = git_in(Path::new(&other.folder)).args(["fsmonitor--daemon", "stop"]).output();
     assert_eq!(ran(&path), ["filter", "post-checkout"], "what ran for {}", thread.folder);
     let said = String::from_utf8_lossy(&watching.stdout);
     assert!(!watching.status.success(), "Git's fsmonitor was left watching the worktree: {said}");
 }
 
-/// Reading where a folder stands, which the daemon does by itself as a thread opens, as the threads are listed, and
-/// as a turn ends, runs nothing the user or the repository set up, and fetches nothing: no hook, no filter, no
-/// fsmonitor, no pager, and no remote, whatever the repository asks for. The checkpoint each turn makes is no read: it
-/// stages the folder, in an index of its own, which runs the clean filter as the user's own `git add` does, as in T3
-/// Code, so the filter marks only where it runs outside one.
+/// A checkpoint stages the folder in an index of its own, which runs the clean filter as the user's own `git add` does,
+/// so the filter marks only where it runs outside one.
 #[tokio::test(flavor = "multi_thread")]
 async fn reading_where_a_folder_stands_runs_nothing_and_fetches_nothing() {
     let path = SocketPath::new();
@@ -909,8 +824,6 @@ async fn reading_where_a_folder_stands_runs_nothing_and_fetches_nothing() {
     assert_eq!(ran(&path), Vec::<String>::new(), "a read of where the folder stands ran something, or fetched");
 }
 
-/// Git's settings that cannot be read, as when a file they include is malformed, leave Git unable to say where the
-/// folder stands, so the thread shows nothing there, which is no failure: the thread is served as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_whose_settings_cannot_be_read_stands_nowhere_and_its_thread_is_no_less_served() {
     let path = SocketPath::new();
@@ -932,9 +845,7 @@ async fn a_folder_whose_settings_cannot_be_read_stands_nowhere_and_its_thread_is
     assert_eq!(thread.items.last().unwrap().text, format!("Working in {}", text(&project)));
 }
 
-/// A checkout hook that fails leaves Git's worktree made, its files checked out and its branch checked out in it.
-/// The start is refused with what the hook said, and takes all of it away, even when the hook left in the worktree
-/// a repository of its own, which Git itself will not remove a worktree holding.
+/// Git itself will not remove a worktree that holds a repository of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_whose_checkout_hook_fails_is_refused_and_takes_away_all_it_made() {
     let path = SocketPath::new();
@@ -958,8 +869,6 @@ async fn a_start_whose_checkout_hook_fails_is_refused_and_takes_away_all_it_made
     assert_eq!(records, 0, "Git's record of the worktree is left");
 }
 
-/// A slow start holds up nothing else its client follows: the events of a thread it follows go on arriving while the
-/// start waits, and the start's answer comes once it is done.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
     let path = SocketPath::new();
@@ -1014,8 +923,6 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
     }
 }
 
-/// The folder a worktree gets is named for its repository and its branch, readable and short, but always a folder of
-/// its own in `worktrees/<repository>/`, whatever the names hold; and a start works however its folder is spelled.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worktree_gets_a_folder_of_its_own_under_its_repository_whatever_the_names_hold() {
     let path = SocketPath::new();
@@ -1046,7 +953,6 @@ async fn a_worktree_gets_a_folder_of_its_own_under_its_repository_whatever_the_n
     assert_eq!(branch, format!("{long}c"));
 }
 
-/// A client that shows a thread it follows again asks where its folder stands now, as opening it does, and is told.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_looks_at_a_thread_again_is_told_where_its_folder_stands_now() {
     let path = SocketPath::new();
@@ -1065,8 +971,7 @@ async fn a_client_that_looks_at_a_thread_again_is_told_where_its_folder_stands_n
     until_on(&mut client, &mut thread, branch("renamed")).await;
 }
 
-/// Whether the process `pid` is still there, waiting for it to go as long as a hung test is given, as a process killed
-/// a moment ago may not yet have.
+/// A process killed a moment ago may not yet be gone.
 fn still_there(pid: libc::pid_t) -> bool {
     let deadline = std::time::Instant::now() + HUNG;
     // SAFETY: a signal of 0 is never sent; kill only checks that the process is there to take one.
@@ -1079,8 +984,6 @@ fn still_there(pid: libc::pid_t) -> bool {
     false
 }
 
-/// A start the daemon's stopping cuts off takes away all it made, and nothing Git started outlives the daemon: the
-/// checkout hook still running, and what the hook left running beside it, are ended.
 #[test]
 fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_nothing_of_git_running() {
     let path = SocketPath::new();
@@ -1128,9 +1031,7 @@ fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_noth
     assert!(!still_there(pids[0]), "what the hook left running outlived the daemon");
 }
 
-/// Git never has a terminal to ask on: even a daemon started in one, as by hand, runs each `git` with no controlling
-/// terminal, so neither Git nor a hook it runs can open `/dev/tty`. This runs the daemon itself, in a terminal of its
-/// own, since a test's process has none to give it.
+/// Runs the daemon itself, in a terminal of its own, since a test's process has none to give it.
 #[test]
 fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
     use std::os::fd::{FromRawFd, OwnedFd};
@@ -1197,18 +1098,13 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
     assert_eq!(std::fs::read_to_string(&asked).unwrap(), "none\n", "the hook could open the daemon's terminal");
 }
 
-/// The first `git` on the test's `PATH`, which [`known`] gives every program it starts.
 fn installed_git() -> PathBuf {
     let path = std::env::var_os("PATH").expect("the tests are given a PATH");
     let found = std::env::split_paths(&path).map(|folder| folder.join("git")).find(|git| git.is_file());
     found.expect("git is on the PATH")
 }
 
-/// What Git may reach is the user's to say for the making of a worktree the user asked for, and the daemon's for every
-/// other `git`. A daemon started where the user allows Git only `ssh` has a making honour that, so a partial clone
-/// whose remote is reached by `file` gets no worktree, in Git's words, and its remote is never asked; while taking away
-/// what that start made, and reading where a folder stands, are still told to reach no remote at all, as a stand-in
-/// for `git`, first on the daemon's `PATH`, sees of each `git` the daemon ran.
+/// A stand-in for `git`, first on the daemon's `PATH`, records what each `git` the daemon runs is told it may reach.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overridden_for_every_other_git() {
     use std::os::unix::fs::PermissionsExt;
@@ -1311,8 +1207,7 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
     assert_eq!(each.into_iter().collect::<Vec<_>>(), all);
 }
 
-/// The branch a start made is taken away with the rest when the start does not finish, whatever a hook says of taking
-/// it away, as no hook runs for that.
+/// No hook runs as the branch is taken away, so a `reference-transaction` hook that refuses it changes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_takes_away_the_branch_it_made_whatever_a_hook_says() {
     let path = SocketPath::new();
@@ -1331,9 +1226,6 @@ async fn a_start_takes_away_the_branch_it_made_whatever_a_hook_says() {
     assert_eq!(git(&guarded, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
 }
 
-/// A read of where a folder stands that never ends, as of a repository whose `HEAD` is a pipe no one writes, is given
-/// up after a while, its Git ended, and its thread shows no branch; so however many there are, every other thread's
-/// read is done all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn reads_that_never_end_hold_up_no_other_threads_branch_and_their_git_is_ended() {
     let path = SocketPath::new();

@@ -1,12 +1,3 @@
-//! The agents of a thread, as T3 Code's lineage lists them, which ctrl+a shows in its page's place: the thread it was
-//! delegated from, if it was, then the tasks it delegated and its agent's subagents that have yet to end, and then,
-//! closed under "Previous agents", those that ended. A child thread is one row, however many tasks it ran, standing as
-//! the latest of them, and the children come newest first. Each row says where it stands, what it is, what it runs on,
-//! and how long it has run, or ran. Six rows of each group show, and more on request, as T3 Code shows them. Enter
-//! opens the one chosen, or the group or the rows a line stands for, and x stops one that runs: a delegated task as
-//! escape on its own page would, and a subagent as T3 Code's Stop subagent does, by asking its provider, saying why
-//! where it was not stopped.
-
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
 use crate::fit::{columns, cut_end, one_line};
@@ -19,64 +10,53 @@ use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 
-/// A row of the view: a thread, and what it says of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Agent {
-    /// The thread, on the machine whose daemon has it; none for one on a machine this interface does not reach.
+    /// `None` for a thread on a machine this interface does not reach.
     pub thread: Option<ThreadAt>,
-    /// The latest task of the thread's, by its id, which tells apart two children where neither is reached; none for
-    /// the parent's row.
+    /// The thread's latest task, which tells apart two children where neither is reached; `None` for the parent's row.
     pub task: Option<u32>,
-    /// Where it stands: "parent" for the thread delegated from, and else how its latest task stands.
+    /// "parent" for the thread delegated from, and else how its latest task stands.
     pub state: &'static str,
-    /// Whether x stops it, as it runs.
     pub stops: bool,
-    /// Whether it is a subagent, which its agent's provider runs, and which its provider is asked to stop.
+    /// A subagent runs under its agent's provider, which is asked to stop it.
     pub subagent: bool,
     pub title: String,
-    /// Its agent, and what that runs on, as far as it is known.
     pub runs_on: String,
-    /// How long its latest task has run, or ran, in milliseconds, where its times are known.
+    /// Milliseconds; `None` where its times are not known.
     pub ran: Option<u64>,
 }
 
 impl Agent {
-    /// Whether its latest task has ended, so that it is one of the previous agents.
     pub fn ended(&self) -> bool {
         matches!(self.state, "finished" | "failed" | "stopped")
     }
 
-    /// How long it has run, or ran, at its row's end, as T3 Code's row says it, but for one that failed, whose row
-    /// says that instead.
     pub fn ran_for(&self) -> Option<String> {
         self.ran.filter(|_| self.state != "failed").map(elapsed_short)
     }
 }
 
-/// A thread's agents, in T3 Code's groups.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lineage {
     /// The thread it was delegated from, while the daemon has it.
     pub related: Vec<Agent>,
-    /// Its children whose latest task has yet to end, newest first.
+    /// Newest first.
     pub active: Vec<Agent>,
-    /// Its children whose latest task has ended, newest first.
+    /// Newest first.
     pub previous: Vec<Agent>,
 }
 
 impl Lineage {
-    /// The lineage of a thread delegated from `related`, whose children are `children`, newest first.
     pub fn new(related: Vec<Agent>, children: Vec<Agent>) -> Self {
         let (previous, active) = children.into_iter().partition(Agent::ended);
         Self { related, active, previous }
     }
 
-    /// How many of its children run, as T3 Code's heading counts them.
     pub fn running(&self) -> usize {
         self.active.iter().filter(|agent| agent.state == "running").count()
     }
 
-    /// How many of the previous agents failed.
     pub fn failed(&self) -> usize {
         self.previous.iter().filter(|agent| agent.state == "failed").count()
     }
@@ -85,7 +65,6 @@ impl Lineage {
         self.related.is_empty() && self.active.is_empty() && self.previous.is_empty()
     }
 
-    /// Its heading, saying how many run, as T3 Code's lineage says it.
     pub fn heading(&self) -> String {
         match self.running() {
             0 => "Agents".to_owned(),
@@ -93,7 +72,6 @@ impl Lineage {
         }
     }
 
-    /// The rows of the group `group`.
     fn of(&self, group: Group) -> &[Agent] {
         match group {
             Group::Related => &self.related,
@@ -103,17 +81,12 @@ impl Lineage {
     }
 }
 
-/// The rows of each group that show before the rest are asked for, as T3 Code's lineage shows them.
 pub const FIRST_SHOWN: usize = 6;
 
-/// How many more rows of a group each ask shows, as T3 Code's "Show more" does.
 const MORE_SHOWN: usize = 12;
 
-/// What the group of the previous agents is called, as T3 Code calls it.
 pub const PREVIOUS: &str = "Previous agents";
 
-/// `ms` milliseconds, as T3 Code says how long a subagent ran on its card: seconds, then minutes and seconds, then
-/// hours and minutes.
 pub fn elapsed(ms: u64) -> String {
     let seconds = ms / 1000;
     match (seconds / 3600, seconds / 60) {
@@ -123,7 +96,6 @@ pub fn elapsed(ms: u64) -> String {
     }
 }
 
-/// `ms` milliseconds, as T3 Code says how long an agent ran on its row: seconds, minutes, or hours to a tenth.
 pub fn elapsed_short(ms: u64) -> String {
     let seconds = ms / 1000;
     match seconds / 60 {
@@ -137,22 +109,19 @@ pub fn elapsed_short(ms: u64) -> String {
     }
 }
 
-/// What the user chose in the view.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Chosen {
     Open(ThreadAt),
     Stop(ThreadAt),
-    /// Stop the subagent that runs as this task of the thread whose agents show.
+    /// The task the subagent runs as, of the thread whose agents show.
     StopSubagent(u32),
     Back,
 }
 
-/// What says that a subagent was not stopped, for `reason`, in words for the user.
 pub fn not_stopped(reason: &str) -> String {
     format!("Could not stop the subagent. {reason}")
 }
 
-/// A group of the rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Group {
     Related,
@@ -162,18 +131,14 @@ enum Group {
 
 const GROUPS: [Group; 3] = [Group::Related, Group::Active, Group::Previous];
 
-/// A row of the view as it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
-    /// The agent at this place in its group.
     Agent(Group, usize),
-    /// The line of the previous agents, which opens and closes them.
     Previous,
-    /// The line that shows more of the group's rows, as T3 Code's "Show more".
     More(Group),
 }
 
-/// What a row stands for, by which the mark stays on it as the rows change.
+/// Keeps the mark on its row as the rows change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Marked {
     Agent(Option<ThreadAt>, Option<u32>),
@@ -185,37 +150,30 @@ pub struct Agents {
     pub view: View,
     title: Text,
     rows: View,
-    /// Why the last subagent the user stopped was not stopped, which shows while it runs until the next key.
     note: Text,
     keys: Text,
-    /// What the keys line names, which the keys view lists whole.
     pub named: KeysLine,
     shown: Lineage,
-    /// The rows, as they were last drawn.
     drawn: Vec<Row>,
-    /// The row chosen.
     cursor: usize,
-    /// How many rows of each group show, in the order of [`GROUPS`].
+    /// In the order of [`GROUPS`].
     showing: [usize; 3],
-    /// Whether the previous agents show.
     previous_open: bool,
-    /// The task of the subagent being stopped, until it ends or the daemon says why it did not.
+    /// Until it ends or the daemon says why it did not.
     stopping: Option<u32>,
-    /// The task of the last subagent the user stopped that was not stopped, and why, while it runs until the next key.
+    /// The task, and why it was not stopped.
     not_stopped: Option<(u32, String)>,
-    /// Which of the rows show.
     window: Window<usize>,
-    /// Where it draws.
     room: Room,
 }
 
-/// The columns a row's state takes, its longest word and a gap.
+/// Its longest word and a gap.
 const STATE_COLUMNS: usize = 10;
 
-/// The columns a row's time takes: [`elapsed_short`] is at most four below a thousand hours.
+/// [`elapsed_short`] is at most four below a thousand hours.
 const ELAPSED_COLUMNS: usize = 4;
 
-/// The fewest columns a title is cut to before what its agent runs on gives way to it.
+/// A title is cut to this before what its agent runs on gives way to it.
 const TITLE_LEAST: usize = 12;
 
 const KEYS: &[Hint] = &[
@@ -255,8 +213,6 @@ impl Agents {
         }
     }
 
-    /// Shows the agents of the thread `title`, `agents`, from the first, the previous agents closed and six rows of
-    /// each group showing.
     pub fn show(&mut self, app: &App, title: &str, agents: Lineage) {
         (self.cursor, self.drawn) = (0, Vec::new());
         (self.showing, self.previous_open) = ([FIRST_SHOWN; 3], false);
@@ -270,8 +226,6 @@ impl Agents {
         self.view.visible(false);
     }
 
-    /// Says, once drawn again, that the subagent of the task `task` was not stopped, for `reason`, in words for the
-    /// user, until the next key.
     pub fn not_stopped(&mut self, task: u32, reason: &str) {
         if self.stopping == Some(task) {
             self.stopping = None;
@@ -279,7 +233,6 @@ impl Agents {
         self.not_stopped = Some((task, not_stopped(reason)));
     }
 
-    /// Acts on `key`, and says what the user chose by it, if anything.
     pub fn key(&mut self, key: &KeyEvent, back: bool) -> Option<Chosen> {
         self.not_stopped = None;
         let last = self.drawn.len().saturating_sub(1);
@@ -306,7 +259,6 @@ impl Agents {
         None
     }
 
-    /// The agent the mark is on, if it is on one.
     fn chosen(&self) -> Option<&Agent> {
         match self.drawn.get(self.cursor)? {
             Row::Agent(group, at) => self.shown.of(*group).get(*at),
@@ -314,14 +266,11 @@ impl Agents {
         }
     }
 
-    /// Puts the mark on `row`, if it is one of the rows drawn, as a click on it does, which then does what enter does
-    /// there.
     pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
         self.cursor = self.window.pointed(row)?;
         Some(Pointed::enter())
     }
 
-    /// What the row `row` stands for.
     fn marked(&self, row: Row) -> Marked {
         match row {
             Row::Agent(group, at) => {
@@ -334,7 +283,6 @@ impl Agents {
         }
     }
 
-    /// The rows of `shown`, each group's as many as show, the previous agents only while they are open.
     fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
         for group in GROUPS {
@@ -357,7 +305,6 @@ impl Agents {
         rows
     }
 
-    /// Draws the agents of the thread `title`, `agents`, as they stand now, keeping the row chosen where it can.
     pub fn draw(&mut self, app: &App, title: &str, agents: Lineage) {
         let theme = app.theme();
         dialog::dress(app, &self.title, None, &self.keys);
@@ -410,8 +357,6 @@ impl Agents {
         }
     }
 
-    /// Draws in `view`, in `room` columns, the row of `agent`: where it stands, what it is, what it runs on, and how
-    /// long it has run, or ran.
     fn agent_row(&self, app: &App, view: &View, agent: &Agent, room: usize) {
         let theme = app.theme();
         let state = match self.stopping {
@@ -433,7 +378,7 @@ impl Agents {
             }
             shows
         };
-        // The time has a column of its own, kept on rows without one, so that what runs on lines up above it.
+        // Kept on rows without a time, so that what runs on lines up above it.
         let ran = format!("{:>ELAPSED_COLUMNS$}", agent.ran_for().unwrap_or_default());
         let shows_ran = shows(&ran);
         let runs_on = one_line(app, &agent.runs_on);
@@ -448,8 +393,6 @@ impl Agents {
         }
     }
 
-    /// Draws in `view`, in `room` columns, the line of the previous agents: closed, how many there are, and how many
-    /// of them failed, as T3 Code's line says it.
     fn previous_row(&self, app: &App, view: &View, room: usize) {
         let theme = app.theme();
         let failed = match self.shown.failed() {

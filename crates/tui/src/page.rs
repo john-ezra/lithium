@@ -1,50 +1,33 @@
-//! How a thread's page shares out the terminal's rows among what it shows, or keeps over a companion that covers it.
-//!
-//! The share is decided here, from numbers alone, rather than left to the layout, so that what shows is the same on
-//! every terminal and the keys that answer a request can know that they are on screen.
+//! A page's rows are shared out here from numbers alone, rather than left to the layout, so that what shows is the same
+//! on every terminal and the keys that answer a request can know that they are on screen.
 
-/// What the page has to show, each in the rows it would take at the terminal's width.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Wants {
-    /// Whether there is a thread for the session row to say what it runs on and its limits.
     pub session: bool,
-    /// The request that asks, pinned above the message box.
     pub request: Option<Request>,
-    /// What the page says of the daemon, under the bar: why the link to it is down, or that it does not yet follow
-    /// the thread shown; and what is in the message box that was not sent, or was given back, and why.
     pub refusal: u16,
-    /// The choice of a worktree for the new thread shown, while it is to start in one, a row above the message box;
-    /// or the find line of the thread shown, while find is open, its rows above the conversation.
     pub choice: u16,
-    /// Whether other threads ask, which the notice above the message box says.
     pub notice: bool,
-    /// Whether the page is in the middle of something with keys of its own, which the row above the message box names.
     pub cue: bool,
-    /// The lines of the message box's text, at least one.
+    /// At least one.
     pub message: u16,
-    /// Whether the message box has its footer under its text, as every box but that of a subagent's child does.
     pub footer: bool,
 }
 
-/// What the request or the question that asks would take.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Request {
-    /// Its line, which says what it asks.
     pub line: u16,
-    /// The glance at the input a request would run with.
     pub glance: u16,
-    /// The keys that answer it, with a question's choices, which they choose among; none while they cannot act.
+    /// None while they cannot act.
     pub keys: u16,
 }
 
-/// The rows each part of the page gets. A part given none is not drawn.
+/// A part given none is not drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rows {
     pub bar: u16,
-    /// The session row, under the bar.
     pub session: u16,
     pub conversation: u16,
-    /// The row that sets the request off from the conversation above it.
     pub gap: u16,
     pub line: u16,
     pub glance: u16,
@@ -53,33 +36,23 @@ pub struct Rows {
     pub refusal: u16,
     pub notice: u16,
     pub cue: u16,
-    /// The lines of the message box's text, which show only with a line, and with the [`BOX_ROWS`] around them.
+    /// Shown only with at least one line, and then with the [`BOX_ROWS`] around them.
     pub message: u16,
-    /// The footer under the message box's text, with the row that sets it off from the text, [`FOOTER_ROWS`] in all,
-    /// which shows with the box if it wants one.
+    /// None, or [`FOOTER_ROWS`] with the row that sets it off from the text.
     pub footer: u16,
 }
 
-/// The rows the message box takes besides the lines of its text: the space above and below them.
+/// The space above and below the text.
 pub const BOX_ROWS: u16 = 2;
 
-/// The rows a footer takes in the message box: an empty one between it and the text, as opencode's prompt has, and
-/// its own.
+/// An empty row between the footer and the text, and the footer's own.
 pub const FOOTER_ROWS: u16 = 2;
 
-/// The rows the conversation keeps before the glance at a request's input takes any.
 pub const CONVERSATION_LEAST: u16 = 5;
 
-/// The rows the conversation keeps of its own before the session row takes one.
 pub const CONVERSATION_BESIDE_SESSION: u16 = 3;
 
-/// The rows of a page `height` rows high that each part of `wants` gets. Kept first, in this order: the bar; the
-/// message box with one line, the rows around it, and its footer; and the keys that answer the request with the first row of its
-/// line, which says what they answer, whole or not at all. Then, as far as the rows go: the rest of the request's
-/// line; the choice of a worktree for a new thread, or find's line; what the page says of the daemon; the notice; the
-/// cue; the message box's further lines; the conversation, to [`CONVERSATION_LEAST`]; the glance; and the conversation all that is left.
-/// The conversation gives the request its gap once it has a row besides, and then the session row its row while it
-/// keeps [`CONVERSATION_BESIDE_SESSION`] of its own.
+/// Each part takes its rows in turn, so the order of the steps is their order of priority.
 pub fn share(height: u16, wants: Wants) -> Rows {
     let mut left = Left(height);
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };
@@ -116,34 +89,27 @@ pub fn share(height: u16, wants: Wants) -> Rows {
     rows
 }
 
-/// The rows of a page over a companion that covers it: its bar and its session row, which keep what the thread is and
-/// the limits in view.
+/// The bar and the session row.
 pub const OVER_COMPANION: u16 = 2;
 
-/// The rows of a page `height` rows high over a companion that covers it: those of [`OVER_COMPANION`], as far as they
-/// go, and none for anything else.
 pub fn over_companion(height: u16) -> Rows {
     let mut left = Left(height);
     Rows { bar: left.take(1), session: left.take(OVER_COMPANION - 1), ..Rows::default() }
 }
 
-/// Whether a page given `given` has room for the session row, whether it was wanted or not.
 pub fn has_room_for_session(given: Rows) -> bool {
     given.session > 0 || given.conversation > CONVERSATION_BESIDE_SESSION
 }
 
-/// The rows not yet given.
 struct Left(u16);
 
 impl Left {
-    /// As many of `want` rows as are left.
     fn take(&mut self, want: u16) -> u16 {
         let given = want.min(self.0);
         self.0 -= given;
         given
     }
 
-    /// `want` rows if as many are left, else none.
     fn take_whole(&mut self, want: u16) -> u16 {
         if want <= self.0 { self.take(want) } else { 0 }
     }
@@ -153,8 +119,6 @@ impl Left {
 mod tests {
     use super::*;
 
-    /// Whatever a page wants, the rows its parts are given come to no more than it has, so that none is drawn over
-    /// another or off the screen.
     #[test]
     fn the_rows_given_never_come_to_more_than_the_page_has() {
         let asks = |line, glance, keys| Some(Request { line, glance, keys });
@@ -184,9 +148,6 @@ mod tests {
         }
     }
 
-    /// Wherever the session row shows, the conversation keeps three rows of its own beside it, whatever else the page
-    /// shows; and the row shows wherever the conversation would keep three without it, taking only a row of the
-    /// conversation's.
     #[test]
     fn the_session_row_shows_only_where_the_conversation_keeps_three_rows_of_its_own() {
         let page = |request, notice| Wants { session: true, request, notice, message: 1, ..Wants::default() };

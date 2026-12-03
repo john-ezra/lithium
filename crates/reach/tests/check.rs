@@ -1,5 +1,4 @@
-//! The check judged over a probe that does, on purpose, one thing the promise forbids, which must fail it. The home
-//! directory judged is one of the test's own, so nothing here touches the real one, and the address reached is this
+//! The home directory judged is the test's own, so nothing here touches the real one, and the address reached is this
 //! machine's own.
 
 #![cfg(target_os = "linux")]
@@ -13,7 +12,6 @@ use std::time::Duration;
 
 const PROBE: &str = env!("CARGO_BIN_EXE_reach-probe");
 
-/// Places of the probe's own, all in a home directory of its own, removed with everything in them when dropped.
 struct Probed {
     places: Places,
     directory: PathBuf,
@@ -39,7 +37,6 @@ impl Probed {
         Self { places, directory }
     }
 
-    /// What of what the probe reached for doing `act` is not allowed.
     fn breaches(&self, act: &[&str]) -> Vec<Breach> {
         let mut probe = Command::new(PROBE);
         probe.args(act).env_clear().stdin(std::process::Stdio::null());

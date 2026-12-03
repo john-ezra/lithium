@@ -1,6 +1,3 @@
-//! Choosing what a thread runs on, over the daemon's real socket with its state on a real disk, on the built-in test
-//! agent, which takes the choice, and on one that does not.
-
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
@@ -18,7 +15,6 @@ fn agents() -> Agents {
         .register("unchosen", move |_, _| test())
 }
 
-/// The models the daemon lists for `agent`.
 async fn models(client: &mut Client, agent: &str) -> ModelList {
     client.send(ClientMessage::Models { agent: agent.to_owned() }).await;
     match client.message().await {
@@ -27,8 +23,6 @@ async fn models(client: &mut Client, agent: &str) -> ModelList {
     }
 }
 
-/// A new thread runs in Full access on the agent's own model; each message runs on the choice it was sent with, not
-/// on one sent after it while it waited, and the thread keeps the last, in its file, across a restart of the daemon.
 #[test]
 fn each_message_runs_on_the_choice_it_was_sent_with_which_is_kept_across_a_restart() {
     let path = SocketPath::new();
@@ -79,7 +73,6 @@ fn each_message_runs_on_the_choice_it_was_sent_with_which_is_kept_across_a_resta
     assert_eq!(stored.selection, Some(supervised));
 }
 
-/// The chooser offers what the agent lists, and nothing for an agent that takes no choice, whose thread holds none.
 #[test]
 fn the_models_are_the_agents_own_and_an_agent_that_takes_no_choice_offers_none() {
     let path = SocketPath::new();
@@ -98,9 +91,6 @@ fn the_models_are_the_agents_own_and_an_agent_that_takes_no_choice_offers_none()
     assert!(matches!(unlisted, ModelList::Unavailable { .. }), "{unlisted:?}");
 }
 
-/// The model and options of the message the user last sent on an agent are what a new thread of the agent starts on,
-/// in Full access, as T3 Code remembers them for new threads: the list is told of them as the message is taken, and
-/// the daemon remembers them across a restart.
 #[test]
 fn what_the_last_message_on_an_agent_ran_on_is_what_its_new_threads_start_on_across_a_restart() {
     let path = SocketPath::new();

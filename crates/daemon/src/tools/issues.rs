@@ -1,11 +1,4 @@
-//! T3 Code's tools for issues, over the Linear the user connected: `list_issues`, `read_issue`, `create_issue`,
-//! `comment_on_issue`, and `set_issue_state` reach Linear, through the teams the user bound the issue's project to,
-//! and `link_issue`, `unlink_issue`, and `list_thread_issues` keep a thread's links to issues, in the thread's file.
-//!
-//! An issue is named either by its address, or by its key, as `ENG-123`, within a project, the calling thread's
-//! unless the call names another. A key is read through the project's team whose key it starts with, or else its
-//! first; an address through a project bound to its team, the one named or the caller's first, or else through any
-//! bound project, and then only to be read, as T3 Code reads an issue outside every project's own teams.
+//! An issue read through a project that is not bound to its team may be read, but not changed.
 
 use super::Caller;
 use super::mcp::{Access, Calling, Failure, Tool};
@@ -15,13 +8,12 @@ use lithium_protocol::{IssueLink, IssueLinkSource, ProjectId, ThreadId};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
-/// The longest title, body, and query a call may give, in characters, and the most labels and assignees.
+/// Lengths in characters.
 const TITLE_LIMIT: usize = 1_024;
 const BODY_LIMIT: usize = 65_536;
 const QUERY_LIMIT: usize = 200;
 const LABELS_LIMIT: usize = 50;
 const ASSIGNEES_LIMIT: usize = 25;
-/// How many issues of each team a listing holds unless told, and at most.
 const LIST_LIMIT: u64 = 50;
 const LONGEST_LIST: u64 = 100;
 
@@ -173,7 +165,6 @@ fn invalid(message: impl Into<String>) -> Failure {
     Failure { code: "invalid_request", message: message.into() }
 }
 
-/// The failure a refusal of Linear's comes to, of the operation `operation`, as T3 Code tells an agent of it.
 fn refused(operation: &str, refusal: Refusal) -> Failure {
     match refusal.reason {
         Reason::Unauthenticated => {
@@ -196,7 +187,6 @@ fn unsupported() -> Failure {
     Failure { code: "issue_unavailable", message: "Issues cannot be browsed for this project yet.".to_owned() }
 }
 
-/// The argument `name`, trimmed, if given: a string holding more than white space, of at most `limit` characters.
 fn trimmed(arguments: &Map<String, Value>, name: &str, limit: usize) -> Result<Option<String>, Failure> {
     match arguments.get(name) {
         None | Some(Value::Null) => Ok(None),
@@ -207,8 +197,7 @@ fn trimmed(arguments: &Map<String, Value>, name: &str, limit: usize) -> Result<O
     }
 }
 
-/// The argument `name`, as given, if it is: a string of at most `limit` characters, which a body is, whose leading
-/// spaces may open a block of code.
+/// Not trimmed: a body's leading spaces may open a block of code.
 fn body(arguments: &Map<String, Value>, name: &str, limit: usize) -> Result<Option<String>, Failure> {
     match arguments.get(name) {
         None | Some(Value::Null) => Ok(None),
@@ -237,8 +226,6 @@ fn number(arguments: &Map<String, Value>, name: &str) -> Result<Option<u64>, Fai
     }
 }
 
-/// What a call needs of the daemon before it reaches Linear: the projects bound to teams that the daemon still has,
-/// with the key, and the project the call names or the caller's own.
 struct Context {
     connected: Option<Connected>,
     project: Option<ProjectId>,
@@ -264,8 +251,6 @@ impl Context {
         self.connected.as_ref().ok_or_else(|| no_tracker(self.project.unwrap_or_default()))
     }
 
-    /// The project's team a call reaches: the one `scope` names, which must be among its teams, else the one `key`
-    /// starts with, else its first.
     fn scope(&self, scope: Option<&str>, key: Option<&str>) -> Result<(ProjectId, String), Failure> {
         let project = self.project.unwrap_or_default();
         let teams = self.connected()?.teams_of(project);
@@ -295,8 +280,6 @@ impl Context {
     }
 }
 
-/// An issue a call names, as it resolved: the project it is read through, its team and key, its address where that
-/// is known, whether it may be changed through that project, and the issue itself where resolving it read it.
 struct Target {
     project: ProjectId,
     team: String,
@@ -307,8 +290,6 @@ struct Target {
 }
 
 impl Target {
-    /// How a tool names the issue back, enough to pass to any other issue tool: without an address where the call
-    /// named it by key and never read it.
     fn identity(&self) -> Value {
         let mut said = json!({
             "projectId": self.project.0,
@@ -324,7 +305,7 @@ impl Target {
     }
 }
 
-/// The issue `arguments` name, which, named by its address, is read to resolve it. Blocks on Linear.
+/// Blocks on Linear.
 fn resolve(linear: &Linear, context: &Context, arguments: &Map<String, Value>) -> Result<Target, Failure> {
     if let Some(url) = trimmed(arguments, "url", usize::MAX)? {
         let parsed = issues::parse_url(&url);
@@ -364,7 +345,6 @@ fn resolve(linear: &Linear, context: &Context, arguments: &Map<String, Value>) -
     Ok(Target { project, team, key, url: None, writable: true, issue: None })
 }
 
-/// The refusal of a change to an issue read through a project that does not own its team.
 fn read_only(operation: &str) -> Failure {
     operation_failed(
         operation,
@@ -372,7 +352,7 @@ fn read_only(operation: &str) -> Failure {
     )
 }
 
-/// Runs `call` with the context of `arguments`, off the runtime's threads, as it blocks on Linear.
+/// Off the runtime's threads, as it blocks on Linear.
 fn calling(
     caller: Caller,
     arguments: Map<String, Value>,
@@ -524,7 +504,6 @@ fn set_state(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-/// The thread a call acts on: the one it names, or the caller's.
 fn thread_of(
     caller: &Caller,
     arguments: &Map<String, Value>,
@@ -536,7 +515,6 @@ fn thread_of(
         .ok_or_else(|| Failure { code: "issue_thread_not_found", message: format!("Thread {} was not found.", id.0) })
 }
 
-/// `arguments` with `projectId` the thread's project where they name none, as a link reads the issue through it.
 fn with_project(mut arguments: Map<String, Value>, thread: &crate::thread::Thread) -> Map<String, Value> {
     if arguments.get("projectId").is_none_or(Value::is_null) {
         arguments.insert("projectId".to_owned(), json!(thread.project().0));

@@ -1,15 +1,9 @@
-//! The messages of Codex's app-server protocol that Lithium speaks, written by hand against the schema that
-//! `codex app-server generate-json-schema` prints. Each type reads or writes only what Lithium uses.
-//! `schema/schema.json` holds the schema's definitions of these messages as the Codex named in [`SCHEMA_OF`] printed
-//! them, and a test holds every type here to it; `bin/codex-schema` makes the file again from the `codex` on `PATH`,
-//! and says whether these types still match what that Codex prints.
-//!
-//! The protocol is JSON-RPC, one message per line, without the `jsonrpc` member. A message is read in two steps: as
-//! it comes, its kind and Codex's ids for the conversation and turn it is of, leniently, so that whose it is can be
-//! judged before anything else in it is read; and then, only once it is known to be the turn's, the rest. What Codex
-//! sends is read leniently: a field Lithium does not read is left unread, and a kind of item or a status it does not
-//! know reads as `Other`, so a newer Codex that adds them is still followed. A request Lithium puts to the user is the
-//! exception: every member of it is read, since what it asks beyond what Lithium knows must not go unseen.
+//! Written by hand against the schema `codex app-server generate-json-schema` prints. `schema/schema.json` holds it as
+//! the Codex named in [`SCHEMA_OF`] printed it, a test holds every type here to it, and `bin/codex-schema` makes the
+//! file again from the `codex` on `PATH`. A message's kind and ids are read first, leniently, so that whose it is is
+//! judged before anything else in it is read. What Codex sends is read leniently, an unknown kind or status reading as
+//! `Other`, so that a newer Codex is still followed; but every member of a request put to the user is read, since what
+//! it asks beyond what Lithium knows must not go unseen.
 
 use crate::jsonrpc::{self, Message};
 use lithium_protocol::{DecodeError, decode};
@@ -22,7 +16,7 @@ use std::collections::BTreeMap;
 /// The Codex whose schema `schema/schema.json` holds, as `codex --version` names it.
 pub const SCHEMA_OF: &str = "codex-cli 0.173.0";
 
-/// The id of a request, which Codex gives as a number or as text, and an answer gives back as it came.
+/// Codex gives it as a number or as text, and an answer gives it back as it came.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RequestId {
@@ -30,44 +24,46 @@ pub enum RequestId {
     Text(String),
 }
 
-/// A line Codex writes.
 #[derive(Debug)]
 pub enum Incoming {
-    /// The answer to the request Lithium sent as `id`: its result, or Codex's error.
-    Response { id: RequestId, outcome: Result<Box<RawValue>, RpcError> },
-    /// Codex asks Lithium something of a kind Lithium answers, and waits for the answer to `id`.
-    Request { id: RequestId, kind: Asking, message: Unread },
-    /// Codex asks Lithium something of a kind Lithium does not answer, and waits for the answer to `id`.
-    Unanswered { id: RequestId },
-    /// Codex tells of something Lithium follows.
-    Notification { kind: Telling, message: Unread },
-    /// Codex tells of something that changes nothing in the conversation.
+    Response {
+        id: RequestId,
+        outcome: Result<Box<RawValue>, RpcError>,
+    },
+    Request {
+        id: RequestId,
+        kind: Asking,
+        message: Unread,
+    },
+    /// Of a kind Lithium does not answer; Codex still waits for the answer to `id`.
+    Unanswered {
+        id: RequestId,
+    },
+    Notification {
+        kind: Telling,
+        message: Unread,
+    },
+    /// Changes nothing in the conversation.
     Other,
 }
 
-/// Codex's ids for the conversation, and for the turn, that a message is of, read by themselves and leniently: an id
-/// that is missing, or is not text, is no id.
+/// Read by themselves and leniently: an id that is missing, or is not text, is no id.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct About {
     pub conversation: Option<String>,
     pub turn: Option<String>,
 }
 
-/// Where in its parameters a message names the turn it is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// It names it as `turnId`.
     TurnId,
-    /// It is about the turn itself, which it gives as `turn`, named by its `id`.
+    /// Gives the turn as `turn`, named by its `id`.
     Turn,
-    /// It is of the conversation, and names no turn.
     Conversation,
-    /// It is of the account Codex runs under, and names no conversation.
     Account,
 }
 
 impl About {
-    /// The ids in `params`, as a message that names its turn at `place` gives them.
     fn read(params: Option<&RawValue>, place: Place) -> Self {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -100,7 +96,7 @@ impl About {
     }
 }
 
-/// A request or notification of a kind Lithium follows, of which only whose it is has been read.
+/// Only whose it is has been read.
 #[derive(Debug)]
 pub struct Unread {
     pub about: About,
@@ -112,36 +108,32 @@ impl Unread {
         Self { about: About::read(params.as_deref(), place), params }
     }
 
-    /// The parameters as `T`; absent, they read as `null` would.
+    /// Absent, they read as `null` would.
     fn read<T: DeserializeOwned>(&self) -> Result<T, DecodeError> {
         decode(self.params.as_deref().map_or("null", RawValue::get))
     }
 }
 
-/// A JSON-RPC error, as Codex sends one, or as Lithium answers a request it does not take. Definition
-/// `JSONRPCErrorError`.
+/// Definition `JSONRPCErrorError`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcError {
     pub code: i64,
     pub message: String,
 }
 
-/// The error code JSON-RPC gives a method the receiver does not have.
 pub const METHOD_NOT_FOUND: i64 = -32601;
 
-/// The error code JSON-RPC gives parameters the receiver cannot read.
 pub const INVALID_PARAMS: i64 = -32602;
 
-/// The error codes JSON-RPC gives a request whose shape the receiver does not take, which are about the protocol
-/// rather than what was asked: an invalid request, an unknown method, and invalid parameters.
+/// About the protocol rather than what was asked: an invalid request, an unknown method, and invalid parameters.
 pub const PROTOCOL_ERRORS: [i64; 3] = [-32600, METHOD_NOT_FOUND, INVALID_PARAMS];
 
-/// What an error Codex answers with says, when it is not of the shape JSON-RPC gives an error.
+/// For an error Codex answers with that is not of the shape JSON-RPC gives an error.
 const UNREADABLE_ERROR: &str = "an error Lithium cannot read";
 
 impl Incoming {
-    /// What `line` is, or, if it is no JSON-RPC message, how it fails, by where and how, never by what it held. Codex
-    /// writes no `jsonrpc` member, so none is required. An error is Codex's, however it is shaped.
+    /// Codex writes no `jsonrpc` member, so none is required. A failure is told by where and how, never by what the
+    /// line held. An error is Codex's, however it is shaped.
     pub fn read(line: &str) -> Result<Self, DecodeError> {
         let Ok(message) = jsonrpc::read::<RequestId>(line, None) else {
             // How a line that is no message fails is said as the protocol crate says it of any line.
@@ -169,11 +161,10 @@ impl Incoming {
     }
 }
 
-/// Reads as nothing, so that decoding it always fails, as a line that is no message does.
+/// Decoding it always fails, as a line that is no message does.
 #[derive(Debug, Deserialize)]
 enum Never {}
 
-/// What Lithium asks of Codex. Definition `ClientRequest`, each by its `method`.
 #[derive(Debug, Serialize)]
 #[serde(tag = "method", content = "params")]
 pub enum ClientRequest {
@@ -209,29 +200,26 @@ pub enum ClientRequest {
     SkillsList(SkillsListParams),
 }
 
-/// The line that sends `request` as the request `id`.
 pub fn request(id: i64, request: ClientRequest) -> serde_json::Value {
     let mut line = serde_json::to_value(request).expect("a request is plain data");
     line["id"] = id.into();
     line
 }
 
-/// The one notification Lithium sends, once Codex has answered `initialize`. Definition `ClientNotification`.
+/// Sent once Codex has answered `initialize`. Definition `ClientNotification`.
 pub fn initialized() -> serde_json::Value {
     serde_json::json!({"method": "initialized"})
 }
 
-/// The line that answers Codex's request `id` with `result`.
 pub fn answer(id: &RequestId, result: &impl Serialize) -> serde_json::Value {
     serde_json::json!({"id": id, "result": result})
 }
 
-/// The line that refuses Codex's request `id`, with the error code `code`, saying `why`. Definition `JSONRPCError`.
+/// Definition `JSONRPCError`.
 pub fn refusal(id: &RequestId, code: i64, why: &str) -> serde_json::Value {
     serde_json::json!({"id": id, "error": RpcError { code, message: why.to_owned() }})
 }
 
-/// Definition `InitializeParams`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeParams {
@@ -239,15 +227,13 @@ pub struct InitializeParams {
     pub capabilities: InitializeCapabilities,
 }
 
-/// Definition `InitializeCapabilities`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeCapabilities {
-    /// Whether Codex takes the fields its protocol marks experimental, as the collaboration mode is.
+    /// The collaboration mode is one of the fields Codex's protocol marks experimental.
     pub experimental_api: bool,
 }
 
-/// Definition `ClientInfo`.
 #[derive(Debug, Serialize)]
 pub struct ClientInfo {
     pub name: String,
@@ -258,8 +244,8 @@ pub struct ClientInfo {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitsReadParams {
-    /// Whether Codex leaves out what it would look up apart of the credits that reset a limit, which Lithium does not
-    /// read, as Codex's schema asks of a client that reads the limits in the background.
+    /// Codex's schema asks this of a client that reads the limits in the background; Lithium does not read the credits'
+    /// details.
     pub exclude_reset_credit_details: bool,
 }
 
@@ -267,11 +253,10 @@ pub struct RateLimitsReadParams {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountReadParams {
-    /// Whether Codex is to refresh the sign-in it has, which Lithium never asks, since that would reach OpenAI.
+    /// Never set, since refreshing the sign-in would reach OpenAI.
     pub refresh_token: bool,
 }
 
-/// Definition `v2/ModelListParams`.
 #[derive(Debug, Serialize)]
 pub struct ModelListParams {
     /// Where the page before this one ended, for every page but the first.
@@ -279,21 +264,18 @@ pub struct ModelListParams {
     pub cursor: Option<String>,
 }
 
-/// Definition `v2/AskForApproval`, as Lithium sets it.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub enum AskForApproval {
-    /// Codex runs without asking only what it knows to be safe to, and asks before anything else.
+    /// Codex runs unasked only what it knows to be safe.
     #[serde(rename = "untrusted")]
     Untrusted,
     /// Codex asks when it needs more than its sandbox allows.
     #[serde(rename = "on-request")]
     OnRequest,
-    /// Codex asks, of each kind of request, only those this says.
     #[serde(rename = "granular")]
     Granular(Granular),
 }
 
-/// The granular policy of definition `v2/AskForApproval`: whether Codex asks each kind of request.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Granular {
     pub mcp_elicitations: bool,
@@ -303,17 +285,15 @@ pub struct Granular {
     pub skill_approval: bool,
 }
 
-/// Definition `v2/ApprovalsReviewer`.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalsReviewer {
-    /// The user answers what Codex asks.
     User,
     /// A reviewer of Codex's own answers what it judges routine, and the user the rest.
     AutoReview,
 }
 
-/// Definition `v2/SandboxPolicy`, of each kind as Codex takes it unless told more.
+/// Each kind as Codex takes it unless told more.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum SandboxPolicy {
@@ -322,14 +302,12 @@ pub enum SandboxPolicy {
     DangerFullAccess,
 }
 
-/// Definition `v2/CollaborationMode`.
 #[derive(Debug, Serialize)]
 pub struct CollaborationMode {
     pub mode: ModeKind,
     pub settings: CollaborationSettings,
 }
 
-/// Definition `v2/ModeKind`.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModeKind {
@@ -337,17 +315,16 @@ pub enum ModeKind {
     Default,
 }
 
-/// Definition `v2/Settings`, of which Lithium sets the model and the reasoning effort chosen, so that Codex gives
-/// the mode its own instructions.
+/// Definition `v2/Settings`. Lithium sets the model and the reasoning effort chosen, so that Codex gives the mode its
+/// own instructions.
 #[derive(Debug, Serialize)]
 pub struct CollaborationSettings {
     pub model: String,
-    /// The reasoning effort chosen, which the mode would otherwise take over from the turn's own, or none.
+    /// None lets the mode take over the turn's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
 }
 
-/// Definition `v2/ThreadStartParams`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadStartParams {
@@ -356,62 +333,56 @@ pub struct ThreadStartParams {
     pub config: Option<Config>,
 }
 
-/// Definition `v2/ThreadResumeParams`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadResumeParams {
     pub thread_id: String,
-    /// Leaves the thread's turns out of the answer, which would otherwise hold the whole conversation.
+    /// Otherwise the answer would hold the whole conversation.
     pub exclude_turns: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<Config>,
 }
 
-/// Settings of Codex's own for the thread, each named by its dotted path in Codex's settings, which it sets over the
-/// user's for this thread alone, leaving the rest of the user's as they are.
+/// Each named by its dotted path in Codex's settings, set over the user's for this thread alone.
 pub type Config = serde_json::Map<String, Value>;
 
-/// Definition `v2/TurnStartParams`. What it says the turn runs on holds for the turns after it too.
+/// What it says the turn runs on holds for the turns after it too.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnStartParams {
     pub thread_id: String,
     pub input: Vec<UserInput>,
-    /// The model, or none for the one the conversation runs on.
+    /// None for the one the conversation runs on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub approval_policy: AskForApproval,
     pub approvals_reviewer: ApprovalsReviewer,
     pub sandbox_policy: SandboxPolicy,
-    /// The reasoning effort chosen, or none for Codex's own.
+    /// None for Codex's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The service tier chosen, or none for Codex's own.
+    /// None for Codex's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
-    /// Plan or not, which names a model, and so is left out where none is known.
+    /// It names a model, so it is left out where none is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_mode: Option<CollaborationMode>,
-    /// What Lithium tells the model beside the user's input, each entry under a key, in whose order Codex gives them
-    /// to the model.
+    /// Codex gives the entries to the model in the order of their keys.
     pub additional_context: BTreeMap<String, AdditionalContextEntry>,
 }
 
-/// Definition `v2/AdditionalContextEntry`, of which Lithium sends the application's own.
 #[derive(Debug, Serialize)]
 pub struct AdditionalContextEntry {
     pub kind: AdditionalContextKind,
     pub value: String,
 }
 
-/// Definition `v2/AdditionalContextKind`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AdditionalContextKind {
     Application,
 }
 
-/// Definition `v2/UserInput`, of which Lithium sends text, and images by the URL of their data.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum UserInput {
@@ -419,8 +390,7 @@ pub enum UserInput {
     Image { url: String },
 }
 
-/// Definition `v2/TurnSteerParams`: input for the turn that runs, which Codex refuses if `expected_turn_id` is not
-/// that turn.
+/// Codex refuses it if `expected_turn_id` is not the turn that runs.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnSteerParams {
@@ -429,7 +399,7 @@ pub struct TurnSteerParams {
     pub input: Vec<UserInput>,
 }
 
-/// Definition `v2/ThreadRevertParams`: the conversation's history from the turn `before_turn_id` on, which Codex drops.
+/// Codex drops the conversation's history from the turn `before_turn_id` on.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadRevertParams {
@@ -437,7 +407,6 @@ pub struct ThreadRevertParams {
     pub before_turn_id: String,
 }
 
-/// Definition `v2/TurnInterruptParams`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnInterruptParams {
@@ -445,15 +414,14 @@ pub struct TurnInterruptParams {
     pub turn_id: String,
 }
 
-/// Definitions `v2/ThreadCompactStartParams`, `v2/ThreadGoalGetParams`, and `v2/ThreadGoalClearParams`, each of which
-/// names only the conversation.
+/// Definitions `v2/ThreadCompactStartParams`, `v2/ThreadGoalGetParams`, and `v2/ThreadGoalClearParams`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadParams {
     pub thread_id: String,
 }
 
-/// Definition `v2/ThreadGoalSetParams`: what of the conversation's goal to change, leaving the rest as it is.
+/// A member left out leaves that part of the goal as it is.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadGoalSetParams {
@@ -464,53 +432,44 @@ pub struct ThreadGoalSetParams {
     pub status: Option<GoalStatus>,
 }
 
-/// Definition `v2/SkillsListParams`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillsListParams {
-    /// The folders whose skills are asked for.
     pub cwds: Vec<String>,
-    /// Whether Codex is to read the skills from disk again rather than give what it read before.
     pub force_reload: bool,
 }
 
-/// Definition `InitializeResponse`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResponse {
-    /// The originator Lithium named in its `clientInfo`, Codex's own version after a slash, and then what Codex
-    /// says of the system it runs on.
+    /// The originator Lithium named in its `clientInfo`, Codex's own version after a slash, and then what Codex says of
+    /// the system it runs on.
     pub user_agent: String,
 }
 
 impl InitializeResponse {
-    /// The version of Codex its user agent gives, if it gives one.
     pub fn version(&self) -> Option<&str> {
         let (_, after) = self.user_agent.split_once('/')?;
         after.split_whitespace().next().filter(|version| version.starts_with(|first: char| first.is_ascii_digit()))
     }
 }
 
-/// Definition `v2/ModelListResponse`: a page of the models Codex offers.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ModelListResponse {
     pub data: Vec<ModelEntry>,
-    /// Where the next page begins, if there is one.
     #[serde(default)]
     pub next_cursor: Option<String>,
 }
 
-/// Definition `v2/SkillsListResponse`: the skills of each folder asked for.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct SkillsListResponse {
     pub data: Vec<SkillsListEntry>,
 }
 
-/// Definition `v2/SkillsListEntry`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct SkillsListEntry {
@@ -518,14 +477,13 @@ pub struct SkillsListEntry {
     pub skills: Vec<SkillMetadata>,
 }
 
-/// Definition `v2/SkillMetadata`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct SkillMetadata {
     pub name: String,
     pub description: String,
-    /// Whether the user has it turned on, as only then may a message name it.
+    /// Only then may a message name it.
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_description: Option<String>,
@@ -533,7 +491,6 @@ pub struct SkillMetadata {
     pub interface: Option<SkillInterface>,
 }
 
-/// Definition `v2/SkillInterface`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -542,7 +499,7 @@ pub struct SkillInterface {
     pub short_description: Option<String>,
 }
 
-/// Definitions `v2/ThreadGoalGetResponse` and `v2/ThreadGoalSetResponse`: the conversation's goal, if it has one.
+/// Definitions `v2/ThreadGoalGetResponse` and `v2/ThreadGoalSetResponse`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct GoalResponse {
@@ -554,11 +511,10 @@ pub struct GoalResponse {
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct GoalClearResponse {
-    /// Whether there was a goal to clear.
     pub cleared: bool,
 }
 
-/// Definition `v2/ThreadGoal`, as far as saying what it is and where it stands.
+/// Definition `v2/ThreadGoal`.
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct Goal {
@@ -586,31 +542,29 @@ pub enum GoalStatus {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ModelEntry {
-    /// By which a turn is set to run on it.
+    /// The id a turn is set to run on it by.
     pub model: String,
     pub display_name: String,
     pub description: String,
-    /// Whether a turn that names no model runs on it.
     #[serde(default)]
     pub is_default: bool,
     pub supported_reasoning_efforts: Vec<ReasoningEffortOption>,
     pub default_reasoning_effort: String,
     #[serde(default)]
     pub service_tiers: Vec<ServiceTier>,
-    /// The ids of the service tiers that a Codex older than `service_tiers` lists instead.
+    /// A Codex older than `service_tiers` lists the tiers' ids here instead.
     #[serde(default)]
     pub additional_speed_tiers: Vec<String>,
     #[serde(default)]
     pub default_service_tier: Option<String>,
 }
 
-/// Definition `v2/ReasoningEffortOption`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ReasoningEffortOption {
     pub reasoning_effort: String,
-    /// Read for its being there, as T3 Code shows an effort by its name alone.
+    /// Read only for its being there.
     #[serde(rename = "description")]
     pub _description: String,
 }
@@ -629,21 +583,19 @@ pub struct ServiceTier {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct AccountResponse {
-    /// The account signed in, if any is.
     pub account: Option<Account>,
     /// Whether the model provider Codex is set up for needs a sign-in to OpenAI.
     pub requires_openai_auth: bool,
 }
 
-/// Definition `v2/Account`: someone signed in, in each of the ways the schema gives, read as far as to know it is one
-/// of them, so that anything else is not taken for a sign-in.
+/// Read only as far as to know it is one of the schema's ways of signing in, so that anything else is not taken for a
+/// sign-in.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Account {
     ApiKey,
-    /// A ChatGPT account, which the schema always gives an email, null or not, and a plan; Lithium reads neither, but
-    /// for their being there.
+    /// The schema always gives an email, null or not, and a plan; Lithium reads neither, but for their being there.
     Chatgpt {
         #[serde(rename = "email", deserialize_with = "nullable")]
         _email: Option<String>,
@@ -660,16 +612,13 @@ fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(given: D) -> 
 }
 
 impl AccountResponse {
-    /// Whether Codex has what it needs to take a message: someone signed in, with an API key or an account, or a
-    /// provider that needs no sign-in to OpenAI.
     pub fn signed_in(&self) -> bool {
         self.account.is_some() || !self.requires_openai_auth
     }
 }
 
-/// Definitions `v2/ThreadStartResponse` and `v2/ThreadResumeResponse`, which agree in what Lithium reads. What
-/// they say the conversation runs on is read only to be shown, so it is read leniently: one Lithium cannot read is
-/// none, and the conversation is loaded all the same.
+/// Definitions `v2/ThreadStartResponse` and `v2/ThreadResumeResponse`, which agree in what Lithium reads. What the
+/// conversation runs on is only shown, so it is read leniently, and one Lithium cannot read is none.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -689,14 +638,13 @@ pub struct ThreadResponse {
 #[serde(untagged)]
 pub enum Approval {
     Named(ApprovalName),
-    /// Codex's granular policy, which says for each kind of request whether it asks, and is shown by its kind alone.
     Granular {
         #[serde(rename = "granular")]
         _granular: Value,
     },
 }
 
-/// The policies of definition `v2/AskForApproval` that have a name.
+/// The named policies of definition `v2/AskForApproval`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub enum ApprovalName {
@@ -731,8 +679,8 @@ pub enum SandboxKind {
     Other,
 }
 
-/// A value of the shape `T`, or else `None`, as for a value that is missing. It is taken unparsed, so that one that
-/// `serde_json`'s values cannot hold, such as a number out of range, is one more that is not of the shape.
+/// `None` for a value of any other shape, as for one that is missing. Taken unparsed, so that a value `serde_json`'s
+/// values cannot hold, such as a number out of range, is one more that is not of the shape.
 fn lenient<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(given: D) -> Result<Option<T>, D::Error> {
     Ok(Option::<Box<RawValue>>::deserialize(given)?.and_then(|raw| serde_json::from_str(raw.get()).ok()))
 }
@@ -744,21 +692,20 @@ pub struct ThreadRef {
     pub id: String,
 }
 
-/// Definition `v2/TurnStartResponse`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct TurnStartResponse {
     pub turn: TurnRef,
 }
 
-/// Definition `v2/Turn`, as far as naming it.
+/// Definition `v2/Turn`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct TurnRef {
     pub id: String,
 }
 
-/// The kinds of request Lithium answers, each of a turn. Definition `ServerRequest`, by `method`.
+/// The kinds of definition `ServerRequest` Lithium answers, each of a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asking {
     Command,
@@ -768,7 +715,6 @@ pub enum Asking {
 }
 
 impl Asking {
-    /// The kind of request whose method is `method`, if Lithium answers it.
     fn of(method: &str) -> Option<Self> {
         Some(match method {
             "item/commandExecution/requestApproval" => Self::Command,
@@ -779,8 +725,8 @@ impl Asking {
         })
     }
 
-    /// Where a request of this kind names its turn: a tool server's request is of the conversation, as Codex names
-    /// its turn only where it can tell which turn the tool server asked in.
+    /// A tool server's request is of the conversation, as Codex names its turn only where it can tell which turn the
+    /// tool server asked in.
     pub fn place(self) -> Place {
         match self {
             Self::Elicitation => Place::Conversation,
@@ -788,7 +734,6 @@ impl Asking {
         }
     }
 
-    /// The whole of `message`, a request of this kind.
     pub fn read(self, message: &Unread) -> Result<ServerRequest, DecodeError> {
         Ok(match self {
             Self::Command => ServerRequest::Command(message.read()?),
@@ -799,7 +744,6 @@ impl Asking {
     }
 }
 
-/// What Codex asks of Lithium, besides whose it is. Definition `ServerRequest`, each by its `method`.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Serialize))]
 #[cfg_attr(test, serde(tag = "method", content = "params"))]
@@ -814,21 +758,21 @@ pub enum ServerRequest {
     Elicitation(ElicitationParams),
 }
 
-/// Definition `McpServerElicitationRequestParams`, as far as answering it: a tool server's request for the user's
-/// word, which Codex makes before it calls one of the server's tools.
+/// Definition `McpServerElicitationRequestParams`: a tool server's request for the user's word, which Codex makes
+/// before it calls one of the server's tools.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ElicitationParams {
     pub server_name: String,
-    /// What the user is to fill in: a form, or a page to visit, or another of Codex's.
+    /// A form, a page to visit, or another of Codex's.
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     /// For a form, what it asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_schema: Option<Value>,
-    /// What the tool server says of the request besides, such as whether it may be allowed for the session.
+    /// Such as whether it may be allowed for the session.
     #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
 }
@@ -838,19 +782,18 @@ pub struct ElicitationParams {
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct CommandApprovalParams {
-    /// The call the request is of, which may run more than the command asked about.
+    /// The call may run more than the command asked about.
     pub item_id: String,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
-    /// The host the command asks to reach, when it is that which is asked.
+    /// When reaching it is what is asked.
     #[serde(default)]
     pub network_approval_context: Option<NetworkContext>,
     /// The hosts Codex offers to let the command reach, or not, from then on, each as Codex writes it.
     #[serde(default)]
     pub proposed_network_policy_amendments: Option<Vec<Value>>,
-    /// Codex's own words for why it asks.
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -870,7 +813,7 @@ pub struct NetworkContext {
 #[serde(rename_all = "camelCase")]
 pub struct FileChangeApprovalParams {
     pub item_id: String,
-    /// A folder under which Codex asks to write anything for the rest of the session.
+    /// Codex asks to write anything under it for the rest of the session.
     #[serde(default)]
     pub grant_root: Option<String>,
     #[serde(default)]
@@ -883,12 +826,12 @@ pub struct FileChangeApprovalParams {
 #[serde(rename_all = "camelCase")]
 pub struct PermissionsApprovalParams {
     pub item_id: String,
-    /// The folder against which the paths asked for are resolved.
+    /// The paths asked for are resolved against it.
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
-    /// What Codex asks to be granted, which allowing it grants as asked, and which [`PermissionProfile`] reads.
+    /// Allowing grants it as asked; [`PermissionProfile`] reads it.
     pub permissions: Value,
 }
 
@@ -942,7 +885,6 @@ pub enum Access {
     Deny,
 }
 
-/// Definition `v2/FileSystemPath`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -978,19 +920,19 @@ pub struct DecisionResponse {
     pub decision: Decision,
 }
 
-/// Definitions `CommandExecutionApprovalDecision` and `FileChangeApprovalDecision`, of which Lithium gives the
-/// three that keep no rule beyond the session.
+/// Definitions `CommandExecutionApprovalDecision` and `FileChangeApprovalDecision`, of which Lithium gives the three
+/// that keep no rule beyond the session.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Decision {
     Accept,
-    /// Accepted, and Codex runs the same command or makes the same edit again in this session without asking.
+    /// Codex then runs the same command or makes the same edit again in this session without asking.
     AcceptForSession,
     /// Codex does without it, and carries on with the turn.
     Decline,
 }
 
-/// Definition `PermissionsRequestApprovalResponse`: the permissions granted, and for how long.
+/// Definition `PermissionsRequestApprovalResponse`.
 #[derive(Debug, Serialize)]
 pub struct PermissionsResponse<'a> {
     pub permissions: &'a Value,
@@ -1014,9 +956,9 @@ pub struct ElicitationResponse {
 #[serde(rename_all = "camelCase")]
 pub enum ElicitationAction {
     Accept,
-    /// The user's refusal, which a tool server may keep.
+    /// A tool server may keep it.
     Decline,
-    /// No answer, which nothing keeps.
+    /// Nothing keeps it.
     Cancel,
 }
 
@@ -1028,7 +970,7 @@ pub enum Scope {
     Session,
 }
 
-/// The kinds of notification Lithium follows. Definition `ServerNotification`, by `method`.
+/// The kinds of definition `ServerNotification` Lithium follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Telling {
     TurnStarted,
@@ -1048,7 +990,6 @@ pub enum Telling {
 }
 
 impl Telling {
-    /// The kind of notification whose method is `method`, if Lithium follows it.
     fn of(method: &str) -> Option<Self> {
         Some(match method {
             "turn/started" => Self::TurnStarted,
@@ -1069,7 +1010,6 @@ impl Telling {
         })
     }
 
-    /// Where a notification of this kind names its turn.
     pub fn place(self) -> Place {
         match self {
             Self::TurnStarted | Self::TurnCompleted => Place::Turn,
@@ -1081,7 +1021,6 @@ impl Telling {
         }
     }
 
-    /// The whole of `message`, a notification of this kind.
     pub fn read(self, message: &Unread) -> Result<Notification, DecodeError> {
         Ok(match self {
             Self::TurnStarted => Notification::TurnStarted,
@@ -1102,13 +1041,12 @@ impl Telling {
     }
 }
 
-/// What Codex tells Lithium, as far as the conversation goes, besides whose it is. Definition
-/// `ServerNotification`, each by its `method`.
+/// Definition `ServerNotification`, as far as the conversation goes.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Serialize))]
 #[cfg_attr(test, serde(tag = "method", content = "params"))]
 pub enum Notification {
-    /// Codex began the turn, which tells nothing more once the turn is known to be this one.
+    /// Tells nothing more once the turn is known to be this one.
     #[cfg_attr(test, serde(rename = "turn/started"))]
     TurnStarted,
     #[cfg_attr(test, serde(rename = "turn/completed"))]
@@ -1127,23 +1065,22 @@ pub enum Notification {
     Error(ErrorNotification),
     #[cfg_attr(test, serde(rename = "serverRequest/resolved"))]
     ServerRequestResolved(ResolvedNotification),
-    /// What Codex says, unasked, of the limits on the account it runs under, which is no conversation's.
+    /// Said unasked, of the account Codex runs under, which is no conversation's.
     #[cfg_attr(test, serde(rename = "account/rateLimits/updated"))]
     RateLimitsUpdated(RateLimitsNotification),
-    /// What the conversation runs on changed, as a turn started on another model or mode changes it.
+    /// As a turn started on another model or mode changes it.
     #[cfg_attr(test, serde(rename = "thread/settings/updated"))]
     ThreadSettingsUpdated(SettingsNotification),
-    /// The conversation's goal was set or changed, by Lithium or by Codex.
+    /// By Lithium or by Codex.
     #[cfg_attr(test, serde(rename = "thread/goal/updated"))]
     GoalUpdated(GoalUpdatedNotification),
     #[cfg_attr(test, serde(rename = "thread/goal/cleared"))]
     GoalCleared,
-    /// What the turn's requests have used of the model's context window.
     #[cfg_attr(test, serde(rename = "thread/tokenUsage/updated"))]
     TokenUsageUpdated(TokenUsageNotification),
 }
 
-/// Definition `v2/ThreadTokenUsageUpdatedNotification`, but for its ids, which say whose it is.
+/// Definition `v2/ThreadTokenUsageUpdatedNotification`, but for its ids.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -1151,8 +1088,6 @@ pub struct TokenUsageNotification {
     pub token_usage: ThreadTokenUsage,
 }
 
-/// Definition `v2/ThreadTokenUsage`, as far as what the last request used and the size of the model's window, which
-/// is all T3 Code shows of it.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -1162,7 +1097,6 @@ pub struct ThreadTokenUsage {
     pub model_context_window: Option<u64>,
 }
 
-/// Definition `v2/TokenUsageBreakdown`, as far as its total.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -1170,7 +1104,7 @@ pub struct TokenUsageBreakdown {
     pub total_tokens: u64,
 }
 
-/// Definition `v2/ThreadGoalUpdatedNotification`, but for whose it is.
+/// Definition `v2/ThreadGoalUpdatedNotification`, but for its ids.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct GoalUpdatedNotification {
@@ -1184,7 +1118,6 @@ pub struct TurnNotification {
     pub turn: Turn,
 }
 
-/// Definition `v2/Turn`, but for its id, which says whose it is.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct Turn {
@@ -1193,7 +1126,6 @@ pub struct Turn {
     pub error: Option<TurnError>,
 }
 
-/// Definition `v2/TurnStatus`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -1206,7 +1138,6 @@ pub enum TurnStatus {
     Other,
 }
 
-/// Definition `v2/TurnError`.
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct TurnError {
@@ -1221,7 +1152,6 @@ pub struct ItemNotification {
     pub item: ThreadItem,
 }
 
-/// Definition `v2/ThreadItem`, of which Lithium shows these kinds.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -1229,11 +1159,11 @@ pub enum ThreadItem {
     AgentMessage {
         id: String,
         text: String,
-        /// Whether the message is the turn's answer, or what Codex says on the way to it; Codex does not always say.
+        /// The turn's answer, or what Codex says on the way to it; Codex does not always say.
         #[serde(default)]
         phase: Option<MessagePhase>,
     },
-    /// The plan Codex proposes while it plans, whole once it completes.
+    /// Whole once it completes.
     Plan {
         id: String,
         text: String,
@@ -1280,16 +1210,15 @@ pub enum ThreadItem {
         id: String,
         path: String,
     },
-    /// Codex compacting the conversation's context.
     ContextCompaction {
         id: String,
     },
-    /// What a conversation's turn was given to work on: for a subagent's conversation, what its parent sent it.
+    /// For a subagent's conversation, what its parent sent it.
     UserMessage {
         content: Vec<UserContent>,
     },
-    /// A call of Codex's tools for its subagents, as the first kind of them names them: to start one, which names
-    /// the conversation each runs in once the call completes, to send one more, to wait for one, and the rest.
+    /// A call of the first kind of Codex's tools for its subagents. A start names the conversation each runs in once
+    /// the call completes.
     #[serde(rename_all = "camelCase")]
     CollabAgentToolCall {
         id: String,
@@ -1297,10 +1226,10 @@ pub enum ThreadItem {
         receiver_thread_ids: Vec<String>,
         #[serde(default)]
         prompt: Option<String>,
-        /// The model a subagent it starts runs on, or nothing, as Codex leaves it until the call completes.
+        /// Codex leaves it empty until the call completes.
         #[serde(default)]
         model: Option<String>,
-        /// Where each subagent the call is about stands, by the conversation it runs in, as far as Codex knows.
+        /// By the conversation each runs in, as far as Codex knows.
         agents_states: BTreeMap<String, AgentState>,
     },
     /// A subagent's start or end, as the second kind of Codex's tools for its subagents tells it.
@@ -1308,9 +1237,8 @@ pub enum ThreadItem {
     SubAgentActivity {
         id: String,
         kind: ActivityKind,
-        /// The conversation the subagent runs in.
         agent_thread_id: String,
-        /// The subagent's name, as the path of names from the first conversation down to it.
+        /// The path of names from the first conversation down to it.
         agent_path: String,
         #[serde(default)]
         model: Option<String>,
@@ -1319,7 +1247,6 @@ pub enum ThreadItem {
     Other,
 }
 
-/// Definition `v2/MessagePhase`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "snake_case")]
@@ -1330,7 +1257,7 @@ pub enum MessagePhase {
     Other,
 }
 
-/// Definition `v2/UserInput`, as Lithium reads it in a conversation's turn: its text.
+/// Definition `v2/UserInput`, as read in a conversation's turn.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -1391,8 +1318,7 @@ pub enum ActivityKind {
     Other,
 }
 
-/// Definition `v2/CommandAction`: one of the commands a shell command is made of, as Codex parsed it, each kind of
-/// which gives the command's own text.
+/// One of the commands a shell command is made of, as Codex parsed it; each kind gives that command's own text.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct CommandAction {
@@ -1425,12 +1351,11 @@ pub struct FileChange {
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct McpResult {
-    /// The tool's content blocks, which the schema leaves open, and of which Lithium keeps text.
+    /// The schema leaves the blocks open; Lithium keeps their text.
     pub content: Vec<serde_json::Value>,
 }
 
 impl McpResult {
-    /// The text of each block of text, in order.
     pub fn texts(&self) -> impl Iterator<Item = &str> {
         self.content.iter().filter(|block| block["type"] == "text").filter_map(|block| block["text"].as_str())
     }
@@ -1454,13 +1379,12 @@ pub struct SummaryPartNotification {
     pub summary_index: i64,
 }
 
-/// Definition `v2/ErrorNotification`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorNotification {
     pub error: TurnError,
-    /// Whether Codex is trying again, so that the turn goes on.
+    /// Codex is trying again, so the turn goes on.
     pub will_retry: bool,
 }
 
@@ -1472,8 +1396,7 @@ pub struct SettingsNotification {
     pub thread_settings: ThreadSettings,
 }
 
-/// Definition `v2/ThreadSettings`, as far as what it says the conversation runs on, which is read as leniently as
-/// [`ThreadResponse`] reads it.
+/// Read as leniently as [`ThreadResponse`] reads it.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -1494,8 +1417,8 @@ pub struct RateLimitsNotification {
     pub rate_limits: RateLimitSnapshot,
 }
 
-/// Definition `v2/GetAccountRateLimitsResponse`, as far as the snapshots of the limits: the one Codex keeps for older
-/// clients, and those of every limit by its id, among which Codex's own is the one Lithium shows.
+/// Definition `v2/GetAccountRateLimitsResponse`: the snapshot Codex keeps for older clients, and those of every limit
+/// by its id.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -1507,17 +1430,14 @@ pub struct RateLimitsResponse {
 }
 
 impl RateLimitsResponse {
-    /// The snapshot of Codex's own limit, as T3 Code picks it: the one of that id, where Codex gives them by id, and
-    /// else the one it keeps for older clients.
     pub fn codex(self) -> Option<RateLimitSnapshot> {
         self.rate_limits_by_limit_id.and_then(|mut by_id| by_id.remove("codex")).or(self.rate_limits)
     }
 }
 
-/// Definition `v2/RateLimitSnapshot`, as far as its windows and whether they are of Codex's own limit. What it says
-/// of the plan, its credits, and its spending is the account's, and is not read; nor is what it calls the limit,
-/// which may name the account's workspace or plan. Each window is read by itself, so one Lithium cannot read costs
-/// only itself.
+/// What it says of the plan, its credits, and its spending is the account's, and is not read; nor is what it calls the
+/// limit, which may name the account's workspace or plan. Each window is read by itself, so one Lithium cannot read
+/// costs only itself.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -1531,9 +1451,8 @@ pub struct RateLimitSnapshot {
     pub secondary: Option<RateLimitWindow>,
 }
 
-/// The id of a snapshot's limit, as far as whether it is Codex's own, which every plan has: an id is otherwise kept
-/// by no one, since it is the provider's word for something of the account. Any id there is read as one or the other,
-/// and one Lithium cannot read as `codex` is another limit's.
+/// Only whether it is Codex's own is kept, since any other id is the provider's word for something of the account. An
+/// id Lithium cannot read as `codex` is another limit's.
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(Serialize))]
 pub enum LimitId {
@@ -1551,7 +1470,7 @@ impl<'de> Deserialize<'de> for LimitId {
     }
 }
 
-/// Definition `v2/RateLimitWindow`. Each member is read by itself, so one Lithium cannot read costs only itself.
+/// Each member is read by itself, so one Lithium cannot read costs only itself.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -1580,8 +1499,8 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
 
-    /// The schema the types are held to: `schema/schema.json`, or the file `LITHIUM_CODEX_SCHEMA` names, as
-    /// `bin/codex-schema --check` names one it has just made from a newer Codex.
+    /// Or the file `LITHIUM_CODEX_SCHEMA` names, as `bin/codex-schema --check` names one it has just made from a newer
+    /// Codex.
     fn schema() -> Value {
         let text = match std::env::var_os("LITHIUM_CODEX_SCHEMA") {
             Some(path) => std::fs::read_to_string(path).expect("the schema named can be read"),
@@ -1590,18 +1509,16 @@ mod tests {
         serde_json::from_str(&text).expect("the schema is JSON")
     }
 
-    /// Whether a value is what Codex writes, so that only what Lithium reads of it need be there, or what
-    /// Lithium writes, which must hold everything the schema requires. A value read may be asked of one member alone,
-    /// by its path, whether the schema requires it.
+    /// What Codex writes need hold only what Lithium reads of it; what Lithium writes must hold everything the schema
+    /// requires. A value read may be asked of one member alone, by its path, whether the schema requires it.
     #[derive(Clone, Copy, PartialEq)]
     enum Direction<'p> {
         Read(Option<&'p str>),
         Written,
     }
 
-    /// Checks `value` against `schema`, a part of `root`, as `direction` says, reporting where it fails by `path`.
-    /// A member that no part of the schema applying to the value names fails, unless the schema says what other
-    /// members may be, so that a field misspelt, or one a newer Codex drops, is caught.
+    /// A member that no part of the schema applying to the value names fails, unless the schema says what other members
+    /// may be, so that a field misspelt, or one a newer Codex drops, is caught.
     fn check(root: &Value, schema: &Value, value: &Value, direction: Direction, path: &str) -> Result<(), String> {
         let known = fits(root, schema, value, direction, path)?;
         if let (Value::Object(members), Known::Named(names)) = (value, known)
@@ -1612,7 +1529,6 @@ mod tests {
         Ok(())
     }
 
-    /// Which members of an object the parts of a schema that apply to it account for.
     enum Known<'a> {
         Named(BTreeSet<&'a str>),
         Any,
@@ -1628,9 +1544,7 @@ mod tests {
         }
     }
 
-    /// Checks `value` against `schema` alone, leaving its unnamed members to `check`, and says which members the
-    /// schema accounts for: its own properties, and those of what it refers to, of every part of it, and of each
-    /// branch of a union that the value matches.
+    /// Leaves the value's unnamed members to `check`.
     fn fits<'a>(
         root: &'a Value,
         schema: &'a Value,
@@ -1753,7 +1667,6 @@ mod tests {
         Ok(known)
     }
 
-    /// Checks `value` against the definition `name` of the schema `root`, collecting the failure in `failures`.
     fn holds(root: &Value, failures: &mut Vec<String>, name: &str, value: &Value, direction: Direction) {
         let Some(definition) = root.pointer(&format!("/definitions/{name}")) else {
             failures.push(format!("{name} is not in the schema; add it to examples/codex-schema.rs"));
@@ -1768,13 +1681,11 @@ mod tests {
         serde_json::to_value(serializable).unwrap()
     }
 
-    /// Settings for a thread, as the daemon gives them.
     fn config() -> Config {
         let server = json!({"command": "/bin/lithiumd", "args": ["tools"], "env": {"LITHIUM_TOOLS": "token"}});
         Config::from_iter([("mcp_servers.lithium".to_owned(), server)])
     }
 
-    /// Every message Lithium writes, as it writes it.
     fn written() -> Vec<(&'static str, Value)> {
         let thread = || "thread".to_owned();
         let mut requests = vec![
@@ -1893,13 +1804,10 @@ mod tests {
         written
     }
 
-    /// How Lithium reads a line of a message: what it read, written again as the test-only `Serialize` writes it,
-    /// or why it could not.
+    /// What it read, written again as the test-only `Serialize` writes it, or why it could not.
     type Reader = fn(&str) -> Result<Value, String>;
 
-    /// A line read as Lithium reads what Codex writes, through [`Incoming::read`] and then whole: what it read,
-    /// with the ids that say whose it is put back where Codex gave them; or why it could not, as it cannot when the
-    /// line does not say whose it is, which Lithium passes over as not this turn's.
+    /// It cannot read a line that does not say whose it is, which Lithium passes over as not this turn's.
     fn incoming(line: &str) -> Result<Value, String> {
         let (read, about, place) = match Incoming::read(line) {
             Ok(Incoming::Request { id, kind, message }) => {
@@ -1924,8 +1832,6 @@ mod tests {
         Ok(with_ids(read, &conversation, turn.as_deref(), place))
     }
 
-    /// `line`, a request or notification without Codex's ids for the conversation and turn it is of, with them, at
-    /// `place`.
     fn with_ids(mut line: Value, conversation: &str, turn: Option<&str>, place: Place) -> Value {
         if place == Place::Account {
             return line;
@@ -1940,20 +1846,16 @@ mod tests {
         line
     }
 
-    /// `line`, a notification Lithium reads written without its ids, with them, as of the turn "turn" of the
-    /// conversation "thread".
     fn told(line: Value) -> Value {
         let place = Telling::of(line["method"].as_str().unwrap()).unwrap().place();
         with_ids(line, "thread", Some("turn"), place)
     }
 
-    /// A line read as Lithium reads an answer, or a part of a message, of the type `T`.
     fn typed<T: DeserializeOwned + Serialize>(line: &str) -> Result<Value, String> {
         serde_json::from_str::<T>(line).map(value).map_err(|error| error.to_string())
     }
 
-    /// Every member within `value`, at `path` as `check` names it and `pointer` points to it: the pointer to the
-    /// object that holds it, its name, and its path.
+    /// Each as the pointer to the object that holds it, its name, and its path as `check` names it.
     fn members(value: &Value, pointer: &str, path: &str, found: &mut Vec<(String, String, String)>) {
         match value {
             Value::Object(members) => {
@@ -1972,9 +1874,6 @@ mod tests {
         }
     }
 
-    /// Checks `line`, a message of the definition `name` that Lithium reads with `reader`, against `root`: that the
-    /// schema has every member of it, that the real reader reads it back as it was written, and that wherever the
-    /// schema lets one of its members be absent or null, Lithium still reads the message.
     fn read_check(root: &Value, failures: &mut Vec<String>, name: &str, line: &Value, reader: Reader) {
         holds(root, failures, name, line, Direction::Read(None));
         match reader(&line.to_string()) {
@@ -1999,7 +1898,6 @@ mod tests {
         }
     }
 
-    /// Every message Lithium reads, with every member it reads, of every kind and status it tells apart.
     fn read() -> Vec<(&'static str, Value, Reader)> {
         let turn = || "turn".to_owned();
         let user_agent = "lithium/0.173.0 (Linux)".to_owned();
@@ -2318,9 +2216,6 @@ mod tests {
         read
     }
 
-    /// The types are Codex's own: every message Lithium writes is one the schema describes, whole, and every member
-    /// Lithium reads is one the schema has, of the type it gives, as is every kind and status Lithium tells
-    /// apart.
     #[test]
     fn every_message_lithium_speaks_is_held_to_codexs_schema() {
         let (root, mut failures) = (schema(), Vec::new());
@@ -2340,8 +2235,6 @@ mod tests {
         );
     }
 
-    /// A check that let anything through would hold nothing, so it is seen to catch a member misspelt, a value of
-    /// the wrong type, an unknown kind, and a required member left out.
     #[test]
     fn the_check_catches_what_does_not_match() {
         let started = |item: Value| json!({"method": "item/started", "params": {"turnId": "turn", "item": item}});
@@ -2390,7 +2283,6 @@ mod tests {
         }
     }
 
-    /// The failures of every message Lithium reads, held to `root`.
     fn read_failures(root: &Value) -> Vec<String> {
         let mut failures = Vec::new();
         for (name, line, reader) in read() {
@@ -2399,7 +2291,6 @@ mod tests {
         failures
     }
 
-    /// The schema with its `agentMessage` item changed by `change`.
     fn with_agent_message(change: impl FnOnce(&mut Value, &mut Vec<Value>)) -> Value {
         let mut root = schema();
         let branches = root.pointer_mut("/definitions/v2/ThreadItem/oneOf").and_then(Value::as_array_mut).unwrap();
@@ -2413,8 +2304,6 @@ mod tests {
         root
     }
 
-    /// A schema that lets a member Lithium reads be null, or absent, or that gives a kind of message Lithium reads
-    /// a second shape without it, is one Lithium cannot follow, so the check fails against it.
     #[test]
     fn the_check_fails_where_codex_may_leave_out_what_lithium_reads() {
         let nullable = with_agent_message(|branch, _| branch["properties"]["text"]["type"] = json!(["string", "null"]));

@@ -1,11 +1,7 @@
-//! What an agent is told of where it runs and of how to use the daemon's tools, in T3 Code's words, from its
-//! `runtimeInstructions.ts` and `orchestrationInstructions.ts`, with Lithium's name and tools in place of T3 Code's
-//! and every sentence about a tool or feature Lithium lacks left out, as `SOURCES.md` beside this file records. Each
-//! provider's adapter says only how its program is handed this.
+//! The text is T3 Code's, with Lithium's name and tools in place of its own and what Lithium lacks left out, as
+//! `SOURCES.md` beside this file records.
 
-/// What an agent of one session is told: of the program it runs in, `harness`; of `model` and `effort`, where its
-/// program takes them from Lithium for each turn rather than choosing them itself; and how to use the daemon's tools,
-/// where they are attached to the session.
+/// `model` and `effort` only where the program takes them from Lithium for each turn rather than choosing them itself.
 pub(crate) struct Guidance<'a> {
     pub(crate) harness: &'a str,
     pub(crate) model: Option<&'a str>,
@@ -13,18 +9,15 @@ pub(crate) struct Guidance<'a> {
     pub(crate) tools: Tools,
 }
 
-/// Whether the daemon's tools are attached to a session, and how its program offers them to the agent.
 #[derive(Clone, Copy)]
 pub(crate) enum Tools {
     Absent,
-    /// Offered with the program's own.
     Attached,
-    /// Held back until the agent loads them, as Claude Code holds back tool servers' tools behind its ToolSearch.
+    /// Held back until the agent loads them, as Claude Code holds tool servers' tools behind its ToolSearch.
     Deferred,
 }
 
 impl Guidance<'_> {
-    /// Where the agent runs, and, with the tools attached, how it links pull requests.
     pub(crate) fn runtime(&self) -> String {
         let model =
             self.model.map(single_line).filter(|model| !model.is_empty() && model != "auto" && model != "default");
@@ -42,8 +35,6 @@ impl Guidance<'_> {
         }
     }
 
-    /// How to use the daemon's tools, in sections each short enough for Codex to take as one entry of its context, or
-    /// none without the tools.
     pub(crate) fn orchestration(&self) -> Vec<&'static str> {
         match self.tools {
             Tools::Absent => Vec::new(),
@@ -52,14 +43,13 @@ impl Guidance<'_> {
         }
     }
 
-    /// The whole, as one text, for a program that takes it so.
     pub(crate) fn text(&self) -> String {
         let runtime = self.runtime();
         std::iter::once(runtime.as_str()).chain(self.orchestration()).collect::<Vec<_>>().join("\n\n")
     }
 }
 
-/// `text` on one line, its runs of whitespace each made one space, so that it cannot add a line of its own.
+/// So that it cannot add a line of its own.
 fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -114,5 +104,4 @@ const ORCHESTRATION: [&str; 2] = [
      - Lithium tools may load late. Try the name once before you call it absent.",
 ];
 
-/// Told only where the tools are held back, as T3 Code tells Claude, whose Claude Code holds them back.
 const DEFERRED: &str = "Lithium MCP tools are deferred: load one with ToolSearch before you call it.";

@@ -1,8 +1,3 @@
-//! Claude writing, as T3 Code runs it: `claude -p` once, on the model chosen, under the account's own `--settings`,
-//! with no tools, slash commands, hooks, or tool servers but those its own settings would force, keeping no session,
-//! and answering in the shape a schema gives. The images the user attached go with the prompt as Claude takes them
-//! inline.
-
 use super::{WRITING_LIMIT, Write, Writing, given, said, variables};
 use crate::accounts::Launching;
 use crate::claude::launch;
@@ -16,11 +11,9 @@ use std::sync::Arc;
 
 const NO_SESSION_PERSISTENCE: &str = "--no-session-persistence";
 
-/// What a `claude` too old for [`NO_SESSION_PERSISTENCE`] says of it, as T3 Code knows it, which is run again without.
+/// What a `claude` too old for `NO_SESSION_PERSISTENCE` prints; the run is then made again without it.
 const NO_SESSION_PERSISTENCE_REJECTED: &str = "error: unknown option '--no-session-persistence'";
 
-/// How Claude writes, run as the user's own program by `git`, as `gh` is, under the variables of the account
-/// `launching` starts, saying why it did not with the account's values hidden.
 pub fn claude(git: &Git, launching: Launching) -> Write {
     let git = git.clone();
     Arc::new(move |writing| {
@@ -32,7 +25,6 @@ pub fn claude(git: &Git, launching: Launching) -> Write {
     })
 }
 
-/// What one run of `claude` came to: whether it succeeded, and what it printed and said.
 struct Ran {
     success: bool,
     code: Option<i32>,
@@ -40,7 +32,6 @@ struct Ran {
     stderr: String,
 }
 
-/// Writes as `writing` asks, under `variables` and the settings the account's launch `arguments` give.
 async fn write(
     git: &Git,
     variables: &[(String, OsString)],
@@ -87,8 +78,6 @@ async fn write(
     }
 }
 
-/// Runs `claude` once in `folder`, with `images` if there are any, and again without keeping no session where the
-/// `claude` is too old to be asked not to.
 async fn attempt(
     git: &Git,
     variables: &[(String, OsString)],
@@ -163,7 +152,6 @@ async fn run(
     Ok(Ran { success: ran.status.success(), code: ran.status.code(), stdout, stderr })
 }
 
-/// The images of `writing`, each as Claude takes one inline, or `None` where there are none it can be shown.
 async fn image_blocks(writing: &Writing) -> Option<Vec<Value>> {
     let mut blocks = Vec::new();
     for image in writing.images.iter().filter(|image| image.is_image()) {
@@ -174,7 +162,7 @@ async fn image_blocks(writing: &Writing) -> Option<Vec<Value>> {
     (!blocks.is_empty()).then_some(blocks)
 }
 
-/// What Claude said of its failure in what it printed, which it reports there rather than on its standard error.
+/// Claude reports its failure in what it prints rather than on its standard error.
 fn error_result(stdout: &str) -> Option<String> {
     let output: Value = serde_json::from_str(stdout).ok()?;
     let messages = match output {

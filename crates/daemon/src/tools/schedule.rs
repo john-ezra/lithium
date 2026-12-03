@@ -1,6 +1,3 @@
-//! `schedule_task`, `list_scheduled_tasks`, `delete_scheduled_task`, and `run_scheduled_task_now`: an agent makes,
-//! changes, reads, deletes, and runs the daemon's scheduled tasks, as T3 Code's tools of those names do.
-
 use super::Caller;
 use super::arguments::{invalid, text};
 use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
@@ -11,12 +8,11 @@ use lithium_protocol::{ProjectId, RunStatus, RuntimeMode, Schedule, ScheduleId, 
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
-/// The longest prompt and title an agent may give, and key it may name a call by, in characters.
+/// In characters. `REQUEST_LIMIT` is for the key a call may be named by.
 const PROMPT_LIMIT: usize = 120_000;
 const TITLE_LIMIT: usize = 512;
 const REQUEST_LIMIT: usize = 256;
 
-/// What a schedule may be, for an agent.
 const SCHEDULES: &str =
     "Trigger: {type:'interval',everyMs}, {type:'fixed_time',timeOfDay,weekdays?}, or {type:'once',runAt}.";
 
@@ -171,7 +167,6 @@ fn schedule(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-/// What a call of `schedule_task` with a `scheduledTaskId` changes of the task: only what it gives.
 struct Changes {
     prompt: Option<String>,
     schedule: Option<Schedule>,
@@ -180,10 +175,6 @@ struct Changes {
     bind: Option<bool>,
 }
 
-/// Changes the task `id` as `changes` say, for an agent in `parent`, as T3 Code's `updateScheduledTask` does: a task
-/// moved onto a thread starts none of its own, one moved off a thread starts each run's in a new worktree of its
-/// project, where the project holds worktrees, and its next run is reckoned again only if its schedule or whether it
-/// is enabled changed.
 async fn update(caller: &Caller, parent: &Thread, id: ScheduleId, changes: Changes) -> Result<ScheduledTask, Failure> {
     let existing = permitted(caller, parent, id)?;
     if changes.bind == Some(true) && existing.project != parent.project() {
@@ -285,14 +276,13 @@ fn run_now(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-/// The thread the call comes from, while there is one.
 fn calling(caller: &Caller) -> Result<Arc<Thread>, Failure> {
     let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
     caller.daemon.thread(caller.thread).ok_or_else(gone)
 }
 
-/// The task `id`, if the agent in `parent` may change it: one whose runs, and the thread it is bound to, run in modes
-/// no broader than the caller's, so that a change to its prompt runs no work beyond what the caller may do.
+/// Only a task whose runs and bound thread use modes no broader than the caller's, so that a changed prompt runs no
+/// work beyond what the caller may do.
 fn permitted(caller: &Caller, parent: &Thread, id: ScheduleId) -> Result<ScheduledTask, Failure> {
     let not_found = || Failure { code: "task_not_found", message: format!("Scheduled task {} was not found.", id.0) };
     let task = caller.daemon.schedules().get(id).ok_or_else(not_found)?;
@@ -305,7 +295,6 @@ fn permitted(caller: &Caller, parent: &Thread, id: ScheduleId) -> Result<Schedul
     Ok(task)
 }
 
-/// A call's argument `name` as a task's number, if given.
 fn task_id(arguments: &Map<String, Value>, name: &str) -> Result<Option<ScheduleId>, Failure> {
     match arguments.get(name) {
         None | Some(Value::Null) => Ok(None),
@@ -316,7 +305,6 @@ fn task_id(arguments: &Map<String, Value>, name: &str) -> Result<Option<Schedule
     }
 }
 
-/// A call's argument `name` as a boolean, if given.
 fn boolean(arguments: &Map<String, Value>, name: &str) -> Result<Option<bool>, Failure> {
     match arguments.get(name) {
         None | Some(Value::Null) => Ok(None),
@@ -325,7 +313,7 @@ fn boolean(arguments: &Map<String, Value>, name: &str) -> Result<Option<bool>, F
     }
 }
 
-/// The schedule `given` describes, as an object or, as some programs send one, its JSON text.
+/// Some programs send the schedule as its JSON text rather than an object.
 fn schedule_of(given: &Value) -> Result<Schedule, Failure> {
     let unreadable = || invalid(format!("`schedule` must be one of these. {SCHEDULES}"));
     let object = match given {
@@ -368,7 +356,6 @@ fn schedule_of(given: &Value) -> Result<Schedule, Failure> {
     Ok(schedule)
 }
 
-/// `task` as the tools tell of it.
 fn summary(task: &ScheduledTask) -> Value {
     let schedule = match &task.schedule {
         Schedule::Interval { every_ms } => json!({"type": "interval", "everyMs": every_ms}),
@@ -394,7 +381,6 @@ fn summary(task: &ScheduledTask) -> Value {
     })
 }
 
-/// How a task's last run went, as the tools name it.
 fn status_name(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Never => "never",

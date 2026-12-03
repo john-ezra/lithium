@@ -1,7 +1,5 @@
-//! The bridge, `lithiumd tools`: what a provider's program starts as a tool server, to reach the daemon's tools. It
-//! holds no logic of its own: it opens a tools connection to the socket its environment names, with the token there,
-//! and then passes every byte between its standard input and output and the connection, unchanged, until either
-//! side closes. It reads nothing but those two variables, and says nothing of either.
+//! The bridge holds no logic of its own: it passes every byte between its standard input and output and the connection,
+//! unchanged. It reads nothing but [`SOCKET`] and [`TOKEN`], and says nothing of either.
 
 use super::{SOCKET, TOKEN};
 use lithium_protocol::tools::{ToolsAnswer, ToolsHello};
@@ -12,11 +10,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
-/// What the bridge says, its one line on stderr, as it fails.
 const UNREACHED: &str = "lithiumd tools: cannot reach the daemon";
 const REFUSED: &str = "lithiumd tools: the daemon refused this tool server";
 
-/// Runs the bridge, returning once the connection has ended.
 pub fn bridge() -> ExitCode {
     let Some(socket) = std::env::var_os(SOCKET).filter(|socket| !socket.is_empty()) else {
         return failed(UNREACHED);
@@ -53,8 +49,8 @@ pub fn bridge() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Copies `from` to `to` until `from` ends, flushing each time it has read, so that no message waits in `to`. Not
-/// `io::copy`, which between a pipe and a socket has the kernel splice them, a call the bridge need not make.
+/// Flushes after each read, so that no message waits in `to`. Not `io::copy`, which between a pipe and a socket has the
+/// kernel splice them, a call the bridge need not make.
 fn copy_flushed(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
     let mut buffer = [0; 8192];
     loop {
@@ -72,8 +68,8 @@ fn failed(why: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Refuses the other end of `stream` unless it is of this user, as every client of the daemon does before it sends
-/// anything: what answers at a socket's path is not known to be the daemon until then, and it would read the token.
+/// Checked before anything is sent: what answers at a socket's path is not known to be the daemon until then, and it
+/// would read the token.
 fn own(stream: &UnixStream) -> io::Result<()> {
     LocalUser::current().check_peer(peer_user(stream.as_raw_fd())?)
 }

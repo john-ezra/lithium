@@ -1,6 +1,5 @@
-//! Daemons, each a process of its own, pairing over loopback through their own sockets, as `lithium pair` asks, into
-//! one group, and a client of one reaching another's threads over a link, as `lithium --on` does. Pairing over Tailscale asks a
-//! stand-in for `tailscale` on each daemon's `PATH`, which answers for loopback as the test writes.
+//! Each daemon is a process of its own. Pairing over Tailscale asks a stand-in for `tailscale` on each daemon's `PATH`,
+//! which answers for loopback as the test writes.
 
 mod client;
 
@@ -16,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// A daemon run as a process of this test's, at `path`, listening for other machines at `listen` if it names any.
 struct Daemon<'a> {
     path: &'a SocketPath,
     child: Child,
@@ -27,9 +25,8 @@ impl<'a> Daemon<'a> {
         Self::start_asking(path, listen, None)
     }
 
-    /// Starts a daemon as [`Self::start`] does, with `tailscale`, if given, the first folder on its `PATH`.
     fn start_asking(path: &'a SocketPath, listen: &str, tailscale: Option<&Path>) -> Self {
-        // The test agent, which writes nothing, writes in place of the user's provider, whose program would run.
+        // The test agent writes titles in place of the user's provider, whose program would otherwise run.
         std::fs::create_dir_all(path.state()).unwrap();
         let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
         std::fs::write(path.state().join("writer.json"), serde_json::to_vec(&writer).unwrap()).unwrap();
@@ -52,7 +49,6 @@ impl<'a> Daemon<'a> {
         Self { path, child }
     }
 
-    /// Asks the daemon `request` on a connection of its own, as `lithium pair` does.
     fn ask(&self, request: &MachinesRequest) -> MachinesAnswer {
         let began = Instant::now();
         let stream = loop {
@@ -70,7 +66,6 @@ impl<'a> Daemon<'a> {
         decode(&lines.next().unwrap().unwrap()).unwrap()
     }
 
-    /// Each member of the daemon's group but its own machine, as `lithium pair --list` asks.
     fn listed(&self) -> Vec<Member> {
         match self.ask(&MachinesRequest::List) {
             MachinesAnswer::Machines { members, .. } => members,
@@ -78,18 +73,15 @@ impl<'a> Daemon<'a> {
         }
     }
 
-    /// The members [`Self::listed`] says, each as one that has held no link, so that a list is told from another by
-    /// what is kept alone.
+    /// Each as one that has held no link, so that lists are compared by what is kept alone.
     fn members(&self) -> Vec<Member> {
         self.listed().into_iter().map(|listed| member(&listed.name, &listed.addresses)).collect()
     }
 
-    /// The member the daemon knows as `name`, as it is listed.
     fn member(&self, name: &str) -> Member {
         self.listed().into_iter().find(|listed| listed.name == name).unwrap()
     }
 
-    /// Stops the daemon as a signal does, and returns what it wrote to its log.
     fn stop(mut self) -> String {
         // SAFETY: kill takes integers and touches no memory, and the daemon is this test's child, not yet reaped.
         unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
@@ -110,7 +102,6 @@ impl Drop for Daemon<'_> {
     }
 }
 
-/// A code the target made for `name`, and where the target listens, once it does.
 fn code_for(target: &Daemon, name: &str) -> (PairingCode, SocketAddr) {
     let began = Instant::now();
     loop {
@@ -124,7 +115,6 @@ fn code_for(target: &Daemon, name: &str) -> (PairingCode, SocketAddr) {
     }
 }
 
-/// The private key in the key file of the daemon at `path`, as the file writes it.
 fn private_key(path: &SocketPath) -> String {
     let file = std::fs::read_to_string(path.state().join("machines/key")).unwrap();
     let file: serde_json::Value = serde_json::from_str(&file).unwrap();
@@ -155,8 +145,6 @@ fn neither_daemon_logs_a_code_or_a_key_as_they_pair() {
     }
 }
 
-/// A member known as `name`, dialed at `addresses`, switched on, with no agent link, that has held no link with this
-/// machine.
 fn member(name: &str, addresses: &[SocketAddr]) -> Member {
     let addresses = addresses.to_vec();
     Member {
@@ -170,8 +158,8 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
     }
 }
 
-/// Waits for `holds` to, asking again until it does or a minute has gone, since what one member changes reaches the
-/// others as they exchange, after the request that changed it is answered.
+/// Asks again, since what one member changes reaches the others as they exchange, after the request that changed it is
+/// answered.
 fn until(what: &str, holds: impl Fn() -> bool) {
     let began = Instant::now();
     while !holds() {
@@ -180,8 +168,6 @@ fn until(what: &str, holds: impl Fn() -> bool) {
     }
 }
 
-/// A target listening on loopback and a caller that is not, paired into one group, the caller knowing the target as
-/// "Mac mini" and the target the caller as "Framework".
 fn paired<'a>(target_path: &'a SocketPath, caller_path: &'a SocketPath) -> (Daemon<'a>, Daemon<'a>) {
     let (target, caller) = (Daemon::start(target_path, "127.0.0.1:0"), Daemon::start(caller_path, ""));
     let (code, address) = code_for(&target, "Framework");
@@ -190,7 +176,6 @@ fn paired<'a>(target_path: &'a SocketPath, caller_path: &'a SocketPath) -> (Daem
     (target, caller)
 }
 
-/// The thread files in the state directory of the daemon at `path`.
 fn thread_files(path: &SocketPath) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(path.state().join("threads")) else { return Vec::new() };
     entries.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect()
@@ -224,8 +209,6 @@ async fn a_machine_forgotten_loses_its_link_and_is_refused_another() {
     assert!(matches!(answer, MachinesAnswer::Refused { .. }), "{answer:?}");
 }
 
-/// When a member last connected is kept with what this daemon holds of it: a daemon started again still tells it, of a
-/// member that has not connected since, and a machine removed and paired again has never connected.
 #[tokio::test]
 async fn when_a_machine_last_connected_is_told_by_a_daemon_started_again_and_goes_with_its_pairing() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
@@ -250,8 +233,6 @@ async fn when_a_machine_last_connected_is_told_by_a_daemon_started_again_and_goe
     assert_eq!(paired_again, member("Framework", &[]));
 }
 
-/// A machine switched off stays kept and is linked to by nothing of this machine's, its daemon started again
-/// included, until it is switched on, when it links with nothing paired anew.
 #[tokio::test]
 async fn a_machine_switched_off_is_kept_and_not_linked_to_though_its_daemon_starts_again_until_it_is_switched_on() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
@@ -272,7 +253,6 @@ async fn a_machine_switched_off_is_kept_and_not_linked_to_though_its_daemon_star
     assert_eq!(on, MachinesAnswer::Done);
 }
 
-/// A code revoked pairs no machine, and leaves another code of the same daemon good.
 #[test]
 fn a_code_revoked_pairs_no_machine_and_another_code_still_does() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
@@ -294,10 +274,8 @@ fn a_code_revoked_pairs_no_machine_and_another_code_still_does() {
     assert_eq!(target.members(), [member("Elsewhere", &[])]);
 }
 
-/// A stand-in for this machine's `tailscale`, in a folder beside the socket at `path`, saying that this machine is
-/// `own`, signed in as `user`, if any, that its tailnet holds `peers`, each a name, a user, and whether it is tagged,
-/// and, asked who is at a TCP connection from loopback, as [`whois`] last wrote. Every device's address is loopback's,
-/// where the daemons listen.
+/// `peers` are each a name, a user, and whether the device is tagged. Every device's address is loopback's, where the
+/// daemons listen.
 fn tailscale(path: &SocketPath, own: &str, user: Option<i64>, peers: &[(&str, i64, bool)]) -> PathBuf {
     let folder = path.0.parent().unwrap().join("tailscale");
     std::fs::create_dir_all(&folder).unwrap();
@@ -327,7 +305,6 @@ fn tailscale(path: &SocketPath, own: &str, user: Option<i64>, peers: &[(&str, i6
     folder
 }
 
-/// Has the stand-in in `folder` say that whoever connects is the device `name`, signed in as `user`, if any.
 fn whois(folder: &Path, name: &str, user: Option<i64>) {
     let mut node = serde_json::json!({
         "Node": { "Name": format!("{name}.example-tailnet.ts.net."), "Addresses": ["127.0.0.1/32"] },
@@ -339,16 +316,11 @@ fn whois(folder: &Path, name: &str, user: Option<i64>) {
     std::fs::write(folder.join("whois.json"), node.to_string()).unwrap();
 }
 
-/// Where the daemon listens, as `lithium pair --allow` says, which makes a code no machine is given.
+/// Makes a code no machine is given.
 fn listening(daemon: &Daemon) -> SocketAddr {
     code_for(daemon, "nobody").1
 }
 
-/// A machine pairs with another with no code only on the word of the other's own Tailscale that the connection comes
-/// from a device of its own user: from another user's, or where Tailscale names no user, the pairing is refused and
-/// neither machine keeps anything; from its own user's, the two are one group, each knowing the other by the name its
-/// own Tailscale gives it and dialing it where it was found, the caller, which listens at every address, at the address
-/// its connection came from, and each links to the other.
 #[tokio::test]
 async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_ones_own_makes_one_group() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
@@ -383,10 +355,6 @@ async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_
     }
 }
 
-/// A machine set to be reached by code only takes no pairing with no code, from a device of its own Tailscale user,
-/// and keeps nothing of it, while a pairing by code goes on; set to be reached by nobody, it stops listening at once,
-/// the link another machine holds to it ends, that machine reaches it no more, and nothing does once it is started
-/// again with the place to listen it was started with.
 #[tokio::test]
 async fn a_machine_set_to_be_reached_by_nobody_is_reached_by_none_though_started_again_to_listen() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
@@ -423,8 +391,6 @@ async fn a_machine_set_to_be_reached_by_nobody_is_reached_by_none_though_started
     assert!(TcpStream::connect(address).is_err());
 }
 
-/// Three machines, one paired with a second and a third then paired with that second, are one group: each lists the
-/// other two, by the names the machine that paired each gave it, at where each listens, and links to each.
 #[tokio::test]
 async fn a_machine_added_on_one_member_is_listed_by_every_member_and_each_links_to_each() {
     let paths = [SocketPath::new(), SocketPath::new(), SocketPath::new()];
