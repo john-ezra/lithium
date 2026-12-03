@@ -1,6 +1,6 @@
 //! The details of the thread on the page, in a column on its right, as T3 Code's thread details card sits beside its
 //! chat: its title, what a message sent now would run on, how full its context window is, the user's usage limits, its
-//! pull requests, and its agents, a blank row between them, and none of them drawn that has nothing to say. On the page
+//! pull requests, its agents, and the commands its agent left running, a blank row between them, and none of them drawn that has nothing to say. On the page
 //! of a thread yet to start, the limits are those of each of the user's accounts on the page's machine, as T3 Code's
 //! usage page shows every provider's, so that they can be read before any thread runs.
 //!
@@ -14,7 +14,7 @@ use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
 use crate::limits::{self, Fill, Gauge, Gauged, NOT_YET_KNOWN};
 use crate::list::{Stands, standing_word};
-use lithium_protocol::{Account, Context, Limits, Thread, ThreadState};
+use lithium_protocol::{Account, BackgroundCommand, Context, Limits, Thread, ThreadState};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -54,6 +54,9 @@ const MODEL_ROWS: usize = 2;
 /// The most pull requests that show before the rest are counted. T3 Code's card shows one and opens the rest by a
 /// button, which the column has no key for.
 const PULL_REQUESTS_MOST: usize = 3;
+
+/// The most commands that show before the rest are counted.
+const COMMANDS_MOST: usize = 4;
 
 /// The columns of an agent's mark, and the gap after it.
 const MARK_COLUMNS: usize = 2;
@@ -174,6 +177,7 @@ impl Pen<'_> {
             },
             thread.and_then(|thread| self.pull_requests(thread)),
             self.agents(&said.agents),
+            thread.and_then(|thread| self.commands(thread)),
         ];
         sections.into_iter().flatten().collect()
     }
@@ -331,6 +335,20 @@ impl Pen<'_> {
         };
         let most = lineage.related.len() + agents::FIRST_SHOWN;
         Some(Section { head, entries, most, indent: MARK_COLUMNS, tail, in_session: false })
+    }
+
+    /// The commands the thread's agent left running in the background, each in its provider's words, as T3 Code's
+    /// thread names each that runs, under a heading that counts them.
+    fn commands(&self, thread: &Thread) -> Option<Section> {
+        let theme = self.theme;
+        let entry = |command: &BackgroundCommand| {
+            vec![vec![cut_end(self.app, &one_line(self.app, &command.text), self.inside).fg(theme.foreground)]]
+        };
+        let entries: Vec<Vec<Line>> = thread.commands.iter().map(entry).collect();
+        let running = format!("{} running", entries.len()).fg(theme.muted);
+        let head = vec![self.heading("Commands", Some(running))];
+        let listed = Section { head, entries, most: COMMANDS_MOST, indent: 0, tail: Vec::new(), in_session: false };
+        (!listed.entries.is_empty()).then_some(listed)
     }
 
     /// A section's heading, `name`, with `right` at the row's end.

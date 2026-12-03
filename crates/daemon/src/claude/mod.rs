@@ -15,8 +15,8 @@ pub use translate::takes_up;
 use crate::account::Account;
 use crate::accounts::Launching;
 use crate::agent::{
-    Agent, Asker, Commander, EndedFuture, FromUser, Lister, NotRewound, OpenItem, RewindFuture, Start, Turn,
-    TurnFailed, TurnFuture, WakeFuture,
+    Agent, Asker, Background, Commander, EndedFuture, FromUser, Lister, NotRewound, OpenItem, RewindFuture, Start,
+    Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 use crate::attachments;
 use crate::child::group::Groups;
@@ -506,6 +506,13 @@ pub struct ClaudeAgent {
     used: Option<(String, u64)>,
 }
 
+/// What an adapter that runs a thread's session tells of the thread, which a turn hands it.
+struct Told {
+    subagents: Subagents,
+    account: Account,
+    commands: Background,
+}
+
 /// An adapter kept from the last turn, with what it wrote that is still to be read, which goes with it.
 struct Kept {
     adapter: Adapter,
@@ -523,6 +530,9 @@ struct Kept {
     notified: Vec<String>,
     /// Whether Claude runs work of its own in the background, as Claude Code last said.
     background: bool,
+    /// Where the commands Claude runs in the background are told, if the adapter runs a thread's session. It goes with
+    /// the adapter, whose program runs them, and they with it.
+    commands: Option<Background>,
     /// Claude's subagents in the adapter's session, as what it has written that the daemon has read tells of them.
     natives: subagents::Natives,
     /// The usage call last made of the adapter, whose answer is heard as the adapter is read.
@@ -579,12 +589,15 @@ impl Starting {
 }
 
 impl Kept {
-    /// The adapter `adapter`, started on `on`, which tells `told` of Claude's subagents, and the account of the
-    /// thread's agent of its limits, if it runs a thread's session.
-    fn new(adapter: Adapter, on: On, told: Option<(Subagents, Account)>) -> Self {
+    /// The adapter `adapter`, started on `on`, which tells the thread of Claude's subagents and its commands, and the
+    /// account of the thread's agent of its limits, if it runs a thread's session.
+    fn new(adapter: Adapter, on: On, told: Option<Told>) -> Self {
         let (stops, stopping) = mpsc::unbounded_channel();
-        let (told, account) = told.unzip();
-        let natives = subagents::Natives::new(told, stops);
+        let (subagents, account, commands) = match told {
+            Some(Told { subagents, account, commands }) => (Some(subagents), Some(account), Some(commands)),
+            None => (None, None, None),
+        };
+        let natives = subagents::Natives::new(subagents, stops);
         Self {
             adapter,
             on,
@@ -593,6 +606,7 @@ impl Kept {
             held: VecDeque::new(),
             notified: Vec::new(),
             background: false,
+            commands,
             natives,
             usage: usage::Usage::new(account),
             stopping,
@@ -626,18 +640,32 @@ impl Kept {
     }
 
     /// Whether its adapter still runs and has not reported its own failure in what it has written and is yet to be
-    /// read, having taken from that whether Claude runs work in the background.
+    /// read, having taken from that what Claude runs in the background.
     async fn caught_up(&mut self) -> bool {
         let Some(written) = self.adapter.written().await else { return false };
+        // Each list Claude Code gives is the whole of it, so the last is all that counts.
+        let mut background = None;
         for line in written {
             if translate::reports_failure(line) {
                 return false;
             }
-            if let Between::Background(works) = translate::between(line) {
-                self.background = works;
+            if let Between::Background(now) = translate::between(line) {
+                background = Some(now);
             }
         }
+        if let Some(background) = background {
+            self.backgrounded(background);
+        }
         true
+    }
+
+    /// Takes what Claude runs in the background to be `background`, as Claude Code says it now, telling the thread of
+    /// its commands.
+    fn backgrounded(&mut self, background: translate::Background) {
+        self.background = background.works;
+        if let Some(commands) = &self.commands {
+            commands.tell(background.commands);
+        }
     }
 
     /// Whether it may run a turn on `on`: a permission mode is taken only as a query starts, so it must have started in
@@ -745,7 +773,7 @@ impl Kept {
     fn hear(&mut self, between: Between) {
         match between {
             Between::Notified(why) => self.notified.push(why),
-            Between::Background(works) => self.background = works,
+            Between::Background(background) => self.backgrounded(background),
             Between::Asked(id) => {
                 eprintln!("lithiumd: denied a permission request Claude's adapter made while no turn ran");
                 self.adapter.send(&denial(id, UNASKABLE));
@@ -1028,7 +1056,8 @@ impl ClaudeAgent {
         let options = self.options(&on, tools.as_ref()).map_err(TurnFailed)?;
         let mut adapter = (self.claude.launch)(Some(turn.thread()), issued).await.map_err(would_not_start)?;
         adapter.send(&options);
-        let mut kept = Kept::new(adapter, on, Some((turn.subagents(), turn.account().clone())));
+        let told = Told { subagents: turn.subagents(), account: turn.account().clone(), commands: turn.background() };
+        let mut kept = Kept::new(adapter, on, Some(told));
         let content = kept.content(prompt).await;
         let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
         turn.handing_over()?;
@@ -1301,7 +1330,7 @@ impl ClaudeAgent {
                         turn.context(Context { used: *used, size: self.windows.get(model).copied() });
                     }
                 }
-                Step::Background(works) => kept.background = works,
+                Step::Background(background) => kept.backgrounded(background),
                 Step::TurnEnded(outcome) => return Read::Ended(outcome),
                 Step::AdapterFailed(reason) => return Read::AdapterFailed(reason),
                 Step::Skipped(what) => eprintln!("lithiumd: skipped {what} from Claude's adapter"),

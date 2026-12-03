@@ -2992,6 +2992,48 @@ async fn a_change_of_mode_while_claude_works_in_the_background_fails_the_turn_an
     assert_eq!((said[5].1.as_str(), given.lock().unwrap().len()), ("Kept", 1));
 }
 
+/// The commands Claude leaves running in the background show while they run, after its turn has ended: the list
+/// counts them beside the thread, and the thread names them, until Claude Code says they have ended. Its subagents,
+/// which show as tasks, and what only watches count as none.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_claude_leaves_running_show_until_claude_code_says_they_ended() {
+    let tasks = |tasks| json!({"type": "system", "subtype": "background_tasks_changed", "tasks": tasks}).to_string();
+    let mut turn = reply("The build runs in the background.");
+    turn.insert(
+        1,
+        tasks(json!([
+            {"task_id": "b1", "task_type": "local_bash", "description": "npm run build"},
+            {"task_id": "a1", "task_type": "local_agent", "description": "Review the change"},
+            {"task_id": "m1", "task_type": "monitor", "description": "Watch the log", "ambient": true},
+        ])),
+    );
+    turn.push(tasks(json!([])));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![turn]], Arc::default()));
+    let mut watcher = Client::join(&path.0).await;
+    watcher.list().await;
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.exchange(&mut thread, "Build it").await;
+    let named: Vec<_> = thread.commands.iter().map(|command| command.text.as_str()).collect();
+    let mut counted = Vec::new();
+    loop {
+        let listed = watcher.listed().await;
+        if listed.id != thread.id {
+            continue;
+        }
+        if counted.last() != Some(&listed.commands_running) {
+            counted.push(listed.commands_running);
+        }
+        if listed.unseen && listed.commands_running == 0 {
+            break;
+        }
+    }
+
+    assert_eq!(named, ["npm run build"]);
+    assert_eq!(counted, [0, 1, 0]);
+}
+
 /// Where Claude Code will not bypass permissions, as where its settings forbid it, the turn says that Full access is
 /// running with approval checks, and the thread keeps the mode chosen.
 #[tokio::test(flavor = "multi_thread")]

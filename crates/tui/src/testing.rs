@@ -95,6 +95,7 @@ pub(crate) fn earlier() -> Thread {
         issues: Vec::new(),
         context: None,
         starting: None,
+        commands: Vec::new(),
         renamed: None,
         titled: None,
         titling: false,
@@ -578,6 +579,7 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
         titling,
         pull_request: None,
         tasks_running: 0,
+        commands_running: 0,
         remote_children: Vec::new(),
     }
 }

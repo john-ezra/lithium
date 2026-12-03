@@ -208,7 +208,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// The version of the messages below. Any change a peer of the previous version would misread raises it.
-pub const PROTOCOL_VERSION: u32 = 73;
+pub const PROTOCOL_VERSION: u32 = 74;
 
 /// The first line each side sends. Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1103,6 +1103,9 @@ pub struct ThreadSummary {
     /// As [`Thread::tasks_running`] gives it.
     #[serde(default)]
     pub tasks_running: u32,
+    /// How many of [`Thread::commands`] run.
+    #[serde(default)]
+    pub commands_running: u32,
     /// As [`Thread::remote_children`] gives them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_children: Vec<RemoteChild>,
@@ -1310,6 +1313,13 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         starting: Option<String>,
     },
+    /// The agent's provider says that the agent has `commands` running in the background now, in place of those it
+    /// said before, as [`Thread::commands`] holds them. They run only while the provider's program does, so this is not
+    /// recorded in the thread's file.
+    Commands {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        commands: Vec<BackgroundCommand>,
+    },
     /// The thread runs on `selection` from then: its agent was handed a message to run on it, or an agent launched
     /// the thread, with no message, to run on it.
     Selected {
@@ -1496,6 +1506,14 @@ impl ThreadEvent {
     }
 }
 
+/// A command the thread's agent left running in the background, such as a build or a server, as its provider tells of
+/// it. It is not a [`Task`]: no agent runs it, and its end may wake the agent but has no result of its own to tell.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundCommand {
+    /// What it does, in the provider's words for it.
+    pub text: String,
+}
+
 /// A task a thread's agent delegated to another thread, its child, as the delegating thread holds it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
@@ -1664,6 +1682,11 @@ pub struct Thread {
     /// it has answered, and none while no turn runs. The daemon does not keep it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starting: Option<String>,
+    /// The commands the agent left running in the background, as its provider last said, oldest first, which the
+    /// daemon does not keep: none run once its provider's program has ended, as every one has once the daemon stops.
+    /// While any runs, the thread is still at work, whatever its state says of its agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<BackgroundCommand>,
     /// What the user chose for the agent to run on, which the thread keeps, for an agent that takes such a choice:
     /// none for one that does not.
     #[serde(default)]
@@ -2514,6 +2537,7 @@ impl Thread {
             limits: Limits::NotYetKnown,
             context: None,
             starting: None,
+            commands: Vec::new(),
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
@@ -2635,6 +2659,7 @@ impl Thread {
             ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
             ThreadEvent::ContextChanged { context } => self.context = Some(*context),
             ThreadEvent::Starting { starting } => self.starting.clone_from(starting),
+            ThreadEvent::Commands { commands } => self.commands.clone_from(commands),
             ThreadEvent::Selected { selection } => {
                 // The runtime mode the program said it moved into was of the one the thread ran in before, until it
                 // says again; its words for its mode stay, since a program may say them before the thread records
@@ -2826,6 +2851,11 @@ impl Thread {
         u32::try_from(running).unwrap_or(u32::MAX)
     }
 
+    /// How many commands its agent left running in the background.
+    pub fn commands_running(&self) -> u32 {
+        u32::try_from(self.commands.len()).unwrap_or(u32::MAX)
+    }
+
     /// Each thread on another machine that one of its tasks was delegated to, by that machine's name and that daemon's
     /// number, in the order the tasks started.
     pub fn remote_children(&self) -> impl Iterator<Item = (&str, ThreadId)> {
@@ -2958,6 +2988,7 @@ impl Thread {
             titling: self.titling,
             pull_request: self.pull_request_badge(),
             tasks_running: self.tasks_running(),
+            commands_running: self.commands_running(),
             remote_children: self
                 .remote_children()
                 .map(|(machine, thread)| RemoteChild { machine: machine.to_owned(), thread })

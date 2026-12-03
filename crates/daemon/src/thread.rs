@@ -10,10 +10,10 @@ use crate::store::{Journal, Settling, Store, StoredThread, Unrecorded};
 use crate::subagents::Natives;
 use crate::watch::{self, WatchRead};
 use lithium_protocol::{
-    Answer, Attachment, CommandList, Context, DelegatedFrom, Head, Input, IssueLink, Item, ItemId, ItemKind, ItemState,
-    Limits, Organize, Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch, Question, Remembered,
-    Reply, Retitled, RuntimeMode, Selection, SendId, Settings, Takes, Task, TaskStatus, Thread as Snapshot,
-    ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage, Writer,
+    Answer, Attachment, BackgroundCommand, CommandList, Context, DelegatedFrom, Head, Input, IssueLink, Item, ItemId,
+    ItemKind, ItemState, Limits, Organize, Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch,
+    Question, Remembered, Reply, Retitled, RuntimeMode, Selection, SendId, Settings, Takes, Task, TaskStatus,
+    Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage, Writer,
 };
 use std::io;
 use std::path::Path;
@@ -1675,6 +1675,15 @@ impl Record {
         }
     }
 
+    /// Tells the thread's clients that the agent's provider runs `commands` in the background now, if it said otherwise
+    /// before. It is not recorded in the thread's file, as they run only while the provider's program does.
+    pub(crate) fn show_commands(&self, commands: Vec<BackgroundCommand>) {
+        let mut state = self.lock();
+        if state.thread.commands != commands {
+            Self::tell_locked(&mut state, ThreadEvent::Commands { commands });
+        }
+    }
+
     /// Publishes the event `starting` makes of the id it gives a new item.
     pub(crate) fn start(&self, starting: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {
         let mut state = self.lock();
@@ -2091,6 +2100,7 @@ impl Record {
             || state.thread.titling != summary.titling
             || state.thread.pull_request_badge() != summary.pull_request
             || state.thread.tasks_running() != summary.tasks_running
+            || state.thread.commands_running() != summary.commands_running
             || !state
                 .thread
                 .remote_children()

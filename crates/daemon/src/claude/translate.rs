@@ -3,7 +3,8 @@
 
 use crate::agent::{Compacted, Given};
 use lithium_protocol::{
-    Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window, decode,
+    BackgroundCommand, Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window,
+    decode,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -109,8 +110,8 @@ pub enum Step {
     },
     /// What Claude Code says, unasked, of the user's usage limits on the account, a window at a time.
     Limits(Vec<Limit>),
-    /// Whether Claude runs work of its own in the background now, as Claude Code says each time that changes.
-    Background(bool),
+    /// What Claude runs of its own in the background now, as Claude Code says each time that changes.
+    Background(Background),
     /// Claude ended the turn, successfully or with the reason it failed, in words for the user. The adapter is
     /// ready for the next message.
     TurnEnded(Result<(), String>),
@@ -170,8 +171,8 @@ pub enum Between {
     Asked(u64),
     /// The adapter asks the user Claude's questions, as its request with this id, which no turn is running to ask in.
     Questioned(u64),
-    /// Whether Claude runs work of its own in the background now, as Claude Code says each time that changes.
-    Background(bool),
+    /// What Claude runs of its own in the background now, as Claude Code says each time that changes.
+    Background(Background),
     /// Nothing for the conversation.
     Nothing,
     /// A line passed over, as the daemon describes it, never by anything it held, not even its kind.
@@ -254,7 +255,7 @@ pub fn between(line: &str) -> Between {
             Some(summary) if skip_transcript != Some(true) => Between::Notified(summary),
             _ => Between::Nothing,
         },
-        ("system", Some("background_tasks_changed")) => Between::Background(works(tasks)),
+        ("system", Some("background_tasks_changed")) => Between::Background(Background::of(tasks)),
         ("system", Some(subtype)) if NOTHING_OF_THE_SYSTEM.contains(&subtype) => Between::Nothing,
         ("system", _) => Between::Skipped("a system message of a subtype the daemon does not know"),
         ("adapter_error", _) => Between::Failed,
@@ -470,11 +471,42 @@ struct Task {
     /// Whether it is no work of Claude's, but one that watches, say, which Claude Code does not count as working.
     #[serde(default, deserialize_with = "lenient")]
     ambient: Option<bool>,
+    /// What kind of task it is, such as a shell command, `local_bash`, or a subagent, [`SUBAGENT_TASK`].
+    #[serde(default, deserialize_with = "lenient")]
+    task_type: Option<String>,
+    /// What it does, in Claude's words.
+    #[serde(default, deserialize_with = "lenient")]
+    description: Option<String>,
 }
 
-/// Whether any of `tasks`, those Claude Code lists as running in the background, is work of Claude's.
-fn works(tasks: Option<Vec<Task>>) -> bool {
-    tasks.into_iter().flatten().any(|task| task.ambient != Some(true))
+/// The kind of Claude's tasks that are its subagents, which show as the thread's tasks, not as its commands.
+const SUBAGENT_TASK: &str = "local_agent";
+
+/// What a command shows as whose description Claude Code leaves empty.
+const UNDESCRIBED: &str = "A command";
+
+/// What Claude runs of its own in the background, as Claude Code lists it each time that changes: the whole list, in
+/// place of the one before.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Background {
+    /// Whether any of it is work of Claude's, which Claude Code would end with its program.
+    pub works: bool,
+    /// The commands among it, the work of Claude's that is no subagent of its, such as a shell command, oldest first.
+    pub commands: Vec<BackgroundCommand>,
+}
+
+impl Background {
+    /// Of `tasks`, those Claude Code lists as running in the background.
+    fn of(tasks: Option<Vec<Task>>) -> Self {
+        let works: Vec<Task> = tasks.into_iter().flatten().filter(|task| task.ambient != Some(true)).collect();
+        let command = |task: &Task| task.task_type.as_deref() != Some(SUBAGENT_TASK);
+        let text = |task: &Task| {
+            let description = task.description.as_deref().map(str::trim).filter(|text| !text.is_empty());
+            description.unwrap_or(UNDESCRIBED).to_owned()
+        };
+        let commands = works.iter().filter(|task| command(task)).map(|task| BackgroundCommand { text: text(task) });
+        Self { works: !works.is_empty(), commands: commands.collect() }
+    }
 }
 
 /// The tool Claude asks the user questions with, which Claude Code routes through the permission callback, and which
@@ -796,7 +828,7 @@ impl Translator {
                 self.subagent_started(&call);
             }
             Message::System { subtype, tasks, .. } if subtype == "background_tasks_changed" => {
-                steps.push(Step::Background(works(tasks)));
+                steps.push(Step::Background(Background::of(tasks)));
             }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
             Message::Assistant { message, parent_tool_use_id: None, uuid } => {
