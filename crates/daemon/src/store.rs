@@ -122,7 +122,7 @@ pub(crate) struct LoadedThread {
     /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
     /// over and before the agent took it up.
     pub handed: Option<ItemId>,
-    pub settling: Settling,
+    pub activity: Activity,
     file: ThreadFile,
 }
 
@@ -138,7 +138,7 @@ pub(crate) struct StoredThread {
     /// The waiting message last handed to the thread's agent, if it still waits: the daemon stopped after handing it
     /// over and before the agent took it up.
     pub handed: Option<ItemId>,
-    pub settling: Settling,
+    pub activity: Activity,
     pub journal: Journal,
 }
 
@@ -208,7 +208,7 @@ struct Header {
     /// As [`Origin::project`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project: Option<ProjectId>,
-    /// As [`Settling::made`] gives it.
+    /// As [`Activity::made`] gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     made: Option<u64>,
 }
@@ -228,7 +228,7 @@ pub(crate) enum Change {
     Thread(ThreadEvent),
     Kept(Kept),
     HandedOver(HandedOver),
-    Settling(Settling),
+    Activity(Activity),
 }
 
 /// What the thread's agent asked to keep, such as a provider's session, which replaces what it kept before. Only
@@ -248,13 +248,16 @@ pub(crate) struct HandedOver {
     pub message: ItemId,
 }
 
-/// What a thread's file keeps of the thread for settling it by itself once its pull requests have ended, and for
-/// telling a pull request of its branch from one of an earlier use of the branch's name, as T3 Code keeps them of a
-/// thread. As a line of the file it holds what changes, written at each change of it, so that the last one stands,
-/// and a file kept before these were holds none. Only the daemon reads it.
+/// When a thread was made and last sent a message, which a thread's file keeps for telling a pull request of its
+/// branch from one of an earlier use of the branch's name, and for how often to look the branch up, as T3 Code keeps
+/// them of a thread. As a line of the file it holds when the thread was last sent a message, written at each, so that
+/// the last one stands, and a file kept before these were holds none. Only the daemon reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename = "settling")]
-pub(crate) struct Settling {
+pub(crate) struct Activity {
+    /// Checked as a line is read, as a tag on the struct would not be, so that a line of no kind the daemon knows does
+    /// not read as this one.
+    #[serde(rename = "type")]
+    kind: ActivityLine,
     /// When the thread was made, in milliseconds since the Unix epoch, by the daemon's clock, as the next is, which
     /// the file's header holds.
     #[serde(skip)]
@@ -262,17 +265,25 @@ pub(crate) struct Settling {
     /// When someone last sent the thread a message: the user, an agent, or a scheduled task, and not the daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed: Option<u64>,
-    /// Whether the user has made the thread active again since it last took a message, which nothing but the user
-    /// then settles until its next.
-    // Always written and never defaulted, so that a line of no kind the daemon knows does not read as this one.
-    pub taken_back: bool,
 }
 
-impl Settling {
-    /// From when a pull request must have ended to settle the thread: since the thread was made, and since it was
-    /// last sent a message. None of a thread whose file keeps neither.
-    pub(crate) fn since(self) -> Option<u64> {
+/// The kind of an [`Activity`] line, as the files that hold one name it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum ActivityLine {
+    #[default]
+    #[serde(rename = "settling")]
+    Settling,
+}
+
+impl Activity {
+    /// When the thread was last made or sent a message. None of a thread whose file keeps neither.
+    pub(crate) fn latest(self) -> Option<u64> {
         self.made.max(self.resumed)
+    }
+
+    /// This, with the thread last sent a message at `at`.
+    pub(crate) fn resumed_at(self, at: u64) -> Self {
+        Self { resumed: Some(at), ..self }
     }
 }
 
@@ -516,7 +527,7 @@ impl Store {
             project: origin.project,
             made: Some(crate::projects::now()),
         };
-        let settling = Settling { made: header.made, ..Settling::default() };
+        let activity = Activity { made: header.made, ..Activity::default() };
         let mut lines = encode(&header);
         if let Some(first) = first {
             lines.extend(encode(&Change::Thread(first.clone())));
@@ -549,7 +560,7 @@ impl Store {
             kept: None,
             origin: origin.clone(),
             handed: None,
-            settling,
+            activity,
             journal: self.journal(open, file),
         })
     }
@@ -579,22 +590,22 @@ impl Store {
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
-        let Replayed { thread, next_item, kept, origin, handed, settling, whole } =
+        let Replayed { thread, next_item, kept, origin, handed, activity, whole } =
             replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
-        Ok(LoadedThread { thread, next_item, kept, origin, handed, settling, file })
+        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, file })
     }
 
     /// Goes on recording the thread `loaded` in its file. Once the store has closed, the thread records nothing, as any
     /// thread then does.
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, origin, handed, settling, file } = loaded;
+        let LoadedThread { thread, next_item, kept, origin, handed, activity, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("lithiumd: {} ends in a line cut short, which is dropped", file.path.display());
         }
-        StoredThread { thread, next_item, kept, origin, handed, settling, journal: self.journal(&open, file) }
+        StoredThread { thread, next_item, kept, origin, handed, activity, journal: self.journal(&open, file) }
     }
 
     /// Keeps `bytes`, whose media type is `media_type`, for an item to refer to. Text of up to
@@ -771,7 +782,7 @@ struct Replayed {
     kept: Option<String>,
     origin: Origin,
     handed: Option<ItemId>,
-    settling: Settling,
+    activity: Activity,
     /// The length of the file's whole lines, all that was read.
     whole: usize,
 }
@@ -806,7 +817,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
     let mut thread =
         Thread { started_by, worktree, delegated_from, project, ..Thread::new(id, header.agent, header.folder) };
     let (mut kept, mut handed, mut visited, mut next_item) = (None, None, header.visits, 0);
-    let mut settling = Settling { made: header.made, ..Settling::default() };
+    let mut activity = Activity { made: header.made, ..Activity::default() };
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
         match change {
@@ -840,14 +851,14 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
             }
             Change::Kept(Kept { kept: value }) => kept = Some(value),
             Change::HandedOver(HandedOver { message }) => handed = Some(message),
-            Change::Settling(held) => settling = Settling { made: settling.made, ..held },
+            Change::Activity(held) => activity = Activity { made: activity.made, ..held },
         }
     }
     if !visited {
         thread.seen = thread.ended;
     }
     let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
-    Ok(Replayed { thread, next_item, kept, origin, handed, settling, whole })
+    Ok(Replayed { thread, next_item, kept, origin, handed, activity, whole })
 }
 
 /// The ids of the thread files in `threads`, in increasing order, each named as [`thread_id`] says.
@@ -1078,7 +1089,7 @@ pub(crate) mod tests {
         drop(store);
 
         assert_eq!(created.thread, Thread { started_by: Some(send_id), ..Thread::new(ThreadId(1), "test", "/") });
-        let made = created.settling.made.unwrap();
+        let made = created.activity.made.unwrap();
         let header = format!(
             "{{\"format\":\"lithium-thread\",\"version\":{VERSION},\"id\":1,\"agent\":\"test\",\"folder\":\"/\",\"visits\":true,\"send_id\":\"{send_id}\",\"made\":{made}}}\n"
         );
@@ -1125,7 +1136,7 @@ pub(crate) mod tests {
         assert_eq!((created.origin.started_at.as_deref(), without.origin.started_at), (Some(commit.as_str()), None));
         let first = std::fs::read_to_string(directory.thread_file(1)).unwrap();
         assert!(first.lines().next().unwrap().contains(&format!("\"started_at\":\"{commit}\"")), "{first}");
-        let made = without.settling.made.unwrap();
+        let made = without.activity.made.unwrap();
         let named = header(2, VERSION).replace("}\n", &format!(",\"send_id\":\"{send_id}\",\"made\":{made}}}\n"));
         assert_eq!(std::fs::read_to_string(directory.thread_file(2)).unwrap(), named);
         let store = Store::open(&directory.0).unwrap();

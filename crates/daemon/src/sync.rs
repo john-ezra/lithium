@@ -17,9 +17,7 @@
 //! When a pull request last changed and when it closed are kept in memory alone, so a daemon newly started reads each
 //! open or closed one once to learn them.
 //!
-//! Each look also finds the pull request of a thread's branch that nothing linked, as [`branch`] says, and then
-//! settles each thread whose pull requests have ended, as [`crate::settle`] says, so that a thread is settled within
-//! a look of the read that told of the end, or of the end of the turn that was running when it came.
+//! Each look also finds the pull request of a thread's branch that nothing linked, as [`branch`] says.
 
 mod branch;
 
@@ -91,7 +89,7 @@ impl Syncing {
         self.waking.notify_one();
     }
 
-    /// Has the branch of `thread` looked up at once for its pull request, and each thread settled that then is to be.
+    /// Has the branch of `thread` looked up at once for its pull request.
     fn request_branch(&self, thread: ThreadId) {
         self.asked().branches.insert(thread);
         self.waking.notify_one();
@@ -237,14 +235,12 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
 }
 
 /// Looks, at `now`, at the pull requests the daemon's threads link and at the branches they stand on, reads each
-/// within `scope` that is due, as this module and [`branch`] say, has every thread keep what was found, and then
-/// settles each thread whose pull requests have ended, as [`crate::settle`] says.
+/// within `scope` that is due, as this module and [`branch`] say, and has every thread keep what was found.
 pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now: u64) {
     tokio::join!(
         read_links(daemon, &mut memory.links, scope, now),
         branch::look(daemon, &mut memory.branches, scope, now),
     );
-    crate::settle::sweep(daemon, now);
 }
 
 /// Reads each linked pull request within `scope` that is due at `now`, and has every thread that links one keep
@@ -370,7 +366,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
-    use lithium_protocol::{LinkSource, Organize, PullRequestLink, SendId};
+    use lithium_protocol::{LinkSource, PullRequestLink, SendId};
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 
@@ -382,11 +378,9 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
 "#;
 
     /// A pull request that merges on GitHub by no doing of the daemon's reads as merged on the thread that links it
-    /// after the daemon's next look, with nobody asking, and that look settles the thread, as T3 Code settles one
-    /// whose pull request merged after it was last worked on. A thread its user then makes active again is settled
-    /// by no later look, and its file says so to a daemon started afterwards.
+    /// after the daemon's next look, with nobody asking, and the thread stays active, since work on it may go on.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_look_records_a_merge_made_elsewhere_and_settles_the_thread_unless_its_user_took_it_back() {
+    async fn a_look_records_a_merge_made_elsewhere_and_leaves_the_thread_active() {
         let directory = TestDirectory::new();
         let root = directory.beside("sync");
         std::fs::create_dir_all(root.join("bin")).unwrap();
@@ -426,12 +420,6 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
         look(&daemon, &mut memory, Scope::All, now()).await;
 
         let merged = read(PullRequestState::Merged, Some(32_472_144_000_000));
-        assert_eq!((thread.pull_requests()[0].snapshot.clone(), settled()), (Some(merged), true));
-
-        thread.organize(Organize::Unsettle).unwrap();
-        look(&daemon, &mut memory, Scope::All, now()).await;
-
-        let kept = store.load(thread.id()).unwrap();
-        assert_eq!((settled(), kept.thread.place.settled, kept.settling.taken_back), (false, None, true));
+        assert_eq!((thread.pull_requests()[0].snapshot.clone(), settled()), (Some(merged), false));
     }
 }

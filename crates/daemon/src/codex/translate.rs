@@ -107,6 +107,8 @@ pub struct Translator {
     error: Option<String>,
     /// The compactions of the conversation's context started and not yet ended, by their ids.
     compacting: HashSet<String>,
+    /// The commands started and not yet ended, each by its id, with what it runs, oldest first.
+    commands: Vec<(String, String)>,
 }
 
 /// A message or reasoning summary as far as it has been shown. It becomes an item only once it holds more than
@@ -159,7 +161,14 @@ const PARTS: &str = "\n\n";
 impl Translator {
     /// The translation of the turn Codex named `turn`.
     pub fn new(turn: String) -> Self {
-        Self { turn, texts: HashMap::new(), calls: HashMap::new(), error: None, compacting: HashSet::new() }
+        let (texts, calls, compacting) = (HashMap::new(), HashMap::new(), HashSet::new());
+        Self { turn, texts, calls, error: None, compacting, commands: Vec::new() }
+    }
+
+    /// The commands the turn started that have yet to end, each by its id, with what it runs, oldest first: those
+    /// Codex leaves running in a background terminal once the turn ends, and says ended only as they end.
+    pub fn running_commands(&self) -> &[(String, String)] {
+        &self.commands
     }
 
     pub fn turn(&self) -> &str {
@@ -227,6 +236,11 @@ impl Translator {
                 self.compacting.insert(id);
             }
             item => {
+                if let ThreadItem::CommandExecution { id, command, command_actions, .. } = &item
+                    && !self.commands.iter().any(|(running, _)| running == id)
+                {
+                    self.commands.push((id.clone(), command_title(command, command_actions)));
+                }
                 if let Some((id, title)) = call(&item) {
                     self.start_call(id, title, &item, steps);
                 }
@@ -254,6 +268,9 @@ impl Translator {
                 return compacted(id.clone(), &Compacted::Done(None), steps);
             }
             item => {
+                if let Some(ended) = command_id(item) {
+                    self.commands.retain(|(running, _)| running != ended);
+                }
                 let Some((id, title)) = call(item) else { return };
                 // A call Codex ends without having said it started is shown whole as it ends.
                 self.start_call(id, title, item, steps);
@@ -316,6 +333,14 @@ fn call(item: &ThreadItem) -> Option<(&str, String)> {
         ThreadItem::ImageView { id, path } => (id, titled("View", path)),
         _ => return None,
     })
+}
+
+/// The id of `item`, if it runs a command.
+pub fn command_id(item: &ThreadItem) -> Option<&str> {
+    match item {
+        ThreadItem::CommandExecution { id, .. } => Some(id),
+        _ => None,
+    }
 }
 
 /// `verb` followed by the first line of `subject` with something on it, if it has one.

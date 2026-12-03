@@ -105,11 +105,11 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
             looked_at.then(|| (branch.clone(), held.branch_pull_request.clone(), held.worktree))
         });
         let Some(Some((branch, kept, worktree))) = read else { continue };
-        let settling = thread.settling();
+        let activity = thread.activity();
         let group = groups.entry((PathBuf::from(thread.folder()), branch)).or_default();
         group.asked |= asked.contains(&thread.id());
-        group.active = group.active.max(settling.since().unwrap_or(0));
-        group.members.push(Member { thread, kept, worktree, made: settling.made });
+        group.active = group.active.max(activity.latest().unwrap_or(0));
+        group.members.push(Member { thread, kept, worktree, made: activity.made });
     }
     memory.0.retain(|branch, _| groups.contains_key(branch));
 

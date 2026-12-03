@@ -1998,8 +1998,9 @@ impl Screen {
     /// what it was, and it does what the widget under it says a click does. A click on a key that a keys line names
     /// presses the key, and one on a row does what the key that chooses does with the mark there. The left button
     /// pressed in a pane gives it the keys, and a click on a pane takes the keyboard back from the threads beside it,
-    /// as the key that hides them does, so that a click in the message box finds it with the keyboard. The wheel moves
-    /// the rows of the view the pointer is over; over a conversation or the message box it is theirs already.
+    /// as the key that hides them does, so that a click in the message box finds it with the keyboard, and a click on
+    /// the threads gives it to them, where the key that shows them would, so that their keys work after it. The wheel
+    /// moves the rows of the view the pointer is over; over a conversation or the message box it is theirs already.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<Then> {
         let on = self.clicks.under(event);
         match event.kind {
@@ -2027,9 +2028,29 @@ impl Screen {
             app.clear_selection();
         }
         let beside = self.columns.threads > 0 && self.pane_at(event).is_some();
+        // The row of the threads clicked is the one drawn there, which the threads taking the keyboard may draw
+        // elsewhere. A thread that is starting leaves by no key, and so by no click.
+        let listed = match on {
+            Some(Click::Row(row)) if !self.starting() => self.list.point(row),
+            _ => None,
+        };
         // A click on what the list asks, which shows over the page, answers there.
         if beside && self.over == Some(Over::List) && !self.list.asks_the_user() && self.works(app, Command::Threads) {
             self.run(app, Command::Threads);
+        } else if event.x < self.columns.threads && self.over.is_none() && self.works(app, Command::Threads) {
+            // The mark stays on the row clicked, and goes elsewhere where the key that shows them puts it.
+            match listed {
+                Some(_) => self.cover(app, Over::List),
+                None => self.show_list(app),
+            }
+        }
+        // A row of the threads does what enter does there, as T3 Code's sidebar opens a thread whatever has the
+        // focus.
+        if let Some(pointed) = listed {
+            if let Pointed::Press(key) = pointed {
+                self.list_key(app, &key);
+            }
+            return None;
         }
         match on {
             Some(Click::Key(key)) => Some(Then::Press(key)),
@@ -2043,19 +2064,9 @@ impl Screen {
     }
 
     /// Puts the mark on `row` in the view that drew it, as a click on it does, and says what the click then comes to,
-    /// as the view says, if anything is left of it. A row of the threads does what enter does there at once, whether
-    /// the threads have the keyboard or not, as T3 Code's sidebar opens a thread whatever has the focus; every other
-    /// view that shows rows has the keyboard, so the key that chooses there reaches it.
+    /// as the view says, if anything is left of it. Every view that shows rows but the threads, which [`Self::mouse`]
+    /// takes, has the keyboard, so the key that chooses there reaches it.
     fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
-        // A thread that is starting leaves by no key, and so by no click.
-        if !self.starting()
-            && let Some(pointed) = self.list.point(row)
-        {
-            if let Pointed::Press(key) = pointed {
-                self.list_key(app, &key);
-            }
-            return None;
-        }
         match self.over {
             None => match self.keys_in() {
                 None => self.point_page(app, row),
@@ -3628,6 +3639,8 @@ impl Screen {
     /// Shows the list in place of the thread, choosing the first thread that asks the user's permission, if another
     /// does, and else the thread shown.
     fn show_list(&mut self, app: &App) {
+        let (folder, agent, project) = self.here();
+        self.list.choose(&self.list_here(&folder, agent.as_deref(), project));
         self.cover(app, Over::List);
     }
 
