@@ -155,6 +155,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | New thread | `chat.new` | N | The list |
 | New thread | `chat.newLocal` | Alt+N | A thread's page |
 | New thread without a project | `chat.newWithoutProject` | Ctrl+Alt+N | Anywhere but the terminal |
+| Thread actions | `thread.actions` | . | The list, on a thread |
 | Delete thread, or remove project | `thread.delete` | D | The list |
 | Rename | `thread.rename` | R | The list |
 | Regenerate title | `thread.regenerateTitle` | G | The list |

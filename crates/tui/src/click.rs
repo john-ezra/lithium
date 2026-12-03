@@ -48,15 +48,19 @@ impl Clicks {
     }
 
     /// `click` gets the widget's place on the screen and the cell clicked. The button let go elsewhere is told to the
-    /// widget it was pressed on, which says nothing of it, so that it is no click.
+    /// widget it was pressed on, which says nothing of it, so that it is no click. Either button's press and release
+    /// are answered alike: which button it was is the event's to say.
     pub fn within(&self, widget: &impl Widget, click: impl Fn(Rect, u16, u16) -> Option<Click> + 'static) {
         let (said, widget, shown) = (self.said.clone(), widget.clone(), widget.downgrade());
         widget.on_mouse(move |_, event| {
-            let pressed = MouseEventKind::Down(MouseButton::Left);
-            let released = MouseEventKind::Up(MouseButton::Left);
+            let clicks = matches!(
+                event.kind,
+                MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                    | MouseEventKind::Up(MouseButton::Left | MouseButton::Right)
+            );
             // A widget nearer the pointer has had the event first, and what it said stands.
             let answered = said.borrow().as_ref().is_some_and(|(of, _)| of == event);
-            if answered || (event.kind != pressed && event.kind != released) {
+            if answered || !clicks {
                 return;
             }
             let rect = shown.upgrade().map(|shown| shown.rect()).filter(|rect| holds(rect, event.x, event.y));

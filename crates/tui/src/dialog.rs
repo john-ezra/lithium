@@ -63,7 +63,7 @@ impl Layer {
             .visible(false);
         // What the dialog dims is no longer what the user works on, so a click there puts the dialog away, as escape
         // does.
-        clicks.around(&view, &panel, Click::Key(KeyEvent::new(KeyCode::Escape, Modifiers::NONE)));
+        clicks.around(&view, &panel, put_away());
         Self { view, panel, room: Room::default(), width }
     }
 
@@ -84,6 +84,38 @@ impl Layer {
         self.panel.width(panel);
         self.view.padding_edge(Edge::Top, top);
         self.room.set(panel.saturating_sub(2 * SIDES), height.saturating_sub(top + SPACING + CLEAR));
+    }
+}
+
+fn put_away() -> Click {
+    Click::Key(KeyEvent::new(KeyCode::Escape, Modifiers::NONE))
+}
+
+/// A popup held beside what it belongs to, which it leaves in sight, undimmed. A click off it still puts it away, as
+/// escape does, so that nothing under it is acted on while it shows.
+pub struct Held {
+    pub view: View,
+    pub panel: View,
+}
+
+impl Held {
+    pub fn new(app: &App, clicks: &Clicks) -> Self {
+        let panel = panel(app).absolute();
+        let view = View::new(app)
+            .absolute()
+            .position(Edge::Top, 0)
+            .position(Edge::Left, 0)
+            .size(Length::percent(100.0), Length::percent(100.0))
+            .z_index(1)
+            .child(&panel)
+            .visible(false);
+        clicks.around(&view, &panel, put_away());
+        Self { view, panel }
+    }
+
+    /// From the screen's top left.
+    pub fn place(&self, x: u16, y: u16, width: u16, height: u16) {
+        self.panel.position(Edge::Left, x).position(Edge::Top, y).size(width, height);
     }
 }
 

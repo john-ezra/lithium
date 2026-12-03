@@ -6,7 +6,7 @@ use crate::browse::{Browser, NEEDS_PROJECT, Step};
 use crate::chooser::{Drawn, draw_choices};
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::ARM_AFTER;
-use crate::dialog::{self, Layer};
+use crate::dialog::{self, Held, Layer};
 use crate::family::Family;
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::Room;
@@ -62,6 +62,15 @@ enum Asking {
     Machine(Machine),
     Folder(Browser),
     Name(Target),
+    Actions(Actions),
+}
+
+/// What can be done to the thread under the mark, which goes when the mark leaves it.
+#[derive(Clone, Copy)]
+struct Actions {
+    thread: ThreadAt,
+    /// The entry under the menu's own mark.
+    on: Command,
 }
 
 pub struct List {
@@ -82,6 +91,9 @@ pub struct List {
     shelving: Option<Shelving>,
     asking: Option<Asking>,
     pub popup: Layer,
+    pub menu: Held,
+    /// The menu's entries as drawn.
+    offered: Window<Command>,
     heading: Text,
     aside: Text,
     says: Text,
@@ -330,6 +342,9 @@ const GUTTER: u16 = 3;
 
 const TITLE_LEAST: usize = 12;
 
+/// The menu's padding at each side, and the mark before each entry.
+const MENU_SIDES: usize = 4;
+
 #[derive(Clone, Copy)]
 enum Named {
     Own(&'static str, &'static str),
@@ -378,6 +393,7 @@ const THREAD_KEYS: &[Named] = &[
     Run(Command::NewThread),
     Own("enter", "open"),
     Own("esc", "back"),
+    Run(Command::ThreadActions),
     Run(Command::Delete),
     Run(Command::Rename),
     Run(Command::Retitle),
@@ -391,9 +407,27 @@ const THREAD_KEYS: &[Named] = &[
     Own("↑↓", "choose"),
     Own("ctrl+c", "quit"),
 ];
-const ARCHIVED_KEYS: &[Named] =
-    &[Run(Command::Unarchive), Run(Command::Delete), Own("esc", "back"), Own("↑↓", "choose"), Own("ctrl+c", "quit")];
+const ARCHIVED_KEYS: &[Named] = &[
+    Run(Command::ThreadActions),
+    Run(Command::Unarchive),
+    Run(Command::Delete),
+    Own("esc", "back"),
+    Own("↑↓", "choose"),
+    Own("ctrl+c", "quit"),
+];
 const ARCHIVE_KEYS: &[Named] = &[Own("esc", "back"), Own("↑↓", "choose"), Own("ctrl+c", "quit")];
+/// In T3 Code's order; the menu offers those that work.
+const ACTIONS: &[Command] = &[
+    Command::Pin,
+    Command::Settle,
+    Command::Rename,
+    Command::Retitle,
+    Command::Unread,
+    Command::TurnIntoProject,
+    Command::Archive,
+    Command::Unarchive,
+    Command::Delete,
+];
 const MACHINE_KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "cancel"), Hint::own("↑↓", "move")];
 const RENAME_KEYS: &[Hint] = &[Hint::own("enter", "rename"), Hint::own("esc", "cancel")];
 
@@ -520,6 +554,7 @@ impl List {
         let dialog = dialog::content(app, &heading, Some(&aside), &body, &answers);
         let popup = Layer::new(app, clicks, dialog::QUESTION);
         popup.add(&dialog.visible(true));
+        let menu = Held::new(app, clicks);
         let view = View::new(app).column().shrink(0.0).child(&bar).child(&rows).child(&foot);
         view.visible(false);
         let (window, asked) = (Window::over(clicks, &view), Window::over(clicks, &folders));
@@ -540,6 +575,8 @@ impl List {
             shelving: None,
             asking: None,
             popup,
+            menu,
+            offered: Window::new(clicks),
             heading,
             aside,
             says,
@@ -659,6 +696,7 @@ impl List {
         let asked = match &self.asking {
             Some(Asking::Folder(browser)) => browser.machine() == machine,
             Some(Asking::Name(target)) => of_it(*target),
+            Some(Asking::Actions(actions)) => actions.thread.machine == machine,
             Some(Asking::Machine(_)) | None => false,
         };
         if asked {
@@ -907,6 +945,7 @@ impl List {
         self.asking = None;
         self.covered = false;
         self.popup.view.visible(false);
+        self.menu.view.visible(false);
     }
 
     pub fn covered(&mut self) {
@@ -1199,6 +1238,10 @@ impl List {
             self.cursor = Some(spot);
             return Some(Pointed::enter());
         }
+        if let (Some(command), Some(Asking::Actions(actions))) = (self.offered.pointed(row), &mut self.asking) {
+            actions.on = command;
+            return Some(Pointed::enter());
+        }
         let (at, machines) = (self.asked.pointed(row)?, self.can_add_on());
         match &mut self.asking {
             Some(Asking::Machine(on)) => *on = *machines.get(at)?,
@@ -1206,6 +1249,13 @@ impl List {
             _ => return None,
         }
         Some(Pointed::enter())
+    }
+
+    /// Whether the row is a thread's, which then takes the mark.
+    pub fn mark_thread(&mut self, row: Clicked) -> bool {
+        let thread = self.window.pointed(row).filter(|spot| matches!(spot, Spot::Thread(_)) && !self.asks_the_user());
+        self.cursor = thread.or(self.cursor);
+        thread.is_some()
     }
 
     /// None where no row fits, since none is drawn.
@@ -1244,6 +1294,7 @@ impl List {
             }
             Command::Unarchive => self.archive && thread.is_some(),
             Command::Delete => thread.is_some() || (shown && project),
+            Command::ThreadActions => thread.is_some(),
             Command::Jump(row) => self.nth_thread(row, self.here).is_some(),
             _ => false,
         }
@@ -1331,6 +1382,11 @@ impl List {
             (Command::Unarchive, Some(Spot::Thread(thread))) => {
                 Some(Chosen::Organize { thread, change: Organize::Unarchive })
             }
+            (Command::ThreadActions, Some(Spot::Thread(thread))) => {
+                let on = *self.actions(app, here).first()?;
+                self.asking = Some(Asking::Actions(Actions { thread, on }));
+                None
+            }
             (Command::Delete, Some(Spot::Thread(id))) => self.ask_delete(app, Target::Thread(id)),
             (Command::Delete, Some(Spot::Project(key))) => {
                 let (id, _) = self.acts_on(key, here.machine)?;
@@ -1338,6 +1394,25 @@ impl List {
             }
             _ => None,
         }
+    }
+
+    fn actions(&self, app: &App, here: &Here) -> Vec<Command> {
+        ACTIONS.iter().copied().filter(|command| self.works(app, *command, here)).collect()
+    }
+
+    /// The command chosen runs as its key would, the menu gone.
+    fn act(&mut self, app: &App, key: &KeyEvent, actions: Actions, here: &Here) -> Option<Chosen> {
+        let offered = self.actions(app, here);
+        let at = offered.iter().position(|command| *command == actions.on).unwrap_or(0);
+        let by = match () {
+            () if key.matches("enter") => return self.run(app, *offered.get(at)?, here),
+            () if key.matches("up") => -1,
+            () if key.matches("down") => 1,
+            () => 0,
+        };
+        let on = offered.get(at.saturating_add_signed(by).min(offered.len().saturating_sub(1)));
+        self.asking = on.map(|on| Asking::Actions(Actions { on: *on, ..actions }));
+        None
     }
 
     fn ask_delete(&mut self, app: &App, target: Target) -> Option<Chosen> {
@@ -1408,6 +1483,7 @@ impl List {
         let (typed, title) = (value.trim(), value.trim().to_owned());
         let chosen = match &mut asking {
             Asking::Machine(at) => return self.choose_machine(key, *at, here),
+            Asking::Actions(actions) => return self.act(app, key, *actions, here),
             Asking::Folder(browser) => {
                 let machine = browser.machine();
                 match browser.key(key, &value) {
@@ -1717,6 +1793,7 @@ impl List {
         self.end_unaskable(app);
         let keys = self.draw_foot(app, here);
         self.draw_question(app);
+        self.menu.view.visible(false);
         let (inside, across, narrow) = (self.inside(), self.across(), self.narrow());
         let heading = if self.column && self.keyboard { theme.accent } else { theme.foreground };
         let (link, asks, between) = (theme.error, theme.warning, theme.muted);
@@ -1785,17 +1862,22 @@ impl List {
         let first = self.window.show(lines.len(), room, kept).start;
         let from = first + usize::from(lines.get(first).is_some_and(Option::is_none));
         let mut spinning = Vec::new();
-        for line in lines.iter().skip(from).take(room) {
+        let (drawn, mut shelf, mut marked) = (lines.len().saturating_sub(from).min(room), None, None);
+        for (at, line) in lines.iter().skip(from).take(room).enumerate() {
             let Some(row) = line else {
                 self.rows.add(&View::new(app).height(1).shrink(0.0));
                 continue;
             };
             if let Row::Settled { .. } = row {
                 self.rows.add(&View::new(app).grow(1.0));
+                shelf = Some(at);
             }
             let view = View::new(app).row().padding_edge(Edge::Right, 1).overflow(Overflow::Hidden);
             self.window.row(&view, row.spot());
             let chosen = self.keyboard && Some(row.spot()) == self.cursor;
+            if chosen {
+                marked = Some(at);
+            }
             let is_open = Some(row.spot()) == open;
             if chosen || is_open {
                 view.bg(if chosen { theme.highlight_bg } else { theme.input_bg });
@@ -1916,6 +1998,60 @@ impl List {
             self.rows.add(&view);
         }
         self.spinning = spinning;
+        // The shelf and the rows after it are drawn at the foot of the room.
+        let marked = marked.map(|at| if shelf.is_some_and(|shelf| at >= shelf) { room - (drawn - at) } else { at });
+        self.draw_menu(app, here, marked);
+    }
+
+    /// `marked` counts from the first row drawn. The list's view is at the screen's top left, where the menu is held
+    /// from.
+    fn draw_menu(&self, app: &App, here: &Here, marked: Option<usize>) {
+        let Some((Asking::Actions(actions), marked)) = self.asking.as_ref().zip(marked) else { return };
+        let on = actions.on;
+        let theme = app.theme();
+        let bindings = self.bindings.borrow();
+        let works = |command: Command| self.works(app, command, here);
+        let entries: Vec<(Command, &'static str, String)> = self
+            .actions(app, here)
+            .into_iter()
+            .map(|command| (command, self.title(app, command), bindings.key_of(command, works).unwrap_or_default()))
+            .collect();
+        let titles = entries.iter().map(|(_, title, _)| columns(app, title)).max().unwrap_or(0);
+        let keys = entries.iter().map(|(_, _, key)| columns(app, key)).max().unwrap_or(0);
+        let (width, height) = (usize::from(self.room.width()), usize::from(self.room.height()));
+        let left = usize::from(GUTTER);
+        let wide = (MENU_SIDES + titles + 2 + keys).min(width.saturating_sub(left + 1));
+        // Under the bar, and the margins around it in the column.
+        let row = 1 + 2 * usize::from(self.column) + marked;
+        let (below, above, tall) = (height.saturating_sub(row + 1), row, entries.len() + 2);
+        let (top, tall) = match () {
+            () if tall <= below || below >= above => (row + 1, tall.min(below)),
+            () => (row - tall.min(above), tall.min(above)),
+        };
+        let shown = self.offered.show(entries.len(), tall.saturating_sub(2), {
+            let at = entries.iter().position(|entry| entry.0 == on).unwrap_or(0);
+            Some((on, at..at + 1))
+        });
+        let fill = if self.column { theme.input_bg } else { theme.surface };
+        self.menu.panel.clear();
+        self.menu.panel.bg(fill);
+        let inside = wide.saturating_sub(MENU_SIDES);
+        for (command, title, key) in &entries[shown] {
+            let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
+            if *command == on {
+                view.bg(theme.highlight_bg);
+            }
+            let mark = Text::new(app, if *command == on { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None);
+            let key = cut_end(app, key, inside.saturating_sub(TITLE_LEAST + 2));
+            let title = cut_end(app, title, inside.saturating_sub(columns(app, &key) + 2));
+            view.add(&mark).add(&Text::new(app, title).grow(1.0).wrap(WrapMode::None));
+            view.add(&Text::new(app, format!("  {key}")).fg(theme.muted).shrink(0.0).wrap(WrapMode::None));
+            self.offered.row(&view, *command);
+            self.menu.panel.add(&view);
+        }
+        let size = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
+        self.menu.place(size(left), size(top), size(wide), size(tall));
+        self.menu.view.visible(true);
     }
 
     pub fn spin(&mut self, turn: usize) {
@@ -1947,10 +2083,16 @@ impl List {
             self.confirming = None;
             self.tell(ended);
         }
+        if let Some(Asking::Actions(actions)) = &self.asking
+            && self.cursor != Some(Spot::Thread(actions.thread))
+        {
+            self.asking = None;
+        }
     }
 
     fn draw_question(&mut self, app: &App) {
-        if !self.keyboard || !self.asks_the_user() {
+        let menu = matches!(self.asking, Some(Asking::Actions(_)));
+        if !self.keyboard || !self.asks_the_user() || menu {
             self.popup.view.visible(false);
             return;
         }
@@ -2009,7 +2151,7 @@ impl List {
                 ("Rename project", on, RENAME_KEYS.to_vec())
             }
             Some(Asking::Name(Target::Thread(_))) => ("Rename thread", None, RENAME_KEYS.to_vec()),
-            None => return,
+            Some(Asking::Actions(_)) | None => return,
         };
         let aside = aside.map(|aside| cut_end(app, &aside, inside.saturating_sub(columns(app, heading) + 1)));
         self.heading.set_text(cut_end(app, heading, inside));
@@ -2108,6 +2250,7 @@ impl List {
         self.notice.fg(if refusing { theme.error } else { theme.muted }).visible(!said.is_empty());
         self.notice.set_text(said.join("\n"));
         let rows = self.keys_least().min(self.rows_left().saturating_sub(notice));
+        let named = if asks { vec![Span::from(vec![" "; rows].join("\n"))] } else { named };
         self.keys.visible(rows > 0).set_text(named);
         rows
     }
