@@ -6,6 +6,7 @@ mod branches;
 mod browse;
 mod catch_up;
 mod changes;
+mod child;
 mod chooser;
 mod click;
 mod composer;

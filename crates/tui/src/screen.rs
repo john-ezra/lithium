@@ -8,6 +8,7 @@ use crate::attach::{self, Pasted};
 use crate::branches::{self, BranchPicker};
 use crate::catch_up::same;
 use crate::changes::{Asked, Changes};
+use crate::child::ChildPane;
 use crate::chooser::{self, Chooser, Choosing, Chose, Part};
 use crate::click::{Click, Clicked, Clicks, Pointed};
 use crate::composer::{self, Label};
@@ -23,7 +24,7 @@ use crate::interface::Interface;
 use crate::issues::{self, Issues};
 use crate::keys::{self, Command, Hint, Keys, Place, Pressed};
 use crate::keys_line::{self, KeysLine};
-use crate::launcher::{Launched, Launcher};
+use crate::launcher::{Launched, Launcher, Offer};
 use crate::limits::{self, Form, Said};
 use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
 use crate::list::{Chosen, Here, List, branch_shown, organizing, running_badge, standing_word, state_word};
@@ -271,6 +272,7 @@ pub fn build(
         changes,
         terminal,
         launcher,
+        child_panes: HashMap::new(),
         rooms,
         rules,
         refused,
@@ -464,7 +466,11 @@ pub fn build(
     });
     app.on_message({
         let screen = screen.clone();
-        move |cx, Scrolled: &Scrolled| screen.borrow().refresh(cx.app())
+        move |cx, Scrolled: &Scrolled| {
+            let mut screen = screen.borrow_mut();
+            screen.refresh(cx.app());
+            screen.draw_companions(cx.app());
+        }
     });
     app.on_message({
         let screen = screen.clone();
@@ -906,6 +912,8 @@ struct Screen {
     changes: Changes,
     terminal: TerminalPage,
     launcher: Launcher,
+    /// One for each child's pane open.
+    child_panes: HashMap<ThreadAt, ChildPane>,
     rooms: Rooms,
     rules: Text,
     /// Why the pane that has the keys was not split, until the next key or click.
@@ -1310,8 +1318,13 @@ impl Screen {
                 }
             }
             DaemonMessage::Event { thread, event } => {
-                if let Some(followed) = self.followed.get_mut(&At::new(machine, *thread)) {
+                let id = At::new(machine, *thread);
+                if let Some(followed) = self.followed.get_mut(&id) {
                     followed.apply(event);
+                }
+                if let Some(conversation) = self.child(id) {
+                    conversation.borrow_mut().apply(app, event);
+                    self.draw_child(app, id);
                 }
                 if let ThreadEvent::Rewound { message } = event {
                     self.rewound(app, At::new(machine, *thread), *message, None);
@@ -1691,17 +1704,24 @@ impl Screen {
         self.refresh(app);
         match did {
             Key::Passed => recalled,
-            Key::Taken => true,
+            did => {
+                self.act_on(app, self.on, did);
+                true
+            }
+        }
+    }
+
+    /// What a conversation's key or click asks for, of the daemon on `machine`, which holds its thread.
+    fn act_on(&mut self, app: &App, machine: Machine, did: Key) {
+        match did {
+            Key::Passed | Key::Taken => {}
             Key::Sends(messages) => {
                 for message in messages {
-                    (self.send)(self.on, message);
+                    (self.send)(machine, message);
                 }
-                true
             }
-            Key::Opens(thread) => {
-                self.open(app, thread);
-                true
-            }
+            Key::Opens(thread) => self.open(app, thread),
+            Key::OpensBeside(thread) => self.open_beside(app, thread),
         }
     }
 
@@ -1774,7 +1794,15 @@ impl Screen {
             None => match self.keys_in() {
                 None => self.point_page(app, row),
                 Some(Companion::Changes) => self.changes.point(row),
-                Some(Companion::Terminal | Companion::Launcher) => None,
+                Some(Companion::Launcher) => self.launcher.point(row),
+                Some(Companion::Child(id)) => {
+                    let conversation = self.child(id)?.clone();
+                    let did = conversation.borrow_mut().point(app, row)?;
+                    self.act_on(app, id.machine, did);
+                    self.draw_companions(app);
+                    Some(Pointed::Marked)
+                }
+                Some(Companion::Terminal) => None,
             },
             Some(Over::List) => None,
             Some(Over::Chooser) => self.chooser.point(app, row),
@@ -1798,15 +1826,7 @@ impl Screen {
         }
         let Shown::Thread(conversation) = &self.shown else { return None };
         let did = conversation.borrow_mut().point(app, row)?;
-        match did {
-            Key::Sends(messages) => {
-                for message in messages {
-                    (self.send)(self.on, message);
-                }
-            }
-            Key::Opens(thread) => self.open(app, thread),
-            Key::Passed | Key::Taken => {}
-        }
+        self.act_on(app, self.on, did);
         Some(Pointed::Marked)
     }
 
@@ -1862,14 +1882,23 @@ impl Screen {
         let opened_by = match companion {
             Companion::Changes => Some(Command::Changes),
             Companion::Terminal => Some(Command::Terminal),
-            Companion::Launcher => None,
+            Companion::Launcher | Companion::Child(_) => None,
         };
         let others: &[Command] = match companion {
             Companion::Changes => &[Command::Threads, Command::Terminal],
             Companion::Terminal => &[Command::TerminalClose],
             Companion::Launcher => &[Command::Threads, Command::Changes, Command::Terminal],
+            Companion::Child(_) => &[Command::Threads, Command::Changes, Command::Terminal, Command::Steps],
         };
-        let commands: Vec<Command> = opened_by.into_iter().chain(PANE_COMMANDS).chain(others.iter().copied()).collect();
+        // As on the page, choosing among the steps takes every key but the one that ends it.
+        let choosing = match companion {
+            Companion::Child(id) => self.child(id).is_some_and(|conversation| conversation.borrow().chooses_steps()),
+            _ => false,
+        };
+        let commands: Vec<Command> = match choosing {
+            true => vec![Command::Steps],
+            false => opened_by.into_iter().chain(PANE_COMMANDS).chain(others.iter().copied()).collect(),
+        };
         // The key that opened it closes it whether the daemon can be reached or not.
         let works =
             |command| commands.contains(&command).then(|| Some(command) == opened_by || self.works(app, command));
@@ -1895,7 +1924,22 @@ impl Screen {
                 self.launch(app, launched);
                 !key.matches("ctrl+c")
             }
+            Companion::Child(id) => self.child_key(app, id, key),
         }
+    }
+
+    /// It takes no message: Enter opens it as the thread shown, which does.
+    fn child_key(&mut self, app: &App, id: ThreadAt, key: &KeyEvent) -> bool {
+        let conversation = self.child(id).cloned();
+        let did = conversation.as_ref().and_then(|conversation| conversation.borrow_mut().read(app, key));
+        match did {
+            Some(did) => self.act_on(app, id.machine, did),
+            None if key.matches("enter") && conversation.is_some() => self.open(app, id),
+            None if key.matches("escape") => self.close_companion(app, Companion::Child(id)),
+            None => {}
+        }
+        self.draw_companions(app);
+        !key.matches("ctrl+c")
     }
 
     fn pressed(&self, key: &KeyEvent, works: impl Fn(Command) -> Option<bool>) -> Pressed {
@@ -1992,9 +2036,10 @@ impl Screen {
             }
             Command::Queue => reachable && thread.is_some() && !editing && !subagent,
             Command::SendNow | Command::EditQueued => reachable && thread.is_some() && !subagent,
-            Command::Steps => {
-                thread.is_some_and(|conversation| conversation.has_steps() || conversation.chooses_steps())
-            }
+            Command::Steps => self.keyed_conversation().is_some_and(|conversation| {
+                let conversation = conversation.borrow();
+                conversation.has_steps() || conversation.chooses_steps()
+            }),
             Command::SendInBackground => reachable && choosing && self.typed_any(),
             Command::SendAndNew => reachable && thread.is_some() && !editing && self.typed_any(),
             Command::Back => !self.starting() && self.step_to(true).is_some(),
@@ -2137,9 +2182,10 @@ impl Screen {
                 self.refresh(app);
             }
             Command::Steps => {
-                let Shown::Thread(conversation) = &self.shown else { return };
+                let Some(conversation) = self.keyed_conversation() else { return };
                 conversation.borrow_mut().choose_steps(app);
                 self.refresh(app);
+                self.draw_companions(app);
             }
             Command::EditQueued => {
                 let Shown::Thread(conversation) = &self.shown else { return };
@@ -2375,7 +2421,7 @@ impl Screen {
         let (steps, among_steps) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
-                (conversation.has_steps(), conversation.chooses_steps().then(|| conversation.enter_does()))
+                (conversation.has_steps(), conversation.steps_hints())
             }
             Shown::New(_) => (false, None),
         };
@@ -2494,10 +2540,7 @@ impl Screen {
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.takes(&hint.key));
         let finding = self.find.is_open() && self.shown_id().is_some();
         let (hints, cue): (Vec<Hint>, Vec<Hint>) = match (among_steps, finding) {
-            (Some(enter), _) => {
-                let cue = vec![Hint::own("↑↓", "step"), Hint::own("enter", enter), Hint::own("esc", "back")];
-                (cue.iter().cloned().chain([quit]).collect(), cue)
-            }
+            (Some(cue), _) => (cue.iter().cloned().chain([quit]).collect(), cue),
             (None, true) => {
                 let scroll = scrolls.then(|| Hint::own("pgup pgdn", "scroll"));
                 let cue =
@@ -2916,6 +2959,9 @@ impl Screen {
     }
 
     fn count_running(&mut self, app: &App) {
+        for (_, conversation) in self.children_shown() {
+            conversation.borrow().tick(app);
+        }
         let Shown::Thread(conversation) = &self.shown else { return };
         let conversation = conversation.clone();
         let conversation = conversation.borrow();
@@ -3096,6 +3142,25 @@ impl Screen {
         }
     }
 
+    /// `None` until its pane has its thread, and once its thread is gone.
+    fn child(&self, id: ThreadAt) -> Option<&Rc<RefCell<Conversation>>> {
+        self.child_panes.get(&id).and_then(ChildPane::conversation)
+    }
+
+    /// Those of the children's panes that have their thread.
+    fn children_shown(&self) -> impl Iterator<Item = (ThreadAt, &Rc<RefCell<Conversation>>)> {
+        self.child_panes.iter().filter_map(|(id, pane)| Some((*id, pane.conversation()?)))
+    }
+
+    /// A child's whose pane has the keys, and else the thread shown's.
+    fn keyed_conversation(&self) -> Option<Rc<RefCell<Conversation>>> {
+        match (self.panes.keys(), &self.shown) {
+            (Pane::Companion(Companion::Child(id)), _) => self.child(id).cloned(),
+            (_, Shown::Thread(conversation)) => Some(conversation.clone()),
+            (_, Shown::New(_)) => None,
+        }
+    }
+
     fn conversation_of(&self, id: ThreadAt) -> Option<Rc<RefCell<Conversation>>> {
         match &self.shown {
             Shown::Thread(conversation) if self.shown_id() == Some(id) => Some(conversation.clone()),
@@ -3225,7 +3290,10 @@ impl Screen {
         // A companion that covers the thread's pane leaves it its bar and its session row.
         let page_height = if self.thread_covered() { Length::from(thread.height) } else { Length::Auto };
         self.page.grow(0.0).width(thread.width).height(page_height);
-        for companion in [Companion::Changes, Companion::Terminal, Companion::Launcher] {
+        let children = self.child_panes.keys().map(|id| Companion::Child(*id));
+        let companions: Vec<Companion> =
+            [Companion::Changes, Companion::Terminal, Companion::Launcher].into_iter().chain(children).collect();
+        for companion in companions {
             let (view, room) = self.companion_view(companion);
             match self.laid.area(Pane::Companion(companion)) {
                 Some(Area { x, y, width, height }) => {
@@ -3275,6 +3343,10 @@ impl Screen {
             Companion::Changes => (&self.changes.view, &self.rooms.changes),
             Companion::Terminal => (&self.terminal.view, &self.rooms.terminal),
             Companion::Launcher => (&self.launcher.view, &self.rooms.launcher),
+            Companion::Child(id) => {
+                let pane = self.child_panes.get(&id).expect("a child's pane is kept while it is open");
+                (&pane.view, pane.room())
+            }
         }
     }
 
@@ -3571,6 +3643,9 @@ impl Screen {
         self.list.set_machines(self.machines.clone());
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_children(app, self.children());
+        }
+        for (id, conversation) in self.children_shown() {
+            conversation.borrow_mut().set_children(app, Children::new(id.machine, self.machines.clone()));
         }
         let refused = self.machines.all().filter(|machine| {
             *machine != Machine::HERE && self.disconnected.get(machine).is_some_and(|down| !down.retrying)
@@ -3982,6 +4057,7 @@ impl Screen {
     fn agents_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         match self.agents.key(key, back) {
             Some(agents::Chosen::Open(thread)) => self.open(app, thread),
+            Some(agents::Chosen::OpenBeside(thread)) => self.open_beside(app, thread),
             Some(agents::Chosen::Stop(thread)) if self.up(thread.machine) => {
                 (self.send)(thread.machine, ClientMessage::Stop { thread: thread.id });
                 self.draw_over(app);
@@ -4154,10 +4230,13 @@ impl Screen {
     }
 
     fn titled(&self, thread: &Thread) -> String {
-        let parent = thread.delegated_from.as_ref().and_then(|from| self.list.summary(At::new(self.on, from.thread)));
-        match parent {
-            Some(parent) if !parent.title.is_empty() => format!("{} · for {}", thread.title(), parent.title),
-            _ => thread.title().into_owned(),
+        self.titled_for(&thread.title(), thread.delegated_from.as_ref().map(|from| from.thread))
+    }
+
+    fn titled_for(&self, title: &str, parent: Option<ThreadId>) -> String {
+        match parent.and_then(|parent| self.list.summary(At::new(self.on, parent))) {
+            Some(parent) if !parent.title.is_empty() => format!("{title} · for {}", parent.title),
+            _ => title.to_owned(),
         }
     }
 
@@ -4207,6 +4286,57 @@ impl Screen {
         }
     }
 
+    /// As T3 Code opens a subagent in its panel unless asked for its main view.
+    fn open_beside(&mut self, app: &App, id: ThreadAt) {
+        let companion = Companion::Child(id);
+        if self.panes.shows(companion) {
+            return self.keys_to(app, Pane::Companion(companion));
+        }
+        let pane = ChildPane::new(app, KeysLine::new(&self.keys, &self.clicks));
+        self.main.add(&pane.view.absolute());
+        self.child_panes.insert(id, pane);
+        match () {
+            () if self.followed.contains_key(&id) => self.show_child(app, id),
+            () if self.opening_thread(id.machine, id.id) => {}
+            () if self.up(id.machine) && (self.send)(id.machine, ClientMessage::Open { thread: id.id }) => {
+                self.opening(id.machine).push_back(Opening::Thread(id.id));
+            }
+            () => self.unopened(app, id, "the daemon cannot be reached"),
+        }
+        self.open_companion(app, companion);
+    }
+
+    /// So that a child's pane shows the copy of its thread the screen follows.
+    fn hold(&mut self, app: &App, id: ThreadAt, thread: Thread) {
+        self.followed.insert(id, thread);
+        self.show_child(app, id);
+    }
+
+    fn show_child(&mut self, app: &App, id: ThreadAt) {
+        let reachable = self.up(id.machine) && self.following.contains(&id);
+        let (Some(pane), Some(thread)) = (self.child_panes.get_mut(&id), self.followed.get(&id)) else { return };
+        match pane.conversation() {
+            Some(conversation) => {
+                let mut conversation = conversation.borrow_mut();
+                conversation.show(app, thread.clone());
+                conversation.set_reachable(app, reachable);
+            }
+            None => {
+                let (children, now) = (Children::new(id.machine, self.machines.clone()), self.now.clone());
+                let shown = Conversation::new(app, pane.room(), thread.clone(), reachable, children, &self.clicks, now);
+                pane.show(shown);
+            }
+        }
+        self.draw_child(app, id);
+    }
+
+    fn unopened(&mut self, app: &App, id: ThreadAt, reason: &str) {
+        if let Some(pane) = self.child_panes.get_mut(&id) {
+            pane.say(format!("Cannot open it: {}", shown_reason(app, reason)));
+            self.draw_child(app, id);
+        }
+    }
+
     fn open_companion(&mut self, app: &App, companion: Companion) {
         let (middle, height) = self.panes_room(app);
         self.panes.open(companion, middle, height);
@@ -4221,12 +4351,21 @@ impl Screen {
         self.reveal(app);
     }
 
-    /// A terminal goes on in the daemon, which is told the interface no longer follows it.
     fn release_companion(&mut self, companion: Companion) {
-        if companion == Companion::Terminal
-            && let Some(leave) = self.terminal.leave().filter(|_| self.up(self.on))
-        {
-            (self.send)(self.on, leave);
+        match companion {
+            // It goes on in the daemon, which is told the interface no longer follows it.
+            Companion::Terminal => {
+                if let Some(leave) = self.terminal.leave().filter(|_| self.up(self.on)) {
+                    (self.send)(self.on, leave);
+                }
+            }
+            // Its thread stays followed, as every thread opened does.
+            Companion::Child(id) => {
+                if let Some(pane) = self.child_panes.remove(&id) {
+                    pane.view.detach();
+                }
+            }
+            Companion::Changes | Companion::Launcher => {}
         }
     }
 
@@ -4234,7 +4373,7 @@ impl Screen {
         let (middle, height) = self.panes_room(app);
         let refused = match () {
             () if self.panes.shows(Companion::Launcher) => "Choose what the new pane shows first.".to_owned(),
-            () if self.offers(app).is_empty() => "The changes and the terminal show already.".to_owned(),
+            () if self.offers(app).is_empty() => "Everything the new pane could show shows already.".to_owned(),
             () => match self.panes.split(axis, Companion::Launcher, middle, height) {
                 Ok(()) => return self.reveal(app),
                 Err(Axis::Across) => {
@@ -4252,10 +4391,23 @@ impl Screen {
         self.refused.position(Edge::Left, x).position(Edge::Top, y).width(width).bg(theme.surface).visible(true);
     }
 
-    fn offers(&self, app: &App) -> Vec<Companion> {
-        let offered = [(Companion::Changes, Command::Changes), (Companion::Terminal, Command::Terminal)].into_iter();
-        let offers = offered.filter(|(companion, command)| !self.panes.shows(*companion) && self.works(app, *command));
-        offers.map(|(companion, _)| companion).collect()
+    /// After the views, the thread's children newest first, as the agents dialog lists them.
+    fn offers(&self, app: &App) -> Vec<Offer> {
+        let views =
+            [(Companion::Changes, Command::Changes, "Changes"), (Companion::Terminal, Command::Terminal, "Terminal")];
+        let views = views.into_iter().filter(|(_, command, _)| self.works(app, *command));
+        let views = views.map(|(companion, _, name)| Offer { companion, name: name.to_owned() });
+        let mut children: Vec<Offer> = Vec::new();
+        if let Shown::Thread(conversation) = &self.shown {
+            let reached = self.children();
+            for task in conversation.borrow().thread().tasks.iter().rev() {
+                let Some(id) = reached.of(task) else { continue };
+                if !children.iter().any(|child| child.companion == Companion::Child(id)) {
+                    children.push(Offer { companion: Companion::Child(id), name: task.title.clone() });
+                }
+            }
+        }
+        views.chain(children).filter(|offer| !self.panes.shows(offer.companion)).collect()
     }
 
     fn launch(&mut self, app: &App, launched: Option<Launched>) {
@@ -4263,6 +4415,7 @@ impl Screen {
             Some(Launched::Back) => self.close_companion(app, Companion::Launcher),
             Some(Launched::Chose(Companion::Changes)) => self.run(app, Command::Changes),
             Some(Launched::Chose(Companion::Terminal)) => self.run(app, Command::Terminal),
+            Some(Launched::Chose(Companion::Child(id))) => self.open_beside(app, id),
             Some(Launched::Chose(Companion::Launcher)) | None => self.draw_companions(app),
         }
     }
@@ -4398,8 +4551,55 @@ impl Screen {
                     let offers = self.offers(app);
                     self.launcher.draw(app, offers, lit);
                 }
+                Companion::Child(id) => self.draw_child(app, id),
             }
         }
+    }
+
+    /// Its bar names the child, whose it is, and the agent it runs on, as the page's bar does.
+    fn draw_child(&self, app: &App, id: ThreadAt) {
+        let Some(pane) = self.child_panes.get(&id) else { return };
+        let theme = app.theme();
+        let conversation = pane.conversation().map(|conversation| conversation.borrow());
+        let thread = conversation.as_ref().map(|conversation| conversation.thread());
+        let (title, agent) = match (thread, self.list.summary(id)) {
+            (Some(thread), _) => (self.titled(thread), thread.agent.as_str()),
+            (None, Some(summary)) => (self.titled_for(&summary.title, summary.parent), summary.agent.as_str()),
+            (None, None) => (String::new(), ""),
+        };
+        let agent = self.offered(id.machine).map_or(agent, |offered| offered.name_of(agent));
+        let named = [one_line(app, &title), one_line(app, agent)].into_iter().filter(|part| !part.is_empty());
+        let named = named.collect::<Vec<_>>().join(" · ");
+        let status = match (self.disconnected.get(&id.machine), thread) {
+            (Some(disconnected), _) => down_word(disconnected),
+            (None, Some(thread)) => state_word(thread.state(), &theme).0,
+            (None, None) => "",
+        };
+        let hints = match conversation.as_ref().and_then(|conversation| conversation.steps_hints()) {
+            Some(choosing) => choosing.into_iter().chain([Hint::own("ctrl+c", "quit")]).collect(),
+            None => {
+                let bindings = self.keys.borrow();
+                let works = |command| self.works(app, command);
+                let key = |command| bindings.hint(command, keys::entry_of(command).hint, works);
+                let (scrolls, away, steps) = conversation.as_ref().map_or((false, false, false), |conversation| {
+                    (conversation.scrolls(), conversation.away_from_end(), conversation.has_steps())
+                });
+                let hints = [
+                    conversation.is_some().then(|| Hint::own("enter", "open thread")),
+                    Some(Hint::own("esc", "close")),
+                    away.then(|| Hint::own("ctrl+end", "latest")),
+                    scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
+                    steps.then(|| key(Command::Steps)).flatten(),
+                    key(Command::Threads),
+                    Some(Hint::own("ctrl+c", "quit")),
+                    key(Command::NextPane),
+                ];
+                hints.into_iter().flatten().collect()
+            }
+        };
+        // The pane fits it to its rows.
+        drop(conversation);
+        pane.draw(app, &named, status, self.keys_in() == Some(Companion::Child(id)), hints);
     }
 
     fn draw_view(&mut self, app: &App, view: Over) {
@@ -4495,7 +4695,7 @@ impl Screen {
         match keys {
             None if self.find.is_open() => self.find.focus(),
             None => self.message.focus(),
-            Some(Companion::Changes | Companion::Launcher) => app.blur(),
+            Some(Companion::Changes | Companion::Launcher | Companion::Child(_)) => app.blur(),
             Some(Companion::Terminal) => {
                 // While it opens the terminal has no widget to take the keyboard, so the screen keeps its keys.
                 app.blur();
@@ -4671,9 +4871,13 @@ impl Screen {
         }
     }
 
+    /// Each conversation on screen takes only what it asked for.
     fn took_content(&mut self, app: &App, sha256: ContentHash, content: Result<&String, &String>) {
+        let content = content.map(String::as_str).map_err(String::as_str);
         if let Shown::Thread(conversation) = &self.shown {
-            let content = content.map(String::as_str).map_err(String::as_str);
+            conversation.borrow_mut().took_content(app, sha256, content);
+        }
+        for (_, conversation) in self.children_shown() {
             conversation.borrow_mut().took_content(app, sha256, content);
         }
     }
@@ -4760,7 +4964,7 @@ impl Screen {
                 self.redraw(app);
             }
             _ if self.wanted == Some(id) => self.show_thread(app, machine, thread),
-            _ => drop(self.followed.insert(id, thread)),
+            _ => self.hold(app, id, thread),
         }
     }
 
@@ -4784,7 +4988,7 @@ impl Screen {
                 self.follow_edit(app);
                 self.refresh(app);
             }
-            None => drop(self.followed.insert(id, thread)),
+            None => self.hold(app, id, thread),
         }
         for message in rewound {
             self.rewound(app, id, message, None);
@@ -4883,11 +5087,14 @@ impl Screen {
             Opening::Start => {
                 self.start_refused(app, format!("Cannot start the thread: {}", shown_reason(app, reason)))
             }
-            Opening::Thread(id) if self.wanted == Some(At::new(machine, id)) => {
-                self.wanted = None;
-                self.refuse_open(app, reason);
+            Opening::Thread(id) => {
+                let id = At::new(machine, id);
+                self.unopened(app, id, reason);
+                if self.wanted == Some(id) {
+                    self.wanted = None;
+                    self.refuse_open(app, reason);
+                }
             }
-            Opening::Thread(_) => {}
             Opening::Again(id) => self.let_go(app, At::new(machine, id), shown_reason(app, reason)),
             Opening::Delete(id) => {
                 self.list.not_deleted(At::new(machine, id));
@@ -5284,6 +5491,10 @@ impl Screen {
                 thread
             }
             None => {
+                if let Some(pane) = self.child_panes.get_mut(&id) {
+                    pane.say(format!("The daemon no longer has this thread: {why}."));
+                    self.draw_child(app, id);
+                }
                 let draft = self.drafts.remove(&id).unwrap_or_default();
                 texts.push(draft.text);
                 files.extend(draft.files);
@@ -5353,6 +5564,9 @@ impl Screen {
                 conversation.borrow_mut().set_reachable(app, false);
             }
             self.terminal.disconnected();
+        }
+        for (_, conversation) in self.children_shown().filter(|(id, _)| id.machine == machine) {
+            conversation.borrow_mut().set_reachable(app, false);
         }
         if machine == Machine::HERE {
             self.machines_page.daemon_lost();
@@ -5434,6 +5648,10 @@ impl Screen {
             None if self.keys_in() == Some(Companion::Terminal) => ("Here", Vec::new()),
             None if self.keys_in() == Some(Companion::Changes) => ("Here, in the changes", self.changes.named.all()),
             None if self.keys_in() == Some(Companion::Launcher) => ("Here, in the new pane", Vec::new()),
+            None if let Some(Companion::Child(id)) = self.keys_in() => (
+                "Here, in the agent's pane",
+                self.child_panes.get(&id).map(|pane| pane.named.all()).unwrap_or_default(),
+            ),
             None if finding => ("Here, on the page", self.named.all()),
             None => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),
             Some(Over::List) => ("Here, in the projects list", self.list.named.all()),
@@ -5759,6 +5977,9 @@ impl Screen {
         }
         app.set_theme(theme);
         if let Shown::Thread(conversation) = &self.shown {
+            conversation.borrow_mut().retheme(app);
+        }
+        for (_, conversation) in self.children_shown() {
             conversation.borrow_mut().retheme(app);
         }
         self.terminal.retheme(app);
@@ -7696,6 +7917,64 @@ mod tests {
                 accounts: Vec::new(),
             },
         )
+    }
+
+    fn delegating_twice() -> (Thread, Thread, Thread, DaemonMessage) {
+        let (mut parent, child, list) = delegating();
+        let mut task = parent.tasks[0].clone();
+        (task.id, task.child, task.title) = (2, ThreadId(6), "Review the notes".to_owned());
+        parent.tasks.push(task);
+        let mut other = notes(6);
+        let title = "Review the notes".to_owned();
+        other.delegated_from = Some(lithium_protocol::DelegatedFrom { thread: THREAD, task: 2, title, native: true });
+        let DaemonMessage::List { mut threads, .. } = list else { unreachable!("delegating lists") };
+        let mut listed = summary(6, PROJECT, "Review the notes", ThreadState::Asking);
+        listed.parent = Some(THREAD);
+        threads.push(listed);
+        let list = DaemonMessage::List {
+            projects: projects_of(&threads),
+            remembered: Default::default(),
+            agents: vec!["test".to_owned()],
+            threads,
+            choosing: Vec::new(),
+            accounts: Vec::new(),
+        };
+        (parent, child, other, list)
+    }
+
+    #[test]
+    fn a_childs_pane_shows_that_childs_conversation_as_it_goes_on_and_once_the_link_is_back() {
+        let (parent, child, other, list) = delegating_twice();
+        let (app, _) = showing(200, 30, parent.clone());
+        app.proxy().send(list.clone()).unwrap();
+        for thread in [child.clone(), other.clone()] {
+            app.proxy().send(DaemonMessage::Opened { thread }).unwrap();
+        }
+        settled(&app);
+        app.press("ctrl+a");
+        app.press("enter");
+        let said = |item, text: &str| ThreadEvent::ItemStarted {
+            item: ItemId(item),
+            kind: ItemKind::AssistantText,
+            text: text.into(),
+            at: None,
+        };
+        app.proxy().send(DaemonMessage::Event { thread: ThreadId(6), event: said(3, "Reviewing the notes") }).unwrap();
+        app.proxy().send(DaemonMessage::Event { thread: ThreadId(5), event: said(3, "Writing the notes") }).unwrap();
+        let going = settled(&app);
+        app.proxy().send(dropped()).unwrap();
+        app.proxy().send(Reconnected).unwrap();
+        let reviewed = changed(other, &[said(3, "Reviewing the notes"), said(4, "Reviewed, and all is well")]);
+        let opened = |thread| DaemonMessage::Opened { thread };
+        for message in [list, opened(parent), opened(child), opened(reviewed)] {
+            app.proxy().send(message).unwrap();
+        }
+        let back = settled(&app);
+
+        assert!(going.contains("Reviewing the notes"), "{going}");
+        assert!(!going.contains("Writing the notes"), "the pane shows another child's conversation:\n{going}");
+        assert_eq!(back.matches("Reviewing the notes").count(), 1, "{back}");
+        assert!(back.contains("Reviewed, and all is well"), "{back}");
     }
 
     #[test]

@@ -171,7 +171,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 
 Where two commands share a key, the one that works there and then runs.
 
-Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. Ctrl+1 to Ctrl+9, Ctrl+[, Alt+Shift+Enter, and Ctrl+Alt+Shift+D are among them. Without it, as under tmux, Shift+Enter arrives as Enter, so Ctrl+J starts a new line there, and each Alt key arrives as Esc followed by the key.
+Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. Ctrl+1 to Ctrl+9, Ctrl+[, Ctrl+Enter, Alt+Shift+Enter, and Ctrl+Alt+Shift+D are among them. Without it, as under tmux, Shift+Enter arrives as Enter, so Ctrl+J starts a new line there; Ctrl+Enter arrives as Enter, so an agent opens beside its thread, and Enter in its pane opens it as the thread shown; and each Alt key arrives as Esc followed by the key.
 
 To change keys, write rules in `keybindings.json` in the state directory. The file is a JSON array, and each rule is a `key`, a `command` by its name in the table above, and, if wanted, a `when`:
 
