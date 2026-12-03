@@ -1401,7 +1401,7 @@ impl List {
         let thread = self.chosen_thread(app).map(|(_, thread)| thread);
         let project = matches!(self.chosen(app), Some(Spot::Project(_)));
         match command {
-            Command::Threads => "Hide threads",
+            Command::Threads => "Hide projects",
             Command::Pin if thread.is_some_and(|thread| thread.place.pinned.is_some()) => "Unpin thread",
             Command::Settle if thread.is_some_and(|thread| thread.place.settled.is_some()) => "Un-settle thread",
             Command::Delete if project => "Remove project",
@@ -1943,8 +1943,8 @@ impl List {
             }
             status.push(said);
         }
-        // As T3 Code's sidebar has no title, the list's says only that it shows the archived threads, where it does.
-        let title = if self.archive { "Archived threads" } else { "" };
+        // Where T3 Code's sidebar has no title, the list names what it shows: its projects, or the archived threads.
+        let title = if self.archive { "Archived threads" } else { "Projects" };
         let title = cut_end(app, title, inside);
         // The status shows whole, a column clear of the title, or not at all.
         let wide: usize = status.iter().map(|said| columns(app, &said.content)).sum();
@@ -2612,7 +2612,7 @@ mod tests {
         let changed = settled(&app);
 
         let expected = [
-            "1 asking",
+            "Projects 1 asking",
             "project",
             "› asking Write the notes test",
             "working Fix the flaky test test",
@@ -2622,7 +2622,7 @@ mod tests {
         ];
         assert_eq!(rows(&listed_first)[..7], expected, "{listed_first}");
         let expected = [
-            "2 asking",
+            "Projects 2 asking",
             "site",
             "asking Plan the release test",
             "failed Deploy the site test",
@@ -2797,8 +2797,9 @@ mod tests {
         app.press("d");
         let pressed_disconnected = settled(&app);
 
-        let shown = ["project", "› working Fix the flaky test test", "▎ idle Earlier question test", "site"];
-        assert_eq!(rows(&unlisted)[..4], shown);
+        let shown =
+            ["Projects", "project", "› working Fix the flaky test test", "▎ idle Earlier question test", "site"];
+        assert_eq!(rows(&unlisted)[..5], shown);
         assert!(!unlisted.contains("Delete “"), "{unlisted}");
         assert!(before.contains("That thread has been deleted."), "{before}");
         assert!(before.contains("› site"), "the cursor did not take the row after:\n{before}");
@@ -2975,6 +2976,6 @@ mod tests {
         assert!(sent_early.is_empty(), "removed before the confirmation had shown for half a second");
         assert_eq!(*sent.borrow(), [ClientMessage::RemoveProject { project: id }]);
         assert!(removed.contains("Removed “project”."), "{removed}");
-        assert_eq!(rows(&removed)[..2], ["site", "› failed Deploy the site test"], "{removed}");
+        assert_eq!(rows(&removed)[..3], ["Projects", "site", "› failed Deploy the site test"], "{removed}");
     }
 }

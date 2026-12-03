@@ -1238,7 +1238,7 @@ struct Screen {
 /// `shows`, or hidden.
 fn column_said(column: Column, shows: bool) -> String {
     let name = match column {
-        Column::Threads => "threads",
+        Column::Threads => "projects",
         Column::Details => "details",
     };
     match shows {
@@ -1342,7 +1342,7 @@ const PLACES: [(Place, &str); 4] = [
     (Place::Anywhere, "Anywhere but the terminal"),
     (Place::Page, "On a thread's page"),
     (Place::PageOrList, "On the page and in the list"),
-    (Place::List, "In the threads list"),
+    (Place::List, "In the projects list"),
 ];
 
 /// `text` with its first letter a capital, as the commands' titles have theirs.
@@ -5840,7 +5840,7 @@ impl Screen {
         let (heading, hints) = match self.over {
             None if finding => ("Here, on the page", self.named.all()),
             None => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),
-            Some(Over::List) => ("Here, in the threads list", self.list.named.all()),
+            Some(Over::List) => ("Here, in the projects list", self.list.named.all()),
             Some(Over::Changes) => ("Here, in the changes", self.changes.named.all()),
             Some(Over::Chooser) => ("Here, in the chooser", self.chooser.named.all()),
             Some(Over::Branches) => ("Here, among the branches", self.branch_picker.named.all()),
@@ -5943,7 +5943,7 @@ impl Screen {
     /// What the palette calls `command` where the screen's keys act now, which names what it would do.
     fn command_title(&self, app: &App, command: Command) -> &'static str {
         match command {
-            Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show threads column",
+            Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
             _ if self.place() == Place::List => self.list.title(app, command),
             Command::Worktree if self.choice.is_on() => "Start without a worktree",
@@ -6464,7 +6464,7 @@ mod tests {
                     and what you type stays in the box.";
         assert_eq!(under_bar(&frame), said, "{frame}");
         assert!(boxed(&frame).contains("Are you there?"), "the message left the box:\n{frame}");
-        assert_eq!(rows(&list)[0], "reconnecting", "{list}");
+        assert_eq!(rows(&list)[0], "Projects reconnecting", "{list}");
     }
 
     /// The keys view names a command by the key that runs it now: one the keybindings file has rebound shows by the
@@ -7929,7 +7929,7 @@ mod tests {
 
         assert!(rows(&refused).contains(&"Cannot open it: this daemon has no thread 4".to_owned()), "{refused}");
         assert!(!moved.contains("Cannot open it"), "{moved}");
-        assert_eq!(rows(&gone)[0], "reconnecting", "{gone}");
+        assert_eq!(rows(&gone)[0], "Projects reconnecting", "{gone}");
         assert!(rows(&gone).contains(&"Cannot open it: the daemon cannot be reached".to_owned()), "{gone}");
         assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Open { thread: ThreadId(4) }]);
         assert!(rows(&shown)[0].starts_with("Earlier question · project · test reconnecting"), "{shown}");
@@ -8525,12 +8525,12 @@ mod tests {
         choose(&app, "Fix the flaky test");
         app.press("enter");
 
-        assert_eq!(rows(&both)[0], "2 asking", "{both}");
+        assert_eq!(rows(&both)[0], "Projects 2 asking", "{both}");
         assert!(rows(&both).iter().any(|row| row.contains("Earlier question") && !row.contains("mini")), "{both}");
         assert!(rows(&both).iter().any(|row| row.contains("Port the app") && row.ends_with("test mini")), "{both}");
         assert_eq!(opening, Some((mini, ClientMessage::Open { thread: THREAD })));
         assert!(rows(&far_page)[0].ends_with("on mini · idle"), "{far_page}");
-        assert_eq!(rows(&one_down)[0], "mini reconnecting · 1 asking", "{one_down}");
+        assert_eq!(rows(&one_down)[0], "Projects mini reconnecting · 1 asking", "{one_down}");
         assert_eq!(sent.borrow().last(), Some(&(Machine::HERE, ClientMessage::Open { thread: ThreadId(2) })));
     }
 
