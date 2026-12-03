@@ -1,14 +1,15 @@
-//! The column takes no key. It says what the session row says, in the row's words: where it says all of that, the page
-//! leaves the row out, and where it has too few rows for all of it, it leaves all of it to the row, so that nothing is
-//! said twice. A click on a row does what a key does elsewhere: one on a pane's row runs its command, one on a pull
-//! request or an agent opens it beside the thread, as the "New pane" chooser and the agents' view do, and one on the
-//! previous agents' row opens or closes them, as their command does.
+//! It says what the session row says, in the row's words: where it says all of that, the page leaves the row out, and
+//! where it has too few rows for all of it, it leaves all of it to the row, so that nothing is said twice. A click on a
+//! row does what a key does elsewhere: one on a pane's row runs its command, one on a pull request or an agent opens it
+//! beside the thread, as the "New pane" chooser and the agents' view do, and one on the previous agents' row opens or
+//! closes them, as their command does. While the column has the keys, a mark is on one of those rows, and Enter does
+//! what a click on it does.
 
 use crate::agents::{self, Agent, Lineage};
 use crate::click::{Click, Clicked, Clicks};
 use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
-use crate::keys::Command;
+use crate::keys::{Command, Hint};
 use crate::limits::{self, Fill, Gauge, Gauged, NOT_YET_KNOWN};
 use crate::list::{Stands, standing_word};
 use crate::machine::ThreadAt;
@@ -65,8 +66,12 @@ pub struct Details {
     among: u64,
     /// What a click on each row drawn does.
     presses: Rc<RefCell<Vec<Option<Press>>>>,
+    /// What the row the mark is on does. `None` unless the column has the keys.
+    marked: Cell<Option<Press>>,
     spins: Cell<bool>,
 }
+
+pub const HINTS: [Hint; 3] = [Hint::own("enter", "open"), Hint::own("esc", "back"), Hint::own("↑↓", "choose")];
 
 /// As opencode's side panel has them.
 const MARGIN: u16 = 2;
@@ -106,7 +111,7 @@ struct Section {
 impl Details {
     pub fn new(app: &App, room: &Room, clicks: &Clicks) -> Self {
         let text = Text::new(app, "").wrap(WrapMode::None);
-        let view = View::new(app).shrink(0.0).padding_x(MARGIN).padding_y(1);
+        let view = View::new(app).shrink(0.0).padding_y(1);
         let view = view.overflow(Overflow::Hidden).child(&text).visible(false);
         let (among, presses) = (clicks.rows(), Rc::new(RefCell::new(Vec::new())));
         let drawn = presses.clone();
@@ -114,7 +119,41 @@ impl Details {
             let at = usize::try_from(i64::from(y) - rect.screen_y as i64).ok()?;
             drawn.borrow().get(at).copied().flatten().map(|_| Click::Row(Clicked { among, at }))
         });
-        Self { view, text, room: room.clone(), among, presses, spins: Cell::new(false) }
+        Self { view, text, room: room.clone(), among, presses, marked: Cell::new(None), spins: Cell::new(false) }
+    }
+
+    /// What each row drawn does, once for the rows that do the same, in the order drawn.
+    fn pressable(&self) -> Vec<Press> {
+        let mut pressable: Vec<Press> = self.presses.borrow().iter().flatten().copied().collect();
+        pressable.dedup();
+        pressable
+    }
+
+    /// Whether a row drawn does something, for the mark to go on.
+    pub fn takes_keys(&self) -> bool {
+        !self.pressable().is_empty()
+    }
+
+    /// On the first row that does something.
+    pub fn mark(&self) {
+        self.marked.set(self.pressable().first().copied());
+    }
+
+    pub fn unmark(&self) {
+        self.marked.set(None);
+    }
+
+    /// What Enter does. `None` once no row drawn does anything.
+    pub fn marked(&self) -> Option<Press> {
+        self.marked.get()
+    }
+
+    /// The mark stays at either end.
+    pub fn step(&self, back: bool) {
+        let pressable = self.pressable();
+        let Some(at) = pressable.iter().position(|press| Some(*press) == self.marked.get()) else { return };
+        let to = if back { at.saturating_sub(1) } else { (at + 1).min(pressable.len() - 1) };
+        self.marked.set(Some(pressable[to]));
     }
 
     /// What a click on the row does.
@@ -147,6 +186,17 @@ impl Details {
         }
         let (lines, presses): (Vec<Line>, Vec<Option<Press>>) = lines.into_iter().unzip();
         *self.presses.borrow_mut() = presses;
+        // A mark whose row is gone goes on the first row that does something.
+        let pressable = self.pressable();
+        let kept = |marked| if pressable.contains(&marked) { Some(marked) } else { pressable.first().copied() };
+        let marked = self.marked.get().and_then(kept);
+        self.marked.set(marked);
+        let presses = self.presses.borrow();
+        let on = |press: &Option<Press>| marked.is_some() && *press == marked;
+        let first = presses.iter().position(on);
+        let rows = lines.into_iter().zip(presses.iter()).enumerate();
+        let lines: Vec<Line> =
+            rows.map(|(at, (line, press))| pen.row(line, on(press).then(|| Some(at) == first))).collect();
         let parted: Span<'static> = "\n".into();
         self.text.set_text(lines.join(&parted));
         in_session
@@ -416,6 +466,17 @@ impl Pen<'_> {
         let running = format!("{} running", entries.len()).fg(theme.muted);
         let head = vec![self.heading("Commands", Some(running))];
         (!entries.is_empty()).then(|| Section::listed(head, entries, COMMANDS_MOST))
+    }
+
+    /// Between the column's margins, and lit across them where the mark is on it, which `first` says the first row of.
+    fn row(&self, line: Line, marked: Option<bool>) -> Line {
+        let margin = usize::from(MARGIN);
+        let Some(first) = marked else { return [" ".repeat(margin).into()].into_iter().chain(line).collect() };
+        let width: usize = line.iter().map(|span| columns(self.app, &span.content)).sum();
+        let lead = format!("{:margin$}", if first { "›" } else { "" }).fg(self.theme.highlight_fg);
+        let rest = " ".repeat(self.inside.saturating_sub(width) + margin).into();
+        let lit = |span: Span<'static>| Span { style: span.style.bg(self.theme.highlight_bg), ..span };
+        [lead].into_iter().chain(line).chain([rest]).map(lit).collect()
     }
 
     fn heading(&self, name: &'static str, right: Option<Span<'static>>) -> Line {

@@ -216,8 +216,8 @@ impl PullRequestPane {
         match () {
             () if key.matches("pageup") => drop(self.scroll.scroll_by(0.0, -page)),
             () if key.matches("pagedown") || key.matches("space") => drop(self.scroll.scroll_by(0.0, page)),
-            () if key.matches("up") || key.matches("alt+up") => drop(self.scroll.scroll_by(0.0, -1.0)),
-            () if key.matches("down") || key.matches("alt+down") => drop(self.scroll.scroll_by(0.0, 1.0)),
+            () if key.matches("up") || key.matches("ctrl+up") => drop(self.scroll.scroll_by(0.0, -1.0)),
+            () if key.matches("down") || key.matches("ctrl+down") => drop(self.scroll.scroll_by(0.0, 1.0)),
             () if key.matches("home") || key.matches("ctrl+home") => drop(self.scroll.scroll_to(0.0, 0.0)),
             () if key.matches("end") || key.matches("ctrl+end") => drop(self.scroll.scroll_to_bottom()),
             () => return false,

@@ -63,6 +63,7 @@ Lithium adds the folder as a project if it is new, and shows a thread in it. Wit
 | Alt+Y | Choose what the agent may do without asking |
 | Alt+C | Show the thread's changes |
 | Alt+T | Show or hide the thread's terminal |
+| Alt and an arrow | Move to the pane or the column on that side |
 | Alt+K | Show the commands that work where you are |
 | Alt+/ or F1 | Show every key |
 | Ctrl+C | Quit |
