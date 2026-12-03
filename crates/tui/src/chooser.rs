@@ -658,12 +658,12 @@ mod tests {
     }
 
     /// What `frame` says the thread runs on: the footer of its message box, the row over the box's last, and the strip
-    /// under the box, where a new thread has one.
+    /// under the box, its first row that is not empty, where a new thread has one.
     fn runs_on(frame: &str) -> String {
         let rows: Vec<&str> = frame.lines().collect();
         let Some(last) = rows.iter().rposition(|row| row.contains('┃')) else { return String::new() };
         let footer = last.checked_sub(1).map_or("", |footer| rows[footer]);
-        let strip = rows.get(last + 1).copied().unwrap_or_default();
+        let strip = rows[last + 1..].iter().find(|row| !row.trim().is_empty()).copied().unwrap_or_default();
         format!("{} {}", footer.replace('┃', "").trim(), strip.trim())
     }
 
