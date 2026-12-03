@@ -1,6 +1,7 @@
 //! The column takes no key. It says what the session row says, in the row's words: where it says all of that, the page
 //! leaves the row out, and where it has too few rows for all of it, it leaves all of it to the row, so that nothing is
-//! said twice. A click on a pull request opens it beside the thread, as the "New pane" chooser does by key.
+//! said twice. A click on a pull request opens it beside the thread, as the "New pane" chooser does by key, and one on
+//! the previous agents' row opens or closes them, as their command does.
 
 use crate::agents::{self, Agent, Lineage};
 use crate::click::{Click, Clicked, Clicks};
@@ -28,6 +29,15 @@ pub struct Said<'a> {
     pub now: u64,
     /// As [`Stands::mark`] takes it.
     pub turn: usize,
+    /// Whether the ended agents list under their row.
+    pub previous_open: bool,
+}
+
+/// What a click on a row does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Press {
+    PullRequest(PullRequestId),
+    PreviousAgents,
 }
 
 pub struct Details {
@@ -35,8 +45,8 @@ pub struct Details {
     text: Text,
     room: Room,
     among: u64,
-    /// The pull request each row drawn opens.
-    opens: Rc<RefCell<Vec<Option<PullRequestId>>>>,
+    /// What a click on each row drawn does.
+    presses: Rc<RefCell<Vec<Option<Press>>>>,
     spins: Cell<bool>,
 }
 
@@ -61,16 +71,18 @@ type Line = Vec<Span<'static>>;
 struct Section {
     /// Shown whole, or not at all.
     head: Vec<Line>,
+    /// What a click on the head does.
+    head_press: Option<Press>,
     /// As many show as fit, at most `most`, and a last row `indent` columns in counts the rest.
     entries: Vec<Vec<Line>>,
     most: usize,
     indent: usize,
-    /// Shown whole after the list, or not at all.
-    tail: Vec<Line>,
-    /// The pull request each entry opens; empty where the entries open nothing.
-    opens: Vec<PullRequestId>,
+    /// What a click on each entry does; empty where the entries do nothing.
+    presses: Vec<Press>,
     /// Whether the session row says it too.
     in_session: bool,
+    /// Drawn straight under the section before it, without the empty row between.
+    joined: bool,
 }
 
 impl Details {
@@ -78,18 +90,18 @@ impl Details {
         let text = Text::new(app, "").wrap(WrapMode::None);
         let view = View::new(app).shrink(0.0).padding_x(MARGIN).padding_y(1);
         let view = view.overflow(Overflow::Hidden).child(&text).visible(false);
-        let (among, opens) = (clicks.rows(), Rc::new(RefCell::new(Vec::new())));
-        let drawn = opens.clone();
+        let (among, presses) = (clicks.rows(), Rc::new(RefCell::new(Vec::new())));
+        let drawn = presses.clone();
         clicks.within(&text, move |rect, _, y| {
             let at = usize::try_from(i64::from(y) - rect.screen_y as i64).ok()?;
             drawn.borrow().get(at).copied().flatten().map(|_| Click::Row(Clicked { among, at }))
         });
-        Self { view, text, room: room.clone(), among, opens, spins: Cell::new(false) }
+        Self { view, text, room: room.clone(), among, presses, spins: Cell::new(false) }
     }
 
-    /// The pull request a click on the row opens.
-    pub fn pointed(&self, row: Clicked) -> Option<PullRequestId> {
-        (row.among == self.among).then(|| self.opens.borrow().get(row.at).copied().flatten()).flatten()
+    /// What a click on the row does.
+    pub fn pointed(&self, row: Clicked) -> Option<Press> {
+        (row.among == self.among).then(|| self.presses.borrow().get(row.at).copied().flatten()).flatten()
     }
 
     /// Whether what was drawn lists an agent whose mark turns.
@@ -115,8 +127,8 @@ impl Details {
             sections.retain(|section| !section.in_session);
             lines = pen.fitted(&sections, rows).0;
         }
-        let (lines, opens): (Vec<Line>, Vec<Option<PullRequestId>>) = lines.into_iter().unzip();
-        *self.opens.borrow_mut() = opens;
+        let (lines, presses): (Vec<Line>, Vec<Option<Press>>) = lines.into_iter().unzip();
+        *self.presses.borrow_mut() = presses;
         let parted: Span<'static> = "\n".into();
         self.text.set_text(lines.join(&parted));
         in_session
@@ -134,17 +146,20 @@ fn stands(agent: &Agent) -> Stands {
 }
 
 impl Section {
-    fn whole(head: Vec<Line>, in_session: bool) -> Self {
-        Self { head, entries: Vec::new(), most: 0, indent: 0, tail: Vec::new(), opens: Vec::new(), in_session }
+    fn listed(head: Vec<Line>, entries: Vec<Vec<Line>>, most: usize) -> Self {
+        let (head_press, presses) = (None, Vec::new());
+        Self { head, head_press, entries, most, indent: 0, presses, in_session: false, joined: false }
     }
 
-    /// None if it cannot show in `room` rows. Each row comes with the pull request it opens.
-    fn within(&self, pen: &Pen, room: usize) -> Option<Vec<(Line, Option<PullRequestId>)>> {
-        let room = room.checked_sub(self.head.len() + self.tail.len())?;
-        let plain = |lines: &[Line]| lines.iter().cloned().map(|line| (line, None)).collect::<Vec<_>>();
-        let mut lines = plain(&self.head);
+    fn whole(head: Vec<Line>, in_session: bool) -> Self {
+        Self { in_session, ..Self::listed(head, Vec::new(), 0) }
+    }
+
+    /// None if it cannot show in `room` rows. Each row comes with what a click on it does.
+    fn within(&self, pen: &Pen, room: usize) -> Option<Vec<(Line, Option<Press>)>> {
+        let room = room.checked_sub(self.head.len())?;
+        let mut lines: Vec<_> = self.head.iter().cloned().map(|line| (line, self.head_press)).collect();
         if self.entries.is_empty() {
-            lines.extend(plain(&self.tail));
             return Some(lines);
         }
         let fits = |shown: &usize| {
@@ -153,13 +168,12 @@ impl Section {
         };
         let shown = (1..=self.entries.len().min(self.most)).rev().find(fits)?;
         for (at, entry) in self.entries[..shown].iter().enumerate() {
-            lines.extend(entry.iter().cloned().map(|line| (line, self.opens.get(at).copied())));
+            lines.extend(entry.iter().cloned().map(|line| (line, self.presses.get(at).copied())));
         }
         let rest = self.entries.len() - shown;
         if rest > 0 {
             lines.push((pen.muted(&format!("{:indent$}{rest} more", "", indent = self.indent)), None));
         }
-        lines.extend(plain(&self.tail));
         Some(lines)
     }
 }
@@ -172,10 +186,10 @@ struct Pen<'a> {
 
 impl Pen<'_> {
     /// Returns the rows, and how many sections they hold.
-    fn fitted(&self, sections: &[Section], rows: usize) -> (Vec<(Line, Option<PullRequestId>)>, usize) {
-        let (mut lines, mut drawn): (Vec<(Line, Option<PullRequestId>)>, usize) = (Vec::new(), 0);
+    fn fitted(&self, sections: &[Section], rows: usize) -> (Vec<(Line, Option<Press>)>, usize) {
+        let (mut lines, mut drawn): (Vec<(Line, Option<Press>)>, usize) = (Vec::new(), 0);
         for section in sections {
-            let gap = usize::from(!lines.is_empty());
+            let gap = usize::from(!lines.is_empty() && !section.joined);
             let room = rows.checked_sub(lines.len() + gap);
             let Some(shown) = room.and_then(|room| section.within(self, room)) else { break };
             lines.extend(std::iter::repeat_n((Line::new(), None), gap));
@@ -187,7 +201,7 @@ impl Pen<'_> {
 
     fn sections(&self, said: &Said) -> Vec<Section> {
         let thread = said.thread;
-        let sections = [
+        let before = [
             Some(self.title(thread)),
             said.runs_on.as_ref().and_then(|(model, mode)| self.runs_on(model, mode)),
             thread.map(|thread| self.context(thread.context)),
@@ -196,10 +210,10 @@ impl Pen<'_> {
                 None => self.accounts_limits(&said.accounts, said.now),
             },
             thread.and_then(|thread| self.pull_requests(thread)),
-            self.agents(&said.agents, said.turn),
-            thread.and_then(|thread| self.commands(thread)),
         ];
-        sections.into_iter().flatten().collect()
+        let agents = self.agents(&said.agents, said.previous_open, said.turn);
+        let after = thread.and_then(|thread| self.commands(thread));
+        before.into_iter().flatten().chain(agents).chain(after).collect()
     }
 
     fn title(&self, thread: Option<&Thread>) -> Section {
@@ -260,10 +274,7 @@ impl Pen<'_> {
             }
         };
         let entries: Vec<Vec<Line>> = accounts.iter().filter_map(entry).collect();
-        let head = vec![self.heading("Limits", None)];
-        let (most, tail, opens) = (usize::MAX, Vec::new(), Vec::new());
-        let listed = Section { head, entries, most, indent: 0, tail, opens, in_session: false };
-        (!listed.entries.is_empty()).then_some(listed)
+        (!entries.is_empty()).then(|| Section::listed(vec![self.heading("Limits", None)], entries, usize::MAX))
     }
 
     fn gauges(&self, windows: Vec<Gauge>) -> Vec<Line> {
@@ -290,18 +301,13 @@ impl Pen<'_> {
         };
         let shown = thread.shown_pull_requests();
         let entries: Vec<Vec<Line>> = shown.iter().map(entry).collect();
-        let opens = shown.iter().map(PullRequestId::of).collect();
+        let presses = shown.iter().map(|link| Press::PullRequest(PullRequestId::of(link))).collect();
         let head = vec![self.heading("Pull requests", None)];
-        let (most, tail) = (PULL_REQUESTS_MOST, Vec::new());
-        let listed = Section { head, entries, most, indent: 0, tail, opens, in_session: false };
-        (!listed.entries.is_empty()).then_some(listed)
+        (!entries.is_empty()).then(|| Section { presses, ..Section::listed(head, entries, PULL_REQUESTS_MOST) })
     }
 
-    /// Ended children are only counted, since the column takes no key to open them.
-    fn agents(&self, lineage: &Lineage, turn: usize) -> Option<Section> {
-        if lineage.is_empty() {
-            return None;
-        }
+    /// The ended agents list under their row only while it is open, as T3 Code's "Previous agents" group does.
+    fn agents(&self, lineage: &Lineage, previous_open: bool, turn: usize) -> Vec<Section> {
         let theme = self.theme;
         let room = self.inside.saturating_sub(MARK_COLUMNS);
         let entry = |agent: &Agent| {
@@ -323,27 +329,30 @@ impl Pen<'_> {
             let under = cut_end(self.app, &under.collect::<Vec<_>>().join(" · "), room);
             vec![first, vec![format!("{:MARK_COLUMNS$}{under}", "").fg(theme.muted)]]
         };
-        let shown = lineage.related.iter().chain(&lineage.active);
-        let entries: Vec<Vec<Line>> = shown.map(entry).collect();
-        let lone = entries.is_empty() && lineage.running() == 0;
-        let head =
-            if lone { Vec::new() } else { vec![self.spread(lineage.heading().fg(theme.foreground).bold(), None)] };
-        let tail = match lineage.previous.len() {
-            0 => Vec::new(),
-            count => {
-                let failed = lineage.failed();
-                let failed = (failed > 0).then(|| format!("{failed} failed").fg(theme.error));
-                let count = format!("{count}").fg(theme.muted);
-                let right: Line = failed.into_iter().flat_map(|failed| [failed, " ".into()]).chain([count]).collect();
-                let beside: usize = right.iter().map(|span| columns(self.app, &span.content)).sum();
-                let name =
-                    cut_end(self.app, &format!("▸ {}", agents::PREVIOUS), self.inside.saturating_sub(beside + 1));
-                let gap = self.inside.saturating_sub(columns(self.app, &name) + beside);
-                vec![[name.fg(theme.muted), " ".repeat(gap).into()].into_iter().chain(right).collect()]
-            }
-        };
-        let most = lineage.related.len() + agents::FIRST_SHOWN;
-        Some(Section { head, entries, most, indent: MARK_COLUMNS, tail, opens: Vec::new(), in_session: false })
+        let mut sections = Vec::new();
+        let entries: Vec<Vec<Line>> = lineage.related.iter().chain(&lineage.active).map(entry).collect();
+        if !entries.is_empty() {
+            let head = vec![self.spread(lineage.heading().fg(theme.foreground).bold(), None)];
+            let most = lineage.related.len() + agents::FIRST_SHOWN;
+            sections.push(Section { indent: MARK_COLUMNS, ..Section::listed(head, entries, most) });
+        }
+        if !lineage.previous.is_empty() {
+            let failed = lineage.failed();
+            let failed = (failed > 0).then(|| format!("{failed} failed").fg(theme.error));
+            let count = (!previous_open).then(|| format!("{}", lineage.previous.len()).fg(theme.muted));
+            let right: Line = failed.into_iter().chain(count).flat_map(|part| [" ".into(), part]).skip(1).collect();
+            let beside: usize = right.iter().map(|span| columns(self.app, &span.content)).sum();
+            let mark = if previous_open { "▾" } else { "▸" };
+            let name = format!("{mark} {}", agents::PREVIOUS);
+            let name = cut_end(self.app, &name, self.inside.saturating_sub(beside + 1));
+            let gap = self.inside.saturating_sub(columns(self.app, &name) + beside);
+            let head = vec![[name.fg(theme.muted), " ".repeat(gap).into()].into_iter().chain(right).collect()];
+            let entries = if previous_open { lineage.previous.iter().map(entry).collect() } else { Vec::new() };
+            let (head_press, joined) = (Some(Press::PreviousAgents), !sections.is_empty());
+            let listed = Section::listed(head, entries, agents::FIRST_SHOWN);
+            sections.push(Section { head_press, indent: MARK_COLUMNS, joined, ..listed });
+        }
+        sections
     }
 
     fn commands(&self, thread: &Thread) -> Option<Section> {
@@ -354,9 +363,7 @@ impl Pen<'_> {
         let entries: Vec<Vec<Line>> = thread.commands.iter().map(entry).collect();
         let running = format!("{} running", entries.len()).fg(theme.muted);
         let head = vec![self.heading("Commands", Some(running))];
-        let (most, tail, opens) = (COMMANDS_MOST, Vec::new(), Vec::new());
-        let listed = Section { head, entries, most, indent: 0, tail, opens, in_session: false };
-        (!listed.entries.is_empty()).then_some(listed)
+        (!entries.is_empty()).then(|| Section::listed(head, entries, COMMANDS_MOST))
     }
 
     fn heading(&self, name: &'static str, right: Option<Span<'static>>) -> Line {
