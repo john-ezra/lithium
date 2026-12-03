@@ -65,32 +65,39 @@ impl Node {
         }
     }
 
-    /// As tmux does: beside `pane` in the split that holds it, where that is along `axis`, the two halving its share;
-    /// or else in a split of their own in its place.
-    fn split(&mut self, pane: Pane, axis: Axis, with: Pane) -> bool {
+    /// As tmux does, in a node laid out `width` by `height`: the pane's own room is halved, beside it in the split that
+    /// holds it where that is along `axis`, or else in a split of their own in its place, and no other pane changes
+    /// size.
+    fn split(&mut self, pane: Pane, axis: Axis, with: Pane, width: u16, height: u16) -> bool {
         let Node::Split(along, parts) = self else {
             if *self != Node::Pane(pane) {
                 return false;
             }
-            *self = Node::Split(axis, vec![(Node::Pane(pane), 1), (Node::Pane(with), 1)]);
+            let (kept, new) = halves(if axis == Axis::Across { width } else { height });
+            *self = Node::Split(axis, vec![(Node::Pane(pane), kept), (Node::Pane(with), new)]);
             return true;
         };
         let Some(at) = parts.iter().position(|(part, _)| part.holds(pane)) else { return false };
+        let sizes = frame::sizes(*along, parts, width, height);
         if *along == axis && parts[at].0 == Node::Pane(pane) {
-            // Every share doubled keeps their proportions, and halves the pane's exactly.
-            for part in parts.iter_mut() {
-                part.1 = part.1.saturating_mul(2);
+            // Each share becomes its part's size as laid out, so that only the pane's room is divided.
+            for (part, size) in parts.iter_mut().zip(&sizes) {
+                part.1 = *size;
             }
-            let half = parts[at].1 / 2;
-            parts[at].1 = half;
-            parts.insert(at + 1, (Node::Pane(with), half));
+            let (kept, new) = halves(sizes[at]);
+            parts[at].1 = kept;
+            parts.insert(at + 1, (Node::Pane(with), new));
             return true;
         }
-        parts[at].0.split(pane, axis, with)
+        let (part_width, part_height) = match along {
+            Axis::Across => (sizes[at], height),
+            Axis::Down => (width, sizes[at]),
+        };
+        parts[at].0.split(pane, axis, with, part_width, part_height)
     }
 
-    /// Its share goes to the part before it, or else the one after, as tmux gives a closed pane's room. Returns the
-    /// nearest pane of the part that took it.
+    /// Its share and the line beside it go to the part before it, or else the one after, as tmux gives a closed pane's
+    /// room. Returns the nearest pane of the part that took it.
     fn take(&mut self, pane: Pane) -> Option<Pane> {
         let Node::Split(_, parts) = self else { return None };
         let at = parts.iter().position(|(part, _)| part.holds(pane))?;
@@ -99,7 +106,7 @@ impl Node {
         }
         let (_, share) = parts.remove(at);
         let to = at.saturating_sub(1);
-        parts[to].1 = parts[to].1.saturating_add(share);
+        parts[to].1 = parts[to].1.saturating_add(share).saturating_add(frame::RULE);
         let beside = if at > 0 { parts[to].0.last() } else { parts[to].0.first() };
         if parts.len() == 1 {
             *self = parts.remove(0).0;
@@ -158,6 +165,12 @@ impl Node {
     }
 }
 
+/// The pane split keeps the odd cell.
+fn halves(length: u16) -> (u16, u16) {
+    let room = length.saturating_sub(frame::RULE);
+    (room - room / 2, room / 2)
+}
+
 pub struct Panes {
     tree: Node,
     keys: Pane,
@@ -198,27 +211,38 @@ impl Panes {
         self.tree.holds(Pane::Companion(companion))
     }
 
-    pub fn split_of(&self, axis: Axis, with: Companion) -> Node {
-        let axis = if self.keys == Pane::Thread { Axis::Across } else { axis };
-        let mut tree = self.tree.clone();
-        tree.split(self.keys, axis, Pane::Companion(with));
-        tree
-    }
-
-    pub fn split(&mut self, axis: Axis, with: Companion) {
-        self.tree = self.split_of(axis, with);
+    /// The panes split in a middle `width` by `height`, none zoomed. As tmux's split-window does, it refuses where the
+    /// room of the pane that has the keys cannot hold both at their least, which `Err` says the axis of.
+    pub fn split(&mut self, axis: Axis, with: Companion, width: u16, height: u16) -> Result<(), Axis> {
+        let axis = self.axis_of_split(axis);
+        let along = |area: frame::Area| if axis == Axis::Across { area.width } else { area.height };
+        let least = |pane| frame::least_along(axis, &Node::Pane(pane));
+        let needs = least(self.keys) + frame::RULE + least(Pane::Companion(with));
+        let room = frame::placed(&self.tree, width, height).into_iter().find(|(pane, _)| *pane == self.keys);
+        if !frame::fits(&self.tree, width, height) || room.is_none_or(|(_, area)| along(area) < needs) {
+            return Err(axis);
+        }
+        self.tree.split(self.keys, axis, Pane::Companion(with), width, height);
         (self.keys, self.zoomed) = (Pane::Companion(with), false);
+        Ok(())
     }
 
-    /// In the new pane that offers what to show, if one is open.
-    pub fn open(&mut self, companion: Companion) {
+    /// The thread's pane splits only side by side, so that it keeps the whole height.
+    fn axis_of_split(&self, axis: Axis) -> Axis {
+        if self.keys == Pane::Thread { Axis::Across } else { axis }
+    }
+
+    /// In the new pane that offers what to show, if one is open; else beside the pane that has the keys, in a middle
+    /// `width` by `height`, whatever room it has.
+    pub fn open(&mut self, companion: Companion, width: u16, height: u16) {
         if self.shows(companion) {
             return;
         }
-        if !self.tree.replace(Pane::Companion(Companion::Launcher), Pane::Companion(companion)) {
-            self.tree = self.split_of(Axis::Across, companion);
+        let with = Pane::Companion(companion);
+        if !self.tree.replace(Pane::Companion(Companion::Launcher), with) {
+            self.tree.split(self.keys, self.axis_of_split(Axis::Across), with, width, height);
         }
-        (self.keys, self.zoomed) = (Pane::Companion(companion), false);
+        (self.keys, self.zoomed) = (with, false);
     }
 
     pub fn close(&mut self, companion: Companion) -> bool {
@@ -256,9 +280,10 @@ impl Panes {
         self.zoomed = !self.zoomed;
     }
 
-    /// A pane zoomed gives way to every pane first, as tmux's resize-pane does.
+    /// A pane zoomed gives way to every pane first, as tmux's resize-pane does, which changes what shows even where no
+    /// edge moves.
     pub fn resize(&mut self, toward: Toward, cells: u16, width: u16, height: u16) -> bool {
-        self.zoomed = false;
-        self.tree.resize(self.keys, toward, cells, width, height) == Some(true)
+        let unzoomed = std::mem::take(&mut self.zoomed);
+        self.tree.resize(self.keys, toward, cells, width, height) == Some(true) || unzoomed
     }
 }

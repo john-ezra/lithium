@@ -1969,7 +1969,8 @@ impl Screen {
             Command::ClosePane => self.keys_in().is_some_and(|companion| companion != Companion::Terminal),
             // Only where the panes show side by side, zoomed or not.
             Command::ResizePane(_) => {
-                let fits = frame::fits(self.panes.tree(), self.columns.middle, app.size().1);
+                let (middle, height) = self.panes_room(app);
+                let fits = frame::fits(self.panes.tree(), middle, height);
                 self.over.is_none() && !self.panes.companions().is_empty() && fits
             }
             Command::Rewind => self.rewinds(),
@@ -2089,8 +2090,8 @@ impl Screen {
                 self.reveal(app);
             }
             Command::ResizePane(toward) => {
-                let (_, height) = app.size();
-                if self.panes.resize(toward, RESIZE_STEP, self.columns.middle, height) {
+                let (middle, height) = self.panes_room(app);
+                if self.panes.resize(toward, RESIZE_STEP, middle, height) {
                     self.reveal(app);
                 }
             }
@@ -3215,15 +3216,7 @@ impl Screen {
     fn frame(&mut self, app: &App) {
         let (width, height) = app.size();
         let listing = self.beneath() == Some(Over::List);
-        let (columns, rows) = frame::least(self.panes.tree());
-        let together = !self.panes.companions().is_empty() && !self.panes.zoomed() && rows <= height;
-        let wants = frame::Wants {
-            threads: self.interface.shows(Column::Threads),
-            details: self.interface.shows(Column::Details),
-            listing,
-            panes: together.then_some(columns),
-        };
-        self.columns = frame::share(width, wants);
+        self.columns = self.share(app, self.panes.zoomed());
         self.laid = frame::lay_out(&self.panes, self.columns.middle, height);
         let beside = self.columns.threads > 0;
         let thread = self.laid.area(Pane::Thread).unwrap_or_default();
@@ -3257,6 +3250,24 @@ impl Screen {
         self.popup.fit(app, width, height);
         self.popup.view.visible(self.over.is_some_and(Over::pops_up));
         self.list.popup.fit(app, width, height);
+    }
+
+    fn share(&self, app: &App, zoomed: bool) -> frame::Columns {
+        let (width, height) = app.size();
+        let (columns, rows) = frame::least(self.panes.tree());
+        let together = !self.panes.companions().is_empty() && !zoomed && rows <= height;
+        let wants = frame::Wants {
+            threads: self.interface.shows(Column::Threads),
+            details: self.interface.shows(Column::Details),
+            listing: self.beneath() == Some(Over::List),
+            panes: together.then_some(columns),
+        };
+        frame::share(width, wants)
+    }
+
+    /// What a pane zoomed gives way to, as the panes change.
+    fn panes_room(&self, app: &App) -> (u16, u16) {
+        (self.share(app, false).middle, app.size().1)
     }
 
     fn companion_view(&self, companion: Companion) -> (&View, &Room) {
@@ -4197,7 +4208,8 @@ impl Screen {
     }
 
     fn open_companion(&mut self, app: &App, companion: Companion) {
-        self.panes.open(companion);
+        let (middle, height) = self.panes_room(app);
+        self.panes.open(companion, middle, height);
         self.reveal(app);
     }
 
@@ -4218,28 +4230,19 @@ impl Screen {
     }
 
     fn split(&mut self, app: &App, axis: Axis) {
-        let (width, height) = app.size();
-        let (columns, rows) = frame::least(&self.panes.split_of(axis, Companion::Launcher));
-        let wants = frame::Wants {
-            threads: self.interface.shows(Column::Threads),
-            details: self.interface.shows(Column::Details),
-            listing: false,
-            panes: Some(columns),
-        };
-        let middle = frame::share(width, wants).middle;
+        let (middle, height) = self.panes_room(app);
         let refused = match () {
             () if self.panes.shows(Companion::Launcher) => "Choose what the new pane shows first.".to_owned(),
             () if self.offers(app).is_empty() => "The changes and the terminal show already.".to_owned(),
-            () if columns > middle => {
-                format!("No room to split this pane: each pane keeps {} columns.", frame::COMPANION_LEAST)
-            }
-            () if rows > height => {
-                format!("No room to split this pane: each pane keeps {} rows.", frame::COMPANION_ROWS)
-            }
-            () => {
-                self.panes.split(axis, Companion::Launcher);
-                return self.reveal(app);
-            }
+            () => match self.panes.split(axis, Companion::Launcher, middle, height) {
+                Ok(()) => return self.reveal(app),
+                Err(Axis::Across) => {
+                    format!("No room to split this pane: each pane keeps {} columns.", frame::COMPANION_LEAST)
+                }
+                Err(Axis::Down) => {
+                    format!("No room to split this pane: each pane keeps {} rows.", frame::COMPANION_ROWS)
+                }
+            },
         };
         let Some(Area { x, y, width, .. }) = self.laid.area(self.panes.keys()) else { return };
         let theme = app.theme();

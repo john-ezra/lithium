@@ -130,9 +130,7 @@ impl Laid {
 pub fn lay_out(panes: &Panes, width: u16, height: u16) -> Laid {
     let whole = Area { x: 0, y: 0, width, height };
     if !panes.zoomed() && fits(panes.tree(), width, height) {
-        let mut placed = Vec::new();
-        place(panes.tree(), whole, &mut placed);
-        return Laid { panes: placed, alone: false };
+        return Laid { panes: placed(panes.tree(), width, height), alone: false };
     }
     let panes = match panes.keys() {
         Pane::Thread => vec![(Pane::Thread, whole)],
@@ -150,6 +148,12 @@ pub fn lay_out(panes: &Panes, width: u16, height: u16) -> Laid {
 pub fn fits(node: &Node, width: u16, height: u16) -> bool {
     let (columns, rows) = least(node);
     columns <= width && rows <= height
+}
+
+pub fn placed(node: &Node, width: u16, height: u16) -> Vec<(Pane, Area)> {
+    let mut placed = Vec::new();
+    place(node, Area { x: 0, y: 0, width, height }, &mut placed);
+    placed
 }
 
 fn place(node: &Node, area: Area, placed: &mut Vec<(Pane, Area)>) {
