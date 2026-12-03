@@ -4282,10 +4282,7 @@ impl Screen {
 
     fn show_terminal(&mut self, app: &App) {
         if self.shown_id().is_some() && self.reachable() {
-            // Opened once its pane is laid out, so that the shell starts at the pane's size.
             self.open_companion(app, Companion::Terminal);
-            self.engage(app, Companion::Terminal);
-            self.draw_companions(app);
         }
     }
 
@@ -4301,33 +4298,35 @@ impl Screen {
     }
 
     /// What a companion needs, once among the panes, to show what it shows; [`Screen::release_companion`] undoes it.
+    /// The terminal opens as it is drawn with room.
     fn engage(&mut self, app: &App, companion: Companion) {
         let Some(thread) = self.shown_id() else { return };
         match companion {
             Companion::Changes => self.read_changes(app, thread),
-            Companion::Terminal => {
-                let open = self.terminal.open(thread.id);
-                (self.send)(thread.machine, open);
-            }
             Companion::Child(id) => {
                 let pane = ChildPane::new(app, KeysLine::new(&self.keys, &self.clicks));
                 self.main.add(&pane.view.absolute());
                 self.child_panes.insert(id, pane);
-                match () {
-                    () if self.followed.contains_key(&id) => self.show_child(app, id),
-                    () if self.opening_thread(id.machine, id.id) => {}
-                    () if self.up(id.machine) && (self.send)(id.machine, ClientMessage::Open { thread: id.id }) => {
-                        self.opening(id.machine).push_back(Opening::Thread(id.id));
-                    }
-                    () => self.unopened(app, id, "the daemon cannot be reached"),
-                }
+                self.open_child(app, id);
             }
-            Companion::Launcher => {}
+            Companion::Terminal | Companion::Launcher => {}
         }
     }
 
-    /// The panes the thread shown had when it last showed, but for what is gone: a child its task no longer names or the
-    /// list no longer has, and a terminal whose shell has ended, which only the user starts again.
+    fn open_child(&mut self, app: &App, id: ThreadAt) {
+        match () {
+            () if self.followed.contains_key(&id) => self.show_child(app, id),
+            () if self.opening_thread(id.machine, id.id) => {}
+            () if self.up(id.machine) && (self.send)(id.machine, ClientMessage::Open { thread: id.id }) => {
+                self.opening(id.machine).push_back(Opening::Thread(id.id));
+            }
+            () => self.unopened(app, id, "the daemon cannot be reached"),
+        }
+    }
+
+    /// The panes the thread shown had when it last showed, but for what is known to be gone: a child its task no longer
+    /// names or the list no longer has, and a terminal whose daemon says its shell has ended, which only the user starts
+    /// again.
     fn remembered_panes(&self) -> Panes {
         let Shown::Thread(conversation) = &self.shown else { return Panes::default() };
         let conversation = conversation.borrow();
@@ -4335,9 +4334,9 @@ impl Screen {
         let Some(kept) = thread.started_by.and_then(|started_by| self.interface.panes(started_by)) else {
             return Panes::default();
         };
-        let (children, running) = (self.children(), thread.terminal && self.reachable());
+        let (children, ended) = (self.children(), !thread.terminal && self.reachable());
         kept.map(|companion| match companion {
-            Companion::Terminal if !running => None,
+            Companion::Terminal if ended => None,
             companion => companion.map_child(|task| {
                 let id = children.of(thread.tasks.iter().find(|named| named.id == task)?)?;
                 (!self.list.has_listed(id.machine) || self.list.summary(id).is_some()).then_some(id)
@@ -4603,12 +4602,17 @@ impl Screen {
                     self.changes.draw(app, down, self.reachable(), lit, others);
                 }
                 Companion::Terminal => {
-                    // Only while the daemon can be told, so that a new room it was not told is asked for once it can
-                    // be.
-                    if self.reachable()
-                        && let Some(resize) = self.terminal.resized()
-                    {
-                        (self.send)(self.on, resize);
+                    // Only while the daemon can be told, so that a terminal it was not told of, or a new room, is
+                    // asked for once it can be.
+                    if self.reachable() {
+                        let unopened = self.shown_id().filter(|shown| self.terminal.thread() != Some(shown.id));
+                        let asked = match unopened {
+                            Some(shown) => self.terminal.open(shown.id),
+                            None => self.terminal.resized(),
+                        };
+                        if let Some(asked) = asked {
+                            (self.send)(self.on, asked);
+                        }
                     }
                     self.draw_terminal(app);
                 }
@@ -5667,6 +5671,10 @@ impl Screen {
         for id in self.shown_id().filter(|shown| shown.machine == machine).into_iter().chain(others) {
             self.opening(machine).push_back(Opening::Again(id.id));
             (self.send)(machine, ClientMessage::Open { thread: id.id });
+        }
+        let unopened = self.child_panes.keys().filter(|id| id.machine == machine && self.child(**id).is_none());
+        for id in unopened.copied().collect::<Vec<_>>() {
+            self.open_child(app, id);
         }
         if let Shown::New(New { folder, stage: Stage::Starting(starting), .. }) = &self.shown
             && self.on == machine
