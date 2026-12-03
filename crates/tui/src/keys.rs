@@ -126,7 +126,7 @@ const fn from_page(entry: Entry) -> Entry {
 #[rustfmt::skip]
 pub const COMMANDS: &[Entry] = &[
     unlisted(entry(Command::Palette, "commandPalette.toggle", &["ctrl+k"], Place::Anywhere, "search", "Search commands, projects, and threads", &[])),
-    entry(Command::Threads, "sidebar.toggle", &["ctrl+t"], Place::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]),
+    entry(Command::Threads, "sidebar.toggle", &["ctrl+p"], Place::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]),
     entry(Command::NewThread, "chat.new", &["n"], Place::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
     entry(Command::NewLocal, "chat.newLocal", &["alt+n"], Place::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
     entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], Place::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"]),
@@ -138,7 +138,7 @@ pub const COMMANDS: &[Entry] = &[
     unlisted(entry(Command::SendNow, "thread.steerQueuedMessage", &["alt+shift+enter"], Place::Page, "send now", "Send waiting message now", &["steer", "send now"])),
     unlisted(entry(Command::EditQueued, "thread.editQueuedMessage", &["ctrl+q"], Place::Page, "edit", "Edit waiting message", &["edit", "queued"])),
     entry(Command::Changes, "diff.toggle", &["ctrl+o"], Place::Page, "changes", "Show changes", &["diff", "changes", "files"]),
-    entry(Command::PullRequest, "pullRequest.toggle", &["ctrl+p"], Place::Page, "pull request", "Show pull request", &["pull request", "pr", "checks", "reviews"]),
+    entry(Command::PullRequest, "pullRequest.toggle", &["ctrl+alt+p"], Place::Page, "pull request", "Show pull request", &["pull request", "pr", "checks", "reviews"]),
     entry(Command::Rewind, "thread.rewind", &["ctrl+e"], Place::Page, "edit from here", "Edit from here", &["rewind", "revert", "undo"]),
     entry(Command::Agents, "thread.agents", &["ctrl+a"], Place::Page, "agents", "Show agents", &["agents", "tasks", "delegated"]),
     entry(Command::Model, "modelPicker.toggle", &["alt+m"], Place::Page, "model", "Choose model", &["model", "provider", "options", "fast"]),

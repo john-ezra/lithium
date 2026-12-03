@@ -115,7 +115,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Command | Name | Default key | Where |
 | --- | --- | --- | --- |
 | Show the palette | `commandPalette.toggle` | Ctrl+K | Anywhere but the terminal |
-| Show projects | `sidebar.toggle` | Ctrl+T | The page and the list |
+| Show projects | `sidebar.toggle` | Ctrl+P | The page and the list |
 | Stop thread | `thread.stop` | Esc | The page |
 | Put back what was kept | `composer.restoreKept` | Ctrl+R | The page |
 | Queue message | `composer.sendAlternate` | Alt+Enter | The page |
@@ -124,7 +124,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Send waiting message now | `thread.steerQueuedMessage` | Alt+Shift+Enter | The page |
 | Edit waiting message | `thread.editQueuedMessage` | Ctrl+Q | The page |
 | Show changes | `diff.toggle` | Ctrl+O | The page |
-| Show pull request | `pullRequest.toggle` | Ctrl+P | The page |
+| Show pull request | `pullRequest.toggle` | Ctrl+Alt+P | The page |
 | Edit from here | `thread.rewind` | Ctrl+E | The page |
 | Show agents | `thread.agents` | Ctrl+A | The page |
 | Choose model | `modelPicker.toggle` | Alt+M | The page |
