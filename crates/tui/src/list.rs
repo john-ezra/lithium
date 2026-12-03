@@ -2201,7 +2201,7 @@ mod tests {
         };
         thread.apply(&ThreadEvent::TaskStarted { task: Box::new(task) });
         let (app, _) = listing(80, 24, vec![thread.summary()]);
-        app.press("ctrl+t");
+        app.press("ctrl+p");
         let held = settled(&app);
         let status = lithium_protocol::TaskStatus::Completed;
         thread.apply(&ThreadEvent::TaskEnded { task: 1, status, result: inline("Surveyed"), at: None });
@@ -2219,7 +2219,7 @@ mod tests {
     #[test]
     fn the_list_shows_each_project_above_its_threads_and_follows_each_change_as_it_comes() {
         let (app, _) = listing(80, 24, threads());
-        app.press("ctrl+t");
+        app.press("ctrl+p");
         let listed_first = settled(&app);
         app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle))).unwrap();
         app.proxy().send(listed(summary(5, "/srv/site", "Plan the release", ThreadState::Asking))).unwrap();
@@ -2260,7 +2260,7 @@ mod tests {
         threads.push(kept(8, "/srv/quiet", "Pinned aside", Place { pinned: Some(2), ..Place::default() }));
         threads.push(kept(9, "/srv/quiet", "Settled aside", Place { settled: Some(2), ..Place::default() }));
         let (app, _) = listing(100, 24, threads);
-        app.press("ctrl+t");
+        app.press("ctrl+p");
         let listed = settled(&app);
         app.press("pagedown");
         app.press("enter");
@@ -2291,7 +2291,7 @@ mod tests {
 
     fn confirming(width: u16, height: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = listing(width, height, threads());
-        app.press("ctrl+t");
+        app.press("ctrl+p");
         app.press("d");
         (app, sent)
     }
@@ -2460,7 +2460,7 @@ mod tests {
         let mut threads = threads();
         threads[3].worktree = true;
         let (app, sent) = listing(80, 24, threads);
-        app.press("ctrl+t");
+        app.press("ctrl+p");
         app.press("d");
         settled(&app);
         app.proxy().send(DaemonMessage::Worktree { thread: ThreadId(4), removable }).unwrap();
@@ -2494,7 +2494,7 @@ mod tests {
         let clean = rows(&settled(&again)).join(" ");
         again.press("ctrl+y");
         let (plain, plain_sent) = listing(80, 24, threads());
-        plain.press("ctrl+t");
+        plain.press("ctrl+p");
         plain.press("d");
 
         assert_eq!(asked, [ClientMessage::Worktree { thread: ThreadId(4) }]);
@@ -2535,7 +2535,7 @@ mod tests {
     #[test]
     fn a_project_is_removed_only_by_ctrl_y_once_its_confirmation_says_how_many_threads_go_with_it() {
         let (app, sent) = listing(80, 24, threads());
-        app.press("ctrl+t");
+        app.press("ctrl+p");
         app.press("up");
         app.press("d");
         let asked = settled(&app);
