@@ -63,15 +63,6 @@ impl Toward {
             Toward::Up | Toward::Down => Axis::Down,
         }
     }
-
-    fn back(self) -> Self {
-        match self {
-            Toward::Left => Toward::Right,
-            Toward::Right => Toward::Left,
-            Toward::Up => Toward::Down,
-            Toward::Down => Toward::Up,
-        }
-    }
 }
 
 /// What a part of a split gets is in proportion to its share, as far as the least of each part allows, so a share is
@@ -175,32 +166,6 @@ impl Node {
 
     fn first(&self) -> Pane {
         self.panes()[0]
-    }
-
-    /// The panes that reach the node's edge on that side, in reading order.
-    fn along(&self, edge: Toward) -> Vec<Pane> {
-        match self {
-            Node::Pane(pane) => vec![*pane],
-            Node::Split(axis, parts) if *axis == edge.axis() => {
-                let part = if matches!(edge, Toward::Left | Toward::Up) { parts.first() } else { parts.last() };
-                part.map(|(part, _)| part.along(edge)).unwrap_or_default()
-            }
-            Node::Split(_, parts) => parts.iter().flat_map(|(part, _)| part.along(edge)).collect(),
-        }
-    }
-
-    /// The first pane across the pane's edge on that side. `None` where that edge is the node's own.
-    fn beside(&self, pane: Pane, toward: Toward) -> Option<Pane> {
-        let Node::Split(axis, parts) = self else { return None };
-        let at = parts.iter().position(|(part, _)| part.holds(pane))?;
-        if let Some(beside) = parts[at].0.beside(pane, toward) {
-            return Some(beside);
-        }
-        if *axis != toward.axis() {
-            return None;
-        }
-        let next = if matches!(toward, Toward::Left | Toward::Up) { at.checked_sub(1)? } else { at + 1 };
-        parts.get(next)?.0.along(toward.back()).first().copied()
     }
 
     fn last(&self) -> Pane {
@@ -371,20 +336,6 @@ impl Panes {
             (self.keys, self.zoomed) = (pane, false);
         }
         moved
-    }
-
-    /// The pane across that edge of the one that has the keys, where the panes show side by side.
-    pub fn beside(&self, toward: Toward) -> Option<Pane> {
-        self.tree.beside(self.keys, toward)
-    }
-
-    /// The keys come in across the panes' edge on that side, where the panes show side by side: the pane that had
-    /// them keeps them if it reaches that edge, and else the first that does takes them.
-    pub fn enter(&mut self, edge: Toward) {
-        let along = self.tree.along(edge);
-        if !along.contains(&self.keys) {
-            self.keys = along[0];
-        }
     }
 
     pub fn step(&mut self, back: bool) -> bool {

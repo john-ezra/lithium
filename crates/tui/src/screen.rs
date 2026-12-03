@@ -2120,6 +2120,8 @@ impl Screen {
                 self.run(app, command);
                 return true;
             }
+            // A move with nowhere to go is not the pane's key either, which in the terminal would be its shell's.
+            Pressed::Idle if self.moves(key) => return true,
             _ => {}
         }
         match companion {
@@ -2152,6 +2154,11 @@ impl Screen {
     fn pressed(&self, key: &KeyEvent, works: impl Fn(Command) -> Option<bool>) -> Pressed {
         let context = self.context();
         self.keys.borrow().pressed(key, self.place(), works, |name| context.holds(name))
+    }
+
+    /// Whether the key is bound to a move, wherever the move would go.
+    fn moves(&self, key: &KeyEvent) -> bool {
+        self.pressed(key, |command| matches!(command, Command::Focus(_)).then_some(false)) == Pressed::Idle
     }
 
     fn command_key(&mut self, app: &App, key: &KeyEvent, commands: impl Fn(Command) -> bool) -> Pressed {
@@ -2297,22 +2304,17 @@ impl Screen {
 
     /// The pane across that edge of the one that has the keys, and past the panes' own edge the column on that side:
     /// the projects list, which shows for it, and the details, which take the keys only where a row of theirs does
-    /// something. A pane that shows alone has the panes' edges for its own.
+    /// something.
     fn focus_to(&self, toward: Toward) -> Option<Focus> {
         match (self.over, toward) {
             (Some(Over::List), Toward::Right) if !self.list.asks_the_user() => Some(Focus::Panes(Toward::Left)),
             (Some(Over::Details), Toward::Left) => Some(Focus::Panes(Toward::Right)),
-            (None, _) => {
-                let beside = if self.laid.alone { None } else { self.panes.beside(toward) };
-                match (beside, toward) {
-                    (Some(pane), _) => Some(Focus::Pane(pane)),
-                    (None, Toward::Left) if !self.starting() => Some(Focus::List),
-                    (None, Toward::Right) if self.columns.details > 0 && self.details.takes_keys() => {
-                        Some(Focus::Details)
-                    }
-                    _ => None,
-                }
-            }
+            (None, _) => match (self.laid.beside(self.panes.keys(), toward), toward) {
+                (Some(pane), _) => Some(Focus::Pane(pane)),
+                (None, Toward::Left) if !self.starting() => Some(Focus::List),
+                (None, Toward::Right) if self.columns.details > 0 && self.details.takes_keys() => Some(Focus::Details),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -2426,9 +2428,7 @@ impl Screen {
                 Some(Focus::List) => self.show_list(app),
                 Some(Focus::Pane(pane)) => self.keys_to(app, pane),
                 Some(Focus::Panes(edge)) => {
-                    if !self.laid.alone {
-                        self.panes.enter(edge);
-                    }
+                    self.panes.give(self.laid.entered(edge, self.panes.keys()));
                     self.reveal(app);
                 }
                 Some(Focus::Details) => {
