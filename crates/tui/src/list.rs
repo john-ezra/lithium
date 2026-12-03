@@ -759,6 +759,12 @@ impl List {
         self.threads.get(&id)
     }
 
+    pub fn settle(&self, thread: ThreadAt) -> Option<Chosen> {
+        let settled = self.threads.get(&thread)?.place.settled.is_some();
+        let change = if settled { Organize::Unsettle } else { Organize::Settle };
+        Some(Chosen::Organize { thread, change })
+    }
+
     pub fn on(&self, machine: Machine) -> OnMachine<'_> {
         OnMachine { list: self, machine }
     }
@@ -968,11 +974,13 @@ impl List {
     }
 
     /// `reason` comes from outside, so it goes through [`shown_reason`] and nothing in it reaches past it.
-    pub fn not_organized(&mut self, app: &App, thread: ThreadAt, change: &Organize, reason: &str) {
-        if !self.answered_on_shelf(app, thread, change, Some(reason)) {
-            let (verb, _) = organizing(change);
-            self.tell(format!("Cannot {verb} it: {}", shown_reason(app, reason)));
+    /// What is left to say of a refusal once the Settled shelf has taken its own.
+    pub fn not_organized(&mut self, app: &App, thread: ThreadAt, change: &Organize, reason: &str) -> Option<String> {
+        if self.answered_on_shelf(app, thread, change, Some(reason)) {
+            return None;
         }
+        let (verb, _) = organizing(change);
+        Some(format!("Cannot {verb} it: {}", shown_reason(app, reason)))
     }
 
     /// Whether the answer was for a thread archived with the shelf, which is told of with the rest.
@@ -1294,11 +1302,7 @@ impl List {
                     if self.threads.get(&thread)?.place.pinned.is_some() { Organize::Unpin } else { Organize::Pin };
                 Some(Chosen::Organize { thread, change })
             }
-            (Command::Settle, Some(Spot::Thread(thread))) => {
-                let settled = self.threads.get(&thread)?.place.settled.is_some();
-                let change = if settled { Organize::Unsettle } else { Organize::Settle };
-                Some(Chosen::Organize { thread, change })
-            }
+            (Command::Settle, Some(Spot::Thread(thread))) => self.settle(thread),
             (Command::Archive, Some(Spot::Thread(thread))) => {
                 Some(Chosen::Organize { thread, change: Organize::Archive })
             }
