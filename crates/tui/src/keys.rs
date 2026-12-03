@@ -165,7 +165,7 @@ const fn from_page(entry: Entry) -> Entry {
 #[rustfmt::skip]
 pub const COMMANDS: &[Entry] = &[
     unlisted(entry(Command::Palette, "commandPalette.toggle", &["ctrl+k"], Place::Anywhere, "search", "Search commands, projects, and threads", &[])),
-    entry(Command::Threads, "sidebar.toggle", &["ctrl+t"], Place::PageOrList, "threads", "Show threads", &["sidebar", "list"]),
+    entry(Command::Threads, "sidebar.toggle", &["ctrl+t"], Place::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]),
     entry(Command::NewThread, "chat.new", &["n"], Place::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
     entry(Command::NewLocal, "chat.newLocal", &["alt+n"], Place::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]),
     entry(Command::NewWithoutProject, "chat.newWithoutProject", &["ctrl+alt+n"], Place::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"]),
@@ -215,7 +215,7 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::TurnIntoProject, "thread.turnIntoProject", &["m"], Place::List, "turn into project", "Turn into project", &["project", "turn into project", "promote", "no project"]),
     entry(Command::Unarchive, "thread.unarchive", &["u"], Place::List, "unarchive", "Unarchive thread", &["unarchive", "restore"]),
     from_page(entry(Command::AddProject, "project.add", &["a"], Place::List, "add project", "Add project", &["add project", "folder", "directory", "browse"])),
-    entry(Command::ThreadsColumn, "sidebar.collapse", &["alt+t"], Place::PageOrList, "threads column", "Hide threads column", &["sidebar", "threads", "column", "collapse", "hide", "show"]),
+    entry(Command::ThreadsColumn, "sidebar.collapse", &["alt+t"], Place::PageOrList, "projects column", "Hide projects column", &["sidebar", "projects", "threads", "column", "collapse", "hide", "show"]),
     entry(Command::DetailsColumn, "threadPanel.toggle", &["alt+i"], Place::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]),
     entry(Command::Settings, "settings.open", &["alt+s"], Place::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"]),
     entry(Command::Keys, "keybindings.toggle", &["f1", "alt+k"], Place::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
