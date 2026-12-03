@@ -1,19 +1,28 @@
 # Lithium
 
-Lithium runs coding agents across one person's machines and shows them in a terminal interface. A daemon on each machine, `lithiumd`, owns that machine's agents, state, worktrees, and terminals. The interface, `lithium`, is a client of it.
+Lithium runs coding agents on your own machines and shows them in a terminal interface. It works with Claude Code, Codex, and Antigravity, through the programs you already have installed and signed in to.
 
-The daemon knows four agents:
+Lithium has no account of its own and sends no analytics or usage data to anyone.
 
-- `claude` is Claude Code, reached through Anthropic's Agent SDK.
-- `codex` is OpenAI's Codex, reached through `codex app-server`.
-- `antigravity` is Antigravity, reached through `agy acp`.
-- `test` is a built-in agent that answers every message with the same text. It exists to check Lithium and uses no account.
+## What it does
 
-This file says how to install, run, and build Lithium, and where its parts are. It does not describe what each view does. The interface does that itself: Ctrl+K opens its commands, and Alt+K lists every key.
+- Keeps every conversation with an agent as a thread, grouped by project. Threads run side by side, and they keep running after you close the interface.
+- Gives a thread a Git worktree of its own when you ask, so two agents can work in one repository without touching each other's files.
+- Shows what belongs to a thread in panes beside the conversation: its changes, a terminal in its folder, its pull request, and the agents working under it.
+- Lets an agent hand work to another agent, one from a different provider included. Having one model review another's work is the main use.
+- Pairs your machines into one group, so each of them shows and runs the threads of all of them.
+- Keeps the usage limits of the thread's provider in view.
+- Shows a project's Linear issues, and lets agents read and file them.
+- Starts agents on a schedule.
 
 ## Installing
 
-Lithium installs through [mise](https://mise.jdx.dev), from this repository's releases. Each release carries the archive that [Building](#building) describes, for Linux on x86-64 and for macOS on Apple silicon. In mise's own settings, `~/.config/mise/config.toml`:
+Releases are built for Linux on x86-64 and for macOS on Apple silicon. Lithium installs through [mise](https://mise.jdx.dev), and it uses these from your `PATH` without installing any of them:
+
+- `node` with its `npm`, `git`, and `gh`.
+- The agents you mean to use, each signed in: `claude`, `codex`, and `agy`.
+
+Add Lithium to mise's own settings, `~/.config/mise/config.toml`:
 
 ```toml
 [settings]
@@ -23,336 +32,51 @@ versions_host_exclude = ["john-ezra/lithium"]
 "github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s", postinstall = 'cd "$MISE_TOOL_INSTALL_PATH/lib/claude" && npm ci' }
 ```
 
-Then:
+Then install it, and have its daemon run from login on:
 
 ```sh
 mise install
 lithiumd service install
 ```
 
-mise puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service install` has the daemon run from login on, as [Running as a service](#running-as-a-service) says. `node` with its `npm`, `git`, `gh`, and the providers' own programs, `claude`, `codex`, and `agy`, each signed in, are yours to have on `PATH`. Lithium brings none of them.
+To upgrade later, run `lithium update`. Nothing upgrades Lithium unasked.
 
-Each line of those settings answers to something:
+[Installing](docs/TECHNICAL.md#installing) in the technical documentation says what each of those settings is for.
 
-- `versions_host_exclude`. mise asks a server of its own, `mise-versions.jdx.dev`, for a repository's releases before it asks GitHub, which tells that server the repository's name. A repository listed here is asked of GitHub alone.
-- `minimum_release_age = "0s"`. mise holds back a release until it is 24 hours old, and this has it take one the day it is cut.
-- `postinstall`. The archive holds Claude's adapter but not Anthropic's Agent SDK, which is Anthropic's to distribute. After each install and upgrade, this has npm fetch the SDK at the version the adapter's lockfile pins. Without it, Claude threads cannot start, so a config written before releases left the SDK out needs this line before its next upgrade. Where an upgrade has already run without it, `cd "$(mise where github:john-ezra/lithium)/lib/claude" && npm ci` fetches the SDK, and the next Claude thread starts.
-- No `auto_update`. Nothing upgrades Lithium unasked, because an upgrade is only of use after a restart, and a restart ends work.
+## Using it
 
-To upgrade, run `lithium update`. It has mise upgrade Lithium, then offers to restart the daemon's service so that the new version runs. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. A Lithium that mise did not install is refused.
-
-## Running
-
-From a source tree, start the daemon, then the interface in another terminal:
+Open a project by its folder:
 
 ```sh
-cargo run --bin lithiumd
-cargo run --bin lithium
+lithium ~/code/my-project
 ```
 
-Installed, the service already runs the daemon, and `lithium` is all there is to type.
+Lithium adds the folder as a project if it is new, and shows a thread in it. With no folder, `lithium` shows a new thread in the project you last worked in. Type a message and press Enter to start the agent.
 
-```
-lithium [--on <machine>] [--agent <name>] [<folder>]
-lithium [--on <machine>] --thread <id>
-lithium thread send [--on <machine>] <id> <message> [--wait] [--json]
-lithium thread show [--on <machine>] <id> [--messages <n>] [--json]
-lithium pair ...
-lithium update [--yes]
-lithiumd [--login]
-lithiumd service (install | restart | uninstall)
-```
-
-`lithium --help` prints every form with what it does. In short:
-
-- `lithium` shows a new thread in the project the daemon had at work most recently. Given `<folder>`, it shows that folder's project, which the daemon adds if it has none. `--thread <id>` opens a thread the daemon already has, and `--agent <name>` starts the new thread on that agent.
-- `--on <machine>` does the same on another machine of the group, by the name this machine knows it by, as [Pairing machines](#pairing-machines) says. The folder is then a folder there, named by its absolute path.
-- `lithium thread send` sends a message to a thread from a script, reading it from stdin where the message is `-`. With `--wait` it prints the agent's reply once the turn ends, exits 1 where the turn does not complete, and exits 2 where the thread waits for an answer only you can give. `lithium thread show` prints where a thread stands and its latest messages.
-
-### Where things are
-
-The two programs meet at `lithium/lithiumd.sock` in `$XDG_RUNTIME_DIR`, or at `lithium-<uid>/lithiumd.sock` in the temporary directory where that is unset. Each side asks the kernel who is at the other end of the connection and refuses anyone but your own account.
-
-Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One daemon at a time may use a home. The files a person is most likely to look for:
-
-```
-~/.lithium/
-  userdata/              the state directory, private to the user
-    threads/<id>.jsonl   one thread each, appended to as it happens
-    content/             images and long outputs, each named by its SHA-256
-    projects.json        the projects
-    schedules.json       the scheduled tasks
-    defaults.json        the permission mode new threads start in
-    linear.json          the Linear API key and each project's teams
-    machines/            this machine's key and its group
-    keybindings.json     your own keys, if you set any
-    interface.json       which columns are hidden, and the panes each thread had open
-  worktrees/             the worktrees the daemon makes for threads
-  scratch/               the folders of threads started without a project
-```
-
-Deleting a thread removes its file and keeps nothing of it. A worktree the daemon made for the thread is your work, not the thread's record, and stays unless you ask for it to go too.
-
-Each program's log is its standard error. Neither writes conversation content there, nor anything typed into a thread's terminal.
-
-### Settings
-
-| Variable | What it sets |
+| Key | What it does |
 | --- | --- |
-| `LITHIUM_HOME` | Lithium's home, in place of `~/.lithium`. |
-| `LITHIUM_SOCKET` | The socket the daemon listens at and the interface connects to. |
-| `LITHIUM_LISTEN` | Where the daemon listens for other machines, as [How a machine can be reached](#how-a-machine-can-be-reached) says. |
-| `LITHIUM_SERVICE` | The service's name, in place of `lithiumd`, so that a trial install with a home and a socket of its own leaves yours alone. |
-
-A daemon run as a service takes these from the service, not from the shell, as [Running as a service](#running-as-a-service) says.
-
-## Keys
-
-Alt+K or F1 shows every key as it is bound now, and what is typed there narrows the list. Ctrl+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.
-
-The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key. It is a copy of the one table the interface reads, in `crates/tui/src/keys.rs`, so a change to a command there changes its row here.
-
-| Command | Name | Default key | Where |
-| --- | --- | --- | --- |
-| Show the palette | `commandPalette.toggle` | Ctrl+K | Anywhere but the terminal |
-| Show projects | `sidebar.toggle` | Ctrl+P | The page and the list |
-| Stop thread | `thread.stop` | Esc | The page |
-| Put back what was kept | `composer.restoreKept` | Ctrl+R | The page |
-| Queue message | `composer.sendAlternate` | Alt+Enter | The page |
-| Start in background | `composer.sendBackground` | Alt+Enter, Ctrl+Alt+Enter | A new thread's page |
-| Send and start new thread | `composer.sendAndNewThread` | Ctrl+Alt+Enter | A thread's page |
-| Send waiting message now | `thread.steerQueuedMessage` | Alt+Shift+Enter | The page |
-| Edit waiting message | `thread.editQueuedMessage` | Ctrl+Q | The page |
-| Show changes | `diff.toggle` | Ctrl+O | The page |
-| Show pull request | `pullRequest.toggle` | Ctrl+Alt+P | The page |
-| Edit from here | `thread.rewind` | Ctrl+E | The page |
-| Show agents | `thread.agents` | Ctrl+A | The page |
-| Choose model | `modelPicker.toggle` | Alt+M | The page |
-| Choose reasoning effort | `composer.effort` | None | The page |
-| Choose permissions | `composer.mode` | Alt+A | The page |
-| Choose machine | `composer.host` | Alt+H | A new thread's page |
-| Switch to next machine | `composer.cycleHost` | None | A new thread's page |
-| Choose branch | `composer.branch` | Alt+G | A new thread's page |
-| Start in a new worktree | `composer.workspace` | Ctrl+G | A new thread's page |
-| Toggle terminal | `terminal.toggle` | Ctrl+] | The page |
-| Split pane left and right | `pane.splitRight` | Ctrl+Alt+D | The page and the panes beside it |
-| Split pane top and bottom | `pane.splitDown` | Ctrl+Alt+Shift+D | The page and the panes beside it |
-| Close pane | `rightPanel.close` | Ctrl+Alt+W | The panes beside the page but the terminal |
-| Close terminal | `terminal.close` | Ctrl+Alt+W | The terminal |
-| Zoom pane | `rightPanel.toggleMaximized` | Ctrl+Alt+E | The page and the panes beside it |
-| Move pane edge left, right, up, or down | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | The page and the panes beside it |
-| Focus next pane | `workspace.focusNext` | F6 | The page and the panes beside it |
-| Focus previous pane | `workspace.focusPrevious` | Shift+F6 | The page and the panes beside it |
-| Choose steps | `thread.calls` | Ctrl+X | The page |
-| Git actions | `git.actions` | Ctrl+G | A thread's page |
-| Open issues | `issues.open` | Ctrl+L | The page |
-| Attach image from clipboard | `composer.pasteImage` | Ctrl+V | The page |
-| Find in current thread | `chat.find` | Ctrl+F | The page |
-| Settle or un-settle thread | `thread.settleCurrent` | Ctrl+Alt+S | The page |
-| Go back | `navigation.back` | Ctrl+[ | The page |
-| Go forward | `navigation.forward` | Ctrl+\ | The page |
-| Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | Ctrl+1 to Ctrl+9 | The page and the list |
-| New thread | `chat.new` | N | The list |
-| New thread | `chat.newLocal` | Alt+N | A thread's page |
-| New thread without a project | `chat.newWithoutProject` | Ctrl+Alt+N | Anywhere but the terminal |
-| Thread actions | `thread.actions` | . | The list, on a thread |
-| Delete thread, or remove project | `thread.delete` | D | The list |
-| Rename | `thread.rename` | R | The list |
-| Regenerate title | `thread.regenerateTitle` | G | The list |
-| Pin or unpin thread | `thread.pin` | P | The list |
-| Settle or un-settle thread | `thread.settle` | S | The list |
-| Set new thread defaults | `project.defaults` | S | The list, on a project |
-| Archive thread, or every settled thread | `thread.archive` | E | The list |
-| Mark unread | `thread.markUnread` | U | The list |
-| Turn into project | `thread.turnIntoProject` | M | The list |
-| Unarchive thread | `thread.unarchive` | U | The archive |
-| Add project | `project.add` | A | The list |
-| Hide or show the projects column | `sidebar.collapse` | Alt+T | The page and the list |
-| Hide or show the details column | `threadPanel.toggle` | Alt+I | The page and the list |
-| Open settings | `settings.open` | Alt+S | The page and the list |
-| Show keys | `keybindings.toggle` | Alt+K, F1 | Anywhere but the terminal |
-
-Where two commands share a key, the one that works there and then runs.
-
-Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. Ctrl+1 to Ctrl+9, Ctrl+[, Ctrl+Enter, Alt+Shift+Enter, and Ctrl+Alt+Shift+D are among them. Without it, as under tmux, Shift+Enter arrives as Enter, so Ctrl+J starts a new line there; Ctrl+Enter arrives as Enter, so an agent opens beside its thread, and Enter in its pane opens it as the thread shown; and each Alt key arrives as Esc followed by the key.
-
-To change keys, write rules in `keybindings.json` in the state directory. The file is a JSON array, and each rule is a `key`, a `command` by its name in the table above, and, if wanted, a `when`:
-
-```json
-[
-  { "key": "alt+s", "command": "sidebar.toggle" },
-  { "key": "ctrl+shift+k", "command": "commandPalette.toggle", "when": "!terminalFocus" }
-]
-```
-
-- A key is modifiers and a key joined by `+`. The modifiers are `ctrl`, `alt` or `option`, `shift`, `cmd` or `meta`, and `mod`, which is Ctrl here. The key is a character or a name such as `enter`, `esc`, `tab`, `space`, `up`, or `f5`.
-- A `when` joins the names `composerFocus`, `editableFocus`, `composerEmpty`, `terminalFocus`, `terminalOpen`, `turnRunning`, `draftThreadRoute`, `true`, and `false` with `!`, `&&`, `||`, and parentheses.
-- A rule for a command replaces every default key of that command. A command no rule names keeps its own.
-- A rule whose `when` is `false` leaves its command with no key.
-- A rule that cannot be read is passed over with nothing said, so check the keys view after a change. The file is read again within a second of each change.
-
-## Running as a service
-
-The daemon is meant to run from login on, whether or not an interface is open.
-
-```sh
-lithiumd service install
-lithiumd service restart
-lithiumd service uninstall
-```
-
-`install` writes a systemd user unit on Linux, `~/.config/systemd/user/lithiumd.service`, in `$XDG_CONFIG_HOME` where that is set, or a launchd agent on macOS, `~/Library/LaunchAgents/lithiumd.plist`. It has the service start at every login and starts it at once. The service manager starts the daemon again five seconds after it ends by itself.
-
-- **Your shell's `PATH`.** A service manager gives a service none of what a terminal's shell sets up. So the service runs `lithiumd --login`, which first asks your login shell for `PATH` and takes it. The daemon then finds `node`, `claude`, `codex`, `agy`, `git`, and `gh` as a terminal does, where a tool manager such as mise supplies them.
-- **Settings.** `install` writes `LITHIUM_LISTEN`, `LITHIUM_HOME`, and `LITHIUM_SOCKET` into the service, each as it is set where `install` runs, and the service's daemon takes them from there alone. To change one, run `install` again with every setting the service should have, as `LITHIUM_LISTEN=192.0.2.7:7300 lithiumd service install`. One left out is dropped. The exception is `LITHIUM_LISTEN` left unset on a machine that has the `tailscale` command, where `install` gives the service `LITHIUM_LISTEN=tailscale` and says so.
-- **Upgrades.** The service runs the daemon by the path `install` was started by, links and all. Through mise that is the `latest` link, which mise moves as it upgrades, so `lithiumd service restart` then runs the new version. Settings that pin one exact version need `install` again after the pin changes.
-- **Restarts.** A restart ends every running turn and every process in the threads' terminals. Nothing restarts the service but you, or `lithium update` once you agree.
-- **The log.** On Linux it goes to the journal, read with `journalctl --user -u lithiumd.service`. On macOS it goes to `~/Library/Logs/lithiumd.log`.
-- **After logout, on Linux.** systemd stops a user's services when the last session ends unless lingering is on. `install` turns it on with `loginctl enable-linger`. Where it cannot, it stops before writing anything and says to run `sudo loginctl enable-linger "$(id -un)"` and install again.
-- **On macOS, run `install` from a terminal, not through an agent.** launchd reads a changed agent file only by letting the agent go and taking it again. That is two requests, and an agent's command ends with the daemon before the second is made.
-
-## Pairing machines
-
-Paired machines are one group. Every member shows and runs the threads of every other member beside its own, and every member holds the same list of who is in the group. A machine added or removed on any member is added or removed for all of them.
-
-```
-lithium pair --allow <name>
-lithium pair <name> <ip:port> <code>
-lithium pair <name> <pairing link>
-lithium pair --tailscale [<device> [<name>] [--port <port>]]
-lithium pair --list
-lithium pair --forget <name>
-lithium pair (--switch-off | --switch-on) <name>
-lithium pair --agents
-lithium pair (--agents-on | --agents-off) (<name> | --here) [--from <name>]
-lithium pair --revoke <number>
-lithium pair --reachable-by (nobody | code | tailscale)
-```
-
-Settings' Environments, opened with Alt+S, does all of this from the interface.
-
-Any two machines pair with a code. On one, `lithium pair --allow <name>` prints a code, good once and for five minutes, with a pairing link for each address its daemon listens at. On the other, `lithium pair <name> <ip:port> <code>` or `lithium pair <name> <pairing link>` dials it and proves the code in a Noise handshake, in which each learns the other's key. From then on the two know each other by key. `--revoke <number>` takes a code back before it is used.
-
-- `--list` shows each member, where the group dials it, and whether a link stands with it now.
-- `--forget <name>` removes a member from the group, for every member. It comes back only by pairing again.
-- `--switch-off <name>` keeps a member in the group but has this machine hold no link to it. Tasks delegated there from this machine are told to stop. The switch is this machine's alone.
-
-### How a machine can be reached
-
-Which other machines can reach this one is a setting the daemon keeps, with three values:
-
-- `nobody`. The daemon listens nowhere, so no machine can pair with it or link to it.
-- `code`. The daemon listens, a machine pairs with it by code, and the members of its group link to it.
-- `tailscale`. As `code`, and a device signed in to Tailscale as the same user pairs with it with no code.
-
-`lithium pair --reachable-by <value>` sets it at once, with no restart, so no running turn is touched. Once set, it is kept in the state directory and wins on every later start. Until it is set, the daemon goes by `LITHIUM_LISTEN` as it starts: `tailscale` where that names any place, and `nobody` where it names none.
-
-`LITHIUM_LISTEN` names the places the daemon listens at, separated by spaces or commas. A place is an IP address and a port, or `tailscale`, which stands for the machine's Tailscale address at port 7300, or `tailscale:<port>` for another port. No name is looked up. Where it names no place, a daemon that is set to let machines in listens at the machine's Tailscale address, port 7300, if the `tailscale` command is found.
-
-### Pairing over Tailscale
-
-`lithium pair --tailscale` lists the devices on the tailnet that are signed in to Tailscale as the same user as this machine. `lithium pair --tailscale <device>` adds one to the group, with no code and nothing to do on the other machine, provided that machine is set to be reached by `tailscale`.
-
-What proves that the two machines belong together is Tailscale's word, on each machine, that the other is signed in as the same Tailscale user. That is the price of pairing in one step. Anyone who can add a device to that Tailscale account, and any program running on one of its devices, can pair with these machines and run agents on them as their user. Pairing by code stays for machines that are not on the same tailnet as the same user.
-
-Lithium asks Tailscale through its own command, `tailscale status` and `tailscale whois`, and only to list devices, to pair, and to find the address to listen at. It reads none of Tailscale's files.
-
-### Agent links
-
-Showing a member's threads is one thing. Letting this machine's agents work there, delegating tasks to it and reading its threads, is another, and it is off for every new member. `lithium pair --agents-on <name>` turns it on, and `--agents-off <name>` turns it off, which lets a task already delegated there run to its end.
-
-Each machine keeps its own agent links. `--agents` shows the whole group's as arrows, from the machine whose agents start work to the machine they work on. `--from <name>` sets another member's link by asking that member, as `lithium pair --agents-on hs420 --from "Mac mini"`.
-
-### What pairing keeps
-
-Pairing keeps three files in `machines` in the state directory, private to the user. `key` is this machine's private key. `group.json` is the group, with each machine's public key, name, and addresses, and what is this machine's alone about each member, such as its switch and its agent link. `reachable.json` is how this machine can be reached. Codes are kept in the daemon's memory alone, and the daemon logs no code and no key.
-
-What members send each other to keep the group alike is that list of machines and nothing else. No thread and no project travels that way.
-
-## Working on Lithium
-
-### Layout
-
-The repository is one Cargo workspace with five crates, and one adapter.
-
-- `crates/protocol`, the crate `lithium-protocol`, holds the messages the daemon and its clients exchange, one JSON message per line. It opens no sockets. Its doc comments give what a client needs beyond the names and types, such as when a message is sent and what an absent field means.
-- `crates/daemon`, the program `lithiumd`, is the daemon. Under `src`, `claude`, `codex`, and `antigravity` each speak to one provider. `child` runs a provider's program as a child process. `terminal` keeps each thread's terminal, `service` installs the daemon as a service, and `machines` holds pairing, the group, and the links between machines. `tools` serves the daemon's own tools to agents by the Model Context Protocol, and `linear` is its connection to Linear.
-- `crates/tui`, the program `lithium`, is the terminal interface, built on OpenTUI. It depends on the protocol crate and on nothing else of the daemon's.
-- `crates/reach`, the crate `lithium-reach`, is the tool `bin/check` watches the programs with. Its rules are in `crates/reach/src/allowed.rs`.
-- `crates/testing`, the crate `lithium-testing`, is support for the other crates' tests. No program links it.
-- `adapters/claude` is a small Node program that hosts Anthropic's Agent SDK and holds no logic. The daemon starts one for each Claude thread. Codex and Antigravity need no adapter, since the daemon speaks to their own programs.
-
-### Building
-
-OpenTUI's Rust crate links a prebuilt native library. Fetch it once:
-
-```sh
-bin/fetch-opentui
-```
-
-The script downloads the archive for this machine, checks it against the SHA-256 pinned in the script, and unpacks it into `.native/opentui`. The interface links the library's shared form and never its static archive, because the library carries FFmpeg under the LGPL, which asks that whoever receives Lithium can replace it. Nothing is installed outside the repository.
-
-The Claude adapter needs Node and the Agent SDK, at the version its lockfile pins. Install it once, inside the repository:
-
-```sh
-(cd adapters/claude && npm ci)
-```
-
-The adapter's `.npmrc` leaves out the SDK's own copy of `claude`, since the daemon points the SDK at the `claude` on `PATH`. That program's login is the one Claude threads use.
-
-`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, or `macos-arm64`. It makes that one file and nothing else. The archive holds one folder of the same name:
-
-- `bin/lithiumd` and `bin/lithium`, the two programs.
-- `lib/opentui/`, OpenTUI's shared library, with the licence notices its native archive ships.
-- `lib/claude/`, Claude's adapter, with the lockfile that pins its Agent SDK. The archive does not hold the SDK itself: `npm ci` in that folder fetches it, as [Installing](#installing) has mise do.
-- On macOS, `lib/Lithium.app/`, the app the daemon runs in. `bin/lithiumd` is a link to its program.
-
-Unpacked into any folder, it runs from there. Each program finds its parts relative to the folder it is in, with every link in its own path resolved, so it also runs through a tool manager's shim. A source build finds them at the absolute paths `.cargo/config.toml` names.
-
-On macOS the daemon runs inside an app because macOS keeps a folder permission, such as reaching `~/Documents`, against a bare program's path, and each version unpacks into a folder of its own. A bare daemon would be asked again after every upgrade. An app keeps the permission against its identifier and signing team, wherever it is. `bin/package` signs what goes into the archive:
-
-- `LITHIUM_MAC_SIGN_IDENTITY` names the signing identity, as `security find-identity -v -p codesigning` lists it. With none, everything is signed ad hoc and the script says so. Only a Developer ID keeps the permission across upgrades.
-- `LITHIUM_MAC_NOTARY_PROFILE` names a keychain profile that `xcrun notarytool store-credentials` made. With it and a Developer ID, the script sends the library, the app, and the interface to Apple's notary service and makes no archive unless Apple accepts them.
-
-### Checking
-
-```sh
-bin/check
-```
-
-It fetches the native library if it is missing, checks formatting, runs Clippy with warnings denied, and runs every test. It also runs the Claude adapter against a stand-in for the Agent SDK, which needs neither the SDK nor a login.
-
-On Linux it then holds a conversation with the test agent through both programs while it watches every file they open, every program they start, and every address they reach. It fails on a socket that is neither Unix nor Internet, a connection or a message to anywhere but the daemon's own socket, or a file opened in the home directory outside Lithium's own places. Where the Agent SDK is installed, it watches the Claude adapter the same way. Its last line says what was observed. On macOS nothing is observed, the check still passes, and the last line says so.
-
-It also compares the daemon's types for Codex with the schema the `codex` on `PATH` prints, and reports the result in one line. That comparison never fails the check.
-
-### Measuring
-
-```sh
-bin/measure
-```
-
-It runs the daemon's storage through two loads and reports the bytes written to disk against the bytes kept, and the bytes kept against the conversation's text. Then it times the changes view on 5,000 changed lines, for the daemon and for the interface. Its state goes in `target/` and is removed afterwards.
-
-### Following Codex
-
-```sh
-bin/codex-schema
-bin/codex-schema --check
-```
-
-The first makes `crates/daemon/src/codex/schema/schema.json` again from the `codex` on `PATH`. Then run the daemon's tests, which say whether its types still match, and set `SCHEMA_OF` in `crates/daemon/src/codex/protocol.rs` to the version the script names. The second writes nothing and fails, naming each mismatch, if the types do not match what this `codex` prints.
-
-A session with Codex is recorded by `cargo run -p lithiumd --example codex-record`, whose documentation says how to use it. A recording holds the paths, machine, and account it was made on. So record a throwaway conversation in a scratch folder, read every line, and replace anything identifying before it is kept. `crates/daemon/tests/fixtures/codex/lithium/SOURCES.md` lists what was replaced in each.
-
-### Releasing
-
-A release is a tag, `v` and the workspace's version in `Cargo.toml`, on a commit of `main`, with the two archives `bin/package` builds. One is made on a Linux machine and one on a Mac, since each is built on the system it is for.
-
-Versions are numbered `0.<minor>.<patch>`. The minor number rises when the protocol's version does, which is when an interface and a daemon of the two versions cannot speak to each other. The patch number rises otherwise.
-
-1. Raise `version` in `Cargo.toml` in a pull request of its own, and merge it.
-2. On Linux, in a checkout at the commit that landed it: `bin/package`, then `gh release create v<version> --target <commit> --title "Lithium <version>" --notes "<what changed>" target/dist/lithium-<version>-linux-x64.tar.gz`, which makes the tag.
-3. On the Mac, in a checkout at the tag, with the Developer ID certificate in the login keychain and a notarytool keychain profile for its team: `LITHIUM_MAC_SIGN_IDENTITY="Developer ID Application: <name> (<team>)" LITHIUM_MAC_NOTARY_PROFILE=<profile> bin/package`, then `gh release upload v<version> target/dist/lithium-<version>-macos-arm64.tar.gz`.
-
-mise takes the newest release as `latest`, so between the second step and the third a Mac finds no archive for itself in it.
+| Enter | Send the message |
+| Shift+Enter | Start a new line |
+| Esc | Stop the agent |
+| Ctrl+P | Show your projects and their threads |
+| Alt+M | Choose the agent and its model |
+| Alt+A | Choose what the agent may do without asking |
+| Ctrl+O | Show the thread's changes |
+| Ctrl+] | Show or hide the thread's terminal |
+| Ctrl+K | Show the commands that work where you are |
+| Alt+K or F1 | Show every key |
+| Ctrl+C | Quit |
+
+Those last three are the ones to remember. Ctrl+K and Alt+K show everything else Lithium can do, and Ctrl+C closes the interface only, so the agents carry on and the next `lithium` finds them where they are.
+
+Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. [Keys](docs/TECHNICAL.md#keys) says what changes without it, as under tmux.
+
+## Going further
+
+The [technical documentation](docs/TECHNICAL.md) holds the rest:
+
+- [The command line](docs/TECHNICAL.md#running), [where Lithium keeps its files](docs/TECHNICAL.md#where-things-are), and [its settings](docs/TECHNICAL.md#settings).
+- [Every key, and how to change one](docs/TECHNICAL.md#keys).
+- [Running the daemon as a service](docs/TECHNICAL.md#running-as-a-service).
+- [Pairing machines](docs/TECHNICAL.md#pairing-machines), by code or over Tailscale.
+- [Building, checking, and releasing Lithium](docs/TECHNICAL.md#working-on-lithium).
