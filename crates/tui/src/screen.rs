@@ -1,5 +1,5 @@
-//! The screen: a thread, and beside it a companion, which shows what has changed in the thread's folder, which ctrl+o
-//! opens, or the thread's terminal, which ctrl+] opens, as [`crate::panes`] says; or a view that takes their place or
+//! The screen: a thread, and beside it its companions, which show what has changed in the thread's folder, which ctrl+o
+//! opens, or the thread's terminal, which ctrl+] opens, split as [`crate::panes`] says; or a view that takes their place or
 //! shows over them, as the list of the daemon's threads does, which ctrl+t shows, and the chooser of the model the
 //! thread runs on, which alt+m shows, and of its permission mode, which alt+a shows, the agents of the thread, which
 //! ctrl+a shows: the thread it was delegated from and the tasks it delegated, and the Git actions of the thread's
@@ -33,12 +33,13 @@ use crate::dialog::{self, Layer};
 use crate::drafts::Drafts;
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
-use crate::frame::{self, Column, Columns, Room};
+use crate::frame::{self, Area, Column, Columns, Room};
 use crate::group::NO_PROJECT;
 use crate::interface::Interface;
 use crate::issues::{self, Issues};
 use crate::keys::{self, Command, Hint, Keys, Place, Pressed};
 use crate::keys_line::{self, KeysLine};
+use crate::launcher::{Launched, Launcher};
 use crate::limits::{self, Form, Said};
 use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
 use crate::list::{Chosen, Here, List, branch_shown, organizing, running_badge, standing_word, state_word};
@@ -47,7 +48,7 @@ use crate::machines_page::{self, MachinesPage};
 use crate::menu::{self, Keyed, Menu};
 use crate::notify::{Notifications, Watched};
 use crate::page;
-use crate::panes::{Companion, Pane, Panes};
+use crate::panes::{Axis, Companion, Pane, Panes, Toward};
 use crate::recall::{self, Direction};
 use crate::rewind::{self, Rewind};
 use crate::schedules::{self, Schedules};
@@ -119,9 +120,9 @@ pub fn build(
     app.set_theme(look.theme(app));
     look.follow(app);
     let (width, height) = app.size();
-    // The page's, its lane's, the companion's, which the changes and the terminal share, the list's, and the details'.
+    // The page's, its lane's, each companion's, the list's, and the details'.
     let (room, lane) = (Room::new(width, height), Room::new(width, height));
-    let companion_room = Room::new(0, height);
+    let rooms = Rooms { changes: Room::new(0, height), terminal: Room::new(0, height), launcher: Room::new(0, height) };
     let (threads, beside) = (Room::new(width, height), Room::new(0, height));
     // Each is cut to fit, so that the bar is a row.
     let title = Text::new(app, "").wrap(WrapMode::None);
@@ -225,8 +226,9 @@ pub fn build(
         move || now()
     });
     let named = || KeysLine::new(&keys, &clicks);
-    let changes = Changes::new(app, &companion_room, named(), &clicks);
-    let terminal = TerminalPage::new(app, &companion_room, &clicks);
+    let changes = Changes::new(app, &rooms.changes, named(), &clicks);
+    let terminal = TerminalPage::new(app, &rooms.terminal, &clicks);
+    let launcher = Launcher::new(app, &rooms.launcher, &clicks);
     // Every other view shows over the page as a dialog, in the dialogs' own room.
     let popup = Layer::new(app, &clicks, dialog::VIEW);
     let dialog = popup.room();
@@ -250,9 +252,16 @@ pub fn build(
     let aside_keys = named();
     aside_keys.clicked_in(&aside);
     let details = Details::new(app, &beside);
-    // Set off from the thread's pane beside it by a line down its left side.
-    let companion = View::new(app).column().child(&changes.view).child(&terminal.view).visible(false);
-    let main = View::new(app).grow(1.0).child(&page).child(&companion);
+    // Under the panes, the lines between them, and each companion where the panes split the middle; over them, why a
+    // split was refused.
+    let rules = Text::new(app, "").wrap(WrapMode::None).absolute().position(Edge::Left, 0).position(Edge::Top, 0);
+    let refused_text = Text::new(app, "").wrap(WrapMode::None);
+    let refused = View::new(app).absolute().height(1).z_index(1).child(&refused_text).visible(false);
+    let main = View::new(app).row().grow(1.0).child(&rules).child(&page);
+    for companion in [&changes.view, &terminal.view, &launcher.view] {
+        main.add(&companion.absolute());
+    }
+    main.add(&refused);
     for view in [&chooser.view, &branch_picker.view, &agents.view, &actions.view, &rewind.view, &search.view] {
         popup.add(view);
     }
@@ -314,10 +323,14 @@ pub fn build(
         defaults_of: None,
         list,
         panes: Panes::default(),
+        laid: frame::Laid::default(),
         changes,
         terminal,
-        companion,
-        companion_room,
+        launcher,
+        rooms,
+        rules,
+        refused,
+        refused_text,
         chooser,
         branch_picker,
         agents,
@@ -1077,15 +1090,19 @@ struct Screen {
     /// The project whose defaults for new threads the chooser shows, while it shows them.
     defaults_of: Option<ProjectAt>,
     list: List,
-    /// The companion open beside the thread's pane, if one is, and which of the two has the keys while nothing over
-    /// them does.
+    /// The panes, as they are split, and which has the keys while nothing over them does.
     panes: Panes,
+    /// Where the panes were last laid out in the middle.
+    laid: frame::Laid,
     changes: Changes,
     terminal: TerminalPage,
-    /// The companion's pane, which holds whichever of the changes and the terminal is open.
-    companion: View,
-    /// The companion's room, which the changes and the terminal share.
-    companion_room: Room,
+    launcher: Launcher,
+    rooms: Rooms,
+    /// The lines between the panes.
+    rules: Text,
+    /// Over the top of the pane that has the keys, why it was not split, until the next key or click.
+    refused: View,
+    refused_text: Text,
     chooser: Chooser,
     /// The branches a thread yet to start can start on, or its new worktree from.
     branch_picker: BranchPicker,
@@ -1293,6 +1310,11 @@ fn page_first(command: Command) -> bool {
             | Terminal
             | NextPane
             | PreviousPane
+            | SplitRight
+            | SplitDown
+            | ClosePane
+            | ZoomPane
+            | ResizePane(_)
             | Rewind
             | Model
             | Effort
@@ -1310,6 +1332,23 @@ fn page_first(command: Command) -> bool {
             | Jump(_)
     )
 }
+
+/// The commands of the panes, which work in every pane, the terminal too.
+const PANE_COMMANDS: [Command; 10] = [
+    Command::NextPane,
+    Command::PreviousPane,
+    Command::SplitRight,
+    Command::SplitDown,
+    Command::ClosePane,
+    Command::ZoomPane,
+    Command::ResizePane(Toward::Left),
+    Command::ResizePane(Toward::Right),
+    Command::ResizePane(Toward::Up),
+    Command::ResizePane(Toward::Down),
+];
+
+/// The cells a key moves an edge of a pane by, as tmux's resize-pane keys with alt do.
+const RESIZE_STEP: u16 = 5;
 
 /// Whether `command` is of the page's commands whose keys act once find and an edit of a waiting message have had
 /// theirs, and pass on to the conversation and the message box where they do nothing then.
@@ -1350,13 +1389,11 @@ fn shown_by(over: Over, chooser: &Chooser) -> Option<Command> {
     }
 }
 
-/// The companion `command` opens, if it opens one.
-fn companion_of(command: Command) -> Option<Companion> {
-    match command {
-        Command::Changes => Some(Companion::Changes),
-        Command::Terminal => Some(Companion::Terminal),
-        _ => None,
-    }
+/// The room of each companion, which its view draws in.
+struct Rooms {
+    changes: Room,
+    terminal: Room,
+    launcher: Room,
 }
 
 /// The keys of the view the keys view was opened over that are its own and no command, as they stood then.
@@ -1764,7 +1801,7 @@ impl Screen {
                 if self.keys_in() == Some(Companion::Terminal) {
                     self.terminal.focus();
                 }
-                self.draw_companion(app);
+                self.draw_companions(app);
             }
             DaemonMessage::Terminal { .. } => {}
             DaemonMessage::Models { agent, models } => {
@@ -1889,6 +1926,7 @@ impl Screen {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        self.refused.visible(false);
         // The app's own key that ends it.
         if key.matches("ctrl+c") {
             self.kept_drafts.flush();
@@ -2005,6 +2043,7 @@ impl Screen {
         let on = self.clicks.under(event);
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                self.refused.visible(false);
                 self.pressed = Some((on, (event.x, event.y)));
                 if let Some(pane) = self.pane_at(event) {
                     self.keys_to(app, pane);
@@ -2071,7 +2110,7 @@ impl Screen {
             None => match self.keys_in() {
                 None => self.point_page(app, row),
                 Some(Companion::Changes) => self.changes.point(row),
-                Some(Companion::Terminal) => None,
+                Some(Companion::Terminal | Companion::Launcher) => None,
             },
             Some(Over::List) => None,
             Some(Over::Chooser) => self.chooser.point(app, row),
@@ -2152,10 +2191,10 @@ impl Screen {
     }
 
     /// Acts on `key` in the companion, which has the keys, and says whether it did, as it does every key but the app's
-    /// own, ctrl+c, and in the terminal those its shell takes: all but the keys that move the keys to another pane and
-    /// the key of the command that opened it, which closes it, as escape does what has changed; in what has changed,
-    /// the keys of the list and the terminal too; and in the terminal, the key that closes its shell, which asks
-    /// whether to, and the question then has every key.
+    /// own, ctrl+c, and in the terminal those its shell takes: all but the keys of the panes, and the key of the
+    /// command that opened it, which closes it, as escape does what has changed and the new pane; in what has changed
+    /// and the new pane, the keys of the list and of what they open too; and in the terminal, the key that closes its
+    /// shell, which asks whether to, and the question then has every key.
     fn companion_key(&mut self, app: &App, companion: Companion, key: &KeyEvent) -> bool {
         if companion == Companion::Terminal
             && let Some(closes) = self.terminal.answer(key)
@@ -2164,29 +2203,31 @@ impl Screen {
             // The daemon ends it, and tells every client of the thread once it has; the pane goes at once, as T3
             // Code's drawer does.
             match thread.is_some_and(|thread| (self.send)(self.on, ClientMessage::CloseTerminal { thread })) {
-                true => self.close_companion(app),
+                true => self.close_companion(app, Companion::Terminal),
                 false => self.draw_terminal(app),
             }
             return true;
         }
         let opened_by = match companion {
-            Companion::Changes => Command::Changes,
-            Companion::Terminal => Command::Terminal,
+            Companion::Changes => Some(Command::Changes),
+            Companion::Terminal => Some(Command::Terminal),
+            Companion::Launcher => None,
         };
         let others: &[Command] = match companion {
             Companion::Changes => &[Command::Threads, Command::Terminal],
             Companion::Terminal => &[Command::TerminalClose],
+            Companion::Launcher => &[Command::Threads, Command::Changes, Command::Terminal],
         };
-        let commands = [opened_by, Command::NextPane, Command::PreviousPane].into_iter().chain(others.iter().copied());
-        let commands: Vec<Command> = commands.collect();
+        let commands: Vec<Command> = opened_by.into_iter().chain(PANE_COMMANDS).chain(others.iter().copied()).collect();
         // The key that opened it closes it whether the daemon can be reached or not.
-        let works = |command| commands.contains(&command).then(|| command == opened_by || self.works(app, command));
+        let works =
+            |command| commands.contains(&command).then(|| Some(command) == opened_by || self.works(app, command));
         let pressed = self.pressed(key, works);
-        let back = pressed == Pressed::Runs(opened_by);
+        let back = opened_by.is_some_and(|opened_by| pressed == Pressed::Runs(opened_by));
         match pressed {
             // The terminal's escape is its shell's.
             Pressed::Runs(_) if back && companion == Companion::Terminal => {
-                self.close_companion(app);
+                self.close_companion(app, Companion::Terminal);
                 return true;
             }
             Pressed::Runs(command) if !back => {
@@ -2198,6 +2239,11 @@ impl Screen {
         match companion {
             Companion::Changes => self.changes_key(app, key, back) && !key.matches("ctrl+c"),
             Companion::Terminal => self.terminal.key(key),
+            Companion::Launcher => {
+                let launched = self.launcher.key(key);
+                self.launch(app, launched);
+                !key.matches("ctrl+c")
+            }
         }
     }
 
@@ -2270,7 +2316,17 @@ impl Screen {
             Command::Changes => views && !self.alone(),
             Command::Terminal => views,
             Command::TerminalClose => in_terminal,
-            Command::NextPane | Command::PreviousPane => self.over.is_none() && self.panes.companion().is_some(),
+            Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
+                self.over.is_none() && !self.panes.companions().is_empty()
+            }
+            Command::SplitRight | Command::SplitDown => self.over.is_none() && views,
+            // In the terminal its key closes the shell, and the thread's pane is never closed.
+            Command::ClosePane => self.keys_in().is_some_and(|companion| companion != Companion::Terminal),
+            // Only where the panes show side by side, zoomed or not.
+            Command::ResizePane(_) => {
+                let fits = frame::fits(self.panes.tree(), self.columns.middle, app.size().1);
+                self.over.is_none() && !self.panes.companions().is_empty() && fits
+            }
             Command::Rewind => self.rewinds(),
             Command::Agents => thread.is_some(),
             Command::Model | Command::Effort | Command::Mode => {
@@ -2369,8 +2425,9 @@ impl Screen {
             }
             Command::Kept => self.take_kept(app),
             // As T3 Code's toggles close the panel that shows what they open, wherever the keys are.
-            Command::Changes | Command::Terminal if self.panes.companion() == companion_of(command) => {
-                self.close_companion(app);
+            Command::Changes if self.panes.shows(Companion::Changes) => self.close_companion(app, Companion::Changes),
+            Command::Terminal if self.panes.shows(Companion::Terminal) => {
+                self.close_companion(app, Companion::Terminal);
             }
             Command::Changes => {
                 if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
@@ -2384,8 +2441,25 @@ impl Screen {
                     self.reveal(app);
                 }
             }
+            Command::SplitRight => self.split(app, Axis::Across),
+            Command::SplitDown => self.split(app, Axis::Down),
+            Command::ClosePane => {
+                if let Some(companion) = self.keys_in() {
+                    self.close_companion(app, companion);
+                }
+            }
+            Command::ZoomPane => {
+                self.panes.zoom();
+                self.reveal(app);
+            }
+            Command::ResizePane(toward) => {
+                let (_, height) = app.size();
+                if self.panes.resize(toward, RESIZE_STEP, self.columns.middle, height) {
+                    self.reveal(app);
+                }
+            }
             // As T3 Code asks before it closes one. One that no longer runs has nothing to close but its pane.
-            Command::TerminalClose if !self.terminal.may_run() => self.close_companion(app),
+            Command::TerminalClose if !self.terminal.may_run() => self.close_companion(app, Companion::Terminal),
             Command::TerminalClose => {
                 if self.reachable() {
                     self.terminal.ask_to_close(app);
@@ -2890,7 +2964,7 @@ impl Screen {
         let notice = said.is_some();
         self.others.set_text(said.unwrap_or_default());
         self.lay_out(app, about.as_deref(), notice, cued, session);
-        if self.panes.companion() == Some(Companion::Terminal) {
+        if self.panes.shows(Companion::Terminal) {
             self.draw_terminal(app);
         }
     }
@@ -3647,37 +3721,46 @@ impl Screen {
     /// Shares the terminal's columns out as [`frame::share`] decides, among the threads, which show beside the panes
     /// wherever they are behind them, the panes beside them, and the details, each column only if the user has it
     /// showing, and gives each its room. The list is the threads column where that has columns, and else the whole
-    /// screen while it has the keyboard. Where the panes have no room side by side, the one that has the keys shows
-    /// alone, the companion under the thread's bar and session row, which [`Self::lay_out`] gives it the rest of the
-    /// rows under. A dialog leaves what it shows over as it was, and is fitted to the whole terminal.
+    /// screen while it has the keyboard. The panes share the middle as [`frame::lay_out`] decides, a companion that
+    /// shows alone under the thread's bar and session row, which [`Self::lay_out`] gives it the rest of the rows under.
+    /// A companion that does not show keeps its room's rows, and no columns. A dialog leaves what it shows over as it
+    /// was, and is fitted to the whole terminal.
     fn frame(&mut self, app: &App) {
         let (width, height) = app.size();
         let listing = self.beneath() == Some(Over::List);
+        let (columns, rows) = frame::least(self.panes.tree());
+        let together = !self.panes.companions().is_empty() && !self.panes.zoomed() && rows <= height;
         let wants = frame::Wants {
             threads: self.interface.shows(Column::Threads),
             details: self.interface.shows(Column::Details),
             listing,
-            companion: self.panes.companion().is_some(),
+            panes: together.then_some(columns),
         };
         self.columns = frame::share(width, wants);
+        self.laid = frame::lay_out(&self.panes, self.columns.middle, height);
         let beside = self.columns.threads > 0;
-        let (covered, companion) = (self.thread_covered(), self.companion_shows());
-        self.room.set(self.columns.page, height);
+        let thread = self.laid.area(Pane::Thread).unwrap_or_default();
+        self.room.set(thread.width, height);
         self.fit_lane();
-        let rule = if covered { 0 } else { frame::RULE };
-        let (columns, rows) = match covered {
-            true => (self.columns.page, height.saturating_sub(page::OVER_COMPANION)),
-            false => (self.columns.companion, height),
-        };
-        self.companion_room.set(columns, rows);
-        self.companion.width(columns + rule).grow(if covered { 1.0 } else { 0.0 }).visible(companion);
-        self.companion.border_sides(if covered { Sides::NONE } else { Sides::LEFT });
         // Over the companion that covers it, the page holds its bar and its session row, as its lay-out gives them.
-        self.main.direction(if covered { FlexDirection::Column } else { FlexDirection::Row });
-        match covered {
-            true => self.page.grow(0.0).height(page::OVER_COMPANION),
-            false => self.page.grow(1.0).height(Length::Auto),
-        };
+        let page_height = if self.thread_covered() { Length::from(thread.height) } else { Length::Auto };
+        self.page.grow(0.0).width(thread.width).height(page_height);
+        for companion in [Companion::Changes, Companion::Terminal, Companion::Launcher] {
+            let (view, room) = self.companion_view(companion);
+            match self.laid.area(Pane::Companion(companion)) {
+                Some(Area { x, y, width, height }) => {
+                    room.set(width, height);
+                    view.position(Edge::Left, x).position(Edge::Top, y).size(width, height).visible(true);
+                }
+                None => {
+                    room.set(0, room.height());
+                    view.visible(false);
+                }
+            }
+        }
+        let rules = frame::rules(&self.laid.panes, self.columns.middle, height);
+        self.rules.size(self.columns.middle, height).visible(!self.laid.alone).set_text(rules);
+        self.refused.visible(false);
         self.beside.set(self.columns.details, height);
         self.details.view.width(self.columns.details).visible(self.columns.details > 0);
         self.threads.set(if beside { self.columns.threads } else { width }, height);
@@ -3687,6 +3770,15 @@ impl Screen {
         self.popup.fit(app, width, height);
         self.popup.view.visible(self.over.is_some_and(Over::pops_up));
         self.list.popup.fit(app, width, height);
+    }
+
+    /// The view of `companion`, and its room.
+    fn companion_view(&self, companion: Companion) -> (&View, &Room) {
+        match companion {
+            Companion::Changes => (&self.changes.view, &self.rooms.changes),
+            Companion::Terminal => (&self.terminal.view, &self.rooms.terminal),
+            Companion::Launcher => (&self.launcher.view, &self.rooms.launcher),
+        }
     }
 
     /// Gives the page's lane its columns, as [`frame::lane`] decides for the thread shown.
@@ -3784,7 +3876,7 @@ impl Screen {
             self.refresh(app);
         }
         // The companion beside the threads or behind a dialog no longer has the keys.
-        self.draw_companion(app);
+        self.draw_companions(app);
         match over {
             Over::List => {}
             // The picker is shown, and given the keyboard, once it covers the page.
@@ -4740,50 +4832,92 @@ impl Screen {
             self.open_companion(app, Companion::Terminal);
             let open = self.terminal.open(thread.id);
             (self.send)(thread.machine, open);
-            self.draw_companion(app);
+            self.draw_companions(app);
         }
     }
 
-    /// Opens `companion` beside the thread's pane, in place of the one open, and gives it the keys.
+    /// Opens `companion` in the new pane, if one offers what to show, and else beside the pane that has the keys, and
+    /// gives it the keys.
     fn open_companion(&mut self, app: &App, companion: Companion) {
-        if let Some(was) = self.panes.open(companion).filter(|was| *was != companion) {
-            self.hide_companion(was);
+        self.panes.open(companion);
+        self.reveal(app);
+    }
+
+    /// Closes the pane of `companion`, if it is open, and gives its room, and the keys if it had them, to the pane
+    /// beside it.
+    fn close_companion(&mut self, app: &App, companion: Companion) {
+        if self.panes.close(companion) {
+            self.release_companion(companion);
         }
-        match companion {
-            Companion::Changes => self.changes.view.visible(true),
-            Companion::Terminal => self.terminal.view.visible(true),
+        self.reveal(app);
+    }
+
+    /// Lets go of `companion`, which is no longer open. A terminal goes on in the daemon, which is told the interface
+    /// no longer follows it.
+    fn release_companion(&mut self, companion: Companion) {
+        if companion == Companion::Terminal
+            && let Some(leave) = self.terminal.leave().filter(|_| self.up(self.on))
+        {
+            (self.send)(self.on, leave);
+        }
+    }
+
+    /// Splits the pane that has the keys along `axis`, as [`Panes::split`] does, a new pane after it that offers what
+    /// to show, if there is something to offer and room for it; else says, over the pane, why not.
+    fn split(&mut self, app: &App, axis: Axis) {
+        let (width, height) = app.size();
+        let (columns, rows) = frame::least(&self.panes.split_of(axis, Companion::Launcher));
+        let wants = frame::Wants {
+            threads: self.interface.shows(Column::Threads),
+            details: self.interface.shows(Column::Details),
+            listing: false,
+            panes: Some(columns),
         };
-        self.reveal(app);
+        let middle = frame::share(width, wants).middle;
+        let refused = match () {
+            () if self.panes.shows(Companion::Launcher) => "Choose what the new pane shows first.".to_owned(),
+            () if self.offers(app).is_empty() => "The changes and the terminal show already.".to_owned(),
+            () if columns > middle => {
+                format!("No room to split this pane: each pane keeps {} columns.", frame::COMPANION_LEAST)
+            }
+            () if rows > height => {
+                format!("No room to split this pane: each pane keeps {} rows.", frame::COMPANION_ROWS)
+            }
+            () => {
+                self.panes.split(axis, Companion::Launcher);
+                return self.reveal(app);
+            }
+        };
+        let Some(Area { x, y, width, .. }) = self.laid.area(self.panes.keys()) else { return };
+        let theme = app.theme();
+        let said = cut_end(app, &format!(" {refused}"), usize::from(width));
+        self.refused_text.fg(theme.error).set_text(said);
+        self.refused.position(Edge::Left, x).position(Edge::Top, y).width(width).bg(theme.surface).visible(true);
     }
 
-    /// Closes the companion open, if one is, and gives the thread's pane the keys and the room.
-    fn close_companion(&mut self, app: &App) {
-        if let Some(companion) = self.panes.close() {
-            self.hide_companion(companion);
-        }
-        self.reveal(app);
+    /// What a new pane offers to show: what is not open and can show now, in the order it offers them.
+    fn offers(&self, app: &App) -> Vec<Companion> {
+        let offered = [(Companion::Changes, Command::Changes), (Companion::Terminal, Command::Terminal)].into_iter();
+        let offers = offered.filter(|(companion, command)| !self.panes.shows(*companion) && self.works(app, *command));
+        offers.map(|(companion, _)| companion).collect()
     }
 
-    /// Hides `companion`, which no longer shows. A terminal goes on in the daemon, which is told the interface no
-    /// longer follows it.
-    fn hide_companion(&mut self, companion: Companion) {
-        match companion {
-            Companion::Changes => {
-                self.changes.view.visible(false);
-            }
-            Companion::Terminal => {
-                self.terminal.view.visible(false);
-                if let Some(leave) = self.terminal.leave().filter(|_| self.up(self.on)) {
-                    (self.send)(self.on, leave);
-                }
-            }
+    /// Shows what was chosen in the new pane in its place, as the key that opens it does.
+    fn launch(&mut self, app: &App, launched: Option<Launched>) {
+        match launched {
+            Some(Launched::Back) => self.close_companion(app, Companion::Launcher),
+            Some(Launched::Chose(Companion::Changes)) => self.run(app, Command::Changes),
+            Some(Launched::Chose(Companion::Terminal)) => self.run(app, Command::Terminal),
+            Some(Launched::Chose(Companion::Launcher)) | None => self.draw_companions(app),
         }
     }
 
     /// The companion that has the keys, if one does and nothing over the panes has them.
     fn keys_in(&self) -> Option<Companion> {
-        let companion = self.panes.companion().filter(|_| self.panes.keys() == Pane::Companion);
-        companion.filter(|_| self.over.is_none())
+        match self.panes.keys() {
+            Pane::Companion(companion) if self.over.is_none() => Some(companion),
+            _ => None,
+        }
     }
 
     /// Gives `pane` the keys, if it is open, and the keyboard with them where nothing over the panes has it.
@@ -4800,34 +4934,27 @@ impl Screen {
             return None;
         }
         let (x, y) = (f64::from(event.x), f64::from(event.y));
-        if self.companion_shows() && self.companion.rect().contains(x, y) {
-            Some(Pane::Companion)
-        } else {
-            self.page.rect().contains(x, y).then_some(Pane::Thread)
-        }
+        self.laid.panes.iter().map(|(pane, _)| *pane).find(|pane| match pane {
+            Pane::Thread => self.page.rect().contains(x, y),
+            Pane::Companion(companion) => self.companion_view(*companion).0.rect().contains(x, y),
+        })
     }
 
-    /// Whether the companion is on screen: one is open, and it has room beside the thread's pane, or the keys.
-    fn companion_shows(&self) -> bool {
-        let shows = self.columns.companion > 0 || self.panes.keys() == Pane::Companion;
-        self.panes.companion().is_some() && shows
-    }
-
-    /// Whether the companion covers the thread's pane, which then shows no more than its bar and its session row over
-    /// it: the panes have no room side by side, and the companion has the keys.
+    /// Whether a companion covers the thread's pane, which then shows no more than its bar and its session row over
+    /// it: the companion has the keys, and shows alone.
     fn thread_covered(&self) -> bool {
-        self.columns.companion == 0 && self.companion_shows()
+        self.laid.alone && matches!(self.panes.keys(), Pane::Companion(_))
     }
 
     /// The terminal has taken the keyboard, as a click on it gives it: the terminal's pane takes the keys with it.
     fn terminal_focused(&mut self, app: &App) {
-        if self.panes.companion() == Some(Companion::Terminal) && self.terminal.has_focus() {
-            self.keys_to(app, Pane::Companion);
+        if self.panes.shows(Companion::Terminal) && self.terminal.has_focus() {
+            self.keys_to(app, Pane::Companion(Companion::Terminal));
         }
     }
 
     /// Puts `shown`, of `machine`, on the page in place of what was there, which it gives back. A view over the page
-    /// that is about the thread goes, since the thread it is about is no longer the one shown, as does the companion,
+    /// that is about the thread goes, since the thread it is about is no longer the one shown, as do the companions,
     /// and the page shows in their place.
     fn replace_shown(&mut self, app: &App, machine: Machine, shown: Shown) -> Shown {
         // Hidden first, so that what it tells the daemon as it goes reaches the daemon of its own thread.
@@ -4836,9 +4963,9 @@ impl Screen {
             self.over = None;
             self.hide(over);
         }
-        let companion = self.panes.close();
-        if let Some(companion) = companion {
-            self.hide_companion(companion);
+        let companions = self.panes.close_all();
+        for companion in &companions {
+            self.release_companion(*companion);
         }
         // What a dialog that went showed over goes with it.
         if let Some(under) = self.under.filter(|under| self.over.is_none() || under.is_about_the_thread()) {
@@ -4857,11 +4984,11 @@ impl Screen {
         self.find.close();
         self.visited = None;
         self.moved_to_page();
-        if about.is_some() || (companion.is_some() && self.over.is_none()) {
+        if about.is_some() || (!companions.is_empty() && self.over.is_none()) {
             self.reveal(app);
         } else {
-            // Under the list, or a dialog that stays, the companion that went leaves its columns to the thread's pane.
-            if companion.is_some() {
+            // Under the list, or a dialog that stays, the companions that went leave their room to the thread's pane.
+            if !companions.is_empty() {
                 self.frame(app);
             }
             // The threads mark the thread now shown as the one open.
@@ -4907,29 +5034,35 @@ impl Screen {
         }
     }
 
-    /// Draws the companion open, if one is, as it stands.
-    fn draw_companion(&mut self, app: &App) {
-        let keys = self.keys_in().is_some();
-        match self.panes.companion() {
-            Some(Companion::Changes) => {
-                let down = self.disconnected.get(&self.on).map(down_word);
-                let bindings = self.keys.borrow();
-                let works = |command| self.works(app, command);
-                let hint = |command| bindings.hint(command, keys::entry_of(command).hint, works);
-                let others = [Command::Threads, Command::Terminal, Command::NextPane].map(hint);
-                drop(bindings);
-                self.changes.draw(app, down, self.reachable(), keys, others);
-            }
-            Some(Companion::Terminal) => {
-                // Only while the daemon can be told, so that a new room it was not told is asked for once it can be.
-                if self.reachable()
-                    && let Some(resize) = self.terminal.resized()
-                {
-                    (self.send)(self.on, resize);
+    /// Draws each companion open, as it stands.
+    fn draw_companions(&mut self, app: &App) {
+        for companion in self.panes.companions() {
+            let lit = self.keys_in() == Some(companion);
+            match companion {
+                Companion::Changes => {
+                    let down = self.disconnected.get(&self.on).map(down_word);
+                    let bindings = self.keys.borrow();
+                    let works = |command| self.works(app, command);
+                    let hint = |command| bindings.hint(command, keys::entry_of(command).hint, works);
+                    let others = [Command::Threads, Command::Terminal, Command::NextPane].map(hint);
+                    drop(bindings);
+                    self.changes.draw(app, down, self.reachable(), lit, others);
                 }
-                self.draw_terminal(app);
+                Companion::Terminal => {
+                    // Only while the daemon can be told, so that a new room it was not told is asked for once it can
+                    // be.
+                    if self.reachable()
+                        && let Some(resize) = self.terminal.resized()
+                    {
+                        (self.send)(self.on, resize);
+                    }
+                    self.draw_terminal(app);
+                }
+                Companion::Launcher => {
+                    let offers = self.offers(app);
+                    self.launcher.draw(app, offers, lit);
+                }
             }
-            None => {}
         }
     }
 
@@ -5005,7 +5138,8 @@ impl Screen {
                 back: bindings.key_of(Command::Terminal, works),
                 close: bindings.key_of(Command::TerminalClose, works),
             };
-            let (down, lit) = (self.disconnected.get(&self.on).map(down_word), self.keys_in().is_some());
+            let down = self.disconnected.get(&self.on).map(down_word);
+            let lit = self.keys_in() == Some(Companion::Terminal);
             self.terminal.draw(app, &folder, thread.state(), down, &keys, lit);
         }
     }
@@ -5029,7 +5163,7 @@ impl Screen {
         match keys {
             None if self.find.is_open() => self.find.focus(),
             None => self.message.focus(),
-            Some(Companion::Changes) => app.blur(),
+            Some(Companion::Changes | Companion::Launcher) => app.blur(),
             Some(Companion::Terminal) => {
                 // While it opens it has no widget to have the keyboard, and the screen keeps its keys.
                 app.blur();
@@ -5037,7 +5171,7 @@ impl Screen {
             }
         }
         self.message_box.border_color(self.box_edge(&app.theme()));
-        self.draw_companion(app);
+        self.draw_companions(app);
         self.refresh(app);
         self.visit();
         self.find_home(app);
@@ -5180,14 +5314,14 @@ impl Screen {
     /// key.
     fn changes_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
         match self.changes.key(app, key, back) {
-            Some(Asked::Back) => self.close_companion(app),
+            Some(Asked::Back) => self.close_companion(app, Companion::Changes),
             Some(Asked::Read) => {
                 if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
                     self.read_changes(app, thread);
                 }
-                self.draw_companion(app);
+                self.draw_companions(app);
             }
-            None => self.draw_companion(app),
+            None => self.draw_companions(app),
         }
         true
     }
@@ -5212,9 +5346,9 @@ impl Screen {
     /// Takes what the daemon `said` of what changed in a thread's folder for the request numbered `request`, which
     /// shows if it answers the latest.
     fn answered(&mut self, app: &App, request: u64, said: Result<&lithium_protocol::Diff, &String>) {
-        let open = self.panes.companion() == Some(Companion::Changes);
+        let open = self.panes.shows(Companion::Changes);
         if self.changes.answered(app, request, said.map_err(String::as_str)) && open {
-            self.draw_companion(app);
+            self.draw_companions(app);
         }
     }
 
@@ -6072,6 +6206,7 @@ impl Screen {
             // The terminal's keys are its shell's.
             None if self.keys_in() == Some(Companion::Terminal) => ("Here", Vec::new()),
             None if self.keys_in() == Some(Companion::Changes) => ("Here, in the changes", self.changes.named.all()),
+            None if self.keys_in() == Some(Companion::Launcher) => ("Here, in the new pane", Vec::new()),
             None if finding => ("Here, on the page", self.named.all()),
             None => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),
             Some(Over::List) => ("Here, in the projects list", self.list.named.all()),
@@ -6417,10 +6552,10 @@ impl Screen {
         self.message.in_theme(&theme);
     }
 
-    /// The message box's edge: lit unless the companion beside it has the keys, whose bar is lit then instead, so that
+    /// The message box's edge: lit unless a companion beside it has the keys, whose bar is lit then instead, so that
     /// one pane at a time shows it has them.
     fn box_edge(&self, theme: &Theme) -> Color {
-        if self.panes.keys() == Pane::Companion { theme.border } else { theme.accent }
+        if matches!(self.panes.keys(), Pane::Companion(_)) { theme.border } else { theme.accent }
     }
 
     /// Draws everything in the theme [`Look`] gives now, where that is not the one in force: what shows, and the
@@ -6449,7 +6584,7 @@ impl Screen {
         if self.beneath() != Some(Over::List) {
             self.draw_threads(app);
         }
-        self.draw_companion(app);
+        self.draw_companions(app);
         self.draw_over(app);
         self.refresh(app);
     }
