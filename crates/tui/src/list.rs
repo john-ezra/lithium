@@ -372,6 +372,32 @@ const MARK_COLUMNS: usize = 2;
 /// What leads the count of a thread's tasks that run, in a narrow list, where T3 Code's row shows a robot.
 const RUNNING_MARK: &str = "↳";
 
+/// What leads the count of a thread's commands that run, in a narrow list, as a shell's prompt leads a command.
+const COMMANDS_MARK: &str = "$";
+
+/// What a thread's row says of its `tasks` that run and the `commands` its agent left running, in a `narrow` list by
+/// marks and else in words: nothing where none runs.
+pub(crate) fn running_badge(tasks: u32, commands: u32, narrow: bool) -> String {
+    let counted = |count: u32, mark: &str, one: &str, many: &str| match (count, narrow) {
+        (0, _) => None,
+        (count, true) => Some(format!("{mark}{count}")),
+        (1, false) => Some(format!("1 {one}")),
+        (count, false) => Some(format!("{count} {many}")),
+    };
+    let parts: Vec<String> = [
+        counted(tasks, RUNNING_MARK, "subagent", "subagents"),
+        counted(commands, COMMANDS_MARK, "command", "commands"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    match (parts.is_empty(), narrow) {
+        (true, _) => String::new(),
+        (false, true) => parts.join(" "),
+        (false, false) => format!("{} running", parts.join(", ")),
+    }
+}
+
 /// The fewest columns inside a list in which a thread's row says where it stands in a word. In a narrower list a mark
 /// says it, so that the title keeps the room, and what the list asks for is typed in a row of its own under the
 /// question.
@@ -2052,17 +2078,16 @@ impl List {
                     let mut room = across.saturating_sub(state_columns);
                     // As T3 Code's row counts the subagents that run, in a badge it keeps room for before anything
                     // else the row says, the title giving way to it: in words where the row says where its thread
-                    // stands in a word, and else by a mark.
-                    let running = match (thread.tasks_running, narrow) {
-                        (0, _) => String::new(),
-                        (count, true) => format!("{RUNNING_MARK}{count}"),
-                        (1, false) => "1 subagent running".to_owned(),
-                        (count, false) => format!("{count} subagents running"),
-                    };
-                    let running_wants = 2 + columns(app, &running);
-                    let shows_running = !running.is_empty() && room >= TITLE_LEAST + running_wants;
+                    // stands in a word, and else by a mark. The commands its agent left running count beside them,
+                    // since the word says only what the agent does, and a thread whose agent is done may still be at
+                    // work. Where the words leave the title too little room, the marks say it.
+                    let (tasks, commands) = (thread.tasks_running, thread.commands_running);
+                    let fits = |badge: &String| !badge.is_empty() && room >= TITLE_LEAST + 2 + columns(app, badge);
+                    let badges = [running_badge(tasks, commands, narrow), running_badge(tasks, commands, true)];
+                    let running = badges.into_iter().find(fits).unwrap_or_default();
+                    let shows_running = !running.is_empty();
                     if shows_running {
-                        room -= running_wants;
+                        room -= 2 + columns(app, &running);
                     }
                     let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
                     // As T3 Code's row names the machine it is on. Among another machine's threads under one group

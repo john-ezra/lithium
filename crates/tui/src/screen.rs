@@ -40,7 +40,7 @@ use crate::keys::{self, Command, Hint, Keys, Place, Pressed};
 use crate::keys_line::{self, KeysLine};
 use crate::limits::{self, Form, Said};
 use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
-use crate::list::{Chosen, Here, List, branch_shown, organizing, standing_word, state_word};
+use crate::list::{Chosen, Here, List, branch_shown, organizing, running_badge, standing_word, state_word};
 use crate::machine::{self, At, Changed, Children, Machine, Machines, ProjectAt, ThreadAt};
 use crate::machines_page::{self, MachinesPage};
 use crate::menu::{self, Keyed, Menu};
@@ -2607,6 +2607,10 @@ impl Screen {
         // As T3 Code's header names the project of a thread without one, whatever the user has titled it.
         let project = if alone { Some(NO_PROJECT.to_owned()) } else { project };
         let terminal = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().thread().terminal);
+        let commands = match &self.shown {
+            Shown::Thread(conversation) => conversation.borrow().thread().commands_running(),
+            Shown::New(_) => 0,
+        };
         let (steps, among_steps) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
@@ -2622,10 +2626,14 @@ impl Screen {
             }
             _ => theme.muted,
         };
+        // The commands the agent left running count after its state, as the list's row counts them.
         let status = match self.disconnected.get(&self.on) {
             Some(disconnected) => down_word(disconnected).to_owned(),
-            None if terminal => format!("{state} · terminal open"),
-            None => state,
+            None => {
+                let running = Some(running_badge(0, commands, false)).filter(|running| !running.is_empty());
+                let terminal = terminal.then(|| "terminal open".to_owned());
+                [Some(state), running, terminal].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+            }
         };
         // As T3 Code's composer names the machine a thread runs on, wherever there is more than one.
         let status = match self.machines.several() {

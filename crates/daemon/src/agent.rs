@@ -6,8 +6,8 @@ use crate::store::Store;
 use crate::subagents::Subagents;
 use crate::thread::Record;
 use lithium_protocol::{
-    Answer, Attachment, Command, CommandList, Context, Input, ItemId, ItemKind, Limit, ModelList, Question, Reply,
-    Selection, Settings, Takes, ThreadEvent, ThreadId, WaitingMessage,
+    Answer, Attachment, BackgroundCommand, Command, CommandList, Context, Input, ItemId, ItemKind, Limit, ModelList,
+    Question, Reply, Selection, Settings, Takes, ThreadEvent, ThreadId, WaitingMessage,
 };
 use std::any::Any;
 use std::future::Future;
@@ -269,6 +269,26 @@ pub struct Turn {
     set_aside: bool,
 }
 
+/// How an agent tells the daemon of the commands its provider's program runs for a thread in the background, which a
+/// turn hands it and which it keeps with that program. Dropped, as with the program that runs them, it tells that none
+/// runs.
+pub struct Background {
+    record: Arc<Record>,
+}
+
+impl Background {
+    /// Tells that `commands` run now, in place of those told before.
+    pub fn tell(&self, commands: Vec<BackgroundCommand>) {
+        self.record.show_commands(commands);
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.record.show_commands(Vec::new());
+    }
+}
+
 /// What the user did that the agent of a running turn must act on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FromUser {
@@ -463,6 +483,12 @@ impl Turn {
     /// it, as [`Subagents`] says.
     pub fn subagents(&self) -> Subagents {
         Subagents::of(self.record.clone())
+    }
+
+    /// How the agent tells the daemon of the commands its provider runs for the thread in the background, during this
+    /// turn and after it, as [`Background`] says.
+    pub fn background(&self) -> Background {
+        Background { record: self.record.clone() }
     }
 
     /// The thread the turn is in.

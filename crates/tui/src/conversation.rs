@@ -3050,6 +3050,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::LimitsChanged { .. }
         | ThreadEvent::ContextChanged { .. }
         | ThreadEvent::Starting { .. }
+        | ThreadEvent::Commands { .. }
         | ThreadEvent::Selected { .. }
         | ThreadEvent::TaskStarted { .. }
         | ThreadEvent::TaskEnded { .. }

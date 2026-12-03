@@ -950,6 +950,7 @@ pub(crate) mod tests {
             issues: Vec::new(),
             context: None,
             starting: None,
+            commands: Vec::new(),
             renamed: None,
             titled: None,
             titling: false,
