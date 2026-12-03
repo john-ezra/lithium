@@ -2333,7 +2333,7 @@ mod tests {
         threads.push(kept(7, PROJECT, "Archived work", Place { archived: Some(1), settled: Some(1), pinned: None }));
         threads.push(kept(9, "/srv/quiet", "Settled aside", Place { settled: Some(2), ..Place::default() }));
         let (app, sent) = listing(100, 24, threads);
-        app.press("ctrl+t");
+        app.press("ctrl+p");
         mark(&app, "▸ Settled");
         sent.borrow_mut().clear();
         app.press("e");
