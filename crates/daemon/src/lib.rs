@@ -1,13 +1,6 @@
-//! The Lithium daemon. It serves threads to clients over a local socket, speaking `lithium-protocol`, and
-//! answers each thread's messages through an [`Agent`].
-//!
-//! A client starts a thread by naming one of the [`Agents`] the daemon was given and a folder for it to work in, or a
-//! folder whose repository the daemon makes a new worktree of for it, with the user's own [`Git`]. A thread shows
-//! where its folder stands in Git as Git last said.
-//! Every change to a thread goes through the thread's record, which applies it, appends it to the thread's file in
-//! the [`Store`], and hands it to each connected client in the same step, so a daemon that stops comes back with
-//! every thread. Agents report their turns through a [`Turn`], so the daemon handles every agent the same way and
-//! never asks which one it holds.
+//! Every change to a thread goes through the thread's record, which applies it, appends it to the thread's file in the
+//! [`Store`], and hands it to each connected client in the same step, so a daemon that stops comes back with every
+//! thread. Agents report their turns through a [`Turn`], so the daemon never asks which agent it holds.
 
 mod account;
 mod accounts;
@@ -79,15 +72,10 @@ use std::io;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// Serves every thread in `store` whose agent is among `agents`, and every thread clients start on them, to each
-/// client that connects to `socket`, until the future is dropped, which closes the socket. It learns where each
-/// thread's folder stands, and makes worktrees, with `git`, and opens a thread's terminal with `terminals`. Other
-/// machines pair with it, link to it, and exchange rosters with it, while the user's setting of how they reach it lets
-/// them, or, until the user has set it, while `listen` names any place: at each place in `listen`, a port of 0 being
-/// one the system picks, or, where it names none, at this machine's Tailscale address. It listens no longer than the
-/// future runs, and each link a member of its group makes is served as a client is. It exchanges rosters with every
-/// member as it starts, and then as the group's documentation says, for as long as the future runs. The error is the failure to list the stored threads. Must be
-/// polled inside a multi-threaded Tokio runtime.
+/// Runs until the future is dropped, which closes the socket. Other machines may reach it while the user's setting lets
+/// them, or, until he has set it, while `listen` names any place; a port of 0 is one the system picks, and an empty
+/// `listen` means this machine's Tailscale address. The error is the failure to list the stored threads. Must be polled
+/// inside a multi-threaded Tokio runtime.
 pub async fn serve(
     socket: LocalSocket,
     store: Store,
@@ -128,7 +116,6 @@ pub async fn serve(
     }
 }
 
-/// Serves the client at the other end of `stream`, which came over a link if `linked`, on a task of its own.
 fn client(stream: impl AsyncRead + AsyncWrite + Send + 'static, daemon: &Arc<Daemon>, linked: bool) {
     let daemon = daemon.clone();
     tokio::spawn(async move {

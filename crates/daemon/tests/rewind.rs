@@ -1,6 +1,3 @@
-//! A thread's checkpoints and its rewinding, served over a real Unix socket, as T3 Code keeps and rewinds them: each
-//! turn's own changes, and a conversation taken back to before a message with its folder put back as it was then.
-
 mod client;
 mod repository;
 
@@ -11,9 +8,7 @@ use repository::{git, repository, text};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// An agent that writes, in each turn, a file of its folder named by the turn's message, and that can rewind, saying
-/// to `rewound` what it was rewound to before, unless its provider `refuses`, as Codex does for a turn from before the
-/// daemon started.
+/// `refuses` stands for a provider refusing to rewind, as Codex does for a turn from before the daemon started.
 struct Writer {
     folder: PathBuf,
     rewound: Arc<Mutex<Vec<ItemId>>>,
@@ -45,8 +40,7 @@ impl Agent for Writer {
     }
 }
 
-/// What the daemon says turn `turn` of `thread` changed, as a list of paths, once its checkpoint is made, which may be
-/// a moment after the turn ends.
+/// Asks again, since a turn's checkpoint may be made a moment after the turn ends.
 async fn turn_paths(client: &mut Client, thread: &Thread, turn: ItemId) -> Vec<String> {
     for request in 1.. {
         client.send(ClientMessage::Diff { thread: thread.id, request, turn: Some(turn) }).await;
@@ -68,9 +62,6 @@ async fn turn_paths(client: &mut Client, thread: &Thread, turn: ItemId) -> Vec<S
     unreachable!()
 }
 
-/// Rewound to before its second message, files too, a thread in a worktree of its own holds only its first turn, its
-/// agent is told which turn it goes back to before, and its folder holds what it did when that first turn ended:
-/// each turn's changes having been its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_rewound_to_before_a_message_with_its_files_is_as_it_was_before_that_turn() {
     let path = SocketPath::new();
@@ -112,8 +103,6 @@ async fn a_thread_rewound_to_before_a_message_with_its_files_is_as_it_was_before
     assert!(!folder.join("second.txt").exists(), "the file the rewound turn wrote is still there");
 }
 
-/// A rewind with files that the provider refuses leaves the folder as it is, the user's staged changes included, as
-/// T3 Code leaves it, asking the provider first.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rewind_the_provider_refuses_leaves_the_files_and_what_the_user_staged() {
     let path = SocketPath::new();
@@ -152,8 +141,6 @@ async fn a_rewind_the_provider_refuses_leaves_the_files_and_what_the_user_staged
     assert!(folder.join("second.txt").exists(), "the file the turn not rewound wrote is gone");
 }
 
-/// Deleted, a thread takes its checkpoints out of its folder's repository, as T3 Code does, and leaves another
-/// thread's of the same folder there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_deleted_takes_its_checkpoints_and_leaves_another_threads() {
     let path = SocketPath::new();
@@ -201,13 +188,12 @@ async fn a_thread_deleted_takes_its_checkpoints_and_leaves_another_threads() {
     assert_eq!(left, format!("{kept_refs}0\n{kept_refs}1"), "another thread's checkpoints went with it");
 }
 
-/// A `git` for a test's daemon whose next checkpoint, once [`Self::arm`]ed, stops in the middle of staging the folder
-/// until the test lets it go on, so that the test acts while the checkpoint is being made without waiting on a clock.
-/// It holds Git in a filter of the test's own settings, which Git runs on the file `mine.txt` as it stages it; and
-/// only while Git stages into an index of the daemon's own, as a checkpoint does and nothing else here.
+/// Holds the next checkpoint part way through staging, so the test acts during it without waiting on a clock. A filter
+/// of the test's own settings, which Git runs on `mine.txt`, holds Git only while it stages into an index of the
+/// daemon's own, as only a checkpoint does here.
 struct HeldCheckpoint {
     folder: PathBuf,
-    /// The pipe the filter waits on, held open so that what is written to it stays until the filter reads it.
+    /// Held open so that what is written to it stays until the filter reads it.
     release: std::fs::File,
 }
 
@@ -235,12 +221,11 @@ impl HeldCheckpoint {
         Git::with_settings(self.folder.join("settings")).with_limit(client::HUNG)
     }
 
-    /// Has the next checkpoint wait, which only one does.
+    /// Only the next checkpoint waits.
     fn arm(&self) {
         std::fs::create_dir(self.folder.join("armed")).unwrap();
     }
 
-    /// Returns once the checkpoint is being made and waits.
     async fn entered(&self) {
         let (entered, (read, reading)) = (self.folder.join("entered"), tokio::sync::oneshot::channel());
         // On a thread of its own, which is left behind should no checkpoint ever be made.
@@ -249,15 +234,12 @@ impl HeldCheckpoint {
         waited.expect("no checkpoint was made before the turn").unwrap().unwrap();
     }
 
-    /// Lets the checkpoint that waits go on.
     fn release(&self) {
         use std::io::Write;
         (&self.release).write_all(b"\n").unwrap();
     }
 }
 
-/// Stopped while the checkpoint its turn starts from is being made, a message's turn ends interrupted, and its agent
-/// is never given the message.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_stopped_as_its_checkpoint_is_made_is_never_given_to_its_agent() {
     let path = SocketPath::new();
@@ -291,8 +273,8 @@ async fn a_message_stopped_as_its_checkpoint_is_made_is_never_given_to_its_agent
     client.send(send).await;
     held.entered().await;
     client.send(ClientMessage::Stop { thread: thread.id }).await;
-    // The daemon takes what a client sends in order, so it has stopped the thread once it answers this, a rewind to
-    // before a message the thread never had, which it refuses.
+    // The daemon takes what a client sends in order, so it has stopped the thread once it answers this rewind, which it
+    // refuses.
     client.send(ClientMessage::Rewind { thread: thread.id, message: ItemId(u64::MAX), files: false }).await;
     loop {
         match client.message().await.expect("the daemon answers") {

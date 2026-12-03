@@ -1,23 +1,15 @@
-//! Finds the files and folders under a thread's folder whose paths match what the user types after `@` in the
-//! message box, as T3 Code's composer finds them: everything Git does not ignore there, each folder of it too, ranked
-//! by how well its name, and then its path, match, and at most [`MOST_FOUND`] of them.
-
 use crate::git::Git;
 use lithium_protocol::FileEntry;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// The most files a search looks among, as T3 Code indexes at most so many of a workspace.
 const MOST_INDEXED: usize = 25_000;
 
-/// The most bytes of Git's listing read, which holds [`MOST_INDEXED`] paths of a usual length.
+/// Holds [`MOST_INDEXED`] paths of a usual length.
 const LISTING_READ: usize = 4 * 1024 * 1024;
 
-/// The most entries a search returns, as T3 Code's composer asks for.
 const MOST_FOUND: usize = 80;
 
-/// The entries under `folder` that match `query`, best first, and whether more matched than are returned. In a
-/// repository, what Git does not ignore is looked among; in a folder in none, everything but Git's own folders.
 pub(crate) async fn find(git: &Git, folder: &Path, query: &str) -> (Vec<FileEntry>, bool) {
     let files = match git.unignored(folder, LISTING_READ).await {
         Some(files) => files,
@@ -29,8 +21,7 @@ pub(crate) async fn find(git: &Git, folder: &Path, query: &str) -> (Vec<FileEntr
     ranked(files, query)
 }
 
-/// The files under `folder`, as far as [`MOST_INDEXED`] of them, by their paths from it, not following links and
-/// leaving out each `.git`.
+/// Follows no links.
 fn walked(folder: &Path) -> Vec<String> {
     let mut files = Vec::new();
     let mut folders = vec![(folder.to_owned(), String::new())];
@@ -54,8 +45,6 @@ fn walked(folder: &Path) -> Vec<String> {
     files
 }
 
-/// The entries `files` and their folders make that match `query`, best first, at most [`MOST_FOUND`] of them, and
-/// whether more matched.
 fn ranked(files: Vec<String>, query: &str) -> (Vec<FileEntry>, bool) {
     let files: BTreeSet<String> = files.into_iter().take(MOST_INDEXED).collect();
     let mut folders = BTreeSet::new();
@@ -78,10 +67,9 @@ fn ranked(files: Vec<String>, query: &str) -> (Vec<FileEntry>, bool) {
     (found, truncated)
 }
 
-/// How well `path`, lowercased, matches `query`, lowercased, lower being better; or `None` if it does not. Its name
-/// matching counts before its path does, and each matches best whole, then at its start, then at a word's start,
-/// then anywhere, and last with the query's characters in order but apart. An empty query matches every path,
-/// shallower first.
+/// Lower is better. A name's match ranks before its path's, and each ranks whole, then at its start, then at a word's
+/// start, then anywhere, then with the query's characters in order but apart. An empty query ranks shallower paths
+/// first.
 fn score(path: &str, query: &str) -> Option<u32> {
     if query.is_empty() {
         return Some(u32::try_from(path.matches('/').count()).unwrap_or(u32::MAX));
@@ -90,7 +78,7 @@ fn score(path: &str, query: &str) -> Option<u32> {
     [matching(name, query, 0), matching(path, query, 1)].into_iter().flatten().min()
 }
 
-/// How well `value` matches `query`, as [`score`] says, from `base`, which tells a name's match from a path's.
+/// `base` tells a name's match from a path's.
 fn matching(value: &str, query: &str, base: u32) -> Option<u32> {
     let longer = u32::try_from(value.len().saturating_sub(query.len()).min(64)).unwrap_or(64);
     let at = |index: usize| u32::try_from(index).unwrap_or(u32::MAX / 4).saturating_mul(2);
@@ -113,7 +101,6 @@ fn matching(value: &str, query: &str, base: u32) -> Option<u32> {
     apart(value, query).map(|apart| (100 + base * 10).saturating_add(apart))
 }
 
-/// How far apart `query`'s characters are in `value`, in order, or `None` if they are not all there.
 fn apart(value: &str, query: &str) -> Option<u32> {
     let mut wanted = query.chars().peekable();
     let (mut first, mut last, mut gaps) = (None, 0usize, 0usize);

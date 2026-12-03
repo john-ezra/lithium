@@ -1,8 +1,5 @@
-//! `lithium pair`: asks the daemon to pair this machine with another, making it a member of this machine's group, or
-//! to show the group or remove a member from it, or to show or set the group's agent links, prints what came of it,
-//! and exits. The daemon alone pairs and keeps the group, and asks each member for its agent links. Here too is the
-//! pairing link, the one string that carries an address and a code, which the interface's machines page shows and
-//! takes as this does, and the words for agent links that the page and this share.
+//! The daemon alone pairs and keeps the group; `lithium pair` only asks it. The pairing link and the words for agent
+//! links here are shared with the machines page.
 
 use crate::fit::printable_line;
 use crate::link::Link;
@@ -65,26 +62,21 @@ there, and a task delegated there already runs to its end.
 --revoke takes back the code of that number, so that no machine can pair with it. An interface already open shows
 each change at once.";
 
-/// What a pairing link begins with.
 const LINK_SCHEME: &str = "lithium://";
 
-/// Why a typed address is none.
 pub const ADDRESS_FAULT: &str = "the address is not an IP address and a port, as 192.0.2.7:7300 or [2001:db8::7]:7300";
 
-/// The pairing link of `code` at `address`, an address of the daemon that made it: the one string that carries both,
-/// as T3 Code's pairing link carries its host and its one-time token, and nothing else, no name among it. It is
-/// `lithium://`, the address, `#`, and the code as it is shown, as `lithium://192.0.2.7:7300#ABCDE-FGHJK-...`.
+/// `lithium://`, the address, `#`, and the code as shown, as `lithium://192.0.2.7:7300#ABCDE-FGHJK-...`. It carries no
+/// name.
 pub fn pairing_link(address: SocketAddr, code: &PairingCode) -> String {
     format!("{LINK_SCHEME}{address}#{}", code.written())
 }
 
-/// Whether `typed` is written as a pairing link, rather than as an address alone.
 pub fn is_pairing_link(typed: &str) -> bool {
     typed.trim().starts_with(LINK_SCHEME)
 }
 
-/// The address and the code the pairing link `typed` carries, or why it carries none. The words never hold what was
-/// typed, which holds the code.
+/// The error never holds what was typed, which holds the code.
 pub fn read_pairing_link(typed: &str) -> Result<(SocketAddr, PairingCode), String> {
     let carried = typed.trim().strip_prefix(LINK_SCHEME).and_then(|carried| carried.split_once('#'));
     let Some((address, code)) = carried else {
@@ -94,12 +86,10 @@ pub fn read_pairing_link(typed: &str) -> Result<(SocketAddr, PairingCode), Strin
     Ok((address, PairingCode::read(code)?))
 }
 
-/// What is said once the daemon has paired over Tailscale, keeping the device as `name`, dialed at `address`.
 pub fn paired(name: &str, address: SocketAddr) -> String {
     format!("Paired: {} is in this machine's group, dialed at {address}.", printable_line(name))
 }
 
-/// What is said once the daemon has done `request`, if it is a pairing or a removal.
 pub fn done(request: &MachinesRequest) -> Option<String> {
     match request {
         MachinesRequest::Pair { name, address, .. } => Some(paired(name, *address)),
@@ -112,20 +102,18 @@ pub fn done(request: &MachinesRequest) -> Option<String> {
     }
 }
 
-/// What the machines page and `--agents` call this machine.
 pub const THIS_MACHINE: &str = "This machine";
 
-/// What the machines page and `pair` say of a member this machine cannot reach, in words that follow its name.
+/// Follows the member's name.
 pub const LETS_NO_MACHINE_IN: &str = "lets no machine in";
 
-/// Whether this machine can reach `member`: the group knows where to dial it, and it does not say it listens nowhere.
-/// One switched off here, or that is dialable and does not answer, still can, as T3 Code keeps an environment it is
-/// not connected to, where one that lets no machine in is only a client that reaches in.
+/// One switched off here, or dialable but not answering, still counts; one that lets no machine in is only a client
+/// that reaches in.
 pub fn can_reach(member: &Member) -> bool {
     member.can_be_dialed() && !member.listens_nowhere
 }
 
-/// Why a member's agent links are not known, `why`, in words that follow "not known: ".
+/// Follows "not known: ".
 pub fn not_known(why: NotKnown) -> &'static str {
     match why {
         NotKnown::SwitchedOff => "switched off here",
@@ -135,8 +123,6 @@ pub fn not_known(why: NotKnown) -> &'static str {
     }
 }
 
-/// What came of turning the agent link to `to`, a member by its name or this machine where `None`, on or off, as
-/// `row`, that of the machine that keeps it, answered: how it stands now, or why that is not known.
 pub fn agent_link_set(row: &AgentLinksOf, to: Option<&str>, on: bool) -> Result<String, String> {
     let from = row.machine.as_deref().map(printable_line);
     let named = to.map_or_else(|| "this machine".to_owned(), printable_line);
@@ -166,11 +152,8 @@ pub fn agent_link_set(row: &AgentLinksOf, to: Option<&str>, on: bool) -> Result<
     }
 }
 
-/// What `--agents` prints of `machines`, the group's agent links, this machine's first, and of `in_only`, the members
-/// this machine cannot reach, which were not asked: an arrow for each link that is on, from the machine whose agents
-/// start work to the one they may work on, by the first and then by the second in the order of `machines` and then of
-/// `in_only`, then a line for each machine that links to none, or whose links are not known, and why, which for a
-/// member of `in_only` is only where an arrow points at it, as the machines page draws it a box only then.
+/// A member of `in_only` gets a line only where an arrow points at it, matching the machines page, which draws it a box
+/// only then.
 fn agent_links_listed(machines: &[AgentLinksOf], in_only: &[String]) -> String {
     let named = |machine: &Option<String>| machine.as_deref().map_or_else(|| THIS_MACHINE.to_owned(), printable_line);
     let mut listed =
@@ -204,8 +187,6 @@ fn agent_links_listed(machines: &[AgentLinksOf], in_only: &[String]) -> String {
     listed
 }
 
-/// What came of switching the machine `name` on, or off, which told it to stop `told` tasks delegated there and could
-/// not tell it to stop `not_told` more.
 pub fn switched(name: &str, on: bool, told: u32, not_told: u32) -> String {
     let name = printable_line(name);
     if on {
@@ -228,7 +209,6 @@ pub fn switched(name: &str, on: bool, told: u32, not_told: u32) -> String {
     format!("Switched off {name}: {came}.")
 }
 
-/// How long `seconds` is, in its two largest units, as 4m 12s.
 pub fn lasting(seconds: u64) -> String {
     let (days, hours, minutes) = (seconds / 86_400, seconds / 3_600 % 24, seconds / 60 % 60);
     match () {
@@ -239,14 +219,13 @@ pub fn lasting(seconds: u64) -> String {
     }
 }
 
-/// The time `at`, in seconds since the Unix epoch, by this machine's clock, to the minute, as the schedules say a time.
+/// `at` is seconds since the Unix epoch.
 pub fn clock(at: u64) -> String {
     let at = i64::try_from(at).ok().and_then(|at| jiff::Timestamp::from_second(at).ok());
     let at = at.unwrap_or(jiff::Timestamp::UNIX_EPOCH).to_zoned_datetime(jiff::tz::TimeZone::system());
     at.strftime("%Y-%m-%d %H:%M").to_string()
 }
 
-/// Reads the arguments after `pair`.
 pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesRequest, String> {
     let args = args
         .into_iter()
@@ -286,7 +265,6 @@ pub fn request(args: impl IntoIterator<Item = OsString>) -> Result<MachinesReque
     }
 }
 
-/// The setting the word after `--reachable-by` names.
 fn reachable_by(word: &str) -> Result<ReachableBy, String> {
     match word {
         "nobody" => Ok(ReachableBy::Nobody),
@@ -296,7 +274,6 @@ fn reachable_by(word: &str) -> Result<ReachableBy, String> {
     }
 }
 
-/// What is said of how this machine can be reached, `by`, its daemon listening at `listening`.
 pub fn reachability(by: ReachableBy, listening: &[SocketAddr]) -> String {
     let addresses: Vec<_> = listening.iter().map(SocketAddr::to_string).collect();
     let listens = match addresses.is_empty() {
@@ -318,11 +295,9 @@ pub fn reachability(by: ReachableBy, listening: &[SocketAddr]) -> String {
     }
 }
 
-/// Reads the arguments after `--agents-on`, where `on`, or `--agents-off`: the machine the link is to, by its name or
-/// `--here`, and the member that keeps it, `--from` and its name, or this machine where none is given.
 fn agent_link(on: bool, args: &[&str]) -> Result<MachinesRequest, String> {
     let once = "lithium pair --agents-on and --agents-off take one machine to link to, and --from once";
-    // The machine the link is to, `None` within for this machine, and the member that keeps it.
+    // `None` within `to` means this machine.
     let (mut to, mut from): (Option<Option<String>>, Option<String>) = (None, None);
     let mut args = args.iter();
     while let Some(&arg) = args.next() {
@@ -342,7 +317,6 @@ fn agent_link(on: bool, args: &[&str]) -> Result<MachinesRequest, String> {
     Ok(MachinesRequest::SetAgentLink { from, to, on })
 }
 
-/// Reads the arguments after `--tailscale` that name a device to pair with.
 fn tailnet_pairing(args: &[&str]) -> Result<MachinesRequest, String> {
     let (mut named, mut port) = (Vec::new(), None);
     let mut args = args.iter();
@@ -364,7 +338,6 @@ fn tailnet_pairing(args: &[&str]) -> Result<MachinesRequest, String> {
     Ok(MachinesRequest::PairTailnet { device: device.to_owned(), name, port })
 }
 
-/// Asks the daemon at `path` `request`, and returns what to print of its answer.
 pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String> {
     let mut link = Link::connect_for_machines(path).await.map_err(|error| error.to_string())?;
     let answer = link.ask(&request).await.map_err(|error| error.to_string())?;
@@ -435,8 +408,7 @@ pub async fn run(request: MachinesRequest, path: &Path) -> Result<String, String
     }
 }
 
-/// The agent links of each of `members`, in order, as the daemon at `path` answers for each: every member asked at
-/// once, each over a connection of its own, so that one slow to answer holds up no other.
+/// Every member is asked at once, each over a connection of its own, so that one slow to answer holds up no other.
 async fn members_agent_links(members: &[Member], path: &Path) -> Result<Vec<AgentLinksOf>, String> {
     let mut asking = tokio::task::JoinSet::new();
     for (at, member) in members.iter().enumerate() {
@@ -459,8 +431,6 @@ async fn members_agent_links(members: &[Member], path: &Path) -> Result<Vec<Agen
     Ok(rows.into_iter().flatten().collect())
 }
 
-/// What `--list` prints of `members`, one to a line, in columns, those this machine cannot reach last, and of
-/// `dialed_at`, where the group dials this machine.
 fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
     let rows: Vec<[String; 3]> = members
         .iter()
@@ -474,7 +444,6 @@ fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
                 stands += "switched off, ";
             }
             stands += if member.agent_link { "agent link on" } else { "agent link off" };
-            // As T3 Code's list of its sessions says of each client, in its words.
             let last = match (member.connected, member.last_connected) {
                 (true, _) => "connected now".to_owned(),
                 (false, last) => format!("last connected {}", last.map_or_else(|| "never".to_owned(), clock)),
@@ -502,8 +471,7 @@ fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
     listed
 }
 
-/// What `--list` prints of `codes`, those not yet used, at `now`, in seconds since the Unix epoch, one to a line, by
-/// the number `--revoke` takes; nothing where none is good still.
+/// `now` is seconds since the Unix epoch.
 fn unused(codes: &[UnusedCode], now: u64) -> Option<String> {
     let good: Vec<String> = codes
         .iter()
@@ -521,7 +489,6 @@ fn unused(codes: &[UnusedCode], now: u64) -> Option<String> {
     })
 }
 
-/// What `--tailscale` prints of `devices`: one to a line, in columns.
 fn tailnet_listed(devices: &[TailnetDevice]) -> String {
     let rows: Vec<[String; 3]> = devices
         .iter()

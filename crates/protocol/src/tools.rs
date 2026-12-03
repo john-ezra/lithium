@@ -1,27 +1,18 @@
-//! The tools protocol: how the daemon's bridge, `lithiumd tools`, which a provider's program starts as one of its
-//! tool servers, opens a connection to the daemon's socket for that program, so that the daemon serves the program
-//! its tools there, by the Model Context Protocol.
-//!
-//! The daemon writes its own `Hello` first, as on every connection, which the bridge reads past. The bridge then sends
-//! a [`ToolsHello`], with the [`ToolsToken`] the daemon gave the program, and the daemon answers with a
-//! [`ToolsAnswer`]. The daemon accepts a hello of its own version whose token it issued to a program that still runs;
-//! it refuses every other, a wrong, dead, or missing token alike, saying no more than that, and closes the connection
-//! there, having read nothing after the hello. Once accepted, each line either way is one message of the Model
-//! Context Protocol over JSON-RPC 2.0, which the bridge passes on unchanged between the connection and the program,
-//! until either side closes.
-//!
-//! Which protocol a connection speaks is told by its first line, read as a [`crate::machines::Opening`]. A first
-//! line that is none of its kinds is not answered: the daemon closes the connection.
+//! The bridge, `lithiumd tools`, which a provider's program starts as one of its tool servers, reads past the daemon's
+//! `Hello`, sends a [`ToolsHello`], and is answered with a [`ToolsAnswer`]. The daemon accepts only a hello of its own
+//! version whose token it issued to a program that still runs. It refuses every other alike, saying no more than that,
+//! and closes the connection having read nothing after the hello. Once accepted, each line either way is one Model
+//! Context Protocol message over JSON-RPC 2.0, which the bridge passes on unchanged. A first line that is no kind of
+//! [`crate::machines::Opening`] is not answered: the daemon closes the connection.
 
 use crate::hex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io;
 
-/// The version of the tools protocol's opening. Any change a bridge of the previous version would misread raises it.
+/// Raised by any change a bridge of the previous version would misread.
 pub const TOOLS_VERSION: u32 = 1;
 
-/// The line a bridge sends first to open a tools connection, with the token the program it serves was given, or none
-/// if it was given none, which the daemon refuses.
+/// `token` is none where the program was given none, which the daemon refuses.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolsHello {
     pub tools: u32,
@@ -30,13 +21,11 @@ pub struct ToolsHello {
 }
 
 impl ToolsHello {
-    /// The hello this build's bridge sends with `token`.
     pub fn current(token: Option<ToolsToken>) -> Self {
         Self { tools: TOOLS_VERSION, token }
     }
 }
 
-/// The daemon's answer to a [`ToolsHello`]: its own version, and whether it accepted the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolsAnswer {
     pub tools: u32,
@@ -44,28 +33,21 @@ pub struct ToolsAnswer {
 }
 
 impl ToolsAnswer {
-    /// This build's answer, accepting or refusing.
     pub fn current(accepted: bool) -> Self {
         Self { tools: TOOLS_VERSION, accepted }
     }
 
-    /// Whether the daemon accepted the connection, speaking this build's tools protocol.
     pub fn accepts(&self) -> bool {
         self.accepted && self.tools == TOOLS_VERSION
     }
 }
 
-/// What the daemon gives a provider's program each time it starts one, for the program's tool servers to open tools
-/// connections with: 256 bits from the system's source of randomness, which tie a connection to the program and its
-/// thread, and are made new for each program. It is written as 64 lowercase hexadecimal digits, and read only in that
-/// form.
-///
-/// It is a secret: it stays out of logs, files, and errors, and its `Debug` says only that it is a token.
+/// Made new for each provider's program the daemon starts, tying a connection to the program and its thread. Written as
+/// 64 lowercase hexadecimal digits, and read only in that form. A secret: it stays out of logs, files, and errors.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ToolsToken([u8; 32]);
 
 impl ToolsToken {
-    /// A new token, from the system's source of randomness, or why the system gave none.
     pub fn new() -> io::Result<Self> {
         let mut bytes = [0; 32];
         // SAFETY: getentropy writes at most the length it is given, here the buffer's, which it fills whole or not at
@@ -76,7 +58,6 @@ impl ToolsToken {
         Ok(Self(bytes))
     }
 
-    /// Its bytes.
     pub fn bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -96,11 +77,10 @@ impl std::str::FromStr for ToolsToken {
     }
 }
 
-/// Text that is not a token's 64 lowercase hexadecimal digits.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NotAToken;
 
-/// Says only that it is a token, as what it is debugged into may reach a log.
+/// What it is debugged into may reach a log.
 impl std::fmt::Debug for ToolsToken {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("ToolsToken").finish_non_exhaustive()

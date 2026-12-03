@@ -1,7 +1,3 @@
-//! The daemon's scheduled tasks, which Settings show as a dialog, as T3 Code's settings list them: each with its title,
-//! when it runs and when next, how its last run went, and its prompt, or why that run failed. The user adds a task,
-//! runs one now, pauses or resumes one, and deletes one, which asks to be confirmed first.
-
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::ARM_AFTER;
 use crate::dialog;
@@ -23,13 +19,11 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-/// What the user asked of the view, for the screen to send or do.
 pub enum Chosen {
     Act(ScheduleAct),
     Back,
 }
 
-/// The fields of a new task, in the order they show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
     Prompt,
@@ -37,16 +31,12 @@ enum Field {
     Project,
     Workspace,
     Repeats,
-    /// The time of day of a task that runs at a time.
     Time,
     Days,
-    /// When a task that runs once runs.
     When,
-    /// How many minutes apart a task that runs at an interval runs.
     Every,
 }
 
-/// How a new task repeats, as T3 Code's form offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Repeats {
     AtTime,
@@ -54,32 +44,27 @@ enum Repeats {
     Interval,
 }
 
-/// A task being added.
 struct Form {
     field: Field,
-    /// The project chosen, by its id, as T3 Code keeps it, since the list reorders as its projects are worked in.
+    /// By id, since the list reorders as its projects are worked in.
     project: ProjectId,
     worktree: bool,
     repeats: Repeats,
-    /// Which days a task that runs at a time runs on, from Sunday.
+    /// Indexed from Sunday.
     days: [bool; 7],
-    /// The day chosen among them.
     day: usize,
-    /// The request it was sent as, while the daemon has yet to answer.
     sent: Option<u64>,
 }
 
-/// A field's row of the form, made once, so that the field the user types in keeps the focus as the form is drawn.
+/// Made once, so that the field the user types in keeps the focus as the form is drawn.
 struct FieldRow {
     field: Field,
     row: View,
     mark: Text,
     label: Text,
-    /// What a field the user chooses among holds.
     value: Text,
 }
 
-/// A deletion asked to be confirmed, with whether its key acts yet.
 struct Confirming {
     task: ScheduleId,
     armed: Rc<Cell<bool>>,
@@ -102,29 +87,22 @@ pub struct Schedules {
     when: Input,
     every: Input,
     keys: Text,
-    /// What the keys line names, which the keys view lists whole.
     pub named: KeysLine,
     tasks: Vec<ScheduledTask>,
     zone: TimeZone,
-    /// Whether the daemon has told of its tasks on this connection.
+    /// On this connection.
     told: bool,
     cursor: usize,
-    /// Which of the tasks show.
     window: Window<usize>,
-    /// The rows of the form of a new task, and its days, which stay as they were made.
     form_rows: Window<FormRow>,
     adding: Option<Form>,
     confirming: Option<Confirming>,
-    /// What the view says, until the next key: why something was not done.
     said: Option<String>,
-    /// What each request sent and unanswered was, by its number, to say what was not done.
     asked: HashMap<u64, &'static str>,
     next_request: u64,
-    /// Where it draws.
     room: Room,
 }
 
-/// A row of the form of a new task that a click acts on: a field, or one of its days.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FormRow {
     Field(Field),
@@ -162,15 +140,13 @@ const DAY_KEYS: &[Hint] = &[
     Hint::own("esc", "cancel"),
 ];
 
-/// The columns a row's state takes, its longest word and a gap.
+/// Its longest word and a gap.
 const STATE_COLUMNS: usize = 11;
 
-/// The columns a field's name takes.
 const LABEL_COLUMNS: usize = 11;
 
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-/// How a time the user types for a task that runs once is written.
 const WHEN_FORMAT: &str = "%Y-%m-%d %H:%M";
 
 impl Schedules {
@@ -254,7 +230,6 @@ impl Schedules {
         self.view.visible(true);
     }
 
-    /// Hides the view, leaving any task being added.
     pub fn hide(&mut self) {
         self.view.visible(false);
         self.adding = None;
@@ -262,7 +237,6 @@ impl Schedules {
         self.form.visible(false);
     }
 
-    /// Forgets the tasks it holds, and any being added, for another daemon's yet to be told.
     pub fn forget(&mut self) {
         self.tasks.clear();
         self.told = false;
@@ -273,7 +247,8 @@ impl Schedules {
         self.form.visible(false);
     }
 
-    /// Takes the daemon's tasks, newest first, as they stand, with the name of the time zone its clock keeps.
+    /// `zone` names the time zone the daemon's clock keeps. A typed time is read in it, whatever the interface's, so
+    /// that the task runs when the user meant.
     pub fn listed(&mut self, tasks: Vec<ScheduledTask>, zone: &str) {
         let chosen = self.tasks.get(self.cursor).map(|task| task.id);
         self.cursor = chosen.and_then(|id| tasks.iter().position(|task| task.id == id)).unwrap_or(self.cursor);
@@ -287,7 +262,6 @@ impl Schedules {
         }
     }
 
-    /// Takes what the daemon said of the request `request`: done, or why not.
     pub fn acted(&mut self, request: u64, refused: Option<&str>) {
         let what = self.asked.remove(&request);
         let adding = self.adding.as_ref().and_then(|form| form.sent) == Some(request);
@@ -306,7 +280,6 @@ impl Schedules {
         }
     }
 
-    /// Whether `key` goes on to the field the user types in, rather than to the view.
     pub fn passes(&self, key: &KeyEvent) -> bool {
         let Some(form) = &self.adding else { return false };
         let typed = matches!(form.field, Field::Prompt | Field::Name | Field::Time | Field::When | Field::Every);
@@ -314,9 +287,8 @@ impl Schedules {
         typed && form.sent.is_none() && !ours.iter().any(|ours| key.matches(*ours)) && !key.matches("ctrl+c")
     }
 
-    /// Acts on `key`, and says what the user chose by it, if anything. `projects` are the daemon's, in the list's
-    /// order, and `here` the project of the page the screen shows, which a new task starts in; `now` is the time, in
-    /// milliseconds since the Unix epoch, and `reachable` whether the daemon can be asked.
+    /// `projects` are in the list's order, and `here` is the project of the page shown, which a new task starts in.
+    /// `now` is milliseconds since the Unix epoch.
     pub fn key(
         &mut self,
         app: &App,
@@ -371,10 +343,7 @@ impl Schedules {
         None
     }
 
-    /// Puts the mark on `row`, if it is one drawn, as a click on it does. A task takes the mark and no more, since each
-    /// of the keys named does something else with it, and not while a deletion asks to be confirmed. A field of a new
-    /// task takes the keyboard: one that is typed in and no more, one that is chosen with what the right arrow does
-    /// there, and a day with what space does.
+    /// A task takes the mark and no more, since each of the keys named does something else with it.
     pub fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
         let Some(pointed) = self.form_rows.pointed(row) else {
             let idle = self.adding.is_none() && self.confirming.is_none();
@@ -396,15 +365,13 @@ impl Schedules {
         Some(press.and_then(key_named).map_or(Pointed::Marked, Pointed::Press))
     }
 
-    /// Takes it that the view shows again, having been covered, so that a deletion it asks to be confirmed is confirmed
-    /// only once it has shown for [`ARM_AFTER`] again, as on any showing.
+    /// So that a deletion is confirmed only once the view has shown for [`ARM_AFTER`] again.
     pub fn shown_again(&mut self, app: &App) {
         if let Some(confirming) = &mut self.confirming {
             confirming.armed = armed_after(app);
         }
     }
 
-    /// The act `act`, to send as a request of its own, or why it was not, as `what` names it.
     fn act(&mut self, act: ScheduleAct, what: &'static str, reachable: bool) -> Option<Chosen> {
         if !reachable {
             self.said = Some(format!("{what}, as the daemon could not be reached."));
@@ -413,14 +380,12 @@ impl Schedules {
         Some(Chosen::Act(act))
     }
 
-    /// The number for the next request, kept as `what` to say what was not done if it is refused.
     pub fn request(&mut self, what: &'static str) -> u64 {
         self.next_request += 1;
         self.asked.insert(self.next_request, what);
         self.next_request
     }
 
-    /// What a request sent as `act` is named when it is not done.
     pub fn not_done(act: &ScheduleAct) -> &'static str {
         match act {
             ScheduleAct::Add { .. } => "Not saved",
@@ -431,7 +396,6 @@ impl Schedules {
         }
     }
 
-    /// Says the request `request`, which the screen could not send, was not done.
     pub fn unsent(&mut self, request: u64) {
         let what = self.asked.remove(&request).unwrap_or("Not done");
         self.said = Some(format!("{what}, as the daemon could not be reached."));
@@ -440,15 +404,12 @@ impl Schedules {
         }
     }
 
-    /// Takes it that the add sent as `request` is the form's, which waits for the daemon's answer.
     pub fn adding_as(&mut self, request: u64) {
         if let Some(form) = self.adding.as_mut() {
             form.sent = Some(request);
         }
     }
 
-    /// Begins a new task, as T3 Code's form does: at 09:00 on weekdays, in a new worktree of the project `here`, or
-    /// else the first.
     fn begin(&mut self, app: &App, projects: &[Project], here: Option<ProjectId>, now: u64) {
         let Some(first) = projects.first() else { return };
         let project = here.filter(|here| projects.iter().any(|project| project.id == *here)).unwrap_or(first.id);
@@ -467,7 +428,6 @@ impl Schedules {
         self.focus(app);
     }
 
-    /// Acts on `key` while a task is being added.
     fn form_key(
         &mut self,
         app: &App,
@@ -527,7 +487,7 @@ impl Schedules {
         None
     }
 
-    /// The task the form describes, or why it cannot be saved, in words for the user.
+    /// The error is in words for the user.
     fn drafted(&self, projects: &[Project], now: u64) -> Result<NewSchedule, String> {
         let form = self.adding.as_ref().ok_or("Nothing is being added.")?;
         let prompt = self.prompt.value();
@@ -564,7 +524,6 @@ impl Schedules {
         Ok(NewSchedule { title, prompt, schedule, project: project.id, worktree: form.worktree, agent: None })
     }
 
-    /// Gives the focus to the field chosen, if the user types in it, and else to none.
     fn focus(&self, app: &App) {
         let Some(form) = &self.adding else { return };
         match self.input(form.field) {
@@ -573,7 +532,6 @@ impl Schedules {
         }
     }
 
-    /// The input of `field`, if the user types in it.
     fn input(&self, field: Field) -> Option<&Input> {
         match field {
             Field::Prompt => Some(&self.prompt),
@@ -585,9 +543,7 @@ impl Schedules {
         }
     }
 
-    /// Draws the view as it stands, at `now`, in milliseconds since the Unix epoch, with the daemon's `projects`, of the
-    /// machine named `machine` where the interface links to more than one, and, if the link is down, `down`, what the
-    /// bar says of it.
+    /// `now` is milliseconds since the Unix epoch.
     pub fn draw(&mut self, app: &App, projects: &[Project], machine: Option<&str>, now: u64, down: Option<&str>) {
         let theme = app.theme();
         dialog::dress(app, &self.title, Some(&self.zone_text), &self.keys);
@@ -706,7 +662,6 @@ impl Schedules {
         }
     }
 
-    /// Draws the form of the task being added, in `inside` columns.
     fn draw_form(&self, app: &App, projects: &[Project], inside: usize) {
         let theme = app.theme();
         let Some(form) = &self.adding else { return };
@@ -751,7 +706,6 @@ impl Schedules {
     }
 }
 
-/// What says whether a confirmation has shown for [`ARM_AFTER`] from now, while it is held.
 fn armed_after(app: &App) -> Rc<Cell<bool>> {
     let armed = Rc::new(Cell::new(false));
     let weak: Weak<Cell<bool>> = Rc::downgrade(&armed);
@@ -763,7 +717,6 @@ fn armed_after(app: &App) -> Rc<Cell<bool>> {
     armed
 }
 
-/// The fields a task that repeats as `repeats` has, in order.
 fn fields(repeats: Repeats) -> Vec<Field> {
     let when: &[Field] = match repeats {
         Repeats::AtTime => &[Field::Time, Field::Days],
@@ -776,7 +729,6 @@ fn fields(repeats: Repeats) -> Vec<Field> {
         .collect()
 }
 
-/// Every field, in the order they show.
 const ALL_FIELDS: [Field; 9] = [
     Field::Prompt,
     Field::Name,
@@ -803,7 +755,6 @@ fn label(field: Field) -> &'static str {
     }
 }
 
-/// When `schedule` runs, in words, as T3 Code's settings say it, in `zone`.
 fn schedule_label(schedule: &Schedule, zone: &TimeZone) -> String {
     let abbreviation = |at: Timestamp| zone.to_offset_info(at).abbreviation().to_owned();
     match schedule {
@@ -832,7 +783,6 @@ fn schedule_label(schedule: &Schedule, zone: &TimeZone) -> String {
     }
 }
 
-/// When `task` runs next, as T3 Code's settings say it, at `now`.
 fn next_label(task: &ScheduledTask, now: u64) -> String {
     if !task.enabled {
         return "Paused".to_owned();
@@ -854,8 +804,6 @@ mod tests {
     use crate::testing::{EPOCH, PROJECT, in_settings, listing, project, project_of, settled, threads};
     use lithium_protocol::{ClientMessage, DaemonMessage, Project, Schedule, ScheduleAct};
 
-    /// The time typed for a task that runs once is read on the daemon's clock, in the time zone it keeps, whatever
-    /// the interface's, so that the task runs when the user meant.
     #[test]
     fn a_time_typed_for_a_task_that_runs_once_is_read_in_the_daemons_time_zone() {
         let (app, sent) = listing(100, 20, threads());
@@ -879,8 +827,6 @@ mod tests {
         assert_eq!(task.prompt, "Ship the release");
     }
 
-    /// A task is saved in the project the form showed, though another project comes to work meanwhile and moves to
-    /// the top of the list, so that its prompt runs where the user chose.
     #[test]
     fn a_task_is_saved_in_the_project_the_form_showed_though_the_projects_reorder_meanwhile() {
         let (app, sent) = listing(100, 20, threads());

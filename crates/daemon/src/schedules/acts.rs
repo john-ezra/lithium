@@ -1,6 +1,3 @@
-//! What the user and agents ask of the scheduled tasks: making one, as T3 Code's `upsert` does a new one, and the
-//! user's acts on them.
-
 use super::{Draft, Trigger, no_such_task, run, time};
 use crate::daemon::Daemon;
 use crate::projects::no_such_project;
@@ -10,10 +7,8 @@ use lithium_protocol::{
 };
 use std::sync::Arc;
 
-/// The longest title made from a prompt's first line, in characters.
 const MADE_TITLE_LIMIT: usize = 80;
 
-/// A task asked for, before the daemon makes it.
 pub(crate) struct Asked {
     pub title: Option<String>,
     pub prompt: String,
@@ -28,9 +23,8 @@ pub(crate) struct Asked {
     pub request: Option<String>,
 }
 
-/// Makes the task `asked` describes, or finds the one the call it names made already. A task that starts its threads
-/// in a worktree, of a project that [`holds_worktrees`] says holds none, starts them without one instead. The error
-/// says, for the user, why it was not made.
+/// A task that starts its threads in a worktree, of a project that [`holds_worktrees`] says holds none, starts them
+/// without one instead.
 pub(crate) async fn add(daemon: &Daemon, asked: Asked) -> Result<ScheduledTask, String> {
     if let Some(made) = asked.request.as_deref().and_then(|request| daemon.schedules().made_by(request)) {
         return Ok(made);
@@ -70,10 +64,7 @@ pub(crate) async fn add(daemon: &Daemon, asked: Asked) -> Result<ScheduledTask, 
     daemon.schedules().add(Draft { task, request: asked.request })
 }
 
-/// Whether a task of the project `id` that asks for each run's thread to start in a new worktree is given one: not
-/// where the project's folder is in no repository, the scratch folder among them, which cannot hold a worktree, as
-/// T3 Code has it. Such a task starts its threads as a start in the folder does, which for a thread without a
-/// project is in a folder of its own.
+/// Not where the project's folder is in no repository, as the scratch folder is.
 pub(crate) async fn holds_worktrees(daemon: &Daemon, id: ProjectId) -> bool {
     match daemon.project(id) {
         Some(project) => daemon.in_repository(&project.folder).await,
@@ -81,7 +72,6 @@ pub(crate) async fn holds_worktrees(daemon: &Daemon, id: ProjectId) -> bool {
     }
 }
 
-/// Refuses a schedule that could never run as it says, in words for the user.
 pub(crate) fn check(schedule: &Schedule) -> Result<(), String> {
     match schedule {
         Schedule::Interval { every_ms: 0 } => Err("`everyMs` must be more than 0.".to_owned()),
@@ -95,7 +85,6 @@ pub(crate) fn check(schedule: &Schedule) -> Result<(), String> {
     }
 }
 
-/// Refuses a task, enabled, that runs once at a time that has passed at `now`, which would never run.
 pub(crate) fn future_once(task: &ScheduledTask, now: u64) -> Result<(), String> {
     match task.schedule {
         Schedule::Once { run_at } if task.enabled && run_at <= now => {
@@ -105,8 +94,6 @@ pub(crate) fn future_once(task: &ScheduledTask, now: u64) -> Result<(), String> 
     }
 }
 
-/// A task's title: `title`, without the spaces around it, or else the first line of its prompt, cut short, or else
-/// one that says what it is.
 fn title_of(title: Option<&str>, prompt: &str) -> String {
     let given = title.map(str::trim).filter(|title| !title.is_empty());
     let first_line = || prompt.lines().map(str::trim).find(|line| !line.is_empty());
@@ -116,7 +103,6 @@ fn title_of(title: Option<&str>, prompt: &str) -> String {
     }
 }
 
-/// Carries out the user's `act`. The error says, for the user, why it was not done.
 pub(crate) async fn act(daemon: &Arc<Daemon>, act: ScheduleAct) -> Result<(), String> {
     let schedules = daemon.schedules();
     match act {
@@ -130,7 +116,6 @@ pub(crate) async fn act(daemon: &Arc<Daemon>, act: ScheduleAct) -> Result<(), St
     }
 }
 
-/// Pauses the task `id`, or has it run at its times again from now. The error says, for the user, why not.
 fn enable(daemon: &Daemon, id: ScheduleId, enabled: bool) -> Result<ScheduledTask, String> {
     let now = time::now();
     daemon.schedules().update(id, |task| {
@@ -145,10 +130,6 @@ fn enable(daemon: &Daemon, id: ScheduleId, enabled: bool) -> Result<ScheduledTas
     })
 }
 
-/// The task the user's `new` asks for, as T3 Code's form starts one: a new thread each run, with full access, on the
-/// agent it names, or else that of its project's default model, or else the one the user last sent on, or else the
-/// daemon's first; running on the project's default model where that is on the agent, and else on what the user last
-/// sent on the agent.
 fn user_task(daemon: &Daemon, new: NewSchedule) -> Result<Asked, String> {
     let agents = daemon.agents();
     let project = daemon.project(new.project).ok_or_else(|| no_such_project(new.project))?;

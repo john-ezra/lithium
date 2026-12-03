@@ -1,5 +1,3 @@
-//! Threads without a project, over the daemon's real socket, as the interface starts them.
-
 mod client;
 
 use client::{Client, SocketPath, start_daemon};
@@ -9,8 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Starts a thread without a project on `client`, in the scratch folder `scratch`, whose first message is to be
-/// `first`, and sends it that message.
 async fn start_alone(client: &mut Client, scratch: &str, first: &str) -> Thread {
     let start = ClientMessage::Start {
         agent: None,
@@ -25,9 +21,6 @@ async fn start_alone(client: &mut Client, scratch: &str, first: &str) -> Thread 
     thread
 }
 
-/// A thread started without a project works in a new folder of its own inside the scratch folder, where its agent
-/// is started, and a second such thread in another; asking for the project, as showing a new thread does, makes no
-/// thread a folder.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_thread_without_a_project_works_in_a_new_folder_of_its_own() {
     let path = SocketPath::new();

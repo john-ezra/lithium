@@ -1,21 +1,19 @@
-//! Fitting text into the columns the screen has for it, measured as the app's terminal draws it.
+//! Columns are measured as the app's terminal draws the text.
 
 use opentui::input::strip_ansi_sequences;
 use opentui::prelude::App;
 
-/// How many columns `text` takes in `app`'s terminal.
 pub fn columns(app: &App, text: &str) -> usize {
     let measured = app.session().context().text_width(text, app.width_method());
     // Text the terminal's own measure fails on is taken as a column a character.
     measured.map_or_else(|_| text.chars().count(), |width| width as usize)
 }
 
-/// `text` in at most `room` of `app`'s columns, cut at its end, which an ellipsis then marks, if it is longer.
 pub fn cut_end(app: &App, text: &str, room: usize) -> String {
     if columns(app, text) <= room {
         return text.to_owned();
     }
-    // The room beside the ellipsis, which takes a column.
+    // The ellipsis takes a column.
     let Some(beside) = room.checked_sub(1) else {
         return String::new();
     };
@@ -23,13 +21,12 @@ pub fn cut_end(app: &App, text: &str, room: usize) -> String {
     format!("{}…", longest(app, starts, beside).trim_end())
 }
 
-/// `text` in at most `room` of `app`'s columns, cut at its start, which an ellipsis then marks, if it is longer, so
-/// that its end stays: the end of a path is what tells one folder from another.
+/// Cut at its start so that its end stays: the end of a path is what tells one folder from another.
 pub fn cut_start(app: &App, text: &str, room: usize) -> String {
     if columns(app, text) <= room {
         return text.to_owned();
     }
-    // The room beside the ellipsis, which takes a column.
+    // The ellipsis takes a column.
     let Some(beside) = room.checked_sub(1) else {
         return String::new();
     };
@@ -37,38 +34,34 @@ pub fn cut_start(app: &App, text: &str, room: usize) -> String {
     format!("…{}", longest(app, ends, beside))
 }
 
-/// The fewest columns of `app` that `text` shows in, cut at its end: its first character, with whatever belongs to
-/// it, and the ellipsis; or the whole of it, if that is no wider.
+/// Its first character, with whatever belongs to it, and the ellipsis; or the whole of it, if that is no wider.
 pub fn least(app: &App, text: &str) -> usize {
     let whole = columns(app, text);
     cuts(app, text).next().map_or(whole, |at| whole.min(columns(app, &text[..at]) + 1))
 }
 
-/// Where `text` may be cut: before each of its characters, but the first, that takes a column of `app`'s of its
-/// own. One that takes none, such as a combining mark, a variation selector, or a joiner, belongs with the character
-/// before it, and parted from it would attach to whatever came before it instead, which it can make wider.
+/// A character that takes no column, such as a combining mark, a variation selector, or a joiner, belongs with the one
+/// before it; parted from it, it would attach to whatever came before instead, which it can make wider.
 fn cuts<'a>(app: &'a App, text: &'a str) -> impl DoubleEndedIterator<Item = usize> + 'a {
     text.char_indices().filter(|&(at, char)| at > 0 && own_column(app, char)).map(|(at, _)| at)
 }
 
-/// Whether `char` takes a column of `app`'s of its own.
 fn own_column(app: &App, char: char) -> bool {
     columns(app, char.encode_utf8(&mut [0; 4])) > 0
 }
 
-/// The longest of `pieces`, each longer than the last, that fits in `room` of `app`'s columns.
+/// `pieces` must each be longer than the last.
 fn longest<'a>(app: &App, pieces: impl Iterator<Item = &'a str>, room: usize) -> &'a str {
     pieces.take_while(|piece| columns(app, piece) <= room).last().unwrap_or_default()
 }
 
-/// `text` as a terminal would leave it to read: without its escape sequences, each of which ends by its line's end
-/// at the latest, and each line as [`as_left`] leaves it.
+/// Each escape sequence ends by its line's end at the latest.
 pub fn printable(text: &str) -> String {
     text.split('\n').map(|line| as_left(&strip_ansi_sequences(line))).collect::<Vec<_>>().join("\n")
 }
 
-/// `line`, of no escape sequences, as a terminal leaves it: a carriage return goes back to the line's start, where
-/// what follows writes over what was there, a tab is four spaces, and other control characters show nothing.
+/// A carriage return goes back to the line's start, where what follows writes over what was there; a tab is four
+/// spaces; other control characters show nothing.
 fn as_left(line: &str) -> String {
     let (mut shown, mut column) = (Vec::with_capacity(line.len()), 0);
     for char in line.chars() {
@@ -92,25 +85,19 @@ fn as_left(line: &str) -> String {
     shown.into_iter().collect()
 }
 
-/// `text`, from outside, as one printable line wherever it is written: as [`printable`] leaves it, in its words,
-/// each parted from the next by one space, whatever white space or line breaks parted them, with nothing before the
-/// first or after the last.
 pub fn printable_line(text: &str) -> String {
     printable(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `text`, from outside, as one printable line, for what shows a name or a title in a row of its own: as
-/// [`printable_line`] leaves it, each word starting with a character that takes a column of its own: what comes
-/// before that, such as a combining mark or a variation selector, has nothing of its own to attach to, and would
-/// attach to whatever shows before the word, which it can make wider than it measures.
+/// Each word starts with a character that takes a column of its own: what comes before that, such as a combining mark,
+/// would attach to whatever shows before the word, which it can make wider than it measures.
 pub fn one_line(app: &App, text: &str) -> String {
     let line = printable_line(text);
     let words = line.split(' ').map(|word| word.trim_start_matches(|char| !own_column(app, char)));
     words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-/// `reason`, a reason from outside put in the interface's own words, as [`one_line`] leaves it, or, if nothing of it
-/// shows, words that say so, so that the words around it still say something true.
+/// If nothing of it shows, words that say so, so that the words around it still say something true.
 pub fn shown_reason(app: &App, reason: &str) -> String {
     match one_line(app, reason) {
         reason if reason.is_empty() => "the reason given shows as nothing".to_owned(),
@@ -118,7 +105,6 @@ pub fn shown_reason(app: &App, reason: &str) -> String {
     }
 }
 
-/// `folder` as the user knows it: the home directory, `home`, as `~`.
 pub fn folder_as_shown(folder: &str, home: Option<&str>) -> String {
     // A home of only slashes is the root, from which folders show as they are rather than from a `~`.
     let home = home.map(|home| home.trim_end_matches('/')).filter(|home| !home.is_empty());
@@ -129,9 +115,8 @@ pub fn folder_as_shown(folder: &str, home: Option<&str>) -> String {
     }
 }
 
-/// `text` in lines of at most `room` columns: as [`printable`] leaves it, so that it is measured as it shows, broken
-/// where it breaks, and else between words or after a slash in one, as a path reads best, a piece too long for a line
-/// in pieces that fill it.
+/// As [`printable`] leaves it, so that it is measured as it shows. Broken between words or after a slash in one, as a
+/// path reads best.
 pub fn wrapped(app: &App, text: &str, room: usize) -> Vec<String> {
     if room == 0 {
         return Vec::new();
@@ -169,8 +154,6 @@ pub fn wrapped(app: &App, text: &str, room: usize) -> Vec<String> {
     lines
 }
 
-/// `text` as [`wrapped`] breaks it into lines of `room` columns, but in at most `rows` of them, the last cut where it
-/// runs on, which an ellipsis then marks.
 pub fn wrapped_within(app: &App, text: &str, room: usize, rows: usize) -> Vec<String> {
     let mut lines = wrapped(app, text, room);
     if lines.len() > rows {
@@ -182,9 +165,8 @@ pub fn wrapped_within(app: &App, text: &str, room: usize, rows: usize) -> Vec<St
     lines
 }
 
-/// `line`, of no line break and as [`printable`] leaves it, in pieces of at most `room` columns, as a browser wraps text
-/// whose spaces all count, as T3 Code shows a tool's output: each piece ends at the last word that fits, the spaces
-/// after it going with the break, and a word longer than `room` is broken as [`broken`] breaks it.
+/// As a browser wraps text whose spaces all count: each piece ends at the last word that fits, the spaces after it
+/// going with the break.
 pub fn pre_wrapped(app: &App, line: &str, room: usize) -> Vec<String> {
     let room = room.max(1);
     let (mut pieces, mut rest) = (Vec::new(), line);
@@ -210,9 +192,7 @@ pub fn pre_wrapped(app: &App, line: &str, room: usize) -> Vec<String> {
     pieces
 }
 
-/// `line`, of no line break and as [`printable`] leaves it, in pieces of at most `room` columns, each as full as it
-/// can be, broken wherever a character starts, as code reads, whose spaces all count: at least one piece, empty for an
-/// empty line, and a character wider than `room` alone in one, where the row clips it.
+/// At least one piece, empty for an empty line, and a character wider than `room` alone in one, where the row clips it.
 pub fn broken(app: &App, line: &str, room: usize) -> Vec<String> {
     let room = room.max(1);
     if line.is_ascii() {
@@ -243,8 +223,6 @@ mod tests {
     use super::*;
     use opentui::testing::TestApp;
 
-    /// A name or a title from outside shows as one line of its words, parted by one space each, whatever parted
-    /// them, with nothing before or after them, and none of them starting with what attaches to a character before.
     #[test]
     fn a_text_from_outside_is_one_line_of_its_words_each_starting_with_a_character_of_its_own() {
         let app = TestApp::new(80, 24);
@@ -266,8 +244,6 @@ mod tests {
         }
     }
 
-    /// A character that takes no column of its own, such as a variation selector, stays with the one before it when
-    /// a text is cut, so that it never follows the ellipsis, where it would widen it.
     #[test]
     fn a_cut_never_parts_a_character_from_what_belongs_to_it() {
         let app = TestApp::new(80, 24);
@@ -287,7 +263,6 @@ mod tests {
         }
     }
 
-    /// A wide character, such as one of Chinese or an emoji, takes two columns, as the terminal draws it.
     #[test]
     fn a_text_of_wide_characters_is_measured_and_cut_by_the_columns_the_terminal_draws_it_in() {
         let app = TestApp::new(80, 24);
@@ -301,9 +276,6 @@ mod tests {
         }
     }
 
-    /// What a tool wrote reads as a terminal would leave it: a carriage return goes back to the start of its line,
-    /// where only what follows writes over what was there; an escape sequence in any of its forms goes, payload and
-    /// all; and one left unfinished ends with its line, never taking the next.
     #[test]
     fn text_from_a_tool_reads_as_a_terminal_would_leave_it() {
         let cases = [
@@ -346,8 +318,6 @@ mod tests {
         }
     }
 
-    /// A line of code is broken where it reaches the end of its room, wherever that is, with every space kept, and a
-    /// character is never parted from what belongs to it.
     #[test]
     fn a_line_of_code_is_broken_into_full_pieces_keeping_every_space() {
         let app = TestApp::new(80, 24);

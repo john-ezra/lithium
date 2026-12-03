@@ -1,13 +1,8 @@
-//! What an opened tool call shows of what it was asked to do, laid out as T3 Code's inspector lays out each kind of
-//! call: a command as its command line, an edit as the files it changes, each named from the thread's folder, and
-//! any other tool as its input, field by field.
-
 use lithium_protocol::{Attachment, Input};
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use std::fmt;
 
-/// One line of what shows, before it is broken into rows: a part of it muted, the rest not.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Line {
     pub muted: String,
@@ -24,8 +19,7 @@ impl Line {
     }
 }
 
-/// The lines `input` shows as, for a thread in `folder`. `text` gives the whole of a content the input refers to, or
-/// else what shows in its place, which shows muted, as while it is read from the daemon.
+/// `text` gives the whole of a content the input refers to, or else what shows in its place, which shows muted.
 pub fn lines(input: &Input, folder: &str, text: impl Fn(&Attachment) -> Result<String, String>) -> Vec<Line> {
     match input {
         Input::Command { command } => match text(command) {
@@ -46,8 +40,6 @@ pub fn lines(input: &Input, folder: &str, text: impl Fn(&Attachment) -> Result<S
     }
 }
 
-/// A field of a tool's input as T3 Code lays it out: its name, muted, and then its value, text as itself and anything
-/// else as its JSON.
 fn field(name: String, value: Value) -> Vec<Line> {
     let value = match value {
         Value::String(text) if !text.is_empty() => text,
@@ -58,8 +50,6 @@ fn field(name: String, value: Value) -> Vec<Line> {
     std::iter::once(first).chain(lines.map(Line::plain)).collect()
 }
 
-/// A tool's input that is not an object, as T3 Code lays it out: text as itself, and anything else as its JSON, laid
-/// out.
 fn other(value: Value) -> Vec<Line> {
     match value {
         Value::Null => Vec::new(),
@@ -68,7 +58,7 @@ fn other(value: Value) -> Vec<Line> {
     }
 }
 
-/// An object's fields, in the order written, which a [`Value`] would put in the order of their names.
+/// In the order written, which a [`Value`] would put in the order of their names.
 struct Fields(Vec<(String, Value)>);
 
 impl<'de> Deserialize<'de> for Fields {
@@ -95,8 +85,6 @@ impl<'de> Deserialize<'de> for Fields {
     }
 }
 
-/// `path` as T3 Code names a file from the thread's `folder`: under the folder's own name, if it is in the folder or
-/// relative to it, and else as it is.
 fn as_shown(path: &str, folder: &str) -> String {
     let folder = folder.trim_end_matches('/');
     let Some(label) = folder.rsplit('/').next().filter(|label| !label.is_empty()) else { return path.to_owned() };

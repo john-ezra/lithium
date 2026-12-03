@@ -1,7 +1,4 @@
-//! The user's accounts with the providers, which Settings' Providers shows as a dialog, as T3 Code's provider settings
-//! and its usage limits show them: each provider's accounts, each with its limits, the names of the environment
-//! variables its program is started with, its launch arguments, and how it signs in, which the view's keys change. The
-//! value of a variable and an API key are typed in as dots and never drawn: the view says only that one is set.
+//! A variable's value and an API key are typed as dots and never drawn: the view says only that one is set.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
@@ -17,18 +14,17 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 
-/// What the user chose in the view.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Chosen {
     Change(AccountChange),
     Back,
 }
 
-/// A row of the view that the cursor can be on, each of the account at its index.
+/// Each holds its account's index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     Account(usize),
-    /// A variable of the account, by its index among the account's.
+    /// The account's index, then the variable's among the account's.
     Variable(usize, usize),
     Arguments(usize),
     SignIn(usize),
@@ -42,29 +38,28 @@ impl Row {
     }
 }
 
-/// What the view asks the user to type, and for which account, by its id.
+/// Each holds the account's id.
 #[derive(Clone, Debug)]
 enum Asking {
-    /// The name of a new account of the provider whose first account this is.
+    /// The id of the provider's first account.
     NewName(String),
     Rename(String),
     VariableName(String),
-    /// The value of the variable of this name.
+    /// The account's id, and the variable's name.
     VariableValue(String, String),
     Arguments(String),
     Key(String),
-    /// Whether to remove the account, this its name and its provider's, which ctrl+y confirms.
+    /// The account's name, and its provider's.
     Remove(String, String),
 }
 
 impl Asking {
-    /// Whether what is typed is a secret, which shows as dots.
     fn secret(&self) -> bool {
         matches!(self, Self::VariableValue(..) | Self::Key(_))
     }
 }
 
-/// The name of the provider whose first account is named `kind`.
+/// `kind` is the id of the provider's first account.
 pub fn provider_name(kind: &str) -> &str {
     match kind {
         "claude" => "Claude",
@@ -74,7 +69,6 @@ pub fn provider_name(kind: &str) -> &str {
     }
 }
 
-/// How an account signs in, as T3 Code names Antigravity's methods.
 fn sign_in_name(sign_in: SignIn) -> &'static str {
     match sign_in {
         SignIn::Login => "Google account",
@@ -82,8 +76,7 @@ fn sign_in_name(sign_in: SignIn) -> &'static str {
     }
 }
 
-/// `accounts`, each provider's together, in the order the providers first come, its first account first, so that the
-/// view heads each provider once.
+/// Each provider's together, its first account first, so that the view heads each provider once.
 fn by_provider(mut accounts: Vec<Account>) -> Vec<Account> {
     let mut providers: Vec<String> = Vec::new();
     for account in &accounts {
@@ -102,19 +95,16 @@ pub struct Accounts {
     prompt: Text,
     notice: Text,
     keys: Text,
-    /// What the keys line names, which the keys view lists whole.
     pub named: KeysLine,
     accounts: Vec<Account>,
-    /// The name of the machine whose accounts show, where the interface links to more than one.
+    /// `None` where the interface links to only one machine.
     machine: Option<String>,
     cursor: Row,
-    /// Which of the lines show.
     window: Window<Row>,
-    /// What the user is asked to type, if anything, and what they have typed.
+    /// What is asked, and what has been typed.
     asking: Option<(Asking, String)>,
-    /// The time by the machine's clock, in seconds since the Unix epoch, for how long ago limits were heard.
+    /// Seconds since the Unix epoch.
     now: Box<dyn Fn() -> u64>,
-    /// Where it draws.
     room: Room,
 }
 
@@ -148,7 +138,6 @@ impl Accounts {
         }
     }
 
-    /// Shows `accounts`, those of the machine named `machine` where the interface links to more than one.
     pub fn show(&mut self, app: &App, accounts: Vec<Account>, machine: Option<String>) {
         (self.accounts, self.machine, self.cursor, self.asking) =
             (by_provider(accounts), machine, Row::Account(0), None);
@@ -161,7 +150,6 @@ impl Accounts {
         self.view.visible(false);
     }
 
-    /// Takes `accounts` as the daemon now has them, keeping the cursor on the row it was on where that is still there.
     pub fn listed(&mut self, app: &App, accounts: Vec<Account>) {
         let on = self.accounts.get(self.cursor.account()).map(|account| account.id.clone());
         self.accounts = by_provider(accounts);
@@ -180,12 +168,10 @@ impl Accounts {
         self.draw(app);
     }
 
-    /// Says, under the rows, why the daemon did not make a change.
     pub fn tell(&mut self, app: &App, reason: &str) {
         self.notice.set_text(format!("Cannot change it: {}", shown_reason(app, reason))).visible(true);
     }
 
-    /// Takes `text`, pasted, as typed, if the view asks for something.
     pub fn paste(&mut self, app: &App, text: &str) {
         if let Some((asking, typed)) = &mut self.asking
             && !matches!(asking, Asking::Remove(..))
@@ -195,7 +181,6 @@ impl Accounts {
         }
     }
 
-    /// Acts on `key`, and says what the user chose by it, if anything.
     pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Chosen> {
         if key.kind == KeyEventKind::Release {
             return None;
@@ -243,15 +228,13 @@ impl Accounts {
         None
     }
 
-    /// Puts the cursor on `row`, if it is one of the rows drawn, as a click on it does, which then does what enter does
-    /// there; not while the view asks for something, which enter would answer.
+    /// Does nothing while the view asks for something, which enter would answer.
     pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
         self.cursor = self.window.pointed(row).filter(|_| self.asking.is_none())?;
         Some(Pointed::enter())
     }
 
-    /// Acts on `key` while the view asks for something: enter takes what was typed, escape stops asking, and other keys
-    /// type; a removal is confirmed by ctrl+y alone, which is never text, and any other key keeps the account.
+    /// A removal is confirmed by ctrl+y alone, which is never text.
     fn typed(&mut self, key: &KeyEvent) -> Option<Chosen> {
         let (asking, typed) = self.asking.as_mut()?;
         if let Asking::Remove(..) = asking {
@@ -289,7 +272,6 @@ impl Accounts {
         self.asking = Some((asking, value.to_owned()));
     }
 
-    /// The rows the cursor can be on, in order.
     fn cursor_rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
         for (at, account) in self.accounts.iter().enumerate() {
@@ -304,7 +286,6 @@ impl Accounts {
         rows
     }
 
-    /// The keys that work now, the most important first.
     fn keys_now(&self) -> Vec<Hint> {
         let mut keys = match &self.asking {
             Some((Asking::Remove(..), _)) => {
@@ -340,7 +321,6 @@ impl Accounts {
         keys
     }
 
-    /// What the view asks, and what has been typed, a secret as dots.
     fn asked(&self, app: &App) -> Option<String> {
         let (asking, typed) = self.asking.as_ref()?;
         let name = |id: &str| self.accounts.iter().find(|account| account.id == id).map_or("", |a| a.name.as_str());
@@ -419,7 +399,6 @@ impl Accounts {
         }
     }
 
-    /// The row of `account`, with its limits on the right as far as they fit.
     fn account_line(&self, app: &App, account: &Account, row: Row, inside: usize) -> View {
         let theme = app.theme();
         let view = self.line(app, row);
@@ -435,7 +414,6 @@ impl Accounts {
         view
     }
 
-    /// The row of a detail of an account, `label` and what it says.
     fn detail(&self, app: &App, row: Row, label: &str, said: &str) -> View {
         let theme = app.theme();
         let view = self.line(app, row);
@@ -446,7 +424,6 @@ impl Accounts {
         view
     }
 
-    /// A line of the view for `row`, marked where the cursor is.
     fn line(&self, app: &App, row: Row) -> View {
         let theme = app.theme();
         let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
@@ -477,7 +454,6 @@ mod tests {
         }
     }
 
-    /// The value of a variable shows as dots as it is typed, and never after, and goes to the daemon as typed.
     #[test]
     fn a_variables_value_is_typed_as_dots_and_sent_as_typed() {
         let (app, sent) = starting(100, 20, Start::New { agent: None, folder: "/home/someone".to_owned() });

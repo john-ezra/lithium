@@ -1,39 +1,22 @@
-//! The shell a terminal runs, and what it is given to start with.
-
 use std::ffi::{CStr, OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-/// The program a terminal starts.
 #[derive(Clone, Debug)]
 pub(crate) enum Shell {
-    /// The user's shell, as a terminal emulator chooses it: the one `SHELL` names by an absolute path, else the one
-    /// the user's account names, else `/bin/sh`; started as a login shell, as a terminal emulator starts it, so that
-    /// it reads the user's own start-up files and sets up what they set up.
+    /// Started as a login shell so that it reads the user's own start-up files.
     Login,
-    /// This program, with these arguments, started as it is.
     Given(Vec<OsString>),
 }
 
-/// What a shell is told of the terminal it runs in: the terminal the interface draws it with, Ghostty's, takes
-/// xterm's sequences and draws every colour.
+/// The interface draws with Ghostty's terminal, which takes xterm's sequences and every colour.
 const TERMINAL: [(&str, &str); 2] = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")];
 
-/// What a shell would otherwise take from the terminal the daemon was started in, if it was started in one, and would
-/// then be wrong, by the program that sets it. A terminal, a multiplexer, or an editor's terminal sets these for the
-/// programs it runs to find it by: its size, which programs take over the terminal's own, its colours, its
-/// description, and which terminal it is, and how to reach it, which programs take to mean they run in it, and then
-/// talk to it, through its socket or in its own sequences, or behave as it needs, as Bash turns its line editing off
-/// in Emacs's shell. Each program's are named, or, where it sets them under a prefix of its own, given by that prefix
-/// and a `*`, so that what it sets next is left out too; with them goes any of the user's own of that prefix, such as
-/// one that says where the program's settings are, which the user's shell sets again as it starts if its start-up
-/// files do. What belongs here is only what a program sets so, as each says in its documentation or its source, and
-/// as GNOME Terminal leaves out for its own shells: nothing the user sets too, such as `TERMINFO`, `TERMINAL`, or
-/// `EMACS`, though Emacs's term sets the first and the last, nor what says which daemon to reach, which the shell is
-/// given, so that `lithium` run in it reaches the daemon that runs it. These are the programs known to set such
-/// variables, not proof that none gets through: one not named here passes its own on, as nothing marks which of the
-/// daemon's variables a terminal added.
+/// Variables a terminal, multiplexer, or editor sets for the programs it runs, which would be wrong in this terminal.
+/// Only what a program sets for itself, as its documentation or source says, belongs here: not what the user sets too,
+/// such as `TERMINFO`, `TERMINAL`, or `EMACS`, nor which daemon to reach, so that `lithium` run in the shell reaches
+/// the daemon that runs it. A `*` entry also drops the user's own variables of that prefix.
 const NOT_THIS_TERMINAL: [(&str, &[&str]); 26] = [
     ("shells, of the terminal's size", &["COLUMNS", "LINES"]),
     ("terminals that name themselves, as Apple's, iTerm2, WezTerm, Ghostty, and VS Code do", &["TERM_*"]),
@@ -63,7 +46,6 @@ const NOT_THIS_TERMINAL: [(&str, &[&str]); 26] = [
     ("Zed's terminal", &["ZED_TERM"]),
 ];
 
-/// Whether the variable `name` is one of [`NOT_THIS_TERMINAL`]'s.
 fn of_another_terminal(name: &OsStr) -> bool {
     let name = name.as_bytes();
     let matches = |pattern: &&str| match pattern.strip_suffix('*') {
@@ -74,13 +56,12 @@ fn of_another_terminal(name: &OsStr) -> bool {
 }
 
 impl Shell {
-    /// The command that starts the shell in `folder`, with the environment [`environment`] makes of the daemon's.
     pub(crate) fn command(&self, folder: &Path) -> Command {
         let mut command = match self {
             Shell::Login => {
                 let program = login_shell();
                 let mut command = Command::new(&program);
-                // A shell started with a name that begins with a dash is a login shell, by long convention.
+                // A name that begins with a dash makes a login shell, by convention.
                 let mut login = OsString::from("-");
                 login.push(program.file_name().unwrap_or(OsStr::new("sh")));
                 command.arg0(login);
@@ -97,20 +78,17 @@ impl Shell {
     }
 }
 
-/// The user's shell, as [`Shell::Login`] chooses it.
 pub(crate) fn login_shell() -> PathBuf {
     chosen(std::env::var_os("SHELL"), account_shell)
 }
 
-/// The shell `SHELL` names, else the one `account` reads the user's account to name, else `/bin/sh`. A shell named by
-/// no absolute path is passed over, as a value no terminal emulator could start reliably. The account is read only if
-/// `SHELL` names no shell by an absolute path, since reading it may reach for the system's directory of users.
+/// A `SHELL` that is not an absolute path is passed over. The account is read only when needed, since reading it may
+/// reach the system's directory of users.
 fn chosen(shell: Option<OsString>, account: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
     let mut named = shell.map(PathBuf::from).into_iter().chain(std::iter::once_with(account).flatten());
     named.find(|shell| shell.is_absolute()).unwrap_or_else(|| PathBuf::from("/bin/sh"))
 }
 
-/// The shell the account of the user the daemon runs as names, if it names one.
 fn account_shell() -> Option<PathBuf> {
     // SAFETY: sysconf takes an integer and touches no memory.
     let suggested = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
@@ -138,8 +116,6 @@ fn account_shell() -> Option<PathBuf> {
     }
 }
 
-/// The environment a terminal's shell starts with, made of the daemon's own, `daemon`: all of it, told of the
-/// terminal it is in, and none of it about the terminal the daemon may have been started in.
 pub(crate) fn environment(
     daemon: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> impl Iterator<Item = (OsString, OsString)> {
@@ -152,8 +128,6 @@ pub(crate) fn environment(
 mod tests {
     use super::*;
 
-    /// A shell takes the daemon's environment as it is, which daemon to reach included, but for what says which
-    /// terminal or multiplexer it is in, how large, and how to reach it, which is this terminal's.
     #[test]
     fn a_shell_is_told_of_its_terminal_and_not_of_the_one_the_daemon_was_started_in() {
         let daemon = [
@@ -229,8 +203,6 @@ mod tests {
         );
     }
 
-    /// The shell is the one `SHELL` names, as terminal emulators choose it, else the account's, else `/bin/sh`, and
-    /// a name that is not an absolute path is passed over.
     #[test]
     fn the_shell_is_shells_then_the_accounts_then_sh() {
         let account = || Some(PathBuf::from("/usr/bin/zsh"));
@@ -242,7 +214,6 @@ mod tests {
         assert_eq!(chosen(None, || None), Path::new("/bin/sh"));
     }
 
-    /// The account's shell is read from the system's record of the user, which names one for every account.
     #[test]
     fn the_accounts_shell_is_read() {
         let shell = account_shell().expect("the account names no shell");

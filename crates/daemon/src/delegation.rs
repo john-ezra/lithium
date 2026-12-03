@@ -1,25 +1,6 @@
-//! Delegation: a thread's agent hands a task to another agent, which runs it as a child thread, an ordinary thread
-//! given the task's text alone, and the child's result comes back to the delegating thread, its parent. The child
-//! works in its parent's folder, or in a new worktree made from the commit the parent's folder is at, which holds
-//! none of the parent's uncommitted edits.
-//!
-//! The parent's file holds each task, from its start, which names the child's id, reserved before the child's file
-//! is made, to its end, with what it came to, kept in the parent's own record so that it outlives the child; and how
-//! its end reached the parent's agent: read by a call of the agent's, or told in a message of the daemon's, a wake,
-//! which the daemon queues whenever the parent runs no turn and holds ended tasks its agent was not told of. A task
-//! ends once its child has settled: no turn running, no message waiting, and no task of its own unended or untold.
-//!
-//! A child's mode is never broader than its parent's: the four runtime modes are ranked as they are ordered, and
-//! planning is narrower than not planning.
-//!
-//! The user's stop of a thread stops every task under it, down the tree, and none of them wakes the thread stopped;
-//! a child stopped by itself, from its own page, still wakes its parent with what it came to, as does an interrupt,
-//! which stops only the turn. A stopped task's child gives its agent none of the messages waiting in it, and a child
-//! whose place is still being made never starts. A child is made by the daemon, not by the call that asked for it,
-//! so that it starts, or its task ends, whether or not the call is still waiting.
-//!
-//! A daemon that stops while a child runs comes back with the child's turn failed, as every such turn is, which
-//! settles it and so ends its task; and with every ended task its parent's agent was not told of woken for.
+//! Each task is kept in its parent's record, so that it outlives the child. A child's mode is never broader than its
+//! parent's: runtime modes rank by `RuntimeMode`'s order, and planning is narrower than not planning. A daemon that
+//! stops while a child runs comes back with the child's turn failed, which settles the child and so ends its task.
 
 mod followup;
 pub(crate) mod remote;
@@ -41,35 +22,30 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::{self, error::RecvError};
 
-/// The most bytes of results a wake tells whole, past which it points to `task_status`. A result this long or
-/// shorter is kept whole in the parent's file, so that the wake never reads one from elsewhere.
+/// Past this, a wake points to `task_status`. A result no longer than this is kept whole in the parent's file, so that
+/// the wake never reads it from elsewhere.
 const WAKE_BUDGET: usize = 16_000;
 
-/// The longest title a child thread is given, in characters.
+/// In characters.
 const TITLE_LIMIT: usize = 72;
 
-/// What an agent asks of a delegation.
 pub(crate) struct Asked {
-    /// The task's text, which the child is given as its first message.
     pub task: String,
     pub title: Option<String>,
-    /// Whether the child works in a new worktree of its own, rather than in its parent's folder.
     pub worktree: bool,
-    /// The kind of sub-agent the child acts as, which leads its message, if not a general one.
     pub role: Option<String>,
-    /// The agent the child runs on, or the parent's.
+    /// None means the parent's.
     pub agent: Option<String>,
-    /// The model it runs on, by the provider's id for it, or the parent's on the same agent, or the agent's default.
+    /// By the provider's id. None means the parent's on the same agent, or else the agent's default.
     pub model: Option<String>,
-    /// Its runtime mode, or the parent's.
+    /// None means the parent's.
     pub mode: Option<RuntimeMode>,
-    /// Whether it plans first, or as the parent does.
+    /// None means as the parent does.
     pub plan: Option<bool>,
-    /// What the agent named the call by, so that the call made again is answered with the task it started.
+    /// So that the call made again is answered with the task it started.
     pub request: Option<String>,
 }
 
-/// Why a delegation was refused: a code the agent may act on, and words for it.
 pub(crate) struct Refusal {
     pub code: &'static str,
     pub message: String,
@@ -81,8 +57,7 @@ impl Refusal {
     }
 }
 
-/// Delegates the task `asked` describes from the thread `parent`, starting its child, and returns the task as the
-/// parent's record holds it; or the task a call of the same key started, as it stands.
+/// A call made again with the same `request` is answered with the task it started, as it stands.
 pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Asked) -> Result<Task, Refusal> {
     let gone = || Refusal::new("parent_not_active", "The thread this call comes from is gone.");
     let parent = daemon.thread(parent).ok_or_else(gone)?;
@@ -139,8 +114,6 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
     Ok(parent.task(task.id).unwrap_or(task))
 }
 
-/// Starts the child of `task`, which `parent` delegated, and follows it; or else ends the task, cancelled where it was
-/// stopped before its child could start, and failed where the child could not be started.
 async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: Option<NewWorktree>, prompt: String) {
     match daemon.start_child(&parent, &task, worktree.as_ref(), prompt).await {
         Ok(Some(child)) => {
@@ -159,9 +132,7 @@ async fn launch(daemon: Arc<Daemon>, parent: Arc<Thread>, task: Task, worktree: 
     }
 }
 
-/// Stops `thread`, as the user's stop does, and T3 Code's: the messages that wait are held, its pull request watches
-/// end, each task it delegated that has yet to end is stopped as [`cancel`] stops it, down the tree, and the turn that
-/// runs, if one does, is interrupted. A subagent's child, which its provider runs, is left as it is.
+/// A subagent's child is left as it is, since its provider runs it.
 pub(crate) fn stop(daemon: &Daemon, thread: &Thread) {
     if thread.delegated_from().is_some_and(|from| from.native) {
         return;
@@ -175,10 +146,8 @@ pub(crate) fn stop(daemon: &Daemon, thread: &Thread) {
     thread.interrupt_running();
 }
 
-/// Cancels `task` of `parent`: its end wakes nothing, and its child, if it has yet to end, never starts, if it is
-/// still being made, or else has what waits in it withdrawn and is stopped as [`stop`] says, so that its own children
-/// are too. A task that has ended keeps what it came to. A subagent the agent's provider runs is the provider's to
-/// stop, as the turn it runs in is interrupted.
+/// Its end wakes nothing. A subagent the provider runs is the provider's to stop, as the turn it runs in is
+/// interrupted.
 pub(crate) fn cancel(daemon: &Daemon, parent: &Thread, task: &Task) {
     if task.is_native() {
         return;
@@ -199,7 +168,6 @@ pub(crate) fn cancel(daemon: &Daemon, parent: &Thread, task: &Task) {
     }
 }
 
-/// Refuses a child in runtime mode `mode`, planning first if `plan`, that would be broader than a parent holding `held`.
 pub(crate) fn within(held: &Selection, mode: RuntimeMode, plan: bool) -> Result<(), Refusal> {
     if mode > held.mode {
         let message =
@@ -213,9 +181,6 @@ pub(crate) fn within(held: &Selection, mode: RuntimeMode, plan: bool) -> Result<
     Ok(())
 }
 
-/// Follows each task of each thread among `threads` that has not ended, as a daemon that comes back does: a subagent's
-/// is cut short, as [`crate::subagents::cut_short`] says, one whose child is there, or on another machine, is followed
-/// until the child settles, and one whose child was never made ends failed. `models` lists the models of an agent of this daemon's, by its name.
 pub(crate) fn resume(
     store: &Store,
     machines: &Arc<Machines>,
@@ -244,8 +209,6 @@ pub(crate) fn resume(
     }
 }
 
-/// Follows `child` until it settles, or is deleted, and then ends the task `task` of `parent` with what it came to.
-/// `models` lists the models of the child's agent.
 async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32, models: ListFuture) {
     let requested = parent.task(task).and_then(|task| task.selection?.model).map(|model| model.id);
     let settled = 'followed: loop {
@@ -269,17 +232,13 @@ async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32
     parent.end_task(task, status, result);
 }
 
-/// How a task ends whose child was deleted first.
 fn deleted() -> (TaskStatus, String) {
     (TaskStatus::Cancelled, "The child thread was deleted before its task ended.".to_owned())
 }
 
-/// What the settled child `thread` came to, as its task's status and text for the parent's agent: its last reply,
-/// or, for a last turn that failed, why, with the reply that turn gave before it failed; led by a note where the
-/// provider says it runs on another model than `requested`. A provider that lists `requested` under a name of its own
-/// says it runs on what that name stands for, which is the model asked for: `listing`, the models of the child's agent
-/// as its provider lists them, is asked only where the two names differ. A program's stderr is told only to the
-/// child's user, so a turn that failed with it is told as its program having stopped.
+/// A provider that lists `requested` under a name of its own runs what that name stands for, which counts as the model
+/// asked for; `listing` is awaited only where the two differ. A program's stderr is told only to the child's user, so a
+/// failure holding it is told as the program having stopped.
 async fn result(
     thread: &Snapshot,
     requested: Option<&str>,
@@ -322,8 +281,6 @@ async fn result(
     }
 }
 
-/// `text` as the parent `thread` keeps it: whole in its file up to [`WAKE_BUDGET`], and else once among the stored
-/// content, or whole after all where it cannot be stored.
 pub(crate) async fn kept(store: &Store, thread: ThreadId, text: String) -> Attachment {
     if text.len() <= WAKE_BUDGET {
         return inline(text);
@@ -336,14 +293,12 @@ pub(crate) async fn kept(store: &Store, thread: ThreadId, text: String) -> Attac
     }
 }
 
-/// What a task's result is.
 const MEDIA_TYPE: &str = "text/markdown";
 
 pub(crate) fn inline(text: String) -> Attachment {
     Attachment::Inline { media_type: MEDIA_TYPE.to_owned(), text }
 }
 
-/// The whole text of a task's `result`, reading it from `store` where it is kept there.
 pub(crate) async fn result_text(store: &Store, result: &Attachment) -> String {
     match result {
         Attachment::Inline { text, .. } => text.clone(),
@@ -359,9 +314,6 @@ pub(crate) async fn result_text(store: &Store, result: &Attachment) -> String {
     }
 }
 
-/// The text of the daemon's message telling a parent's agent what each of the ended tasks `tasks` came to: each whole,
-/// while [`WAKE_BUDGET`] allows, and past that a pointer to `task_status`. A subagent its provider ran is told of as
-/// T3 Code tells of one.
 pub(crate) fn wake_text(tasks: &[&Task]) -> String {
     let mut left = WAKE_BUDGET;
     let told: Vec<String> = tasks
@@ -393,8 +345,7 @@ pub(crate) fn wake_text(tasks: &[&Task]) -> String {
     told.join("\n\n")
 }
 
-/// Waits up to `timeout` for the task `task` of `parent`, whose child is `child`, to end, or for the child to ask the
-/// user something, and says whether the task ended.
+/// Also returns once the child asks the user something. Says whether the task ended.
 pub(crate) async fn wait(parent: &Thread, child: Option<&Arc<Thread>>, task: u32, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut parent_events = parent.events();
@@ -416,7 +367,7 @@ pub(crate) async fn wait(parent: &Thread, child: Option<&Arc<Thread>>, task: u32
     }
 }
 
-/// Returns once `events` has another, or has ended, or never if there are none.
+/// Never returns if there are none.
 async fn changed(events: &mut Option<broadcast::Receiver<ThreadEvent>>) -> Result<(), RecvError> {
     match events {
         Some(events) => events.recv().await.map(|_| ()),
@@ -424,7 +375,6 @@ async fn changed(events: &mut Option<broadcast::Receiver<ThreadEvent>>) -> Resul
     }
 }
 
-/// The task's title: the one asked for, or the task's first line, cut to [`TITLE_LIMIT`] characters.
 pub(crate) fn title(asked: Option<&str>, task: &str) -> String {
     let line = asked.map(str::trim).filter(|title| !title.is_empty());
     let line = line.or_else(|| task.lines().map(str::trim).find(|line| !line.is_empty())).unwrap_or("Delegated task");
@@ -437,7 +387,6 @@ pub(crate) fn title(asked: Option<&str>, task: &str) -> String {
     }
 }
 
-/// A runtime mode as the tools name it.
 pub(crate) fn mode_name(mode: RuntimeMode) -> &'static str {
     match mode {
         RuntimeMode::ApprovalRequired => "approval-required",
@@ -447,7 +396,6 @@ pub(crate) fn mode_name(mode: RuntimeMode) -> &'static str {
     }
 }
 
-/// A task's status as the tools name it.
 pub(crate) fn status_name(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Completed => "completed",
@@ -457,7 +405,6 @@ pub(crate) fn status_name(status: TaskStatus) -> &'static str {
     }
 }
 
-/// The model `id` of an agent whose listed models are `listed`, named as the list names it, or by its id.
 pub(crate) fn model(listed: Option<Vec<Model>>, id: String) -> Model {
     let found = listed.into_iter().flatten().find(|model| model.id == id);
     found.unwrap_or(Model { name: id.clone(), id, description: String::new() })

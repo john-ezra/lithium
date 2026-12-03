@@ -1,15 +1,6 @@
-//! A thread's checkpoints, as T3 Code makes and restores them: each is a commit of what the thread's folder holds,
-//! kept by a ref of the daemon's own, which no branch, index, or file the user sees ever names.
-//!
-//! - A capture stages the folder in an index of the daemon's own, begun from the user's so that a file Git has seen
-//!   unchanged is not read again, and keeps the stat times Git's check of a file changed within the same second needs.
-//!   It stages every file in the folder Git tracks or does not ignore, and nothing outside the folder, where the
-//!   commit holds what `HEAD` does. Its commit's parent is `HEAD`, and its author the daemon, never the user. It runs
-//!   no hook, signs nothing, and writes its objects to the repository, where they are kept as long as the ref is.
-//! - A restore puts the folder back as a checkpoint holds it: each file Git tracks or does not ignore is as the
-//!   checkpoint has it, one the checkpoint lacks is removed, the index is put back at `HEAD` for the folder, and
-//!   nothing outside the folder, and no file Git ignores as the restore begins, is touched, whatever ignore rules the
-//!   checkpoint brings back. `HEAD` and every branch stay where they are.
+//! Each checkpoint is a commit kept by a ref of the daemon's own, which no branch, index, or file the user sees ever
+//! names. Neither a capture nor a restore touches anything outside the thread's folder, and a restore leaves every file
+//! Git ignores as it begins.
 
 use super::diff::Deadline;
 use super::{Git, PRINTED, Purpose, Ran, STATUS_PRINTED, actions::Scratch};
@@ -20,11 +11,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-/// The longest each `git` of a checkpoint may take, as long as T3 Code gives each of its own.
 const CHECKPOINT_LIMIT: Duration = Duration::from_secs(30);
 
-/// Settings an index of the daemon's own is used with, as T3 Code uses its own: no fsmonitor, and none of what would
-/// tie it to the user's, or hide a file's change from `git add -A`.
+/// Nothing that would tie this index to the user's, or hide a file's change from `git add -A`.
 const INDEX_SETTINGS: [&str; 10] = [
     "-c",
     "sparse.expectFilesOutsideOfPatterns=false",
@@ -38,10 +27,9 @@ const INDEX_SETTINGS: [&str; 10] = [
     "core.safecrlf=false",
 ];
 
-/// Settings that have what a checkpoint writes reach the disk before Git says it is written.
 const DURABLE: [&str; 4] = ["-c", "core.fsync=objects,reference", "-c", "core.fsyncMethod=fsync"];
 
-/// Who a checkpoint's commit says made it: the daemon, so that no commit of the daemon's names the user.
+/// The daemon, so that no commit of the daemon's names the user.
 const IDENTITY: [(&str, &str); 4] = [
     ("GIT_AUTHOR_NAME", "Lithium"),
     ("GIT_AUTHOR_EMAIL", "lithium@localhost"),
@@ -49,13 +37,11 @@ const IDENTITY: [(&str, &str); 4] = [
     ("GIT_COMMITTER_EMAIL", "lithium@localhost"),
 ];
 
-/// How many times a restore cleans the folder, as T3 Code does: a file removed may be what ignored others.
+/// A file removed may be what ignored others.
 const CLEANS: usize = 4;
 
 impl Git {
-    /// Keeps what `folder` holds now as the checkpoint `reference`, in place of any it held, within `within` if it
-    /// is given, each `git` ended after [`CHECKPOINT_LIMIT`] at most. The error says why it was not kept, as of a
-    /// folder in no repository.
+    /// `within` bounds the whole capture; each `git` is also ended after [`CHECKPOINT_LIMIT`].
     pub(crate) async fn capture(&self, folder: &Path, reference: &str, within: Option<Duration>) -> Result<(), String> {
         let deadline = within.map(Deadline::after);
         let at = |deadline: Option<Deadline>| {
@@ -106,12 +92,10 @@ impl Git {
         Ok(())
     }
 
-    /// Whether the checkpoint `reference` is kept in the repository `folder` is in.
     pub(crate) async fn has_checkpoint(&self, folder: &Path, reference: &str) -> bool {
         self.checkpoint_commit(folder, reference).await.is_some()
     }
 
-    /// The commit the checkpoint `reference` is, by its full id, if it is kept.
     async fn checkpoint_commit(&self, folder: &Path, reference: &str) -> Option<String> {
         let at = format!("{reference}^{{commit}}");
         let at = ["rev-parse", "--verify", "--quiet", "--end-of-options", &at];
@@ -120,8 +104,7 @@ impl Git {
         (found.code == Some(0)).then(|| found.value().to_owned())
     }
 
-    /// Puts `folder` back as the checkpoint `reference` holds it, as T3 Code does, which this module says. The error
-    /// says why it could not, when the index is put back at `HEAD` for the folder and the files are as far as Git got.
+    /// On an error, the index is put back at `HEAD` for the folder and the files are as far as Git got.
     pub(crate) async fn restore(&self, folder: &Path, reference: &str) -> Result<(), String> {
         let Some(commit) = self.checkpoint_commit(folder, reference).await else {
             return Err("the checkpoint is no longer in the repository".to_owned());
@@ -140,8 +123,8 @@ impl Git {
             run(vec!["reset", "--quiet", "--", "."]).await?.succeeded("Git cannot put the index back")?;
             Ok::<(), String>(())
         };
-        // A file Git ignores now holds what no checkpoint does, as `.env` may, so neither a copy of it the checkpoint
-        // holds from before it was ignored nor the ignore rules the checkpoint brings back may take that away.
+        // A file Git ignores now may hold what no checkpoint does, as `.env` may, so neither the checkpoint's copy from
+        // before it was ignored nor the ignore rules the checkpoint brings back may take that away.
         let listing = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--full-name", "-z"];
         let purpose = Purpose::Checkpoint(Deadline::after(CHECKPOINT_LIMIT));
         let listed = self.output(folder, purpose, STATUS_PRINTED, listing.into_iter().chain(["--", "."])).await?;
@@ -205,7 +188,6 @@ impl Git {
         put_back_index().await
     }
 
-    /// Takes the checkpoints `references` out of the repository `folder` is in, as far as Git can.
     pub(crate) async fn forget_checkpoints(&self, folder: &Path, references: &[String]) {
         for reference in references {
             let purpose = Purpose::Checkpoint(Deadline::after(CHECKPOINT_LIMIT));
@@ -213,10 +195,6 @@ impl Git {
         }
     }
 
-    /// Deletes every checkpoint under `prefix`, a thread's, as T3 Code does as the thread is deleted: in the repository
-    /// of the first of `places` that Git can list refs in, the refs under `prefix` whose last part names a checkpoint,
-    /// a turn's number or a rewind's, each by its own name, never what it points to. A place that is gone or in no
-    /// repository, and a ref already gone, are passed over.
     pub(crate) async fn forget_all_checkpoints(&self, places: &[&Path], prefix: &str) {
         let purpose = || Purpose::Checkpoint(Deadline::after(CHECKPOINT_LIMIT));
         let named = |name: &str| name == "rewinding" || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()));
@@ -244,8 +222,7 @@ impl Git {
     }
 }
 
-/// The ignore rule that matches `path`, a path from the top of the repository as `git ls-files` prints it, and nothing
-/// else: anchored there, with every character a rule reads as a pattern taken as itself.
+/// `path` is from the repository's top, as `git ls-files --full-name` prints it.
 fn anchored(path: &[u8]) -> OsString {
     let mut rule = vec![b'/'];
     for byte in path {
@@ -257,19 +234,17 @@ fn anchored(path: &[u8]) -> OsString {
     OsString::from_vec(rule)
 }
 
-/// The pathspec that leaves out `path`, a path from the top of the repository as `git ls-files` prints it, with every
-/// character in it taken as itself.
+/// `path` is from the repository's top, as `git ls-files --full-name` prints it.
 fn excluded(path: &[u8]) -> OsString {
     OsString::from_vec([b":(top,literal,exclude)".as_slice(), path].concat())
 }
 
-/// Whether `printed`, what a `git clean` printed, has a line that begins with `mark`.
 fn removed(printed: &str, mark: &str) -> bool {
     printed.lines().any(|line| line.starts_with(mark))
 }
 
-/// Copies the user's index at `index` to `own`, if it has one with a time to keep, and says the time to give the copy:
-/// a whole second before the index's own, so that Git still reads a file changed in the same second as changed.
+/// The copy's time is a whole second before the index's own, so that Git still reads a file changed in the same second
+/// as changed.
 fn reusable(index: &Path, own: &Path) -> Option<SystemTime> {
     let modified = std::fs::metadata(index).and_then(|metadata| metadata.modified()).ok()?;
     let millis = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis().checked_sub(1)?;
@@ -278,7 +253,6 @@ fn reusable(index: &Path, own: &Path) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
-/// Gives the index at `own` the time `stamp`, and says whether it could.
 fn stamped(own: &Path, stamp: SystemTime) -> bool {
     std::fs::File::options().write(true).open(own).and_then(|file| file.set_modified(stamp)).is_ok()
 }
@@ -290,8 +264,6 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use lithium_protocol::{Change, ItemId, Since};
 
-    /// A repository in `directory` whose thread works in its folder `work`, with a file there and one outside it
-    /// committed, and Git ignoring `*.log`; and the thread's folder.
     fn repository(directory: &TestDirectory) -> (PathBuf, PathBuf) {
         std::fs::create_dir_all(directory.0.join("work")).unwrap();
         let top = std::fs::canonicalize(&directory.0).unwrap();
@@ -308,10 +280,6 @@ mod tests {
         std::fs::read_to_string(path).ok()
     }
 
-    /// Putting a folder back as a checkpoint held it changes only what the checkpoint held, as T3 Code's restore
-    /// does: the folder's files Git tracks or does not ignore are as they were, a file made since is gone, and what
-    /// is outside the folder, what Git ignores, the commit, and the user's staging outside the folder stay as they
-    /// are; and making the checkpoint changed nothing the user sees.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_restore_puts_back_only_the_folders_files_the_checkpoint_held() {
         let directory = TestDirectory::new();
@@ -345,9 +313,6 @@ mod tests {
         assert_eq!(status, "MM outside.txt\n M work/kept.txt\n?? work/new.txt", "the index is not as it should be");
     }
 
-    /// A file Git ignores as a restore begins is left, though the checkpoint holds a copy of it from before it was
-    /// ignored and the ignore rules the checkpoint brings back do not ignore it: a `.env` kept out of Git since holds
-    /// values no checkpoint does, so nothing could bring them back.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_restore_leaves_what_git_ignored_as_it_began_whatever_rules_it_brings_back() {
         let directory = TestDirectory::new();
@@ -366,8 +331,6 @@ mod tests {
         assert_eq!(read(&work.join(".env")).as_deref(), Some("KEY=kept\n"), "a file Git ignored was changed");
     }
 
-    /// A turn's changes are what its own checkpoint holds that the one before it does not, never what an earlier
-    /// turn changed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turns_changes_are_only_its_own() {
         let directory = TestDirectory::new();

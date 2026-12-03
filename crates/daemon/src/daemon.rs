@@ -33,43 +33,35 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use tokio::sync::{broadcast, watch};
 
-/// The most changes to the list a client may fall behind by before it is sent the whole list again instead.
 const LIST_BACKLOG: usize = 1024;
 
-/// The agents a daemon can start threads on, each under the name a client asks for it by, the providers whose
-/// accounts are among them, and the tools the daemon serves their programs.
 #[derive(Default)]
 pub struct Agents {
     registry: RwLock<Registry>,
-    /// Each provider, by the name of its first account, with how that account's program is started, in the order
-    /// provided.
+    /// Each by the name of its first account, in the order provided.
     providers: Vec<(String, Provider, Launching)>,
     tools: Tools,
-    /// Where Linear's API is, if not at [`linear::ENDPOINT`].
+    /// None means [`linear::ENDPOINT`].
     linear: Option<String>,
 }
 
-/// The agents, by name.
 #[derive(Default)]
 struct Registry {
     constructors: BTreeMap<String, Constructor>,
-    /// How each agent that takes the user's choice of what it runs on lists the models it offers.
+    /// Only the agents that take the user's choice of what they run on.
     listers: BTreeMap<String, Lister>,
-    /// How each agent whose provider lists commands and skills for a message lists them.
     commanders: BTreeMap<String, Commander>,
-    /// How each agent that is one of the user's accounts is asked for its usage limits outside any turn, where its
-    /// provider can be.
+    /// Only the accounts whose provider can be asked outside any turn.
     askers: BTreeMap<String, Asker>,
-    /// The folders in which each agent whose provider says when its commands change has had them change.
+    /// For each agent whose provider says when its commands change, the folders they changed in.
     changing: BTreeMap<String, broadcast::Receiver<PathBuf>>,
-    /// The agents whose providers learn the models they offer as they go, whose lists are not held.
+    /// Their providers learn the models they offer as they go, so their lists are not held.
     live: BTreeSet<String>,
-    /// How the program of each agent that is one of the user's accounts is started.
+    /// Only the agents that are the user's accounts.
     launchings: BTreeMap<String, Launching>,
-    /// How each agent whose provider writes the text Lithium has written for the user writes it, with the
-    /// provider's name.
+    /// Each with its provider's name.
     writers: BTreeMap<String, (String, Write)>,
-    /// The first registered, which starts a thread whose start names no agent.
+    /// Starts a thread whose start names no agent.
     first: Option<String>,
 }
 
@@ -78,14 +70,10 @@ impl Agents {
         Self::default()
     }
 
-    /// The tools the daemon serving these agents serves, for an agent to issue its programs tokens for, through a
-    /// [`Bridge`](crate::Bridge) to them.
     pub fn tools(&self) -> Tools {
         self.tools.clone()
     }
 
-    /// Makes `name` start threads on the agent `constructor` makes for each thread's folder and what the thread's
-    /// agent last kept. The first agent registered also starts the threads whose start names none.
     pub fn register(
         mut self,
         name: impl Into<String>,
@@ -98,8 +86,6 @@ impl Agents {
         self
     }
 
-    /// Registers `name` as [`Self::register`] does, as an agent that takes the user's choice of what it runs on,
-    /// which each turn reads from [`Turn::selection`](crate::Turn::selection), offering the models `lister` lists.
     pub fn register_choosing(
         mut self,
         name: impl Into<String>,
@@ -111,15 +97,12 @@ impl Agents {
         self.register(name, constructor)
     }
 
-    /// Has the agent registered as `name` offer the commands and skills `commander` lists in a thread's folder.
     pub fn listing_commands(mut self, name: impl Into<String>, commander: Commander) -> Self {
         self.registry.get_mut().expect("the agents are consistent").commanders.insert(name.into(), commander);
         self
     }
 
-    /// Has threads run on the user's accounts with `provider`, each an agent of its own that takes the user's choice
-    /// of what it runs on: its first account, registered now under the name `kind`, and every other the daemon's
-    /// file of accounts holds.
+    /// The first account is registered now as `kind`; every other comes from the daemon's file of accounts.
     pub fn provide(mut self, kind: impl Into<String>, provider: Provider) -> Self {
         let (kind, launching) = (kind.into(), Launching::default());
         self.providers.push((kind.clone(), provider, launching.clone()));
@@ -127,12 +110,10 @@ impl Agents {
         self
     }
 
-    /// Each provider, by the name of its first account, with how that account's program is started.
     pub(crate) fn providers(&self) -> impl Iterator<Item = (&str, &Provider, &Launching)> {
         self.providers.iter().map(|(kind, provider, launching)| (kind.as_str(), provider, launching))
     }
 
-    /// Registers the account `id` of the provider named `kind`, whose program is started as `launching` says.
     pub(crate) fn add(&self, id: &str, kind: &str, launching: Launching) {
         let Some((_, provider, _)) = self.providers.iter().find(|(named, ..)| named == kind) else { return };
         let Provided { constructor, lister, commander, asker, changed, live, writer } =
@@ -157,7 +138,6 @@ impl Agents {
         }
     }
 
-    /// Starts no more threads on the agent named `id`.
     pub(crate) fn remove(&self, id: &str) {
         let mut registry = self.registry.write().expect("the agents are consistent");
         registry.constructors.remove(id);
@@ -170,8 +150,7 @@ impl Agents {
         registry.writers.remove(id);
     }
 
-    /// The agents whose provider says when their commands change, each with how they are listed and where it says
-    /// so, that the daemon has yet to follow, which it follows from then on.
+    /// Each is returned once, and the daemon follows it from then on.
     pub(crate) fn take_changing(&self) -> Vec<(String, Commander, broadcast::Receiver<PathBuf>)> {
         let mut registry = self.registry.write().expect("the agents are consistent");
         let changing = std::mem::take(&mut registry.changing);
@@ -179,18 +158,14 @@ impl Agents {
         changing.into_iter().filter_map(|(agent, changed)| Some((agent.clone(), commander(&agent)?, changed))).collect()
     }
 
-    /// Whether the agent named `name` lists its models anew each time they are asked for.
     fn live(&self, name: &str) -> bool {
         self.read().live.contains(name)
     }
 
-    /// How the agent named `name` is made for a thread, if there is one.
     fn constructor(&self, name: &str) -> Option<Constructor> {
         self.read().constructors.get(name).cloned()
     }
 
-    /// How the program of the agent named `name` is started, as one of the user's accounts says, or as an agent that
-    /// is none is.
     fn launching(&self, name: &str) -> Launching {
         self.read().launchings.get(name).cloned().unwrap_or_default()
     }
@@ -199,7 +174,6 @@ impl Agents {
         self.read().listers.get(name).cloned()
     }
 
-    /// How each agent that is one of the user's accounts is asked for its usage limits, by its name, where it can be.
     pub(crate) fn askers(&self) -> Vec<(String, Asker)> {
         self.read().askers.iter().map(|(name, asker)| (name.clone(), asker.clone())).collect()
     }
@@ -216,45 +190,36 @@ impl Agents {
         self.read().first.clone()
     }
 
-    /// How the agent named `name` writes, if its provider writes, with the provider's name.
     fn write(&self, name: &str) -> Option<(String, Write)> {
         self.read().writers.get(name).cloned()
     }
 
-    /// The names of the agents whose providers write.
     fn writers(&self) -> Vec<String> {
         self.read().writers.keys().cloned().collect()
     }
 
-    /// Has the daemon list again the commands of the agent registered as `name` in each folder `changed` names, and
-    /// tell every client that follows the list, as T3 Code tells its clients each time a provider's commands change.
     pub fn telling_commands(mut self, name: impl Into<String>, changed: broadcast::Receiver<PathBuf>) -> Self {
         self.registry.get_mut().expect("the agents are consistent").changing.insert(name.into(), changed);
         self
     }
 
-    /// Has the daemon reach Linear's API at `endpoint` in place of Linear's own, as a test's stand-in for it is.
     pub fn reaching_linear_at(mut self, endpoint: impl Into<String>) -> Self {
         self.linear = Some(endpoint.into());
         self
     }
 
-    /// Has the agent registered as `name` list its models anew each time they are asked for, as one whose provider
-    /// learns them as it goes.
     pub fn listing_live(mut self, name: impl Into<String>) -> Self {
         self.registry.get_mut().expect("the agents are consistent").live.insert(name.into());
         self
     }
 
-    /// Has the agent registered as `name` write, where the user chooses its provider to, the text Lithium has
-    /// written for the user, as `write` writes it.
     pub fn writing(mut self, name: impl Into<String>, write: Write) -> Self {
         let name = name.into();
         self.registry.get_mut().expect("the agents are consistent").writers.insert(name.clone(), (name, write));
         self
     }
 
-    /// The agents' names: the first registered, then the others by name.
+    /// The first registered, then the others by name.
     fn names(&self) -> Vec<String> {
         let registry = self.read();
         let others = registry.constructors.keys().filter(|name| registry.first.as_ref() != Some(*name));
@@ -267,33 +232,24 @@ impl Agents {
     }
 }
 
-/// The threads a daemon serves, kept in its store, the agents it can start them on, the `git` it learns of their
-/// folders by and makes their worktrees with, and the terminals it opens in their folders.
 pub(crate) struct Daemon {
     agents: Agents,
     store: Store,
     git: Git,
     terminals: Terminals,
     pub(crate) machines: Arc<Machines>,
-    /// Held while a thread joins it and while the list is taken, so that a client that asks for the list is told
-    /// of every thread, as it stands or as it joins.
+    /// Held while a thread joins it and while the list is taken, so that a client taking the list is told of every
+    /// thread, as it stands or as it joins.
     threads: Mutex<HashMap<ThreadId, Served>>,
-    /// The starts under way, by what their clients named them, each the one place its outcome comes to, so that a
-    /// start sent again while it is under way is answered with that outcome. Taken before `threads`, never after.
+    /// Each start's one place its outcome comes to, so that a start sent again while under way is answered with that
+    /// outcome. Taken before `threads`, never after.
     starting: Mutex<HashMap<SendId, Arc<Starting>>>,
     list: Listing,
-    /// The folders the user added, under which the threads are kept. Never taken while `threads` is held, but by
-    /// [`Self::list`].
+    /// Never taken while `threads` is held, but by [`Self::list`].
     projects: Arc<Projects>,
-    /// The account each agent's threads run under, by the agent's name, once a thread of it has started or it has been
-    /// asked for its limits.
     limits: AccountLimits,
-    /// When each account was last asked for its limits outside any turn.
     asking: Asking,
-    /// The user's accounts with the providers, each an agent among `agents`.
     accounts: Accounts,
-    /// The models each agent offers, by the agent's name, once its provider has listed them, with the options offered
-    /// beside each: one list for the agent, held while the daemon runs.
     models: Arc<Mutex<HashMap<String, ModelList>>>,
     remembering: Remembering,
     writing: Writing,
@@ -302,44 +258,31 @@ pub(crate) struct Daemon {
     schedules: Schedules,
     /// Where the threads without a project are kept, and whether this daemon offers them.
     scratch: Scratch,
-    /// What asks for linked pull requests to be read at once, which each thread's moments tell.
     syncing: Arc<Syncing>,
-    /// Where each thread's agent says what its provider's subagents do, and where that is heard, until it is taken to
-    /// be done, as [`crate::subagents::run`] does it.
     natives: Natives,
     heard: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Said>>>,
 }
 
-/// A thread to start, as an agent's launch and a scheduled task's run start one: on `agent`, in `folder` or with
-/// `worktree` in a new worktree of it, as the start `start`, with `message`, sent by the name given, as its first.
 pub(crate) struct Launch<'a> {
     pub start: SendId,
     pub agent: &'a str,
     pub folder: &'a str,
     pub worktree: Option<&'a NewWorktree>,
     pub message: Option<(String, SendId)>,
-    /// What the thread runs on, if its agent takes such a choice.
+    /// None where the agent takes no such choice.
     pub selection: Option<Selection>,
 }
 
-/// Why a launch left no thread holding its message, in words for the user.
 pub(crate) enum Unlaunched {
-    /// No thread was started.
     Unstarted(String),
-    /// The thread was started, but its message was not kept.
     Unkept(Arc<Thread>, String),
 }
 
-/// Why no models are listed for an agent that takes no choice of what it runs on.
 const NOT_CHOSEN: &str = "Lithium cannot change the model or the permission mode of this agent yet.";
 
-/// The limits of the account each agent's threads run under, by the agent's name, and where each change to them is
-/// told.
 struct AccountLimits(Mutex<HashMap<String, Account>>, Listing);
 
 impl AccountLimits {
-    /// The account of the agent registered as `name`, of which `agent` is one, whose program is started as
-    /// `launching` says, made as `agent` says its provider tells of limits if no thread of it has started before.
     fn of(&self, name: &str, agent: &dyn Agent, launching: Launching) -> Account {
         let mut accounts = self.0.lock().expect("the accounts are consistent");
         let made = || Account::telling(agent.hears_limits(), self.1.clone());
@@ -348,50 +291,36 @@ impl AccountLimits {
         account
     }
 
-    /// The account of the agent registered as `name`, whose provider is asked for its limits, as [`limits`] says.
-    ///
-    /// [`limits`]: crate::limits
     fn asked(&self, name: &str) -> Account {
         let mut accounts = self.0.lock().expect("the accounts are consistent");
         accounts.entry(name.to_owned()).or_insert_with(|| Account::telling(true, self.1.clone())).clone()
     }
 
-    /// Forgets what was heard of the limits of the account of the agent named `name`, if there is one, as
-    /// [`Account::forget`] says.
     fn forget(&self, name: &str) {
         if let Some(account) = self.0.lock().expect("the accounts are consistent").get(name) {
             account.forget();
         }
     }
 
-    /// The limits of the account of the agent named `name`, once a thread of it has started or it has been asked.
     fn limits(&self, name: &str) -> Option<lithium_protocol::Limits> {
         self.0.lock().expect("the accounts are consistent").get(name).map(Account::limits)
     }
 }
 
-/// Why the daemon cannot do what a client asked of the thread `id`, which it does not have, in words for the user.
 pub(crate) fn no_such_thread(id: ThreadId) -> String {
     format!("this daemon has no thread {}", id.0)
 }
 
-/// A thread's terminal, as a client that asked for it is given it.
 pub(crate) enum Opened {
-    /// The terminal that runs, or was started, to follow.
     Terminal(Following, Feed),
-    /// The terminal asked for no longer runs.
     Ended,
-    /// None could be started, for this reason, in words for the user.
     Failed(String),
 }
 
-/// A start under way, where its outcome comes once it has one. One whose making ends without one, as a making that
-/// panics does, closes, once it is no longer under way.
+/// Closes without an outcome when its making ends without one, as on a panic.
 struct Starting(watch::Receiver<Option<Result<Arc<Thread>, String>>>);
 
-/// A start's making, which tells the start's outcome to those that wait on it, and has the start no longer under way
-/// however the making ends, a panic included, if the thread it made has not already, as it joined the table, before
-/// they hear of it.
+/// Dropped however the making ends, a panic included, so that the start is never left under way.
 struct Ending<'a> {
     daemon: &'a Daemon,
     send_id: SendId,
@@ -411,22 +340,17 @@ impl Drop for Ending<'_> {
     }
 }
 
-/// Has the start named `send_id`, whose outcome `under_way` holds, no longer under way among `starting`, unless another
-/// of that name has taken its place there.
+/// Unless another start of that name has taken its place.
 fn forget(starting: &mut HashMap<SendId, Arc<Starting>>, send_id: SendId, under_way: &Arc<Starting>) {
     if starting.get(&send_id).is_some_and(|other| Arc::ptr_eq(other, under_way)) {
         starting.remove(&send_id);
     }
 }
 
-/// Why a thread's folder is not put back as it rewinds, where it is not in a worktree of its own, as T3 Code says it.
 const SHARED_WORKSPACE: &str = "File restore requires an isolated worktree. This workspace may contain changes from \
      another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you \
      no longer need.";
 
-/// Whether the thread `id` among `threads` works in a worktree the daemon made for it, that no other thread works in,
-/// inside, or around, but its own descendants, its children and theirs, that have ended and have nothing to answer,
-/// as T3 Code walks a thread's ancestry to find them.
 fn restorable(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> bool {
     let Some(served) = threads.get(&id).filter(|served| served.origin.worktree.is_some()) else { return false };
     let folder = PathBuf::from(served.thread.folder());
@@ -448,9 +372,7 @@ fn restorable(threads: &HashMap<ThreadId, Served>, id: ThreadId) -> bool {
     })
 }
 
-/// A thread the daemon serves, what reads where its folder stands in Git, how it began, as its file records it: the
-/// worktree the daemon made for it, if it made one, and the commit the folder was at, if Git could say, which what has
-/// changed in it is told from; and its terminal, if it has had one, which ends as it is dropped.
+/// Its terminal, if any, ends as it is dropped.
 struct Served {
     thread: Arc<Thread>,
     head: Heads,
@@ -459,9 +381,6 @@ struct Served {
     checkpoints: Checkpoints,
 }
 
-/// What is the daemon's own of all that a thread is served with: where its threads are kept, what is told of their
-/// changes, the `git` it runs for their folders, what is asked to read their pull requests, and where their agents'
-/// subagents are told of.
 struct Serving<'a> {
     store: &'a Store,
     list: &'a Listing,
@@ -471,8 +390,6 @@ struct Serving<'a> {
 }
 
 impl Served {
-    /// The thread `stored`, answered by `agent`, as the daemon serves it with `serving`, whether it has just made it
-    /// or found it on starting, run under `account`, its agent's.
     fn taken_up(
         mut stored: StoredThread,
         agent: Box<dyn Agent>,
@@ -481,7 +398,6 @@ impl Served {
         serving: Serving<'_>,
     ) -> Self {
         let Serving { store, list, git, syncing, natives } = serving;
-        // A thread whose file holds no choice runs on the defaults, if its agent takes one.
         let held = stored.thread.selection.take();
         stored.thread.selection = chooses.then(|| held.unwrap_or_default());
         let origin = std::mem::take(&mut stored.origin);
@@ -501,10 +417,8 @@ impl Served {
 }
 
 impl Daemon {
-    /// A daemon serving every thread in `store` whose agent is one of `agents`, running `git` for their folders, read
-    /// as [`Store::load_threads`] says, and opening `terminals` in them. A thread file that cannot be read, or whose
-    /// agent is not among them, is reported on stderr and left as it is. Must be called inside a Tokio runtime; the
-    /// error is the failure to list the store's threads.
+    /// Must be called inside a Tokio runtime. A thread file that cannot be read, or whose agent is not among `agents`,
+    /// is reported on stderr and left as it is.
     pub(crate) fn open(store: Store, agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
         let mut threads = HashMap::new();
         let (list, _) = broadcast::channel(LIST_BACKLOG);
@@ -584,27 +498,18 @@ impl Daemon {
         })
     }
 
-    /// Where each thread's agent says what its provider's subagents do.
     pub(crate) fn natives(&self) -> &Natives {
         &self.natives
     }
 
-    /// Where each thread's agent says what its provider's subagents do, the first time it is asked, for that to be
-    /// done.
     pub(crate) fn take_subagents(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Said>> {
         self.heard.lock().expect("the subagents' feed is taken once").take()
     }
 
-    /// Starts a thread on the agent registered as `agent`, or on the first registered if `agent` is `None`, working
-    /// in `folder`, or with `worktree` in a new worktree of the repository `folder` is in, and keeps the commit the
-    /// folder is at as it starts, if Git can say, unless the start its client named `send_id` started one the daemon
-    /// still has, the one of lowest id should several carry its name, or is under way, when it is a start sent again,
-    /// answered as the first is. The error says, for the user, why there is none, and then there is no new worktree or
-    /// branch either, and the start, sent again, is carried out afresh. Must be called inside a Tokio runtime.
-    ///
-    /// A start in the scratch folder is a thread without a project: it works in a folder of its own, made there and
-    /// named by `first`, the text of the message it is to be sent first, as [`scratch::claim`] names it, with no
-    /// worktree whatever `worktree` asks, as T3 Code turns such a request into a start in the thread's own folder.
+    /// A start whose `send_id` started a thread the daemon still has, or is under way, is a start sent again, answered
+    /// as the first was. On an error nothing is made, no worktree nor branch, and the same start sent again is carried
+    /// out afresh. A start in the scratch folder works in a new folder of its own there, named from `first`, with no
+    /// worktree whatever `worktree` asks. Must be called inside a Tokio runtime.
     pub(crate) async fn start(
         &self,
         send_id: SendId,
@@ -617,10 +522,9 @@ impl Daemon {
             let (under_way, making) = {
                 let mut starting = self.starting();
                 let threads = self.lock();
-                // A thread deleted stays in the table a moment after the list is told it left, and is passed over, as
-                // a start of it sent after that moment finds none.
-                // More than one carries it only where a power cut brought back a thread whose deletion the disk had
-                // yet to keep, or a file was copied by hand; the first is the start's.
+                // A thread being deleted stays in the table a moment after the list is told it left, and is passed
+                // over. Several threads carry one `send_id` only after a power cut or a file copied by hand; the lowest
+                // id is the start's.
                 let started = threads.iter().filter(|(_, served)| {
                     served.thread.started_by() == Some(send_id) && served.thread.hold_summary().is_some()
                 });
@@ -653,8 +557,7 @@ impl Daemon {
         }
     }
 
-    /// Makes the thread a start named `send_id`, which `under_way` holds the outcome of, asks for, as
-    /// [`Self::start`] says, and has the start no longer under way in the moment the thread joins the table.
+    /// The start stops being under way in the moment the thread joins the table.
     async fn make(
         &self,
         send_id: SendId,
@@ -674,8 +577,7 @@ impl Daemon {
             return Err(format!("this daemon has no agent named \"{agent}\"; it has {known}"));
         };
         let (chooses, launching) = (self.agents.chooses(agent), self.agents.launching(agent));
-        // Known by its folder, as T3 Code knows its own, where this daemon offers such threads. The scratch folder
-        // may be gone, as after the user cleared it, and is made again with the thread's own, as T3 Code makes it.
+        // The scratch folder may be gone, as after the user cleared it, and is made again.
         let scratch = self.scratch.folder(&self.git).await.ok();
         let folder = match scratch.as_deref() == Some(folder) {
             true => folder.to_owned(),
@@ -702,7 +604,6 @@ impl Daemon {
             }
         };
         let id = stored.thread.id;
-        // A branch the daemon named for itself is named again from the thread's first message, as T3 Code names it.
         let (writer, home) = (self.writer(), self.projects.get(project).map(|project| project.folder));
         let renaming = match (&made, worktree, home) {
             (Some(made), Some(NewWorktree { branch: None, .. }), Some(home)) if writer.can_write() => {
@@ -727,8 +628,7 @@ impl Daemon {
         Ok(thread)
     }
 
-    /// Starts the thread `launch` describes, as [`Self::start`] does, and sends it the launch's message, to run on the
-    /// launch's selection, or else, with no message, has it hold that selection until one comes.
+    /// With no message, the thread holds the launch's selection until one comes.
     pub(crate) async fn launch(&self, launch: Launch<'_>) -> Result<Arc<Thread>, Unlaunched> {
         let Launch { start, agent, folder, worktree, message, selection } = launch;
         let first = message.as_ref().map(|(text, _)| text.as_str());
@@ -746,11 +646,8 @@ impl Daemon {
         Ok(thread)
     }
 
-    /// Starts the child thread of `task`, which `parent` delegated, on the task's agent, in the parent's folder, or
-    /// with `worktree` in a new worktree of the repository it is in, waiting on `prompt`, its first message, as the
-    /// task's selection says; or none, once the place made for it is taken away, if the task was stopped as it was
-    /// made, as [`Thread::disposed`] says. The error says, for the agent, why there is none, in Git's words where Git
-    /// refused.
+    /// None when the task was stopped as the child was made, once its place is taken away. The error is for the agent,
+    /// in Git's words where Git refused.
     pub(crate) async fn start_child(
         &self,
         parent: &Thread,
@@ -764,8 +661,6 @@ impl Daemon {
         self.make_child(parent, task, worktree, prompt, |folder| constructor(Path::new(folder), None)).await
     }
 
-    /// Starts the child thread of `task`, a subagent `parent`'s provider runs, in the parent's folder, waiting on
-    /// `prompt`, its first message, and shown by `relay`. The error says why there is none.
     pub(crate) async fn start_subagent(
         &self,
         parent: &Thread,
@@ -777,7 +672,6 @@ impl Daemon {
         made.ok_or_else(|| "the task was stopped before its child thread started".to_owned())
     }
 
-    /// Makes the child thread of `task`, as [`Self::start_child`] says, its agent made by `agent` of its folder.
     async fn make_child(
         &self,
         parent: &Thread,
@@ -826,10 +720,8 @@ impl Daemon {
         Ok(Some(thread))
     }
 
-    /// Where a thread starting in `folder` works, or with `worktree`, in a new worktree of the repository `folder` is
-    /// in, and how it began, as its file is to record it, with the worktree made for it, held until the thread is
-    /// served or [`Self::unplaced`]. The error says, for the user, why there is no such place, in Git's words where
-    /// Git refused, and then nothing is made.
+    /// The worktree made is held until the thread is served or [`Self::unplaced`] takes it away. On an error nothing is
+    /// made.
     async fn place(
         &self,
         folder: String,
@@ -846,7 +738,6 @@ impl Daemon {
         Ok((made.folder.clone(), origin, Some(made)))
     }
 
-    /// `why` a start failed, once the worktree [`Self::place`] `made` for it, if any, is taken away.
     async fn unplaced(&self, made: Option<Made>, why: String) -> String {
         match made {
             Some(made) => self.git.undone(&made, why).await,
@@ -854,8 +745,7 @@ impl Daemon {
         }
     }
 
-    /// The project of `folder`, absolute and with its links resolved, which is made if no project has it, as `t3
-    /// <path>` makes one. The error says, for the user, why there is none.
+    /// Made if no project has the folder.
     async fn project_of(&self, folder: String) -> Result<ProjectId, String> {
         let projects = self.projects.clone();
         let found = tokio::task::spawn_blocking(move || projects.of_folders([folder.as_str()])).await;
@@ -865,16 +755,11 @@ impl Daemon {
         }
     }
 
-    /// Takes it that the project `id` is at work now, as T3 Code counts a project's activity, which its record then
-    /// keeps. Written in place, as what is remembered is, so that nothing writes the state after its caller is done.
+    /// Written in place, as what is remembered is, so that nothing writes the state after its caller is done.
     pub(crate) fn touch(&self, id: ProjectId) {
         self.projects.touch(id);
     }
 
-    /// Adds the folder at `folder`, as the user typed it, as a project, as [`ClientMessage::AddProject`] says, or
-    /// finds the project that has it. The error says, for the user, why there is neither.
-    ///
-    /// [`ClientMessage::AddProject`]: lithium_protocol::ClientMessage::AddProject
     pub(crate) async fn add_project(&self, folder: String) -> Result<Project, String> {
         let projects = self.projects.clone();
         let added = tokio::task::spawn_blocking(move || {
@@ -887,11 +772,6 @@ impl Daemon {
         added.await.unwrap_or_else(|_| Err("the daemon failed in adding the project".to_owned()))
     }
 
-    /// The project that holds the threads without a project, as [`ClientMessage::NoProject`] says: the one whose
-    /// folder is the scratch folder, which is made, with that folder, if there is none. The error says, for the user,
-    /// why there is none.
-    ///
-    /// [`ClientMessage::NoProject`]: lithium_protocol::ClientMessage::NoProject
     pub(crate) async fn no_project(&self) -> Result<Project, String> {
         let folder = self.scratch.folder(&self.git).await?;
         let projects = self.projects.clone();
@@ -904,20 +784,12 @@ impl Daemon {
         found.await.unwrap_or_else(|_| Err("the daemon failed in making the project".to_owned()))
     }
 
-    /// The scratch folder, a start in which is a thread without a project, if this daemon offers such threads.
     pub(crate) async fn scratch_folder(&self) -> Option<String> {
         self.scratch.folder(&self.git).await.ok()
     }
 
-    /// Turns the thread `id`, one without a project, into a project where it stands, as
-    /// [`ClientMessage::ProjectFromThread`] says and T3 Code's Turn into project does, refusing what it refuses, in
-    /// its words: the project is titled with the thread's title, or by its folder's name where it has none yet, and
-    /// has the thread's own folder, and the thread moves to it with every other thread without a project that works
-    /// in that folder, and the scheduled tasks bound to them. A thread whose project has that folder already is one
-    /// an earlier turning left partly moved, which this ends. The error says, for the user, why it was not done, and
-    /// the threads moved until then stay moved.
-    ///
-    /// [`ClientMessage::ProjectFromThread`]: lithium_protocol::ClientMessage::ProjectFromThread
+    /// A thread whose project already has that folder was left partly moved by an earlier turning, which this ends.
+    /// Threads moved before an error stay moved.
     pub(crate) async fn project_from_thread(&self, id: ThreadId) -> Result<Project, String> {
         let stands = |thread: &Thread| {
             let held = thread.hold_summary()?;
@@ -943,7 +815,6 @@ impl Daemon {
             (theirs == folder && alone(project)).then_some((other, thread, title))
         };
         let mut moving: Vec<(ThreadId, Arc<Thread>, String)> = served.into_iter().filter_map(works_there).collect();
-        // The thread asked of first, as T3 Code names the first that works.
         moving.sort_unstable_by_key(|(other, ..)| (*other != id, other.0));
         if let Some((_, _, title)) = moving.iter().find(|(_, other, _)| other.working()) {
             return Err(format!("\"{title}\" is still working. Finish or stop it first."));
@@ -966,22 +837,18 @@ impl Daemon {
         Ok(project)
     }
 
-    /// Renames the project `id` to `title`. The error says, for the user, why not.
     pub(crate) async fn rename_project(&self, id: ProjectId, title: String) -> Result<Project, String> {
         let projects = self.projects.clone();
         let renamed = tokio::task::spawn_blocking(move || projects.rename(id, &title)).await;
         renamed.unwrap_or_else(|_| Err("the daemon failed in renaming the project".to_owned()))
     }
 
-    /// Sets what the new threads of the project `id` start on to `defaults`. The error says, for the user, why not.
     pub(crate) async fn set_project_defaults(&self, id: ProjectId, defaults: Defaults) -> Result<Project, String> {
         let projects = self.projects.clone();
         let set = tokio::task::spawn_blocking(move || projects.set_defaults(id, defaults)).await;
         set.unwrap_or_else(|_| Err("the daemon failed in setting the project's defaults".to_owned()))
     }
 
-    /// Sets the permission mode new threads start in where their project names none, and tells the list if that
-    /// changes it.
     pub(crate) fn set_default_mode(&self, mode: RuntimeMode) {
         if self.default_mode.set(mode) {
             // Fails only where no one follows the list.
@@ -989,14 +856,11 @@ impl Daemon {
         }
     }
 
-    /// What new threads start on where their project says nothing, as a connection that follows the list is told.
     pub(crate) fn new_threads(&self) -> DaemonMessage {
         DaemonMessage::NewThreads { mode: self.default_mode.get(), agent: self.remembering.last() }
     }
 
-    /// Removes the project `id`: deletes each of its threads, the newest first, as [`Self::delete`] does, leaving its
-    /// worktree, and then the project, as T3 Code removes one. The error says, for the user, why it was not removed,
-    /// which leaves the threads deleted until then deleted.
+    /// Threads deleted before an error stay deleted.
     pub(crate) async fn remove_project(&self, id: ProjectId) -> Result<(), String> {
         if self.projects.get(id).is_none() {
             return Err(no_such_project(id));
@@ -1007,7 +871,7 @@ impl Daemon {
             .filter(|(_, served)| served.thread.hold_summary().is_some() && served.thread.project() == id)
             .map(|(thread, _)| *thread)
             .collect();
-        // A child before the thread it was delegated from, as T3 Code deletes them.
+        // Newest first, so that a child goes before the thread it was delegated from.
         threads.sort_unstable_by_key(|thread| std::cmp::Reverse(thread.0));
         for thread in threads {
             match self.delete(thread, false).await {
@@ -1022,17 +886,15 @@ impl Daemon {
         removed.unwrap_or_else(|_| Err("the daemon failed in removing the project".to_owned()))
     }
 
-    /// The daemon's scheduled tasks.
     pub(crate) fn schedules(&self) -> &Schedules {
         &self.schedules
     }
 
-    /// Whether `folder` is in a Git repository the daemon could make a worktree of, one with a commit.
+    /// One with a commit, which a worktree needs.
     pub(crate) async fn in_repository(&self, folder: &str) -> bool {
         self.git.commit(Path::new(folder)).await.is_some()
     }
 
-    /// The daemon's connection to Linear.
     pub(crate) fn linear(&self) -> &Arc<Linear> {
         &self.linear
     }
@@ -1041,7 +903,6 @@ impl Daemon {
         self.lock().get(&id).map(|served| served.thread.clone())
     }
 
-    /// The thread `id`, for a client to follow, after asking where its folder stands now.
     pub(crate) fn open_thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
         let threads = self.lock();
         let served = threads.get(&id)?;
@@ -1049,9 +910,8 @@ impl Daemon {
         Some(served.thread.clone())
     }
 
-    /// What reads what has changed in the folder of the thread `id`, if there is one, since the commit the folder was
-    /// at when the thread started, or else since the commit it is at now; or, given `turn`, what the turn that item
-    /// opened changed, once it has ended. The error says, for the user, why that cannot be told.
+    /// Since the commit the folder was at when the thread started, or else the one it is at now; given `turn`, what
+    /// that turn changed, once it has ended.
     pub(crate) fn diff(
         &self,
         id: ThreadId,
@@ -1071,10 +931,6 @@ impl Daemon {
         })
     }
 
-    /// What rewinds the conversation of the thread `id` to before the user's message `message`, and with `files` puts
-    /// its folder back as it was then, as [`Thread::rewind`] says; which, as in T3 Code, puts back only the folder of
-    /// a thread in a worktree the daemon made for it that no other thread works in, inside, or around, but a
-    /// descendant of its own that has ended and has nothing to answer. The error says, for the user, why it was not done.
     pub(crate) fn rewind(
         &self,
         id: ThreadId,
@@ -1092,8 +948,6 @@ impl Daemon {
         async move { thread?.rewind(message, files).await }
     }
 
-    /// What stops the subagent that runs as the task `task` of the thread `thread`, as [`Natives::stop`] says. The
-    /// error says, for the user, why it was not stopped.
     pub(crate) fn stop_subagent(
         &self,
         thread: ThreadId,
@@ -1103,9 +957,6 @@ impl Daemon {
         async move { natives.stop(thread, task).await }
     }
 
-    /// What tells `tell` where the folder of the thread `id` stands for its Git actions, as
-    /// [`crate::git_actions::tell_status`] tells it, if there is such a thread. Each error told says, for the user,
-    /// why Git cannot say.
     pub(crate) fn git_status<F: Future<Output = ()> + Send + 'static>(
         &self,
         id: ThreadId,
@@ -1116,12 +967,11 @@ impl Daemon {
         Some(async move { crate::git_actions::tell_status(&git, Path::new(&folder), &syncing, tell).await })
     }
 
-    /// The `git` the daemon runs, which runs the user's own programs for a thread too, as `gh`.
+    /// Also runs the user's own programs for a thread, such as `gh`.
     pub(crate) fn git(&self) -> &Git {
         &self.git
     }
 
-    /// What asks for linked pull requests to be read at once.
     pub(crate) fn syncing(&self) -> &Syncing {
         &self.syncing
     }
@@ -1130,18 +980,14 @@ impl Daemon {
         Serving { store: &self.store, list: &self.list, git: &self.git, syncing: &self.syncing, natives: &self.natives }
     }
 
-    /// Who writes the text Lithium has written for the user, as the user chose.
     pub(crate) fn writing(&self) -> lithium_protocol::Writer {
         self.writing.get()
     }
 
-    /// The names of the agents that can write it.
     pub(crate) fn writers(&self) -> Vec<String> {
         self.agents.writers()
     }
 
-    /// Has `writer` write from now on, if its agent is among those that can, and tells the list if that changes who
-    /// does.
     pub(crate) fn set_writer(&self, writer: lithium_protocol::Writer) {
         if self.agents.write(&writer.agent).is_some() && self.writing.set(writer.clone()) {
             // Fails only where no one follows the list.
@@ -1149,7 +995,6 @@ impl Daemon {
         }
     }
 
-    /// What a Git action of the thread `id` is carried out with, if there is such a thread.
     pub(crate) fn acting(&self, id: ThreadId) -> Option<Acting> {
         let threads = self.lock();
         let served = threads.get(&id)?;
@@ -1161,7 +1006,6 @@ impl Daemon {
         })
     }
 
-    /// Who writes the text Lithium has written for the user, as the user chose.
     pub(crate) fn writer(&self) -> Writer {
         let chosen = self.writing.get();
         let (provider, write) = self.agents.write(&chosen.agent).unzip();
@@ -1173,8 +1017,6 @@ impl Daemon {
         Writer::new(chosen.clone(), provider.unwrap_or(chosen.agent), write, listing)
     }
 
-    /// What reads the whole of the content kept by `hash`, as text. The error says, for the user, why it cannot be
-    /// read.
     pub(crate) fn content(&self, hash: ContentHash) -> impl Future<Output = Result<String, String>> + Send + 'static {
         let store = self.store.clone();
         async move {
@@ -1187,14 +1029,12 @@ impl Daemon {
         }
     }
 
-    /// The models the agent named `agent` offers: those its provider listed before, or else those it lists now, which
-    /// are held from then on; or, for an agent whose provider learns its models as it goes, those it lists now.
+    /// Those listed before are held while the daemon runs, but for an agent whose provider learns them as it goes,
+    /// which lists them anew each time.
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static {
         listing(&self.agents, &self.models, agent)
     }
 
-    /// The commands and skills the agent named `agent` offers a message in `folder`, as its provider lists them now;
-    /// an agent whose provider lists none offers none.
     pub(crate) fn commands(&self, agent: &str, folder: &str) -> impl Future<Output = CommandList> + Send + 'static {
         let commander = self.agents.commander(agent);
         let folder = PathBuf::from(folder);
@@ -1206,8 +1046,6 @@ impl Daemon {
         }
     }
 
-    /// The files and folders under `folder` that match `query`, best first, and whether more matched, as
-    /// [`files::find`] finds them.
     pub(crate) fn files(
         &self,
         folder: &str,
@@ -1222,15 +1060,11 @@ impl Daemon {
         }
     }
 
-    /// Where `folder` stands in Git now: in a repository at the head [`Git::head`] reads, in none, as
-    /// [`Git::work_tree`] finds it, or unsaid where Git cannot say, as of a folder that is not an absolute path.
     pub(crate) fn standing(&self, folder: &str) -> impl Future<Output = GitStanding> + Send + 'static {
         let (git, folder) = (self.git.clone(), PathBuf::from(folder));
         async move { standing(&git, &folder).await }
     }
 
-    /// The branches of the repository `folder` is in, as [`Git::branches`] lists them, or why Git cannot say, as of a
-    /// folder that is not an absolute path.
     pub(crate) fn branches(&self, folder: &str) -> impl Future<Output = BranchList> + Send + 'static {
         let (git, folder) = (self.git.clone(), PathBuf::from(folder));
         async move {
@@ -1245,9 +1079,7 @@ impl Daemon {
         }
     }
 
-    /// Moves `folder` to `branch`, or to a new branch of that name with `create`, as [`Git::switch`] does, unless a
-    /// thread of the daemon's is at work in the folder's checkout, as T3 Code's server refuses to move a checkout
-    /// under a thread at work; and then where the folder stands. The error says, for the user, why it did not move.
+    /// Returns where the folder stands afterwards, moved or not.
     pub(crate) fn switch(
         &self,
         folder: &str,
@@ -1273,7 +1105,6 @@ impl Daemon {
         }
     }
 
-    /// The threads that match `query`, as [`crate::search`] finds them.
     pub(crate) fn search(&self, query: String) -> impl Future<Output = Found> + Send + 'static {
         let mut threads: Vec<(ThreadId, Arc<Thread>)> =
             self.lock().iter().map(|(id, served)| (*id, served.thread.clone())).collect();
@@ -1293,8 +1124,6 @@ impl Daemon {
         }
     }
 
-    /// Opens the terminal of the thread `id` for a client whose room for it is `size`: the one that runs, or else one
-    /// started in the thread's folder; or `None` if the daemon has no such thread.
     pub(crate) fn open_terminal(&self, id: ThreadId, size: TerminalSize) -> Option<Opened> {
         let mut threads = self.lock();
         let served = threads.get_mut(&id)?;
@@ -1304,7 +1133,7 @@ impl Daemon {
             return Some(Opened::Terminal(following, feed));
         }
         let folder = served.thread.folder();
-        // The terminal tells a thread that has gone nothing, and does not keep it.
+        // Weak, so that the terminal does not keep a deleted thread.
         let thread = Arc::downgrade(&served.thread);
         let told = move |running| thread.upgrade().into_iter().for_each(|thread| thread.terminal_running(running));
         Some(match self.terminals.start(id, Path::new(&folder), size, told) {
@@ -1316,9 +1145,8 @@ impl Daemon {
         })
     }
 
-    /// Follows the terminal `terminal` of the thread `id`, if it runs, for a client whose room for it is `size`,
-    /// starting none, or else says it has ended; or `None` if the daemon has no such thread. The daemon keeps only a
-    /// thread's last terminal, until another is opened, and one it keeps nothing of has ended.
+    /// Starts none. The daemon keeps only a thread's last terminal, until another is opened, and one it keeps nothing
+    /// of has ended.
     pub(crate) fn follow_terminal(&self, id: ThreadId, terminal: TerminalId, size: TerminalSize) -> Option<Opened> {
         let threads = self.lock();
         let kept = threads.get(&id)?.terminal.as_ref().filter(|kept| kept.id() == terminal);
@@ -1331,29 +1159,24 @@ impl Daemon {
         })
     }
 
-    /// Ends the terminal of the thread `id`, if one runs, as a client asked: it begins to end as it is dropped, as
-    /// every follower of it is told, and the thread too, once every process in its shell's session has ended.
+    /// Dropped, the terminal begins to end. Its followers are told, and the thread once every process in the shell's
+    /// session has ended.
     pub(crate) fn close_terminal(&self, id: ThreadId) {
         if let Some(served) = self.lock().get_mut(&id) {
             served.terminal = None;
         }
     }
 
-    /// Asks where the folder of the thread `id` stands now, for a client that shows it again, if the daemon still
-    /// has it.
     pub(crate) fn look(&self, id: ThreadId) {
         if let Some(served) = self.lock().get(&id) {
             served.head.read();
         }
     }
 
-    /// Asks where each thread's folder stands now, for a client that has begun to follow the list.
     pub(crate) fn read_heads(&self) {
         self.lock().values().for_each(|served| served.head.read());
     }
 
-    /// What deleting the thread `id` could remove: the worktree the daemon made for it, if no other thread works in
-    /// it, with what removing it would lose; or `None`, as for a thread the daemon does not have.
     pub(crate) fn removable(&self, id: ThreadId) -> impl Future<Output = Option<Removable>> + Send + 'static {
         let (worktree, git) = (self.unshared_worktree(id), self.git.clone());
         async move {
@@ -1363,7 +1186,6 @@ impl Daemon {
         }
     }
 
-    /// The worktree the daemon made for the thread `id`, if it has the thread and no other thread works in it.
     fn unshared_worktree(&self, id: ThreadId) -> Option<Worktree> {
         let threads = self.lock();
         let worktree = threads.get(&id)?.origin.worktree.clone()?;
@@ -1373,12 +1195,8 @@ impl Daemon {
         (!shared).then_some(worktree)
     }
 
-    /// Deletes the thread `id`, as [`Thread::delete`] says, takes it out of the table once it is gone from disk, ends
-    /// its agent and its terminal, as [`Thread::stop`] and [`Terminals::end_all_of`] say, and then lets go of its
-    /// checkpoints, as [`Checkpoints::forget_all`] says. It returns once the thread is gone from disk; or, if
-    /// `remove_worktree`, once the worktree the daemon made for it is removed, if it made one, which Git does only once
-    /// nothing of the thread runs, with why not if it was not. The error says, for the user, why the thread was not
-    /// deleted.
+    /// Returns once the thread is gone from disk or, with `remove_worktree`, once its worktree is removed, which Git
+    /// does only once nothing of the thread runs. `Some` says why the worktree was not removed.
     pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<Option<String>, String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
@@ -1389,7 +1207,7 @@ impl Daemon {
             let repository = served.origin.worktree.as_ref().map(|worktree| worktree.repository.clone());
             (served.checkpoints.clone(), [Some(thread.folder()), repository])
         });
-        // Its terminal, if one runs, begins to end as it is dropped, as every follower of it is told.
+        // Its terminal, if one runs, begins to end as it is dropped.
         drop(served);
         let terminals = self.terminals.clone();
         let ending = async move {
@@ -1407,25 +1225,20 @@ impl Daemon {
         Ok(self.git.remove_worktree(&worktree).await.err())
     }
 
-    /// The names of the agents threads start on, the first being the one a start that names none is on.
     pub(crate) fn agents(&self) -> Vec<String> {
         self.agents.names()
     }
 
-    /// The agents an agent's tools tell a thread on `own` of: those of the user's accounts, in the order of
-    /// [`Self::agents`], as T3 Code tells of its provider instances, and `own`, so that the built-in test agent is
-    /// named only to a thread on it.
+    /// `own` is included so that the built-in test agent is named only to a thread on it.
     pub(crate) fn told_agents(&self, own: &str) -> Vec<String> {
         let accounts: Vec<String> = self.accounts().into_iter().map(|account| account.id).collect();
         self.agents().into_iter().filter(|agent| agent == own || accounts.contains(agent)).collect()
     }
 
-    /// Whether the agent named `agent` takes the user's choice of what it runs on.
     pub(crate) fn chooses(&self, agent: &str) -> bool {
         self.agents.chooses(agent)
     }
 
-    /// The models the agent named `agent` offers, if its provider has listed them while the daemon runs.
     pub(crate) fn held_models(&self, agent: &str) -> Option<Vec<Model>> {
         match self.models.lock().expect("the models are consistent").get(agent) {
             Some(ModelList::Listed { models, .. }) => Some(models.clone()),
@@ -1433,18 +1246,14 @@ impl Daemon {
         }
     }
 
-    /// What the daemon remembers of the user's choices on each agent, by the agent's name.
     pub(crate) fn remembered(&self) -> BTreeMap<String, Remembered> {
         self.remembering.all()
     }
 
-    /// The agent the user last sent a message on, if any is remembered.
     pub(crate) fn last_agent(&self) -> Option<String> {
         self.remembering.last()
     }
 
-    /// Takes `selection` as what the user last sent on the agent named `agent`, which new threads of the agent start
-    /// on, and tells the list if that changes what is remembered.
     pub(crate) fn remember(&self, agent: &str, selection: &Selection) {
         if let Some(remembered) = self.remembering.take(agent, selection) {
             // Fails only where no one follows the list.
@@ -1452,15 +1261,12 @@ impl Daemon {
         }
     }
 
-    /// The model the agent named `agent` names `id`, as its provider listed it, or by its id alone.
     pub(crate) fn model_named(&self, agent: &str, id: String) -> Model {
         crate::delegation::model(self.held_models(agent), id)
     }
 
-    /// The model the agent named `agent` lists that its provider's program says it runs on as `id`: the one listed
-    /// under that id, or else the one whose name the provider says stands for it, as Claude's `haiku` stands for a
-    /// dated id, but for the one a thread runs on where none is chosen, which names no model of its own; or else one
-    /// known by its id alone.
+    /// A provider may report a dated id for an alias, as Claude does for `haiku`. The model listed under the alias is
+    /// meant, but never the default, which names no model of its own.
     pub(crate) fn reported_model(&self, agent: &str, id: String) -> Model {
         let models = self.models.lock().expect("the models are consistent");
         let Some(ModelList::Listed { models, resolved, default, .. }) = models.get(agent) else {
@@ -1474,47 +1280,38 @@ impl Daemon {
         found.cloned().unwrap_or_else(|| crate::delegation::model(None, id))
     }
 
-    /// The daemon's state.
     pub(crate) fn store(&self) -> &Store {
         &self.store
     }
 
-    /// The names of the agents that take the user's choice of what they run on.
     pub(crate) fn choosing(&self) -> Vec<String> {
         self.agents.read().listers.keys().cloned().collect()
     }
 
-    /// Whether any client follows the list, for whom the accounts' limits are asked for.
+    /// The accounts' limits are asked for only while a client follows the list.
     pub(crate) fn followed(&self) -> bool {
         self.list.receiver_count() > 0
     }
 
-    /// When each account was last asked for its limits.
     pub(crate) fn asking(&self) -> &Asking {
         &self.asking
     }
 
-    /// How each account whose provider can be asked for its limits outside any turn is asked, by the account's id.
     pub(crate) fn askers(&self) -> Vec<(String, Asker)> {
         self.agents.askers()
     }
 
-    /// The account `id`, which is being asked for its limits.
     pub(crate) fn account_asked(&self, id: &str) -> Account {
         self.limits.asked(id)
     }
 
-    /// The user's accounts with the providers, each with its limits.
     pub(crate) fn accounts(&self) -> Vec<lithium_protocol::Account> {
         self.accounts.listed(&self.agents, |id| self.limits.limits(id))
     }
 
-    /// Carries out `change` to the accounts, as [`Accounts::change`] says, and tells the list, returning the id of
-    /// the account changed. The models an account offers are asked of its program again after a change, which may
-    /// have changed them, and so are its limits, after any change but a new name.
     pub(crate) fn change_account(&self, change: lithium_protocol::AccountChange) -> Result<String, String> {
-        // Every change but a new name has the account's program start otherwise, which may sign it in to another
-        // account of the provider's, as T3 Code takes a new snapshot of an instance whose settings changed.
+        // Every change but a new name starts the account's program otherwise, which may sign it in to another account
+        // of the provider's.
         let starts_otherwise = !matches!(change, lithium_protocol::AccountChange::Rename { .. });
         let id = self.accounts.change(&self.agents, change)?;
         self.models.lock().expect("the models are consistent").remove(&id);
@@ -1531,20 +1328,16 @@ impl Daemon {
         Ok(id)
     }
 
-    /// The tools the daemon serves its agents' programs.
     pub(crate) fn tools(&self) -> &Tools {
         &self.agents.tools
     }
 
-    /// Every thread's summary, in increasing order of id, and every change to the list from then on: the summary of
-    /// each thread that starts, and of each whose summary changes, and each thread deleted, after its last summary.
-    /// A summary may come again unchanged, but never after a later one of its thread's, so a list that takes each as
-    /// it comes ends as every thread stands.
+    /// A summary may come again unchanged, but never after a later one of its thread's, so a list that takes each as it
+    /// comes ends as every thread stands.
     pub(crate) fn list(&self) -> (Vec<ThreadSummary>, broadcast::Receiver<ListChange>, Vec<Project>) {
         let threads = self.lock();
-        // Each summary is held as the list is followed, and the projects too, so that each change is either in the
-        // summary read or among those that follow it, never both. A thread deleted stays in the table a moment after
-        // the list is told it left, and is left out.
+        // The summaries and projects are held as the list is followed, so each change is either in what is read or
+        // among the changes that follow, never both. A thread being deleted is left out.
         let held: Vec<HeldSummary> = threads.values().filter_map(|served| served.thread.hold_summary()).collect();
         let (projects, changes) = self.projects.listed(|| self.list.subscribe());
         let mut summaries: Vec<ThreadSummary> = held.iter().map(|held| held.summary().clone()).collect();
@@ -1553,7 +1346,7 @@ impl Daemon {
         (summaries, changes, projects)
     }
 
-    /// Every thread the daemon has, in increasing order of id, but those being deleted.
+    /// Not those being deleted.
     pub(crate) fn threads(&self) -> Vec<Arc<Thread>> {
         let threads = self.lock();
         let mut listed: Vec<Arc<Thread>> = threads
@@ -1566,12 +1359,10 @@ impl Daemon {
         listed
     }
 
-    /// The project `id`, if the daemon has it.
     pub(crate) fn project(&self, id: ProjectId) -> Option<Project> {
         self.projects.get(id)
     }
 
-    /// The repository of each project's folder, as Git says now, in increasing order of the project's id.
     pub(crate) fn repositories(&self) -> impl Future<Output = Vec<ProjectRepository>> + Send + 'static {
         let (projects, ()) = self.projects.listed(|| ());
         let git = self.git.clone();
@@ -1596,8 +1387,6 @@ impl Daemon {
     }
 }
 
-/// Where `folder` stands in Git now: in a repository at the head [`Git::head`] reads, in none, as [`Git::work_tree`]
-/// finds it, or unsaid where Git cannot say, as of a folder that is not an absolute path.
 async fn standing(git: &Git, folder: &Path) -> GitStanding {
     if !folder.is_absolute() {
         return GitStanding::Unsaid;
@@ -1609,8 +1398,6 @@ async fn standing(git: &Git, folder: &Path) -> GitStanding {
     }
 }
 
-/// Why `folder`'s checkout may not move to another branch now, as T3 Code's server says it, where any of `at_work`,
-/// each thread at work by its title and its folder, works in it: in a folder whose repository's top is the folder's.
 async fn at_work_in(git: &Git, folder: &Path, at_work: Vec<(String, String)>) -> Option<String> {
     let top = git.top(folder).await?;
     let mut titles = Vec::new();
@@ -1631,7 +1418,6 @@ async fn at_work_in(git: &Git, folder: &Path, at_work: Vec<(String, String)>) ->
     ))
 }
 
-/// The models the agent named `agent`, of `agents`, offers, as [`held_or_listed`] gives them, holding them in `held`.
 fn listing(
     agents: &Agents,
     held: &Arc<Mutex<HashMap<String, ModelList>>>,
@@ -1641,9 +1427,6 @@ fn listing(
     held_or_listed(agent, lister, live, Arc::clone(held))
 }
 
-/// The models the agent named `agent` offers, among `models`, which holds those each provider listed before, or else
-/// those `lister` lists now, which are held from then on; those it lists now where its provider learns them as it goes,
-/// as `live` says; none for an agent with no lister.
 async fn held_or_listed(
     agent: String,
     lister: Option<Lister>,
@@ -1662,8 +1445,7 @@ async fn held_or_listed(
     listed
 }
 
-/// Lists the commands `commander` lists in each folder `changed` names, and tells them to every client that follows
-/// `list`, as the commands of `agent`, until the daemon has gone. A folder whose path is not UTF-8 has no client to tell.
+/// Ends once the daemon has gone. A folder whose path is not UTF-8 has no client to tell.
 async fn tell_commands(
     agent: String,
     commander: Commander,
@@ -1683,11 +1465,8 @@ async fn tell_commands(
     }
 }
 
-/// Gives each of `stored`, the threads loaded as the daemon starts, in increasing order of id, its project: the one its
-/// file records, which is the one it was last moved to, if it was moved, and else the one it started in, while there
-/// is one, and else, for a thread kept before projects were, its parent's, for a thread an
-/// agent delegated a task to, or the project of its folder, as [`home_of`] says, which is made if none has it. The
-/// error says why a project made for one could not be kept.
+/// The project a thread's file records, or, for one kept before projects were, its parent's, or its folder's as
+/// [`home_of`] finds it, made if none has it.
 fn place_in_projects(projects: &Projects, stored: &mut [StoredThread], git: &Git) -> io::Result<()> {
     let mut placed = HashMap::new();
     for thread in stored {
@@ -1708,9 +1487,7 @@ fn place_in_projects(projects: &Projects, stored: &mut [StoredThread], git: &Git
     Ok(())
 }
 
-/// The folder at `typed`, as the user typed it for a new project, made, with those above it, if it is not there, as
-/// T3 Code makes a project's, and named absolute, with every link resolved: `~` names the home directory. The error
-/// says, for the user, why there is no such folder.
+/// Made, with those above it, if it is not there. `~` names the home directory.
 fn made_folder(typed: &str) -> Result<String, String> {
     let typed = typed.trim();
     let home = || std::env::var("HOME").ok().filter(|home| !home.is_empty());
@@ -1730,8 +1507,6 @@ fn made_folder(typed: &str) -> Result<String, String> {
     resolve_folder(&path)
 }
 
-/// A new folder in the scratch folder `scratch`, for the thread the start named `start` starts, whose first message
-/// is `first`, as [`scratch::claim`] makes and names it. The error says, for the user, why there is none.
 async fn own_folder(scratch: String, first: &str, start: SendId) -> Result<String, String> {
     let (first, now) = (first.to_owned(), i64::try_from(crate::projects::now() / 1000).unwrap_or(i64::MAX));
     let claimed = tokio::task::spawn_blocking(move || scratch::claim(Path::new(&scratch), now, &first, start)).await;
@@ -1740,8 +1515,7 @@ async fn own_folder(scratch: String, first: &str, start: SendId) -> Result<Strin
     folder.into_os_string().into_string().map_err(|_| cannot(io::Error::other("its name is not UTF-8")))
 }
 
-/// The folder at the absolute path `folder`, with every link resolved, so that a thread names its folder the same
-/// way however a client reached it.
+/// So that a thread names its folder the same way however a client reached it.
 fn resolve_folder(folder: &str) -> Result<String, String> {
     let path = Path::new(folder);
     if !path.is_absolute() {
@@ -1770,17 +1544,14 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    /// The `git` a test runs, reading no one's settings.
     fn isolated() -> Git {
         Git::with_settings("/dev/null")
     }
 
-    /// Terminals for a test that opens none.
     fn no_terminals() -> Terminals {
         Terminals::with_shell(["/bin/false"])
     }
 
-    /// Returns once `holds` does, which it must within a few seconds, or else fails, saying `what` never came.
     fn until(what: &str, holds: &dyn Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !holds() {
@@ -1789,8 +1560,6 @@ mod tests {
         }
     }
 
-    /// A client that takes the list as a thread starts is told of that thread, in the list or after it, so that a
-    /// list followed from any moment holds every thread there is.
     #[test]
     fn a_list_taken_as_a_thread_starts_is_told_of_that_thread() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1827,7 +1596,6 @@ mod tests {
         }
     }
 
-    /// An agent whose every turn ends at once, having done nothing.
     struct Quiet;
 
     impl Agent for Quiet {
@@ -1836,8 +1604,6 @@ mod tests {
         }
     }
 
-    /// A client that takes the list as a thread changes ends, once it has taken every change after the list, with
-    /// the thread as it stands, never as it stood before a change it was not told of.
     #[test]
     fn a_list_taken_as_a_thread_changes_ends_with_the_thread_as_it_stands() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1888,8 +1654,6 @@ mod tests {
         }
     }
 
-    /// A list taken as a thread changes is never told of a summary older than one it has: what it takes, the list
-    /// and then each change, follows the thread forward.
     #[test]
     fn a_list_taken_as_a_thread_changes_is_never_told_of_it_as_it_stood_before() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1947,9 +1711,6 @@ mod tests {
         }
     }
 
-    /// A thread file that holds a message handed to the agent as the daemon stopped, before the agent took it up, is
-    /// read once at start as any other: the thread loads, its message's turn saying it was handed over, and the
-    /// content the file refers to is kept.
     #[test]
     fn a_thread_file_holding_a_hand_over_loads_and_what_it_refers_to_is_kept() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1992,8 +1753,6 @@ mod tests {
         assert!(image.exists(), "content the thread refers to was swept");
     }
 
-    /// A daemon serving the test agent, as each agent `made` makes it, from a store of its own in `directory`, and
-    /// that directory as a folder to start threads in.
     fn testing(
         directory: &TestDirectory,
         made: impl Fn() -> Box<dyn Agent> + Send + Sync + 'static,
@@ -2004,9 +1763,6 @@ mod tests {
         (daemon, store, directory.0.to_str().unwrap().to_owned())
     }
 
-    /// A start sent again just after its thread was deleted, in the moment between the deletion's telling the list
-    /// and the daemon's letting go of the thread, finds no thread, as one sent once the daemon has let go does: it
-    /// starts another, which is not the one being deleted.
     #[test]
     fn a_start_sent_again_as_its_thread_is_being_deleted_starts_another() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2024,10 +1780,6 @@ mod tests {
         assert!(again.subscribe().is_some(), "the thread started again cannot be followed");
     }
 
-    /// A daemon that starts on state kept before projects were loses no thread: each belongs to the project of its
-    /// folder, one in a worktree the daemon made to the project of the folder it was made from, a submodule's as much
-    /// as any, and one an agent delegated a task to, working in its parent's worktree, to its parent's; the projects
-    /// made for them are kept, so that the daemon started again finds each thread in the same one.
     #[test]
     fn threads_kept_before_projects_each_belong_to_the_project_of_their_folder_or_their_parents() {
         let directory = TestDirectory::new();
@@ -2097,13 +1849,9 @@ mod tests {
         assert_eq!(again, first, "the daemon started again placed the threads otherwise");
     }
 
-    /// A thread without a project turned into a project belongs, with the thread its agent delegated a task to, which
-    /// works in its folder, to the project of that folder, titled as it is, and so both do once the daemon has started
-    /// again; a thread without a project that works in another folder stays where it was.
     #[test]
     fn a_thread_turned_into_a_project_takes_those_in_its_folder_and_no_other_and_keeps_them_over_a_restart() {
         let directory = TestDirectory::new();
-        // Each thread's title and its project's title and folder, by the thread's id.
         let placed = |daemon: &Daemon| {
             let (threads, _, projects) = daemon.list();
             let of = |thread: &ThreadSummary| {
@@ -2161,15 +1909,10 @@ mod tests {
         assert_eq!(again, first, "the daemon started again placed the threads otherwise");
     }
 
-    /// An account added with a variable of its own is kept for the daemon started again, which loads the thread
-    /// started on it, and that thread's agent is started under the variable; a client is told the variable's name
-    /// alone, never its value, and the first account, which every thread kept before there were accounts runs on, is
-    /// there without having been added.
     #[test]
     fn an_account_added_runs_its_threads_under_its_own_variables_and_no_client_is_told_their_values() {
         let directory = TestDirectory::new();
         let folder = directory.0.to_str().unwrap().to_owned();
-        // The variables each agent made was started under.
         let started: Arc<Mutex<Vec<Vec<_>>>> = Arc::default();
         // Each daemon on a runtime of its own, whose end lets go of the state for the next.
         let serving = |act: &dyn Fn(&tokio::runtime::Runtime, &Daemon)| {
@@ -2236,7 +1979,6 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
-    /// An agent whose program, as it fails, says every value and key its account started it with.
     struct Echoing(Launching);
 
     impl Agent for Echoing {
@@ -2248,9 +1990,6 @@ mod tests {
         }
     }
 
-    /// What an account's program says as its turn fails is kept in the thread, and so told to its clients and to a
-    /// parent's agent, with each of the account's values and its key hidden, but for a value too short to be told
-    /// from words, and the rest of what it said kept.
     #[test]
     fn a_turns_failure_is_kept_without_the_values_and_key_of_its_account() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2302,7 +2041,6 @@ mod tests {
         assert_eq!(failure, Some("Could not sign in: HTTPS_PROXY=[hidden], SHORT=seven77, [hidden]"));
     }
 
-    /// Removing a project deletes every thread of it, and no other's, and leaves its folder as it was.
     #[test]
     fn removing_a_project_deletes_its_threads_and_no_others_and_leaves_its_folder() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2325,9 +2063,6 @@ mod tests {
         assert!(Path::new(&here).is_dir(), "the project's folder went with it");
     }
 
-    /// Thread files carrying one start's identifier, as a power cut may leave by bringing back a thread whose deletion
-    /// the disk had yet to keep after the start, sent again, was carried out afresh, are each loaded as the thread it
-    /// is, and the start sent again is answered with the first of them, the lowest id, every time.
     #[test]
     fn a_start_that_several_threads_carry_is_answered_with_the_first() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2349,8 +2084,6 @@ mod tests {
         assert_eq!(again.id(), ThreadId(1), "the start sent again was answered with a later thread");
     }
 
-    /// Two starts of one identifier, the second sent while the first is still being made, are answered with the one
-    /// thread the first makes.
     #[test]
     fn a_start_sent_again_while_the_first_is_being_made_is_answered_with_the_thread_the_first_makes() {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -2383,8 +2116,6 @@ mod tests {
         assert!(daemon.starting().is_empty(), "a start that ended is still under way");
     }
 
-    /// A start that fails in the middle of its making, as one whose agent panics as it is made does, is no longer
-    /// under way however it ended: the daemon holds nothing of it, and the same start sent again is carried out.
     #[test]
     fn a_start_that_panicked_is_no_longer_under_way_and_is_carried_out_when_sent_again() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2413,9 +2144,6 @@ mod tests {
         assert_eq!(files, 1, "the start left a thread's file beside the one it was answered with");
     }
 
-    /// Three starts of one identifier, the second waiting on the first's making, which panics, and the third coming
-    /// once it has: one making runs at a time, however its waiters and the start that comes after meet, so the two
-    /// left are answered with one thread, and the start made one file.
     #[test]
     fn a_start_whose_making_panics_while_others_wait_on_it_is_made_once_by_one_of_them() {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build().unwrap();

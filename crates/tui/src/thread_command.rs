@@ -1,7 +1,4 @@
-//! `lithium thread send` and `lithium thread show`: a script sends a message to a thread, and waits for its reply
-//! if it asks, or reads where a thread stands and its latest messages, as T3 Code's `t3 thread send` and `t3 thread
-//! show` do. Each reads the thread as the daemon's thread tools do, by [`lithium_protocol::runs`], and prints what it
-//! read exactly, since a script reads it; only its failures are cut to a printable line.
+//! Scripts read what these commands print, so it is printed exactly; only failures are cut to a printable line.
 
 use crate::link::Link;
 use lithium_protocol::runs::{Run, RunStatus, is_message};
@@ -23,19 +20,24 @@ complete and 2 if the thread waits for an answer. lithium thread show prints the
 its latest <n> messages, 10 unless told. --json prints JSON instead. With --on, <id> is a thread of <machine>, a
 machine this one pairs with, reached through this machine's daemon.";
 
-/// Where a command reaches its thread: the daemon at the path, or through it the daemon of the machine named.
 type Daemon<'a> = (&'a Path, Option<&'a str>);
 
-/// What `lithium thread` is asked to do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Send `message` to `thread`, or what stdin holds where it is `-`.
-    Send { thread: ThreadId, message: String, wait: bool, json: bool },
-    /// Show `thread` and its latest `messages` messages.
-    Show { thread: ThreadId, messages: usize, json: bool },
+    /// A `message` of `-` means what stdin holds.
+    Send {
+        thread: ThreadId,
+        message: String,
+        wait: bool,
+        json: bool,
+    },
+    Show {
+        thread: ThreadId,
+        messages: usize,
+        json: bool,
+    },
 }
 
-/// How a command ended: what it prints, and the code it exits with, with why where it is not 0.
 pub struct Outcome {
     pub printed: Option<String>,
     pub failed: Option<(u8, String)>,
@@ -51,7 +53,6 @@ impl Outcome {
     }
 }
 
-/// Reads the arguments after `thread`: the machine whose thread it is, if it is another's, and the command.
 pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<(Option<String>, Command), String> {
     let args = args
         .into_iter()
@@ -86,7 +87,6 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> Result<(Option<Strin
     Ok((on, command))
 }
 
-/// Carries out `command` with the daemon at `path`, or through it with the daemon of the machine `on`, if it names one.
 pub async fn run(command: Command, path: &Path, on: Option<&str>) -> Outcome {
     match command {
         Command::Send { thread, message, wait, json } => {
@@ -102,7 +102,6 @@ pub async fn run(command: Command, path: &Path, on: Option<&str>) -> Outcome {
     }
 }
 
-/// The message to send: `given`, or what stdin holds where it is `-`, refused if it is nothing but white space.
 fn read_message(given: String) -> Result<String, String> {
     let message = match given.as_str() {
         "-" => {
@@ -118,7 +117,6 @@ fn read_message(given: String) -> Result<String, String> {
     Ok(message)
 }
 
-/// The thread `id`, followed on a link to the daemon at `path`, or through it to that of the machine `on`.
 async fn opened((path, on): Daemon<'_>, id: ThreadId) -> Result<(Link, Thread), String> {
     let link = match on {
         Some(on) => Link::connect_on(path, on).await,
@@ -129,7 +127,6 @@ async fn opened((path, on): Daemon<'_>, id: ThreadId) -> Result<(Link, Thread), 
     Ok((link, thread))
 }
 
-/// Takes in the daemon's next message about `thread`, and says why following it must end, if it must.
 async fn follow(link: &mut Link, thread: &mut Thread) -> Result<(), String> {
     match link.next().await.map_err(|error| error.to_string())? {
         DaemonMessage::Event { thread: id, event } if id == thread.id => thread.apply(&event),
@@ -144,7 +141,7 @@ async fn send(daemon: Daemon<'_>, id: ThreadId, text: String, wait: bool, json: 
     let (mut link, mut thread) = opened(daemon, id).await?;
     // Work already under way when the message is sent is not its to wait for.
     let follows_wakes = wait && thread.settled();
-    // A message sent while none runs goes ahead of those held.
+    // Held messages do not count: a message sent while none runs goes ahead of them.
     let queued = thread.running_turn.is_some() || thread.next_waiting().is_some();
     let send_id = SendId::new().map_err(|error| format!("cannot name the message: {error}"))?;
     let sent = ClientMessage::Send { thread: id, text, send_id, selection: None, steer: None, attachments: Vec::new() };
@@ -174,7 +171,6 @@ async fn send(daemon: Daemon<'_>, id: ThreadId, text: String, wait: bool, json: 
     finish(&mut link, &mut thread, run, follows_wakes, json).await
 }
 
-/// The run that the message sent as `send_id` opens, once the thread holds it.
 fn run_of(thread: &Thread, send_id: SendId) -> Option<ItemId> {
     let waiting = thread.waiting.iter().find(|message| message.send_id == Some(send_id)).map(|message| message.id);
     let sent = || thread.items.iter().find(|item| item.send_id == Some(send_id)).map(|item| item.id);
@@ -185,16 +181,11 @@ fn run_named(thread: &Thread, id: ItemId) -> Option<Run> {
     thread.runs().into_iter().find(|run| run.id == id)
 }
 
-/// How waiting on a run ended.
 enum Waited {
-    /// The run, or the last of those it woke, ended, with this status.
     Ended(ItemId, &'static str),
-    /// A request waits for the user's answer before the run can end.
     NeedsInput,
 }
 
-/// Waits for `run` of `thread` to end, and then, if `follows_wakes`, for the runs what it delegated wakes, while no
-/// one sends the thread anything else; then prints its reply, and says how it ended, as `t3 thread send --wait` does.
 async fn finish(
     link: &mut Link,
     thread: &mut Thread,
@@ -237,11 +228,10 @@ async fn finish(
     Ok(Outcome { printed, failed })
 }
 
-/// How waiting on `run` of `thread` has ended, if it has.
 fn waited(thread: &Thread, run: ItemId, follows_wakes: bool) -> Option<Waited> {
     let runs = thread.runs();
     let Some(at) = runs.iter().position(|found| found.id == run) else {
-        // Taken out of the queue, it leaves no trace.
+        // A message taken out of the queue leaves no trace, so its run was cancelled.
         return Some(Waited::Ended(run, "cancelled"));
     };
     let own = &runs[at];
@@ -266,7 +256,6 @@ fn waited(thread: &Thread, run: ItemId, follows_wakes: bool) -> Option<Waited> {
     pending.then_some(Waited::NeedsInput)
 }
 
-/// The text of the last item of `kind` in `run` of `thread`, if it has one.
 fn last_of(thread: &Thread, run: ItemId, kind: ItemKind) -> Option<String> {
     let run = run_named(thread, run)?;
     thread.items[run.items].iter().rev().find(|item| item.kind == kind).map(|item| item.text.clone())
@@ -290,7 +279,6 @@ async fn show(daemon: Daemon<'_>, id: ThreadId, count: usize, json: bool) -> Res
             (role, run_of(at), item.text.as_str())
         })
         .collect();
-    // The latest run's error, where it ended without completing.
     let last = runs.iter().rfind(|run| run.status != RunStatus::Queued);
     let failed = last.filter(|run| run.status.ended() && run.status != RunStatus::Completed);
     let error = failed.and_then(|run| last_of(&thread, run.id, ItemKind::Failure));
@@ -328,7 +316,6 @@ mod tests {
     use lithiumd::{Agent, Agents, FromUser, Git, LocalSocket, REPLY, Start, Store, Terminals, TestAgent, Turn};
     use lithiumd::{TurnFuture, serve};
 
-    /// The test agent, but for the message "Ask.", which it answers with a question it waits on until interrupted.
     struct Asks(TestAgent);
 
     impl Agent for Asks {
@@ -351,8 +338,6 @@ mod tests {
         }
     }
 
-    /// A script's `send --wait` prints the reply once its turn completes, and exits 2, with nothing to print, where the
-    /// thread waits for an answer instead.
     #[test]
     fn a_send_that_waits_prints_the_reply_or_exits_2_on_a_question() {
         let places = TestDirectory::new("thread-command");

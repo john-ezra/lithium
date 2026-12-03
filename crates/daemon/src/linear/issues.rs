@@ -1,7 +1,3 @@
-//! Linear's issues as T3 Code reads and writes them: a team's key, as `ENG`, is the scope an issue lives in, and its
-//! identifier, as `ENG-123`, its key there. A workflow state is closed when its type is `completed`, `canceled`, or
-//! `duplicate`, and a person is named by their handle, Linear's `displayName`.
-
 use super::{Api, Refusal};
 use lithium_protocol::IssueRow;
 use serde_json::{Value, json};
@@ -9,14 +5,12 @@ use serde_json::{Value, json};
 pub(crate) const TRACKER: &str = "linear";
 pub(crate) const HOST: &str = "linear.app";
 
-/// How many comments a read of an issue holds, as T3 Code reads them.
 const COMMENTS: u32 = 50;
 
 const CLOSED: [&str; 3] = ["completed", "canceled", "duplicate"];
 /// The order Linear lists a workflow in; within a type, its own position decides.
 const WORKFLOW: [&str; 7] = ["triage", "backlog", "unstarted", "started", "completed", "canceled", "duplicate"];
 
-/// What T3 Code says Linear can do, which `read_issue` tells an agent.
 pub(crate) fn capabilities() -> Value {
     json!({
         "create": true, "edit": true, "comment": true, "labels": true, "assignees": true, "reactions": true,
@@ -24,7 +18,6 @@ pub(crate) fn capabilities() -> Value {
     })
 }
 
-/// How a person shows: their handle, else their name, address, or id.
 pub(crate) fn user_name(user: &Value) -> String {
     ["displayName", "name", "email", "id"]
         .iter()
@@ -33,7 +26,7 @@ pub(crate) fn user_name(user: &Value) -> String {
         .to_owned()
 }
 
-/// How a person is named to an agent and in a filter: their handle, or their id where they have none.
+/// How a person is named to an agent and in a filter.
 fn login(user: &Value) -> Option<String> {
     user.is_object().then(|| {
         user["displayName"]
@@ -45,7 +38,7 @@ fn login(user: &Value) -> Option<String> {
     })
 }
 
-/// Who did it: the person, else the integration that acted, which Linear reports beside an empty user.
+/// Linear reports an integration that acted beside an empty user.
 fn actor(user: &Value, bot: &Value) -> Option<String> {
     login(user).or_else(|| {
         let name = bot["userDisplayName"].as_str().or(bot["name"].as_str()).filter(|name| !name.is_empty())?;
@@ -57,7 +50,6 @@ fn closed(state: &Value) -> bool {
     state["type"].as_str().is_some_and(|kind| CLOSED.contains(&kind))
 }
 
-/// A workflow state as an agent is told it: whether it is open or closed, its name, and how a closed one ended.
 pub(crate) fn state(state: &Value) -> Value {
     let name = state["name"].as_str().unwrap_or_default();
     match closed(state) {
@@ -66,7 +58,7 @@ pub(crate) fn state(state: &Value) -> Value {
     }
 }
 
-/// `ENG-123`, as Linear writes an identifier, or `None` for anything that is not one.
+/// Uppercased as Linear writes an identifier, `ENG-123`.
 pub(crate) fn identifier(key: &str) -> Option<String> {
     let key = key.trim();
     let (team, number) = key.split_once('-')?;
@@ -77,8 +69,7 @@ pub(crate) fn identifier(key: &str) -> Option<String> {
     (team_ok && number_ok).then(|| key.to_uppercase())
 }
 
-/// What a link to an issue of Linear's, `https://linear.app/<workspace>/issue/<TEAM>-<n>[/<slug>]`, names: its
-/// workspace, its team, and its identifier.
+/// `https://linear.app/<workspace>/issue/<TEAM>-<n>[/<slug>]`, as its workspace, its team, and its identifier.
 pub(crate) fn parse_url(url: &str) -> Option<(String, String, String)> {
     let rest = url.trim().strip_prefix("https://")?;
     let (host, path) = rest.split_once('/')?;
@@ -97,7 +88,7 @@ pub(crate) fn parse_url(url: &str) -> Option<(String, String, String)> {
         .then(|| (workspace.to_owned(), team.to_owned(), key.to_owned()))
 }
 
-/// An issue as a listing tells an agent of it, but for which project it was read through and where.
+/// The caller adds which project it was read through and where.
 pub(crate) fn entry(issue: &Value) -> Value {
     json!({
         "key": issue["identifier"],
@@ -114,7 +105,6 @@ pub(crate) fn entry(issue: &Value) -> Value {
     })
 }
 
-/// An issue as the interface lists it.
 pub(crate) fn row(issue: &Value) -> IssueRow {
     let text = |field: &str| issue[field].as_str().unwrap_or_default().to_owned();
     IssueRow {
@@ -133,14 +123,13 @@ fn labels(issue: &Value) -> Vec<Value> {
     nodes.iter().map(|label| label["name"].clone()).collect()
 }
 
-/// A page of a team's issues, newest updated first, and where the next carries on, if there is one.
+/// Newest updated first.
 pub(crate) struct Page {
     pub issues: Vec<Value>,
     pub next: Option<String>,
 }
 
-/// The issues of the team `team` in `state`, `all`, `open`, or `closed`, that match `query`, if one is given, as many
-/// as `limit`, from `cursor`, if one is given.
+/// `state` is `all`, `open`, or `closed`.
 pub(crate) fn list(
     api: &Api,
     team: &str,
@@ -183,13 +172,12 @@ pub(crate) fn list(
     Ok(Page { issues, next })
 }
 
-/// The issue `key`, read whole, as Linear has it.
 pub(crate) fn read(api: &Api, key: &str) -> Result<Value, Refusal> {
     let identifier = identifier(key).ok_or_else(Refusal::not_found)?;
     api.issue(&identifier, COMMENTS)?.ok_or_else(Refusal::not_found)
 }
 
-/// What `read_issue` tells of `issue`, as Linear has it, but for which project it was read through and where.
+/// The caller adds which project it was read through and where.
 pub(crate) fn detail(issue: &Value) -> Value {
     let mut states: Vec<&Value> =
         issue["team"]["states"]["nodes"].as_array().map(|states| states.iter().collect()).unwrap_or_default();
@@ -252,14 +240,13 @@ pub(crate) fn detail(issue: &Value) -> Value {
     })
 }
 
-/// The team whose key is `team`, with its states, labels, and members, and the workspace's labels.
 fn team(api: &Api, team: &str) -> Result<(Value, Vec<Value>), Refusal> {
     let key = team.trim().to_uppercase();
     api.team(&key)?.ok_or_else(|| Refusal::failed(format!("No Linear team has the key \"{team}\".")))
 }
 
-/// The issue `key` a write names, refused unless it is in the team `team`, since an identifier of another team, or
-/// one that moved away, still resolves in Linear.
+/// Refused unless it is in the team `team`, since an identifier of another team, or of an issue that moved away, still
+/// resolves in Linear.
 fn team_issue(api: &Api, team: &str, key: &str) -> Result<Value, Refusal> {
     let identifier = identifier(key).ok_or_else(Refusal::not_found)?;
     // One comment, not none: Linear refuses a page of none.
@@ -272,7 +259,6 @@ fn team_issue(api: &Api, team: &str, key: &str) -> Result<Value, Refusal> {
     Ok(issue)
 }
 
-/// Files an issue in the team `team`, and gives its identifier and address.
 pub(crate) fn create(
     api: &Api,
     team_key: &str,
@@ -312,13 +298,11 @@ pub(crate) fn create(
     api.create(input)
 }
 
-/// Comments `body` on the issue `key` of the team `team`.
 pub(crate) fn comment(api: &Api, team: &str, key: &str, body: &str) -> Result<(), Refusal> {
     let issue = team_issue(api, team, key)?;
     api.comment(issue["id"].as_str().unwrap_or_default(), body)
 }
 
-/// Moves the issue `key` of the team `team` to its team's state named `state`.
 pub(crate) fn set_state(api: &Api, team_key: &str, key: &str, state: &str) -> Result<(), Refusal> {
     let issue = team_issue(api, team_key, key)?;
     let (team, _) = team(api, team_key)?;

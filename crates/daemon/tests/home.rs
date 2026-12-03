@@ -1,16 +1,10 @@
-//! Where the daemon keeps what it keeps, as the program itself is run.
-
 use lithium_testing::TestFolder;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// How long the daemon is given to stop before the test takes it as running, so that the test ends: far beyond what
-/// a loaded machine takes to start a program that stops at once.
 const HUNG: Duration = Duration::from_secs(120);
 
-/// `LITHIUM_STATE_DIR` kept a run off the user's own state before everything went under Lithium's home, and is no
-/// longer read. A daemon given it and no home of its own stops, failing, and makes nothing in the home directory,
-/// where it would otherwise keep everything.
+/// `LITHIUM_STATE_DIR` is a setting the daemon no longer reads.
 #[test]
 fn a_daemon_given_the_setting_for_the_state_directory_stops_and_makes_nothing_in_the_home_directory() {
     const SOCKET: &str = "lithiumd.sock";

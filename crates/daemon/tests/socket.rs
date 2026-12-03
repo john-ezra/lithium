@@ -1,5 +1,3 @@
-//! The daemon and its agents, served over a real Unix socket and driven as a client drives them.
-
 mod client;
 
 use ItemState::{Complete, Failed};
@@ -17,9 +15,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
-/// The agents most tests serve: `test`, whose test agent waits `piece_delay` before each piece; `fails` and
-/// `panics`, each a [`Flaky`] agent that breaks as it says; and `asks` and `asks and leaves`, [`Asking`] agents
-/// that wait for the answer and that do not.
 fn agents(piece_delay: Duration) -> Agents {
     Agents::new()
         .register("test", move |_, _| Box::new(TestAgent::new(piece_delay)))
@@ -29,8 +24,6 @@ fn agents(piece_delay: Duration) -> Agents {
         .register("panics", |folder, _| Box::new(Flaky::new(Break::Panics, folder)))
 }
 
-/// An agent whose first turn starts a reply and then breaks, and whose later turns reply with the folder it was
-/// made for.
 struct Flaky {
     breaks: Break,
     folder: PathBuf,
@@ -66,8 +59,6 @@ impl Agent for Flaky {
     }
 }
 
-/// An agent that asks to write a file in each turn, and, if it `waits`, replies with the answer it was given, or stops
-/// where it is when interrupted; if it does not, it ends the turn at once.
 struct Asking {
     waits: bool,
 }
@@ -93,7 +84,6 @@ impl Agent for Asking {
     }
 }
 
-/// The items as kinds, texts, states, and answers.
 fn answered(thread: &Thread) -> Vec<(ItemKind, &str, ItemState, Option<Answer>)> {
     thread
         .items
@@ -109,14 +99,11 @@ fn answered(thread: &Thread) -> Vec<(ItemKind, &str, ItemState, Option<Answer>)>
         .collect()
 }
 
-/// The open permission request of `thread`'s, if it has one.
 fn pending(thread: &Thread) -> Option<ItemId> {
     let request = |item: &&Item| item.kind == ItemKind::PermissionRequest && item.state == ItemState::Open;
     thread.items.iter().find(request).map(|item| item.id)
 }
 
-/// A request waits on the user, who may be at any client, so it is part of the thread like any item: every client
-/// sees it, one that opens the thread later sees it still pending, and the answer reaches the agent and them all.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_permission_request_is_seen_by_every_client_and_the_answer_reaches_the_agent_and_every_client() {
     let path = SocketPath::new();
@@ -155,8 +142,6 @@ async fn a_permission_request_is_seen_by_every_client_and_the_answer_reaches_the
     assert_eq!(seen_late, thread, "the clients do not agree");
 }
 
-/// A request whose turn is interrupted can no longer be answered, so it ends unanswered, and an answer that comes
-/// after that, from a client that had not yet heard, answers nothing: not it, nor the next turn's request.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_pending_when_its_turn_is_interrupted_ends_unanswered_and_a_late_answer_changes_nothing() {
     let path = SocketPath::new();
@@ -207,7 +192,6 @@ async fn a_request_pending_when_its_turn_is_interrupted_ends_unanswered_and_a_la
     );
 }
 
-/// A request no one answered is not complete, however its turn ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_still_open_when_its_turn_completes_ends_unanswered() {
     let path = SocketPath::new();
@@ -219,8 +203,6 @@ async fn a_request_still_open_when_its_turn_completes_ends_unanswered() {
     assert_eq!(answered(&thread)[1..], [(ItemKind::PermissionRequest, "Write notes.txt", Failed, None)]);
 }
 
-/// A daemon that stops while a request waits can no longer pass its answer on, so the request comes back
-/// unanswered, with the turn it was in.
 #[test]
 fn a_request_pending_when_the_daemon_stops_comes_back_unanswered() {
     let path = SocketPath::new();
@@ -273,29 +255,25 @@ fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
     }
 }
 
-/// The thread `started` as just started on `agent`, whose agents here have no source for the account's limits.
 fn fresh(started: &Thread, agent: &str, folder: impl Into<String>) -> Thread {
     let (started_by, project) = (started.started_by, started.project);
     Thread { started_by, project, limits: Limits::NoSource, ..Thread::new(started.id, agent, folder) }
 }
 
-/// The user's message `text`, in the conversation, which its client named `send_id`.
 fn said(id: u64, text: &str, send_id: SendId) -> Item {
     Item { send_id: Some(send_id), ..item(id, ItemKind::UserMessage, text, Complete) }
 }
 
-/// `items` without when each started and ended, which the daemon's clock says and a test does not know.
+/// The daemon's clock sets these, which a test cannot know.
 fn untimed(items: &[Item]) -> Vec<Item> {
     items.iter().map(|item| Item { started: None, ended: None, ..item.clone() }).collect()
 }
 
-/// `items` without what their messages were named by, which a test that sent them by [`Client::exchange`] does not
-/// know, or when each started and ended.
+/// A test that sent them by [`Client::exchange`] cannot know what they were named by.
 fn unnamed(items: &[Item]) -> Vec<Item> {
     untimed(items).into_iter().map(|item| Item { send_id: None, ..item }).collect()
 }
 
-/// The thread after one exchange: the user's message, named `send_id`, and the test agent's reply in full.
 fn after_one_exchange(thread: &Thread, message: &str, send_id: SendId) -> Thread {
     Thread {
         items: vec![said(0, message, send_id), item(1, ItemKind::AssistantText, REPLY, Complete)],
@@ -325,7 +303,7 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
         })
         .await;
     let mut events = client.events_until_turn_completes(thread.id).await;
-    // When each change happened is the daemon's clock's to say, which a test does not know.
+    // When each change happened is the daemon's clock's to say, which a test cannot know.
     for event in &mut events {
         if let Some(at) = event.at_mut() {
             *at = None;
@@ -364,9 +342,6 @@ async fn a_message_gets_a_turn_whose_reply_streams_as_appended_pieces() {
     assert_eq!(appended.concat(), REPLY);
 }
 
-/// With a real agent a message can wait minutes behind the turn before it, so it is part of the thread from the
-/// moment it is sent, and every client sees it waiting; it joins the conversation below the whole of the turn
-/// before it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_sent_while_a_turn_runs_waits_in_view_of_every_client_and_then_follows_that_turn() {
     let path = SocketPath::new();
@@ -417,14 +392,10 @@ async fn a_message_sent_while_a_turn_runs_waits_in_view_of_every_client_and_then
     );
 }
 
-/// The items from the `from`th on as kinds, texts, and states.
 fn items_from(thread: &Thread, from: usize) -> Vec<(ItemKind, &str, ItemState)> {
     thread.items[from..].iter().map(|item| (item.kind, item.text.as_str(), item.state)).collect()
 }
 
-/// Interrupting stops only the running turn: what it did stays, and the conversation says the user interrupted it.
-/// The message waiting behind it is held, as T3 Code's stop holds its queue, so it does not start; the user's next
-/// message, which the interface follows with a resume, starts at once, ahead of it, and the held message follows.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_turn_keeps_what_it_did_says_so_and_holds_the_message_waiting_until_the_users_next() {
     let path = SocketPath::new();
@@ -461,8 +432,7 @@ async fn an_interrupted_turn_keeps_what_it_did_says_so_and_holds_the_message_wai
     assert_eq!(rest, [answered("Third"), answered("Second")].concat(), "the held message started before the next");
 }
 
-/// A client can only name the turn it saw running, which may have ended by the time the daemon reads it; the turn
-/// after it, or one that has yet to start, must not be stopped in its place.
+/// A client can only name the turn it saw running, which may have ended by the time the daemon reads it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_of_a_turn_that_is_not_running_changes_nothing() {
     let path = SocketPath::new();
@@ -501,7 +471,6 @@ async fn an_interrupt_of_a_turn_that_is_not_running_changes_nothing() {
     );
 }
 
-/// A waiting message was never given to the agent, so nothing stops it being answered by a daemon that comes back.
 #[test]
 fn a_message_still_waiting_when_the_daemon_stops_is_answered_once_it_comes_back() {
     let path = SocketPath::new();
@@ -572,7 +541,6 @@ async fn a_client_that_opens_a_thread_mid_reply_ends_with_the_whole_conversation
             attachments: Vec::new(),
         })
         .await;
-    // Wait for the first piece of the reply.
     loop {
         if let Some(DaemonMessage::Event { event: ThreadEvent::TextAppended { .. }, .. }) = first.message().await {
             break;
@@ -616,7 +584,6 @@ async fn a_thread_starts_on_the_agent_named_in_the_folder_given_with_its_links_r
     assert_eq!(seen.items.last().unwrap().text, format!("Working in {real}"), "the agent works elsewhere");
 }
 
-/// Which agent a client gets by default is the daemon's to say, so no client names a provider.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_that_names_no_agent_starts_the_thread_on_the_first_one_registered() {
     let path = SocketPath::new();
@@ -644,7 +611,6 @@ async fn a_start_that_names_no_agent_starts_the_thread_on_the_first_one_register
     }
 }
 
-/// A client shows which agent a new thread will start on without naming one, so the daemon says which that is.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_list_names_the_agents_the_one_a_start_that_names_none_is_on_first() {
     let path = SocketPath::new();
@@ -724,7 +690,6 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
     assert_eq!(started, fresh(&started, "test", temp_folder()));
 }
 
-/// A turn that ends in failure must not leave the thread working forever, or swallow the messages after it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_that_fails_says_why_and_the_thread_answers_the_next_message() {
     let path = SocketPath::new();
@@ -771,7 +736,6 @@ async fn a_turn_whose_agent_panics_fails_and_the_thread_answers_the_next_message
     );
 }
 
-/// Starts a thread on `agent`, sends it two messages one turn apart, and returns the thread after both.
 async fn two_turns(path: &Path, agent: &str) -> Thread {
     let (mut client, mut thread) = Client::with_thread(path, agent, &temp_folder()).await;
     client.exchange(&mut thread, "First").await;
@@ -844,8 +808,7 @@ fn a_thread_reopened_by_id_after_the_daemon_stops_comes_back_whole_and_answers_w
     assert_eq!(answer, [(ItemId(4), "Three"), (ItemId(5), REPLY)]);
 }
 
-/// A thread whose agent this daemon lacks may belong to a daemon that has it, so loading must not touch its file,
-/// not even to fail the turn it was cut off in.
+/// A thread whose agent this daemon lacks may belong to a daemon that has it, so loading must not touch its file.
 #[test]
 fn a_stored_thread_whose_agent_is_not_registered_is_left_as_it_is_and_the_others_load() {
     let path = SocketPath::new();
@@ -933,7 +896,6 @@ fn a_daemon_killed_mid_reply_comes_back_with_the_turn_failed_and_what_it_wrote_k
     assert_eq!(answered.items[4].text, REPLY);
 }
 
-/// An agent that hands each turn the same screenshot, a long output of the turn's own, and a short output.
 struct Attaching {
     turns: usize,
 }
@@ -1010,9 +972,7 @@ fn content_an_agent_hands_over_is_referred_to_from_the_conversation_kept_once_an
     assert_eq!(read, Some(DaemonMessage::Content { sha256, text }), "the output is not read back whole");
 }
 
-/// An agent that starts a turn by itself each time `bell` rings, as Claude does when a background task of its own
-/// finishes. Every turn it takes, woken or answering a message, says what opened it and asks to run a command, then
-/// replies with the answer, or stops where it is when interrupted; a woken turn of one that `fails` fails instead.
+/// Starts a turn by itself each time `bell` rings, as Claude does when a background task of its own finishes.
 struct Waking {
     bell: Arc<Notify>,
     fails: bool,
@@ -1051,7 +1011,7 @@ impl Agent for Waking {
     }
 }
 
-/// A folder of its own beside the daemon's socket, removed with it, as the daemon names it.
+/// Canonical, as the daemon names folders.
 fn folder_beside(path: &SocketPath, name: &str) -> String {
     let folder = path.0.parent().unwrap().join(name);
     std::fs::create_dir_all(&folder).unwrap();
@@ -1080,13 +1040,10 @@ fn summary(thread: &Thread, title: &str, state: ThreadState) -> ThreadSummary {
     }
 }
 
-/// `summary` of a thread whose last turn ended after the user last saw one.
 fn ended(summary: ThreadSummary) -> ThreadSummary {
     ThreadSummary { unseen: true, ..summary }
 }
 
-/// A client picks one thread out of many, and sees which want the user, without following any of them: the list
-/// says what each is about, where, on which agent, and where it stands, and is told of each change.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_every_change_to_them() {
     let path = SocketPath::new();
@@ -1146,8 +1103,6 @@ async fn the_list_names_each_threads_title_folder_agent_and_state_and_follows_ev
     );
 }
 
-/// A thread whose turn has ended shows so in the list until a client says the user has seen it, and again once the
-/// user marks it unread.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_list_shows_a_thread_unseen_from_when_its_turn_ends_until_it_is_seen_and_again_once_marked_unread() {
     let path = SocketPath::new();
@@ -1166,9 +1121,7 @@ async fn the_list_shows_a_thread_unseen_from_when_its_turn_ends_until_it_is_seen
     assert_eq!((seen.unseen, marked.unseen), (false, true));
 }
 
-/// An agent whose turn takes [`RELAY_STEPS`] steps, each appended to its reply only once the agent of another thread
-/// has taken its step before, so that two such turns end only if both run at once, each making progress while the
-/// other is mid-turn.
+/// Each step waits on the other thread's agent, so two such turns end only if both run at once.
 struct Relay {
     leads: bool,
     from_other: tokio::sync::mpsc::UnboundedReceiver<()>,
@@ -1194,7 +1147,6 @@ impl Agent for Relay {
     }
 }
 
-/// The agents `wakes` and `wakes and fails`, [`Waking`] agents that wake each time `bell` rings.
 fn waking(bell: &Arc<Notify>) -> Agents {
     let (rings, rings_too) = (bell.clone(), bell.clone());
     Agents::new()
@@ -1202,15 +1154,11 @@ fn waking(bell: &Arc<Notify>) -> Agents {
         .register("wakes and fails", move |_, _| Box::new(Waking { bell: rings_too.clone(), fails: true }))
 }
 
-/// The id of the item that opened `thread`'s running turn, once a request of that turn's waits on the user.
 async fn asking(client: &mut Client, thread: &mut Thread) -> ItemId {
     client.follow_until(thread, |thread| pending(thread).is_some()).await;
     thread.running_turn.expect("a request waits outside a turn")
 }
 
-/// A turn the agent starts by itself is a turn like any other: it shows as it happens, opened by the agent's reason,
-/// as running, and its requests are asked and answered; a message sent meanwhile waits behind it, and is then
-/// answered by its own turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_the_agent_starts_by_itself_runs_as_any_turn_and_a_message_sent_meanwhile_waits_for_its_own() {
     let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
@@ -1254,8 +1202,6 @@ async fn a_turn_the_agent_starts_by_itself_runs_as_any_turn_and_a_message_sent_m
     );
 }
 
-/// A turn the agent started by itself answers no message, so the user interrupts it by naming the reason that opened
-/// it, as any other turn is named by what opened it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_the_agent_starts_by_itself_is_interrupted_by_naming_what_opened_it() {
     let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
@@ -1276,7 +1222,6 @@ async fn a_turn_the_agent_starts_by_itself_is_interrupted_by_naming_what_opened_
     );
 }
 
-/// Allows the request that `thread`'s running turn asks, once it asks, and follows the thread until the turn ends.
 async fn allow_and_settle(client: &mut Client, thread: &mut Thread) {
     asking(client, thread).await;
     let item = pending(thread).unwrap();
@@ -1284,10 +1229,6 @@ async fn allow_and_settle(client: &mut Client, thread: &mut Thread) {
     client.settle(thread).await;
 }
 
-/// A turn the agent starts by itself moves its thread in the list as any turn does: to working as it opens, to
-/// asking while it waits on the user, and back, or to failed if it fails; a client that follows only the list is
-/// told of each move. The thread's title is the opening line of its first message, whatever wakes come before it
-/// or after.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_first_messages_title() {
     use ThreadState::{Asking, Failed, Idle, Working};
@@ -1359,9 +1300,6 @@ async fn the_list_follows_each_turn_the_agent_starts_by_itself_and_keeps_the_fir
     assert_eq!(changes, expected, "a woken turn that failed did not show as failed, or took the title");
 }
 
-/// The agent wakes whether or not anyone is watching, and the turn it starts is kept as any turn is: a client that
-/// opens the thread later finds it as it stands, and a daemon stopped in the middle of it comes back with it cut off
-/// there.
 #[test]
 fn a_turn_the_agent_starts_with_no_client_watching_is_kept_and_one_the_daemon_stopped_in_comes_back_cut_off() {
     let (path, bell) = (SocketPath::new(), Arc::new(Notify::new()));
@@ -1392,8 +1330,6 @@ fn a_turn_the_agent_starts_with_no_client_watching_is_kept_and_one_the_daemon_st
     assert_eq!(thread.running_turn, None);
 }
 
-/// An agent that asks the user which of two libraries, and once replied to asks again, and waits for that reply
-/// until its turn is interrupted.
 struct Questioning;
 
 impl Agent for Questioning {
@@ -1421,9 +1357,6 @@ impl Agent for Questioning {
     }
 }
 
-/// Questions and their replies are kept as any item is, so a client that opens the thread after the daemon stops
-/// finds them as they stood; questions still asking as the daemon stopped come back unanswered, the turn cut off
-/// there.
 #[test]
 fn questions_and_their_replies_come_back_after_a_restart_and_those_asking_as_it_stopped_end_unanswered() {
     let path = SocketPath::new();
@@ -1477,7 +1410,6 @@ fn questions_and_their_replies_come_back_after_a_restart_and_those_asking_as_it_
     assert_eq!(thread.running_turn, None);
 }
 
-/// Two relays, each the other's, handed out in turn to the threads started on `relay`.
 fn relays() -> Agents {
     let ((to_led, from_lead), (to_lead, from_led)) =
         (tokio::sync::mpsc::unbounded_channel(), tokio::sync::mpsc::unbounded_channel());
@@ -1488,7 +1420,6 @@ fn relays() -> Agents {
     Agents::new().register("relay", move |_, _| Box::new(halves.lock().unwrap().pop().expect("two relays")))
 }
 
-/// Reads the events of `threads`, applying each to its thread, until `until` holds of all of them.
 async fn follow_all_until(client: &mut Client, threads: &mut [&mut Thread], until: impl Fn(&Thread) -> bool) {
     while !threads.iter().all(|thread| until(thread)) {
         match client.message().await {
@@ -1501,8 +1432,6 @@ async fn follow_all_until(client: &mut Client, threads: &mut [&mut Thread], unti
     }
 }
 
-/// The daemon runs threads at once, none waiting on another: two turns that can each finish only while the other is
-/// mid-turn both finish, seen by a client that follows both and by one that opens each in turn as they run.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_threads_run_turns_at_once_each_making_progress_while_the_other_is_mid_turn() {
     let path = SocketPath::new();
@@ -1545,8 +1474,6 @@ async fn two_threads_run_turns_at_once_each_making_progress_while_the_other_is_m
     assert_eq!([opened_first, opened_second], [first, second], "the client that switched holds them otherwise");
 }
 
-/// After a restart the list is as the daemon left it, bar the turns it stopped in, which failed there, and a thread
-/// opened from it carries on.
 #[test]
 fn after_a_restart_the_list_is_as_it_was_and_a_thread_opened_from_it_carries_on() {
     let path = SocketPath::new();

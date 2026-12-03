@@ -1,10 +1,6 @@
-//! Reads what Antigravity writes: its answers to the calls that open a session and end a turn, and what it tells of
-//! a turn, its `session/update` notifications and its permission requests, which become the changes to the turn they
-//! stand for. It depends on nothing but what it is given, so a recorded session replays exactly.
-//!
-//! The protocol's own types for these messages are strict: an update of a kind, or with a field, newer than the
-//! version Lithium was built with would fail to read whole. So they are read here with types of this module's own,
-//! which read only what Lithium uses and pass over the rest, a part at a time.
+//! Depends on nothing but what it is given, so a recorded session replays exactly. The protocol's own types are strict:
+//! an update of a kind, or with a field, newer than the version Lithium was built with would fail to read whole. So
+//! messages are read with this module's own types, which read only what Lithium uses, a part at a time.
 
 use super::attach::Prompts;
 use super::subagents::{self, Launch};
@@ -19,11 +15,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-/// Names an item of the turn being translated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Key(u64);
 
-/// One change to the turn, in the order the messages call for them.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     Start {
@@ -35,7 +29,7 @@ pub(crate) enum Step {
         key: Key,
         text: String,
     },
-    /// What the tool call `key` was asked to do, whole, in place of what was said of it before.
+    /// Whole, in place of what was said of it before.
     Input {
         key: Key,
         given: Given,
@@ -46,22 +40,19 @@ pub(crate) enum Step {
     Fail {
         key: Key,
     },
-    /// Content for the item, such as what a tool returned.
     Attach {
         key: Key,
         media_type: String,
         content: Vec<u8>,
     },
-    /// Part of a message was passed over: where it was and how it failed, never what it held.
+    /// Where it was and how it failed, never what it held.
     Skipped(String),
-    /// How full the session's context window is now, as T3 Code reads Antigravity's `usage_update`.
     Context(Context),
-    /// The call `call` started subagents, as `launch` says, in place of showing as a call.
+    /// In place of showing as a call.
     Launched {
         call: String,
         launch: Launch,
     },
-    /// The subagents the call `call` started failed, as `why` says, if Antigravity said.
     LaunchFailed {
         call: String,
         why: Option<String>,
@@ -69,72 +60,58 @@ pub(crate) enum Step {
 }
 
 impl Step {
-    /// Whether the step can only come in answer to the message the turn is for. How full the window is says nothing
-    /// of which prompt Antigravity answers.
+    /// How full the window is says nothing of which prompt Antigravity answers.
     pub(crate) fn answers(&self) -> bool {
         !matches!(self, Step::Skipped(_) | Step::Context(_))
     }
 }
 
-/// A permission request, as far as Lithium puts it to the user.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Asked {
-    /// The request in one line.
+    /// In one line.
     pub text: String,
-    /// The input the tool would run with, field by field, or else [`UNSAID`].
+    /// Field by field, or else [`UNSAID`].
     pub detail: String,
-    /// The tool call the request is about, if the turn holds it.
     pub call: Option<Key>,
-    /// What kind of call it is, as Antigravity says, such as `read` or `execute`, if it says.
     pub kind: Option<String>,
-    /// Whether it is to call a tool of the daemon's own tool server.
     pub ours: bool,
-    /// The options that allow the call once, allow it always, and reject it once, by their ids, if Antigravity offers
-    /// them.
     pub allow_once: Option<String>,
     pub allow_always: Option<String>,
     pub reject_once: Option<String>,
 }
 
-/// The translation of one turn in the session `session`: feed it each update and request, in order.
+/// Fed each update and request, in order.
 pub(crate) struct Translator {
     session: String,
-    /// The text or thinking streaming now, if any.
     streaming: Option<Shown>,
-    /// The turn's tool calls, by Antigravity's id for each, kept until the turn ends, so that a request about one
-    /// that has ended still shows what was known of it.
+    /// Kept until the turn ends, so that a request about one that has ended still shows what was known of it.
     calls: HashMap<String, Call>,
-    /// The turn's calls that started subagents, by Antigravity's id for each, with whether they failed.
+    /// With whether they failed.
     launches: HashMap<String, bool>,
     keys: u64,
 }
 
 struct Call {
     key: Key,
-    /// The call's title, input, kind, and the paths it is about, as Antigravity last gave them.
     title: String,
     input: Option<Input>,
     kind: Option<String>,
     paths: Vec<String>,
-    /// What the call was last said to have been asked to do.
     given: Option<Given>,
-    /// What the call has returned so far, which each update that carries content replaces.
+    /// Each update that carries content replaces it.
     content: Vec<(String, Vec<u8>)>,
     ended: bool,
 }
 
-/// Text or thinking as far as it has streamed. It becomes an item only once it holds more than whitespace.
+/// It becomes an item only once it holds more than whitespace.
 struct Shown {
     kind: ItemKind,
     text: String,
     item: Option<Key>,
 }
 
-/// What a call reads as when Antigravity gives it no title.
 const UNTITLED: &str = "Tool call";
 
-/// What a permission request shows in place of the input when Antigravity has said nothing of what the call would
-/// run, in the request or in any update of the call.
 pub(crate) const UNSAID: &str = "Antigravity has not said what this would run.";
 
 impl Translator {
@@ -147,7 +124,6 @@ impl Translator {
         Key(self.keys)
     }
 
-    /// The steps the parameters of a `session/update` notification call for.
     pub(crate) fn update(&mut self, params: Option<&RawValue>) -> Vec<Step> {
         let mut steps = Vec::new();
         let Some(Ok(params)) = params.map(|params| serde_json::from_str::<UpdateParams>(params.get())) else {
@@ -226,10 +202,8 @@ impl Translator {
         }
     }
 
-    /// A call starts the first time Antigravity tells of it, and ends, with what it returned, once it says the call
-    /// completed or failed. What a later update says of its title or input is still kept. A call that starts
-    /// subagents, as the first update of it says, shows as them instead, which only its failure ends, as T3 Code reads
-    /// it.
+    /// What a later update says of its title or input is still kept. A call that starts subagents, as its first update
+    /// says, shows as them instead, which only its failure ends.
     fn call(&mut self, update: CallUpdate, steps: &mut Vec<Step>) {
         let failed = matches!(update.status, Some(Status::Failed));
         if let Some(ended) = self.launches.get_mut(&update.id) {
@@ -315,7 +289,6 @@ impl Translator {
         steps.push(if failed { Step::Fail { key } } else { Step::Complete { key } });
     }
 
-    /// The request the parameters of a `session/request_permission` request make, or else where it failed to read.
     pub(crate) fn permission(&mut self, params: Option<&RawValue>) -> Result<Asked, String> {
         let unreadable = || "a permission request that is not of the expected shape".to_owned();
         let params_text = params.ok_or_else(unreadable)?.get();
@@ -343,16 +316,13 @@ impl Translator {
         Ok(Asked { text, detail, call: call.map(|call| call.key), kind, ours, allow_once, allow_always, reject_once })
     }
 
-    /// Ends the text or thinking streaming as a message joins the turn, so that what streams next, which answers the
-    /// message, comes after it.
+    /// So that what streams next, which answers the message, comes after it.
     pub(crate) fn steered(&mut self) -> Vec<Step> {
         let mut steps = Vec::new();
         self.end_streaming(&mut steps);
         steps
     }
 
-    /// Ends what the turn left open as it ends well: the text or thinking streaming, and each call, with what it had
-    /// returned.
     pub(crate) fn end(&mut self) -> Vec<Step> {
         let mut steps = Vec::new();
         self.end_streaming(&mut steps);
@@ -369,9 +339,6 @@ impl Translator {
 }
 
 impl Call {
-    /// What the call was asked to do, in the form T3 Code keeps for each kind of call: the command line a command runs,
-    /// as its input names it, the paths an edit, a removal, or a move is about, and else the input as Antigravity
-    /// gave it; or nothing, while Antigravity has said none of these.
     fn given(&self) -> Option<Given> {
         let command = self.input.as_ref().and_then(|input| {
             ["CommandLine", "command_line", "commandLine", "command"].iter().find_map(|wanted| {
@@ -387,7 +354,6 @@ impl Call {
     }
 }
 
-/// What a tool returned, as content for its item, each part that could not be read said to be skipped.
 fn parts(content: Each<ToolContent>, steps: &mut Vec<Step>) -> Vec<(String, Vec<u8>)> {
     let mut parts = Vec::new();
     for (number, part) in content.0.into_iter().enumerate() {
@@ -413,26 +379,19 @@ fn parts(content: Each<ToolContent>, steps: &mut Vec<Step>) -> Vec<(String, Vec<
     parts
 }
 
-/// What Antigravity said, in answer to `initialize`, of how it speaks the protocol.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Agreed {
-    /// The version of the protocol it speaks.
     pub version: u64,
-    /// Whether it resumes a session without replaying it, or else loads one, replaying it.
+    /// Resumes a session without replaying it; else `load` loads one, replaying it.
     pub resume: bool,
     pub load: bool,
-    /// What it takes in a prompt besides text.
     pub prompts: Prompts,
-    /// Whether a prompt sent while a turn runs joins that turn, as `agy` from 1.5.0 takes one, where before it
-    /// refused one.
+    /// As `agy` from 1.5.0 takes one; before, it refused one.
     pub steers: bool,
-    /// Whether it adds what a session is opened with under `_meta.antigravity.systemPrompt.append` to the session's
-    /// own prompt, as it says under its capabilities' `_meta`.
+    /// Under `_meta.antigravity.systemPrompt.append`, as it says under its capabilities' `_meta`.
     pub appends: bool,
 }
 
-/// What the result of `initialize` says, or `None` if it does not say which version of the protocol Antigravity
-/// speaks.
 pub(crate) fn initialized(result: &RawValue) -> Option<Agreed> {
     let answer: InitializeAnswer = serde_json::from_str(result.get()).ok()?;
     let capabilities = answer.agent_capabilities.unwrap_or_default();
@@ -456,8 +415,6 @@ pub(crate) fn initialized(result: &RawValue) -> Option<Agreed> {
     })
 }
 
-/// Whether `agy` of `version` takes a prompt sent while a turn runs into that turn, as T3 Code reads the version:
-/// from the three numbers it starts with.
 fn steers(version: &str) -> bool {
     let mut rest = version.trim();
     let mut number = |last: bool| {
@@ -470,56 +427,43 @@ fn steers(version: &str) -> bool {
     (major, minor, patch) >= (1, 5, 0)
 }
 
-/// The session the result of `session/new` names, if it names one.
 pub(crate) fn opened(result: &RawValue) -> Option<String> {
     Some(serde_json::from_str::<NewSessionAnswer>(result.get()).ok()?.session_id).filter(|id| !id.is_empty())
 }
 
-/// What a session can be set to run on, and what it runs on, as Antigravity last said.
 #[derive(Debug, Default)]
 pub(crate) struct Configurable {
-    /// The id of the option that sets the session's mode, if Antigravity offers one; otherwise a mode is set by the
-    /// protocol's own call for it.
+    /// Otherwise a mode is set by the protocol's own call for it.
     pub mode_option: Option<String>,
-    /// The ids of the modes the session can run in.
     pub modes: Vec<String>,
-    /// The names Antigravity gives the modes, by their ids.
     names: HashMap<String, String>,
     pub mode: Option<String>,
-    /// The id of the option that sets the model, if Antigravity offers one.
     pub model_option: Option<String>,
     pub models: Vec<Model>,
     pub model: Option<String>,
-    /// The commands the session offers, as Antigravity last said, until they are taken.
+    /// Until they are taken.
     pub commands: Option<Vec<Command>>,
-    /// How hard the model the session runs on thinks, as Antigravity offers it beside the model, if it does.
     pub thinking: Option<Thinking>,
-    /// The thinking each model offered when a session ran on it, by the model's id, as T3 Code learns them, shared by
-    /// every session of the daemon's Antigravity.
+    /// Shared by every session of the daemon's Antigravity.
     pub levels: Levels,
 }
 
-/// The thinking each model offered beside it, by the model's id, as Antigravity's sessions said: each model's option
-/// as the first session on it offered it, its default the level that session ran at, or none for a model that offered
-/// none.
+/// Each model's option as the first session on it offered it, its default the level that session ran at; `None` for a
+/// model that offered none.
 pub(crate) type Levels = Arc<Mutex<HashMap<String, Option<ModelOption>>>>;
 
-/// The option of a session that sets how hard its model thinks, of the protocol's `thought_level` category.
+/// Of the protocol's `thought_level` category.
 #[derive(Clone, Debug)]
 pub(crate) struct Thinking {
     pub option: ModelOption,
-    /// The level the session runs at.
     pub current: Option<String>,
 }
 
 impl Configurable {
-    /// Nothing yet said of a session, whose thinking is to be kept in `levels`.
     pub(crate) fn observing(levels: Levels) -> Self {
         Self { levels, ..Self::default() }
     }
 
-    /// What the session runs on, in the thread's words: the model, as the value of the option of the model's
-    /// category, and the mode, by the name Antigravity gives it, or else, if it gives none or a blank one, its id.
     pub(crate) fn settings(&self) -> Settings {
         let mode = self.mode.as_ref().and_then(|mode| {
             let named = self.names.get(mode).and_then(|name| Setting::new(name.to_lowercase()));
@@ -528,9 +472,6 @@ impl Configurable {
         Settings { model: self.model.clone().and_then(Setting::new), mode, runtime_mode: None, plan: false }
     }
 
-    /// The option that sets the session's thinking, and the level of it in `chosen` to set it to, as T3 Code sets an
-    /// option chosen beside the model: only one the session offers now, at a value it offers, where the session runs
-    /// at another.
     pub(crate) fn thinking_chosen(&self, chosen: &Options) -> Option<(String, String)> {
         let thinking = self.thinking.as_ref()?;
         let level = chosen.get(&thinking.option.id)?;
@@ -539,7 +480,6 @@ impl Configurable {
             .then(|| (thinking.option.id.clone(), level.id.clone()))
     }
 
-    /// Takes what `result` says, the result of opening a session or of setting one of its options.
     pub(crate) fn hear_answer(&mut self, result: &RawValue) {
         let Ok(answer) = serde_json::from_str::<SessionAnswer>(result.get()) else { return };
         if let Some(ModeState { current_mode_id, available_modes }) = answer.modes {
@@ -559,8 +499,6 @@ impl Configurable {
         }
     }
 
-    /// Takes what the parameters of a `session/update` notification of the session `session` say of the session's
-    /// mode or options, if they say anything.
     pub(crate) fn hear_update(&mut self, session: &str, params: Option<&RawValue>) {
         let Some(Ok(params)) = params.map(|params| serde_json::from_str::<UpdateParams>(params.get())) else { return };
         if params.session_id != session {
@@ -638,8 +576,6 @@ impl Configurable {
         self.observe();
     }
 
-    /// Takes the thinking the session's model offers now as what that model offers, keeping as its default the level
-    /// the first session on it ran at, where it is still offered, as T3 Code keeps it.
     fn observe(&self) {
         let Some(model) = &self.model else { return };
         let mut levels = self.levels.lock().expect("the levels are consistent");
@@ -658,9 +594,8 @@ impl Configurable {
     }
 }
 
-/// The mode a session runs in for what the user chose, of the modes `modes`, as T3 Code puts it: Plan while the user
-/// plans first, Antigravity's own Auto in Auto, each where the session has it, and otherwise its default, in which
-/// Antigravity asks before what its own settings say and Lithium answers as the user's mode does.
+/// Otherwise the session's default, in which Antigravity asks as its own settings say and Lithium answers as the user's
+/// mode does.
 pub(crate) fn mode_for(selection: &Selection, modes: &[String]) -> String {
     // A mode may be named by an address that ends in its name.
     let named = |name: &str| modes.iter().find(|mode| mode.rsplit('#').next() == Some(name));
@@ -669,10 +604,8 @@ pub(crate) fn mode_for(selection: &Selection, modes: &[String]) -> String {
     planning.or(auto).cloned().unwrap_or_else(|| "default".to_owned())
 }
 
-/// Whether a permission request for a call of the kind `kind`, of the daemon's own tool server if `ours`, is allowed
-/// without asking the user in `mode`, as T3 Code decides it: a read never asks but in Auto, where Antigravity's own
-/// Auto has judged already what it asks, an edit does not in Auto-accept edits, the daemon's own tools do not in
-/// either, as the daemon checks what they may do itself, and nothing does in Full access.
+/// A read is allowed unasked but in Auto, where Antigravity's own Auto has already judged what it asks. The daemon's
+/// own tools are allowed in Auto and Auto-accept edits, as the daemon checks what they may do itself.
 pub(crate) fn allowed_unasked(mode: RuntimeMode, kind: Option<&str>, ours: bool) -> bool {
     let reads = matches!(kind, Some("read" | "search" | "think"));
     let edits = matches!(kind, Some("edit" | "delete" | "move"));
@@ -684,10 +617,8 @@ pub(crate) fn allowed_unasked(mode: RuntimeMode, kind: Option<&str>, ours: bool)
     }
 }
 
-/// Why a turn ended, when Antigravity gives a reason Lithium does not know, or none.
 pub(crate) const UNKNOWN_REASON: &str = "Antigravity ended the turn for a reason Lithium does not know.";
 
-/// How the turn whose prompt has the result `result` ended: well, or else why not, in words for the user.
 pub(crate) fn turn_ended(result: &RawValue) -> Result<(), &'static str> {
     let reason = serde_json::from_str::<PromptAnswer>(result.get()).ok().and_then(|answer| answer.stop_reason);
     match reason.as_deref() {
@@ -746,7 +677,7 @@ struct PromptCapabilities {
 
 #[derive(Deserialize)]
 struct SessionCapabilities {
-    /// What the protocol gives as an object of resuming's own options, and what a `false` turns off.
+    /// The protocol gives an object of resuming's own options; a `false` turns it off.
     #[serde(default)]
     resume: Option<serde_json::Value>,
 }
@@ -757,7 +688,6 @@ struct NewSessionAnswer {
     session_id: String,
 }
 
-/// The parts of a session's answer that say what it runs on.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionAnswer {
@@ -797,7 +727,6 @@ struct ConfigOption {
     options: Option<Each<Listed>>,
 }
 
-/// A choice of an option, or a group of them.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Listed {
@@ -814,7 +743,6 @@ struct Choice {
     description: Option<String>,
 }
 
-/// The commands `available` lists, as T3 Code takes them: each named once, the first time, and none without a name.
 fn offered(available: Each<Offered>) -> Vec<Command> {
     let mut named = HashSet::new();
     let text = |text: Option<String>| text.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty());
@@ -831,7 +759,6 @@ fn offered(available: Each<Offered>) -> Vec<Command> {
         .collect()
 }
 
-/// The updates that say what a session runs on or offers.
 #[derive(Deserialize)]
 #[serde(tag = "sessionUpdate", rename_all = "snake_case")]
 enum Configured {
@@ -845,7 +772,7 @@ enum Configured {
     Other,
 }
 
-/// A command the session offers, which runs where a prompt starts with `/` and its name.
+/// Runs where a prompt starts with `/` and its name.
 #[derive(Deserialize)]
 struct Offered {
     name: String,
@@ -920,21 +847,19 @@ struct CallUpdate {
     /// Read apart from the rest, so that content of a shape the types do not expect costs only itself.
     #[serde(default)]
     content: Option<Maybe<Each<ToolContent>>>,
-    /// What the call returned, where it is text, as Antigravity says why a call failed.
+    /// Where it is text, as Antigravity says why a call failed.
     #[serde(default, deserialize_with = "lenient")]
     raw_output: Option<String>,
     #[serde(default, rename = "_meta", deserialize_with = "lenient")]
     meta: Option<CallMeta>,
 }
 
-/// What Antigravity says of a call beside the protocol's fields.
 #[derive(Deserialize)]
 struct CallMeta {
     #[serde(default, deserialize_with = "lenient")]
     is_mcp_tool_call: Option<bool>,
 }
 
-/// A file a tool call is about.
 #[derive(Deserialize)]
 struct Location {
     path: String,
@@ -995,7 +920,6 @@ struct RequestedCall {
     kind: Option<String>,
 }
 
-/// A permission request's call, as far as telling whether it is of the daemon's own tool server.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Naming {
@@ -1011,8 +935,7 @@ struct NamedCall {
     raw_input: Option<Named>,
 }
 
-/// What a call's input names: the server and tool of a call through Antigravity's `call_mcp_tool`, or the command a
-/// call runs.
+/// The server and tool of a call through Antigravity's `call_mcp_tool`, or the command a call runs.
 #[derive(Deserialize)]
 struct Named {
     #[serde(default, rename = "ServerName", deserialize_with = "lenient")]
@@ -1024,8 +947,7 @@ struct Named {
 }
 
 impl NamedCall {
-    /// Whether the call is of a tool of the daemon's own tool server, as T3 Code tells one of its own: by the server
-    /// and tool the input of `call_mcp_tool`, titled `MCP Tool <tool>`, names, or else by a title of `Run
+    /// By the server and tool the input of `call_mcp_tool`, titled `MCP Tool <tool>`, names, or else by a title of `Run
     /// mcp_<server>_<tool>` on a call that runs no command.
     fn ours(&self) -> bool {
         let title = self.title.as_deref().unwrap_or("").trim();
@@ -1066,7 +988,6 @@ enum Maybe<T> {
     Unexpected(#[allow(dead_code, reason = "read only to tell it from what is expected")] IgnoredAny),
 }
 
-/// What `maybe` holds, if it is of the shape expected.
 fn expected<T>(maybe: Maybe<T>) -> Option<T> {
     match maybe {
         Maybe::Expected(value) => Some(value),
@@ -1074,7 +995,7 @@ fn expected<T>(maybe: Maybe<T>) -> Option<T> {
     }
 }
 
-/// A value of the shape `T`, or else `None`, as for a value that is missing.
+/// A value of another shape reads as missing.
 fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
     Ok(match Option::<Maybe<T>>::deserialize(deserializer)? {
         Some(Maybe::Expected(value)) => Some(value),
@@ -1082,16 +1003,13 @@ fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> R
     })
 }
 
-/// A tool's input, which is never blank: an input that would show nothing, as `{}`, `""`, or `null`, is no input, and
-/// fails to read.
+/// Never blank: an input that would show nothing, as `{}`, `""`, or `null`, is no input, and fails to read.
 #[derive(Clone)]
 struct Input {
-    /// As it is shown: an object's fields each on a line of its own, in the order Antigravity wrote them, as its name
-    /// and its text, or its JSON if it is not text; a string as itself; and any other value as its JSON.
+    /// An object's fields each on a line of its own, in the order Antigravity wrote them.
     shown: String,
-    /// As the JSON Antigravity gave, an object's fields in the order it wrote them.
+    /// An object's fields in the order Antigravity wrote them.
     json: String,
-    /// The fields of an object that are text, by name.
     texts: Vec<(String, String)>,
 }
 
@@ -1183,9 +1101,6 @@ mod tests {
         RawValue::from_string(value.to_string()).unwrap()
     }
 
-    /// The model is the current value of the option of the model's category, whatever its id, and the mode is named
-    /// as Antigravity names it, or by its id where Antigravity gives it no name; what is not there, or not of the shape
-    /// expected, is not said, and leaves the rest as said.
     #[test]
     fn a_sessions_answer_says_its_model_by_the_models_option_and_its_mode_by_name() {
         let mode = |id: &str| {
@@ -1238,8 +1153,6 @@ mod tests {
         raw(&json!({"sessionId": "s", "update": update}))
     }
 
-    /// A call is given what it was asked to do as T3 Code keeps it, once for each time that changes: a command its
-    /// command line, an edit the files it is about, and any other call its input as Antigravity wrote it.
     #[test]
     fn a_call_is_given_its_command_its_files_or_its_input_as_written_each_time_that_changes() {
         let mut translator = Translator::new("s");
@@ -1286,8 +1199,6 @@ mod tests {
         Step::Start { key: Key(key), kind, text: text.to_owned() }
     }
 
-    /// Pieces of one kind make one item, a piece of the other kind or a new tool call ends it, and no item is ever
-    /// only whitespace.
     #[test]
     fn pieces_of_a_kind_stream_into_one_item_until_another_kind_or_a_call_comes() {
         let steps = read_all(&[
@@ -1312,8 +1223,6 @@ mod tests {
         );
     }
 
-    /// Antigravity's update of a call does not interrupt the reply streaming beside it, as when a call that waits on
-    /// a timer completes while the reply goes on.
     #[test]
     fn an_update_of_a_call_leaves_the_reply_streaming_and_a_call_ends_with_what_it_returned_last() {
         let call = |status: &str, text: &str| {
@@ -1364,8 +1273,6 @@ mod tests {
         );
     }
 
-    /// A newer Antigravity may send an update of a kind, or a part of a shape, that this version does not know. That
-    /// one is passed over and said to be, by where it was, never by what it held, and everything else is still read.
     #[test]
     fn what_cannot_be_read_is_passed_over_by_itself_and_said_to_be_without_quoting_it() {
         let steps = read_all(&[
@@ -1406,8 +1313,6 @@ mod tests {
         assert_eq!(translator.update(Some(&other)), [Step::Skipped("an update for another session".to_owned())]);
     }
 
-    /// A request reads as the call it is about, with the input it would run with in the order written, and names the
-    /// options that allow once, allow always, and reject once.
     #[test]
     fn a_permission_request_names_its_call_its_input_in_order_and_its_once_options() {
         let mut translator = Translator::new("s");
@@ -1432,8 +1337,6 @@ mod tests {
         );
     }
 
-    /// A request that names only its call shows what the call's updates said it would run; where the request says
-    /// it too, the request wins.
     #[test]
     fn a_request_that_names_only_its_call_shows_the_input_the_calls_updates_gave() {
         let mut translator = Translator::new("s");
@@ -1453,9 +1356,6 @@ mod tests {
         assert_eq!(own.detail, "CommandLine: ls");
     }
 
-    /// A call is of the daemon's own tool server, which Auto and Auto-accept edits allow unasked, only as T3 Code
-    /// tells one: by its title naming the server and one of the daemon's tools, or by the server and tool
-    /// `call_mcp_tool` names; never a command, another server's tool, or a tool the daemon does not serve.
     #[test]
     fn only_a_call_of_one_of_the_daemons_own_tools_is_taken_for_one() {
         let ours = |title: &str, input: Value| {
@@ -1473,8 +1373,6 @@ mod tests {
         assert!(!ours("Run mcp_lithium_rm", json!({})));
     }
 
-    /// What is known of a call is kept until the turn ends, so a request about a call that has already ended still
-    /// shows its title and input.
     #[test]
     fn a_request_about_a_call_that_has_ended_shows_what_was_known_of_it() {
         let mut translator = Translator::new("s");
@@ -1491,7 +1389,6 @@ mod tests {
         assert_eq!(translator.end(), [], "a call that ended is ended again");
     }
 
-    /// Content of a shape the types do not expect costs only itself: the update's status still ends the call.
     #[test]
     fn content_of_an_unexpected_shape_costs_only_itself() {
         let steps = read_all(&[
@@ -1509,7 +1406,6 @@ mod tests {
         );
     }
 
-    /// A call still open as the turn ends well ends with what it had returned.
     #[test]
     fn a_call_open_as_the_turn_ends_well_ends_with_what_it_had_returned() {
         let mut translator = Translator::new("s");
@@ -1536,7 +1432,6 @@ mod tests {
         assert_eq!(why, "a permission request that is not of the expected shape");
     }
 
-    /// How Antigravity speaks the protocol is read as far as Lithium needs it, whatever else the answer holds.
     #[test]
     fn the_answer_to_initialize_says_the_version_and_how_a_session_is_resumed_or_else_nothing() {
         let read = |answer: Value| initialized(&raw(&answer));
@@ -1567,8 +1462,6 @@ mod tests {
         assert_eq!(opened(&raw(&json!({}))), None);
     }
 
-    /// Only Antigravity saying the turn ended as it should is success: any other reason, one Lithium does not know,
-    /// or none, fails the turn, saying why.
     #[test]
     fn a_turn_ends_well_only_when_antigravity_says_it_ended_as_it_should() {
         let ended = |answer: Value| turn_ended(&raw(&answer));

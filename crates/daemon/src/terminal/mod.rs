@@ -1,22 +1,7 @@
-//! A thread's terminal: a shell the daemon runs in the thread's folder, on a pseudo-terminal it holds, so that the
-//! shell and what it runs go on whether or not a client follows them, and a client that comes back finds them as
-//! they stand.
-//!
-//! A thread of its own relays each terminal, as a terminal emulator does: it waits on the terminal, takes what its
-//! programs write into the terminal's [`Screen`] and hands it to every follower as it goes, and writes what they type.
-//! A follower that falls behind is sent the screen as it stands instead of what it missed, which the screen's size
-//! bounds however much was written.
-//!
-//! The shell leads a session of its own whose controlling terminal is the terminal, and ends as that session: once
-//! the shell exits, or the terminal is dropped, every process left in the session is asked to end, as a terminal
-//! that closes asks it, and then killed. Only then is the terminal taken to have ended.
-//!
-//! What a terminal showed lives exactly as long as the terminal runs, and then only until each follower that was
-//! following it as it ended has been handed its last screen, or has left: the screen, the output on its way to the
-//! followers, what was typed, the pseudo-terminal, and the relay all go as it ends, and each follower holds the last
-//! screen, once, until it has handed it on. A follower that comes after the end is told only that it ended.
-//!
-//! What passes through a terminal is content, as the conversation is: none of it reaches the daemon's log.
+//! What passes through a terminal is content, as the conversation is: none of it reaches the daemon's log. What a
+//! terminal showed is kept only while it runs, and then only until each follower present at its end has been handed its
+//! last screen or has left. A follower that falls behind is sent the screen as it stands instead of what it missed, so
+//! the screen's size bounds what it is sent however much was written.
 
 mod pty;
 mod screen;
@@ -37,41 +22,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use tokio::sync::{broadcast, oneshot};
 
-/// The most a terminal's programs' output is read in one go before it is handed on: enough that a burst of output
-/// goes in few messages, and little enough that each message is soon sent.
 const READ_AT_ONCE: usize = 16 * 1024;
 
-/// The most typed bytes that may wait for the terminal to take them. Beyond that the terminal's programs are not
-/// reading what is typed, and what more is typed is dropped.
+/// Beyond this the terminal's programs are not reading what is typed, and more typing is dropped.
 const TYPED_WAITING: usize = 1 << 20;
 
-/// The most messages a follower may fall behind by, each up to [`READ_AT_ONCE`] of output, before it is sent the
-/// screen as it stands instead.
 const OUTPUT_BACKLOG: usize = 64;
 
-/// How a daemon starts its threads' terminals, and ends them.
 #[derive(Clone)]
 pub struct Terminals {
     groups: Groups,
     shell: Shell,
-    /// The name the next terminal started is given.
     next: Arc<AtomicU64>,
 }
 
 impl Terminals {
-    /// Terminals that run the user's shell as a login shell, as a terminal emulator runs it.
     pub fn login() -> Self {
         Self::running(Shell::Login)
     }
 
-    /// Terminals that run `argv`, the program and its arguments, as it is.
     pub fn with_shell(argv: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
         let argv: Vec<OsString> = argv.into_iter().map(Into::into).collect();
         assert!(!argv.is_empty(), "a shell is a program");
         Self::running(Shell::Given(argv))
     }
 
-    /// These terminals, whose sessions' processes have `asked_to_end` to end once asked, for a test.
     #[cfg(test)]
     fn asked_to_end_within(self, asked_to_end: std::time::Duration) -> Self {
         Self { groups: Groups::asked_to_end_within(asked_to_end), ..self }
@@ -82,27 +57,20 @@ impl Terminals {
         Self { groups: Groups::default(), shell, next }
     }
 
-    /// Starts no more terminals, and ends every one running, and every process in its session. It returns once each
-    /// has ended, which each ending bounds.
     pub async fn stop(&self) {
         self.groups.stop().await;
     }
 
-    /// Kills every process in every terminal's session at once, for a daemon that cannot wait any longer.
     pub fn kill_now(&self) {
         self.groups.kill_all();
     }
 
-    /// Ends every terminal `thread` has had that has yet to end, and returns once each has, with whether every process
-    /// in their sessions is known to have ended, as [`Groups::end_all_of`] says.
     pub(crate) async fn end_all_of(&self, thread: ThreadId) -> bool {
         self.groups.end_all_of(thread).await
     }
 
-    /// Starts a terminal of `thread` of `size` whose shell runs in `folder`. It tells `told` that it runs, with
-    /// `true`, and then once it has ended, with `false`, holding nothing of the terminal either time; so it may tell
-    /// it has ended after another terminal started in its place has told it runs. Must be called inside a Tokio
-    /// runtime.
+    /// `told` is called holding nothing of the terminal, so its `false` may come after another terminal started in its
+    /// place has told `true`. Must be called inside a Tokio runtime.
     pub(crate) fn start(
         &self,
         thread: ThreadId,
@@ -113,7 +81,6 @@ impl Terminals {
         self.start_waiting(thread, folder, size, told, pty::wait)
     }
 
-    /// Starts a terminal as [`Terminals::start`] does, whose relay waits on it with `wait`.
     fn start_waiting(
         &self,
         thread: ThreadId,
@@ -145,7 +112,7 @@ impl Terminals {
         let state = State { stage: Stage::Running(live), followers: Vec::new(), next_follower: 0, ends: Some(ends) };
         let shared = Arc::new(Shared { id, state: Mutex::new(state), closed: Condvar::new() });
         let ending = shared.clone();
-        // How the shell exited is the user's to see, in the terminal, and no one else's.
+        // How the shell exited is the user's to see, in the terminal, so it is not logged.
         tokio::spawn(async move {
             if !shell.session_ended_when(asked).await {
                 eprintln!(
@@ -166,35 +133,28 @@ impl Terminals {
     }
 }
 
-/// A thread's terminal, which runs until its shell exits or it is dropped, which ends every process in its session.
+/// Dropping it ends every process in its session.
 pub(crate) struct Terminal {
     shared: Arc<Shared>,
 }
 
 impl Terminal {
-    /// The terminal's name, which no other terminal's is.
     pub(crate) fn id(&self) -> TerminalId {
         self.shared.id
     }
 
-    /// Whether the terminal has ended, its shell having exited and every process in its session been ended.
     pub(crate) fn ended(&self) -> bool {
         matches!(self.shared.lock().stage, Stage::Ended)
     }
 
-    /// Opens the terminal from a client whose room for it is `size`, which drives it from now on. The follower types
-    /// into it and resizes it; the feed hands on the terminal as it stands, then each change to it.
     pub(crate) fn open(&self, size: TerminalSize) -> (Following, Feed) {
         self.join(size, |followers, follower| followers.push(follower))
     }
 
-    /// Follows the terminal as [`Terminal::open`] does, from a client that drives it only once every other follower
-    /// has left, or once it types into it.
     pub(crate) fn follow(&self, size: TerminalSize) -> (Following, Feed) {
         self.join(size, |followers, follower| followers.insert(0, follower))
     }
 
-    /// Adds a follower whose room is `size`, which `place` puts among the others.
     fn join(&self, size: TerminalSize, place: impl FnOnce(&mut Vec<Follower>, Follower)) -> (Following, Feed) {
         let mut state = self.shared.lock();
         let id = state.next_follower;
@@ -212,17 +172,15 @@ impl Drop for Terminal {
     }
 }
 
-/// A client's following of a terminal. The client that last opened it or typed into it, of those that follow it,
-/// drives it: the terminal takes its size, and only its replies to what the terminal's programs ask of a terminal
-/// reach them.
+/// The follower that last opened or typed into the terminal drives it: the terminal takes its size, and only its
+/// replies to what the programs ask of a terminal reach them.
 pub(crate) struct Following {
     shared: Arc<Shared>,
     id: u64,
 }
 
 impl Following {
-    /// Hands `bytes` to the terminal's programs, as typed, which makes this follower the terminal's driver; or as
-    /// a `reply` to what they asked of the terminal, only if it drives the terminal already.
+    /// Typing makes this follower the driver; a `reply` reaches the programs only from the driver.
     pub(crate) fn type_in(&self, bytes: &[u8], reply: bool) {
         let mut state = self.shared.lock();
         if reply && !state.drives(self.id) {
@@ -238,8 +196,6 @@ impl Following {
         live.wake.wake();
     }
 
-    /// Takes `size` as this follower's room for the terminal, which the terminal takes if this follower drives it,
-    /// and else once it does.
     pub(crate) fn resize(&self, size: TerminalSize) {
         let mut state = self.shared.lock();
         if let Some(follower) = state.followers.iter_mut().find(|follower| follower.id == self.id) {
@@ -257,28 +213,20 @@ impl Drop for Following {
     }
 }
 
-/// What a follower is handed of a terminal, in order.
 pub(crate) struct Feed {
     shared: Arc<Shared>,
     id: u64,
     now: Now,
 }
 
-/// Where a feed has come to.
 enum Now {
-    /// It has handed on nothing yet.
     Starting,
-    /// It hands on each change to the terminal, from these.
     Following(broadcast::Receiver<TerminalEvent>),
-    /// The terminal has ended, which it is yet to say.
     Ending,
     Done,
 }
 
 impl Feed {
-    /// What the follower is handed next: the terminal as it stands, then each change to it, or the terminal as it
-    /// stands again in place of the changes the follower fell too far behind to be handed; and once it has ended,
-    /// the terminal as it stood then, if the follower was following it as it ended, and that it ended. Then `None`.
     pub(crate) async fn next(&mut self) -> Option<TerminalEvent> {
         loop {
             let received = match &mut self.now {
@@ -320,13 +268,11 @@ impl Feed {
     }
 }
 
-/// What the terminal's relay and its followers share.
 struct Shared {
     id: TerminalId,
     /// Held only to read or change the terminal, never while waiting on anything or telling anything outside it, so
-    /// that whatever holds a lock of its own as it reaches for a terminal, as the daemon's table of threads is held as
-    /// a terminal is opened, followed, or dropped, never waits on what the terminal tells: the relay tells that it runs
-    /// and that it has ended, which takes the thread's record, without it. While it is held nothing is reached but the terminal's own screen, pipes, and channels.
+    /// that whatever holds a lock of its own as it reaches for a terminal, as the daemon's table of threads does, never
+    /// waits on what the terminal tells.
     state: Mutex<State>,
     /// Told when every process in the shell's session has ended.
     closed: Condvar,
@@ -334,7 +280,7 @@ struct Shared {
 
 struct State {
     stage: Stage,
-    /// The clients that follow the terminal, the one that drives it last.
+    /// The driver is last.
     followers: Vec<Follower>,
     next_follower: u64,
     /// Dropped to ask that every process in the shell's session end.
@@ -344,11 +290,9 @@ struct State {
 struct Follower {
     id: u64,
     size: TerminalSize,
-    /// The terminal as it stood when it ended, while the follower is yet to be handed it.
     last: Option<Arc<Last>>,
 }
 
-/// The terminal as it stood when it ended, as a screen.
 struct Last {
     size: TerminalSize,
     screen: Bytes,
@@ -356,25 +300,19 @@ struct Last {
 
 enum Stage {
     Running(Live),
-    /// Every process in the shell's session has ended, and the relay is to read what they last wrote and end.
     Closing(Live),
     Ended,
 }
 
-/// What a terminal holds while it runs.
 struct Live {
     screen: Screen,
     events: broadcast::Sender<TerminalEvent>,
-    /// What has been typed that the terminal has yet to take.
     typed: Vec<u8>,
-    /// The size the terminal is to take, which the relay gives it.
     asked: Option<TerminalSize>,
-    /// Wakes the relay to what has changed.
     wake: Arc<Wake>,
 }
 
 impl Live {
-    /// The terminal `terminal` as it stands, as a screen.
     fn now(&self, terminal: TerminalId) -> TerminalEvent {
         TerminalEvent::Screen { terminal, size: self.screen.size(), screen: Bytes(self.screen.snapshot()) }
     }
@@ -385,7 +323,6 @@ impl State {
         self.followers.last().is_some_and(|follower| follower.id == id)
     }
 
-    /// Makes the follower `id` the driver.
     fn lead(&mut self, id: u64) {
         if let Some(at) = self.followers.iter().position(|follower| follower.id == id) {
             let follower = self.followers.remove(at);
@@ -393,7 +330,6 @@ impl State {
         }
     }
 
-    /// Asks that the terminal take its driver's size, if it has a driver whose size it has not.
     fn fit(&mut self) {
         let wanted = self.followers.last().map(|follower| follower.size);
         let Stage::Running(live) = &mut self.stage else { return };
@@ -410,7 +346,6 @@ impl Shared {
         self.state.lock().expect("the terminal is consistent")
     }
 
-    /// Takes every process in the shell's session to have ended, or been given up on, and has the relay end.
     fn close(&self) {
         let mut state = self.lock();
         state.stage = match std::mem::replace(&mut state.stage, Stage::Ended) {
@@ -424,11 +359,8 @@ impl Shared {
     }
 }
 
-/// Relays the terminal whose master is `master`, waiting on it, and on `wake`, with `wait`, until every process in
-/// its shell's session has ended, then reads what they last wrote, takes the terminal to have ended, which its
-/// followers are told, and then tells `told`. It tells `told` first that it runs. A wait that fails ends the shell's session first, as only a
-/// terminal whose session has ended has ended. The master closes as it returns, which hangs up the terminal on any
-/// process that left the session but kept it.
+/// A wait that fails ends the shell's session first, as only a terminal whose session has ended has ended. The master
+/// closes as this returns, which hangs up the terminal on any process that left the session but kept it.
 fn relay(
     shared: &Shared,
     master: File,
@@ -438,7 +370,7 @@ fn relay(
 ) {
     told(true);
     let mut buffer = vec![0; READ_AT_ONCE];
-    // Whether the terminal is open: once every process holding it has closed it, the master says no more.
+    // Once every process holding the terminal has closed it, the master says no more.
     let mut open = true;
     loop {
         let writing = {
@@ -490,27 +422,20 @@ fn relay(
     told(false);
 }
 
-/// Where a daemon's count of the terminals it starts begins, chosen at random for each run of the daemon, so that the
-/// names one run gives are, but by a chance too small to matter, none another run on the same state gives. Chosen as
-/// the standard library seeds each hash table's keys, from the system's randomness.
+/// Random for each run of the daemon, so that the names one run gives are, but by a chance too small to matter, none
+/// another run on the same state gives.
 fn first_name() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     std::collections::hash_map::RandomState::new().build_hasher().finish()
 }
 
-/// What reading the master found.
 #[derive(PartialEq, Eq)]
 enum Taken {
-    /// Output, which was handed on.
     Some,
-    /// Nothing yet.
     None,
-    /// The terminal has closed, or cannot be read.
     Closed,
 }
 
-/// Reads what the terminal's programs wrote, up to `buffer`'s length, takes it into the screen, and hands on what the
-/// screen gives back of it.
 fn read(shared: &Shared, mut master: &File, buffer: &mut [u8]) -> Taken {
     let (mut filled, mut closed) = (0, false);
     while filled < buffer.len() {
@@ -547,7 +472,6 @@ fn read(shared: &Shared, mut master: &File, buffer: &mut [u8]) -> Taken {
     }
 }
 
-/// Writes as much of what was `typed` as the terminal takes now.
 fn write(typed: &mut Vec<u8>, mut master: &File) {
     while !typed.is_empty() {
         match master.write(typed) {
@@ -560,7 +484,6 @@ fn write(typed: &mut Vec<u8>, mut master: &File) {
     }
 }
 
-/// Gives the terminal `size`, and tells the followers, from whom the output that follows is drawn at it.
 fn resize(live: &mut Live, master: &File, size: TerminalSize) {
     if let Err(error) = pty::set_size(master, size) {
         eprintln!("lithiumd: a terminal could not be resized: {error}");

@@ -1,12 +1,6 @@
-//! Measures what the daemon's storage writes to disk against what it keeps, so the result can be set beside the 37
-//! bytes written per byte kept measured in T3 Code. Each load is a real daemon serving a real client over its
-//! socket, with a home on disk of its own under the directory given.
+//! Measures what the daemon's storage writes to disk against what it keeps, with a real daemon serving a real client.
 //!
-//! The clock is Tokio's paused clock, which jumps ahead whenever every task is waiting on it, so a reply streams at
-//! a real agent's pace and the daemon combines appends exactly as it would, while a load of many minutes runs in
-//! seconds. The kernel's own writeback runs on the real clock and so would never fall due, and each writeback
-//! makes the next append to a file dirty its last pages again; the run stands in for it by syncing every thread
-//! file once each [`WRITEBACK`] of the paused clock.
+//! On Tokio's paused clock, so a reply streams at a real agent's pace while a load of many minutes runs in seconds.
 //!
 //! The directory must be on a disk: the kernel counts no writes for a file in memory, such as on tmpfs.
 
@@ -21,8 +15,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-/// How often the kernel writes a file's dirty pages back while it is in use: no later than this after they were
-/// dirtied, by Linux's default `vm.dirty_expire_centisecs`.
+/// Linux's default `vm.dirty_expire_centisecs`.
 const WRITEBACK: Duration = Duration::from_secs(30);
 
 fn main() -> ExitCode {
@@ -114,15 +107,13 @@ impl Measurement {
     }
 }
 
-/// Measures `turns` turns of a thread on the agent registered in `agents` as `agent`, of a daemon whose home is
-/// `directory`.
 fn measure(directory: &Path, agents: Agents, agent: &str, turns: usize) -> std::io::Result<Measurement> {
     let socket_path = std::env::temp_dir().join(format!("lithium-measure-{}.sock", std::process::id()));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build()?;
     let before = counter::bytes_written()?;
     let store = Store::open(directory)?;
     let state = Home::at(directory).userdata();
-    // The thread works in the daemon's own home, which is there now, named as the daemon names a folder.
+    // Canonical, as the daemon names a folder; the store has made the directory by now.
     let folder = std::fs::canonicalize(directory)?;
     let (thread, lasted) = runtime.block_on(async {
         let started = tokio::time::Instant::now();
@@ -169,7 +160,8 @@ fn measure(directory: &Path, agents: Agents, agent: &str, turns: usize) -> std::
     Ok(Measurement { lasted, written, thread_files, content_files, content_count, kept, text, referred })
 }
 
-/// Syncs every file in `threads` once each [`WRITEBACK`], as the kernel's writeback would.
+/// Stands in for the kernel's writeback, which runs on the real clock and so never falls due on the paused one. Each
+/// writeback makes the next append dirty a file's last pages again.
 async fn write_back(threads: PathBuf) {
     loop {
         tokio::time::sleep(WRITEBACK).await;
@@ -179,8 +171,6 @@ async fn write_back(threads: PathBuf) {
     }
 }
 
-/// Starts a thread on `agent` in `folder` and sends it `turns` messages as a client, each once the last is answered,
-/// and returns the thread as the client holds it at the end.
 async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> std::io::Result<Thread> {
     let (reader, mut writer) = UnixStream::connect(socket).await?.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -230,8 +220,6 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
     Ok(thread)
 }
 
-/// An agent working as a coding agent does: long replies streamed in small pieces, with tools' outputs and
-/// screenshots between them.
 struct Working {
     turns: usize,
     words: Words,
@@ -279,7 +267,7 @@ impl Agent for Working {
     }
 }
 
-/// Streams `text` to a new item a piece at a time, about 65 pieces a second, as a provider streams tokens.
+/// About 65 pieces a second, as a provider streams tokens.
 async fn stream(turn: &mut Turn, text: &str) {
     let item = turn.start_item(ItemKind::AssistantText, "");
     for piece in text.split_inclusive([' ', '\n']) {
@@ -289,8 +277,6 @@ async fn stream(turn: &mut Turn, text: &str) {
     turn.complete(item);
 }
 
-/// Text that reads, in its proportions, like an agent's: words, code, quotes, and line breaks. A seeded xorshift
-/// makes every run the same.
 struct Words(u64);
 
 const VOCABULARY: &[&str] = &[
@@ -351,7 +337,6 @@ impl Words {
         low + self.next() as usize % (high - low)
     }
 
-    /// Prose of `low` to `high` bytes, in sentences and paragraphs.
     fn prose(&mut self, low: usize, high: usize) -> String {
         let length = self.between(low, high);
         let mut text = String::new();
@@ -367,7 +352,6 @@ impl Words {
         text
     }
 
-    /// A tool's output of `low` to `high` bytes, in lines.
     fn output(&mut self, low: usize, high: usize) -> String {
         let length = self.between(low, high);
         let mut text = String::new();

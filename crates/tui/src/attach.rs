@@ -1,8 +1,6 @@
-//! The files the user attaches to a message, read on the interface's machine, as the daemon may run on another. A
-//! terminal cannot hand a program an image by an ordinary paste, so the interface takes them as the terminal programs
-//! of Claude Code and Codex do: a paste that is nothing but the paths of files, as a terminal pastes a file dropped on
-//! it, attaches those files; ctrl+v attaches the image on the clipboard, which OpenTUI reads from the system's
-//! clipboard; and, as in T3 Code, a paste of 32 KiB or more of text is attached as a text file.
+//! Files are read on the interface's machine, as the daemon may run on another. A terminal cannot hand a program an
+//! image by an ordinary paste, so a paste of nothing but the paths of files, as a terminal pastes a file dropped on it,
+//! attaches those files.
 
 use lithium_protocol::{Attachment, Bytes, Upload};
 use opentui::native::ClipboardOutcome;
@@ -10,36 +8,24 @@ use std::path::{Path, PathBuf};
 
 const MIB: usize = 1024 * 1024;
 
-/// The most files a message may have attached, as in T3 Code.
 const MOST_FILES: usize = 100;
 
-/// The largest image, as in T3 Code.
 const IMAGE_MOST: usize = 10 * MIB;
 
-/// The most a message's images may take in all, as in T3 Code.
 const IMAGES_MOST: usize = 80 * MIB;
 
-/// The largest file that is not an image, as in T3 Code.
 const FILE_MOST: usize = 50 * MIB;
 
-/// The least pasted text, in bytes or characters, that is attached as a file rather than typed in, as in T3 Code.
 const PASTE_ATTACHED: usize = 32 * 1024;
 
-/// What a paste into the message box comes to.
 pub enum Pasted {
-    /// Files to attach, as the paste named them.
     Files(Vec<Upload>),
-    /// Text to attach as a file, being long.
     Long(Upload),
-    /// Text to type in.
     Text,
-    /// Files it named that cannot be attached, for this reason, in words for the user.
     Refused(String),
 }
 
-/// What `text`, pasted into a message box whose message has `attached` already, comes to: the files it names, if it
-/// is nothing but the paths of files that are there, as a terminal pastes a file dropped on it; else, if it is long,
-/// itself, as a text file; else text to type in. `home` is the user's home directory, which `~` names.
+/// `home` is the user's home directory, which `~` names.
 pub fn pasted(text: &str, attached: &[Upload], home: Option<&str>) -> Pasted {
     if let Some(paths) = paths(text, home) {
         let mut files = Vec::new();
@@ -66,8 +52,6 @@ pub fn pasted(text: &str, attached: &[Upload], home: Option<&str>) -> Pasted {
     }
 }
 
-/// The image the clipboard gave, as `outcome`, when read as one of [`CLIPBOARD_IMAGES`], to attach to a message that
-/// has `attached` already, or why there is none to attach, in words for the user.
 pub fn clipboard_image(outcome: ClipboardOutcome, attached: &[Upload]) -> Result<Upload, String> {
     let (media_type, bytes) = clipboard(outcome)?;
     let extension = media_type.strip_prefix("image/").unwrap_or("png");
@@ -79,7 +63,6 @@ pub fn clipboard_image(outcome: ClipboardOutcome, attached: &[Upload]) -> Result
     }
 }
 
-/// How a file attached shows, in the message box and in the conversation: what it is, its name, and its size.
 pub fn label(name: &str, media_type: &str, size: u64, pasted: bool) -> String {
     let size = crate::conversation::size_in_words(size);
     match (pasted, media_type.starts_with("image/")) {
@@ -89,18 +72,15 @@ pub fn label(name: &str, media_type: &str, size: u64, pasted: bool) -> String {
     }
 }
 
-/// How `attachment`, a file the user attached to a message, shows, or `None` if it is not one.
 pub fn attached_label(attachment: &Attachment) -> Option<String> {
     let Attachment::File { name, media_type, size, pasted, .. } = attachment else { return None };
     Some(label(name, media_type, *size, *pasted))
 }
 
-/// How `upload` shows in the message box before it is sent.
 pub fn upload_label(upload: &Upload) -> String {
     label(&upload.name, &upload.media_type, upload.bytes.0.len() as u64, upload.pasted)
 }
 
-/// Why `more` cannot join `attached`, as T3 Code's limits say, or `None` if they can.
 fn room_for(attached: &[Upload], more: &[Upload]) -> Option<String> {
     if attached.len() + more.len() > MOST_FILES {
         return Some(format!("Not attached: a message takes at most {MOST_FILES} files."));
@@ -117,8 +97,6 @@ fn room_for(attached: &[Upload], more: &[Upload]) -> Option<String> {
         .then(|| format!("Not attached: a message's images take at most {} MiB in all.", IMAGES_MOST / MIB))
 }
 
-/// The name of text pasted as a file, as T3 Code names it: `pasted-text.txt`, or else the first of
-/// `pasted-text-2.txt`, `pasted-text-3.txt`, and on, that no file of `attached` has.
 fn pasted_name(attached: &[Upload]) -> String {
     let taken = |name: &str| attached.iter().any(|file| file.name.eq_ignore_ascii_case(name));
     if !taken("pasted-text.txt") {
@@ -127,8 +105,7 @@ fn pasted_name(attached: &[Upload]) -> String {
     (2..).map(|number| format!("pasted-text-{number}.txt")).find(|name| !taken(name)).expect("a name is free")
 }
 
-/// The files `text` names, if it is nothing but their paths, each absolute or from `~`, or a `file:` URL, quoted or
-/// with its spaces escaped as a shell would take it, and each names a file that is there.
+/// Each path is absolute or from `~`, or a `file:` URL, quoted or with its spaces escaped as a shell would take it.
 fn paths(text: &str, home: Option<&str>) -> Option<Vec<PathBuf>> {
     let words = words(text.trim())?;
     if words.is_empty() {
@@ -149,8 +126,7 @@ fn paths(text: &str, home: Option<&str>) -> Option<Vec<PathBuf>> {
         .collect()
 }
 
-/// `text` split into words as a shell splits them, at white space outside quotes, with `'` and `"` quoting and `\`
-/// escaping the next character; or `None` if a quote is left open.
+/// `None` if a quote is left open.
 fn words(text: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let (mut word, mut in_word, mut quote) = (String::new(), false, None);
@@ -188,8 +164,7 @@ fn words(text: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
-/// The path a `file:` URL's path `url` names, each `%` and its two hexadecimal digits taken as the byte they write; or
-/// `None` if that is not UTF-8.
+/// `None` if the bytes are not UTF-8.
 fn unescaped_url(url: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(url.len());
     let mut rest = url.as_bytes();
@@ -209,7 +184,6 @@ fn unescaped_url(url: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// The file at `path`, read whole, with its media type, or why it could not be read, in words for the user.
 fn read(path: &Path) -> Result<Upload, String> {
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let bytes = std::fs::read(path).map_err(|error| format!("Not attached: {name} could not be read: {error}."))?;
@@ -217,8 +191,6 @@ fn read(path: &Path) -> Result<Upload, String> {
     Ok(Upload { name, media_type, bytes: Bytes(bytes), pasted: false })
 }
 
-/// What the file at `path` that holds `bytes` is: by its extension where that names a kind T3 Code tells apart, and
-/// else text where it is UTF-8 with no NUL in it, and else bytes of no known kind.
 fn media_type(path: &Path, bytes: &[u8]) -> &'static str {
     let extension = path.extension().and_then(|extension| extension.to_str()).map(str::to_lowercase);
     let known = match extension.as_deref() {
@@ -245,10 +217,9 @@ fn media_type(path: &Path, bytes: &[u8]) -> &'static str {
     }
 }
 
-/// The image types the clipboard is read as, the most widely taken first.
+/// The most widely taken first.
 pub const CLIPBOARD_IMAGES: [&str; 5] = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"];
 
-/// What the clipboard gave, as `outcome`, when read as one of [`CLIPBOARD_IMAGES`].
 fn clipboard(outcome: ClipboardOutcome) -> Result<(String, Vec<u8>), String> {
     let why = match outcome {
         ClipboardOutcome::Read { mime_type, data } => return Ok((mime_type, data)),

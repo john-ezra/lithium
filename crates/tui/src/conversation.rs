@@ -1,9 +1,5 @@
-//! The view of one thread's conversation: the conversation and under it the messages that wait, and the permission
-//! request or the questions that ask, pinned under them. The agent's steps show gathered into runs, each run as one
-//! line, and each ended turn's work folded behind one line, as [`steps`] lays them out. It is drawn from the thread
-//! alone, as the daemon last told it, so that a client that opens the thread late draws what one that watched every
-//! event come draws; only what the user opened is its own. Of other threads it knows only where its tasks' children
-//! are, which their cards open, and it says what the user's keys asked of the daemon, or which child they open,
+//! Drawn from the thread alone, as the daemon last told it, so that a client that opens the thread late draws what one
+//! that watched every event draws; only what the user opened is its own. It says what the user's keys ask of the daemon
 //! rather than act on it.
 
 use crate::agents::elapsed;
@@ -34,122 +30,89 @@ use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-/// What a key did in the conversation.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Key {
-    /// Nothing: the key is the message box's.
     Passed,
-    /// Taken, asking the daemon for nothing.
     Taken,
-    /// Taken, asking the daemon for these.
     Sends(Vec<ClientMessage>),
-    /// Taken, opening this thread, the child of a task's card, in the page's place.
     Opens(ThreadAt),
 }
 
-/// Said by the conversation shown when it comes to be scrolled away from its end, or back to it, or to be longer than
-/// its rows, or no longer, which the page's keys follow.
+/// Sent when the conversation is scrolled away from its end or back to it, or comes to be longer than its rows or no
+/// longer.
 pub struct Scrolled;
 
-/// A thread's conversation, and the widgets that show it.
 pub struct Conversation {
-    /// The conversation itself, for the timer that has the answer keys act.
+    /// For the timer that has the answer keys act.
     me: Weak<RefCell<Conversation>>,
-    /// The thread as the daemon last told it, from which everything shown is drawn.
     thread: Thread,
-    /// Whether the daemon can be reached, without which no key asks it for anything.
     reachable: bool,
-    /// Whether the conversation is on screen with the keyboard, which the answer keys' moment counts only while it is.
+    /// On screen with the keyboard. The answer keys' moment counts only while it is.
     showing: bool,
-    /// The rows the page gives the conversation and the panel's parts.
     given: page::Rows,
-    /// Where it draws, and the room's width as the conversation was last drawn for it.
     room: Room,
     width: u16,
-    /// The request or the questions that ask, as the panel shows them.
     asking: Option<Asking>,
-    /// What asks in each thread under this one, the tasks it delegated and theirs, which asks in the panel after the
-    /// thread's own.
+    /// Includes what asks in the tasks' own tasks, at any depth.
     delegated: Vec<Delegated>,
-    /// What the message box holds, which the questions that ask may be replied to in.
     typed: String,
     /// Counts each start of the answer keys' moment, so that only the timer of the latest has them act.
     arming: u64,
     column: View,
-    /// How each item of the thread shows.
     items: HashMap<ItemId, Shown>,
-    /// How many of the thread's items have been given a way to show, which they are in order.
+    /// The first `drawn` of the thread's items, in order, have been given a way to show.
     drawn: usize,
-    /// Where each item given a way to show is among the thread's items, which only a rewind changes.
+    /// Only a rewind changes it.
     at: HashMap<ItemId, usize>,
-    /// The runs of the thread's steps, as [`steps::layout`] last laid them out.
     runs: Vec<Run>,
-    /// The line of each run that shows as a line of its own, by the step that leads it.
+    /// By the step that leads the run.
     run_lines: HashMap<ItemId, RunLine>,
-    /// The step that leads the run each step is one of, for each step of a run that shows as a line of its own.
+    /// For each step of a run shown as a line of its own, the step that leads that run.
     gathered: HashMap<ItemId, ItemId>,
-    /// The folds of the turns that ended, as [`steps::layout`] last laid them out.
     folds: Vec<Fold>,
-    /// The line of each fold, by the message it shows under.
+    /// By the message the fold shows under.
     fold_lines: HashMap<ItemId, FoldLine>,
-    /// Under each message that may open a turn or part of one, the place where a fold's line shows, which shows only
-    /// while it holds one.
+    /// By message; each shows only while it holds a fold's line.
     under: HashMap<ItemId, View>,
-    /// The fold, by the message it shows under, that hides each item it hides while closed.
+    /// For each item a fold hides while closed, the message that fold shows under.
     folded: HashMap<ItemId, ItemId>,
-    /// The fold, by the message it shows under, that hides each task's card it hides while closed.
+    /// For each task's card a fold hides while closed, the message that fold shows under.
     folded_cards: HashMap<u32, ItemId>,
-    /// The calls the cards stand for, as [`steps::layout`] last laid them out, which show nothing of their own.
     delegations: steps::Delegations,
-    /// The folds opened, by the message each shows under.
+    /// By the message each shows under.
     opened_folds: HashSet<ItemId>,
-    /// The card of each task the thread delegated, by the task's number, in the group of those after the same item.
+    /// By the task's number.
     cards: HashMap<u32, Card>,
-    /// The groups of the cards, each of the tasks started after one item, in the order they came.
+    /// In the order they came, each holding the tasks started after one item.
     groups: Vec<CardGroup>,
-    /// The groups opened to their cards, by the first task of each.
+    /// By the first task of each.
     opened_groups: HashSet<u32>,
-    /// Where the children of the thread's tasks are, which their cards open.
     children: Children,
-    /// The time, in seconds since the Unix epoch, by which a task that runs is said to have run so long.
+    /// Seconds since the Unix epoch.
     now: Rc<dyn Fn() -> u64>,
-    /// The line the mark is on while the user chooses among the steps.
     marked: Option<Mark>,
-    /// The steps opened: a call shows what ran whole and all that came of it, and thinking all it says.
     opened: HashSet<ItemId>,
-    /// The runs opened to their steps, by the step that leads each.
+    /// By the step that leads each.
     opened_runs: HashSet<ItemId>,
-    /// The line of each step and of each run, which a click opens or closes.
     steps: Window<Mark>,
-    /// The content kept by the daemon that opened calls asked for, by its hash.
     contents: HashMap<ContentHash, Fetched>,
-    /// Under the conversation, the live line of the turn that runs while its agent's provider is starting it after it
-    /// has opened, as T3 Code's live row shows a provider's startup phase.
     starting: Text,
-    /// Under the conversation, shown only while a message waits.
     waiting: View,
-    /// How the messages that wait show, oldest first.
+    /// Oldest first.
     waiting_messages: Vec<WaitingRow>,
-    /// The user's waiting message the message box edits, if it edits one.
     editing: Option<Editing>,
-    /// What find found, while it looks for something.
     finding: Option<Finding>,
     scroll: ScrollBox,
     /// Holds the scrolled conversation, and the rows kept clear above and below it.
     around: View,
     panel: Panel,
-    /// The conversation, scrolled, above the panel.
     pub view: View,
-    /// Each item drawn, in the order drawn, for the tests to count.
     #[cfg(test)]
     redrawn: Vec<ItemId>,
 }
 
 impl Conversation {
-    /// The view of `thread`'s conversation, scrolled to its end, whose keys ask nothing of the daemon unless it is
-    /// `reachable`, and whose tasks' children are where `children` says. It is not yet on screen, as
-    /// [`Conversation::set_showing`] says it is, nor given rows, as [`Conversation::fit`] gives them, and its answer
-    /// keys act only once the request that asks has been on screen with them for a moment, whatever showed before.
+    /// Not on screen until [`Conversation::set_showing`] says it is, nor given rows until [`Conversation::fit`].
     pub fn new(
         app: &App,
         room: &Room,
@@ -220,7 +183,6 @@ impl Conversation {
         });
         conversation.borrow_mut().draw_afresh(app);
         scroll.scroll_to_bottom();
-        // The page's keys hold those that scroll, and the one back to the end, only while they would move it.
         let (me, proxy, told) = (Rc::downgrade(&conversation), app.proxy(), Cell::new((false, false)));
         scroll.on_scroll(move |_, _| {
             let Some(conversation) = me.upgrade() else { return };
@@ -237,7 +199,6 @@ impl Conversation {
         &self.thread
     }
 
-    /// Takes it that the message box holds `typed`.
     pub fn set_typed(&mut self, app: &App, typed: String) {
         if self.typed != typed {
             self.typed = typed;
@@ -245,21 +206,16 @@ impl Conversation {
         }
     }
 
-    /// Whether what asks is a request that enter denies with the words the message box holds, as it does while the
-    /// daemon can be reached.
     pub fn takes_words(&self) -> bool {
         let takes = |item: &Item| item.request.as_ref().is_some_and(|request| request.takes.words);
         self.reachable && self.asking_item().is_some_and(|(_, item)| takes(item))
     }
 
-    /// Takes it that the daemon can be asked about the thread, or that it cannot.
     pub fn set_reachable(&mut self, app: &App, reachable: bool) {
         self.reachable = reachable;
         self.draw_panel(app);
     }
 
-    /// Takes the children of the thread's tasks to be where `children` says, as the machines linked to change, and
-    /// draws again each card, which says whether it opens its child.
     pub fn set_children(&mut self, app: &App, children: Children) {
         self.children = children;
         if self.marked.is_some_and(|mark| !self.marks().contains(&mark)) {
@@ -270,24 +226,20 @@ impl Conversation {
         }
     }
 
-    /// The child of the task `id`'s, if it is known, which its card opens.
     fn child(&self, id: u32) -> Option<ThreadAt> {
         self.children.of(self.thread.task(id)?)
     }
 
-    /// The columns inside the panel: the page's but for what a block across it takes.
     fn panel_room(&self) -> usize {
         usize::from(self.room.width().saturating_sub(BLOCK_SIDES))
     }
 
-    /// The columns for what the agent says and does: the page's but for the margin on its left and what it is set in
-    /// by, and on its right the scrollbar and the gap before it, kept whether or not the scrollbar shows.
+    /// The scrollbar and the gap before it are kept whether or not the scrollbar shows.
     fn conversation_room(&self) -> usize {
         usize::from(self.room.width()).saturating_sub(3 + usize::from(INDENT))
     }
 
-    /// Takes it that the conversation is on screen with the keyboard, or that something covers it or has the keyboard
-    /// beside it.
+    /// Showing is being on screen with the keyboard; not while something covers it or has the keyboard beside it.
     pub fn set_showing(&mut self, app: &App, showing: bool) {
         let was = self.in_view();
         self.showing = showing;
@@ -295,7 +247,6 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// The keys that answer what asks, as the panel names them, for the keys view; none where nothing asks.
     pub fn answer_hints(&self) -> &'static [Hint] {
         match self.asking_item() {
             Some((Asking { answering: Answering::Request, .. }, item)) => request_hints(item),
@@ -304,9 +255,7 @@ impl Conversation {
         }
     }
 
-    /// What the panel would show of the request or the question that asks, in rows at the room's width, if one
-    /// asks. Its keys want the rows that naming them takes, and a question's choices a row each with them; and none
-    /// while they cannot act or the panel is too narrow for one of them whole.
+    /// None while the keys cannot act or the panel is too narrow for one of them whole.
     pub fn wants(&self, app: &App) -> Option<page::Request> {
         let (asking, item) = self.asking_item()?;
         let room = self.panel_room();
@@ -330,20 +279,16 @@ impl Conversation {
         Some(page::Request { line: rows(line), glance: rows(glanced), keys: rows(keys) })
     }
 
-    /// Takes the rows the page gives the conversation, the gap above the panel, and the panel's parts, as `rows`
-    /// says, and draws them.
     pub fn fit(&mut self, app: &App, rows: page::Rows) {
         if self.width != self.room.width() {
             self.refit(app);
         }
         let was = self.in_view();
         self.given = rows;
-        // A row clear above the conversation and below it, wherever it is scrolled to, while it has rows to spare.
         let clear = u16::from(rows.conversation >= CLEAR_FROM);
         self.around.padding_y(clear).height(rows.conversation).visible(rows.conversation > 0);
         self.scroll.height(rows.conversation - 2 * clear);
-        // The content's own margin on the right sets it off from the scrollbar, at the page's edge, and is as wide as
-        // both where no scrollbar shows, so that a message ends in the same column either way.
+        // As wide as both where no scrollbar shows, so that a message ends in the same column either way.
         let right = if self.scrolls() { 1 } else { 2 };
         self.scroll.content_view().padding_edge(Edge::Right, right);
         self.panel.view.padding_edge(Edge::Top, rows.gap);
@@ -351,21 +296,17 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// Whether what asks is on screen with the keys that answer it, which is when their moment runs.
     fn in_view(&self) -> bool {
         self.showing && self.given.keys > 0
     }
 
-    /// Starts the answer keys' moment over if what asks came into view or left it since it `was` in view, so that the
-    /// keys never answer what the user has not seen as it stands with them.
+    /// So that the keys never answer what the user has not seen as it stands with them.
     fn seen(&mut self, app: &App, was: bool) {
         if self.in_view() != was {
             self.arm(app);
         }
     }
 
-    /// Shows `thread`, as the daemon tells it whole, in place of everything shown, and finds again in it what find
-    /// looked for, if it looked for anything.
     pub fn show(&mut self, app: &App, thread: Thread) {
         self.thread = thread;
         let sought = self.finding.take().map(|finding| finding.marking.borrow().sought.iter().collect::<String>());
@@ -375,8 +316,7 @@ impl Conversation {
         }
     }
 
-    /// Draws again, for the room's width, what is cut to it: the rows of steps, of requests, and of questions, and
-    /// the lines of runs, in one pass over the thread, since a thread may hold thousands of them.
+    /// In one pass over the thread, since a thread may hold thousands of items.
     fn refit(&mut self, app: &App) {
         let theme = app.theme();
         self.width = self.room.width();
@@ -419,7 +359,6 @@ impl Conversation {
         }
     }
 
-    /// Draws the thread afresh, in new widgets, for the room's width.
     fn draw_afresh(&mut self, app: &App) {
         self.width = self.room.width();
         self.column.clear();
@@ -445,8 +384,6 @@ impl Conversation {
         self.follow_asking(app);
     }
 
-    /// Draws the conversation again in the theme now in force, as it stood: scrolled where it was, and with what find
-    /// found, on the match it stepped to.
     pub fn retheme(&mut self, app: &App) {
         let top = self.scroll.scroll_position().1;
         let found = self.finding.take().map(|finding| {
@@ -465,10 +402,8 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// Applies `event` to the thread, and shows what it changed.
     pub fn apply(&mut self, app: &App, event: &ThreadEvent) {
         self.thread.apply(event);
-        // What a rewind took away shows no more, and what is left is drawn as a thread is when it first shows.
         if let ThreadEvent::Rewound { .. } = event {
             self.marked = None;
             self.draw_afresh(app);
@@ -488,11 +423,6 @@ impl Conversation {
         self.lay_out(app);
     }
 
-    /// Shows each item and each waiting message of the thread not yet shown, each waiting message as it now reads,
-    /// marking the one edited, and stops showing each message that no longer waits; those from the first that has
-    /// moved among the waiting are drawn again in their new order. How far the agent's provider has come in starting
-    /// the turn shows under the message the turn answers, where that message is: in place of its label while it waits,
-    /// as the daemon gives it to the agent, and else in the live line under the conversation.
     fn add_new(&mut self, app: &App) {
         let theme = app.theme();
         let waiting = &self.thread.waiting;
@@ -528,7 +458,6 @@ impl Conversation {
             let edited = editing == Some(row.id);
             let label = match (edited, message.held, starting) {
                 (true, ..) => "editing",
-                // As T3 Code says of a held queue.
                 (false, true, _) => "queue paused",
                 (false, false, Some(starting)) if given == Some(message.id) => starting,
                 (false, false, _) => "waiting",
@@ -564,9 +493,6 @@ impl Conversation {
         self.add_cards(app, None);
     }
 
-    /// Shows the card of each task the thread delegated after the item `after` that has none yet, or, with `None`, of
-    /// every task that has none yet, at the conversation's end, each in the group of the tasks whose cards show after
-    /// the same item, which comes where the first of them did.
     fn add_cards(&mut self, app: &App, after: Option<ItemId>) {
         let theme = app.theme();
         let new = |task: &&Task| !self.cards.contains_key(&task.id) && (after.is_none() || task.after == after);
@@ -593,10 +519,7 @@ impl Conversation {
         }
     }
 
-    /// Moves each card whose task now shows after another item than its group's, as when the row of the call that
-    /// delegated it gives way to it, into the group of that item, or makes its group that item's where there is none,
-    /// so that the cards stand as they do in the thread opened afresh. A row gives way only once its call has
-    /// completed, which it does once, so cards only ever join a group.
+    /// A row gives way only once its call has completed, which it does once, so cards only ever join a group.
     fn regroup(&mut self, app: &App) {
         let mut at = 0;
         while at < self.groups.len() {
@@ -626,11 +549,6 @@ impl Conversation {
         }
     }
 
-    /// Draws the card of the task `id` as the thread now has it: where it stands, how long it has run, or ran, what it
-    /// is, what it runs on, and the opening of what it came to once it has ended, or while it runs, what its provider
-    /// last said it was doing, as T3 Code's card shows either; or hides it behind a closed fold. A card whose child
-    /// is known ends its first line in a chevron, as T3 Code's card does that opens its child, and is marked while it
-    /// is the line chosen. Its group is drawn again, as what the group says of it changes with it.
     fn draw_card(&self, app: &App, id: u32) {
         let theme = app.theme();
         let (Some(card), Some(task)) = (self.cards.get(&id), self.thread.task(id)) else { return };
@@ -666,19 +584,15 @@ impl Conversation {
         }
     }
 
-    /// The time, in milliseconds since the Unix epoch.
+    /// Milliseconds since the Unix epoch.
     fn now_ms(&self) -> u64 {
         (self.now)().saturating_mul(1000)
     }
 
-    /// Whether a closed fold hides the card of the task `id`.
     fn card_folded(&self, id: u32) -> bool {
         self.folded_cards.get(&id).is_some_and(|under| !self.opened_folds.contains(under))
     }
 
-    /// Draws the group of cards at `at` among the groups: one card alone shows as itself; several show, as T3 Code
-    /// merges a run's subagents, as a line saying how many there are, with their agents, how long they ran together,
-    /// and under it how they stand, which opens to their cards. A group whose cards a closed fold hides shows nothing.
     fn draw_group(&self, app: &App, at: usize) {
         let theme = app.theme();
         let (Some(group), theme) = (self.groups.get(at), &theme) else { return };
@@ -716,7 +630,6 @@ impl Conversation {
         group.lines.under.set_text(stands.fg(color)).visible(true);
     }
 
-    /// Says again how long each task that runs has run, as time passes, on its card and its group's line.
     pub fn tick(&self, app: &App) {
         let running: Vec<u32> =
             self.thread.tasks.iter().filter(|task| task.ended.is_none()).map(|task| task.id).collect();
@@ -725,7 +638,6 @@ impl Conversation {
         }
     }
 
-    /// The way to show `item`, which joins the end of the conversation.
     fn way_to_show(&self, app: &App, item: &Item) -> Shown {
         let theme = app.theme();
         if let Some(call) = item.request.as_ref().and_then(|request| request.call)
@@ -734,7 +646,6 @@ impl Conversation {
         {
             return Shown::Through(call);
         }
-        // What the user said is a panel across the conversation, and all else is set in to where its words begin.
         let column = match item.kind {
             ItemKind::UserMessage if !self.thread.is_wake(item.id) => said(app, theme.accent),
             _ => View::new(app).column().padding_edge(Edge::Left, INDENT),
@@ -796,14 +707,11 @@ impl Conversation {
                 column.add(&line);
                 Body::Question { line, rows }
             }
-            // Words of the turn's own, which the agent did not say: why it began, how it ended, or that the agent
-            // compacted its context, which T3 Code shows among the turn's work.
             ItemKind::Wake | ItemKind::Interruption | ItemKind::Compaction => {
                 let words = Text::new(app, "").fg(theme.muted);
                 column.add(&quote(app, theme.muted, &words));
                 Body::Note(words)
             }
-            // Words of Lithium's own, warning of the turn.
             ItemKind::Notice => {
                 let words = Text::new(app, "").fg(theme.warning);
                 column.add(&quote(app, theme.warning, &words));
@@ -819,8 +727,7 @@ impl Conversation {
         Shown::Own { column, body, attached: 0 }
     }
 
-    /// Draws the item `id` as the thread now has it, or, for a request that shows through its call, the call, and the
-    /// line of the run it is one of, if that shows.
+    /// A request that shows through its call draws the call instead.
     fn draw(&mut self, app: &App, id: ItemId) {
         let id = match self.items.get(&id) {
             Some(Shown::Through(call)) => *call,
@@ -832,14 +739,11 @@ impl Conversation {
         }
     }
 
-    /// The columns a step's rows have: those of the conversation, but for the indent of a run's list where it is
-    /// one of a run that shows as a line of its own.
     fn step_room(&self, id: ItemId) -> usize {
         let indent = if self.gathered.contains_key(&id) { usize::from(GLANCE_INDENT) } else { 0 };
         self.conversation_room().saturating_sub(indent)
     }
 
-    /// Draws the item `id`, which shows in widgets of its own, as the thread now has it.
     fn draw_item(&mut self, app: &App, id: ItemId) {
         let theme = app.theme();
         let (thread, theme, room) = (&self.thread, &theme, self.step_room(id));
@@ -896,10 +800,7 @@ impl Conversation {
         self.place(id);
     }
 
-    /// Shows the item `id`, which shows in widgets of its own, where it shows anything, or else takes it out of the
-    /// conversation. The conversation's gap parts only the items that show, so one with nothing to show must take no
-    /// place. A step of a run that shows as a line of its own shows in the run's list, and the step leading it holds
-    /// the run's line; and what a closed fold hides shows nothing.
+    /// The conversation's gap parts only the items that show, so one with nothing to show must take no place.
     fn place(&self, id: ItemId) {
         let (Some(Shown::Own { column, body, .. }), Some(item)) = (self.items.get(&id), self.item_at(id)) else {
             return;
@@ -908,12 +809,10 @@ impl Conversation {
         column.visible(shows && !self.hidden(id) && !self.delegations.contains_key(&id));
     }
 
-    /// Whether a closed fold hides the item `id`.
     fn hidden(&self, id: ItemId) -> bool {
         self.folded.get(&id).is_some_and(|under| !self.opened_folds.contains(under))
     }
 
-    /// Shows or hides each item and task's card `fold` hides while closed, as it now stands.
     fn place_fold(&self, app: &App, fold: &Fold) {
         for id in &fold.hides {
             self.place(*id);
@@ -923,10 +822,9 @@ impl Conversation {
         }
     }
 
-    /// Lays the thread's work out anew, as [`steps::layout`] says it is, and shows what changed: the folds, and then
-    /// the runs, which gather only what no closed fold hides. A thread may hold thousands of items, of which an event
-    /// or a key changes only a few, so only the folds and runs that changed are drawn again, and only the items whose
-    /// place changed.
+    /// Folds before runs, since runs gather only what no closed fold hides. A thread may hold thousands of items, of
+    /// which an event or a key changes only a few, so only the folds and runs that changed are drawn again, and only
+    /// the items whose place changed.
     fn lay_out(&mut self, app: &App) {
         let steps::Layout { folds, runs, delegations } = steps::layout(&self.thread, &self.opened_folds);
         let held = self.place_held(&folds);
@@ -950,7 +848,6 @@ impl Conversation {
         if let Some(held) = held {
             self.hold_place(app, held);
         }
-        // The mark stays on the line that shows what it was on.
         let marked = match self.marked {
             Some(Mark::Step(id) | Mark::Run(id)) if self.hidden(id) => {
                 self.folded.get(&id).map(|&under| Mark::Fold(under))
@@ -978,8 +875,8 @@ impl Conversation {
         }
     }
 
-    /// Takes `folds` as the thread's folds, and shows each that changed in a line under its message, and returns the
-    /// folds that changed, as they were and as they are, whose items and cards are then to be placed again.
+    /// Returns the folds that changed, both as they were and as they are, whose items and cards are then to be placed
+    /// again.
     fn refold(&mut self, app: &App, folds: Vec<Fold>) -> Vec<Fold> {
         let (same, kept) = unchanged(&self.folds, &folds);
         let gone: Vec<Fold> = self.folds.drain(same..self.folds.len() - kept).collect();
@@ -1017,9 +914,9 @@ impl Conversation {
         refolded
     }
 
-    /// The conversation's place, as of the last frame, where it is scrolled away from its end and a fold that comes
-    /// among `folds`, closed, would move what shows: the item at the top of what shows, from the message the first such
-    /// fold shows under on, and how far below the top it starts.
+    /// Only where the conversation is scrolled away from its end and a fold among `folds`, closed, would move what
+    /// shows: the item at the top of what shows, from the first such fold's message on, and how far below the top it
+    /// starts, as of the last frame.
     fn place_held(&self, folds: &[Fold]) -> Option<(ItemId, f64)> {
         let (same, kept) = unchanged(&self.folds, folds);
         let mut came = folds[same..folds.len() - kept].iter().filter(|fold| !self.opened_folds.contains(&fold.under));
@@ -1036,8 +933,7 @@ impl Conversation {
         })
     }
 
-    /// Keeps the conversation's place `held` once the next frame has laid it out: the item held, as far below the top
-    /// of what shows as it was, or where a closed fold now hides it, the fold's line at the top.
+    /// Where a closed fold now hides the item, the fold's line goes at the top.
     fn hold_place(&self, app: &App, (id, below): (ItemId, f64)) {
         self.once_laid_out(app, move |conversation, _| {
             let top = conversation.scroll.content_view().rect().screen_y;
@@ -1054,8 +950,7 @@ impl Conversation {
         });
     }
 
-    /// Has `then` act on the conversation once the next frame has laid it out as it now stands, which until then
-    /// shows where its widgets were.
+    /// Until the next frame lays it out, the conversation shows where its widgets were.
     fn once_laid_out(&self, app: &App, then: impl Fn(&Self, &App) + 'static) {
         let (me, asked) = (self.me.clone(), app.frame_number());
         app.animate(move |cx, _| {
@@ -1069,7 +964,6 @@ impl Conversation {
         });
     }
 
-    /// Opens the fold shown under the message `under`, or closes it, as `open` says.
     fn open_fold(&mut self, app: &App, under: ItemId, open: bool) {
         let changed = if open { self.opened_folds.insert(under) } else { self.opened_folds.remove(&under) };
         let Some(fold) = self.fold_lines.get(&under).map(|line| line.fold.clone()).filter(|_| changed) else { return };
@@ -1078,8 +972,6 @@ impl Conversation {
         self.draw_fold(app, under);
     }
 
-    /// Draws the line of the fold shown under the message `under`: what the fold holds, as [`Fold::label`] says,
-    /// marked as opened or closed, as T3 Code's fold shows, muted.
     fn draw_fold(&self, app: &App, under: ItemId) {
         let theme = app.theme();
         let (Some(line), theme) = (self.fold_lines.get(&under), &theme) else { return };
@@ -1090,14 +982,11 @@ impl Conversation {
         line.lines.show(app, room, mark.fg(theme.muted), &line.fold.label(), "", true);
     }
 
-    /// Takes `runs` as the runs of the thread's steps, and shows each run that changed: one that shows as a line of
-    /// its own in a line led by its first step, which holds its steps in a list, and one that shows as its one step in
-    /// that step's own place.
     fn regather(&mut self, app: &App, runs: Vec<Run>) {
         let (same, kept) = unchanged(&self.runs, &runs);
         let gone: Vec<Run> = self.runs.drain(same..self.runs.len() - kept).collect();
         let changed = same..runs.len() - kept;
-        // What led each step of the runs that changed: a step of none of them is new, or was no step before.
+        // A step absent here is new, or was no step before.
         let mut led_before: HashMap<ItemId, ItemId> = HashMap::new();
         for step in gone.iter().flat_map(|run| &run.steps) {
             if let Some(head) = self.gathered.remove(step) {
@@ -1158,10 +1047,6 @@ impl Conversation {
         }
     }
 
-    /// Draws the line of the run that `head` leads, if it shows as a line of its own: while the turn runs, the step
-    /// the agent is on, and under it the opening of what it last thought, as T3 Code's live line shows them; once
-    /// it has ended, what it did, as [`steps::summary`] says, marked as opened or closed, and in the colour of a
-    /// failure where its last call failed, as T3 Code marks a group. Opened, its steps show under it.
     fn draw_run(&self, app: &App, head: ItemId) {
         let theme = app.theme();
         let (Some(line), theme) = (self.run_lines.get(&head), &theme) else { return };
@@ -1192,14 +1077,10 @@ impl Conversation {
         line.lines.under.set_text(rows.join("\n").fg(theme.muted)).visible(!rows.is_empty());
     }
 
-    /// The item `id` of the thread, found by where it is.
     fn item_at(&self, id: ItemId) -> Option<&Item> {
         self.thread.items.get(*self.at.get(&id)?).filter(|item| item.id == id)
     }
 
-    /// Follows what asks as it changes: draws what stopped asking and what started, and the panel, and whenever what
-    /// the panel shows of it changes, starts the answer keys' moment over and where they stand, which cancels an
-    /// allow begun, and forgets the mark and the picks of a question that no longer shows.
     fn follow_asking(&mut self, app: &App) {
         let shown = |item: &Item| {
             let replied = item.questions.as_ref().map_or(0, |questions| questions.replies.len());
@@ -1242,8 +1123,7 @@ impl Conversation {
         self.draw_panel(app);
     }
 
-    /// Starts the answer keys' moment over: they act on what asks once it has been on screen with them for
-    /// [`ARM_AFTER`].
+    /// The answer keys act on what asks once it has been on screen with them for [`ARM_AFTER`].
     fn arm(&mut self, app: &App) {
         if let Some(asking) = &mut self.asking {
             asking.armed = false;
@@ -1266,15 +1146,12 @@ impl Conversation {
         });
     }
 
-    /// What asks, and where its keys stand.
     fn asking_item(&self) -> Option<(&Asking, &Item)> {
         let asking = self.asking.as_ref()?;
         Some((asking, asked_in(&self.thread, &self.delegated, asking.thread, asking.item)?))
     }
 
-    /// Takes `delegated` as what asks in the threads under this one, each the first that asks in its thread, which
-    /// ask in the panel in that order once nothing of the thread's own does.
-    /// Says whether that changed anything.
+    /// Each is the first that asks in its thread. Says whether that changed anything.
     pub fn set_delegated(&mut self, app: &App, delegated: Vec<Delegated>) -> bool {
         let changed = self.delegated != delegated;
         if changed {
@@ -1284,8 +1161,6 @@ impl Conversation {
         changed
     }
 
-    /// The panel's line for `line`, the line of what asks, led by the title of the thread it is of, if that is one
-    /// under this thread.
     fn led(&self, app: &App, asking: &Asking, line: String) -> String {
         let delegated = self.delegated.iter().find(|delegated| delegated.thread == asking.thread);
         match (delegated, line.strip_prefix("? ")) {
@@ -1294,8 +1169,6 @@ impl Conversation {
         }
     }
 
-    /// Shows what asks in the panel, each part in the rows given it, or else hides the panel: a request's line, a
-    /// glance at its input, and its keys; or the line of the question shown, its choices, and the keys that choose.
     fn draw_panel(&self, app: &App) {
         let theme = app.theme();
         let (panel, theme, rows) = (&self.panel, &theme, self.given);
@@ -1317,8 +1190,8 @@ impl Conversation {
                 let choices = choices_shown(app, room, question, mark, &choosing.picked, &self.typed, theme);
                 for (at, choice) in choices.into_iter().enumerate() {
                     let choice = Text::new(app, choice).wrap(WrapMode::None);
-                    // Until the choices act they take no click, so that a press made before then is no click on
-                    // the choice drawn in its place once they do.
+                    // Until the choices act they take no click, so that a press made before then is no click on the
+                    // choice drawn in its place once they do.
                     if asking.armed {
                         panel.rows.row(&choice, at);
                     }
@@ -1327,7 +1200,7 @@ impl Conversation {
                 (question_line(question, at, count), &[][..], QUESTION_HINTS)
             }
         };
-        // Until the keys act their rows are kept, so that nothing moves as they come, and name nothing to click.
+        // Until the keys act their rows are kept, so that nothing moves as they come.
         let named = hint_rows(hints, room);
         let keys = match asking.armed {
             true => keys_line::stacked(
@@ -1360,8 +1233,7 @@ impl Conversation {
         panel.view.visible(true);
     }
 
-    /// Acts on `key` before the message box sees it, and says what it did. The keys that answer what asks are never
-    /// text, so the message box keeps every other key.
+    /// The keys that answer what asks are never text, so the message box keeps every other key.
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> Key {
         if self.scroll_key(key) {
             return Key::Taken;
@@ -1377,8 +1249,6 @@ impl Conversation {
         }
     }
 
-    /// Acts on `key` for the request that asks: ctrl+y allows it, ctrl+n denies it, and, where it takes them, ctrl+s
-    /// allows it for the session, and enter denies it with the words the message box holds, if it holds any.
     fn request_key(&mut self, app: &App, key: &KeyEvent) -> Key {
         let Some((&Asking { thread, item: request, armed, .. }, item)) = self.asking_item() else {
             return Key::Passed;
@@ -1399,19 +1269,15 @@ impl Conversation {
             self.draw_panel(app);
             return Key::Taken;
         }
-        // A key held down is pressed once.
         if key.kind == KeyEventKind::Repeat {
             return Key::Taken;
         }
         Key::Sends(vec![ClientMessage::Answer { thread, item: request, answer }])
     }
 
-    /// Acts on `key` for the questions that ask, the first without a reply shown: tab and shift+tab move the mark down
-    /// and up its rows, and ctrl+y chooses the row marked. Choosing a choice replies with it, or picks it or lets it go
-    /// where the question takes several, which done replies with; choosing the user's own words replies with what the
-    /// message box holds, if anything. A reply is sent at once and changes nothing here: the next question shows once
-    /// the thread holds the reply, and until then the question shown stays as it is, its keys acting. Enter is never
-    /// taken, and always sends what the message box holds as a message.
+    /// A reply is sent at once and changes nothing here: the next question shows once the thread holds the reply, and
+    /// until then the question shown keeps its keys acting. Enter is never taken; it always sends the message box as a
+    /// message.
     fn questions_key(&mut self, app: &App, key: &KeyEvent) -> Key {
         let (forward, back, choose) = (key.matches("tab"), key.matches("shift+tab"), key.matches("ctrl+y"));
         if !(forward || back || choose) {
@@ -1456,10 +1322,6 @@ impl Conversation {
         Key::Sends(vec![ClientMessage::Reply { thread: asking.thread, item: asking.item, question: at, reply }])
     }
 
-    /// Acts on a click on `row`, if it is one of the conversation's, and says what it did: on the line of a step, of
-    /// a run, of a fold, or of a group of cards, it opens it or closes it, and on a card it opens its child, as the
-    /// key that chooses does among them; on a choice of the question shown, it puts the mark there and does what
-    /// ctrl+y then does.
     pub fn point(&mut self, app: &App, row: Clicked) -> Option<Key> {
         if let Some(mark) = self.steps.pointed(row) {
             return Some(self.open_or_close(app, mark));
@@ -1472,10 +1334,6 @@ impl Conversation {
         key_named("ctrl+y").map(|choose| self.questions_key(app, &choose))
     }
 
-    /// Scrolls the conversation as `key` asks, if it is a key that scrolls it and the conversation has rows on screen,
-    /// and says whether it did: page up and page down by its rows but two, as T3 Code pages by its height but a margin
-    /// that keeps a line of what was there in sight; alt+up and alt+down by a row; and ctrl+home and ctrl+end to its
-    /// start and its end, where it follows the conversation again as it grows. None of them is the message box's.
     pub fn scroll_key(&self, key: &KeyEvent) -> bool {
         let rows = f64::from(self.given.conversation);
         if rows == 0.0 {
@@ -1494,8 +1352,6 @@ impl Conversation {
         true
     }
 
-    /// Starts choosing among the lines of the steps, as T3 Code's rows of work are each opened and closed, the mark on
-    /// the last in sight, or else the last; or, while the user chooses, ends it.
     pub fn choose_steps(&mut self, app: &App) {
         if self.marked.is_some() {
             return self.mark(app, None);
@@ -1507,10 +1363,6 @@ impl Conversation {
         }
     }
 
-    /// Acts on `key` while the user chooses among the lines of the steps, and says what it did if it took the key: up
-    /// and down move the mark to the line before or after, which they bring into sight; enter and space open the line
-    /// marked or close it, a run's to its steps and a step's to all of it, or open a card's child; and escape ends
-    /// choosing. Any other key ends choosing and then acts as it would.
     fn steps_key(&mut self, app: &App, key: &KeyEvent) -> Option<Key> {
         let marked = self.marked?;
         let marks = self.marks();
@@ -1536,8 +1388,7 @@ impl Conversation {
         Some(Key::Taken)
     }
 
-    /// The lines of the steps that show, in the order they read: each fold's, each run's that shows as a line of its
-    /// own, and while it is opened its steps', and each step's that shows alone.
+    /// In the order they read.
     fn marks(&self) -> Vec<Mark> {
         let mut marks = Vec::new();
         for item in &self.thread.items {
@@ -1563,9 +1414,6 @@ impl Conversation {
         marks
     }
 
-    /// The lines of the cards of the tasks started after the item `after` that show: the line of each group of them
-    /// that shows as a line, and while it is opened, or holds one card, each card that opens its child, as T3 Code's
-    /// card is a button only where it has a child to open.
     fn card_marks(&self, after: Option<ItemId>) -> Vec<Mark> {
         let mut marks = Vec::new();
         let shows = |group: &&CardGroup| group.after == after && !group.tasks.iter().all(|id| self.card_folded(*id));
@@ -1582,12 +1430,10 @@ impl Conversation {
         marks
     }
 
-    /// The group of cards whose first task is `lead`, by its place among the groups.
     fn group_led_by(&self, lead: u32) -> Option<usize> {
         self.groups.iter().position(|group| group.lead() == lead)
     }
 
-    /// The line `mark` is on.
     fn line_of(&self, mark: Mark) -> Option<&Text> {
         match mark {
             Mark::Fold(under) => self.fold_lines.get(&under).map(|line| &line.lines.line),
@@ -1601,21 +1447,18 @@ impl Conversation {
         }
     }
 
-    /// Whether the line `mark` is on is in sight in the conversation, as of the last frame.
+    /// As of the last frame.
     fn in_sight(&self, mark: Mark) -> bool {
         let Some(line) = self.line_of(mark) else { return false };
         let (line, sight) = (line.rect(), self.scroll.rect());
         line.screen_y >= sight.screen_y && line.screen_y < sight.screen_y + f64::from(sight.height)
     }
 
-    /// Puts the mark on the line `mark` says, bringing it into sight, or with `None` takes it away, which ends
-    /// choosing.
     fn mark(&mut self, app: &App, mark: Option<Mark>) {
         self.put_mark(app, mark);
         self.mark_in_sight();
     }
 
-    /// Puts the mark on the line `mark` says, or with `None` takes it away, and draws the lines it left and came to.
     fn put_mark(&mut self, app: &App, mark: Option<Mark>) {
         if let Some(was) = std::mem::replace(&mut self.marked, mark) {
             self.draw_marked(app, was);
@@ -1625,14 +1468,12 @@ impl Conversation {
         }
     }
 
-    /// Brings the line the mark is on into sight, as the last frame laid it out.
     fn mark_in_sight(&self) {
         if let Some(line) = self.marked.and_then(|mark| self.line_of(mark)) {
             self.scroll.scroll_into_view(line);
         }
     }
 
-    /// Draws the line `mark` is on.
     fn draw_marked(&mut self, app: &App, mark: Mark) {
         match mark {
             Mark::Fold(under) => self.draw_fold(app, under),
@@ -1647,14 +1488,11 @@ impl Conversation {
         }
     }
 
-    /// Opens what `mark` is on, or closes it, as [`Conversation::toggle`] does, and keeps its line where it shows, as
-    /// T3 Code holds the row toggled.
     fn open_or_close(&mut self, app: &App, mark: Mark) -> Key {
         self.holding_mark(app, Some(mark), |conversation, app| conversation.toggle(app, mark))
     }
 
-    /// Makes `change`, and keeps the line `mark` is on where it showed once the next frame has laid out what changed:
-    /// a conversation at its end would otherwise follow what grew to its new end, and take the line out of sight.
+    /// A conversation at its end would otherwise follow what grew to its new end, and take the line out of sight.
     fn holding_mark<R>(&mut self, app: &App, mark: Option<Mark>, change: impl FnOnce(&mut Self, &App) -> R) -> R {
         let held = mark.and_then(|mark| {
             let line = self.line_of(mark)?;
@@ -1671,10 +1509,6 @@ impl Conversation {
         changed
     }
 
-    /// Opens what `mark` is on, or closes it: a fold to its turn's work, a run to its steps, a group of cards to its
-    /// cards, thinking to all it says, and a call to all of it, asking the daemon for the whole of each text it keeps
-    /// of what the call was given and of what came of it, and that has not been read. A card opens its child, where it
-    /// is known, in the page's place, as T3 Code's "Open in main view" opens it.
     fn toggle(&mut self, app: &App, mark: Mark) -> Key {
         let call = match mark {
             Mark::Fold(under) => {
@@ -1727,8 +1561,6 @@ impl Conversation {
         if asks.is_empty() { Key::Taken } else { Key::Sends(asks) }
     }
 
-    /// Takes the whole of the content kept by `sha256`, or why it cannot be read, as the daemon answered, if an
-    /// opened call asked for it, and shows it in each opened call it came of.
     pub fn took_content(&mut self, app: &App, sha256: ContentHash, content: Result<&str, &str>) {
         let Some(fetched) = self.contents.get_mut(&sha256) else { return };
         *fetched = match content {
@@ -1754,13 +1586,10 @@ impl Conversation {
         });
     }
 
-    /// Whether the user is choosing among the lines of the steps, which the page then names the keys for.
     pub fn chooses_steps(&self) -> bool {
         self.marked.is_some()
     }
 
-    /// What enter does to the line marked while the user chooses among the steps: opens a card's child, and opens or
-    /// closes any other line.
     pub fn enter_does(&self) -> &'static str {
         match self.marked {
             Some(Mark::Card(_)) => "open",
@@ -1768,30 +1597,27 @@ impl Conversation {
         }
     }
 
-    /// Whether the conversation shows a line the user may choose among: a step's, a fold's, or a card's that opens.
     pub fn has_steps(&self) -> bool {
         !self.marks().is_empty()
     }
 
-    /// Whether questions ask in the panel, which the message box may then reply to in the user's own words.
     pub fn questions_ask(&self) -> bool {
         matches!(self.asking.as_ref().map(|asking| &asking.answering), Some(Answering::Question(_)))
     }
 
-    /// Whether the conversation is scrolled away from its end, as of the last frame, which ctrl+end goes back to.
+    /// As of the last frame.
     pub fn away_from_end(&self) -> bool {
         let below = (self.scroll.content_view().rect().height - self.scroll.rect().height).max(0.0).floor();
         self.given.conversation > 0 && self.scroll.scroll_position().1 < f64::from(below)
     }
 
-    /// Whether the conversation is longer than the rows it has, so that the keys that scroll it move it.
     pub fn scrolls(&self) -> bool {
         self.given.conversation > 0 && self.scroll.content_view().rect().height > self.scroll.rect().height
     }
 
-    /// Edits in the message box, which holds `typed`, the user's message that waited last, or, while one is edited,
-    /// the one that waited before it, and returns the text for the box; or, past the first, ends the edit, returning
-    /// what the box held before it. `None` says no message of the user's waits.
+    /// Edits the user's last waiting message, or while one is edited the one before it, returning the text for the box;
+    /// past the first, ends the edit and returns what the box held before it. `None` says no message of the user's
+    /// waits.
     pub fn edit_next(&mut self, app: &App, typed: String) -> Option<String> {
         let users = self.users_waiting();
         let at = match &self.editing {
@@ -1804,7 +1630,7 @@ impl Conversation {
         }
     }
 
-    /// Edits the waiting message `message` in the box, which held `draft` before any edit, and returns its text.
+    /// `draft` is what the box held before any edit.
     fn edit(&mut self, app: &App, message: ItemId, draft: String) -> String {
         let original =
             self.thread.waiting.iter().find(|waiting| waiting.id == message).map(|waiting| waiting.text.clone());
@@ -1815,26 +1641,22 @@ impl Conversation {
         original
     }
 
-    /// Takes up `editing` again, an edit that ended with an earlier page of the thread.
+    /// Takes up an edit that ended with an earlier page of the thread.
     pub fn edit_again(&mut self, app: &App, editing: Editing) {
         self.editing = Some(editing);
         self.add_new(app);
     }
 
-    /// Ends the edit, if one runs, and returns it.
     pub fn end_edit(&mut self, app: &App) -> Option<Editing> {
         let editing = self.editing.take();
         self.add_new(app);
         editing
     }
 
-    /// The edit, if one runs.
     pub fn editing(&self) -> Option<&Editing> {
         self.editing.as_ref()
     }
 
-    /// Ends the edit if the message edited no longer waits, as when its turn starts, or it is removed or sent into a
-    /// turn elsewhere, and returns it.
     pub fn edit_gone(&mut self, app: &App) -> Option<Editing> {
         let message = self.editing.as_ref()?.message;
         if self.thread.users_waiting(message) {
@@ -1843,13 +1665,9 @@ impl Conversation {
         self.end_edit(app)
     }
 
-    /// Finds `query` in the conversation as it reads, ignoring case, marking each match, and steps to the first at or
-    /// after the top of what shows, or, `from` a message, the first in it or after it; or, where none is, the first.
-    /// It says which match it stepped to of how many, or nothing where nothing is looked for. What it found stays as
-    /// found until it is asked again, as T3 Code's find answers for the thread as it stood when asked.
-    ///
-    /// It finds in the user's messages and in the agent's finished replies, in a reply's prose but not its code
-    /// blocks, which are drawn without a way to mark what they hold.
+    /// Says which match it stepped to of how many, or nothing where nothing is looked for. What it found stays as found
+    /// until it is asked again. Code blocks are not searched, since they are drawn without a way to mark what they
+    /// hold.
     pub fn find(&mut self, app: &App, query: &str, from: Option<ItemId>) -> Option<(usize, usize)> {
         let theme = app.theme();
         self.end_find();
@@ -1911,8 +1729,6 @@ impl Conversation {
         Some((at, total))
     }
 
-    /// Steps find to the next match, `forward`, or the one before, round from the last to the first, and says which it
-    /// stepped to of how many; or nothing where nothing is looked for.
     pub fn find_step(&mut self, app: &App, forward: bool) -> Option<(usize, usize)> {
         let finding = self.finding.as_ref()?;
         let total = finding.matches.len();
@@ -1922,12 +1738,10 @@ impl Conversation {
         Some((at, total))
     }
 
-    /// Which match find stepped to of how many, while it looks for something.
     pub fn found(&self) -> Option<(usize, usize)> {
         self.finding.as_ref().map(|finding| (finding.at.unwrap_or(0), finding.matches.len()))
     }
 
-    /// Ends find, which marks nothing more.
     pub fn end_find(&mut self) {
         let Some(finding) = self.finding.take() else { return };
         for id in &finding.hooked {
@@ -1944,8 +1758,6 @@ impl Conversation {
         }
     }
 
-    /// Steps find to the match numbered `at`, marking it more strongly than the rest, and scrolls to it, opening the
-    /// fold that hides it, if one does, as T3 Code's find opens the fold of the match it steps to and leaves it open.
     fn step_to(&mut self, app: &App, at: usize) {
         let Some(finding) = self.finding.as_ref() else { return };
         let now = finding.matches[at].item;
@@ -1963,7 +1775,6 @@ impl Conversation {
         self.once_laid_out(app, Self::scroll_to_found);
     }
 
-    /// Marks the matches find found in the item `id`, the one stepped to more strongly.
     fn mark_found(&self, id: ItemId) {
         let (Some(finding), Some(item)) = (&self.finding, item(&self.thread, id)) else { return };
         match self.items.get(&id) {
@@ -1985,7 +1796,6 @@ impl Conversation {
         }
     }
 
-    /// Scrolls the conversation to bring the match find stepped to to the middle of its rows, as T3 Code's find does.
     fn scroll_to_found(&self, app: &App) {
         let Some(finding) = &self.finding else { return };
         let Some(row) = finding.at.and_then(|at| self.row_of(app, &finding.matches[at])) else { return };
@@ -1993,9 +1803,8 @@ impl Conversation {
         self.scroll.scroll_to(0.0, (row - (rows - 1.0) / 2.0).max(0.0).floor());
     }
 
-    /// The row of the conversation `found` is on, from its first row, as the last frame laid the conversation out: in
-    /// a message, the row its wrapping puts it on, in a reply, which Markdown lays out, as far down its rows as the
-    /// paragraph holding it is down its lines, and in what a closed fold hides, the fold's line.
+    /// As the last frame laid it out. In a reply, which Markdown lays out, it is as far down its rows as the paragraph
+    /// holding it is down its lines; in what a closed fold hides, it is the fold's line.
     fn row_of(&self, app: &App, found: &Match) -> Option<f64> {
         let top = self.scroll.content_view().rect().screen_y;
         if let Some(under) = self.folded.get(&found.item).filter(|_| self.hidden(found.item)) {
@@ -2019,26 +1828,22 @@ impl Conversation {
         }
     }
 
-    /// The user's messages that wait, oldest first, which the user may edit, remove, or send into the turn.
+    /// Oldest first.
     pub fn users_waiting(&self) -> Vec<ItemId> {
         let waiting = self.thread.waiting.iter().map(|message| message.id);
         waiting.filter(|id| self.thread.users_waiting(*id)).collect()
     }
 
-    /// What the user can interrupt the turn that runs by, if the daemon can be reached: the item that opened it, or,
-    /// while no turn shows as running, the message answered next, which the daemon may be giving the agent.
+    /// While no turn shows as running, the message answered next, which the daemon may be giving the agent.
     fn interruptible(&self) -> Option<ItemId> {
         let first = self.thread.next_waiting().map(|message| message.id);
         self.thread.running_turn.or(first).filter(|_| self.reachable)
     }
 
-    /// Whether a turn can be interrupted now.
     pub fn interrupts(&self) -> bool {
         self.interruptible().is_some()
     }
 
-    /// What stops the thread now, if anything does: the stop of all it runs where [`Self::stops`] says it stops, and
-    /// else the interrupt of its turn.
     pub fn stopping(&self) -> Option<ClientMessage> {
         if self.reachable && self.stops() {
             return Some(ClientMessage::Stop { thread: self.thread.id });
@@ -2046,33 +1851,26 @@ impl Conversation {
         Some(ClientMessage::Interrupt { thread: self.thread.id, turn: self.interruptible()? })
     }
 
-    /// Whether a stop stops the thread now, rather than interrupt its turn: a task it delegated has yet to end, which
-    /// the stop ends, down the tree, with the turn, or it watches a pull request, whose watch the stop ends, as T3
-    /// Code's stop does. A subagent's task is its provider's to stop, and so no stop's.
+    /// A subagent's task is its provider's to stop, and so no stop's.
     pub fn stops(&self) -> bool {
         let running = self.thread.tasks.iter().any(|task| !task.is_native() && task.ended.is_none());
         running || self.thread.watched().next().is_some()
     }
 }
 
-/// What find found: each match, in the order the conversation reads, the one stepped to, and what marks them.
 struct Finding {
     matches: Vec<Match>,
     at: Option<usize>,
     marking: Rc<RefCell<Marking>>,
-    /// The replies whose Markdown marks the matches in them, which it does by the hook find gives it.
     hooked: Vec<ItemId>,
 }
 
-/// A match find found in the item `item`, at the byte `offset` of its text, or, in a reply, of the paragraph holding
-/// it.
+/// `offset` is in bytes into the item's text, or, in a reply, into the paragraph holding the match.
 struct Match {
     item: ItemId,
     offset: usize,
 }
 
-/// What the hooks that mark the matches in the agent's replies read: what is looked for, the match stepped to, by
-/// its item and its number among the item's matches, and, while a reply is marked afresh, where its matches are.
 struct Marking {
     sought: Vec<char>,
     active: Option<(ItemId, usize)>,
@@ -2080,16 +1878,14 @@ struct Marking {
     counting: Option<Counting>,
 }
 
-/// The matches of the reply `item` as its hook runs over it whole, by the offset in its text of the paragraph that
-/// holds each, found from `from` on, as its paragraphs come in order.
+/// Each match is placed by the offset in the reply's text of the paragraph holding it, found from `from` on, as
+/// paragraphs come in order.
 struct Counting {
     item: ItemId,
     from: usize,
     found: Vec<usize>,
 }
 
-/// The pieces of a paragraph of the reply `item`, whose text is `text`, with the matches in them marked, as the hook
-/// gets them with the paragraph's `source`.
 fn mark_reply(
     marking: &Weak<RefCell<Marking>>,
     item: ItemId,
@@ -2124,15 +1920,12 @@ fn mark_reply(
     find::marked(pieces, |piece| &mut piece.span, &ranges, active, &marking.look)
 }
 
-/// `ids` in their order, each once.
+/// Removes only adjacent repeats, which suffices for ids in reading order.
 fn dedup(mut ids: Vec<ItemId>) -> Vec<ItemId> {
     ids.dedup();
     ids
 }
 
-/// What drawing the rows of a step, a request, or questions takes besides the item: the columns they have, what asks
-/// if anything does, the line marked while the user chooses among the steps, the steps opened, the content read for
-/// those, and the thread's folder, which an edit's files are named from.
 struct Drawing<'a> {
     room: usize,
     asking: Option<ItemId>,
@@ -2143,7 +1936,6 @@ struct Drawing<'a> {
     theme: &'a Theme,
 }
 
-/// Draws the rows of `item`, as `body` shows it, if it shows as a step, a request, or questions, as `drawing` says:
 /// `open` is the oldest request still open about it.
 fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: &Drawing) {
     let Drawing { room, asking, theme, .. } = *drawing;
@@ -2164,7 +1956,6 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: 
                     lines.show_whole(app, room, call_mark(item.state, theme), &item.text);
                     lines.unfold(app, room, item, drawing, output);
                 } else {
-                    // What is done gives way to what the agent says; what runs now is what the user watches.
                     let done = item.state != ItemState::Open;
                     lines.show(app, room, call_mark(item.state, theme), &item.text, "", done);
                     lines.under.visible(false);
@@ -2187,7 +1978,6 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: 
     }
 }
 
-/// The mark a call's line starts with, which says how it stands: running, done, or failed.
 fn call_mark(state: ItemState, theme: &Theme) -> Span<'static> {
     match state {
         ItemState::Open => "○".fg(theme.muted),
@@ -2196,22 +1986,18 @@ fn call_mark(state: ItemState, theme: &Theme) -> Span<'static> {
     }
 }
 
-/// The mark thinking's line starts with.
 const THOUGHT: &str = "∴";
 
-/// How many rows the opening of what the agent last thought takes, at most, under a live run's line.
 const THOUGHT_ROWS: usize = 2;
 
-/// A line of the steps the user chooses among: a fold's, by the message it shows under, a run's own line, by the step
-/// that leads it, or a step's.
+/// A fold's line by the message it shows under, and a run's by the step that leads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mark {
     Fold(ItemId),
     Run(ItemId),
     Step(ItemId),
-    /// The line of a group of cards, by its first task.
+    /// By its first task.
     Group(u32),
-    /// A task's card, by its task.
     Card(u32),
 }
 
@@ -2222,27 +2008,23 @@ fn unchanged<T: PartialEq>(was: &[T], is: &[T]) -> (usize, usize) {
     (same, was.iter().rev().zip(is.iter().rev()).take_while(|(was, is)| was == is).count())
 }
 
-/// A step of the agent's, a tool call or thinking: its line, and, opened, all of it, in a view that sits in its item's
-/// column while it shows alone, and in its run's list while its run shows as a line of its own.
+/// Its view sits in its item's column while it shows alone, and in its run's list while its run shows as a line of its
+/// own.
 struct Step {
     view: View,
     lines: Lines,
-    /// Thinking's whole text, which shows only while it is opened; nothing for a call.
+    /// None for a call.
     thought: Option<Thought>,
-    /// Whether the view is in its run's list.
     away: bool,
 }
 
-/// All that thinking says, as Markdown, in a view that shows it under the thinking's line, and how much of the item's
-/// text the Markdown holds.
+/// `held` is how many bytes of the item's text the Markdown holds.
 struct Thought {
     whole: View,
     markdown: Markdown,
     held: usize,
 }
 
-/// The line of a run that shows as a line of its own, in the column of the step that leads it, above the list of its
-/// steps, which shows while the run is opened.
 struct RunLine {
     run: Run,
     view: View,
@@ -2251,7 +2033,6 @@ struct RunLine {
 }
 
 impl RunLine {
-    /// The line of `run`, first in `column`, its first step's.
     fn new(app: &App, column: &View, run: Run) -> Self {
         let view = View::new(app).column();
         let lines = Lines::new(app, &view);
@@ -2262,30 +2043,26 @@ impl RunLine {
     }
 }
 
-/// The line of a fold, in the place under the message it shows under.
 struct FoldLine {
     fold: Fold,
     lines: Lines,
 }
 
 impl FoldLine {
-    /// The line of `fold`, in `under`, the place under its message.
     fn new(app: &App, under: &View, fold: Fold) -> Self {
         Self { fold, lines: Lines::new(app, under) }
     }
 }
 
-/// What asks in a thread under the one shown, which a task of it or of a thread under it was delegated to.
+/// What asks in a thread under the one shown, at any depth.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delegated {
     pub thread: ThreadId,
-    /// The thread's title, which leads what it asks in the panel.
     pub title: String,
-    /// Its permission request or questions that ask, the first that asks in it.
+    /// The first that asks in it.
     pub item: Item,
 }
 
-/// The item `id` of the thread `of`: the thread's own, or what asks in one under it among `delegated`.
 fn asked_in<'a>(thread: &'a Thread, delegated: &'a [Delegated], of: ThreadId, id: ItemId) -> Option<&'a Item> {
     if of == thread.id {
         return item(thread, id);
@@ -2296,37 +2073,30 @@ fn asked_in<'a>(thread: &'a Thread, delegated: &'a [Delegated], of: ThreadId, id
         .map(|delegated| &delegated.item)
 }
 
-/// The permission request or the questions that ask, and where the keys that answer them stand.
 struct Asking {
-    /// The thread it asks in: the one shown, or one under it.
+    /// The one shown, or one under it.
     thread: ThreadId,
     item: ItemId,
-    /// The item's text, how many attachments it has, and how many of its questions have replies, as the panel shows
-    /// them. A change to any starts the answer keys' moment over.
+    /// The item's text, how many attachments it has, and how many of its questions have replies. A change to any starts
+    /// the answer keys' moment over.
     shown: (String, usize, usize),
-    /// Whether the answer keys act on it: once it has asked, unchanged, for [`ARM_AFTER`] with no answer key pressed.
+    /// Once it has asked, unchanged, for [`ARM_AFTER`] with no answer key pressed.
     armed: bool,
     answering: Answering,
 }
 
-/// How far the user has come in answering what asks.
 enum Answering {
-    /// A permission request.
     Request,
-    /// The question shown, of those that ask, and where the user stands in choosing among its rows.
     Question(Choosing),
 }
 
-/// Where the user stands in choosing among the rows of the question shown: the row marked, and the choices picked, in
-/// order, where it takes several. It belongs to that question alone, and is made anew whenever another shows.
+/// It belongs to the question shown alone, and is made anew whenever another shows. Picks are kept in order.
 #[derive(Default)]
 struct Choosing {
     mark: usize,
     picked: Vec<u32>,
 }
 
-/// A row of a question in the panel, which the user marks and chooses: one of its choices, the user's own words, or,
-/// where it takes several choices, the row that replies with those picked.
 #[derive(Clone, Copy)]
 enum Row {
     Choice(u32),
@@ -2334,22 +2104,19 @@ enum Row {
     Done,
 }
 
-/// The rows of `question` in the panel, in order.
 fn choice_rows(question: &Question) -> Vec<Row> {
     let choices = (0..question.choices.len()).filter_map(|choice| u32::try_from(choice).ok()).map(Row::Choice);
     choices.chain([Row::Words]).chain(question.several.then_some(Row::Done)).collect()
 }
 
-/// The question of `item` the panel shows, the first without a reply, with where it is among them and how many
-/// there are, if one is left.
+/// The first without a reply, with where it is among them and how many there are.
 fn shown_question(item: &Item) -> Option<(u32, &Question, usize)> {
     let questions = item.questions.as_ref()?;
     let (at, question) = questions.next()?;
     Some((at, question, questions.asked.len()))
 }
 
-/// The line of `question` in the panel, which says what it asks, and which of `count` it is, `at`, counting from 0,
-/// if it is one of several.
+/// `at` counts from 0.
 fn question_line(question: &Question, at: u32, count: usize) -> String {
     let text = printable(&question.text);
     match count {
@@ -2358,11 +2125,7 @@ fn question_line(question: &Question, at: u32, count: usize) -> String {
     }
 }
 
-/// The rows of `question` in the panel, in rows of `room` columns: `mark`ed, if the keys act, the row they choose;
-/// each choice with its description, and where the question takes several whether it is `picked`; the user's own
-/// words, as `typed` in the message box; and, where it takes several, the row that replies with those picked. Each
-/// row is its mark, then what it chooses and after that what says more of it, from outside, cut at the row's end, so
-/// that what says more gives way first.
+/// What says more of a row is cut at the row's end, so that it gives way first.
 fn choices_shown(
     app: &App,
     room: usize,
@@ -2404,19 +2167,13 @@ fn choices_shown(
     shown
 }
 
-/// The row of a question that replies with the user's own words.
 const WORDS: &str = "In your own words";
 
-/// The keys that choose among a question's rows.
 const QUESTION_HINTS: &[Hint] =
     &[Hint::own("tab", "next"), Hint::own("shift+tab", "back"), Hint::own("ctrl+y", "choose")];
 
-/// The questions of `item` in the conversation, in rows of `room` columns, each whole, since it is something the
-/// user reads: its mark, then its text, as [`one_line`] makes it, broken into rows as [`wrapped`] breaks them, and
-/// [`noted`] with where it stands. Each replied to says so, its reply under it, every row of that indented, so that it
-/// reads apart from the question's own rows; while they are open, the others are asking if `asking`, else waiting
-/// their turn; and once they ended without a reply to each, each says it was not answered, since the agent then had
-/// none of the replies.
+/// Each shown whole, since it is something the user reads. Questions that ended without a reply to each say each was
+/// not answered, since the agent then had none of the replies.
 fn questions_shown(app: &App, room: usize, item: &Item, asking: bool, theme: &Theme) -> Vec<Span<'static>> {
     let Some(questions) = &item.questions else { return Vec::new() };
     let indent = " ".repeat(GLANCE_INDENT.into());
@@ -2432,7 +2189,7 @@ fn questions_shown(app: &App, room: usize, item: &Item, asking: bool, theme: &Th
         let paint = |text: String| if muted { text.fg(theme.muted) } else { text.into() };
         let text = format!("{} {}", mark.content, one_line(app, &question.text));
         let mut lines = noted(app, wrapped(app, &text, room), note, room).into_iter();
-        // A mark too long for the room is broken as the text is, and then shows in the text's colour, which it has
+        // A mark too long for the room is broken as the text is, and then shows in the text's colour, which is its own
         // in every state but asking, whose mark is one column wide.
         rows.extend(lines.next().map(|first| match first.strip_prefix(mark.content.as_ref()) {
             Some(rest) => vec![mark.clone(), paint(rest.to_owned())],
@@ -2448,9 +2205,8 @@ fn questions_shown(app: &App, room: usize, item: &Item, asking: bool, theme: &Th
     rows.join(&parted)
 }
 
-/// `lines`, in rows of `room` columns, with `note`, words of the screen's own, after the last of them, set off by
-/// ` · `, if it fits there, else in a row of its own, cut at its end if even that is too short for it, so that the
-/// note is never broken across rows.
+/// So that `note` is never broken across rows: after the last line if it fits, else in a row of its own, cut at its end
+/// if even that is too short.
 fn noted(app: &App, mut lines: Vec<String>, note: &str, room: usize) -> Vec<String> {
     let Some(last) = lines.last_mut().filter(|_| !note.is_empty()) else { return lines };
     let after = format!("{last} · {note}");
@@ -2462,7 +2218,6 @@ fn noted(app: &App, mut lines: Vec<String>, note: &str, room: usize) -> Vec<Stri
     lines
 }
 
-/// How `reply` answered `question`, in words: the labels of the choices it chose, or the user's own words.
 fn reply_words(app: &App, question: &Question, reply: &Reply) -> String {
     match reply {
         Reply::Chose(chosen) => {
@@ -2473,24 +2228,17 @@ fn reply_words(app: &App, question: &Question, reply: &Reply) -> String {
     }
 }
 
-/// Above the message box, while a request or questions ask, whatever the conversation is scrolled to: the request's
-/// line, a glance at the input it would run with, and the keys that answer it, once they act; or the line of the
-/// question shown, its choices, and the keys that choose among them.
 struct Panel {
     view: View,
     block: View,
     lines: Lines,
-    /// Holds the choices and the keys, in the rows given them.
     answers: View,
-    /// The choices of the question shown, a row each, and what a click on each chooses, by its place.
     choices: View,
     rows: Window<usize>,
     keys: Text,
-    /// The keys the panel names, which a click presses.
     named: Named,
 }
 
-/// The most rows the request's line takes in the panel.
 const LINE_ROWS: usize = 3;
 
 impl Panel {
@@ -2513,26 +2261,22 @@ impl Panel {
     }
 }
 
-/// The line of `request` in the panel, which says what it asks.
 fn request_line(request: &Item) -> String {
     format!("? {}", printable(&request.text))
 }
 
-/// The keys that answer a request, and one that allows it for the session, where it takes that. Enter denies it
-/// with words, where it takes them, which the message box says instead.
+/// Enter denies with words where the request takes them, which the message box names instead.
 const REQUEST_HINTS: &[Hint] =
     &[Hint::own("ctrl+y", "allow"), Hint::own("ctrl+n", "deny"), Hint::own("ctrl+s", "allow for session")];
 
-/// The keys that answer a request or choose for questions, which are never text, whether or not anything asks.
+/// Never text, whether or not anything asks.
 const ANSWER_KEYS: &[&str] = &["ctrl+y", "ctrl+n", "ctrl+s"];
 
-/// The keys that answer `request`.
 fn request_hints(request: &Item) -> &'static [Hint] {
     let session = request.request.as_ref().is_some_and(|request| request.takes.session);
     &REQUEST_HINTS[..if session { 3 } else { 2 }]
 }
 
-/// `hints` in rows of at most `width` columns, as many to a row as fit.
 fn hint_rows(hints: &[Hint], width: usize) -> Vec<Vec<&Hint>> {
     let mut rows: Vec<Vec<&Hint>> = Vec::new();
     for hint in hints {
@@ -2549,56 +2293,37 @@ fn hint_rows(hints: &[Hint], width: usize) -> Vec<Vec<&Hint>> {
     rows
 }
 
-/// How an item shows.
 enum Shown {
-    /// In widgets of its own, in a column of the conversation, under which its attachments show, as many as have
-    /// been `attached`, unless its body glances at them.
+    /// Its attachments show under it, as many as `attached`, unless its body glances at them.
     Own { column: View, body: Body, attached: usize },
-    /// Through the call the item, a request, is about: in that call's place while it waits for an answer, and once it
-    /// has ended, not at all, since what became of the call says how it was answered.
+    /// In that call's place while it waits for an answer; once it has ended, not at all, since what became of the call
+    /// says how it was answered.
     Through(ItemId),
 }
 
-/// The whole of a content kept by the daemon, as an opened call asked for it.
 enum Fetched {
-    /// Asked for, and not yet answered.
     Reading,
     Read(String),
-    /// Why it cannot be read, in words for the user.
+    /// In words for the user.
     Failed(String),
 }
 
-/// Why kept content cannot be read while the daemon cannot be reached.
 const UNREACHABLE: &str = "the daemon cannot be reached";
 
-/// What a person typed, shown exactly as typed; the turn's own words, why the agent started it by itself or the
-/// daemon's account of an interruption; why a turn failed; agent text, shown as Markdown, with how much of the item's
-/// text it holds; a step, a tool call or thinking; a permission request about no call the screen shows; and questions
-/// to the user, each whole with its reply under it; the last two set off by a line that draws the eye while they ask.
 enum Body {
     Plain(Text),
     Note(Text),
-    /// The daemon's message telling the agent what delegated tasks came to, shown as which they were.
     Wake(Text),
     Failure(Text),
     Markdown(Markdown, usize),
     Step(Step),
-    Request {
-        line: View,
-        lines: Lines,
-    },
-    Question {
-        line: View,
-        rows: Text,
-    },
+    Request { line: View, lines: Lines },
+    Question { line: View, rows: Text },
 }
 
 impl Body {
-    /// Whether `item`, shown this way, shows anything: agent text shows nothing until some of its text that is not
-    /// white space, which Markdown draws as nothing, or an attachment comes, which it may never, as when its turn
-    /// fails first, and thinking nothing until some of its text, as T3 Code leaves empty reasoning out; a message
-    /// that holds nothing, as the first of a subagent's child whose provider gave it no prompt, shows nothing, as T3
-    /// Code shows no prompt there; every other way of showing an item draws at least a row of its own.
+    /// Agent text shows nothing until some text that is not white space, which Markdown draws as nothing, or an
+    /// attachment comes, which it may never do, as when its turn fails first.
     fn shows(&self, item: &Item) -> bool {
         match self {
             Body::Markdown(..) => !item.text.trim().is_empty() || !item.attachments.is_empty(),
@@ -2614,19 +2339,12 @@ impl Body {
     }
 }
 
-/// A delegated task's card: where it stands, what it is, and what it runs on, and under that the opening of what it
-/// came to.
 struct Card {
     view: View,
-    /// Holds all it says, across the card, which marks it.
     row: View,
-    /// Before what it says while it is the line chosen, the mark, as a step's line has it.
     gutter: Text,
-    /// Where it stands, on its first line.
     standing: Text,
-    /// At the end of its first line where its child is known, which it opens.
     chevron: Text,
-    /// What it is and what it runs on.
     heading: Text,
     result: Text,
 }
@@ -2645,9 +2363,6 @@ impl Card {
     }
 }
 
-/// The cards of the tasks started after one item, which show together, as T3 Code merges the subagents of a run that
-/// come one after another: in a column in the conversation's, the line of the group, which shows only while it holds
-/// more than one, and under it their cards, which show while it is opened, or holds one.
 struct CardGroup {
     after: Option<ItemId>,
     tasks: Vec<u32>,
@@ -2658,7 +2373,6 @@ struct CardGroup {
 }
 
 impl CardGroup {
-    /// The group of the tasks started after `after`, last in `column`, with none yet.
     fn new(app: &App, column: &View, after: Option<ItemId>) -> Self {
         let inside = View::new(app).column();
         let lines = Lines::new(app, &inside);
@@ -2669,14 +2383,13 @@ impl CardGroup {
         Self { after, tasks: Vec::new(), view, head, lines, members }
     }
 
-    /// Its first task, by which it is known.
+    /// Its first task, by which the group is known.
     fn lead(&self) -> u32 {
         self.tasks[0]
     }
 }
 
-/// How long `tasks` ran together, at `now`, in milliseconds since the Unix epoch, as T3 Code times a group of them:
-/// from the first start while any runs, and up to the last end once all have ended, where their times are known.
+/// `now` is in milliseconds since the Unix epoch. None where the tasks' times are unknown.
 fn ran_together(tasks: &[&Task], now: u64) -> Option<u64> {
     let start = tasks.iter().filter_map(|task| task.started).min()?;
     let end = match tasks.iter().any(|task| task.ended.is_none()) {
@@ -2691,8 +2404,6 @@ fn ran_together(tasks: &[&Task], now: u64) -> Option<u64> {
     Some(end.saturating_sub(start))
 }
 
-/// How `tasks` stand, as T3 Code sums up a group of subagents: how many work, are done, failed, and stopped, as
-/// "2 done · 1 failed".
 fn standing(tasks: &[&Task]) -> String {
     let mut counts = [("working", 0), ("done", 0), ("failed", 0), ("stopped", 0)];
     for task in tasks {
@@ -2708,10 +2419,8 @@ fn standing(tasks: &[&Task]) -> String {
     counted.map(|(word, count)| format!("{count} {word}")).collect::<Vec<_>>().join(" · ")
 }
 
-/// How many lines of a delegated task's result its card shows.
 const RESULT_LINES: usize = 3;
 
-/// How a task that ended as `status` is said to have ended.
 pub(crate) fn outcome(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Completed => "finished",
@@ -2720,9 +2429,6 @@ pub(crate) fn outcome(status: TaskStatus) -> &'static str {
     }
 }
 
-/// What the daemon's message `message` in `thread` shows as, if it is one telling its agent of ended tasks, the
-/// task's title and how it ended, or how many ended and theirs, or of changes on the pull requests it watches, what
-/// changed.
 fn wake_line(app: &App, thread: &Thread, message: ItemId) -> Option<String> {
     if let Some(wake) = thread.watch_wake(message) {
         return Some(format!("Pull request watch: {}", one_line(app, &wake.summary)));
@@ -2734,7 +2440,6 @@ fn wake_line(app: &App, thread: &Thread, message: ItemId) -> Option<String> {
         () if statuses().any(|status| outcome(status) == "stopped") => "stopped",
         () => "finished",
     };
-    // A subagent its provider ran is named as T3 Code names it.
     let (one, many) = match tasks.iter().all(|task| task.is_native()) {
         true => ("Subagent", "subagents"),
         false => ("Delegated task", "delegated tasks"),
@@ -2749,30 +2454,20 @@ fn wake_line(app: &App, thread: &Thread, message: ItemId) -> Option<String> {
     }
 }
 
-/// How many lines of each thing a request holds show under its line, each on one row.
 const GLANCE_LINES: usize = 4;
 
-/// The columns a glance is indented by under its line.
 const GLANCE_INDENT: u16 = 2;
 
-/// What marks the line chosen while the user chooses among the steps, as the lists and menus mark the row chosen.
 const CHOSEN: &str = "› ";
 
-/// What ends the first line of a card that opens its child, as T3 Code's chevron does.
 const OPENS: &str = " ›";
 
-/// How long a request has asked, unchanged, with no answer key pressed, before the answer keys act on it: long
-/// enough that a key meant for something else, or held down, as the request comes is not taken for an answer, and
-/// short enough not to be waited for.
+/// Long enough that a key meant for something else, or held down, as the request comes is not taken for an answer.
 pub const ARM_AFTER: Duration = Duration::from_millis(500);
 
-/// A line of text from a tool after a mark of the screen's own, and indented under it a glance at more of what came
-/// from the tool. Every text from a tool shows through these, as a terminal would leave it to read, and so do the
-/// lines of thinking and of runs of steps.
+/// Every text from a tool shows through these, so that it reads as a terminal would leave it.
 struct Lines {
-    /// Holds the line, across the conversation, which marks it.
     row: View,
-    /// Before the line chosen while the user chooses among the steps, its mark, as a list marks its row.
     gutter: Text,
     line: Text,
     under: Text,
@@ -2780,9 +2475,8 @@ struct Lines {
 
 impl Lines {
     fn new(app: &App, column: &View) -> Self {
-        // Cut to its row before it is shown.
+        // Both cut to their rows before they are shown.
         let line = Text::new(app, "").wrap(WrapMode::None);
-        // Each line cut to its row before it is shown.
         let under = Text::new(app, "").padding_edge(Edge::Left, GLANCE_INDENT).wrap(WrapMode::None).visible(false);
         let gutter = Text::new(app, CHOSEN).shrink(0.0).wrap(WrapMode::None).visible(false);
         let row = View::new(app).row().child(&gutter).child(&line);
@@ -2790,22 +2484,18 @@ impl Lines {
         Self { row, gutter, line, under }
     }
 
-    /// Marks the line as the one `chosen`, or not, and says the room of `room` that leaves the line.
+    /// Returns what of `room` is left for the line.
     fn choose(&self, room: usize, chosen: bool) -> usize {
         self.gutter.visible(chosen);
         if chosen { room.saturating_sub(CHOSEN.chars().count()) } else { room }
     }
 
-    /// Shows in a row of `room` columns `mark`, then `text`, from the tool, then `note`, words of the screen's own,
-    /// as [`row`] fits them, all muted if `muted`.
     fn show(&self, app: &App, room: usize, mark: Span<'static>, text: &str, note: &str, muted: bool) {
         let (mark_shown, rest) = row(app, room, &mark.content, text, note);
         let mark = Span { content: mark_shown.into(), ..mark };
         self.line.set_text(vec![mark, if muted { rest.fg(app.theme().muted) } else { rest.into() }]);
     }
 
-    /// Shows in rows of `room` columns `mark`, then the whole of `text`, from the tool, broken where its rows end and
-    /// indented under the mark.
     fn show_whole(&self, app: &App, room: usize, mark: Span<'static>, text: &str) {
         let indent = columns(app, &mark.content) + 1;
         let rows = wrapped(app, text, room.saturating_sub(indent).max(1));
@@ -2813,10 +2503,6 @@ impl Lines {
         self.line.set_text(vec![mark, format!(" {rest}").into()]);
     }
 
-    /// Shows under the line, in rows of `room` columns, what the call `item` was given, as [`input::lines`] lays it
-    /// out, and under that all of each of its attachments, from the tool, in `color`: a text whole, broken where its
-    /// rows end, and one the daemon keeps once `drawing` holds it read, and until then its preview, or why it cannot
-    /// be read; and what else the daemon keeps as what it is and how large. With nothing from the tool, it says so.
     fn unfold(&self, app: &App, room: usize, item: &Item, drawing: &Drawing, color: Color) {
         let room = room.saturating_sub(GLANCE_INDENT.into());
         let (mut rows, mut spans): (Vec<String>, Vec<Span<'static>>) = (Vec::new(), Vec::new());
@@ -2863,8 +2549,6 @@ impl Lines {
         self.under.visible(true);
     }
 
-    /// Shows under the line, in rows of `room` columns, a glance at each of `attachments`, from the tool, in `color`,
-    /// each line of it cut at its end if its row is too short for it.
     fn glance(&self, app: &App, room: usize, attachments: &[Attachment], color: Color) {
         let room = room.saturating_sub(GLANCE_INDENT.into());
         let glance: Vec<String> = attachments.iter().flat_map(glance).map(|line| cut_end(app, &line, room)).collect();
@@ -2872,8 +2556,6 @@ impl Lines {
         self.under.visible(!glance.is_empty());
     }
 
-    /// Shows the permission request `request` in the conversation, in rows of `room` columns: asking if `asking`,
-    /// else waiting its turn while it is open, and once it has ended, how it was answered.
     fn show_request(&self, app: &App, room: usize, request: &Item, asking: bool, theme: &Theme) {
         match request.state {
             // The panel shows the rest.
@@ -2899,20 +2581,15 @@ impl Lines {
     }
 }
 
-/// `mark`, then `text`, from outside, as [`one_line`] makes it, then `note`, in a row of `room` columns: what of
-/// `mark` shows, and the rest of the row. The room goes, as far as it does, to the mark, cut at its end if even it is
-/// too long; then to the [`least`] of the text, its first character and an ellipsis; then to the note, whole if it
-/// fits, else cut at its end, if there is room for the least of it; and then to the rest of the text, cut at its end.
-/// So as the room narrows, the text gives way first, down to its least; then the note, down to nothing; then the
-/// text, down to nothing; and the mark last. A space parts the mark from what follows it, and ` · ` the text from
-/// the note; an empty text or note takes no room, and neither does what would part it. Each part starts with a
-/// character of its own, so the row is as wide as its parts together, and fits its room whatever the text holds.
+/// Returns what of `mark` shows, and the rest of the row. As the room narrows, the text gives way first, down to its
+/// [`least`]; then the note, down to nothing; then the text, down to nothing; and the mark last. Each part starts with
+/// a character of its own, so the row is as wide as its parts together, and fits its room whatever the text holds.
 fn row(app: &App, room: usize, mark: &str, text: &str, note: &str) -> (String, String) {
     let shown = cut_end(app, mark, room);
     let text = one_line(app, text);
     let mut left = room.saturating_sub(columns(app, &shown));
-    // Gives a part, after the `gap` that parts it from what comes before it, the `wanted` columns, or as many as are
-    // left if they are at least `least`; an empty part takes none.
+    // Gives a part, after its `gap`, the `wanted` columns, or as many as are left if they are at least `least`; an
+    // empty part takes none.
     let mut give = |gap: usize, least: usize, wanted: usize| {
         if wanted == 0 || left < gap + least {
             return 0;
@@ -2923,7 +2600,6 @@ fn row(app: &App, room: usize, mark: &str, text: &str, note: &str) -> (String, S
     };
     let text_least = least(app, &text);
     let mut text_room = give(1, text_least, text_least);
-    // Nothing comes after a mark that is cut, or a text without room for its least.
     if shown != mark || text_room < text_least {
         return (shown, String::new());
     }
@@ -2938,7 +2614,6 @@ fn row(app: &App, room: usize, mark: &str, text: &str, note: &str) -> (String, S
     (shown, rest)
 }
 
-/// The opening lines of what a tool returned, then a line for what they leave out, if anything.
 fn glance(attachment: &Attachment) -> Vec<String> {
     let (text, kept) = match attachment {
         Attachment::Inline { text, .. } => (text.as_str(), None),
@@ -2961,8 +2636,6 @@ fn glance(attachment: &Attachment) -> Vec<String> {
     glance
 }
 
-/// An attachment of an item other than a tool call or a request: an inline one as its text, stored content as what it
-/// is and how large, under its preview, and a file the user attached as what it is, its name, and how large.
 fn attachment_text(attachment: &Attachment) -> String {
     match attachment {
         Attachment::Inline { text, .. } => printable(text),
@@ -2976,7 +2649,7 @@ fn attachment_text(attachment: &Attachment) -> String {
     }
 }
 
-/// `bytes` in decimal units, as `812 B` or `48.2 kB`.
+/// Decimal units, as `812 B` or `48.2 kB`.
 pub(crate) fn size_in_words(bytes: u64) -> String {
     if bytes < 1000 {
         return format!("{bytes} B");
@@ -2992,19 +2665,16 @@ pub(crate) fn size_in_words(bytes: u64) -> String {
     format!("{size:.1} TB")
 }
 
-/// The item `id` of `thread`.
 fn item(thread: &Thread, id: ItemId) -> Option<&Item> {
-    // Almost always one of the newest.
+    // Searched from the end: almost always one of the newest.
     thread.items.iter().rev().find(|item| item.id == id)
 }
 
-/// The permission request or the questions of `thread` that ask: the oldest of them still open, which the keys
-/// answer. The others that are open wait their turn.
+/// The oldest still open; the others wait their turn.
 pub(crate) fn asking(thread: &Thread) -> Option<&Item> {
     thread.items.iter().find(|item| item.kind.asks_the_user() && item.state == ItemState::Open)
 }
 
-/// The oldest permission request of `thread` still open about the call `call`.
 fn open_request_about(thread: &Thread, call: ItemId) -> Option<&Item> {
     let after = thread.items.iter().rposition(|item| item.id == call)?;
     thread.items[after + 1..].iter().find(|item| {
@@ -3012,7 +2682,6 @@ fn open_request_about(thread: &Thread, call: ItemId) -> Option<&Item> {
     })
 }
 
-/// The item already in the conversation that `event` changes, if it changes one.
 fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
     match event {
         ThreadEvent::TextAppended { item, .. }
@@ -3071,48 +2740,40 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
     }
 }
 
-/// A message that waits, as it shows under the conversation.
 struct WaitingRow {
     id: ItemId,
     view: View,
     text: Text,
     label: Text,
-    /// What it shows, whether as edited, and the label under it, once it shows anything.
+    /// What it shows, whether as edited, and the label under it; none until it shows anything.
     shown: Option<(String, bool, String)>,
 }
 
-/// The user's waiting message that the message box edits.
 pub struct Editing {
     pub message: ItemId,
-    /// Its text as the edit began.
+    /// As the edit began.
     pub original: String,
-    /// What the box held before the edit, which it holds again once the edit ends.
+    /// Held again once the edit ends.
     pub draft: String,
 }
 
-/// The columns [`quote`] takes beside its child: the line, and a space on each side of the child.
+/// The line, and a space on each side of the child.
 const QUOTED: usize = 3;
 
-/// The rows the conversation has before it keeps one clear above it and one below.
 const CLEAR_FROM: u16 = 6;
 
-/// The columns what the agent says and does is set in from the conversation's margin, where the line of a message of
-/// the user's own is: as far as that message sets its words in.
+/// As far as a message of the user's own sets its words in from its line.
 const INDENT: u16 = LEFT - BAR;
 
-/// The colors of what the agent says: OpenTUI's for the theme, but code in the color of what went well, which a
-/// reply is full of, where OpenTUI has one that reads as a warning.
+/// Code in the colour of what went well, which a reply is full of, where OpenTUI's reads as a warning.
 fn said_colors(theme: &Theme) -> MarkdownColors {
     MarkdownColors { code: theme.success, ..MarkdownColors::from_theme(theme) }
 }
 
-/// A message of the user's own, which holds what is added to it: a panel across the conversation, with a line in
-/// `color` down its left side.
 fn said(app: &App, color: Color) -> View {
     theme::block(app).border_color(color).bg(app.theme().surface).padding_y(1)
 }
 
-/// `child` set off by a heavy line in `color` down its left side.
 fn quote(app: &App, color: Color, child: &impl Widget) -> View {
     View::new(app).border(BorderStyle::Heavy).border_sides(Sides::LEFT).border_color(color).padding_x(1).child(child)
 }
@@ -3170,10 +2831,6 @@ mod tests {
         }
     }
 
-    /// While a turn runs, enter sends a message into it and alt+enter leaves it to wait. Ctrl+q edits in the box
-    /// the message that waited last, and again the one before it; enter saves the edit, and ctrl+x removes the
-    /// message, each giving the box back what it held before; alt+shift+enter sends the one that waited first into
-    /// the turn; and a message whose turn starts as it is edited ends the edit.
     #[test]
     fn a_message_goes_into_the_running_turn_or_waits_and_one_waiting_is_edited_removed_or_sent_now() {
         let (app, sent) = showing(100, 24, earlier());
@@ -3221,8 +2878,6 @@ mod tests {
         assert!(boxed(&gone).contains("draft") && !gone.contains("editing"), "the edit outlived its message:\n{gone}");
     }
 
-    /// A message sent while a turn runs is part of the thread at once, and below everything that turn still adds,
-    /// until its own turn starts.
     #[test]
     fn a_waiting_message_shows_as_waiting_below_the_running_turn_and_joins_the_conversation_when_its_turn_starts() {
         let (app, _) = screen_of_height(30);
@@ -3287,8 +2942,6 @@ mod tests {
         assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");
     }
 
-    /// Escape stops the running turn, and only then does it do anything. A message's turn runs from the moment the daemon begins to give the message to the agent, while the message
-    /// still waits, so escape interrupts a message that waits while no turn shows as running, by naming it.
     #[test]
     fn escape_interrupts_the_running_turn_and_nothing_while_none_runs() {
         let (app, sent) = screen();
@@ -3307,8 +2960,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [interrupt.clone(), interrupt]);
     }
 
-    /// A turn the agent starts by itself answers no message, so its reason stands where a message would, setting the
-    /// turn apart from the one before; it runs as any turn does, and escape interrupts it by naming that reason.
     #[test]
     fn a_turn_the_agent_starts_by_itself_shows_why_above_what_it_says_and_escape_interrupts_it() {
         let (app, sent) = screen();
@@ -3328,9 +2979,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Interrupt { thread: THREAD, turn: ItemId(2) }]);
     }
 
-    /// A delegated task shows as a card under the item it started after, ahead of what came later, saying it runs,
-    /// and is drawn again in place once it ends, with the opening of its result; the daemon's message telling the
-    /// agent of it shows as which task ended, never as the words given the agent.
     #[test]
     fn a_delegated_task_shows_as_a_card_where_it_started_that_says_how_it_ended_and_its_wake_names_it() {
         let (app, _) = screen_of_height(30);
@@ -3381,9 +3029,6 @@ mod tests {
         assert!(!ended.contains("in child thread"), "the wake shows as the words given the agent:\n{ended}");
     }
 
-    /// A `delegate_task` call shows until its result names its task, and only then gives way to the task's card, as
-    /// T3 Code leaves out a delegation's row; a `thread_send` made in the same turn, whose follow-up's card shows
-    /// beside the delegated task's, stays.
     #[test]
     fn a_delegation_row_gives_way_to_its_card_only_once_its_result_names_the_task() {
         let (app, _) = screen_of_height(30);
@@ -3436,13 +3081,10 @@ mod tests {
         ClientMessage::Answer { thread: THREAD, item: ItemId(item), answer }
     }
 
-    /// The message `text`, sent into the turn that asks.
     fn send(text: &str) -> ClientMessage {
         message_into(THREAD, text, ItemId(2))
     }
 
-    /// A request changes nothing about typing and sending, wherever the user clicked: it is answered by keys that are
-    /// never text, and the message box keeps the keyboard.
     #[test]
     fn a_request_is_answered_by_keys_that_are_never_text_and_the_message_box_keeps_the_keyboard() {
         let (app, sent) = asked();
@@ -3460,8 +3102,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Deny)]);
     }
 
-    /// The request that asks is pinned above the message box: its line, a glance at the input it would run with, and
-    /// the keys that answer it. In the conversation its call stays where it is, marked as asking.
     #[test]
     fn the_request_that_asks_is_pinned_above_the_message_box_with_its_input_and_the_keys_that_answer_it() {
         let (app, sent) = asked();
@@ -3481,8 +3121,6 @@ mod tests {
 
     const ALLOW: &str = "ctrl+y allow · ctrl+n deny";
 
-    /// The answer keys act only once the request has asked for a moment, and the panel names them only then, so
-    /// that a key meant for something else, pressed as a request comes, answers nothing.
     #[test]
     fn the_answer_keys_act_and_show_only_once_the_request_has_asked_for_a_moment() {
         let (app, sent) = asked_unarmed_with(Some(ItemId(3)));
@@ -3501,9 +3139,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Deny)]);
     }
 
-    /// With more than one request open, the oldest asks, in the panel, and the others wait their turn in the
-    /// conversation; the keys answer only the one asking. When the one asking changes, the panel follows it, and the
-    /// keys wait their moment again.
     #[test]
     fn with_requests_open_the_oldest_asks_the_others_wait_their_turn_and_the_keys_answer_the_one_asking() {
         let (app, sent) = asked_with(Some(ItemId(3)));
@@ -3529,7 +3164,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [answer(6, Answer::Allow)]);
     }
 
-    /// More requests arriving change nothing about the one asking: its panel stays as it was, and its keys answer it.
     #[test]
     fn requests_that_arrive_behind_the_one_asking_leave_its_panel_and_its_keys_as_they_were() {
         let (app, sent) = asked();
@@ -3553,7 +3187,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow)]);
     }
 
-    /// The panel is there for as long as the request asks, wherever the conversation is scrolled to.
     #[test]
     fn the_request_that_asks_stays_pinned_while_the_conversation_is_scrolled_away() {
         let mut thread = earlier();
@@ -3594,7 +3227,6 @@ mod tests {
         assert_eq!(besides_visits(&sent.borrow()), [answer(32, Answer::Allow)]);
     }
 
-    /// On a narrow terminal the request's line and its keys wrap, and none of them is lost.
     #[test]
     fn on_a_narrow_terminal_the_requests_line_and_keys_wrap_and_none_is_lost() {
         let (app, _) = asked();
@@ -3607,7 +3239,6 @@ mod tests {
         assert_eq!(rows[rows.len() - 2..], ["ctrl+y allow", "ctrl+n deny"], "{frame}");
     }
 
-    /// Once the daemon cannot be reached, the request offers no answer, and neither its keys nor escape do anything.
     #[test]
     fn once_the_daemon_is_gone_the_request_offers_no_answer_and_no_key_answers_or_interrupts() {
         let (app, sent) = asked();
@@ -3623,8 +3254,6 @@ mod tests {
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
     }
 
-    /// Once a request about a call ends, however it ends, the call shows as any call does, and what became of it
-    /// says what the answer was.
     #[test]
     fn a_request_about_a_call_draws_nothing_once_it_ends() {
         for (key, answered) in [("ctrl+y", Some(Answer::Allow)), ("ctrl+n", Some(Answer::Deny)), ("", None)] {
@@ -3647,8 +3276,6 @@ mod tests {
         }
     }
 
-    /// A request about no call the screen shows has no call to ask through, so it asks, and then says how it was
-    /// answered, by itself.
     #[test]
     fn a_request_about_no_call_shown_asks_by_itself_and_says_how_it_was_answered() {
         for call in [None, Some(ItemId(99))] {
@@ -3675,9 +3302,6 @@ mod tests {
 
     const CHOOSE: &str = "tab next · shift+tab back · ctrl+y choose";
 
-    /// A question is pinned above the message box: its line, a row for each choice with what it says of it, a row
-    /// for the user's own words, and the keys that choose, the first choice marked. In the conversation it is marked
-    /// as asking.
     #[test]
     fn a_question_is_pinned_above_the_message_box_with_its_choices_and_the_keys_that_choose() {
         for width in [100, 60] {
@@ -3697,9 +3321,6 @@ mod tests {
         }
     }
 
-    /// The keys that choose act only once the question has asked for a moment, and the mark and the keys show only
-    /// then, so that a key meant for something else, pressed as a question comes, chooses nothing; its choices show
-    /// at once, and nothing moves as the keys come.
     #[test]
     fn the_keys_that_choose_act_and_show_only_once_the_question_has_asked_for_a_moment() {
         let (app, sent) = questioned_unarmed(80, 24, vec![library()]);
@@ -3720,8 +3341,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![1]))]);
     }
 
-    /// Where a question takes several choices, ctrl+y picks the choice marked, or lets it go, and choosing done
-    /// replies with those picked, in the question's order whatever order they were picked in, once one is.
     #[test]
     fn a_question_that_takes_several_picks_each_by_ctrl_y_and_done_replies_with_those_picked() {
         let (app, sent) = questioned(80, 24, vec![features()]);
@@ -3752,10 +3371,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![0, 2]))]);
     }
 
-    /// The user's own words are typed in the message box, which keeps the keyboard, and show in their row as they
-    /// are typed: ctrl+y on that row replies with them, while enter sends them as a message, as it always does. The
-    /// words leave the box only once the thread holds them as the reply, and only if the box still holds just them.
-    /// With nothing typed the row replies with nothing.
     #[test]
     fn own_words_typed_in_the_message_box_reply_by_ctrl_y_on_their_row_and_enter_still_sends_a_message() {
         let (app, sent) = questioned(80, 24, vec![library()]);
@@ -3799,8 +3414,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [send("Neither")]);
     }
 
-    /// What the user marked and picked belongs to the question it was marked on: once the next question shows, its
-    /// first row is marked and none of its choices is picked, whatever row was marked or choice picked before.
     #[test]
     fn the_mark_and_the_picks_of_one_question_never_carry_to_the_next() {
         let two = question("Which two?", &[("Alpha", "First"), ("Beta", "Second")], true);
@@ -3826,9 +3439,6 @@ mod tests {
         assert_eq!(panel(&next), shown, "{next}");
     }
 
-    /// The panel's own send ends nothing: until the thread holds the reply, the question shown stays as it was, its
-    /// keys acting and the words typed kept, so that a reply the daemon does not take leaves the user able to reply
-    /// again and loses nothing typed.
     #[test]
     fn a_reply_sent_and_not_taken_leaves_the_question_answerable_and_the_words_typed() {
         let (app, sent) = questioned(80, 24, vec![library()]);
@@ -3849,9 +3459,6 @@ mod tests {
         );
     }
 
-    /// Several questions asked together show one at a time, each saying which of them it is, the first the thread
-    /// holds no reply to. Each reply goes to the daemon by itself, and once the thread holds it the next question
-    /// shows, whose keys act only once it has shown for a moment; once each has its reply, the panel goes.
     #[test]
     fn several_questions_ask_one_at_a_time_each_once_the_one_before_is_replied_to() {
         let (app, sent) = questioned(80, 30, vec![features(), library()]);
@@ -3887,8 +3494,6 @@ mod tests {
         assert!(in_order(&after, &["Answered: Which library?", "  Luxon"]), "{after}");
     }
 
-    /// A permission request that comes while a question asks waits its turn behind it, and changes nothing of the
-    /// question shown, whose keys go on acting; once the question is replied to, the request asks.
     #[test]
     fn a_request_that_comes_while_a_question_asks_waits_its_turn_behind_it() {
         let (app, sent) = questioned(80, 30, vec![library()]);
@@ -3913,9 +3518,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, Reply::Chose(vec![1])), answer(6, Answer::Allow)]);
     }
 
-    /// Once questions are replied to, the conversation shows each with how it was answered under it, the choices
-    /// chosen or the user's own words; questions that ended without, as the turn's end or an interrupt ends them,
-    /// say that they were not answered; and the panel goes.
     #[test]
     fn questions_once_ended_show_how_they_were_answered_or_that_they_were_not() {
         let (app, _) = questioned(80, 30, vec![features(), library()]);
@@ -3950,8 +3552,6 @@ mod tests {
         question(LONG_QUESTION, &[("Blue", "Matches the accent"), ("Grey", "Matches the sidebar")], false)
     }
 
-    /// The words the conversation shows, above the panel and the message box: its rows without the line down a
-    /// quote's left side, each parted from the next by a space, as they read.
     fn conversation_words(frame: &str) -> String {
         let rows: Vec<&str> = frame.lines().collect();
         let above = &rows[..box_top(frame).expect(frame) - panel(frame).len()];
@@ -3959,9 +3559,6 @@ mod tests {
         words.collect::<Vec<_>>().join(" ")
     }
 
-    /// A question is something the user reads, so in the conversation its whole text shows, wrapped to the width,
-    /// as it asks, as it waits its turn, once answered, and once ended without an answer, its state still at either
-    /// end of it; and a reply under it, the user's own words among them, shows whole in the same way.
     #[test]
     fn a_long_question_and_its_reply_show_whole_in_the_conversation_in_each_state() {
         for width in [100, 60] {
@@ -3997,7 +3594,6 @@ mod tests {
         }
     }
 
-    /// Questions that come while a request asks wait their turn behind it, and ask once it is answered.
     #[test]
     fn questions_behind_a_request_wait_their_turn_and_ask_once_it_is_answered() {
         let (app, sent) = asked();
@@ -4017,8 +3613,6 @@ mod tests {
         assert_eq!(unnamed(&sent.borrow()), [answer(4, Answer::Allow), reply(5, 0, Reply::Chose(vec![0]))]);
     }
 
-    /// Once the daemon cannot be reached, the question still shows, but nothing offers to reply to it, and no key
-    /// does.
     #[test]
     fn once_the_daemon_is_gone_a_question_shows_but_no_key_replies_to_it() {
         let (app, sent) = questioned(80, 24, vec![library()]);
@@ -4033,8 +3627,6 @@ mod tests {
         assert!(sent.borrow().is_empty(), "sent {:?} with the daemon gone", sent.borrow());
     }
 
-    /// On a short terminal a question's choices and the keys that choose among them show whole, or not at all, so
-    /// that no key chooses among choices that do not show.
     #[test]
     fn on_a_short_terminal_a_questions_choices_and_keys_show_whole_or_not_at_all() {
         let (app, _) = questioned(80, 13, vec![features()]);
@@ -4046,10 +3638,6 @@ mod tests {
         assert_eq!(panel(&none), ["? Which features?"], "{none}");
     }
 
-    /// A client that opens the thread late draws exactly what one that watched every event come draws, a moment after
-    /// every event, once the answer keys act for each: whatever became of each request, allowed, denied, withdrawn, or
-    /// ended by an interrupt, whether it asked through its call or by itself, while others wait their turn behind it;
-    /// and of questions, replied to or ended without, asking before requests and behind them.
     #[test]
     fn a_late_client_draws_what_a_watching_client_draws_after_every_event() {
         let item = ItemId;
@@ -4178,9 +3766,6 @@ mod tests {
         }
     }
 
-    /// Text from a tool reads as a terminal would leave it wherever it shows: a call's line, a request's line, and
-    /// the input a request shows, as it asks and once it has been answered; and so does the reason a turn failed,
-    /// which may quote what the agent's program wrote.
     #[test]
     fn text_from_a_tool_shows_without_the_terminals_codes_wherever_it_shows() {
         let (app, _) = screen_of_height(30);
@@ -4237,8 +3822,6 @@ mod tests {
         assert!(frame.lines().next().unwrap().contains("idle"), "the thread still looks busy:\n{frame}");
     }
 
-    /// A run says what its agent is at for as long as a step of it runs, and never that it is done: while it is the
-    /// last of its turn, and once something shown since has ended it.
     #[test]
     fn a_run_shows_the_call_still_running_while_it_is_last_and_once_something_else_ends_it() {
         let (app, _) = screen_of_height(30);
@@ -4289,8 +3872,6 @@ mod tests {
         assert_eq!(besides_visits(&sent.borrow()), [message(THREAD, "Ping again")]);
     }
 
-    /// Folding an ended turn's work never hides what the user needs from the turn: its last reply, the card of a task
-    /// it delegated that still runs, and, where the turn failed, the work that shows how.
     #[test]
     fn a_folded_turn_keeps_its_last_reply_a_task_still_running_and_the_work_of_a_turn_that_failed_in_sight() {
         let (app, _) = screen_of_height(40);
@@ -4336,9 +3917,6 @@ mod tests {
         }
     }
 
-    /// A tool call chosen by its keys, in its run opened by them, opens to what ran, whole, and all that came of it,
-    /// what the daemon keeps read from it, and closes again to its line; choosing ends without the key that ends it
-    /// doing anything else.
     #[test]
     fn a_call_chosen_by_its_keys_opens_to_all_its_input_and_output_read_from_the_daemon_and_closes_again() {
         let (app, sent) = screen_of_height(40);
@@ -4392,8 +3970,6 @@ mod tests {
         assert_eq!(sent.borrow().len(), 1, "a key that chose asked for more: {:?}", sent.borrow());
     }
 
-    /// A request's text from outside that leaves nothing to show, or that begins with a character attached to none,
-    /// or with line breaks at its ends or together, shows in its row as one tidy line that fits the row.
     #[test]
     fn a_requests_text_shows_in_its_row_as_one_line_that_fits_whatever_the_text_holds() {
         for (width, text, expected) in [

@@ -1,6 +1,3 @@
-//! `delegate_task`, `task_status`, and `task_cancel`: an agent hands a task to a child thread, reads what it came to,
-//! and stops it.
-
 use super::Caller;
 use super::arguments::{interaction_mode, invalid, number, object, one_of, runtime_mode, text, timeout};
 use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
@@ -9,17 +6,15 @@ use lithium_protocol::{ItemKind, ItemState, ProjectId, RuntimeMode, Task, Thread
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
-/// The longest task and title an agent may give, in characters.
+/// In characters.
 const TASK_LIMIT: usize = 120_000;
 const TITLE_LIMIT: usize = 512;
-/// The longest key a call may be named by, in characters.
+/// In characters.
 const REQUEST_LIMIT: usize = 256;
 
-/// How long a call that waits for its task waits unless told, and at most.
 const WAIT: Duration = Duration::from_secs(30);
 const LONGEST_WAIT: Duration = Duration::from_secs(45);
 
-/// What a running task's result tells the agent to do next.
 pub(super) const NEXT: &str = "This thread is woken with the task's result once it ends. Do not poll it or wait on it: go on with \
                     any other work, and end your turn when there is none.";
 
@@ -81,7 +76,7 @@ pub(super) const CANCEL: Tool = Tool {
     call: cancel,
 };
 
-/// The longest reason a cancel may give, in characters.
+/// In characters.
 const REASON_LIMIT: usize = 2_000;
 
 fn delegate_input() -> Value {
@@ -177,7 +172,6 @@ fn delegate(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-/// Waits for `task` as [`delegation::wait`] says, and says whether it ended.
 async fn wait(caller: &Caller, task: &Task, timeout: Duration) -> bool {
     let Some(parent) = caller.daemon.thread(caller.thread) else { return false };
     // A child on another machine asks its questions there.
@@ -189,7 +183,6 @@ fn status(caller: Caller, arguments: Map<String, Value>) -> Calling {
     Box::pin(async move { read(&caller, task_id(&arguments)?, false).await })
 }
 
-/// A call's `taskId`.
 fn task_id(arguments: &Map<String, Value>) -> Result<u32, Failure> {
     let id = arguments.get("taskId").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok());
     id.ok_or_else(|| invalid("`taskId` must be the number of a task this thread delegated.".to_owned()))
@@ -203,7 +196,7 @@ fn cancel(caller: Caller, arguments: Map<String, Value>) -> Calling {
         text(&arguments, "clientRequestId", REQUEST_LIMIT)?;
         let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
         let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;
-        // A subagent its provider runs is no task the thread delegated, as T3 Code's cancel finds none.
+        // A subagent its provider runs is no task the thread delegated.
         let Some(task) = parent.task(id).filter(|task| !task.is_native()) else {
             return Err(Failure { code: "task_not_found", message: format!("This thread delegated no task {id}.") });
         };
@@ -216,8 +209,6 @@ fn cancel(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-/// The task `id` of the caller's thread as an agent is told of it, delivering it if it has ended; `timed_out` if a
-/// wait for it ran out.
 async fn read(caller: &Caller, id: u32, timed_out: bool) -> Result<Value, Failure> {
     let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
     let parent = caller.daemon.thread(caller.thread).ok_or_else(gone)?;

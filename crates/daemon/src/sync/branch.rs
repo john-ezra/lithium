@@ -1,28 +1,3 @@
-//! The pull request of each thread's branch that nothing linked, found with nobody asking, as T3 Code finds one: the
-//! open pull request whose head is the branch, of the repository the branch is pushed to, and else the one updated
-//! last, asked of GitHub through the user's own `gh`. A thread's branch is the one its folder was last heard to stand
-//! on, and is read afresh for a lookup the thread asks for. GitHub is not asked of a folder on no branch, of a branch
-//! its primary remote does not have, or of a repository whose remote names no repository, and only an open pull
-//! request is taken of the default branch.
-//!
-//! The threads looked at are those neither archived nor settled, and not started for a delegated task, taken
-//! together where they share a folder and a branch. At every look, each minute, a branch is looked up whose last
-//! lookup found an open pull request; every five minutes one whose last found one that is not open, or whose thread
-//! keeps one; and of the branches that have none, at most four a look, those waiting longest first: each again only
-//! after a twelfth of the time since its threads were last sent a message, and no sooner than half an hour or later
-//! than a day, counted from when it was chosen, so that one that cannot be looked up waits as long. A lookup that
-//! fails of a branch that had a pull request waits twenty seconds for its next, and twice as long after each further
-//! failure, up to fifteen minutes.
-//!
-//! A thread's branch is looked up at once, whatever its turn and whichever thread it is, as one of its turns ends, as
-//! it is made active again or unarchived, and, where the pull request it keeps is not merged, as it is settled or a
-//! command of its agent's has `gh` merge or close one, since a settled thread is not looked at again.
-//!
-//! A thread keeps what the lookup found, as it stands, but for a pull request that ended before the thread was made,
-//! which is one of an earlier use of the branch's name, unless the thread keeps it already. Where the lookup finds
-//! none, or none the thread takes, a thread that works in no worktree of its own keeps a merged or closed one whose
-//! head is still its branch, and any other thread keeps none. What was looked up and when is kept in memory alone.
-
 use super::{READS_AT_ONCE, Scope};
 use crate::daemon::Daemon;
 use crate::git::Git;
@@ -36,44 +11,37 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
-/// How long a branch whose last lookup found no open pull request, but found one or has a thread that keeps one,
-/// goes between lookups.
 const NOT_OPEN_MS: u64 = 5 * 60_000;
 
-/// How many branches that have no pull request are looked up at one look, and the bounds of how long each then waits
-/// for its next, which is the time since its threads were last sent a message over [`IDLE_PART`].
+/// A branch with no pull request waits the time since its threads were last sent a message over [`IDLE_PART`], within
+/// `BARE_MIN_MS` and `BARE_MAX_MS`.
 const BARE_AT_ONCE: usize = 4;
 const BARE_MIN_MS: u64 = 30 * 60_000;
 const BARE_MAX_MS: u64 = 24 * 60 * 60_000;
 const IDLE_PART: u64 = 12;
 
-/// How long a branch whose lookup failed waits for its next, which doubles with each further failure, up to
-/// [`FAILED_MAX_MS`].
 const FAILED_MS: u64 = 20_000;
 const FAILED_MAX_MS: u64 = 15 * 60_000;
 
-/// A branch as the threads on it share one: their folder, and its name.
+/// The threads' folder, and the branch's name.
 type Branch = (PathBuf, String);
 
-/// What the daemon keeps in memory of each branch between its looks.
 #[derive(Default)]
 pub(crate) struct Memory(HashMap<Branch, Looked>);
 
 #[derive(Default)]
 struct Looked {
-    /// When it was last looked up, or chosen to be.
+    /// Set when the branch is chosen, before its lookup.
     at: Option<u64>,
-    /// Whether the last lookup that answered found a pull request, and then whether an open one.
+    /// Some when the last lookup that answered found a pull request, holding whether it is open.
     found: Option<bool>,
-    /// After a lookup that failed, when the next may be made, and how long the wait for it was.
+    /// When the next lookup may be made, and how long the wait for it was.
     failed: Option<(u64, u64)>,
 }
 
-/// A thread on a branch, with what its lookup is weighed against.
 struct Member {
     thread: Arc<Thread>,
     kept: Option<PullRequestLink>,
-    /// Whether it works in a worktree the daemon made for it.
     worktree: bool,
     made: Option<u64>,
 }
@@ -81,14 +49,10 @@ struct Member {
 #[derive(Default)]
 struct Group {
     members: Vec<Member>,
-    /// Whether a thread of it asked for the lookup.
     asked: bool,
-    /// When a thread of it was last made or sent a message.
     active: u64,
 }
 
-/// Looks, at `now`, at the branches the daemon's threads stand on, looks up each within `scope` that is due, as this
-/// module says, and has each thread keep what its lookup found.
 pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now: u64) {
     let asked = std::mem::take(&mut daemon.syncing().asked().branches);
     // A turn may leave its thread's folder on a branch it made, which the thread has yet to hear of.
@@ -183,8 +147,9 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
     }
 }
 
-/// The pull request the thread `member` keeps of its branch, `branch`, once a lookup found `found`, with when it
-/// ended, or none, as this module says.
+/// A pull request that ended before the thread was made is of an earlier use of the branch's name, and is not taken
+/// unless the thread keeps it already. Finding none it takes, a thread in no worktree of its own keeps a merged or
+/// closed one whose head is still its branch.
 fn kept_by(member: &Member, found: Option<&(PullRequestLink, Option<u64>)>, branch: &str) -> Option<PullRequestLink> {
     let theirs = found.filter(|(link, ended)| {
         let earlier = ended.zip(member.made).is_some_and(|(ended, made)| ended < made);
@@ -198,7 +163,6 @@ fn kept_by(member: &Member, found: Option<&(PullRequestLink, Option<u64>)>, bran
     theirs.map(|(link, _)| link.clone()).or_else(|| member.kept.as_ref().filter(ended_here).cloned())
 }
 
-/// The pull request `found`, of the branch `branch`, as a thread keeps the one found on its branch.
 fn link_of(found: &OfBranch, branch: &str) -> Option<PullRequestLink> {
     let target = Target::parse(&found.url)?;
     Some(PullRequestLink {
@@ -213,8 +177,6 @@ fn link_of(found: &OfBranch, branch: &str) -> Option<PullRequestLink> {
     })
 }
 
-/// The pull request of the branch `branch` of the repository `folder` is in, as this module says one is asked for,
-/// or why GitHub did not say.
 async fn pull_request_of(git: &Git, folder: &Path, branch: &str) -> Result<Option<OfBranch>, String> {
     let Some(remote) = git.primary_remote(folder).await else { return Ok(None) };
     let tracks = git.setting(folder, &format!("branch.{branch}.merge")).await.is_some();
@@ -246,15 +208,13 @@ mod tests {
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 
-    /// Stands in for `gh`: the branch `work` has one pull request, open, or, while a file `gh.earlier` is beside it,
-    /// merged long before any thread a test makes.
+    /// The branch `work` has one pull request, open, or, while a file `gh.earlier` is beside it, merged long before any
+    /// thread a test makes.
     const GH: &str = r#"#!/bin/sh
 if [ -e "$0.earlier" ]; then state=MERGED ended='"2001-01-01T00:00:00Z"'; else state=OPEN ended=null; fi
 echo "[{\"url\":\"https://github.com/Owner/Repo/pull/7\",\"state\":\"$state\",\"isDraft\":false,\"headRefOid\":\"abc\",\"baseRefName\":\"main\",\"updatedAt\":\"2026-11-28T09:30:00Z\",\"title\":\"Add the greeting\",\"mergedAt\":$ended,\"closedAt\":$ended,\"headRefName\":\"work\",\"isCrossRepository\":false}]"
 "#;
 
-    /// A thread on a branch its remote has keeps the pull request GitHub has of that branch, though nothing linked
-    /// it, but not one that merged before the thread was made, which an earlier use of the branch's name opened.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_thread_keeps_its_branchs_pull_request_but_not_one_of_an_earlier_use_of_the_name() {
         let directory = TestDirectory::new();

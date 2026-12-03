@@ -1,28 +1,6 @@
-//! The files of `machines` in the state directory, each one line of JSON:
-//!
-//! ```text
-//! key              {"format":"lithium-key","version":1,"private":"<64 hex digits>"}
-//! group.json       {"format":"lithium-group","version":1,"members":[{"key":"<64 hex digits>","name":"Mac mini","joining":1764540000,"found":{"at":["192.0.2.7:7300"],"stamp":1764540000},"listens":{"at":[],"stamp":0},"here":{"name":"Mac mini","agent_link":true,"last_connected":1764540000}}]}
-//! reachable.json   {"format":"lithium-reachable","version":1,"by":"code"}
-//! ```
-//!
-//! A key is X25519's, in lowercase hexadecimal: `key` holds this machine's private key, made once, and the roster the
-//! other machines' public keys. `group.json` is the roster, as [`super::roster`] says, in the order this daemon came
-//! to know each machine: each entry as the protocol crate's `machines` documentation writes it, and, under `"here"`,
-//! of each member but this machine, what is this daemon's own: the name it knows the member by, `"off":true` where it
-//! is switched off and nothing where it is on, `"agent_link"`, `true` or `false`, and, once a link has stood between
-//! the two, `"last_connected"`, in seconds since the Unix epoch, when one last came to stand where none stood. A removed
-//! machine's entry has `"removed":true` and no `"here"`, and so has this machine's own none. `reachable.json` holds how
-//! other machines can reach this one, `nobody`, `code`, or `tailscale`, once the user has set it, and is not there
-//! before. A file of another format or version is not read, and is left as it is.
-//!
-//! A daemon of a Lithium before the group kept two lists in place of the roster, and the first daemon of this one
-//! that finds no `group.json` reads them, as [`read_before`] says, and leaves them as they are, unread from then on:
-//!
-//! ```text
-//! reaches.json     {"format":"lithium-reaches","version":1,"machines":[{"name":"Mac mini","addresses":["192.0.2.7:7300"],"key":"<64 hex digits>","agent_link":true}]}
-//! allowed.json     {"format":"lithium-allowed","version":1,"machines":[{"name":"Framework","key":"<64 hex digits>","access":"full_control","last_connected":1764540000}]}
-//! ```
+//! Each file is one line of JSON naming its format and version; a file of another format or version is not read, and is
+//! left as it is. Keys are X25519's, in lowercase hexadecimal. `group.json` keeps the roster in the order this daemon
+//! came to know each machine.
 
 use super::noise::{PrivateKey, PublicKey};
 use super::roster::{Kept, Local};
@@ -62,7 +40,7 @@ struct GroupFile {
     members: Vec<Kept>,
 }
 
-/// What the file `name`, whose format is `format`, holds, read from `directory`; `None` if it is not there.
+/// `None` if it is not there; an error if it is of another format or version.
 fn read<T: DeserializeOwned>(directory: &Path, name: &str, format: &str) -> io::Result<Option<T>> {
     let bytes = match std::fs::read(directory.join(name)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -90,7 +68,7 @@ pub(super) fn write_key(directory: &Path, key: &PrivateKey) -> io::Result<()> {
     crate::store::replace(&directory.join(KEY), &encode(&file))
 }
 
-/// The roster kept, or, where none is yet, what the lists of an earlier Lithium make of it.
+/// Where none is kept yet, what the lists of an earlier Lithium make of it.
 pub(super) fn read_group(directory: &Path) -> io::Result<Vec<Kept>> {
     match read::<GroupFile>(directory, GROUP, "lithium-group")? {
         Some(file) => Ok(file.members),
@@ -119,7 +97,7 @@ pub(super) fn write_reachable(directory: &Path, by: ReachableBy) -> io::Result<(
     crate::store::replace(&directory.join(REACHABLE), &encode(&file))
 }
 
-/// A machine an earlier Lithium reached.
+/// Read only from `reaches.json`, which a Lithium from before the group kept.
 #[derive(Deserialize)]
 struct Reached {
     name: String,
@@ -136,7 +114,7 @@ fn kept_before() -> bool {
     true
 }
 
-/// A machine an earlier Lithium allowed to reach it.
+/// Read only from `allowed.json`, which a Lithium from before the group kept.
 #[derive(Deserialize)]
 struct Allowed {
     name: String,
@@ -150,12 +128,7 @@ struct ListFile<T> {
     machines: Vec<T>,
 }
 
-/// The roster the two lists of an earlier Lithium make: each machine in either a member, those reached first, in
-/// their order, and then those only allowed, in theirs, each under the name this daemon had for it, the one it reached
-/// it by where it had both, found at the addresses it reached it at, or none, its switch and its agent link as they
-/// were, one only allowed switched on and with no agent link, as it had none, and when it last connected as allowed
-/// kept it, each as [`super::roster::Roster::keep_before`] takes it. A name two machines had, one in each list, is
-/// taken by the one reached, and the other is named as a member learned of is. Neither list is changed.
+/// A name two machines had, one in each list, is taken by the one reached. Neither list is changed.
 fn read_before(directory: &Path) -> io::Result<Vec<Kept>> {
     let reached =
         read::<ListFile<Reached>>(directory, REACHES, "lithium-reaches")?.map_or_else(Vec::new, |file| file.machines);

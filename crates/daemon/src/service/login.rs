@@ -1,7 +1,5 @@
-//! The environment the user's login shell sets up, which a service manager gives no service of its own: a daemon it
-//! starts lacks the `PATH` by which a terminal finds the user's tools, as a tool manager such as mise puts them there.
-//! So the service's daemon asks the user's shell for it, as T3 Code's server does, and takes it before it starts
-//! anything. Lithium's own settings are not asked for: the service holds them, as T3 Code's holds its home.
+//! A service manager gives its service none of the login shell's environment, so a daemon it starts lacks the `PATH` by
+//! which a terminal finds the user's tools. Lithium's own settings are not asked for: the service holds them.
 
 use crate::terminal::login_shell;
 use std::ffi::OsString;
@@ -13,23 +11,19 @@ use std::path::Path;
 use std::process::{ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// What the daemon takes from the login shell: the `PATH` its programs are found by, and mise's record of what mise
-/// added to it, which must go with it, or a wrapper that runs a tool through `mise x` can find itself again for ever,
-/// as T3 Code found; and what the socket's place follows where the service sets no `LITHIUM_SOCKET`, so that the
-/// daemon and an interface in a terminal meet at the one socket.
+/// `__MISE_DIFF` must go with `PATH`, or a wrapper that runs a tool through `mise x` can find itself again for ever.
+/// `XDG_RUNTIME_DIR` and `TMPDIR` place the socket where the service sets no `LITHIUM_SOCKET`, so that the daemon and
+/// an interface in a terminal meet at the one socket.
 const TAKEN: [&str; 4] = ["PATH", "__MISE_DIFF", "XDG_RUNTIME_DIR", "TMPDIR"];
 
-/// What the shell is asked to print before each value and after the last, so that whatever its start-up files print
-/// is told from what is asked.
+/// Printed before each value and after the last, so that whatever the shell's start-up files print is told from the
+/// values.
 const MARK: &str = "__LITHIUM_LOGIN_ENVIRONMENT__";
 
-/// The longest the shell is given: a start-up that is slow only while the machine starts up is waited for, and one
-/// that never ends holds the daemon up no longer than this.
+/// Long enough for a start-up that is slow only while the machine starts up.
 const WITHIN: Duration = Duration::from_secs(20);
 
-/// Takes what [`TAKEN`] names from the environment the user's login shell sets up, each that the shell sets, its
-/// `PATH` followed by any folder of the daemon's own `PATH` it lacks. Must be called before the daemon starts any
-/// thread.
+/// Must be called before the daemon starts any thread.
 pub fn take_login_environment() {
     let Some(values) = asked(&login_shell()) else {
         eprintln!(
@@ -50,7 +44,6 @@ pub fn take_login_environment() {
     }
 }
 
-/// The folders of `first`, then those of `then` that `first` lacks, each once, in order.
 fn merged(first: &OsString, then: &OsString) -> Vec<std::path::PathBuf> {
     let mut folders = Vec::new();
     for folder in std::env::split_paths(first).chain(std::env::split_paths(then)) {
@@ -61,8 +54,7 @@ fn merged(first: &OsString, then: &OsString) -> Vec<std::path::PathBuf> {
     folders
 }
 
-/// What `shell`, started as an interactive login shell, as a terminal starts it, sets each of [`TAKEN`] to, or
-/// `None` where it could not say in time.
+/// Started interactive and as a login shell, as a terminal starts it.
 fn asked(shell: &Path) -> Option<Vec<Option<OsString>>> {
     // A trap on DEBUG, as one that puts each command in a terminal's title, would print among the values.
     let mut script = String::from("trap - DEBUG 2>/dev/null; ");
@@ -95,8 +87,7 @@ fn asked(shell: &Path) -> Option<Vec<Option<OsString>>> {
     values(&printed)
 }
 
-/// What `stdout` gives until it has given every mark, ends, or `deadline` passes. What the shell starts may hold its
-/// output open after the shell has gone, so the end of it is not waited for.
+/// What the shell starts may hold its output open after the shell has gone, so the end of it is not waited for.
 fn read_until_marked(mut stdout: ChildStdout, deadline: Instant) -> Vec<u8> {
     let marks = TAKEN.len() + 1;
     let mut printed = Vec::new();
@@ -122,13 +113,11 @@ fn read_until_marked(mut stdout: ChildStdout, deadline: Instant) -> Vec<u8> {
     printed
 }
 
-/// How many times `mark` is in `text`.
 fn count(text: &[u8], mark: &[u8]) -> usize {
     text.windows(mark.len()).filter(|window| *window == mark).count()
 }
 
-/// The values the shell printed between its last marks, one for each of [`TAKEN`], each `None` where it was unset or
-/// empty; or `None` where the shell did not print them all.
+/// Each `None` where it was unset or empty.
 fn values(printed: &[u8]) -> Option<Vec<Option<OsString>>> {
     let mut parts = Vec::new();
     let mut rest = printed;

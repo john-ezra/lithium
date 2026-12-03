@@ -1,6 +1,5 @@
-//! `reach-probe connect <address:port>` attempts a TCP connection, and `reach-probe read <path>` reads a file: each
-//! reaches for one thing on purpose, for the check's own tests to see it fail the check. Whether the thing reached for
-//! answers does not matter, only that it was reached for.
+//! `reach-probe connect <address:port>` attempts a TCP connection, and `reach-probe read <path>` reads a file, on
+//! purpose, for the check's own tests to see it fail the check. Whether the thing reached for answers does not matter.
 
 use std::process::ExitCode;
 

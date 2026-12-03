@@ -1,6 +1,4 @@
-//! `thread_list`, `thread_read`, `thread_wait`, and `thread_interrupt`: an agent finds the daemon's threads, reads
-//! one, waits for one of its runs to end, and interrupts or stops one, as T3 Code's tools of those names do. A run is
-//! a turn, named by the item that opened it, as [`lithium_protocol::runs`] tells them.
+//! A run is a turn, named by the item that opened it.
 
 use super::Caller;
 use super::arguments::{count, flag, invalid, item, needed, number, one_of, text, thread, timeout};
@@ -14,7 +12,7 @@ use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 
-/// Every status a thread or a run may be listed by, T3 Code's, of which Lithium's threads take only some.
+/// Lithium's threads take only some of these.
 const STATUSES: &[&str] = &[
     "idle",
     "queued",
@@ -29,19 +27,17 @@ const STATUSES: &[&str] = &[
     "rolled_back",
 ];
 
-/// How much a read gives unless asked for less, and at most, as T3 Code's.
 const LIST_LIMIT: (usize, usize) = (10, 100);
 const READ_LIMIT: (usize, usize) = (10, 100);
 const RUN_LIMIT: (usize, usize) = (10, 50);
 const ITEM_CHARS: (usize, usize) = (500, 20_000);
-/// The most bytes a read's result holds, past which its items are left for the next page.
+/// In bytes.
 const READ_BUDGET: usize = 30_000;
 
-/// How long a wait waits unless told, and at most.
 const WAIT: Duration = Duration::from_secs(30);
 const LONGEST_WAIT: Duration = Duration::from_secs(45);
 
-/// The longest reason an interrupt may give, and key it may be named by, in characters.
+/// In characters. `REQUEST_LIMIT` is for the key an interrupt may be named by.
 const REASON_LIMIT: usize = 2_000;
 const REQUEST_LIMIT: usize = 256;
 
@@ -211,7 +207,6 @@ fn list(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-/// How a read pages through a thread's items.
 struct Page {
     messages_only: bool,
     item: Option<ItemId>,
@@ -252,7 +247,7 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> Calling {
                 target.read(|thread| read_page(thread, &page)).ok_or_else(gone)??
             }
         };
-        // Reading a child's final result tells its parent of it, as task_status does.
+        // Reading a child's final result counts as telling its parent of it.
         if let Some(result) = result
             && let Some(parent) = caller.daemon.thread(caller.thread)
             && let Some(task) = delivered_by(&parent, machine.as_deref(), id)
@@ -264,8 +259,6 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-/// The task of `parent`'s whose child is `child`, of `machine` or of this daemon, ended and not yet told of, if there
-/// is one.
 fn delivered_by(parent: &Thread, machine: Option<&str>, child: ThreadId) -> Option<Task> {
     let tasks = parent.read(|thread| thread.tasks.clone())?;
     let told = |task: &Task| {
@@ -274,7 +267,7 @@ fn delivered_by(parent: &Thread, machine: Option<&str>, child: ThreadId) -> Opti
     tasks.into_iter().rev().find(told)
 }
 
-/// The read of `thread` that `page` asks for, and the item its final result is, the last reply with words in it.
+/// A thread's final result is its last reply with words in it.
 fn read_page(thread: &Snapshot, page: &Page) -> Result<(Value, Option<ItemId>), Failure> {
     let runs = thread.runs();
     let run_of = |at: usize| runs.iter().find(|run| run.items.contains(&at)).map(|run| run.id.0);
@@ -313,7 +306,6 @@ fn read_page(thread: &Snapshot, page: &Page) -> Result<(Value, Option<ItemId>), 
     let budget = READ_BUDGET.saturating_sub(envelope.to_string().len()).max(READ_BUDGET / 2);
     let offset = if page.item.is_some() { page.text_offset } else { 0 };
     let entry = |at: usize, chars: usize| timeline_item(&thread.items[at], at, run_of(at), offset, chars);
-    // Read from the end the caller pages toward, as many as the budget holds, and at least one, cut to fit.
     let mut kept: Vec<Value> = Vec::new();
     let mut spent = 0;
     let order: Vec<usize> = if newest_first { chosen.iter().rev().copied().collect() } else { chosen.clone() };
@@ -351,8 +343,6 @@ fn read_page(thread: &Snapshot, page: &Page) -> Result<(Value, Option<ItemId>), 
     Ok((said, thread.items.iter().rev().find(reply).map(|item| item.id)))
 }
 
-/// `item`, at `position` in its thread and of the run `run`, as a read gives it: its text from `offset` characters
-/// in, at most `chars` of it.
 fn timeline_item(item: &Item, position: usize, run: Option<u64>, offset: usize, chars: usize) -> Value {
     let whole = item_text(item);
     let length = whole.chars().count();
@@ -372,8 +362,6 @@ fn timeline_item(item: &Item, position: usize, run: Option<u64>, offset: usize, 
     })
 }
 
-/// All an item says, as text: its own, and what it holds beside it, as a tool call's output, or a question's
-/// questions.
 fn item_text(item: &Item) -> String {
     if let Some(questions) = &item.questions {
         return serde_json::to_string_pretty(&questions_of(&questions.asked)).unwrap_or_default();
@@ -393,7 +381,6 @@ fn item_text(item: &Item) -> String {
     text
 }
 
-/// `asked`, as a read of a pending request gives them, each named by its place among them.
 pub(super) fn questions_of(asked: &[Question]) -> Value {
     let question = |(at, question): (usize, &Question)| {
         let options: Vec<Value> = question
@@ -412,8 +399,7 @@ pub(super) fn questions_of(asked: &[Question]) -> Value {
     Value::Array(asked.iter().enumerate().map(question).collect())
 }
 
-/// Where a run a wait follows stands: as the thread tells it, or, once it is gone from the thread, cancelled, as a
-/// message taken out of the queue leaves no trace.
+/// A run gone from the thread was cancelled: a message taken out of the queue leaves no trace.
 fn standing(thread: &Snapshot, run: ItemId) -> &'static str {
     thread.runs().iter().find(|found| found.id == run).map_or("cancelled", |run| run.status.name())
 }
@@ -477,7 +463,7 @@ fn interrupt(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let id = needed(thread(&arguments, "threadId")?, "threadId")?;
         let asked = item(&arguments, "runId")?;
         let stop = flag(&arguments, "stop")?;
-        // Read only to refuse one too long: an interruption says in Lithium's own words that it was interrupted.
+        // Read only to refuse one too long: an interruption is described in Lithium's own words.
         text(&arguments, "reason", REASON_LIMIT)?;
         text(&arguments, "clientRequestId", REQUEST_LIMIT)?;
         let target = caller.acting_on(id)?;
@@ -486,7 +472,7 @@ fn interrupt(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
         let requested = |run: ItemId| json!({"threadId": id.0, "runId": run.0, "status": "interrupt_requested"});
         let no_active = json!({"threadId": id.0, "runId": null, "status": "no_active_run"});
-        // A message being handed to its agent still waits, the next answered, while its turn already runs.
+        // A message being handed to its agent still waits, first in the queue, while its turn already runs.
         let next = target.read(|thread| thread.next_waiting().map(|message| message.id)).flatten();
         let handed = || target.turn_running().then(|| runs.iter().find(|run| Some(run.id) == next)).flatten();
         if stop {
@@ -509,7 +495,7 @@ fn interrupt(caller: Caller, arguments: Map<String, Value>) -> Calling {
         match run.status {
             status if status.ended() => Ok(json!({"threadId": id.0, "runId": asked.0, "status": status.name()})),
             RunStatus::Queued => {
-                // One the agent was handed as this was asked is running, and so is interrupted.
+                // The agent may have been handed it since this was asked, so it runs and is interrupted instead.
                 if target.remove_waiting(asked).is_err() {
                     target.interrupt(asked);
                 }

@@ -1,19 +1,7 @@
-//! The tools the daemon serves its agents' programs, so that an agent can act on the daemon, as by delegating a task
-//! to another agent. A provider's program starts the daemon's bridge, `lithiumd tools`, as one of its tool servers,
-//! with the socket and a [`ToolsToken`] in its environment; the bridge opens a tools connection to the daemon's
-//! socket, as [`lithium_protocol::tools`] says, and passes the Model Context Protocol through it unchanged, which
-//! this module speaks.
-//!
-//! A token is made each time an agent starts a program of a thread's, and is held only in the daemon's memory, and
-//! there only as its hash. It names the thread, and lives exactly as long as what [`Bridge::issue`] returns with it is
-//! held, which a program's process group holds until it has ended: then the token is refused, and a connection opened
-//! with it is let go at the next line it sends. Beyond the token, a connection is checked only as every connection to
-//! the socket is, for being of the user's own account, and read only as a client's is.
-//!
-//! Each call of a tool that acts is checked as it starts for a turn of the calling thread that runs, one the agent
-//! began by itself included, and refused in words for the program otherwise; one that outlives its turn is still
-//! answered. A tool that only reads is answered whether or not a turn runs. Nothing
-//! here knows which provider's program calls.
+//! A token is held only in the daemon's memory, as its hash, and lives exactly as long as what [`Bridge::issue`]
+//! returns with it is held, which the program's process group holds until it has ended. Beyond the token, a connection
+//! is checked only as every connection to the socket is, for being of the user's own account. Nothing here knows which
+//! provider's program calls.
 
 mod arguments;
 mod bridge;
@@ -50,15 +38,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
 
-/// The tokens the daemon has issued that are still live, each by its hash, with the thread it was issued for; and the
-/// launches calls have named by a key.
 #[derive(Clone, Default)]
 pub struct Tools {
     grants: Arc<Mutex<HashMap<[u8; 32], ThreadId>>>,
     launches: Arc<Mutex<HashMap<(ThreadId, String), Launch>>>,
 }
 
-/// What a thread's start, and its first message, if it has one, were sent by.
 #[derive(Clone, Copy)]
 struct Launch {
     start: SendId,
@@ -70,8 +55,8 @@ impl Tools {
         self.grants.lock().expect("the tools' grants are consistent")
     }
 
-    /// What the launch the thread `caller` named `key` is sent by: what it was sent by before, should the call have
-    /// been made already while the daemon runs, so that the call made again finds the thread it started.
+    /// A call made again with the same `key` while the daemon runs reuses the first call's ids, so that it finds the
+    /// thread it started.
     fn launch(&self, caller: ThreadId, key: Option<String>) -> io::Result<Launch> {
         let new = || Ok(Launch { start: SendId::new()?, message: SendId::new()? });
         let Some(key) = key else { return new() };
@@ -84,7 +69,6 @@ impl Tools {
         Ok(launch)
     }
 
-    /// A new token for the program of `thread` about to start, live for as long as the [`Issued`] is held.
     fn issue(&self, thread: ThreadId) -> io::Result<(ToolsToken, Issued)> {
         let token = ToolsToken::new()?;
         let key = key(&token);
@@ -92,18 +76,17 @@ impl Tools {
         Ok((token, Issued { tools: self.clone(), key }))
     }
 
-    /// The thread the token whose hash is `key` was issued for, if it is live.
     fn thread(&self, key: &[u8; 32]) -> Option<ThreadId> {
         self.grants().get(key).copied()
     }
 }
 
-/// What a token is held by: its SHA-256 hash, so that the daemon's memory holds no token it could give away.
+/// Its SHA-256 hash, so that the daemon's memory holds no token it could give away.
 fn key(token: &ToolsToken) -> [u8; 32] {
     Sha256::digest(token.bytes()).into()
 }
 
-/// A token's life: it is revoked as this is dropped.
+/// The token is revoked as this is dropped.
 pub(crate) struct Issued {
     tools: Tools,
     key: [u8; 32],
@@ -115,8 +98,6 @@ impl Drop for Issued {
     }
 }
 
-/// How an agent's program reaches the daemon's tools: the bridge, which is the daemon's own executable, `program`,
-/// run in its tools mode, and the daemon's socket, at an absolute path.
 #[derive(Clone)]
 pub struct Bridge {
     tools: Tools,
@@ -125,8 +106,8 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    /// The bridge to the `tools` of the daemon at `socket`, run from `program`, both of which must be valid UTF-8, as
-    /// a provider's program takes them, and `socket` absolute, as the program runs in a thread's folder.
+    /// Both must be valid UTF-8, as a provider's program takes them, and `socket` absolute, as the program runs in a
+    /// thread's folder.
     pub fn new(tools: Tools, program: PathBuf, socket: PathBuf) -> io::Result<Self> {
         if !socket.is_absolute() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the socket's path is not absolute"));
@@ -139,8 +120,6 @@ impl Bridge {
         Ok(Self { tools, program, socket })
     }
 
-    /// The tool server for a program of `thread` about to start, with a new token, live for as long as the
-    /// [`Issued`] is held.
     pub(crate) fn issue(&self, thread: ThreadId) -> io::Result<(Server, Issued)> {
         let (token, issued) = self.tools.issue(thread)?;
         let env = vec![(SOCKET, self.socket.clone()), (TOKEN, token.to_string())];
@@ -148,22 +127,18 @@ impl Bridge {
     }
 }
 
-/// The argument that has the daemon's executable run as the bridge.
 pub const MODE: &str = "tools";
 
-/// The bridge's environment: the daemon's socket, and the token.
 const SOCKET: &str = "LITHIUM_SOCKET";
 const TOKEN: &str = "LITHIUM_TOOLS";
 
-/// A tool server as a provider's program is to start it: `command` with `args`, its environment holding `env` too.
 pub(crate) struct Server {
     pub command: String,
     pub args: Vec<&'static str>,
     pub env: Vec<(&'static str, String)>,
 }
 
-/// Serves a tools connection, whose bridge opened it with `hello`, until either side closes it or its token is
-/// revoked: refused, having read nothing more, unless the hello is of this version and its token is live.
+/// The connection is refused, having read nothing more, unless the hello is of this version and its token is live.
 pub(crate) async fn serve<R, W>(
     hello: ToolsHello,
     mut lines: Lines<R>,
@@ -207,7 +182,6 @@ where
     }
 }
 
-/// The thread a call comes from, and the daemon that serves it.
 #[derive(Clone)]
 struct Caller {
     daemon: Arc<Daemon>,
@@ -215,20 +189,16 @@ struct Caller {
 }
 
 impl Caller {
-    /// What the calling thread runs on, which bounds what its calls may start or act on.
     fn held(&self) -> Result<Selection, Failure> {
         let gone = || Failure { code: NOT_ACTIVE, message: "The thread this call comes from is gone.".to_owned() };
         Ok(self.daemon.thread(self.thread).ok_or_else(gone)?.selection().unwrap_or_default())
     }
 
-    /// The thread `id`, or a failure saying the daemon has none.
     fn thread(&self, id: ThreadId) -> Result<Arc<Thread>, Failure> {
         let not_found = || Failure { code: "thread_not_found", message: format!("Lithium has no thread {}.", id.0) };
         self.daemon.thread(id).ok_or_else(not_found)
     }
 
-    /// The thread `id`, for the call to act on: refused, as T3 Code refuses it, where it is another thread that runs in
-    /// a broader mode than the calling thread's.
     fn acting_on(&self, id: ThreadId) -> Result<Arc<Thread>, Failure> {
         let thread = self.thread(id)?;
         let held = self.held()?;

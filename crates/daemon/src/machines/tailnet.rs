@@ -1,8 +1,5 @@
-//! Pairing over Tailscale, as the protocol crate's `machines` documentation describes it: the devices of the user's
-//! own on the tailnet, as this machine's Tailscale lists them, the pairing this daemon makes with one, and the pairing
-//! another machine makes with this one, which this daemon takes on its own Tailscale's word about the connection in
-//! hand and nothing else. Either makes the other machine a member of the group. Once paired, each link is proven by
-//! the keys, and Tailscale is asked nothing more.
+//! A pairing another machine makes is taken on this machine's own Tailscale's word about the connection in hand and
+//! nothing else. Once paired, each link is proven by the keys, and Tailscale is asked nothing more.
 
 use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
 use super::roster::{Naming, TAKEN};
@@ -17,7 +14,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 impl Machines {
-    /// The devices of the user's own on the tailnet, each with the member the group dials at its address, if any.
     pub(super) async fn tailnet(&self) -> Result<MachinesAnswer, String> {
         let status = tailscale::status().await.map_err(|why| why.to_string())?;
         let roster = self.roster()?;
@@ -31,9 +27,6 @@ impl Machines {
         Ok(MachinesAnswer::Tailnet { devices: devices.collect() })
     }
 
-    /// Pairs over Tailscale with `device`, named as Tailscale names it or by one of its addresses, at `port`, making it
-    /// a member known as `name`, or as Tailscale names it, or, where it is a member already, by the name it has, now
-    /// dialed where it answered.
     pub(super) async fn pair_tailnet(
         &self,
         device: &str,
@@ -41,8 +34,6 @@ impl Machines {
         port: u16,
     ) -> Result<MachinesAnswer, String> {
         let status = tailscale::status().await.map_err(|why| why.to_string())?;
-        // Where the other dials this machine back: at the address the connection comes from, its IPv4 one on the
-        // tailnet, where the daemon listens there or at every address.
         let back = lock(&self.listening)
             .iter()
             .find(|bound| bound.ip().is_unspecified() || bound.is_ipv4() && status.addresses.contains(&bound.ip()))
@@ -73,7 +64,7 @@ impl Machines {
         }
         let own = self.key()?;
         let address = SocketAddr::new(ip, port);
-        // A name typed that another member has is refused once the other's key is known, before it is asked anything.
+        // A typed name another member has is refused once the other's key is known, before it is asked anything.
         let hold = |target: &PublicKey| match &naming {
             Naming::Typed(typed) if self.roster()?.taken(typed, target) => Err(TAKEN.to_owned()),
             _ => Ok(()),
@@ -91,16 +82,14 @@ impl Machines {
         Ok(MachinesAnswer::Paired { name, address })
     }
 
-    /// Hears a machine that pairs with this one over Tailscale, whose first byte has been read, and makes it a member
-    /// if this machine's Tailscale says the connection came in at one of this machine's addresses on the tailnet, from
-    /// a device of this machine's user. Any other is sent nothing.
+    /// A machine refused is sent nothing.
     pub(super) async fn paired_over_tailnet(&self, mut stream: TcpStream) -> io::Result<()> {
         // A listener at an IPv6 address hears IPv4 connections at addresses mapped into IPv6, which Tailscale knows
         // by their IPv4 form.
         let canonical = |address: SocketAddr| SocketAddr::new(address.ip().to_canonical(), address.port());
         let source = canonical(stream.peer_addr()?);
         let local = canonical(stream.local_addr()?);
-        // Each refusal is said in fixed words, naming no device, address, or user.
+        // Each refusal is logged in fixed words, naming no device, address, or user.
         let placed = match tailscale::status().await {
             Ok(status) if !status.addresses.contains(&local.ip()) => {
                 Err("it came in at an address that is not this machine's on the tailnet".to_owned())
@@ -146,10 +135,8 @@ impl Machines {
     }
 }
 
-/// Pairs over Tailscale with the daemon at `address`, as the machine whose key is `own`, saying that it listens at
-/// `back`, if given, at the address the connection comes from, and returns the far machine's key once it keeps this
-/// one as a member. The far machine is asked to keep this one only once `hold`, given its key, has found nothing here
-/// to refuse it for.
+/// `back` is the port this machine listens at, on the address the connection comes from. The far machine is asked to
+/// keep this one only once `hold`, given its key, has found nothing to refuse it for.
 async fn call(
     address: SocketAddr,
     own: &PrivateKey,

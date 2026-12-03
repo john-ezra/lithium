@@ -1,13 +1,8 @@
-//! Linear's GraphQL API, reached at the address the daemon was given, `https://api.linear.app/graphql` unless a test
-//! gives another, signed with the user's personal API key as it is, since `Bearer` is for OAuth tokens. Each call
-//! blocks until Linear answers, as T3 Code's wait for theirs, so it is made off the runtime's threads.
-//!
-//! Linear's own words in a refusal are written for people and reach the user or the agent that asked; nothing of
-//! what Linear says reaches the daemon's log.
+//! Signed with the user's personal API key as it is, since `Bearer` is for OAuth tokens. Each call blocks until Linear
+//! answers, so it is made off the runtime's threads. Nothing Linear says reaches the daemon's log.
 
 use serde_json::{Value, json};
 
-/// Why a call came to nothing, as T3 Code tells them apart, with words for whoever asked.
 #[derive(Debug)]
 pub(crate) struct Refusal {
     pub reason: Reason,
@@ -34,7 +29,6 @@ impl Refusal {
     }
 }
 
-/// Linear's API at `endpoint`, with the key each call is signed with.
 pub(crate) struct Api<'a> {
     pub agent: &'a ureq::Agent,
     pub endpoint: &'a str,
@@ -48,7 +42,6 @@ const ISSUE: &str = "id identifier number title url createdAt updatedAt complete
                      botActor { name userDisplayName } assignee { id name displayName email } labels { nodes { name } }";
 
 impl Api<'_> {
-    /// What Linear answers `query` with `variables`, its `data`, or why not.
     fn call(&self, query: &str, variables: Value) -> Result<Value, Refusal> {
         let body = json!({"query": query, "variables": variables}).to_string();
         let sent = self
@@ -84,7 +77,6 @@ impl Api<'_> {
         }
     }
 
-    /// Who the key is, the workspace it reaches, and the teams it reaches.
     pub(crate) fn viewer(&self) -> Result<Value, Refusal> {
         let query = format!(
             "query Viewer {{ viewer {{ {USER} }} organization {{ urlKey }} teams(first: 250) {{ nodes {{ id key name }} }} }}"
@@ -92,7 +84,6 @@ impl Api<'_> {
         self.call(&query, json!({}))
     }
 
-    /// A page of the issues `filter` matches, newest updated first, from where `after` says.
     pub(crate) fn issues(&self, filter: Value, first: u32, after: Option<&str>) -> Result<Value, Refusal> {
         let query = format!(
             "query Issues($first: Int!, $after: String, $filter: IssueFilter!) {{ \
@@ -103,8 +94,7 @@ impl Api<'_> {
         Ok(data["issues"].clone())
     }
 
-    /// The issue `identifier`, with its first `comments` comments, or `None` where Linear has none by it that the key
-    /// can see.
+    /// `None` where Linear has no issue by it that the key can see.
     pub(crate) fn issue(&self, identifier: &str, comments: u32) -> Result<Option<Value>, Refusal> {
         let query = format!(
             "query Issue($id: String!, $comments: Int!) {{ issue(id: $id) {{ {ISSUE} description \
@@ -123,8 +113,8 @@ impl Api<'_> {
         }
     }
 
-    /// The team whose key is `key`, with its states, labels, and members, and the workspace's own labels, or `None`
-    /// where no team has it.
+    /// The team, with its states, labels, and members, and the workspace's own labels; `None` where no team's key is
+    /// `key`.
     pub(crate) fn team(&self, key: &str) -> Result<Option<(Value, Vec<Value>)>, Refusal> {
         let query = format!(
             "query Team($key: String!) {{ teams(first: 1, filter: {{ key: {{ eq: $key }} }}) {{ nodes {{ id key name \
@@ -138,7 +128,7 @@ impl Api<'_> {
         Ok(team.is_object().then_some((team, labels)))
     }
 
-    /// Files an issue as `input` says, and gives its identifier and address.
+    /// Gives the issue's identifier and address.
     pub(crate) fn create(&self, input: Value) -> Result<(String, String), Refusal> {
         let query = "mutation IssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { identifier url } } }";
         let data = self.call(query, json!({"input": input}))?;
@@ -149,14 +139,12 @@ impl Api<'_> {
         }
     }
 
-    /// Comments `body` on the issue whose id is `issue`.
     pub(crate) fn comment(&self, issue: &str, body: &str) -> Result<(), Refusal> {
         let query = "mutation CommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success } }";
         let data = self.call(query, json!({"input": {"issueId": issue, "body": body}}))?;
         applied(&data["commentCreate"])
     }
 
-    /// Changes the issue `identifier` as `input` says.
     pub(crate) fn update(&self, identifier: &str, input: Value) -> Result<(), Refusal> {
         let query = "mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }";
         let data = self.call(query, json!({"id": identifier, "input": input}))?;

@@ -1,15 +1,12 @@
-//! An account's launch arguments, as the SDK's options carry them to `claude`, as T3 Code carries them.
-
 use crate::accounts::from_home;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
-/// The flag whose value is the next word, even one that begins with `--`, as `claude` reads it.
+/// Its value is the next word even when that begins with `--`, as `claude` reads it.
 const TAKING_ANY_VALUE: &[&str] = &["append-system-prompt"];
 
-/// The flags that are not passed on as they are written: the folders are passed as the SDK's own options, the text
-/// added to the prompt goes in the SDK's prompt, as [`appended`] gives it, which `claude` would put in place of its
-/// own, and the permission mode is the thread's, as the user chooses it for each.
+/// The folders go as the SDK's own options, the text added to the prompt goes in the SDK's prompt, which `claude` would
+/// put in place of its own, and the permission mode is the thread's.
 const NOT_PASSED_ON: &[&str] = &[
     "add-dir",
     "plugin-dir",
@@ -19,11 +16,8 @@ const NOT_PASSED_ON: &[&str] = &[
     "append-system-prompt-file",
 ];
 
-/// The text the account's `arguments` add to Claude's prompt, as `claude` adds it and T3 Code reads it: the text of
-/// the file `--append-system-prompt-file` names, from `folder` where the name is relative, less one line break at its
-/// end, then the text `--append-system-prompt` gives; or `None` where they add none. Claude Code puts the SDK's text in
-/// place of what its command line adds, so the file is read here. The error says, for the user, why the text cannot be
-/// had.
+/// Claude Code puts the SDK's prompt text in place of what its command line adds, so the file is read here. The error
+/// is for the user.
 pub(super) fn appended(arguments: &[String], folder: &Path) -> Result<Option<String>, String> {
     let mut flags = flags(arguments);
     let missing = |flag: &str, what: &str| {
@@ -56,8 +50,6 @@ pub(super) fn appended(arguments: &[String], folder: &Path) -> Result<Option<Str
     Ok((!texts.is_empty()).then(|| texts.join("\n\n")))
 }
 
-/// Adds the account's `arguments`, split into words, to the SDK's `options`, but for the text they add to the
-/// prompt.
 pub(super) fn add(options: &mut Value, arguments: &[String]) {
     if arguments.is_empty() {
         return;
@@ -82,10 +74,6 @@ pub(super) fn add(options: &mut Value, arguments: &[String]) {
     }
 }
 
-/// The settings the account's `--settings` in `arguments` gives, as T3 Code reads them to merge beneath its own where
-/// it runs `claude` itself: those a value beginning with a brace holds, and those of the file any other value names,
-/// from `folder` where the name is relative; or `None` where it gives none. The error says, for the user, why they
-/// cannot be read.
 pub(crate) fn settings(arguments: &[String], folder: &Path) -> Result<Option<Map<String, Value>>, String> {
     let Some(value) = flags(arguments).remove("settings") else { return Ok(None) };
     let value = value.as_str().unwrap_or_default().trim();
@@ -106,8 +94,7 @@ pub(crate) fn settings(arguments: &[String], folder: &Path) -> Result<Option<Map
     object(&text).map(Some).ok_or_else(|| unreadable(Some(&path)))
 }
 
-/// The file a launch argument names by `value`, as `claude` finds it: with a leading `~` read as the home folder, and
-/// from `folder` where it is relative.
+/// As `claude` finds it: a leading `~` is the home folder, and a relative name is from `folder`.
 fn in_folder(value: &str, folder: &Path) -> PathBuf {
     let named = match std::env::var_os("HOME") {
         Some(home) => PathBuf::from(from_home(value, Path::new(&home))),
@@ -116,7 +103,7 @@ fn in_folder(value: &str, folder: &Path) -> PathBuf {
     folder.join(named)
 }
 
-/// The object `text` holds, as T3 Code reads settings: as JSON, but that comments and trailing commas are passed over.
+/// JSON with comments and trailing commas passed over.
 fn object(text: &str) -> Option<Map<String, Value>> {
     let uncommented = outside_strings(text, |rest| {
         if let Some(comment) = rest.strip_prefix("//") {
@@ -132,8 +119,8 @@ fn object(text: &str) -> Option<Map<String, Value>> {
     serde_json::from_str(&plain).ok()
 }
 
-/// `text` with what `replaced` gives put in place outside its strings: given the text from a point on, what to put
-/// there and how many bytes it takes the place of, or `None` to keep the character there.
+/// `replaced` is given the text from a point on, and returns what to put there and how many bytes it replaces, or
+/// `None` to keep the character.
 fn outside_strings(text: &str, replaced: impl Fn(&str) -> Option<(&'static str, usize)>) -> String {
     let (mut kept, mut rest) = (String::with_capacity(text.len()), text);
     while let Some(c) = rest.chars().next() {
@@ -156,8 +143,6 @@ fn outside_strings(text: &str, replaced: impl Fn(&str) -> Option<(&'static str, 
     kept
 }
 
-/// Each flag of `words` and its value, if it has one, the last given of a flag kept, as T3 Code reads them: a flag
-/// `--name=value`, or `--name` and the next word, unless that begins with `--`, up to a `--`.
 fn flags(words: &[String]) -> Map<String, Value> {
     let mut flags = Map::new();
     let mut index = 0;
@@ -182,7 +167,7 @@ fn flags(words: &[String]) -> Map<String, Value> {
     flags
 }
 
-/// The folders every `--add-dir` names, each of which may name several, up to the next flag.
+/// Each `--add-dir` may name several, up to the next flag.
 fn added_directories(words: &[String]) -> Vec<&str> {
     let (mut directories, mut collecting) = (Vec::new(), false);
     for word in words.iter().take_while(|word| *word != "--") {
@@ -200,7 +185,6 @@ fn added_directories(words: &[String]) -> Vec<&str> {
     directories
 }
 
-/// The folder each `--plugin-dir` names.
 fn plugin_directories(words: &[String]) -> Vec<&str> {
     let mut directories = Vec::new();
     let mut index = 0;

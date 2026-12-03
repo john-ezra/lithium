@@ -1,9 +1,5 @@
-//! T3 Code's "Edit from here", which ctrl+e shows as a dialog while no turn runs: the user's messages that opened its
-//! turns, the newest chosen, and T3 Code's question of what rewinding to before the one chosen does. Ctrl+Y rewinds the
-//! conversation and keeps the files, T3 Code's "Revert and keep changes", and ctrl+w, for a thread in a worktree the
-//! daemon made, as T3 Code offers it only there, reverts the files too; each acts, and is named, once the question has
-//! shown, its message chosen and unchanged, for [`ARM_AFTER`], as the list's question to delete does, and acts only
-//! while the keys line has room to name it, which leaves ctrl+w off first.
+//! The keys that rewind act, and are named, only once the question has shown, its message chosen and unchanged, for
+//! [`ARM_AFTER`], and only while the keys line has room to name them.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::ARM_AFTER;
@@ -21,25 +17,18 @@ use opentui::style::Span;
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 
-/// What T3 Code's question says, but that the files a message attached do not return with its prompt here.
+/// T3 Code's question, but for the files a message attached, which do not return with its prompt here.
 const TITLE: &str = "Edit from here?";
 const SAID: &str = "Rewind chat to before this message. Your prompt returns to the composer. “Revert files too” \
                     also undoes your own edits.";
 
-/// The keys that rewind, as the keys line names them, the one that reverts the files last, so that it gives way first.
+/// The one that reverts the files last, so that it gives way first.
 const KEEP: Hint = Hint::own("ctrl+y", "revert and keep changes");
 const REVERT: Hint = Hint::own("ctrl+w", "revert files too");
 
-/// What the user chose in the view.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Chosen {
-    /// Rewind the thread to before the message, with its files too or not, its prompt going back to the box.
-    Rewind {
-        thread: ThreadId,
-        message: ItemId,
-        files: bool,
-        prompt: String,
-    },
+    Rewind { thread: ThreadId, message: ItemId, files: bool, prompt: String },
     Back,
 }
 
@@ -49,22 +38,15 @@ pub struct Rewind {
     said: Text,
     rows: View,
     keys: Text,
-    /// What the keys line names, which the keys view lists whole.
     pub named: KeysLine,
     thread: Option<ThreadId>,
-    /// The messages that may be rewound to before, oldest first, by their item and their text.
     messages: Vec<(ItemId, String)>,
-    /// The message chosen.
     cursor: usize,
-    /// Which of the messages show.
     window: Window<usize>,
-    /// Whether the thread is in a worktree the daemon made, where the files may be reverted too.
     worktree: bool,
-    /// Whether the question, as it shows now, has shown for long enough that its keys act; a new one for each showing:
-    /// of another message, or at another size.
+    /// A new one for each showing: of another message, or at another size.
     armed: Rc<Cell<bool>>,
     showing: Option<(ItemId, (u16, u16))>,
-    /// Where it draws.
     room: Room,
 }
 
@@ -97,8 +79,7 @@ impl Rewind {
         }
     }
 
-    /// The messages of `thread` the conversation may be rewound to before: the user's own that opened a turn, not the
-    /// daemon's word of ended tasks, nor a child thread's task from its parent.
+    /// Not the daemon's word of ended tasks, nor a child thread's task from its parent.
     pub fn messages(thread: &Thread) -> Vec<(ItemId, String)> {
         let task = thread.delegated_from.as_ref().and_then(|_| thread.items.first()).map(|first| first.id);
         let users = |item: &&lithium_protocol::Item| {
@@ -108,7 +89,6 @@ impl Rewind {
         thread.items.iter().filter(users).filter(opened).map(|item| (item.id, item.text.clone())).collect()
     }
 
-    /// Shows the question for `thread`, the newest of its messages chosen.
     pub fn show(&mut self, app: &App, thread: &Thread) {
         self.thread = Some(thread.id);
         self.messages = Self::messages(thread);
@@ -123,8 +103,7 @@ impl Rewind {
         (self.armed, self.showing) = (Rc::default(), None);
     }
 
-    /// Acts on `key`, and says what the user chose by it, if anything. A key held down, where the terminal says so, is
-    /// pressed once.
+    /// A key held down, where the terminal says so, is pressed once.
     pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Chosen> {
         let last = self.messages.len().saturating_sub(1);
         let moved = match () {
@@ -149,16 +128,14 @@ impl Rewind {
         None
     }
 
-    /// Puts the mark on `row`, if it is one of the messages drawn, as a click on it does, and no more: the keys that
-    /// rewind to before it say which way, and act once it has shown so for [`ARM_AFTER`].
+    /// A click only marks; the keys rewind once it has shown so for [`ARM_AFTER`].
     pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
         self.cursor = self.window.pointed(row)?;
         Some(Pointed::Marked)
     }
 
-    /// Draws the question as it stands, its keys acting once its message chosen has been in sight for
-    /// [`ARM_AFTER`]: while the terminal is too short to draw it, or the wheel has moved it out of view, they do not
-    /// act at all.
+    /// While the terminal is too short to draw the chosen message, or the wheel has moved it out of view, the keys do
+    /// not act.
     pub fn draw(&mut self, app: &App) {
         let theme = app.theme();
         dialog::dress(app, &self.title, None, &self.keys);
@@ -195,13 +172,11 @@ impl Rewind {
         }
     }
 
-    /// Takes it that the question shows again, having been covered, so that its keys act only once it has shown for
-    /// [`ARM_AFTER`] again, as on any showing.
+    /// So that its keys act only once it has shown for [`ARM_AFTER`] again.
     pub fn shown_again(&mut self) {
         (self.armed, self.showing) = (Rc::default(), None);
     }
 
-    /// The keys the view names, the ones that rewind only once they act.
     fn keys_named(&self, acting: bool) -> Vec<Hint> {
         let rewinding = [Some(KEEP), self.worktree.then_some(REVERT)];
         let rewinding = rewinding.into_iter().flatten().filter(|_| acting);
@@ -209,12 +184,10 @@ impl Rewind {
         [Hint::own("↑↓", "message")].into_iter().chain(rewinding).chain(after).collect()
     }
 
-    /// The keys line as it is drawn now, each key that rewinds on it only once it acts and while it fits.
     fn keys_line(&self, app: &App) -> Vec<Span<'static>> {
         self.named.asked(app, &self.keys_named(self.armed.get()), usize::from(self.room.width()))
     }
 
-    /// Has the keys that rewind act, and be named, once what shows now has shown for [`ARM_AFTER`].
     fn arm(&mut self, app: &App) {
         self.armed = Rc::default();
         let (armed, keys, named) = (Rc::downgrade(&self.armed), self.keys.clone(), self.keys_named(true));
@@ -235,7 +208,6 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::{ClientMessage, DaemonMessage, Item, ItemState, ThreadEvent};
 
-    /// [`earlier`] with a second exchange after the first, its message the item 2.
     fn two_turns() -> Thread {
         let mut thread = earlier();
         let item = |id: u64, kind: ItemKind, text: &str| Item {
@@ -259,8 +231,6 @@ mod tests {
         thread
     }
 
-    /// Ctrl+E, then Ctrl+Y once the question has shown for its half second, rewinds the thread to before its newest
-    /// message, keeping its files, and once the thread is rewound the message's text is back in the box.
     #[test]
     fn ctrl_y_rewinds_to_before_the_newest_message_and_gives_its_text_back_to_the_box() {
         let (app, sent) = showing(100, 24, two_turns());
@@ -283,8 +253,6 @@ mod tests {
         assert!(rows(&rewound).iter().any(|row| row.contains("Second question")), "{rewound}");
     }
 
-    /// A rewind the daemon finished while the link was down, so that its word of it never came, is taken as done once
-    /// the thread, opened again, shows it so: the message's text is back in the box, and the thread sends it.
     #[test]
     fn a_rewind_done_while_the_link_was_down_gives_its_text_back_once_the_thread_shows_it() {
         let (app, sent) = showing(100, 24, two_turns());

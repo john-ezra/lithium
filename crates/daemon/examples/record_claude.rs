@@ -1,21 +1,14 @@
-//! Records a conversation with Claude, as the daemon has it with its adapter, for the daemon's tests to replay. It is
-//! a developer's tool, run on purpose for a throwaway conversation in a scratch folder about nothing real; the daemon
-//! never records anything.
+//! Records a conversation with Claude, as the daemon has it with its adapter, for the daemon's tests to replay. Run it
+//! for a throwaway conversation in a scratch folder about nothing real.
 //!
 //! ```sh
 //! cargo run --example record_claude -- <recording> <folder> <prompt> [<seconds>]
 //! ```
 //!
-//! It serves a daemon of its own, in a directory of its own that it removes after, whose one agent is Claude, reached
-//! through the adapter in this repository, which drives the `claude` on `PATH`. It starts a thread in `<folder>`,
-//! sends it `<prompt>`, allows every permission request the turn makes, replies to every question with its first
-//! choice, or its first two where it takes several, and, given `<seconds>`, interrupts the turn that long after the
-//! first request or questions are answered. It ends once the turn has.
-//!
-//! The recording is lines of JSON, in the order they passed between the daemon and its adapter: `{"sent": <line>}`
-//! for each line the daemon wrote to the adapter after the options, which hold the whole environment and so are left
-//! out, and `{"written": <line>}` for each line the adapter wrote, exactly as written. Before checking a recording
-//! in, read every line of it and replace whatever identifies the user, the machine, or the account.
+//! The adapter in this repository drives the `claude` on `PATH`. The turn has every permission request allowed and
+//! every question answered with its first choice, or its first two where it takes several; given `<seconds>`, it is
+//! interrupted that long after the first request or questions are answered. Before checking a recording in, read every
+//! line of it and replace whatever identifies the user, the machine, or the account.
 
 use lithium_protocol::{Answer, ClientMessage, DaemonMessage, Hello, Reply, SendId, ThreadEvent, decode, encode};
 use lithiumd::{Agents, Claude, Git, LocalSocket, Store, Terminals, serve};
@@ -31,7 +24,7 @@ use tokio::process::Command;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
-        // How the daemon starts each adapter: through this program, which passes each line on and records it.
+        // The daemon starts each adapter through this program, which passes each line on and records it.
         [tee, recording, command @ ..] if tee == "--tee" => tee_through(Path::new(recording), command),
         [recording, folder, prompt, rest @ ..] if rest.len() <= 1 => {
             let interrupt = match rest.first().map(|seconds| seconds.parse::<u64>()) {
@@ -99,7 +92,6 @@ async fn converse(
     outcome
 }
 
-/// Holds the conversation as a client of the daemon at `socket`, until the turn ends.
 async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<Duration>) -> Result<(), String> {
     let failed = |error: std::io::Error| error.to_string();
     let (reader, mut writer) = UnixStream::connect(socket).await.map_err(failed)?.into_split();
@@ -116,7 +108,6 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
     };
     writer.write_all(&encode(&start)).await.map_err(failed)?;
     let mut thread = None;
-    // When to interrupt, once the first request or questions are answered.
     let mut at = None;
     loop {
         let wait = async {
@@ -182,8 +173,7 @@ async fn talk(socket: &Path, folder: &str, prompt: &str, mut interrupt: Option<D
     }
 }
 
-/// Runs `command`, passing on to it each line this program reads and on from it each line it writes, and records
-/// each in `recording`, but for the first line passed to it, the options.
+/// The first line passed on, the options, is not recorded: it holds the whole environment.
 fn tee_through(recording: &Path, command: &[String]) -> Result<(), String> {
     use std::io::BufRead;
     let [program, args @ ..] = command else { return Err("--tee needs a command".to_owned()) };
@@ -224,7 +214,6 @@ fn tee_through(recording: &Path, command: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The first executable file called `name` in a folder on `PATH`.
 fn find_on_path(name: &str) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(&std::env::var_os("PATH")?)

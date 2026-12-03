@@ -1,42 +1,34 @@
-//! The prompts the user sent in a thread, which Up and Down put back in the message box one by one, as T3 Code's
-//! composer recalls them: Up goes back from the newest, Down forward again, and past the newest the box is empty.
-
 use lithium_protocol::{ItemId, ItemKind, Thread};
 
-/// A prompt the user sent, as the box holds it again, and the message it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     message: ItemId,
     prompt: String,
 }
 
-/// The prompt last put in the box, and the message it was. The box is browsing the prompts while it holds that prompt
-/// exactly; once the user changes it, it is a draft of its own again.
+/// The box is browsing the prompts while it holds that prompt exactly; once the user changes it, it is a draft of its
+/// own again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Position {
     message: ItemId,
     recalled: String,
 }
 
-/// Which way through the prompts a key goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
-    /// Up: to the prompt before the one in the box, or the newest.
     Back,
-    /// Down: to the prompt after the one in the box, or past the newest to an empty box.
     Forward,
 }
 
-/// What the box holds after a step, and where it then stands among the prompts: nowhere, past the newest.
+/// A `position` of `None` is past the newest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
     pub position: Option<Position>,
     pub prompt: String,
 }
 
-/// The prompts the user sent in `thread`, oldest first: each message the user typed, without white space at its
-/// ends, but for those of nothing else, and those no one typed, as the daemon's word to the agent of ended tasks and a
-/// child thread's task from its parent. A prompt sent twice in a row counts once, as the later message.
+/// Leaves out what no one typed: the daemon's word to the agent of ended tasks, and a child thread's task from its
+/// parent. A prompt sent twice in a row counts once, as the later message.
 pub fn entries(thread: &Thread) -> Vec<Entry> {
     let task = thread.delegated_from.as_ref().and_then(|_| thread.items.first()).map(|first| first.id);
     let mut entries: Vec<Entry> = Vec::new();
@@ -55,9 +47,8 @@ pub fn entries(thread: &Thread) -> Vec<Entry> {
     entries
 }
 
-/// The step `direction` makes from `position` through `entries`, the box holding `current`, if it makes one. Only a
-/// box that holds what was last recalled is browsing; Up from any other recalls only into an empty box, and Down from
-/// it does nothing, so that the keys move the cursor instead.
+/// Up from a box that is not browsing recalls only into an empty box, and Down does nothing, so that the keys move the
+/// cursor instead.
 pub fn step(direction: Direction, entries: &[Entry], position: Option<&Position>, current: &str) -> Option<Step> {
     let active = position.filter(|position| position.recalled == current).and_then(|position| {
         let by_message = entries.iter().position(|entry| entry.message == position.message);

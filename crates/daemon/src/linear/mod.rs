@@ -1,16 +1,7 @@
-//! The daemon's connection to Linear, as T3 Code's issue tracker of that name: the user's personal API key, which a
-//! client gives the daemon once Linear has said whom it signs in as, and the teams each project's issues come from,
-//! kept together in `linear.json` in the state directory, a file only the user can read, written whole beside itself
-//! and renamed into place:
-//!
-//! ```text
-//! {"format":"lithium-linear","version":1,"key":"lin_api_…","projects":[{"project":3,"teams":["ENG","OPS"]}]}
-//! ```
-//!
 //! The key leaves the daemon only for Linear's API, in each call's `authorization` header, and never reaches a client,
-//! the log, a thread's file, or what an agent is told. Forgetting the key forgets the projects' teams with it, as
-//! T3 Code unbinds every project of an account it disconnects, so the file goes. Linear is reached only when a client
-//! or an agent asks something of it, never by the daemon itself.
+//! the log, a thread's file, or what an agent is told. Its file, `linear.json` in the state directory, is readable only
+//! by the user, and is written whole beside itself and renamed into place. Linear is reached only when a client or an
+//! agent asks something of it, never by the daemon itself.
 
 mod api;
 mod asked;
@@ -27,16 +18,13 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// Where Linear's API is, unless the daemon is told otherwise.
 pub const ENDPOINT: &str = "https://api.linear.app/graphql";
 
 const FORMAT: &str = "lithium-linear";
 const VERSION: u32 = 1;
 
-/// The longest key the daemon takes, as T3 Code bounds a credential.
 const LONGEST_KEY: usize = 4_096;
 
-/// Linear, reached at `endpoint` with the key kept at `file`.
 pub(crate) struct Linear {
     file: PathBuf,
     endpoint: String,
@@ -45,7 +33,6 @@ pub(crate) struct Linear {
     writing: Mutex<()>,
 }
 
-/// What the file holds.
 #[derive(Clone, Serialize, Deserialize)]
 struct Kept {
     format: String,
@@ -54,14 +41,13 @@ struct Kept {
     projects: Vec<Binding>,
 }
 
-/// The key, and the teams each project's issues come from, as a call is made with them.
 pub(crate) struct Connected {
     pub key: String,
     pub bindings: Vec<Binding>,
 }
 
 impl Connected {
-    /// The teams the issues of `project` come from, the first being where a new one is filed.
+    /// The first is where a new issue is filed.
     pub(crate) fn teams_of(&self, project: ProjectId) -> &[String] {
         self.bindings.iter().find(|binding| binding.project == project).map_or(&[], |binding| &binding.teams)
     }
@@ -97,7 +83,6 @@ impl Linear {
         written.map_err(|_| "The credential could not be stored.".to_owned())
     }
 
-    /// The key and the projects' teams, or why there is no key to call Linear with.
     pub(crate) fn connected(&self) -> Result<Connected, Refusal> {
         match self.read() {
             Ok(Some(kept)) => Ok(Connected { key: kept.key, bindings: kept.projects }),
@@ -106,12 +91,10 @@ impl Linear {
         }
     }
 
-    /// Linear's API, signed with `key`.
     pub(crate) fn api<'a>(&'a self, key: &'a str) -> Api<'a> {
         Api { agent: &self.agent, endpoint: &self.endpoint, key }
     }
 
-    /// Runs `call`, which blocks on Linear, off the runtime's threads.
     pub(crate) async fn run<T: Send + 'static>(
         self: &Arc<Self>,
         call: impl FnOnce(&Linear) -> T + Send + 'static,
@@ -122,7 +105,7 @@ impl Linear {
             .map_err(|_| "the daemon failed in asking Linear".to_owned())
     }
 
-    /// How the connection stands, asking Linear who the key is.
+    /// Asks Linear who the key is.
     pub(crate) fn status(&self) -> LinearStatus {
         let kept = match self.read() {
             Ok(Some(kept)) => kept,
@@ -137,8 +120,7 @@ impl Linear {
         status
     }
 
-    /// Keeps `key` in place of any kept before, once Linear has said whom it signs in as, keeping the projects'
-    /// teams. The error says why not, for the user.
+    /// Keeps `key` only once Linear has said whom it signs in as, and keeps the projects' teams.
     pub(crate) fn connect(&self, key: &str) -> Result<LinearStatus, String> {
         let key = key.trim();
         if key.is_empty() || key.chars().count() > LONGEST_KEY {
@@ -154,14 +136,13 @@ impl Linear {
         Ok(status)
     }
 
-    /// Forgets the key, and the projects' teams with it.
+    /// Forgets the projects' teams with the key.
     pub(crate) fn disconnect(&self) -> Result<LinearStatus, String> {
         let _writing = self.writing.lock().expect("the file's writer is consistent");
         self.write(None)?;
         Ok(LinearStatus::default())
     }
 
-    /// Has the issues of `project` come from `teams`, or from none. The error says why not, for the user.
     pub(crate) fn bind(&self, project: ProjectId, teams: Vec<String>) -> Result<(), String> {
         let _writing = self.writing.lock().expect("the file's writer is consistent");
         let Some(mut kept) = self.read()? else { return Err("Linear is not connected.".to_owned()) };
@@ -180,7 +161,6 @@ impl Linear {
     }
 }
 
-/// The connection as Linear's answer about the key, `viewer`, says it stands.
 fn probed(viewer: &Value) -> LinearStatus {
     let teams = viewer["teams"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
     LinearStatus {

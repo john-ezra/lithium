@@ -1,41 +1,27 @@
-//! What a terminal shows, kept by the daemon so that a client that comes to it, or back to it, is shown it as it
-//! stands: the grid of each of its two screens, the cursor, and the modes its programs set.
-//!
-//! The terminal is emulated by `vt100`, which keeps the grid, the cursor, and the modes of how keys and the mouse are
-//! sent, and writes them out as a screen a fresh terminal draws the same. It leaves out two things a true screen
-//! needs: the line-drawing characters a program asks for by switching to the DEC Special Graphics set, which it draws
-//! as the letters that stand for them, and the modes of how keys are sent that came after it, the kitty keyboard's
+//! `vt100` leaves out two things a true screen needs: the DEC Special Graphics line-drawing characters, which it draws
+//! as the letters that stand for them, and the modes of how keys are sent that came after it: the kitty keyboard's
 //! flags, xterm's modified keys, and focus reporting. The characters are translated here before it sees them, and the
-//! modes are kept beside it, from the sequences it hands on as its own unhandled.
-//!
-//! Only the screens are kept, never lines scrolled off them, so what is kept is bounded by the terminal's size.
-//!
-//! The screen's state, and so its snapshot, ends at the last whole character or sequence written: the emulator holds
-//! the start of one that is yet to end, which shows nothing until it has. What the screen hands on of what it took ends
-//! there too, and it holds back the rest until it ends, so that a client given its snapshot and then what it hands
-//! on is given each character and sequence whole, never the tail of one as text; and of a sequence too long to hold
-//! back it hands on nothing. One scanner reads the bytes for that and for the character sets, as the emulator's parser
-//! does.
+//! modes are kept beside it. Only the screens are kept, never lines scrolled off them, so what is kept is bounded by
+//! the terminal's size. What is handed on ends at the last whole character or sequence, so that a client given a
+//! snapshot and then what follows is never given the tail of one as text.
 
 use lithium_protocol::TerminalSize;
 use std::num::NonZeroU16;
 
-/// The most columns and rows a terminal is given, whatever a client asks, which bounds what its screens keep.
+/// Whatever a client asks, which bounds what the screens keep.
 pub(crate) const LARGEST: TerminalSize = TerminalSize { cols: 512, rows: 256 };
 
-/// The most of a character or sequence yet to end that is held back from what is handed on, beyond which none of it is
-/// handed on, to anyone: more than any but a string that carries data, such as an image or a clipboard write, which
-/// would otherwise hold back everything after it for as long as it took to end. Handing on its beginning instead would
-/// leave a client that comes as it goes on, given a screen with no sequence under way, drawing the rest as text.
+/// More than any sequence but a string that carries data, such as an image or a clipboard write, which would otherwise
+/// hold back everything after it until it ended. Handing on its beginning instead would leave a client that comes as it
+/// goes on drawing the rest as text.
 const HELD_BACK: usize = 64 * 1024;
 
-/// What a terminal shows.
 pub(crate) struct Screen {
     parser: vt100::Parser<Modes>,
     charsets: Charsets,
-    /// What was taken since the last whole character or sequence, which is yet to be handed on.
+    /// Taken since the last whole character or sequence, and yet to be handed on.
     held: Vec<u8>,
-    /// Whether a sequence longer than [`HELD_BACK`] is under way, none of which is handed on.
+    /// A sequence longer than [`HELD_BACK`] is under way, and none of it is handed on.
     passing_over: bool,
 }
 
@@ -50,9 +36,8 @@ impl Screen {
         }
     }
 
-    /// Takes in what the terminal's programs wrote, and returns what is to be handed on of it, and of what was held
-    /// back before: all of it up to where the screen's state now ends, but for a sequence that goes past
-    /// [`HELD_BACK`], which is passed over up to where it ends, at its last byte or at an escape that begins another.
+    /// A sequence that goes past [`HELD_BACK`] is passed over up to where it ends, at its last byte or at an escape
+    /// that begins another.
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut translated = Vec::with_capacity(bytes.len());
         // Where the bytes taken end at a whole character or sequence.
@@ -106,9 +91,6 @@ impl Screen {
         TerminalSize { cols: cols.get(), rows: rows.get() }
     }
 
-    /// What, written to a fresh terminal of this one's size, makes it show what this one shows, and take keys and
-    /// draw what follows as this one does: the main screen, and over it the alternate screen if a program shows it;
-    /// the cursor; and the modes.
     pub(crate) fn snapshot(&self) -> Vec<u8> {
         let screen = self.parser.screen();
         let modes = self.parser.callbacks();
@@ -136,12 +118,11 @@ impl Screen {
     }
 }
 
-/// `size` as a terminal is given it: at least one column and row, and at most [`LARGEST`].
 pub(crate) fn fitted(size: TerminalSize) -> TerminalSize {
     TerminalSize { cols: size.cols.clamp(1, LARGEST.cols), rows: size.rows.clamp(1, LARGEST.rows) }
 }
 
-/// `size`, [`fitted`], as the emulator takes it, rows first.
+/// Rows first, as the emulator takes it.
 fn dimensions(size: TerminalSize) -> (NonZeroU16, NonZeroU16) {
     let TerminalSize { cols, rows } = fitted(size);
     (NonZeroU16::new(rows).expect("fitted"), NonZeroU16::new(cols).expect("fitted"))
@@ -150,22 +131,20 @@ fn dimensions(size: TerminalSize) -> (NonZeroU16, NonZeroU16) {
 /// The modes of how keys are sent that the emulator does not keep.
 #[derive(Default)]
 struct Modes {
-    /// Whether the terminal is to say when it gains and loses the keyboard.
     focus: bool,
-    /// xterm's level of modified keys, sent as sequences of their own: 0 for none.
+    /// xterm's level of modified keys: 0 for none.
     other_keys: u16,
-    /// The kitty keyboard's flags of the main screen and of the alternate screen, which each keep their own.
+    /// The main screen's, then the alternate screen's, since each keeps its own.
     kitty: [Kitty; 2],
 }
 
-/// The kitty keyboard's flags for one screen: those in force, and those pushed beneath them.
 #[derive(Default)]
 struct Kitty {
     flags: u16,
     pushed: Vec<u16>,
 }
 
-/// The most flags kept pushed for a screen, beyond which the oldest go, as kitty bounds its own.
+/// Beyond it the oldest go, as kitty bounds its own.
 const KITTY_PUSHED: usize = 16;
 
 impl Kitty {
@@ -182,7 +161,6 @@ impl Kitty {
         }
     }
 
-    /// The sequences that give a fresh screen these flags, and these pushed beneath them.
     fn write(&self, out: &mut Vec<u8>) {
         let mut flags = self.pushed.iter().chain([&self.flags]);
         if let Some(first) = flags.next().filter(|_| self.flags != 0 || !self.pushed.is_empty()) {
@@ -237,12 +215,9 @@ impl vt100::Callbacks for Modes {
     }
 }
 
-/// Which characters the terminal draws for the letters a program writes, as it chose with designations and shifts:
-/// the main set, G0, or with a shift out, the second, G1, each ASCII or DEC Special Graphics; and where the bytes stand,
-/// within a character or a sequence, or between them. It reads the bytes as the emulator's parser does, `vte`'s
-/// rendering of DEC's own, to find the letters that are text, outside every sequence, and where each sequence ends;
-/// but for where a lone string terminator of eight bits ends a string, which the two emulators read differently, and
-/// which it reads as the interface's does, giving the emulator here what makes it read the same.
+/// Reads the bytes as `vte`, the emulator's parser, does, to find the text outside every sequence and where each
+/// sequence ends; but for where a lone string terminator of eight bits ends a string, which the two emulators read
+/// differently, and which this reads as the interface's emulator does.
 #[derive(Default)]
 struct Charsets {
     scan: Scan,
@@ -252,49 +227,49 @@ struct Charsets {
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Scan {
-    /// Between characters and sequences.
     #[default]
     Ground,
-    /// Within a character of UTF-8, with `left` more bytes to come, the next of them within `next`.
-    Character { left: u8, next: (u8, u8) },
-    /// After an escape, which a byte that is neither intermediate nor control ends.
+    /// `left` more bytes to come, the next of them within `next`.
+    Character {
+        left: u8,
+        next: (u8, u8),
+    },
+    /// Ended by a byte that is neither intermediate nor control.
     Escape,
-    /// After an escape and its intermediate bytes; with the first naming the set, G0 or G1, that its final byte
-    /// designates, if `designating` it and no other intermediate byte came after.
-    Intermediate { designating: Option<usize> },
-    /// A control sequence, which ends at its final byte.
+    /// `designating` is the set, G0 or G1, that the final byte designates, where the first intermediate byte named it
+    /// and no other came after.
+    Intermediate {
+        designating: Option<usize>,
+    },
     Control,
-    /// A device control string's parameters and intermediate bytes, until its final byte begins its data.
+    /// Until its final byte begins its data.
     DeviceControl(Header),
-    /// A device control string's data, which ends at an escape, and so at the string terminator of seven bits.
+    /// Ends at an escape, and so at the string terminator of seven bits.
     DeviceData,
-    /// An operating system command, such as a window's title, which ends at a bell or an escape.
+    /// Such as a window's title. Ends at a bell or an escape.
     Command,
-    /// Another string, which ends at an escape or at the string terminator of eight bits.
+    /// Ends at an escape or at the string terminator of eight bits.
     String,
 }
 
-/// How far a device control string's parameters and intermediate bytes have come.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Header {
     Entry,
     Parameters,
     Intermediates,
-    /// Malformed, with parameters after intermediate bytes, or a private marker after parameters: its data has no
-    /// beginning, and only a string terminator ends it.
+    /// Parameters after intermediate bytes, or a private marker after parameters: its data has no beginning, and only a
+    /// string terminator ends it.
     Ignored,
 }
 
-/// What a byte the charsets read stands for.
 enum Scanned {
-    /// The byte itself.
     Byte(u8),
-    /// This character, which the byte draws in DEC Special Graphics.
+    /// The character the byte draws in DEC Special Graphics.
     Drawn(char),
     /// The byte itself, which ends a full reset of the terminal.
     Reset,
-    /// A lone string terminator of eight bits that ends the string under way, as the interface's emulator reads it,
-    /// and the emulator here reads only the terminator of seven, an escape and a backslash, as doing so.
+    /// A lone string terminator of eight bits that ends the string under way, as the interface's emulator reads it, and
+    /// the emulator here reads only the terminator of seven, an escape and a backslash, as doing so.
     Ends,
     /// A lone string terminator of eight bits that is data in the string under way, as the interface's emulator reads
     /// it, and the emulator here would end the string at, so it is not given it.
@@ -302,7 +277,6 @@ enum Scanned {
 }
 
 impl Charsets {
-    /// Whether the bytes read so far end between characters and sequences.
     fn is_between(&self) -> bool {
         self.scan == Scan::Ground
     }
@@ -321,7 +295,8 @@ impl Charsets {
             // Anywhere, an escape begins a sequence, ending any that was under way, and a cancel ends it.
             (_, 0x1b) => (Scan::Escape, Scanned::Byte(byte)),
             (_, 0x18 | 0x1a) => (Scan::Ground, Scanned::Byte(byte)),
-            // Control bytes are carried out between and within escapes and control sequences, and passed over in strings.
+            // Control bytes are carried out between and within escapes and control sequences, and passed over in
+            // strings.
             (Scan::Ground | Scan::Escape | Scan::Intermediate { .. } | Scan::Control, 0x0e | 0x0f) => {
                 self.shifted = byte == 0x0e;
                 (self.scan, Scanned::Byte(byte))
@@ -357,14 +332,12 @@ impl Charsets {
             (Scan::Command, 0x07) => (Scan::Ground, Scanned::Byte(byte)),
             (Scan::String, 0x9c) => (Scan::Ground, Scanned::Ends),
             (Scan::DeviceData, 0x9c) => (Scan::DeviceData, Scanned::Data),
-            // Any other byte within a sequence goes on with it.
             (scan, _) => (scan, Scanned::Byte(byte)),
         };
         self.scan = next;
         scanned
     }
 
-    /// The designations and the shift that give a fresh terminal these sets.
     fn write(&self, out: &mut Vec<u8>) {
         for (set, designate) in b"()".iter().copied().enumerate() {
             if self.graphics[set] {
@@ -378,7 +351,6 @@ impl Charsets {
 }
 
 impl Scan {
-    /// Where a device control string's header stands once `byte` is read in it.
     fn after(self, byte: u8) -> Self {
         let Self::DeviceControl(header) = self else { return self };
         let header = match (header, byte) {
@@ -392,9 +364,7 @@ impl Scan {
     }
 }
 
-/// Where the bytes stand once `byte` is read between characters and sequences: within a character of UTF-8 it begins,
-/// as Rust reads UTF-8, which `vte` reads with; or between them, after a character or control of one byte, or one that
-/// is no UTF-8 at all.
+/// Reads UTF-8 as Rust does, since `vte` reads with it.
 fn character(byte: u8) -> Scan {
     let (left, next) = match byte {
         0xc2..=0xdf => (1, (0x80, 0xbf)),
@@ -409,7 +379,7 @@ fn character(byte: u8) -> Scan {
     Scan::Character { left, next }
 }
 
-/// What DEC Special Graphics draws for each letter from `_` to `~`, as xterm and Ghostty draw it.
+/// From `_` to `~`, as xterm and Ghostty draw it.
 const SPECIAL_GRAPHICS: [char; 32] = [
     '\u{a0}', '◆', '▒', '␉', '␌', '␍', '␊', '°', '±', '␤', '␋', '┘', '┐', '┌', '└', '┼', '⎺', '⎻', '─', '⎼', '⎽', '├',
     '┤', '┴', '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
@@ -427,13 +397,10 @@ mod tests {
         screen
     }
 
-    /// A fresh screen that has taken `screen`'s snapshot.
     fn restored(screen: &Screen) -> Screen {
         fed(&screen.snapshot())
     }
 
-    /// A full-screen program draws on the alternate screen, over the shell's: a screen restored from a snapshot shows
-    /// what it drew, and once it ends, the shell's screen as it was, with its cursor where it was.
     #[test]
     fn a_snapshot_taken_while_a_program_fills_the_screen_shows_it_and_the_shells_screen_beneath() {
         let shell = b"$ ls\r\nnotes.txt\r\n$ vi notes.txt";
@@ -451,8 +418,6 @@ mod tests {
         assert_eq!(restored.parser.screen().cursor_position(), shell_after.parser.screen().cursor_position());
     }
 
-    /// A program draws lines and corners by switching to DEC Special Graphics and writing letters: a screen shows
-    /// the lines, and one restored from it goes on drawing them while the program has not switched back.
     #[test]
     fn line_drawing_shows_as_the_lines_and_a_restored_screen_goes_on_drawing_them() {
         let mut screen = fed(b"\x1b(0lqqk\x1b(B box\r\n\x1b(0x");
@@ -469,8 +434,6 @@ mod tests {
         assert!(shifted.contents().starts_with("a─q"), "{:?}", shifted.contents());
     }
 
-    /// How keys are to be sent, as a program set it, comes back with the screen, so that the keys typed into a
-    /// restored screen reach the program as it asked.
     #[test]
     fn the_modes_a_program_set_for_its_keys_come_back_with_the_screen() {
         let set = b"\x1b[?1h\x1b[?2004h\x1b[?1004h\x1b[>4;2m\x1b[=5;1u\x1b[>7u\x1b[?1049h\x1b[>1u";
@@ -490,7 +453,6 @@ mod tests {
         assert_eq!((modes.kitty[1].flags, modes.kitty[0].flags, modes.other_keys, modes.focus), (0, 5, 0, false));
     }
 
-    /// A full reset puts back every mode and set the terminal starts with, those kept beside the emulator too.
     #[test]
     fn a_full_reset_forgets_every_mode_and_set() {
         let screen = fed(b"\x1b(0\x1b[?1004h\x1b[=3u\x1b[>4;1m\x1bcq");
@@ -502,9 +464,6 @@ mod tests {
         assert_eq!(screen.snapshot(), fed(b"q").snapshot());
     }
 
-    /// A client given the snapshot and then what is handed on after it shows what the terminal shows, wherever
-    /// what was written is cut, within a character of UTF-8 or a sequence: what is handed on joins the snapshot at
-    /// a whole one, and all that was written is handed on, in order, once it has ended.
     #[test]
     fn what_is_handed_on_after_a_snapshot_joins_it_at_a_whole_character_and_sequence() {
         let written =
@@ -530,10 +489,6 @@ mod tests {
         }
     }
 
-    /// A sequence longer than what is held back, as a clipboard write or an image may be, is handed on to no one,
-    /// in part or whole, so that a client given the snapshot as it goes on, and then what is handed on, shows what one
-    /// given everything shows; whether it ends at the end of a string, or at an escape that begins another sequence,
-    /// which is handed on.
     #[test]
     fn a_client_that_comes_during_a_sequence_longer_than_is_held_back_shows_what_one_there_throughout_shows() {
         let long = vec![b'A'; HELD_BACK + 100];
@@ -562,8 +517,6 @@ mod tests {
         }
     }
 
-    /// What is held back of a sequence yet to end is bounded: past the bound it is passed over, and what follows its
-    /// end is handed on.
     #[test]
     fn what_is_held_back_of_a_sequence_yet_to_end_is_bounded() {
         let mut screen = Screen::new(SIZE);
@@ -577,11 +530,8 @@ mod tests {
         assert_eq!(screen.feed(b"AA\x07after"), b"after");
     }
 
-    /// A lone 0x9c, the string terminator of eight bits, which in UTF-8 is also the last byte of a character such as
-    /// `Ü`, ends a string as the interface's emulator ends it, as found by writing each to it: an application program
-    /// command, a privacy message, or a start of string, but neither an operating system command nor a device control
-    /// string, which go on to their escape and backslash. So the screen shows what follows such an end, and hands it
-    /// on, and holds back what follows the others.
+    /// 0x9c is also the last byte of a UTF-8 character such as `Ü`. Which strings it ends was found by writing each to
+    /// the interface's emulator.
     #[test]
     fn a_lone_string_terminator_of_eight_bits_ends_a_string_as_the_interfaces_emulator_ends_it() {
         for (start, ends) in [
@@ -605,8 +555,6 @@ mod tests {
         }
     }
 
-    /// Only the screens are kept: lines scrolled off them are gone, so what a terminal keeps, and its snapshot, stays
-    /// within what its size holds however much its programs write, and a size asked beyond the largest is cut to it.
     #[test]
     fn what_a_screen_keeps_is_bounded_by_its_size_however_much_is_written() {
         let mut screen = Screen::new(SIZE);

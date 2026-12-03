@@ -1,13 +1,8 @@
-//! The models Claude offers and the options beside each, as the Agent SDK lists them, in the shape T3 Code offers
-//! them: how hard the model reasons, whether it answers in fast mode, and, for a model Claude Code lists both with and
-//! without its larger context window, which window it runs with.
-
 use lithium_protocol::{Model, ModelList, ModelOption, OptionValue, Options};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-/// The fields of each model the SDK lists that the daemon reads, which are all the adapter passes on: what the SDK
-/// lists beside them may be the account's.
+/// The only fields the adapter passes on, since what else the SDK lists may be the account's.
 pub const MODEL_FIELDS: [&str; 7] = [
     "value",
     "resolvedModel",
@@ -18,33 +13,28 @@ pub const MODEL_FIELDS: [&str; 7] = [
     "supportsFastMode",
 ];
 
-/// The ids of the options, by which a selection names them.
 const EFFORT: &str = "effort";
 const FAST_MODE: &str = "fastMode";
 const CONTEXT_WINDOW: &str = "contextWindow";
 
-/// The value of the reasoning option that names no effort, so that Claude Code runs at its own.
+/// Names no effort, so that Claude Code runs at its own.
 const DEFAULT_EFFORT: &str = "default";
 
-/// The model the SDK lists for whichever Claude Code runs on unless told otherwise, which is set by naming none.
+/// The SDK's name for whichever model Claude Code runs on unless told otherwise, chosen by naming none.
 const DEFAULT_MODEL: &str = "default";
 
-/// What Claude Code appends to a model's name for its larger context window, and the value that chooses it.
+/// What Claude Code appends to a model's name for its larger context window.
 const LARGER_WINDOW: &str = "[1m]";
 const LARGER: &str = "1m";
 
-/// The value of fast mode that turns it on.
 const FAST: &str = "on";
 
-/// How a model is to run, as Claude Code takes it: the model's name, the effort, if one is chosen, and fast mode, if
-/// it is chosen either way.
 pub(super) struct Compiled {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub fast: Option<bool>,
 }
 
-/// What `model`, of those the SDK listed, with `options` chosen for it, comes to in Claude Code's terms.
 pub(super) fn compile(model: Option<&Model>, options: &Options) -> Compiled {
     let chosen = |option: &str| options.get(option).map(|value| value.id.as_str());
     let window = if chosen(CONTEXT_WINDOW) == Some(LARGER) { LARGER_WINDOW } else { "" };
@@ -60,7 +50,6 @@ fn value(id: &str, label: &str, default: bool) -> OptionValue {
     OptionValue { id: id.to_owned(), label: label.to_owned(), description: String::new(), default }
 }
 
-/// What an effort is called, as T3 Code calls it, or its own id where T3 Code does not name it.
 fn effort_label(effort: &str) -> &str {
     match effort {
         "low" => "Low",
@@ -72,11 +61,8 @@ fn effort_label(effort: &str) -> &str {
     }
 }
 
-/// The models the SDK listed, as `listed`, the adapter's answer, holds them, under their names, each to be chosen by
-/// the name the SDK sets it by, with the options offered beside each, by its name, or `None` if it holds no list.
-/// One with no such name is passed over. Claude Code's `default`, whichever model it runs on unless told otherwise, is
-/// the one a thread runs on where none is chosen. A model listed again with its larger context window is that model
-/// with the window to choose. Each model is listed with the ids the SDK says its name stands for, with either window.
+/// A model listed again with its larger context window becomes that model with the window to choose. `None` if `listed`
+/// holds no list.
 pub fn models(listed: serde_json::Value) -> Option<ModelList> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -120,7 +106,6 @@ pub fn models(listed: serde_json::Value) -> Option<ModelList> {
             offered.push(ModelOption { id: EFFORT.to_owned(), label: "Reasoning".to_owned(), values });
         }
         if model.supports_fast_mode == Some(true) {
-            // As T3 Code names a model's speed beside it.
             let values = vec![value("off", "Normal", true), value(FAST, "Fast", false)];
             offered.push(ModelOption { id: FAST_MODE.to_owned(), label: "Fast Mode".to_owned(), values });
         }

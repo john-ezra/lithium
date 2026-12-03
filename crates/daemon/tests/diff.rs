@@ -1,7 +1,3 @@
-//! What has changed in a thread's folder, served over a real Unix socket: what differs in the folder's repository now
-//! from the commit the folder was at when the thread started, as the user's own `git` says, read when the client
-//! asks. Each repository is made for its test, with settings of its own, and the daemon's `git` reads no one's.
-
 mod client;
 mod repository;
 
@@ -16,7 +12,6 @@ use repository::{empty_repository, folder_beside, git, repository, text};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-/// An agent that answers nothing, which the tests never ask anything of.
 struct Quiet;
 
 impl Agent for Quiet {
@@ -29,7 +24,6 @@ fn agents() -> Agents {
     Agents::new().register("quiet", |_, _| Box::new(Quiet))
 }
 
-/// Starts a thread on `quiet` in `folder`, or with `worktree` in a new worktree of its repository.
 async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>) -> Thread {
     let folder = text(folder).to_owned();
     let send_id = SendId::new().unwrap();
@@ -43,8 +37,6 @@ async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>
     }
 }
 
-/// What the daemon says has changed in `thread`'s folder, or why it cannot say, passing over the events of the threads
-/// the client follows.
 async fn diff(client: &mut Client, thread: ThreadId) -> Result<Diff, String> {
     client.send(ClientMessage::Diff { thread, request: 1, turn: None }).await;
     let (of, request, said) = answer(client).await;
@@ -52,7 +44,6 @@ async fn diff(client: &mut Client, thread: ThreadId) -> Result<Diff, String> {
     said
 }
 
-/// The next answer to a diff the connection asked for: its thread, the request it answers, and what it says.
 async fn answer(client: &mut Client) -> (ThreadId, u64, Result<Diff, String>) {
     loop {
         match client.message().await.expect("the daemon answers") {
@@ -64,8 +55,6 @@ async fn answer(client: &mut Client) -> (ThreadId, u64, Result<Diff, String>) {
     }
 }
 
-/// A thread the daemon does not have, as one another client has just deleted, is answered with a `NoDiff` for the
-/// request, and the connection goes on.
 #[tokio::test]
 async fn a_thread_the_daemon_does_not_have_is_answered_and_the_connection_kept() {
     let path = SocketPath::new();
@@ -79,8 +68,6 @@ async fn a_thread_the_daemon_does_not_have_is_answered_and_the_connection_kept()
     assert!(client.list().await.is_empty(), "the connection did not go on");
 }
 
-/// A request for a diff ends the one the connection asked before, if it has not been answered, which then never is:
-/// only the latest is answered, each answer naming its request.
 #[tokio::test]
 async fn a_request_ends_the_one_before_it_which_goes_unanswered() {
     let path = SocketPath::new();
@@ -116,9 +103,6 @@ fn hunks(text: &str) -> Contents {
     Contents::Hunks(text.to_owned())
 }
 
-/// What is committed since the thread started, what is changed and not committed, and the files Git does not track
-/// and does not ignore are all in the diff, each once, from the commit the folder was at when the thread started; a
-/// file Git ignores is not.
 #[tokio::test]
 async fn a_diff_holds_what_is_committed_changed_and_new_since_the_thread_started() {
     let path = SocketPath::new();
@@ -167,9 +151,7 @@ async fn a_diff_holds_what_is_committed_changed_and_new_since_the_thread_started
     assert_eq!(diff, expected);
 }
 
-/// A file Git tracked at the commit and no longer does, kept on the disk, is one file Git does not track, whose change
-/// takes away what it held at the commit and adds what it holds now, though Git tells it as deleted and lists it as
-/// one it does not track.
+/// Git tells such a file as deleted and also lists it as one it does not track.
 #[tokio::test]
 async fn a_file_taken_out_of_the_index_and_kept_is_one_file_whose_change_is_told_against_the_commit() {
     let path = SocketPath::new();
@@ -189,9 +171,6 @@ async fn a_file_taken_out_of_the_index_and_kept_is_one_file_whose_change_is_told
     assert_eq!(diff.files, [file("notes.txt", Change::Untracked, Some((2, 2)), hunks(both))]);
 }
 
-/// A thread's starting commit is kept with it, so that a daemon started again tells what changed from the same
-/// commit, though the folder has moved on since; and for a thread in a worktree the daemon made, it is the commit the
-/// worktree was made at.
 #[test]
 fn a_thread_tells_what_changed_from_where_it_started_after_the_daemon_starts_again() {
     let path = SocketPath::new();
@@ -220,8 +199,6 @@ fn a_thread_tells_what_changed_from_where_it_started_after_the_daemon_starts_aga
     assert_eq!(changed, ["README.md"]);
 }
 
-/// A thread with no record of where it started, here one started before its repository had a commit, tells what
-/// changed from the commit its folder is at now, and says so.
 #[tokio::test]
 async fn a_thread_with_no_starting_commit_tells_what_changed_from_the_commit_its_folder_is_at_now() {
     let path = SocketPath::new();
@@ -241,9 +218,6 @@ async fn a_thread_with_no_starting_commit_tells_what_changed_from_the_commit_its
     assert_eq!(changed, ["README.md"]);
 }
 
-/// A folder in no repository, a repository with no commit to tell from, a starting commit the repository no longer
-/// has, and a repository Git cannot read each have the daemon say why there is no diff, in Git's own words where Git
-/// refused.
 #[tokio::test]
 async fn the_daemon_says_why_it_cannot_tell_what_changed() {
     let path = SocketPath::new();
@@ -282,8 +256,6 @@ async fn the_daemon_says_why_it_cannot_tell_what_changed() {
     assert!(reasons[3].starts_with("Git cannot tell what changed: "), "{}", reasons[3]);
 }
 
-/// The change of a file longer than the daemon shows of one, 256 KiB, is not shown, whether Git tracks the file or
-/// not; what Git counts of its lines still is.
 #[tokio::test]
 async fn the_change_of_a_file_too_long_to_show_is_listed_and_not_shown() {
     let path = SocketPath::new();
@@ -306,8 +278,7 @@ async fn the_change_of_a_file_too_long_to_show_is_listed_and_not_shown() {
     assert_eq!(diff.cut, []);
 }
 
-/// A partial clone that lacks what the comparison needs, here one with no file checked out, so that each shows as
-/// deleted, is told so in Git's words, and fetches nothing.
+/// With no file checked out, every file shows as deleted, so the comparison needs what the clone lacks.
 #[tokio::test]
 async fn a_partial_clone_that_lacks_what_the_comparison_needs_says_so_and_fetches_nothing() {
     let path = SocketPath::new();
@@ -328,9 +299,6 @@ async fn a_partial_clone_that_lacks_what_the_comparison_needs_says_so_and_fetche
     assert_eq!(git(&partial, &["count-objects", "-v"]), held, "the clone fetched");
 }
 
-/// A diff longer than the daemon reads, 4 MiB, still lists every file Git tracks that changed, with Git's count of its
-/// lines, but shows the contents of only those it reached, and says so; and no file Git does not track is read past
-/// it.
 #[tokio::test]
 async fn a_diff_longer_than_the_daemon_reads_lists_every_file_and_says_it_was_cut() {
     let path = SocketPath::new();
@@ -365,7 +333,6 @@ async fn a_diff_longer_than_the_daemon_reads_lists_every_file_and_says_it_was_cu
     assert_eq!(untracked, [("untracked-empty.txt", unread), ("untracked.bin", unread), ("untracked.txt", unread)]);
 }
 
-/// No more than 1,000 files Git does not track are listed, and the diff says so.
 #[tokio::test]
 async fn no_more_than_a_thousand_files_git_does_not_track_are_listed() {
     let path = SocketPath::new();
@@ -385,9 +352,8 @@ async fn no_more_than_a_thousand_files_git_does_not_track_are_listed() {
     assert_eq!(diff.files[999].path, "many/0999.txt");
 }
 
-/// A file is told by its own name whatever it holds: a quote, a tab, a line break, or bytes that are not UTF-8, which
-/// are shown as UTF-8 shows what it cannot read; and its contents are the ones Git gave for that name. A file system
-/// that holds names only in UTF-8, as macOS's does, refuses the name that is not, and the others are told apart there.
+/// macOS's file system holds names only in UTF-8 and refuses the one that is not; the others are still told apart
+/// there.
 #[tokio::test]
 async fn files_with_any_name_are_told_apart_and_shown_with_their_own_contents() {
     let path = SocketPath::new();
@@ -429,8 +395,6 @@ async fn files_with_any_name_are_told_apart_and_shown_with_their_own_contents() 
     assert_eq!(told, expected);
 }
 
-/// A link Git does not track shows where it points, as Git shows a link, never what it points at, which may be outside
-/// the repository; a repository of its own in a folder Git does not track is named and not read.
 #[tokio::test]
 async fn a_link_shows_where_it_points_and_a_repository_within_is_not_read() {
     let path = SocketPath::new();
@@ -458,9 +422,7 @@ async fn a_link_shows_where_it_points_and_a_repository_within_is_not_read() {
     assert_eq!(diff.files, expected);
 }
 
-/// Measures, rather than checks, how long the daemon takes to read what changed, from the client's asking to its
-/// answer, for 5,000 lines changed across 50 files and in one, each line removed beside one added in its place.
-/// `bin/measure` runs it, in release.
+/// A measurement, not a check: `bin/measure` runs it, in release.
 #[tokio::test]
 #[ignore = "a measurement, which bin/measure runs"]
 async fn measure_the_time_to_read_what_changed() {

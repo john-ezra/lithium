@@ -1,9 +1,5 @@
-//! The text Lithium has written for the user, a new thread's title, a new worktree's branch's name, a commit's
-//! message, and a pull request's title and description, written by the user's own provider under his own sign-in, as
-//! T3 Code has its text generation write them: by the one provider and model the user chose for all of them, which
-//! [`Writer`](lithium_protocol::Writer) holds, each provider run as T3 Code runs it, once for each text, keeping no
-//! session, with none of the user's tools, tool servers, or hooks, which could act on what it is given, and answering
-//! in the shape a schema gives. What it is given goes to the provider through its own program, and nowhere else.
+//! Each provider runs once per text, keeping no session, with none of the user's tools, tool servers, or hooks, which
+//! could act on what it is given. What it is given goes to the provider through its own program, and nowhere else.
 
 mod claude;
 mod codex;
@@ -23,64 +19,50 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long a provider may take to write, as long as T3 Code gives each.
 pub(crate) const WRITING_LIMIT: Duration = Duration::from_secs(180);
 
-/// What one provider is asked to write, and on what, as its writer is handed it.
 pub struct Writing {
-    /// The folder it writes in, which is the thread's.
     pub folder: PathBuf,
     pub prompt: String,
-    /// The JSON Schema of the object it is to answer with.
     pub schema: Value,
-    /// The images the user attached to what it writes from, which it is shown where it takes them.
+    /// Shown to it only where it takes images.
     pub images: Vec<Attached>,
-    /// Whether it writes in a folder of its own rather than the thread's, as T3 Code has Claude write a thread's
-    /// title.
+    /// Writes in a folder of its own rather than the thread's.
     pub apart: bool,
-    /// The model chosen, or none for the provider's own.
+    /// `None` for the provider's own default.
     pub model: Option<String>,
-    /// The values chosen for the model's options, by the option's id.
     pub options: Options,
-    /// Lists the models the provider offers.
     pub models: Arc<dyn Fn() -> ListFuture + Send + Sync>,
 }
 
 pub type WriteFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 
-/// How one provider writes what it is asked: it answers with the object it wrote, or says, for the user, why it wrote
-/// nothing.
+/// The error is for the user, saying why nothing was written.
 pub type Write = Arc<dyn Fn(Writing) -> WriteFuture + Send + Sync>;
 
-/// The provider asked for text, how it lists its models, and what it is chosen to write on, as the user chose.
 #[derive(Clone)]
 pub(crate) struct Writer {
     chosen: Chosen,
-    /// The provider's name, as T3 Code names it in what it says of the writing.
     provider: String,
     write: Option<Write>,
     models: Arc<dyn Fn() -> ListFuture + Send + Sync>,
 }
 
-/// What is asked of the provider, and the shape of what it answers with.
 pub(crate) struct Asked {
     pub(crate) prompt: String,
-    /// The keys of the object it answers with, and what each holds.
     pub(crate) keys: &'static [(&'static str, Kind)],
     pub(crate) images: Vec<Attached>,
     pub(crate) apart: bool,
 }
 
-/// What an answer's key holds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Text,
-    /// A boolean, which the provider may leave out, when it is false.
+    /// The provider may leave it out when it is false.
     Flag,
 }
 
 impl Asked {
-    /// `prompt`, answered with the string keys `keys`.
     pub(crate) fn texts(prompt: String, keys: &'static [(&'static str, Kind)]) -> Self {
         Self { prompt, keys, images: Vec::new(), apart: false }
     }
@@ -96,7 +78,6 @@ impl Asked {
         json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
     }
 
-    /// Whether `written` is an object of the shape asked.
     fn fits(&self, written: &Value) -> bool {
         self.keys.iter().all(|(key, kind)| match (kind, written.get(key)) {
             (Kind::Text, Some(value)) => value.is_string(),
@@ -108,8 +89,6 @@ impl Asked {
 }
 
 impl Writer {
-    /// The provider of `chosen`, named `provider`, which writes by `write`, or cannot write if it is `None`, and lists
-    /// its models by `models`.
     pub(crate) fn new(
         chosen: Chosen,
         provider: String,
@@ -119,13 +98,10 @@ impl Writer {
         Self { chosen, provider, write, models }
     }
 
-    /// Whether this daemon can have the provider write at all.
     pub(crate) fn can_write(&self) -> bool {
         self.write.is_some()
     }
 
-    /// Has the provider write what `asked` asks, in `folder`, and returns the object it answered with. The error says,
-    /// for the user, why nothing was written.
     pub(crate) async fn write(&self, folder: &Path, asked: &Asked) -> Result<Value, String> {
         let Some(write) = &self.write else {
             return Err(format!(
@@ -151,19 +127,16 @@ impl Writer {
     }
 }
 
-/// The variables of the account `launching` starts, each with its value as its program is given it, which a
-/// provider's program writes under, as T3 Code runs an instance's text generation in the instance's environment.
+/// A provider's program writes under these, so that nothing is written under another sign-in.
 pub(crate) fn variables(launching: &Launching) -> Vec<(String, OsString)> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     launching.now().variables(home.as_deref()).collect()
 }
 
-/// `variables` as a program is handed them besides the daemon's environment.
 pub(crate) fn given(variables: &[(String, OsString)]) -> Vec<(&str, &OsStr)> {
     variables.iter().map(|(name, value)| (name.as_str(), value.as_os_str())).collect()
 }
 
-/// `value`, cut to `most` characters, saying so where it was, as T3 Code cuts each part of what it asks.
 pub(crate) fn limited(value: &str, most: usize) -> String {
     match value.char_indices().nth(most) {
         Some((end, _)) => format!("{}\n\n[truncated]", &value[..end]),
@@ -171,15 +144,12 @@ pub(crate) fn limited(value: &str, most: usize) -> String {
     }
 }
 
-/// What the program a provider writes with said of why it failed: the end of what it said on its standard error, or
-/// else of what it printed.
 pub(crate) fn said(stderr: &[u8], stdout: &[u8]) -> String {
     let said = String::from_utf8_lossy(stderr).trim().to_owned();
     if said.is_empty() { String::from_utf8_lossy(stdout).trim().to_owned() } else { said }
 }
 
-/// The first JSON object in `text`, as T3 Code finds it in a provider's reply that may say more around it, or `text`
-/// itself where it has none.
+/// A provider's reply may say more around the object. `text` itself where it has none.
 pub(crate) fn json_object(text: &str) -> &str {
     let text = text.trim();
     let Some(start) = text.find('{') else { return text };
@@ -218,8 +188,6 @@ mod tests {
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 
-    /// A writer of Claude's, for the account `launching` starts, through a stand-in for `claude` in the folder it
-    /// returns, which records its arguments beside it and answers as `claude -p` answers with a result's object.
     fn claude_stand_in(directory: &TestDirectory, launching: Launching) -> (Writer, PathBuf) {
         let bin = directory.beside("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -239,8 +207,6 @@ mod tests {
         (Writer::new(chosen, "Claude".to_owned(), Some(claude_writer(&git, launching)), unlisted), bin)
     }
 
-    /// Claude writes as T3 Code runs it, `claude -p` with no tools and no session, and what it wrote is the object
-    /// its result carries, not the reply around it.
     #[tokio::test(flavor = "multi_thread")]
     async fn claude_writes_with_no_tools_and_answers_with_its_results_object() {
         let directory = TestDirectory::new();
@@ -257,8 +223,6 @@ mod tests {
         assert!(args.ends_with(rest) && !args.contains("[--model]"), "{args}");
     }
 
-    /// Claude writes under the settings the account's own `--settings` names, which may name its endpoint or its
-    /// credentials, with no hooks over them, as T3 Code merges them, so that nothing is written under another sign-in.
     #[tokio::test(flavor = "multi_thread")]
     async fn claude_writes_under_the_accounts_own_settings() {
         let directory = TestDirectory::new();

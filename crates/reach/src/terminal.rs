@@ -1,5 +1,3 @@
-//! A terminal for the interface to run in: a pseudo-terminal whose far end the check types into and reads.
-
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -8,7 +6,6 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// A pseudo-terminal, with everything the program on it has drawn so far.
 pub struct Terminal {
     keyboard: File,
     program_side: Option<OwnedFd>,
@@ -16,13 +13,13 @@ pub struct Terminal {
 }
 
 struct Drawn {
-    /// The text drawn, without the escape sequences that placed and styled it.
+    /// Without the escape sequences that placed and styled it.
     text: Vec<u8>,
-    /// How much of `text` an earlier wait has matched.
+    /// How much of `text` earlier waits have matched.
     seen: usize,
     escape: Escape,
-    /// The screen as the program has drawn it. A program that draws only what changed can leave a cell as it was,
-    /// between the words it draws, so a line it shows need not be drawn as one run of `text`.
+    /// A program that draws only what changed can leave a cell as it was between the words it draws, so a line it shows
+    /// need not be drawn as one run of `text`.
     screen: vt100::Parser,
 }
 
@@ -67,8 +64,7 @@ impl Terminal {
         Ok(Self { keyboard, program_side: Some(theirs), screen })
     }
 
-    /// Makes `command` run with this terminal as its controlling terminal and its standard streams. A terminal runs
-    /// one program.
+    /// A terminal runs one program.
     pub fn attach(&mut self, command: &mut Command) -> io::Result<()> {
         let theirs = self.program_side.take().ok_or_else(|| io::Error::other("the terminal already has a program"))?;
         command.stdin(Stdio::from(theirs.try_clone()?)).stdout(Stdio::from(theirs.try_clone()?)).stderr(theirs);
@@ -88,12 +84,12 @@ impl Terminal {
         self.keyboard.write_all(keys)
     }
 
-    /// Whether `text` has been drawn after whatever an earlier wait matched, matching it if it has.
+    /// Looks only after whatever an earlier wait matched, and matches `text` if found.
     pub fn take(&self, text: &str) -> bool {
         self.screen.0.lock().expect("the screen is consistent").take(text)
     }
 
-    /// Waits until a line of the screen, as the program shows it, holds `text`, whatever an earlier wait matched.
+    /// Looks at the whole screen, whatever an earlier wait matched.
     pub fn wait_until_shown(&self, text: &str, within: Duration) -> Result<(), String> {
         let deadline = Instant::now() + within;
         let (drawn, drawing) = &*self.screen;
@@ -111,7 +107,6 @@ impl Terminal {
         }
     }
 
-    /// Waits until `text` is drawn after whatever an earlier wait matched.
     pub fn wait_for(&self, text: &str, within: Duration) -> Result<(), String> {
         let deadline = Instant::now() + within;
         let (drawn, drawing) = &*self.screen;
@@ -147,23 +142,21 @@ fn read_screen(mut output: File, screen: &(Mutex<Drawn>, Condvar)) {
     }
 }
 
-/// Where the reader is in the escape sequences a terminal program writes.
 #[derive(Default, Clone, Copy)]
 enum Escape {
     #[default]
     Text,
-    /// An escape, which ends at its first byte that is not an intermediate one.
+    /// Ends at its first byte that is not an intermediate one.
     Start,
-    /// A control sequence, which ends at its final byte.
+    /// Ends at its final byte.
     Control,
-    /// A string, such as a window title or a query, which ends at a bell or a string terminator.
+    /// Such as a window title or a query; ends at a bell or a string terminator.
     String,
-    /// An escape in a string, which ends the string if a backslash follows.
+    /// Ends the string if a backslash follows.
     StringEnding,
 }
 
 impl Escape {
-    /// Takes the next byte, and returns it if it is text.
     fn feed(&mut self, byte: u8) -> Option<u8> {
         let (next, text) = match (*self, byte) {
             (Self::Text, 0x1b) => (Self::Start, None),

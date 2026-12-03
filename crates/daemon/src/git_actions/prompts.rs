@@ -1,20 +1,13 @@
-//! What the user's provider is asked for the text a Git action needs written, a commit message or a pull request's
-//! title and description, in the words T3 Code asks it: the change itself, the repository's recent commit subjects and
-//! its agents' instructions, and, for a pull request, the thread's conversation.
-
 use crate::writer::{Asked, Kind, limited};
 use serde_json::json;
 use std::path::Path;
 
-/// How the repository's commits and pull requests are written, as T3 Code reads it by default: its recent commit
-/// subjects and its agents' instructions, which `instructions` gives in full.
 pub(crate) struct Style {
     pub(crate) subjects: Vec<String>,
     pub(crate) instructions: Vec<(&'static str, String)>,
 }
 
 impl Style {
-    /// What the writing is told of the repository's style, as T3 Code tells it.
     fn told(&self, what: &str) -> String {
         let mut told = format!("Follow the repository's established {what} style when examples are available.");
         if !self.subjects.is_empty() {
@@ -27,17 +20,14 @@ impl Style {
     }
 }
 
-/// What a commit's message is written from.
 pub(crate) struct CommitAsked<'a> {
     pub(crate) branch: Option<&'a str>,
     pub(crate) summary: &'a str,
     pub(crate) patch: &'a str,
-    /// Whether a branch's name is to be written too, for a commit on a new branch.
     pub(crate) with_branch: bool,
     pub(crate) style: &'a Style,
 }
 
-/// What the user's provider is asked for a commit's message, in the shape T3 Code asks it.
 pub(crate) fn commit_message(asked: &CommitAsked) -> Asked {
     let keys: &'static [(&'static str, Kind)] = match asked.with_branch {
         true => &[("subject", Kind::Text), ("body", Kind::Text), ("branch", Kind::Text)],
@@ -73,21 +63,19 @@ pub(crate) fn commit_message(asked: &CommitAsked) -> Asked {
     Asked::texts(lines.join("\n"), keys)
 }
 
-/// What a pull request's title and description are written from.
 pub(crate) struct PrAsked<'a> {
     pub(crate) base: &'a str,
     pub(crate) head: &'a str,
     pub(crate) commits: &'a str,
     pub(crate) stat: &'a str,
     pub(crate) patch: &'a str,
-    /// The thread's conversation, oldest first, if it has one.
+    /// Oldest first.
     pub(crate) thread: Option<&'a str>,
-    /// The model the thread runs on, and its agent, which made the change.
+    /// The model, and the program of the agent that made the change.
     pub(crate) made_by: Option<(&'a str, &'a str)>,
     pub(crate) style: &'a Style,
 }
 
-/// What the user's provider is asked for a pull request's title and description, in the shape T3 Code asks it.
 pub(crate) fn pull_request(asked: &PrAsked) -> Asked {
     let mut lines: Vec<String> = [
         "You write source control change request content.",
@@ -158,8 +146,7 @@ pub(crate) fn pull_request(asked: &PrAsked) -> Asked {
     Asked::texts(lines.join("\n"), &[("title", Kind::Text), ("body", Kind::Text)])
 }
 
-/// A file of the repository's top, `name`, as T3 Code reads one for the writing's style: only a file in the
-/// repository itself, as its path resolves, of at most 20,000 bytes, trimmed, or nothing.
+/// Only a file within the repository once its path is resolved.
 pub(crate) fn instructions(top: &Path, name: &str) -> Option<String> {
     let top = std::fs::canonicalize(top).ok()?;
     let file = std::fs::canonicalize(top.join(name)).ok()?;

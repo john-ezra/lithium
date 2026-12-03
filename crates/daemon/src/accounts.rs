@@ -1,14 +1,6 @@
-//! The user's accounts with the providers, which threads run on, as T3 Code's provider instances are, kept in
-//! `accounts.json` in the state directory, private to the user.
-//!
-//! A thread names its account as its agent. The first account of each provider is named as the provider is, and is
-//! there whether or not the file is, so that every thread kept before there were accounts runs on it; it is never
-//! removed, as T3 Code's default instances are not. The file is written whole at each change, as the projects are.
-//!
-//! The values of an account's variables and its API key are kept in that file and nowhere else. They are handed to
-//! the account's provider's own program, in its environment, and are never written to the log, a thread, or anything
-//! a client is sent: a client is told only the variables' names, and whether a key is set; and what a program says of
-//! why it failed is kept and told with each of them hidden, as [`Setup::hidden`] says.
+//! A provider's first account is named as the provider is and is there whether or not the file is, so that every thread
+//! kept before there were accounts runs on it; it is never removed. The values of an account's variables and its API
+//! key are kept in `accounts.json` and nowhere else: never in the log, a thread, or anything a client is sent.
 
 use crate::agent::{Asker, Commander, Constructor, Lister};
 use crate::daemon::Agents;
@@ -22,59 +14,46 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::broadcast;
 
-/// The version of the file's shape. A daemon refuses a file of another, which it would misread.
+/// A daemon refuses a file of another version, which it would misread.
 const VERSION: u32 = 1;
 
-/// The longest an account's id is, as T3 Code bounds an instance's.
 const LONGEST_ID: usize = 64;
 
-/// The variables whose value names a folder, whose leading `~` T3 Code reads as the home folder, since the program
-/// they are handed to reads no `~` itself.
+/// Their values name a folder, whose leading `~` is read as the home folder, since the program they are handed to reads
+/// no `~` itself.
 const FOLDERS: &[&str] = &["CODEX_HOME", "CLAUDE_CONFIG_DIR"];
 
-/// What stands in place of an account's value or key in what its program says.
 const HIDDEN: &str = "[hidden]";
 
-/// The fewest characters of a value or key that is hidden in what its program says.
+/// A shorter value is not hidden: it could not be told from ordinary words.
 const HIDDEN_FROM: usize = 8;
 
-/// A provider whose program threads run on, under each of the user's accounts with it, as
-/// [`Agents::provide`](crate::Agents::provide) registers it.
 pub struct Provider {
-    /// The provider's name for the user, which its first account is called by until the user renames it.
+    /// Also the first account's name, until the user renames it.
     pub name: String,
-    /// Whether its program tells of the user's usage limits, during turns or as asked after them.
     pub hears_limits: bool,
-    /// Whether its program takes launch arguments from the user, as T3 Code's settings of it do.
     pub takes_arguments: bool,
-    /// Whether its program can sign in with an API key the user gives, as T3 Code's settings of it offer.
     pub takes_key: bool,
-    /// Makes the agent the threads of one account run on, whose program is started as `Launching` says at the time.
     pub agent: Arc<dyn Fn(Launching) -> Provided + Send + Sync>,
 }
 
-/// The agent of one account, as a [`Provider`] makes it.
 pub struct Provided {
     pub constructor: Constructor,
     pub lister: Lister,
     pub commander: Commander,
-    /// How its provider is asked for the user's usage limits outside any turn, if it can be.
     pub asker: Option<Asker>,
-    /// The folders in which its provider says the commands it offers have changed, if it says.
+    /// The folders in which the provider says the commands it offers have changed.
     pub changed: Option<broadcast::Receiver<PathBuf>>,
-    /// Whether its provider learns the models it offers as it goes, so that they are listed anew each time.
+    /// Its provider learns the models it offers as it goes, so they are listed anew each time.
     pub live: bool,
-    /// How it writes the text Lithium has written for the user, if its provider writes.
     pub writer: Option<Write>,
 }
 
-/// How an account's program is started, read as each program starts, so that a change applies to the programs started
-/// after it, as T3 Code's settings do. Clones share it.
+/// Read as each program starts, so that a change applies to the programs started after it.
 #[derive(Clone, Default)]
 pub struct Launching(Arc<Mutex<Setup>>);
 
 impl Launching {
-    /// How the account's program is started now.
     pub fn now(&self) -> Setup {
         self.lock().clone()
     }
@@ -83,7 +62,6 @@ impl Launching {
         *self.lock() = setup;
     }
 
-    /// An account's program started as `setup` says, whatever it is changed to.
     #[cfg(test)]
     pub(crate) fn of(setup: Setup) -> Self {
         Self(Arc::new(Mutex::new(setup)))
@@ -95,21 +73,18 @@ impl Launching {
     }
 }
 
-/// How an account's program is started.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Setup {
     /// Set over the daemon's own environment, in the order set.
     pub variables: Vec<(String, String)>,
-    /// Added to the program's command line, the user's words split as a shell splits them.
+    /// Added to the program's command line.
     pub arguments: Vec<String>,
-    /// The API key the program signs in with, if it signs in with one.
     pub key: Option<String>,
-    /// The account's own folder in the state directory, for a program that keeps a sign-in of its own there.
+    /// In the state directory, for a program that keeps a sign-in of its own there.
     pub profile: PathBuf,
 }
 
 impl Setup {
-    /// `environment`, the daemon's, with the account's variables over it, as T3 Code merges an instance's.
     pub fn environment(
         &self,
         environment: impl IntoIterator<Item = (OsString, OsString)>,
@@ -123,10 +98,7 @@ impl Setup {
         environment
     }
 
-    /// `said`, what the account's program or its provider said of why it failed, with each of the account's values
-    /// and its key in it written as [`HIDDEN`], the longest first, but for one shorter than [`HIDDEN_FROM`] characters,
-    /// which ordinary words could not be told from: a program may echo its environment as it fails, and what it says
-    /// is kept in a thread and told to its clients.
+    /// A program may echo its environment as it fails, and what it says is kept in a thread and told to its clients.
     pub(crate) fn hidden(&self, said: &str) -> String {
         let values = self.variables.iter().map(|(_, value)| value.as_str()).chain(self.key.as_deref());
         let mut secrets: Vec<&str> = values.filter(|value| value.chars().count() >= HIDDEN_FROM).collect();
@@ -134,8 +106,6 @@ impl Setup {
         secrets.into_iter().fold(said.to_owned(), |said, secret| said.replace(secret, HIDDEN))
     }
 
-    /// The account's variables, each with its value as its program is given it, a leading `~` of a folder's read as
-    /// `home`.
     pub fn variables(&self, home: Option<&Path>) -> impl Iterator<Item = (String, OsString)> {
         self.variables.iter().map(move |(name, value)| {
             let value = match (FOLDERS.contains(&name.as_str()), home) {
@@ -147,7 +117,6 @@ impl Setup {
     }
 }
 
-/// `value`, with a leading `~` read as `home`.
 pub(crate) fn from_home(value: &str, home: &Path) -> OsString {
     match value.strip_prefix('~') {
         Some("") => home.as_os_str().to_owned(),
@@ -156,9 +125,8 @@ pub(crate) fn from_home(value: &str, home: &Path) -> OsString {
     }
 }
 
-/// `arguments` split into words as T3 Code splits an instance's launch arguments: at unquoted spaces, with single and
-/// double quotes grouping, a backslash keeping a space or a quote after it, and, within double quotes, a backslash
-/// keeping a `"`, `\`, `$`, or `` ` `` after it.
+/// At unquoted spaces; quotes group, and a backslash keeps the character after it, within double quotes only a `"`,
+/// `\`, `$`, or `` ` ``.
 pub fn words(arguments: &str) -> Vec<String> {
     let (mut words, mut word, mut quote, mut quoted) = (Vec::new(), String::new(), None, false);
     let mut chars = arguments.chars().peekable();
@@ -193,7 +161,6 @@ pub fn words(arguments: &str) -> Vec<String> {
     words
 }
 
-/// An account as the file keeps it.
 #[derive(Clone, Serialize, Deserialize)]
 struct Stored {
     id: String,
@@ -213,21 +180,18 @@ struct Variable {
     value: String,
 }
 
-/// What the file holds.
 #[derive(Serialize, Deserialize)]
 struct File {
     version: u32,
     accounts: Vec<Stored>,
 }
 
-/// An account, and how its program is started now.
 struct Held {
     stored: Stored,
     launching: Launching,
 }
 
 impl Held {
-    /// Has the account's program started as the account now says, in its own folder among `profiles`.
     fn launch(&self, profiles: &Path) {
         let variables = self.stored.variables.iter().map(|kept| (kept.name.clone(), kept.value.clone())).collect();
         let (arguments, key) = (words(&self.stored.arguments), self.stored.key.clone());
@@ -235,8 +199,7 @@ impl Held {
     }
 }
 
-/// The accounts, held as the file holds them, with the first account of each provider that the file has no record of
-/// first among its provider's.
+/// The first account of each provider that the file has no record of is first among its provider's.
 pub(crate) struct Accounts {
     path: PathBuf,
     profiles: PathBuf,
@@ -244,10 +207,8 @@ pub(crate) struct Accounts {
 }
 
 impl Accounts {
-    /// The accounts kept at `path`, with their own folders in `profiles`, and the first of each provider `agents`
-    /// has, each registered among `agents` if its provider is there. An account of a provider the daemon lacks is
-    /// kept as it is. The error says why a file that is there cannot be read, which the daemon leaves as it is, since
-    /// writing over it would lose every account it holds.
+    /// An account of a provider the daemon lacks is kept as it is. A file that is there but cannot be read is left as
+    /// it is, since writing over it would lose every account it holds.
     pub(crate) fn open(path: PathBuf, profiles: PathBuf, agents: &Agents) -> io::Result<Self> {
         let mut stored = match std::fs::read(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -282,7 +243,7 @@ impl Accounts {
         let held: Vec<Held> = stored
             .into_iter()
             .map(|stored| {
-                // The first account's agent was registered with the provider, and is started as it says.
+                // The first account's agent is already registered with the provider, and is started as it says.
                 let launching = match agents.providers().find(|(kind, ..)| *kind == stored.id) {
                     Some((.., first)) => first.clone(),
                     None => Launching::default(),
@@ -299,8 +260,6 @@ impl Accounts {
         Ok(Self { path, profiles, held: Mutex::new(held) })
     }
 
-    /// Every account, in the order the user added them, the first of each provider first among its provider's, with
-    /// its limits as `limits` tells them by the account's id, for a client.
     pub(crate) fn listed(&self, agents: &Agents, limits: impl Fn(&str) -> Option<Limits>) -> Vec<Account> {
         let held = self.lock();
         held.iter()
@@ -325,9 +284,7 @@ impl Accounts {
             .collect()
     }
 
-    /// Carries out `change`, which the file keeps before it is carried out, registering an account added among
-    /// `agents` and taking one removed from them, and returns the id of the account it changed. The error says, for
-    /// the user, why nothing changed.
+    /// The file keeps `change` before it is carried out. The error says, for the user, why nothing changed.
     pub(crate) fn change(&self, agents: &Agents, change: AccountChange) -> Result<String, String> {
         let mut held = self.lock();
         let (index, mut stored) = match &change {
@@ -434,7 +391,6 @@ impl Accounts {
     }
 }
 
-/// `name` without the spaces around it, or why it cannot name an account.
 fn named(name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
@@ -443,9 +399,6 @@ fn named(name: &str) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
-/// The id an account of `provider` named `name` takes, as T3 Code derives an instance's from its label: the provider's
-/// name and the account's, in lower case with every run of other characters than letters and digits made one `_`,
-/// and a number after it where another account has that id; or `None` for a name with no letter or digit.
 fn available_id(provider: &str, name: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
     let lower = name.to_lowercase();
     let mut slug = String::new();
@@ -476,7 +429,6 @@ fn available_id(provider: &str, name: &str, taken: impl Fn(&str) -> bool) -> Opt
 mod tests {
     use super::*;
 
-    /// Launch arguments reach the program as the words T3 Code makes of them, so that one quoted value is one word.
     #[test]
     fn launch_arguments_are_split_as_a_shell_splits_them() {
         let split = words(r#"--add-dir "/a b" --name='x y' plain\ word -c "say \"hi\"" '' --end"#);

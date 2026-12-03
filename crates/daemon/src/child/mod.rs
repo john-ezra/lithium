@@ -1,7 +1,3 @@
-//! A provider's own program, or Lithium's adapter for one, run as a child of the daemon in a process group of its
-//! own: lines of JSON go to it through one pipe and come back through another, and the end of its stderr is kept.
-//! Every provider that runs a program runs it through this, naming the program as it should be logged.
-
 pub(crate) mod group;
 
 use group::Groups;
@@ -22,30 +18,23 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-/// How long an adapter whose output has ended gets to exit, and to finish its stderr, before it is ended, and how long
-/// what it wrote is read after it has exited.
+/// Both for an adapter to exit once its output has ended, and for what it wrote to be read after it has exited.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 
-/// The most of the end of an adapter's stderr the daemon keeps, to say why the adapter failed.
 const STDERR_KEPT: usize = 2048;
 
-/// How long a program has to answer a request whose answer it owes the daemon at once, such as one that begins a
-/// session with it or hands it a message, before the daemon gives up and stops the program. The time counts from
-/// when the request is sent, whether it goes in writing the request or in waiting for the answer. Such an answer
-/// comes before any of the model's work: Codex gives each within tens of milliseconds in its recordings, and does not
-/// wait for the user's MCP servers to give it, reporting one as starting before it answers `thread/start` or
-/// `thread/resume` and as ready only after it has answered `turn/start`.
+/// Counts from when the request is sent, writing included. Such an answer comes before any of the model's work, and
+/// Codex gives it before the user's MCP servers are ready.
 pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 
-/// An answer a program owes the daemon at once, to a request [`Adapter::ask`] sent it, due [`ANSWER_WITHIN`] after.
 pub(crate) struct Owed {
     due: Instant,
-    /// How much will have been written to the program, in bytes from the start, once the request has been written.
+    /// In bytes from the start of the input, once the request is written.
     whole: u64,
 }
 
 impl Owed {
-    /// What `waiting` comes to, or `None` if the answer falls due first.
+    /// `None` if the answer falls due first.
     async fn by_due<T>(&self, waiting: impl Future<Output = T>) -> Option<T> {
         // A read is ready at once for as long as the adapter writes faster than it is read, so the time is not left
         // to the read to check.
@@ -56,27 +45,21 @@ impl Owed {
     }
 }
 
-/// Why a request was not written whole, as [`Adapter::give`] says.
 pub(crate) enum Ungiven {
     /// The adapter stopped reading, closed its output, or exited first.
     Ended,
-    /// The answer to it fell due first.
     Late,
 }
 
-/// What an adapter wrote next, as [`Adapter::awaiting`] reads it.
 pub(crate) enum Awaited {
     Line(String),
-    /// The output has ended, or can no longer be read.
+    /// Or can no longer be read.
     Ended,
-    /// The answer owed was due, and did not come by then.
     Late,
 }
 
-/// What an adapter writes, read a line at a time.
 struct Output {
     reader: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
-    /// The line being read, as much of it as has been taken from `reader`.
     partial: Vec<u8>,
 }
 
@@ -85,10 +68,8 @@ impl Output {
         Self { reader: BufReader::new(Box::new(output)), partial: Vec::new() }
     }
 
-    /// The next line that is UTF-8, without its line ending, or `None` once the output has ended. A line the output
-    /// ends in the middle of was cut short, as by the program stopping as it wrote it, so it is not read, and the
-    /// output has ended there. A line that is not UTF-8 is passed over, and the log says only that `named` wrote one.
-    /// Dropped before it returns, it has lost nothing.
+    /// A last line without an ending was cut short, so it is not read. A line that is not UTF-8 is passed over, and the
+    /// log names only `named`. Dropped before it returns, it has lost nothing.
     async fn next_line(&mut self, named: &str) -> io::Result<Option<String>> {
         loop {
             self.reader.read_until(b'\n', &mut self.partial).await?;
@@ -112,29 +93,23 @@ impl Output {
     }
 }
 
-/// A running adapter, such as Claude's or Codex's app-server, or a stand-in for one: lines of JSON go in, and lines
-/// of JSON come out.
 pub struct Adapter {
-    /// The adapter as the log and the user are told of it, such as "Claude's adapter".
     named: &'static str,
     input: Input,
     output: Output,
-    /// Lines read ahead, as by [`written`](Self::written), oldest first.
     unread: VecDeque<String>,
     process: Option<Process>,
 }
 
-/// What goes to an adapter. Lines sent are written while the adapter is read, so that sending never waits on the
-/// adapter, which may be writing more than its output holds while it is not reading.
+/// Lines sent are written while the adapter is read, so that sending never waits on an adapter that may be writing more
+/// than its output holds while it is not reading.
 struct Input {
     pipe: Box<dyn AsyncWrite + Send + Unpin>,
-    /// What has been sent and not yet written, in the order sent.
     unsent: Vec<u8>,
-    /// Whether what was written has yet to be flushed.
     unflushed: bool,
-    /// Whether writing failed, as it does once the adapter has stopped reading, after which nothing is written.
+    /// Once writing fails, as when the adapter has stopped reading, nothing more is written.
     broken: bool,
-    /// How much has been written, in bytes from the start.
+    /// In bytes from the start.
     written: u64,
 }
 
@@ -143,8 +118,7 @@ impl Input {
         Self { pipe: Box::new(pipe), unsent: Vec::new(), unflushed: false, broken: false, written: 0 }
     }
 
-    /// Writes some of what has been sent, or flushes what was written, and returns; or, with nothing to do, never
-    /// returns. Dropped before it returns, it has written nothing.
+    /// With nothing to do, never returns. Dropped before it returns, it has written nothing.
     async fn write_some(&mut self) {
         if self.broken || (self.unsent.is_empty() && !self.unflushed) {
             return std::future::pending().await;
@@ -167,7 +141,7 @@ impl Input {
     }
 }
 
-/// Returns once `process` has ended, as [`Process::ended`] says, or, if there is none, never.
+/// Never, if there is none.
 async fn ending(process: &mut Option<Process>) {
     match process {
         Some(process) => process.ended(None).await,
@@ -175,37 +149,29 @@ async fn ending(process: &mut Option<Process>) {
     }
 }
 
-/// An adapter's process, the leader of a process group of its own, and the end of what it has written to its
-/// stderr. A task holds the process from the start, and ends its group and reaps it once asked, so that nothing
-/// the adapter started, such as `claude` or a tool it runs, outlives it, as [`group`] says. It is
-/// asked once the adapter exits, stops, or is dropped.
+/// A task holds the process from the start and ends its group once asked, so that nothing the adapter started, such as
+/// `claude` or a tool it runs, outlives it.
 struct Process {
     leader: libc::pid_t,
-    /// Notes each child of the daemon's that exits, so that the adapter's exit is noticed while its output is still
-    /// held open, as by a process it started.
+    /// So that the adapter's exit is noticed while its output is still held open, as by a process it started.
     exits: Signal,
     /// Dropped to ask for the adapter's group to be ended.
     end: Option<oneshot::Sender<Infallible>>,
-    /// The task that holds the process, which returns how it exited once it has ended and reaped it.
     reaped: JoinHandle<io::Result<ExitStatus>>,
-    /// Whether the adapter had exited by itself before its group was asked to end.
     by_itself: bool,
     stderr: Arc<Mutex<Tail>>,
     reading: Reading,
-    /// How the adapter ended, once its group has ended and it has been reaped.
     ended: Option<Ended>,
 }
 
 struct Ended {
     by_itself: bool,
     status: io::Result<ExitStatus>,
-    /// Until when what the adapter wrote before it ended is read, since a process that left its group could hold
-    /// its output open for ever.
+    /// A process that left its group could hold the output open for ever.
     reading_until: Instant,
 }
 
-/// The task reading an adapter's stderr, which goes with it, since a process that left the group could hold the
-/// stderr open for ever.
+/// Aborted with the adapter, since a process that left the group could hold stderr open for ever.
 struct Reading(JoinHandle<()>);
 
 impl Drop for Reading {
@@ -215,14 +181,13 @@ impl Drop for Reading {
 }
 
 impl Process {
-    /// Whether the adapter has exited, as its process says. Its pipes cannot say: a program the daemon starts holds a
-    /// copy of every descriptor the daemon has until it runs, so one started while the adapter was being started holds
-    /// the adapter's own ends of its pipes, which keeps them open after the adapter has gone.
+    /// Its pipes cannot say: a program the daemon starts holds a copy of every descriptor until it runs, so one started
+    /// beside the adapter can keep the adapter's pipes open after it has gone.
     fn has_exited(&self) -> bool {
         self.ended.is_some() || group::exited(self.leader)
     }
 
-    /// Returns once the adapter has exited, leaving it unreaped.
+    /// Leaving it unreaped.
     async fn exits(&mut self) {
         while !group::exited(self.leader) {
             if self.exits.recv().await.is_none() {
@@ -231,8 +196,7 @@ impl Process {
         }
     }
 
-    /// Returns once the adapter has ended, its group with it, and has been reaped: at once if the group is
-    /// already being ended, and else once the adapter exits by itself, if `exited_by` passes first, or else then.
+    /// If the group is not yet being ended, first waits for the adapter to exit by itself, up to `exited_by`.
     async fn ended(&mut self, exited_by: Option<Instant>) {
         if self.end.is_some() {
             self.by_itself = match exited_by {
@@ -250,9 +214,8 @@ impl Process {
 }
 
 impl Drop for Adapter {
-    /// Asks for the adapter's group to be ended, and keeps its pipes open, with what it writes read and dropped,
-    /// until it has been: a process ending may write as it does, and one whose pipe is closed or full could be
-    /// stopped by that before it has ended what it runs.
+    /// Keeps the pipes open, what the adapter writes read and dropped, until its group has ended: a process ending may
+    /// write as it does, and a closed or full pipe could stop it before it has ended what it runs.
     fn drop(&mut self) {
         let Some(Process { end, reaped, reading, ended: None, .. }) = self.process.take() else {
             return;
@@ -272,20 +235,15 @@ impl Drop for Adapter {
     }
 }
 
-/// Reads `output` to its end, dropping what it reads, and then waits for ever.
 async fn discard(output: &mut Output) {
     let _ = tokio::io::copy_buf(&mut output.reader, &mut tokio::io::sink()).await;
     std::future::pending().await
 }
 
 impl Adapter {
-    /// Starts `command` as the adapter of `thread`, named as `named`, such as "Claude's adapter", with its input and
-    /// output piped to the daemon, in a process group of its own, which `groups` holds, once any adapter `thread` had
-    /// before has ended, or for no thread, beside any number of others. Its stderr may quote the conversation, so it
-    /// never reaches the daemon's: the daemon keeps the end of it, to say why the adapter failed, and logs only that
-    /// the adapter wrote there. It holds `held` until the adapter's group has ended and the adapter has been reaped,
-    /// or the daemon's runtime has ended, whichever comes first, so that what `held` stands for lives exactly as long
-    /// as the program.
+    /// Its stderr may quote the conversation, so it never reaches the daemon's: only its end is kept, to say why the
+    /// adapter failed. `held` lives exactly as long as the program: until its group has ended and it is reaped, or the
+    /// runtime has ended.
     pub(crate) async fn spawn(
         command: &mut Command,
         named: &'static str,
@@ -330,8 +288,6 @@ impl Adapter {
         })
     }
 
-    /// An adapter named as `named` that reads what is written to `input` and writes to `output`, with no process of
-    /// its own.
     pub fn from_pipes(
         input: impl AsyncWrite + Send + Unpin + 'static,
         output: impl AsyncRead + Send + Unpin + 'static,
@@ -340,22 +296,17 @@ impl Adapter {
         Self { named, input: Input::new(input), output: Output::new(output), unread: VecDeque::new(), process: None }
     }
 
-    /// Sends `message` as one line, which is written, after the lines sent before it, while the adapter is read, or
-    /// as [`write_out`](Self::write_out) waits for it to be. Sending never waits on the adapter.
     pub(crate) fn send(&mut self, message: &Value) {
         self.input.unsent.extend(message.to_string().into_bytes());
         self.input.unsent.push(b'\n');
     }
 
-    /// Returns once everything sent has been written whole, reading meanwhile what the adapter writes, which
-    /// [`line`](Self::line) still returns, and passing over a line that is not UTF-8. It fails if the adapter stops
-    /// reading, closes its output, or exits first. Whatever is still to be flushed is flushed as the adapter is read.
+    /// Fails if the adapter stops reading, closes its output, or exits first. Lines read meanwhile are still returned
+    /// by [`line`](Self::line).
     pub(crate) async fn write_out(&mut self) -> io::Result<()> {
         self.written_until(|input| input.unsent.is_empty()).await
     }
 
-    /// Returns once the request whose answer is `owed` has been written whole, as [`write_out`](Self::write_out)
-    /// writes what was sent, or fails, as [`Ungiven`] says, if the adapter ends first or the answer falls due first.
     pub(crate) async fn give(&mut self, owed: &Owed) -> Result<(), Ungiven> {
         let whole = owed.whole;
         match owed.by_due(self.written_until(|input| input.written >= whole)).await {
@@ -365,7 +316,6 @@ impl Adapter {
         }
     }
 
-    /// Returns once `written` says enough of what was sent has been written, as [`write_out`](Self::write_out) says.
     async fn written_until(&mut self, written: impl Fn(&Input) -> bool) -> io::Result<()> {
         loop {
             // Written whole, it may have been taken, whatever becomes of the adapter now.
@@ -383,8 +333,7 @@ impl Adapter {
         }
     }
 
-    /// Reads the next line while writing some of what was sent, or noting that the adapter has ended, and returns the
-    /// line, or `None` if what came first was not one. Dropped before it returns, it has lost nothing.
+    /// `None` if what came first was not a line. Dropped before it returns, it has lost nothing.
     async fn step(&mut self) -> Option<io::Result<Option<String>>> {
         tokio::select! {
             line = self.output.next_line(self.named) => return Some(line),
@@ -394,9 +343,7 @@ impl Adapter {
         None
     }
 
-    /// The next line the adapter wrote, read ahead or not, or `None` once its output has ended, in the middle of a
-    /// line or not, or once it has exited and what it wrote before has been read. A line that is not UTF-8 is passed
-    /// over, and only the log says so.
+    /// `None` once the output has ended, or the adapter has exited and what it wrote before has been read.
     pub(crate) async fn line(&mut self) -> io::Result<Option<String>> {
         loop {
             if let Some(line) = self.unread.pop_front() {
@@ -413,17 +360,13 @@ impl Adapter {
         }
     }
 
-    /// Sends `request`, to which the program owes an answer at once, and returns the answer owed, due within
-    /// [`ANSWER_WITHIN`].
     pub(crate) fn ask(&mut self, request: &Value) -> Owed {
         self.send(request);
         let whole = self.input.written + self.input.unsent.len() as u64;
         Owed { due: Instant::now() + ANSWER_WITHIN, whole }
     }
 
-    /// The next line the adapter writes, as [`line`](Self::line) reads it, writing meanwhile what was sent; or, while
-    /// it owes the daemon the answer `owed`, [`Awaited::Late`] once that is due. Dropped before it returns, it has lost
-    /// nothing.
+    /// [`Awaited::Late`] only while `owed` is given. Dropped before it returns, it has lost nothing.
     pub(crate) async fn awaiting(&mut self, owed: Option<&Owed>) -> Awaited {
         let reading = async {
             match self.line().await {
@@ -437,7 +380,7 @@ impl Adapter {
         }
     }
 
-    /// The next line the adapter wrote, which [`line`](Self::line) still returns, or `None` as `line` would return it.
+    /// Still returned by [`line`](Self::line).
     pub(crate) async fn peek(&mut self) -> io::Result<Option<&str>> {
         if self.unread.is_empty() {
             let Some(line) = self.line().await? else {
@@ -448,14 +391,11 @@ impl Adapter {
         Ok(self.unread.front().map(String::as_str))
     }
 
-    /// Passes over the line [`peek`](Self::peek) returned.
     pub(crate) fn skip(&mut self) {
         self.unread.pop_front();
     }
 
-    /// The lines the adapter has written that [`line`](Self::line) has not yet returned, read without waiting for
-    /// more, or `None` if its output has ended after them. `line` still returns each. A line that is not UTF-8 is
-    /// passed over.
+    /// Without waiting for more; `None` if the output has ended after them. [`line`](Self::line) still returns each.
     pub(crate) async fn written(&mut self) -> Option<impl Iterator<Item = &str>> {
         loop {
             let ready = std::future::poll_fn(|context| {
@@ -472,9 +412,7 @@ impl Adapter {
         }
     }
 
-    /// Why the adapter stopped, in words for the user: `reported`, the reason it gave, or else what its exit says,
-    /// then the end of what it wrote to its stderr, if it wrote anything. An adapter that has not exited within a
-    /// moment of being asked is ended.
+    /// In words for the user. An adapter that has not exited within a moment of being asked is ended.
     pub(crate) async fn stopped(&mut self, reported: Option<String>) -> String {
         let named = self.named;
         let Some(process) = &mut self.process else {
@@ -503,17 +441,12 @@ impl Adapter {
     }
 }
 
-/// What [`Adapter::stopped`] puts between why an adapter stopped and the end of what it wrote to its stderr.
 const STDERR_FOLLOWS: &str = " The end of what it wrote to stderr:\n";
 
-/// Whether `failed`, why a turn failed, holds the end of what an adapter wrote to its stderr, as
-/// [`Adapter::stopped`] says it.
 pub(crate) fn holds_stderr(failed: &str) -> bool {
     failed.contains(STDERR_FOLLOWS)
 }
 
-/// Reads `stderr`, the stderr of the adapter of `thread`, if it is a thread's, named in the log as `named`, to its
-/// end, keeping the end of it in `tail`.
 async fn keep_the_end(mut stderr: ChildStderr, named: &str, thread: Option<ThreadId>, tail: Arc<Mutex<Tail>>) {
     let mut chunk = vec![0; 4096];
     let mut noted = false;
@@ -527,11 +460,9 @@ async fn keep_the_end(mut stderr: ChildStderr, named: &str, thread: Option<Threa
     }
 }
 
-/// The end of what an adapter wrote to its stderr, at most [`STDERR_KEPT`] bytes of it.
 #[derive(Default)]
 struct Tail {
     bytes: Vec<u8>,
-    /// Whether what came before was dropped.
     cut: bool,
 }
 
@@ -544,8 +475,7 @@ impl Tail {
         }
     }
 
-    /// What was kept, as text, or `None` if that is blank. If what came before was dropped, it is from the first
-    /// whole line, or, when none follows, from the first whole character of the one long line.
+    /// If anything before was dropped, from the first whole line, or, with none, the first whole character.
     fn text(&self) -> Option<String> {
         // The bytes of a character that was cut, all of them continuation bytes.
         let cut =
@@ -568,15 +498,13 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Context;
 
-    /// What a stand-in program writes: `writes[n]`, byte for byte, once it has been sent its `n`th request, a line
-    /// with an id and a method, and then nothing more, closing its output once it has written them all if `closing`.
+    /// `writes[n]` is written once the `n`th request, a line with an id and a method, has been sent.
     pub(crate) struct Script {
         pub(crate) writes: Vec<Vec<u8>>,
         pub(crate) closing: bool,
     }
 
-    /// Starts stand-in programs named as `named`, each playing the next of `scripts`, noting in `sent` the lines each
-    /// is sent, and counting in `let_go` each that the daemon has let go, by closing its input.
+    /// `let_go` counts each the daemon has let go, by closing its input.
     pub(crate) fn playing(
         named: &'static str,
         scripts: Vec<Script>,
@@ -618,13 +546,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// A message longer than the pipe [`deaf_after`] reads through holds.
     pub(crate) const LONGER_THAN_THE_PIPE: &str =
         "A message longer than the sixty-four bytes the pipe to the program holds, so it goes out a part at a time.";
 
-    /// Starts stand-in programs named as `named`, each read through a pipe that holds 64 bytes, that answer each
-    /// request they read, a line with an id and a method, with the next of `writes`, and once they have none left, read
-    /// nothing more, though they hold their pipes open; `let_go` counts each the daemon has let go, by dropping it.
+    /// Each is read through a 64-byte pipe, and once out of `writes`, reads nothing more but holds its pipes open.
     pub(crate) fn deaf_after(
         named: &'static str,
         writes: Vec<Vec<u8>>,
@@ -654,7 +579,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// An input that counts in its counter that it was dropped.
     struct LetGo<W>(W, Arc<AtomicUsize>);
 
     impl<W> Drop for LetGo<W> {
@@ -677,9 +601,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Sending never waits on the adapter, and never holds up reading it, though it is not reading what it is sent:
-    /// each line goes out while the adapter is read, or as writing out waits, whole and in the order sent, however often
-    /// a read is dropped partway, as the thread drops its wait for Claude to start a turn whenever a message is to be
+    /// A read is dropped partway as the thread drops its wait for Claude to start a turn whenever a message is to be
     /// answered first.
     #[tokio::test]
     async fn lines_sent_go_out_whole_and_in_order_as_the_adapter_is_read_and_never_hold_up_reading() {
@@ -707,9 +629,6 @@ pub(crate) mod tests {
         assert_eq!(reading.await.unwrap(), sent.map(|line| format!("{line}\n")).concat());
     }
 
-    /// Lines are read whole however they arrive and however often a read is dropped partway, without their line
-    /// endings; a line that is not UTF-8 is passed over by itself; and a last line with no ending was cut short, and
-    /// is the end of the output.
     #[tokio::test]
     async fn lines_are_read_whole_and_one_cut_short_is_the_end_of_the_output() {
         let (daemon_input, _input) = tokio::io::duplex(64);
@@ -734,7 +653,6 @@ pub(crate) mod tests {
         assert_eq!((third.as_deref(), cut_short, ended), (Some("three"), None, None));
     }
 
-    /// Writing out fails once the adapter has stopped reading, so that a message is known not to have been written whole.
     #[tokio::test]
     async fn writing_out_fails_once_the_adapter_stops_reading() {
         let (daemon_input, input) = tokio::io::duplex(8);
@@ -747,7 +665,6 @@ pub(crate) mod tests {
         assert!(adapter.write_out().await.is_err());
     }
 
-    /// A pipe that takes everything written to it and never finishes flushing it.
     struct Unflushed;
 
     impl AsyncWrite for Unflushed {
@@ -764,8 +681,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A line is sent once it has been written whole, whatever becomes of it after, as when the adapter takes it and
-    /// exits before anything flushes it: a message is never taken for one not sent, and sent again.
+    /// A message is never taken for one not sent, and sent again.
     #[tokio::test]
     async fn a_line_written_whole_is_sent_though_nothing_has_flushed_it() {
         let (_output, daemon_output) = tokio::io::duplex(64);
@@ -777,7 +693,6 @@ pub(crate) mod tests {
         assert!(written.expect("a line written whole was not taken as sent").is_ok());
     }
 
-    /// An adapter that stops is spoken of by the name its provider gave it, whoever's it is.
     #[tokio::test]
     async fn an_adapter_that_stops_is_spoken_of_by_the_name_it_was_given() {
         let mut command = Command::new("sh");
@@ -798,8 +713,6 @@ pub(crate) mod tests {
         tail.text()
     }
 
-    /// The end of what was written, from its first whole line when there is one after what was cut, and else the
-    /// end of the one long line, from its first whole character.
     #[test]
     fn the_end_of_stderr_is_kept_from_its_first_whole_line_or_else_the_end_of_its_one_long_line() {
         let lines = (0..400).map(|line| format!("line {line}\n")).collect::<String>();

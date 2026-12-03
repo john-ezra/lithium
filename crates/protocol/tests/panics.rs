@@ -1,6 +1,3 @@
-//! A panic's message is formatted from whatever the program had in hand, so once a program has called
-//! `log_panics_by_place_only`, its panics are logged by where they happened and never by their message.
-
 use std::process::Command;
 
 /// Set for the copy of this test that panics.

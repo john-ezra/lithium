@@ -1,9 +1,6 @@
-//! GitHub, reached through the user's own `gh`, signed in as he signed it in, which the daemon holds no token for. It
-//! is asked what a Git action needs, the pull request of a branch, the repository's default branch, and to open a
-//! pull request, what the agents' pull request tools in [`pulls`] ask of a pull request, how each pull request linked
-//! to a thread stands, which [`crate::sync`] asks by itself, and what a pull request's watch asks of one, in
-//! [`watch`]. Its prompts, its update checks, and its telemetry are turned off, so that it asks nothing of the user
-//! and sends GitHub nothing but what it is asked.
+//! Reached only through the user's own `gh`, signed in as he signed it in; the daemon holds no token. Its prompts,
+//! update checks, and telemetry are turned off, so that it asks the user nothing and sends GitHub nothing but what it
+//! is asked.
 
 pub(crate) mod pulls;
 pub(crate) mod watch;
@@ -18,10 +15,8 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::time::Duration;
 
-/// How long `gh` may take for anything asked of it.
 const LIMIT: Duration = Duration::from_secs(60);
 
-/// The most of what `gh` prints that is read, but for a check's log.
 const PRINTED: usize = 1024 * 1024;
 
 const QUIET: [(&str, &str); 4] = [
@@ -31,7 +26,6 @@ const QUIET: [(&str, &str); 4] = [
     ("GH_TELEMETRY", "0"),
 ];
 
-/// An open pull request, as GitHub tells of one.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PullRequest {
@@ -42,19 +36,15 @@ pub(crate) struct PullRequest {
     pub(crate) is_draft: bool,
 }
 
-/// What `gh` printed, and whether it printed more than was kept.
 pub(crate) struct Printed {
     pub(crate) text: String,
     pub(crate) cut: bool,
 }
 
-/// Runs `gh` with `args` in `folder`, and says what it printed, or, for the user, why it failed.
 async fn gh(git: &Git, folder: &Path, args: &[&str]) -> Result<String, String> {
     Ok(gh_given(git, folder, args, None, PRINTED).await?.text)
 }
 
-/// Runs `gh` with `args` in `folder`, with `input` on its standard input, or nothing, keeping the first `kept` bytes
-/// of what it prints.
 async fn gh_given(
     git: &Git,
     folder: &Path,
@@ -69,7 +59,6 @@ async fn gh_given(
     Err(failed(&ran))
 }
 
-/// Runs `gh` as [`gh_given`] does, and says what it wrote, however it ended.
 async fn gh_ran(git: &Git, folder: &Path, args: &[&str], input: Option<&[u8]>, kept: usize) -> Result<Written, String> {
     let quiet: Vec<(&str, &OsStr)> = QUIET.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
     // The input goes through a file of the daemon's own, as `gh` reads it whole before it asks GitHub anything.
@@ -88,7 +77,6 @@ async fn gh_ran(git: &Git, folder: &Path, args: &[&str], input: Option<&[u8]>, k
     git.program_keeping("gh", folder, args, file, &quiet, LIMIT, kept).await
 }
 
-/// Why `gh`, which `ran` ended, failed, for the user.
 fn failed(ran: &Written) -> String {
     let said = String::from_utf8_lossy(&ran.stderr);
     match said.trim() {
@@ -97,7 +85,6 @@ fn failed(ran: &Written) -> String {
     }
 }
 
-/// Asks GitHub's GraphQL API on `host` `query` with `variables`, and says what its data came to.
 pub(crate) async fn graphql(
     git: &Git,
     folder: &Path,
@@ -108,8 +95,7 @@ pub(crate) async fn graphql(
     graphql_tolerating(git, folder, host, query, variables, |_| false).await
 }
 
-/// Asks as [`graphql`] does, but takes the data GitHub answered with where each error it answered with besides is one
-/// `tolerated` passes over.
+/// Takes the data GitHub answered with when every error it answered with besides is one `tolerated` passes over.
 pub(crate) async fn graphql_tolerating(
     git: &Git,
     folder: &Path,
@@ -136,8 +122,6 @@ pub(crate) async fn graphql_tolerating(
     Ok(said["data"].clone())
 }
 
-/// Asks GitHub's REST API on `host` for `path` by `method`, sending `body` as JSON where there is one, and says what it
-/// answered, of which the first `kept` bytes are read.
 pub(crate) async fn rest(
     git: &Git,
     folder: &Path,
@@ -155,9 +139,8 @@ pub(crate) async fn rest(
     gh_given(git, folder, &args, body.as_deref(), kept).await
 }
 
-/// Asks GitHub's REST API on `host` for the log at `path`, of which the first `kept` bytes are read. A job's log holds
-/// the colour codes its job wrote, which `gh` refuses to print unless told to, and an older `gh`, which prints them
-/// untold, does not know the flag that tells it.
+/// A job's log holds the colour codes its job wrote, which `gh` prints only when told to, and an older `gh`, which
+/// prints them untold, does not know the flag that tells it.
 pub(crate) async fn log(git: &Git, folder: &Path, host: &str, path: &str, kept: usize) -> Result<Printed, String> {
     const FLAG: &str = "--allow-escape-sequences";
     let told = ["api", "--hostname", host, "--method", "GET", FLAG, path];
@@ -169,16 +152,13 @@ pub(crate) async fn log(git: &Git, folder: &Path, host: &str, path: &str, kept: 
     }
 }
 
-/// What a conditional read of a REST resource came to.
 pub(crate) enum Revalidated {
-    /// It is as it was when it had the validator sent, which GitHub answers without counting against the user's
-    /// limit.
+    /// GitHub answers this without counting it against the user's rate limit.
     Unchanged,
-    /// It changed, or no validator was sent: its new validator, if GitHub gave one, and what it is now.
+    /// Also when no validator was sent.
     Changed { etag: Option<String>, body: String },
 }
 
-/// Asks GitHub's REST API on `host` for `path`, unless it is as it was when GitHub gave it the validator `etag`.
 pub(crate) async fn revalidate(
     git: &Git,
     folder: &Path,
@@ -214,20 +194,17 @@ pub(crate) async fn revalidate(
     }
 }
 
-/// Runs `gh pr` with `args` in `folder`, with `input` on its standard input where there is one.
 pub(crate) async fn pr(git: &Git, folder: &Path, args: &[&str], input: Option<&str>) -> Result<String, String> {
     let args: Vec<&str> = ["pr"].into_iter().chain(args.iter().copied()).collect();
     Ok(gh_given(git, folder, &args, input.map(str::as_bytes), PRINTED).await?.text)
 }
 
-/// The open pull request whose head is the branch `head`, if there is one.
 pub(crate) async fn open_pull_request(git: &Git, folder: &Path, head: &str) -> Result<Option<PullRequest>, String> {
     let listed = of_branch(git, folder, head, "open", "number,url,title,isDraft").await?;
     let invalid = |_| "GitHub CLI returned invalid PR list JSON.".to_owned();
     listed.into_iter().next().map(|pull| serde_json::from_value(pull).map_err(invalid)).transpose()
 }
 
-/// A pull request of a branch, as a listing of the branch's tells of one.
 pub(crate) struct OfBranch {
     pub(crate) url: String,
     pub(crate) state: PullRequestState,
@@ -235,12 +212,11 @@ pub(crate) struct OfBranch {
     pub(crate) head: Option<String>,
     pub(crate) base: String,
     pub(crate) title: String,
-    /// When it merged, or closed unmerged, as [`pulls::ended_of`] gives it.
+    /// In milliseconds since the Unix epoch.
     pub(crate) ended: Option<u64>,
 }
 
 impl OfBranch {
-    /// The pull request, of the branch `branch`, as a thread keeps one.
     pub(crate) fn snapshot(&self, branch: &str) -> PullRequestSnapshot {
         PullRequestSnapshot {
             state: self.state,
@@ -253,8 +229,6 @@ impl OfBranch {
     }
 }
 
-/// The pull request whose head is the branch `head`, as T3 Code takes a branch's: its open one, and else the one
-/// updated last, if it has any.
 pub(crate) async fn branch_pull_request(git: &Git, folder: &Path, head: &str) -> Result<Option<OfBranch>, String> {
     let fields = "url,state,isDraft,headRefOid,baseRefName,updatedAt,title,mergedAt,closedAt";
     let mut listed = of_branch(git, folder, head, "all", fields).await?;
@@ -273,9 +247,7 @@ pub(crate) async fn branch_pull_request(git: &Git, folder: &Path, head: &str) ->
     }))
 }
 
-/// The pull requests in `state`, with `fields`, of the folder's branch `head`, as T3 Code tells one of a branch from
-/// one of another fork's branch of the same name: its head is a branch of that name, of the repository the branch is
-/// pushed to where GitHub and the remote's address both name one, and else of the repository it goes into.
+/// Leaves out a pull request of another fork's branch of the same name.
 async fn of_branch(git: &Git, folder: &Path, head: &str, state: &str, fields: &str) -> Result<Vec<Value>, String> {
     let fields = format!("{fields},headRefName,headRepository,headRepositoryOwner,isCrossRepository");
     let asked = ["pr", "list", "--head", head, "--state", state, "--limit", "20", "--json", &fields];
@@ -295,8 +267,7 @@ async fn of_branch(git: &Git, folder: &Path, head: &str, state: &str, fields: &s
     Ok(listed.into_iter().filter(ours).collect())
 }
 
-/// The repository, as `owner/name` in lower case, that the folder's branch `branch` is pushed to, as the address of its
-/// remote names it: the remote it tracks a branch of, and else the primary remote.
+/// As `owner/name` in lower case, from the address of the remote it is pushed to.
 pub(crate) async fn pushed_to(git: &Git, folder: &Path, branch: &str) -> Option<String> {
     let remote = git.setting(folder, &format!("branch.{branch}.remote")).await.filter(|remote| remote != ".");
     let remote = match remote {
@@ -306,8 +277,6 @@ pub(crate) async fn pushed_to(git: &Git, folder: &Path, branch: &str) -> Option<
     repository_of(&git.setting(folder, &format!("remote.{remote}.url")).await?)
 }
 
-/// The repository, as its path in lower case, that the remote address `url` names, as T3 Code reads one: the path after
-/// the host of a URL, or after the colon of `host:path` or `user@host:path`, with at least two parts, less any `.git`.
 fn repository_of(url: &str) -> Option<String> {
     let url = url.trim();
     let path = match url.split_once("://") {
@@ -336,7 +305,6 @@ fn repository_of(url: &str) -> Option<String> {
     named.then(|| path.to_lowercase())
 }
 
-/// The repository's default branch, as GitHub has it, or `None` where it cannot say.
 pub(crate) async fn default_branch(git: &Git, folder: &Path) -> Option<String> {
     let asked = ["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"];
     let named = gh(git, folder, &asked).await.ok()?;
@@ -344,8 +312,6 @@ pub(crate) async fn default_branch(git: &Git, folder: &Path) -> Option<String> {
     (!named.is_empty()).then(|| named.to_owned())
 }
 
-/// Opens a pull request of `head` into `base`, titled `title`, its description the file `body`, as a draft where
-/// `draft` asks.
 pub(crate) async fn create(
     git: &Git,
     folder: &Path,
@@ -363,12 +329,10 @@ pub(crate) async fn create(
     gh(git, folder, &asked).await.map(drop)
 }
 
-/// Makes the pull request `url` names a draft again.
 pub(crate) async fn make_draft(git: &Git, folder: &Path, url: &str) -> Result<(), String> {
     gh(git, folder, &["pr", "ready", url, "--undo"]).await.map(drop)
 }
 
-/// A pull request on GitHub, by its host, its repository's owner and name, and its number, with its address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
     pub(crate) host: String,
@@ -379,7 +343,7 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    /// The pull request the address `url` shows, `https://<host>/<owner>/<name>/pull/<number>` with anything after.
+    /// `https://<host>/<owner>/<name>/pull/<number>`, with anything after.
     pub(crate) fn parse(url: &str) -> Option<Self> {
         let rest = url.trim().strip_prefix("https://")?;
         let mut parts = rest.split(['/', '?', '#']);
@@ -395,15 +359,13 @@ impl Target {
         Some(Self { host, owner, name, number, url: url.trim().to_owned() })
     }
 
-    /// The pull request `number` of the repository `repository`, as `owner/name`, on `host`, at the address GitHub gives
-    /// such a pull request; or `None` where `repository` is not of that shape.
+    /// `None` where `repository` is not `owner/name`.
     pub(crate) fn of(host: &str, repository: &str, number: u64) -> Option<Self> {
         let (owner, name) = repository.trim().split_once('/')?;
         let url = format!("https://{}/{owner}/{name}/pull/{number}", host.trim()).to_lowercase();
         Self::parse(&url)
     }
 
-    /// Its repository, as `owner/name`.
     pub(crate) fn repository(&self) -> String {
         format!("{}/{}", self.owner, self.name)
     }
