@@ -6,8 +6,8 @@ use crate::machine::{At, Children, Machines, ThreadAt};
 use lithium_protocol::ThreadSummary;
 use std::collections::HashMap;
 
-/// A child is under its parent only while both are archived or neither is, so that it is hidden only where its parent
-/// shows.
+/// A child is under its parent wherever the parent shows, but for one archived while its parent is not: the archive
+/// gives that one a row of its own, the only place it can be unarchived from.
 pub struct Family {
     parents: HashMap<ThreadAt, ThreadAt>,
     children: HashMap<ThreadAt, Vec<ThreadAt>>,
@@ -15,14 +15,14 @@ pub struct Family {
 
 impl Family {
     pub fn of(threads: &HashMap<ThreadAt, ThreadSummary>, machines: &Machines) -> Self {
-        let beside = |at: &ThreadAt, thread: &ThreadSummary| {
-            threads.get(at).is_some_and(|held| held.place.archived.is_some() == thread.place.archived.is_some())
+        let under = |child: &ThreadSummary, parent: &ThreadSummary| {
+            parent.place.archived.is_some() || child.place.archived.is_none()
         };
         let mut parents: HashMap<ThreadAt, ThreadAt> = threads
             .iter()
             .filter_map(|(at, thread)| {
                 let parent = At::new(at.machine, thread.parent?);
-                beside(&parent, thread).then_some((*at, parent))
+                under(thread, threads.get(&parent)?).then_some((*at, parent))
             })
             .collect();
         // A child that names its parent is that parent's, whatever another thread names.
@@ -30,7 +30,7 @@ impl Family {
             let children = Children::new(at.machine, machines.clone());
             for child in &thread.remote_children {
                 let Some(child) = children.elsewhere(&child.machine, child.thread) else { continue };
-                if beside(&child, thread) {
+                if threads.get(&child).is_some_and(|held| under(held, thread)) {
                     parents.entry(child).or_insert(*at);
                 }
             }

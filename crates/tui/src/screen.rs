@@ -8767,7 +8767,7 @@ mod tests {
     }
 
     #[test]
-    fn a_child_on_another_machine_has_no_row_while_its_parent_is_listed_and_one_once_it_is_not() {
+    fn a_child_has_no_row_while_its_parent_is_held_archived_or_not_and_one_once_it_is_not() {
         const APP: &str = "/Users/someone/app";
         let machines = &["studio", "mini"];
         let (app, machines, _) = among(100, 24, Start::Thread(Box::new(earlier())), machines, |_| Machine::HERE);
@@ -8788,6 +8788,7 @@ mod tests {
                 place: Place { archived: Some(1), ..Place::default() },
                 ..archived
             },
+            ThreadSummary { parent: Some(ThreadId(7)), ..summary(8, PROJECT, "Check the old plan", ThreadState::Idle) },
         ];
         let far = vec![
             summary(1, APP, "Port the app", ThreadState::Working),
@@ -8802,7 +8803,7 @@ mod tests {
         let unlisted = settled(&app);
 
         assert!(listed.contains("Plan the release") && !listed.contains("Port the app"), "{listed}");
-        assert!(listed.contains("Review the port"), "{listed}");
+        assert!(!listed.contains("Review the port") && !listed.contains("Check the old plan"), "{listed}");
         assert!(unlisted.contains("Port the app"), "{unlisted}");
     }
 
