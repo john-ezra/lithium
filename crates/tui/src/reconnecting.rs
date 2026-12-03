@@ -230,7 +230,7 @@ impl Interface {
     }
 
     fn list(&self, titles: &[&str]) -> String {
-        self.app.press("ctrl+p");
+        self.app.press("alt+l");
         self.once(&format!("the list of {titles:?}"), |frame| {
             lists(frame) && titles.iter().all(|title| frame.contains(title))
         })
@@ -244,7 +244,7 @@ impl Interface {
     /// Narrowed so the terminal covers the thread and its rows read on their own.
     fn open_terminal(&self) {
         self.app.resize(COVERED, 60);
-        self.app.press("ctrl+]");
+        self.app.press("alt+t");
     }
 }
 
@@ -772,7 +772,7 @@ fn a_threads_terminal_outlives_the_interface_and_shows_again_once_it_is_back() {
     interface.app.type_text("exit");
     interface.app.press("enter");
     let ended = interface.once("the shell exited", |frame| frame.contains("shell exited"));
-    interface.app.press("ctrl+]");
+    interface.app.press("alt+t");
     let after = interface.once("the thread", |frame| says(frame, "idle"));
     daemon.stop();
 

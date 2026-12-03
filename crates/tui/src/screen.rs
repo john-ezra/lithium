@@ -6365,7 +6365,7 @@ impl Screen {
                     self.open_settings(app, Some(section));
                 }
             }
-            // The new thread being started holds its first message, so it keeps the page, as with ctrl+p.
+            // The new thread being started holds its first message, so it keeps the page, as when the projects list is asked for.
             Some(search::Chosen::Open(_) | search::Chosen::Find { .. } | search::Chosen::Project(_))
                 if self.starting() =>
             {
@@ -6783,7 +6783,7 @@ mod tests {
             app.press(key);
         }
         let frame = settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         let list = settled(&app);
 
         assert!(sent.borrow().is_empty(), "sent {:?} while the link was down", sent.borrow());
@@ -6799,18 +6799,18 @@ mod tests {
     fn the_keys_view_names_a_rebound_command_by_the_key_bound_and_not_the_default() {
         rebind(r#"[{ "key": "alt+d", "command": "diff.toggle" }]"#);
         let (app, _) = screen();
-        app.press("alt+k");
+        app.press("alt+/");
         app.type_text("diff");
         app.advance(search::PAUSE);
         let keys = settled(&app);
 
         assert!(keys.contains("alt+d"), "the key bound is not named:\n{keys}");
-        assert!(!keys.contains("ctrl+o"), "the default key is still named:\n{keys}");
+        assert!(!keys.contains("alt+c"), "the default key is still named:\n{keys}");
     }
 
     fn palette_open(app: &TestApp, title: &str, thread: u64, request: u64) {
         use lithium_protocol::FoundThread;
-        app.press("ctrl+k");
+        app.press("alt+k");
         app.type_text(title);
         app.advance(search::PAUSE);
         let threads = vec![FoundThread { thread: ThreadId(thread), hint: None }];
@@ -6856,7 +6856,7 @@ mod tests {
     fn the_threads_beside_the_page_mark_the_thread_it_shows_and_follow_one_opened_from_them() {
         let (app, _) = listing(120, 24, threads());
         let first = settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
         let opened = settled(&app);
@@ -6875,11 +6875,11 @@ mod tests {
     #[test]
     fn once_the_link_is_back_each_thread_followed_is_opened_again_and_shows_what_happened_meanwhile_once() {
         let (app, sent) = listing(80, 30, threads());
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
         settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         for key in ["down", "down", "enter"] {
             app.press(key);
         }
@@ -6908,7 +6908,7 @@ mod tests {
             app.proxy().send(message).unwrap();
         }
         let shown = settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         let other = settled(&app);
 
@@ -7111,7 +7111,7 @@ mod tests {
         back(&app, listed());
         app.proxy().send(DaemonMessage::Opened { thread: elsewhere() }).unwrap();
         let let_go = settled(&app);
-        app.press("ctrl+r");
+        app.press("alt+r");
         app.press("enter");
         let sent_then = unnamed(&sent.borrow());
 
@@ -7119,7 +7119,7 @@ mod tests {
         let gone = "what it holds as thread 1 is another conversation, in /srv/other";
         let said = format!(
             "The daemon no longer has this thread: {gone}. Enter starts a new thread here. Kept: what you had typed \
-             for the thread “Earlier question”, in ~/project, which the daemon no longer has ({gone}). ctrl+r puts it \
+             for the thread “Earlier question”, in ~/project, which the daemon no longer has ({gone}). alt+r puts it \
              in the box."
         );
         assert_eq!(under_bar(&let_go), said, "{let_go}");
@@ -7133,7 +7133,7 @@ mod tests {
         back(&app, listed());
         app.proxy().send(DaemonMessage::Opened { thread: elsewhere() }).unwrap();
         settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         let other = settled(&app);
         app.press("enter");
@@ -7158,7 +7158,7 @@ mod tests {
         let forgotten = settled(&app);
         app.proxy().send(listed(summary(1, PROJECT, "Made anew", ThreadState::Idle))).unwrap();
         settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         let chosen = settled(&app);
         app.proxy().send(DaemonMessage::Opened { thread: asked_in(1, PROJECT, "Made anew") }).unwrap();
@@ -7185,7 +7185,7 @@ mod tests {
         back(&app, Vec::new());
         app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() }).unwrap();
         settled(&app);
-        app.press("ctrl+r");
+        app.press("alt+r");
         app.press("enter");
         app.proxy().send(DaemonMessage::Opened { thread: Thread::new(THREAD, "test", PROJECT) }).unwrap();
         settled(&app);
@@ -7201,12 +7201,12 @@ mod tests {
     #[test]
     fn what_was_typed_for_a_thread_not_shown_that_the_daemon_no_longer_has_is_kept_and_the_page_shown_says_so() {
         let (app, sent) = listing(80, 30, threads());
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
         settled(&app);
         app.type_text("Typed for the notes");
-        app.press("ctrl+p");
+        app.press("alt+l");
         for key in ["down", "down", "enter"] {
             app.press(key);
         }
@@ -7215,12 +7215,12 @@ mod tests {
         app.proxy().send(DaemonMessage::Opened { thread: earlier() }).unwrap();
         app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 4".to_owned() }).unwrap();
         let frame = settled(&app);
-        app.press("ctrl+r");
+        app.press("alt+r");
         let taken = settled(&app);
 
         assert_eq!(rows(&frame)[0], "Earlier question · project · test idle", "{frame}");
         let said = "Kept: what you had typed for the thread “Write the notes”, in ~/project, which the daemon no longer \
-                    has (this daemon has no thread 4). ctrl+r puts it in the box.";
+                    has (this daemon has no thread 4). alt+r puts it in the box.";
         assert_eq!(under_bar(&frame), said, "{frame}");
         assert!(!boxed(&frame).contains("Typed for the notes") && boxed(&frame).contains("Typed here"), "{frame}");
         assert!(in_order(&boxed(&taken), &["Typed for the notes", "Typed here"]), "{taken}");
@@ -7395,11 +7395,11 @@ mod tests {
     #[test]
     fn what_was_typed_for_a_thread_let_go_behind_the_list_is_kept_wherever_the_user_goes_next() {
         let kept = "Kept: what you had typed for the thread “Earlier question”, in ~/project, which the daemon no \
-                    longer has (this daemon has no thread 1). ctrl+r puts it in the box.";
+                    longer has (this daemon has no thread 1). alt+r puts it in the box.";
         for next in ["enter", "n"] {
             let (app, _) = screen();
             app.type_text("Typed for the earlier thread");
-            app.press("ctrl+p");
+            app.press("alt+l");
             back(&app, vec![summary(2, "/srv/site", "Deploy the site", ThreadState::Idle)]);
             app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() }).unwrap();
             settled(&app);
@@ -7410,7 +7410,7 @@ mod tests {
                     .unwrap();
             }
             let elsewhere = settled(&app);
-            app.press("ctrl+r");
+            app.press("alt+r");
             let taken = settled(&app);
 
             assert!(under_bar(&elsewhere).contains(kept), "{next}:\n{elsewhere}");
@@ -7425,12 +7425,12 @@ mod tests {
     #[test]
     fn each_text_kept_says_whose_it_was_for_as_long_as_it_is_kept_or_in_the_box() {
         let (app, _) = listing(80, 30, threads());
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
         settled(&app);
         app.type_text("Typed for the notes");
-        app.press("ctrl+p");
+        app.press("alt+l");
         for key in ["down", "down", "enter"] {
             app.press(key);
         }
@@ -7439,8 +7439,8 @@ mod tests {
         app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 1".to_owned() }).unwrap();
         app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 4".to_owned() }).unwrap();
         let both = settled(&app);
-        app.press("ctrl+r");
-        app.press("ctrl+r");
+        app.press("alt+r");
+        app.press("alt+r");
         let taken = settled(&app);
 
         let said = rows(&both).join(" ");
@@ -7466,12 +7466,12 @@ mod tests {
             })
             .unwrap();
         app.type_text("An idea for later");
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
         let left = settled(&app);
 
-        let said = "Kept: what you had typed for a new thread in ~/project, on test, which was not started. ctrl+r \
+        let said = "Kept: what you had typed for a new thread in ~/project, on test, which was not started. alt+r \
                     puts it in the box.";
         assert!(rows(&left).join(" ").contains(said), "{left}");
 
@@ -7496,7 +7496,7 @@ mod tests {
         app.proxy().send(Disconnected { reason: reason.to_owned(), ..dropped() }).unwrap();
         let down = settled(&app);
         let (app, _) = listing(80, 24, threads());
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("down");
         app.press("enter");
         app.proxy().send(DaemonMessage::Refused { reason: reason.to_owned() }).unwrap();
@@ -7615,7 +7615,7 @@ mod tests {
             .unwrap();
         app.advance(ARM_AFTER);
         settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         let asked = settled(&app);
         let sent_asking = unnamed(&sent.borrow());
@@ -7642,7 +7642,7 @@ mod tests {
             app.proxy().send(message).unwrap();
         }
         settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         for message in [started(3, ItemKind::ToolCall, WRITE), asks(4, WRITE, Some(ItemId(3)))] {
             app.proxy().send(message).unwrap();
         }
@@ -7664,7 +7664,7 @@ mod tests {
 
     #[test]
     fn coming_back_to_a_request_from_the_list_starts_its_moment_over_whichever_way_it_comes_back() {
-        for back in ["escape", "ctrl+p", "enter"] {
+        for back in ["escape", "alt+l", "enter"] {
             let (app, sent) = asked();
             app.proxy().send(DaemonMessage::ProjectListed { project: project(PROJECT) }).unwrap();
             app.proxy().send(listed(summary(1, PROJECT, "Earlier question", ThreadState::Asking))).unwrap();
@@ -7673,7 +7673,7 @@ mod tests {
             let answers = || -> Vec<ClientMessage> {
                 sent.borrow().iter().filter(|sent| matches!(sent, ClientMessage::Answer { .. })).cloned().collect()
             };
-            app.press("ctrl+p");
+            app.press("alt+l");
             app.press(back);
             app.press("ctrl+y");
             let sent_early = answers();
@@ -7690,7 +7690,7 @@ mod tests {
     fn going_back_to_a_thread_shows_at_once_what_happened_while_away_and_what_was_typed_for_it() {
         let (app, sent) = listing(80, 24, threads());
         app.type_text("Half a thought");
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
         let opened = settled(&app);
@@ -7703,12 +7703,12 @@ mod tests {
             app.proxy().send(message).unwrap();
         }
         let away = settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         for key in ["down", "down", "enter"] {
             app.press(key);
         }
         let back = settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         let again = settled(&app);
 
@@ -7741,8 +7741,8 @@ mod tests {
         let none = settled(&app);
 
         assert_eq!(above_box(&own), "", "{own}");
-        assert_eq!(above_box(&one), "another thread is asking · ctrl+p", "{one}");
-        assert_eq!(above_box(&two), "2 other threads are asking · ctrl+p", "{two}");
+        assert_eq!(above_box(&one), "another thread is asking · alt+l", "{one}");
+        assert_eq!(above_box(&two), "2 other threads are asking · alt+l", "{two}");
         assert_eq!(above_box(&narrow), "2 others are asking", "{narrow}");
         assert_eq!(above_box(&none), "", "{none}");
     }
@@ -7795,7 +7795,7 @@ mod tests {
         let started_asked = settled(&app);
         app.type_text("And then");
         app.press("enter");
-        app.press("ctrl+p");
+        app.press("alt+l");
         let held = settled(&app);
         let sent_starting = unnamed(&sent.borrow());
         app.proxy().send(DaemonMessage::Opened { thread: Thread::new(ThreadId(7), "test", PROJECT) }).unwrap();
@@ -7866,7 +7866,7 @@ mod tests {
         app.press("enter");
         app.proxy().send(Disconnected { retrying: false, ..dropped() }).unwrap();
         settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         let gone = settled(&app);
         app.press("escape");
         let back = settled(&app);
@@ -7877,11 +7877,11 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_g_starts_the_new_thread_in_a_new_worktree_on_the_branch_typed() {
+    fn alt_w_starts_the_new_thread_in_a_new_worktree_on_the_branch_typed() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
         in_repository(&app);
         let folder_itself = settled(&app);
-        app.press("ctrl+g");
+        app.press("alt+w");
         let chosen = settled(&app);
         app.type_text("feat/login");
         let named = settled(&app);
@@ -7901,18 +7901,18 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_branch_left_empty_is_the_daemons_to_name_and_ctrl_g_again_takes_the_worktree_away() {
+    fn a_worktree_branch_left_empty_is_the_daemons_to_name_and_alt_w_again_takes_the_worktree_away() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
         in_repository(&app);
-        app.press("ctrl+g");
+        app.press("alt+w");
         app.type_text("  ");
         app.press("tab");
         app.type_text("Hello");
         app.press("enter");
         let (folder_itself, sent_without) = new_thread(Some("test"), PROJECT);
-        folder_itself.press("ctrl+g");
+        folder_itself.press("alt+w");
         folder_itself.type_text("feat/login");
-        folder_itself.press("ctrl+g");
+        folder_itself.press("alt+w");
         folder_itself.type_text("Hello");
         let typing = settled(&folder_itself);
         folder_itself.press("enter");
@@ -7928,7 +7928,7 @@ mod tests {
     fn a_new_worktree_chosen_before_git_answers_goes_with_the_first_message_whatever_git_says() {
         for standing in [GitStanding::Unsaid, GitStanding::Outside] {
             let (app, sent) = new_thread(Some("test"), PROJECT);
-            app.press("ctrl+g");
+            app.press("alt+w");
             app.press("tab");
             app.type_text("Hello");
             app.proxy().send(DaemonMessage::Head { folder: PROJECT.to_owned(), standing: standing.clone() }).unwrap();
@@ -7943,7 +7943,7 @@ mod tests {
     fn a_start_in_a_worktree_the_daemon_refuses_keeps_its_choice_and_a_new_thread_starts_without_one() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
         in_repository(&app);
-        app.press("ctrl+g");
+        app.press("alt+w");
         app.type_text("main");
         app.press("tab");
         app.type_text("Hello");
@@ -7951,7 +7951,7 @@ mod tests {
         let reason = "the repository has a branch named main already".to_owned();
         app.proxy().send(DaemonMessage::Refused { reason }).unwrap();
         let refused = settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("n");
         let new = settled(&app);
 
@@ -7968,10 +7968,10 @@ mod tests {
     #[test]
     fn a_thread_chosen_in_the_search_while_a_new_thread_starts_leaves_its_first_message_to_reach_it() {
         let (app, sent) = listing(100, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("n");
         in_repository(&app);
-        app.press("ctrl+g");
+        app.press("alt+w");
         app.type_text("feat/login");
         app.press("tab");
         let pasted = "x".repeat(32 * 1024);
@@ -7993,7 +7993,7 @@ mod tests {
     fn a_thread_started_in_a_worktree_and_let_go_becomes_a_new_thread_without_the_worktree_choice() {
         let (app, sent) = new_thread(Some("test"), PROJECT);
         in_repository(&app);
-        app.press("ctrl+g");
+        app.press("alt+w");
         app.type_text("feat/login");
         app.press("tab");
         app.type_text("Hello");
@@ -8036,12 +8036,12 @@ mod tests {
             settled(app)
         };
         app.type_text("draft");
-        app.press("ctrl+q");
+        app.press("alt+q");
         app.type_text(", changed");
         let back = away_and_back(&app, None);
         app.press("enter");
         let saved = settled(&app);
-        app.press("ctrl+q");
+        app.press("alt+q");
         app.type_text(" again");
         let gone = away_and_back(&app, Some(ThreadEvent::Steered { message: ItemId(3), at: None }));
 
@@ -8056,7 +8056,7 @@ mod tests {
     #[test]
     fn a_thread_opened_shows_only_if_it_is_still_the_one_the_user_waits_for() {
         let (app, sent) = listing(80, 24, threads());
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         for key in ["down", "enter"] {
             app.press(key);
@@ -8075,13 +8075,13 @@ mod tests {
         });
         app.proxy().send(DaemonMessage::Opened { thread: fixing }).unwrap();
         let second = settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         // Past the project of the site, above its thread.
         for key in ["down", "down", "down", "down", "enter"] {
             app.press(key);
         }
         app.press("escape");
-        app.press("ctrl+p");
+        app.press("alt+l");
         let mut deploying = Thread::new(ThreadId(3), "test", "/srv/site");
         deploying.apply(&ThreadEvent::MessageWaiting {
             item: ItemId(0),
@@ -8107,11 +8107,11 @@ mod tests {
         let mut threads = threads();
         threads[2].agent = "claude".to_owned();
         let (app, sent) = listing(80, 24, threads);
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.type_text("x");
         app.press("escape");
         let back = settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         // Past the project of the site, above its thread.
         for key in ["down", "down", "down", "down", "n"] {
             app.press(key);
@@ -8119,7 +8119,7 @@ mod tests {
         let new = settled(&app);
         app.type_text("Deploy it");
         app.press("enter");
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("ctrl+c");
 
         assert_eq!(rows(&back)[0], "Earlier question · project · test idle", "{back}");
@@ -8136,7 +8136,7 @@ mod tests {
     #[test]
     fn a_thread_that_cannot_be_opened_says_why_in_the_list_and_one_opened_before_still_shows() {
         let (app, sent) = listing(80, 24, threads());
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         app.proxy().send(DaemonMessage::Refused { reason: "this daemon has no thread 4".to_owned() }).unwrap();
         let refused = settled(&app);
@@ -8161,7 +8161,7 @@ mod tests {
     #[test]
     fn a_woken_turn_draws_in_its_page_and_the_notice_shows_while_a_thread_woken_elsewhere_asks() {
         let why = "Background command \"Wait\" completed";
-        let notice = "another thread is asking · ctrl+p";
+        let notice = "another thread is asking · alt+l";
         for height in [24, 9] {
             let (app, _) = showing(40, height, earlier());
             let woken = [
@@ -8338,14 +8338,14 @@ mod tests {
         app.proxy().send(DaemonMessage::Gone { thread: THREAD }).unwrap();
         app.proxy().send(DaemonMessage::Unlisted { thread: THREAD }).unwrap();
         let gone = settled(&app);
-        app.press("ctrl+r");
+        app.press("alt+r");
         let taken = settled(&app);
         app.press("enter");
 
         assert_eq!(rows(&gone)[0], "new thread · project · test idle", "{gone}");
         let said = "The daemon no longer has this thread: this conversation was deleted. Enter starts a new thread \
                     here. Kept: what you had typed for the thread “Earlier question”, in ~/project, which the daemon no \
-                    longer has (this conversation was deleted). ctrl+r puts it in the box.";
+                    longer has (this conversation was deleted). alt+r puts it in the box.";
         assert_eq!(under_bar(&gone), said, "{gone}");
         assert!(!gone.contains("Earlier answer"), "the deleted conversation still shows:\n{gone}");
         assert!(!boxed(&gone).contains("Typed for it"), "{gone}");
@@ -8358,20 +8358,20 @@ mod tests {
     fn a_thread_followed_and_not_shown_that_is_deleted_is_let_go_and_its_draft_kept() {
         let (app, sent) = listing(80, 24, threads());
         app.type_text("Draft for the earlier thread");
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("enter");
         app.proxy().send(DaemonMessage::Opened { thread: notes(4) }).unwrap();
         settled(&app);
         app.proxy().send(DaemonMessage::Gone { thread: THREAD }).unwrap();
         let gone = settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         for _ in 0..2 {
             app.press("down");
         }
         app.press("enter");
 
         let said = "Kept: what you had typed for the thread “Earlier question”, in ~/project, which the daemon no \
-                    longer has (this conversation was deleted). ctrl+r puts it in the box.";
+                    longer has (this conversation was deleted). alt+r puts it in the box.";
         assert!(under_bar(&gone).contains(said), "{gone}");
         assert!(gone.contains("Write the notes"), "the thread shown changed:\n{gone}");
         let open = |id| ClientMessage::Open { thread: ThreadId(id) };
@@ -8381,7 +8381,7 @@ mod tests {
     #[test]
     fn a_deletion_confirmed_is_sent_and_answered_in_the_order_asked() {
         let (app, sent) = listing(80, 24, threads());
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("d");
         app.advance(ARM_AFTER);
         app.press("ctrl+y");
@@ -8404,7 +8404,7 @@ mod tests {
     #[test]
     fn nothing_is_deleted_by_a_number_from_before_the_link_came_back_until_the_daemon_lists_its_threads() {
         let (app, sent) = listing(80, 24, threads());
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.proxy().send(dropped()).unwrap();
         app.proxy().send(Reconnected).unwrap();
         settled(&app);
@@ -8512,7 +8512,7 @@ mod tests {
             app.proxy().send(DaemonMessage::Opened { thread }).unwrap();
         }
         settled(&app);
-        app.press("ctrl+a");
+        app.press("alt+a");
         app.press("enter");
         let said = |item, text: &str| ThreadEvent::ItemStarted {
             item: ItemId(item),
@@ -8579,7 +8579,7 @@ mod tests {
 
         let stale = FoundMessage { thread: ThreadId(2), snippet: "the notes, once".to_owned(), ..message.clone() };
 
-        app.press("ctrl+k");
+        app.press("alt+k");
         app.type_text("the");
         app.advance(search::PAUSE);
         app.type_text(" notes");
@@ -8669,8 +8669,8 @@ mod tests {
         for message in [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })] {
             app.proxy().send(message).unwrap();
         }
-        app.press("ctrl+p");
-        app.press("ctrl+k");
+        app.press("alt+l");
+        app.press("alt+k");
         app.proxy().send(event(ThreadEvent::TurnCompleted { at: None })).unwrap();
         let unseen = summary(1, PROJECT, "Earlier question", ThreadState::Idle);
         let unseen = lithium_protocol::ThreadSummary { unseen: true, ..unseen };
@@ -8682,7 +8682,7 @@ mod tests {
         app.press("escape");
         let on_showing = unnamed(&sent.borrow());
         app.proxy().send(event(ThreadEvent::Seen { turn: Some(ItemId(2)) })).unwrap();
-        app.press("ctrl+p");
+        app.press("alt+l");
         app.press("u");
         app.proxy().send(event(ThreadEvent::Seen { turn: None })).unwrap();
         app.press("escape");
@@ -8698,7 +8698,7 @@ mod tests {
     #[test]
     fn the_user_is_told_of_each_thread_that_comes_to_want_them_as_they_chose() {
         let (app, _) = listing(80, 24, threads());
-        app.press("ctrl+p");
+        app.press("alt+l");
         let unseen = |summary| lithium_protocol::ThreadSummary { unseen: true, ..summary };
         app.proxy().send(listed(unseen(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle)))).unwrap();
         settled(&app);
@@ -8742,7 +8742,7 @@ mod tests {
         app.proxy().send(list(projects_of(&threads()), threads())).unwrap();
         let far = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Asking)];
         app.proxy().send(On { machine: mini, said: list(projects_of(&far), far) }).unwrap();
-        app.press("ctrl+p");
+        app.press("alt+l");
         let both = settled(&app);
         choose(&app, "Port the app");
         app.press("enter");
@@ -8752,7 +8752,7 @@ mod tests {
         app.proxy().send(On { machine: mini, said: DaemonMessage::Opened { thread: far_thread } }).unwrap();
         let far_page = settled(&app);
         app.proxy().send(On { machine: mini, said: dropped() }).unwrap();
-        app.press("ctrl+p");
+        app.press("alt+l");
         let one_down = settled(&app);
         choose(&app, "Fix the flaky test");
         app.press("enter");
@@ -8795,7 +8795,7 @@ mod tests {
         ];
         app.proxy().send(On { machine: studio, said: list(here) }).unwrap();
         app.proxy().send(On { machine: mini, said: list(far) }).unwrap();
-        app.press("ctrl+p");
+        app.press("alt+l");
         let listed = settled(&app);
         let unlisted = DaemonMessage::Unlisted { thread: ThreadId(2) };
         app.proxy().send(On { machine: studio, said: unlisted }).unwrap();
@@ -8822,7 +8822,7 @@ mod tests {
         app.proxy().send(On { machine: mini, said: list(far) }).unwrap();
         let shown = settled(&app);
 
-        assert_eq!(above_box(&shown), "another thread is asking · ctrl+p", "{shown}");
+        assert_eq!(above_box(&shown), "another thread is asking · alt+l", "{shown}");
     }
 
     #[test]
@@ -8843,7 +8843,7 @@ mod tests {
         app.proxy().send(scratch()).unwrap();
         app.proxy().send(On { machine: mini, said: list("Read the paper") }).unwrap();
         app.proxy().send(On { machine: mini, said: scratch() }).unwrap();
-        app.press("ctrl+p");
+        app.press("alt+l");
         let grouped = settled(&app);
         choose(&app, "Read the paper");
         app.press("g");
@@ -8857,7 +8857,7 @@ mod tests {
         app.press("enter");
         app.proxy().send(On { machine: mini, said: DaemonMessage::Opened { thread: alone } }).unwrap();
         settled(&app);
-        app.press("ctrl+p");
+        app.press("alt+l");
         choose(&app, "No project");
         app.press("r");
         app.type_text(" of mine");
@@ -8896,7 +8896,7 @@ mod tests {
             project: project_of(folder),
             repository: repository.map(str::to_owned),
         };
-        app.press("ctrl+p");
+        app.press("alt+l");
         for (machine, request) in repositories_asked() {
             let home = if machine == mini { "/Users/someone" } else { "/home/someone" };
             let projects = vec![
@@ -8921,8 +8921,8 @@ mod tests {
     #[test]
     fn a_new_thread_moved_to_another_machine_starts_there_in_that_machines_folder_and_mode() {
         let cases = [
-            ("alt+a", "Supervised", (RuntimeMode::ApprovalRequired, false)),
-            ("alt+a", "Propose a plan", (RuntimeMode::AutoAcceptEdits, true)),
+            ("alt+y", "Supervised", (RuntimeMode::ApprovalRequired, false)),
+            ("alt+y", "Propose a plan", (RuntimeMode::AutoAcceptEdits, true)),
             ("alt+m", "first", (RuntimeMode::AutoAcceptEdits, false)),
         ];
         for (opens, named, runs_in) in cases {
@@ -9029,7 +9029,7 @@ mod tests {
             app.proxy().send(DaemonMessage::Linear { request, answer }).unwrap();
             settled(&app)
         };
-        app.press("ctrl+l");
+        app.press("alt+i");
         settled(&app);
         let project = project_of(PROJECT);
         let teams = vec![lithium_protocol::Team { key: "ENG".to_owned(), name: "Engineering".to_owned() }];
@@ -9050,14 +9050,14 @@ mod tests {
             teams: vec![TeamIssues { team: "ENG".to_owned(), project, issues: vec![issue], error: None }],
         });
         app.press("escape");
-        app.press("ctrl+p");
+        app.press("alt+l");
         choose(&app, "Port the app");
         app.press("enter");
         let far_thread =
             Thread { folder: "/Users/someone/app".to_owned(), project: project_of("/Users/someone/app"), ..earlier() };
         app.proxy().send(On { machine: mini, said: DaemonMessage::Opened { thread: far_thread } }).unwrap();
         settled(&app);
-        app.press("ctrl+l");
+        app.press("alt+i");
         let there = settled(&app);
         let asked = sent.borrow().len();
         app.press("x");
@@ -9098,7 +9098,7 @@ mod tests {
             DaemonMessage::Machines { members: vec![b], dialed_at: Vec::new(), codes: Vec::new() }
         };
         app.proxy().send(reached("192.0.2.8:7300")).unwrap();
-        app.press("ctrl+p");
+        app.press("alt+l");
         let left = settled(&app);
         choose(&app, "Fix the site");
         app.press("g");
@@ -9117,7 +9117,7 @@ mod tests {
         app.press("enter");
         let (on, last) = sent.borrow().last().cloned().unwrap();
         app.proxy().send(reached("192.0.2.9:7300")).unwrap();
-        app.press("ctrl+p");
+        app.press("alt+l");
         let moved = settled(&app);
 
         assert!(!left.contains("Port the app") && left.contains("Fix the site"), "{left}");
@@ -9141,8 +9141,8 @@ mod tests {
 
         app.press("ctrl+f");
         let found = click("esc close", "esc close".len() - 1);
-        app.press("ctrl+p");
-        let keys = click("alt+k keys", 0);
+        app.press("alt+l");
+        let keys = click("alt+/ keys", 0);
 
         assert!(!found.contains("Find in thread"), "{found}");
         assert!(keys.contains("Search keys"), "{keys}");
@@ -9181,7 +9181,7 @@ mod tests {
         let frame = settled(&app);
         let row = frame.lines().position(|line| line.contains("Luxon")).unwrap() as u16;
         sent.borrow_mut().clear();
-        app.press("ctrl+k");
+        app.press("alt+k");
         let dialog = settled(&app);
         app.click(110, row);
         let after = settled(&app);

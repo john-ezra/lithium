@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn ctrl_y_rewinds_to_before_the_newest_message_and_gives_its_text_back_to_the_box() {
         let (app, sent) = showing(100, 24, two_turns());
-        app.press("ctrl+e");
+        app.press("alt+e");
         settled(&app);
         app.press("ctrl+y");
         let early = sent.borrow().iter().any(|message| matches!(message, ClientMessage::Rewind { .. }));
@@ -256,7 +256,7 @@ mod tests {
     #[test]
     fn a_rewind_done_while_the_link_was_down_gives_its_text_back_once_the_thread_shows_it() {
         let (app, sent) = showing(100, 24, two_turns());
-        app.press("ctrl+e");
+        app.press("alt+e");
         app.advance(ARM_AFTER);
         settled(&app);
         app.press("ctrl+y");

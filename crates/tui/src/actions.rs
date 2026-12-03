@@ -856,7 +856,7 @@ mod tests {
 
     fn on_default_branch(width: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(width, 24, earlier());
-        app.press("ctrl+g");
+        app.press("alt+g");
         let ClientMessage::GitStatus { thread, request } = last(&sent) else { panic!("not asked: {:?}", last(&sent)) };
         let files = vec![
             ChangedFile { path: "crates/daemon/src/lib.rs".to_owned(), insertions: 12, deletions: 3 },
@@ -879,7 +879,7 @@ mod tests {
     #[test]
     fn the_file_left_out_of_a_commit_is_the_one_marked_on_screen() {
         let (app, sent) = showing(100, 24, earlier());
-        app.press("ctrl+g");
+        app.press("alt+g");
         let ClientMessage::GitStatus { thread, request } = last(&sent) else { panic!("not asked: {:?}", last(&sent)) };
         let path = |at: usize| format!("src/file_{at:02}.rs");
         let files = (0..16).map(|at| ChangedFile { path: path(at), insertions: 1, deletions: 0 }).collect();

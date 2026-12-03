@@ -636,7 +636,7 @@ mod tests {
     }
 
     fn choose_mode(app: &TestApp, mode: RuntimeMode) {
-        app.press("alt+a");
+        app.press("alt+y");
         choose_shown(app, mode_name(mode));
     }
 
@@ -876,11 +876,11 @@ mod tests {
         let (app, sent) = showing(80, 20, Thread { settings, ..earlier() });
 
         app.press("alt+m");
-        app.press("alt+a");
+        app.press("alt+y");
         let frame = settled(&app);
 
         assert!(runs_on(&frame).contains("gpt-5"), "{frame}");
-        assert!(!frame.contains("Full access") && !frame.contains("alt+m") && !frame.contains("alt+a"), "{frame}");
+        assert!(!frame.contains("Full access") && !frame.contains("alt+m") && !frame.contains("alt+y"), "{frame}");
         assert!(sent.borrow().is_empty(), "{:?}", sent.borrow());
     }
 }

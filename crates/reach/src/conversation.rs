@@ -240,9 +240,9 @@ fn converse_with_the_test_agent(
     // The folder's branch shows once the daemon has listed the branches, which the first message waits for. Choosing
     // gives the message box the keyboard.
     terminal.wait_for("main", WAIT)?;
-    terminal.type_keys(CONTROL_G).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(ALT_W).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for("worktree on branch", WAIT)?;
-    terminal.type_keys(ALT_G).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(ALT_J).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for("current", WAIT)?;
     terminal.type_keys(b"\r").map_err(|error| format!("cannot type into the interface: {error}"))?;
     send(&mut terminal, MESSAGE)?;
@@ -250,11 +250,11 @@ fn converse_with_the_test_agent(
     file.wait_until("the end of its turn", |thread| turns_ended(thread) == 1)?;
     // Read from the screen, as the interface redraws only what changed.
     let heard = format!("{HEARD}{TYPED}");
-    terminal.type_keys(CONTROL_BRACKET).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(ALT_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_until_shown(PROMPT.trim_end(), WAIT)?;
     send(&mut terminal, TYPED)?;
     terminal.wait_until_shown(&heard, WAIT)?;
-    terminal.type_keys(CONTROL_BRACKET).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(ALT_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_until_shown("terminal open", WAIT)?;
     terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     starting.finish(connects())?;
@@ -264,7 +264,7 @@ fn converse_with_the_test_agent(
     let coming_back =
         Running::new("lithium, coming back to the thread's terminal and ending its shell", coming_back, runs);
     terminal.wait_until_shown("terminal open", WAIT)?;
-    terminal.type_keys(CONTROL_BRACKET).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(ALT_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_until_shown(&heard, WAIT)?;
     send(&mut terminal, EXIT)?;
     terminal.wait_until_shown("shell exited", WAIT)?;
@@ -297,10 +297,10 @@ fn converse_with_the_test_agent(
     }
     // Each is drawn where the view, as it says the changes are being read, left the screen empty, so it is drawn whole;
     // text drawn over other text is drawn only where it differs.
-    terminal.type_keys(CONTROL_O).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(ALT_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for(LINK, WAIT)?;
     terminal.wait_for(CHANGED.trim_end(), WAIT)?;
-    terminal.type_keys(CONTROL_P).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(ALT_L).map_err(|error| format!("cannot type into the interface: {error}"))?;
     // Shows only once the daemon has listed its threads, which may come after the thread has opened.
     terminal.wait_for("› idle", WAIT)?;
     terminal.type_keys(b"d").map_err(|error| format!("cannot type into the interface: {error}"))?;
@@ -410,14 +410,14 @@ fn woken(thread: &Thread) -> Result<String, String> {
 const DELEGATES_TO: &str = "This thread can delegate to: claude, antigravity, codex";
 
 const CONTROL_C: &[u8] = b"\x03";
-const CONTROL_BRACKET: &[u8] = b"\x1d";
-const CONTROL_G: &[u8] = b"\x07";
-const CONTROL_O: &[u8] = b"\x0f";
-const CONTROL_P: &[u8] = b"\x10";
 const CONTROL_Y: &[u8] = b"\x19";
 const CONTROL_N: &[u8] = b"\x0e";
 const ESCAPE: &[u8] = b"\x1b";
-const ALT_G: &[u8] = b"\x1bg";
+const ALT_C: &[u8] = b"\x1bc";
+const ALT_J: &[u8] = b"\x1bj";
+const ALT_L: &[u8] = b"\x1bl";
+const ALT_T: &[u8] = b"\x1bt";
+const ALT_W: &[u8] = b"\x1bw";
 
 fn send(terminal: &mut Terminal, message: &str) -> Result<(), String> {
     terminal.type_keys(format!("{message}\r").as_bytes()).map_err(|error| format!("cannot type: {error}"))
