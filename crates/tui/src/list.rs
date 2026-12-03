@@ -807,6 +807,10 @@ impl List {
         self.keyboard = true;
         self.window.follow();
         self.take_here(here);
+    }
+
+    pub fn choose(&mut self, here: &Here) {
+        self.take_here(here);
         self.choose_for(here.thread);
     }
 

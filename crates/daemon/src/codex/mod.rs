@@ -15,8 +15,8 @@ mod translate;
 
 use crate::accounts::{Launching, Setup};
 use crate::agent::{
-    Agent, Asker, Commander, EndedFuture, FromUser, Lister, NotRewound, OpenItem, RewindFuture, Start, Turn,
-    TurnFailed, TurnFuture, WakeFuture,
+    Agent, Asker, Background, Commander, EndedFuture, FromUser, Lister, NotRewound, OpenItem, RewindFuture, Start,
+    Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
@@ -27,16 +27,18 @@ use crate::tools::{self, Bridge, Issued};
 use ask::{Allowed, Asked, Question};
 use commands::GoalCommand;
 use lithium_protocol::DecodeError;
-use lithium_protocol::{Answer, ItemId, ItemKind, Limit, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId};
+use lithium_protocol::{
+    Answer, BackgroundCommand, ItemId, ItemKind, Limit, Model, ModelList, RuntimeMode, Selection, Settings, ThreadId,
+};
 use options::{EFFORT, SERVICE_TIER, model_options};
 use protocol::{
     About, AccountReadParams, AccountResponse, AdditionalContextEntry, AdditionalContextKind, ApprovalsReviewer,
     AskForApproval, Asking, ClientInfo, ClientRequest, CollaborationMode, CollaborationSettings, Granular,
-    INVALID_PARAMS, Incoming, InitializeCapabilities, InitializeParams, InitializeResponse, METHOD_NOT_FOUND, ModeKind,
-    ModelListParams, ModelListResponse, Notification, PROTOCOL_ERRORS, Place, RateLimitsReadParams, RateLimitsResponse,
-    RequestId, RpcError, SCHEMA_OF, SandboxPolicy, SkillsListParams, SkillsListResponse, Telling, ThreadResponse,
-    ThreadResumeParams, ThreadRevertParams, ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse,
-    TurnSteerParams, Unread, UserInput,
+    INVALID_PARAMS, Incoming, InitializeCapabilities, InitializeParams, InitializeResponse, ItemNotification,
+    METHOD_NOT_FOUND, ModeKind, ModelListParams, ModelListResponse, Notification, PROTOCOL_ERRORS, Place,
+    RateLimitsReadParams, RateLimitsResponse, RequestId, RpcError, SCHEMA_OF, SandboxPolicy, SkillsListParams,
+    SkillsListResponse, Telling, ThreadResponse, ThreadResumeParams, ThreadRevertParams, ThreadStartParams,
+    TurnInterruptParams, TurnStartParams, TurnStartResponse, TurnSteerParams, Unread, UserInput,
 };
 use protocol::{GoalClearResponse, GoalResponse, GoalStatus, ThreadGoalSetParams, ThreadParams};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -336,6 +338,49 @@ struct Server {
     goal: Option<GoalStatus>,
     /// The subagents Codex runs in the app-server, which run no more once it is dropped.
     natives: Natives,
+    /// The commands Codex left running in the app-server's background terminals, which run no more once it is
+    /// dropped.
+    commands: Commands,
+}
+
+/// The commands Codex left running in background terminals after the turns that started them, each by Codex's id
+/// for it, oldest first, and where they are told, once a turn has run in the app-server. Codex leaves such a
+/// command's item open past its turn, and says it completed only once the command ends, between turns or in a later
+/// turn, as T3 Code finds a command whose background terminal is still alive.
+#[derive(Default)]
+struct Commands {
+    running: Vec<(String, BackgroundCommand)>,
+    told: Option<Background>,
+}
+
+impl Commands {
+    /// Takes `left`, the commands a turn that has ended started and Codex has yet to say ended, as running.
+    fn left(&mut self, left: &[(String, String)]) {
+        let new: Vec<_> =
+            left.iter().filter(|(id, _)| !self.running.iter().any(|(running, _)| running == id)).collect();
+        if new.is_empty() {
+            return;
+        }
+        self.running.extend(new.into_iter().map(|(id, text)| (id.clone(), BackgroundCommand { text: text.clone() })));
+        self.tell();
+    }
+
+    /// Hears `notification`, which may say that one of them ended.
+    fn hear(&mut self, notification: &Notification) {
+        let Notification::ItemCompleted(ItemNotification { item, .. }) = notification else { return };
+        let Some(ended) = translate::command_id(item) else { return };
+        let before = self.running.len();
+        self.running.retain(|(running, _)| running != ended);
+        if self.running.len() != before {
+            self.tell();
+        }
+    }
+
+    fn tell(&self) {
+        if let Some(told) = &self.told {
+            told.tell(self.running.iter().map(|(_, command)| command.clone()).collect());
+        }
+    }
 }
 
 /// What starts a turn of Codex's.
@@ -446,8 +491,10 @@ impl Server {
         interrupt
     }
 
-    /// Hears `notification`, of the thread's own conversation, as [`Natives::hear_own`] does.
+    /// Hears `notification`, of the thread's own conversation, as [`Natives::hear_own`] does, and for whether it says
+    /// a command left running ended.
     fn hear_own(&mut self, about: &About, notification: &Notification) {
+        self.commands.hear(notification);
         self.natives.hear_own(about, notification);
         self.interrupt_late();
     }
@@ -655,8 +702,8 @@ impl Codex {
         let model = loaded.model.clone();
         let tools = bridged.is_some();
         let natives = Natives::new(subagents);
-        let server =
-            Server { adapter, conversation: loaded.thread.id, version, model, tools, next: 3, goal: None, natives };
+        let (conversation, commands) = (loaded.thread.id, Commands::default());
+        let server = Server { adapter, conversation, version, model, tools, next: 3, goal: None, natives, commands };
         Ok((server, settings))
     }
 }
@@ -808,9 +855,10 @@ impl CodexAgent {
     /// Starts a turn as `begin` says and follows it, activating the conversation's goal once Codex names the turn,
     /// if `activate`.
     async fn run(&mut self, turn: &mut Turn, begin: Begin<'_>, activate: bool) -> Result<(), TurnFailed> {
-        let Some(Delivered { server, started, owed }) = self.deliver(turn, begin).await? else {
+        let Some(Delivered { mut server, started, owed }) = self.deliver(turn, begin).await? else {
             return Ok(());
         };
+        server.commands.told.get_or_insert_with(|| turn.background());
         let following = Following {
             server,
             turn,
@@ -1178,6 +1226,17 @@ impl Following<'_> {
                     self.tell_of_subagent(kind, &message);
                     None
                 }
+                // A command an earlier turn left running ends in this one.
+                Whose::Another
+                    if kind == Telling::ItemCompleted
+                        && message.about.conversation.as_deref() == Some(self.server.conversation.as_str()) =>
+                {
+                    match kind.read(&message) {
+                        Ok(notification) => self.server.commands.hear(&notification),
+                        Err(_) => eprintln!("lithiumd: skipped what Codex said of an item of an earlier turn"),
+                    }
+                    None
+                }
                 Whose::Another => {
                     eprintln!("lithiumd: passed over what Codex wrote of another turn or conversation");
                     None
@@ -1417,6 +1476,9 @@ impl Following<'_> {
             Step::Settled(settings) => self.turn.settings(settings),
             Step::Context(context) => self.turn.context(context),
             Step::Ended(outcome) => {
+                if let Some(translator) = &self.translator {
+                    self.server.commands.left(translator.running_commands());
+                }
                 // Codex has resolved every request of the turn by now; any still open is answered all the same, so
                 // that nothing of Codex's could wait on it.
                 if !self.asked.is_empty() {

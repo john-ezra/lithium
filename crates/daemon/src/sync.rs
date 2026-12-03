@@ -1,6 +1,8 @@
 //! When a pull request last changed and when it closed are kept in memory alone, so a daemon newly started reads each
-//! open or closed one once to learn them. A command that has `gh` merge or close a pull request rereads the thread's as
-//! it ends and again as its turn does, since a merge set to happen by itself returns before it has.
+//! open or closed one once to learn them.
+//!
+//! A command that has `gh` merge or close a pull request rereads the thread's as it ends and again as its turn does,
+//! since a merge set to happen by itself returns before it has.
 
 mod branch;
 
@@ -190,7 +192,6 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
         read_links(daemon, &mut memory.links, scope, now),
         branch::look(daemon, &mut memory.branches, scope, now),
     );
-    crate::settle::sweep(daemon, now);
 }
 
 async fn read_links(daemon: &Daemon, memory: &mut HashMap<Key, Kept>, scope: Scope, now: u64) {
@@ -312,7 +313,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
-    use lithium_protocol::{LinkSource, Organize, PullRequestLink, SendId};
+    use lithium_protocol::{LinkSource, PullRequestLink, SendId};
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 
@@ -323,7 +324,7 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
 "#;
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_look_records_a_merge_made_elsewhere_and_settles_the_thread_unless_its_user_took_it_back() {
+    async fn a_look_records_a_merge_made_elsewhere_and_leaves_the_thread_active() {
         let directory = TestDirectory::new();
         let root = directory.beside("sync");
         std::fs::create_dir_all(root.join("bin")).unwrap();
@@ -363,12 +364,6 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
         look(&daemon, &mut memory, Scope::All, now()).await;
 
         let merged = read(PullRequestState::Merged, Some(32_472_144_000_000));
-        assert_eq!((thread.pull_requests()[0].snapshot.clone(), settled()), (Some(merged), true));
-
-        thread.organize(Organize::Unsettle).unwrap();
-        look(&daemon, &mut memory, Scope::All, now()).await;
-
-        let kept = store.load(thread.id()).unwrap();
-        assert_eq!((settled(), kept.thread.place.settled, kept.settling.taken_back), (false, None, true));
+        assert_eq!((thread.pull_requests()[0].snapshot.clone(), settled()), (Some(merged), false));
     }
 }

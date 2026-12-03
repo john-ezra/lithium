@@ -74,7 +74,7 @@ pub(crate) struct LoadedThread {
     pub origin: Origin,
     /// Set when the daemon stopped after handing the message over and before the agent took it up.
     pub handed: Option<ItemId>,
-    pub settling: Settling,
+    pub activity: Activity,
     file: ThreadFile,
 }
 
@@ -84,7 +84,7 @@ pub(crate) struct StoredThread {
     pub kept: Option<String>,
     pub origin: Origin,
     pub handed: Option<ItemId>,
-    pub settling: Settling,
+    pub activity: Activity,
     pub journal: Journal,
 }
 
@@ -158,7 +158,7 @@ pub(crate) enum Change {
     Thread(ThreadEvent),
     Kept(Kept),
     HandedOver(HandedOver),
-    Settling(Settling),
+    Activity(Activity),
 }
 
 /// Only the daemon reads it. Each replaces the one before.
@@ -176,11 +176,13 @@ pub(crate) struct HandedOver {
     pub message: ItemId,
 }
 
-/// Written whole at each change, so that the last line stands; a file kept before these existed holds none. Only the
-/// daemon reads it.
+/// A line of the thread's file, written at each message sent, so that the last one stands. Only the daemon reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename = "settling")]
-pub(crate) struct Settling {
+pub(crate) struct Activity {
+    /// Checked as the line is read, which a tag on the struct would not be, so that a line of an unknown kind does not
+    /// read as this one.
+    #[serde(rename = "type")]
+    kind: ActivityLine,
     /// Milliseconds since the Unix epoch by the daemon's clock, as is `resumed`. The file's header holds it, not this
     /// line.
     #[serde(skip)]
@@ -188,15 +190,23 @@ pub(crate) struct Settling {
     /// Set by the user, an agent, or a scheduled task, never by the daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed: Option<u64>,
-    /// Until the thread's next message, only the user settles it.
-    // Always written and never defaulted, so that a line of no kind the daemon knows does not read as this one.
-    pub taken_back: bool,
 }
 
-impl Settling {
-    /// A pull request must have ended after this to settle the thread.
-    pub(crate) fn since(self) -> Option<u64> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum ActivityLine {
+    #[default]
+    #[serde(rename = "settling")]
+    Settling,
+}
+
+impl Activity {
+    /// `None` for a thread whose file keeps neither.
+    pub(crate) fn latest(self) -> Option<u64> {
         self.made.max(self.resumed)
+    }
+
+    pub(crate) fn resumed_at(self, at: u64) -> Self {
+        Self { resumed: Some(at), ..self }
     }
 }
 
@@ -413,7 +423,7 @@ impl Store {
             project: origin.project,
             made: Some(crate::projects::now()),
         };
-        let settling = Settling { made: header.made, ..Settling::default() };
+        let activity = Activity { made: header.made, ..Activity::default() };
         let mut lines = encode(&header);
         if let Some(first) = first {
             lines.extend(encode(&Change::Thread(first.clone())));
@@ -446,7 +456,7 @@ impl Store {
             kept: None,
             origin: origin.clone(),
             handed: None,
-            settling,
+            activity,
             journal: self.journal(open, file),
         })
     }
@@ -471,20 +481,20 @@ impl Store {
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}")));
         }
-        let Replayed { thread, next_item, kept, origin, handed, settling, whole } =
+        let Replayed { thread, next_item, kept, origin, handed, activity, whole } =
             replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
-        Ok(LoadedThread { thread, next_item, kept, origin, handed, settling, file })
+        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, file })
     }
 
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, origin, handed, settling, file } = loaded;
+        let LoadedThread { thread, next_item, kept, origin, handed, activity, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("lithiumd: {} ends in a line cut short, which is dropped", file.path.display());
         }
-        StoredThread { thread, next_item, kept, origin, handed, settling, journal: self.journal(&open, file) }
+        StoredThread { thread, next_item, kept, origin, handed, activity, journal: self.journal(&open, file) }
     }
 
     /// Only a thread the store has made or loaded, and not deleted, keeps content. Blocks on the disk.
@@ -635,7 +645,7 @@ struct Replayed {
     kept: Option<String>,
     origin: Origin,
     handed: Option<ItemId>,
-    settling: Settling,
+    activity: Activity,
     whole: usize,
 }
 
@@ -667,7 +677,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
     let mut thread =
         Thread { started_by, worktree, delegated_from, project, ..Thread::new(id, header.agent, header.folder) };
     let (mut kept, mut handed, mut visited, mut next_item) = (None, None, header.visits, 0);
-    let mut settling = Settling { made: header.made, ..Settling::default() };
+    let mut activity = Activity { made: header.made, ..Activity::default() };
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
         match change {
@@ -701,14 +711,14 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
             }
             Change::Kept(Kept { kept: value }) => kept = Some(value),
             Change::HandedOver(HandedOver { message }) => handed = Some(message),
-            Change::Settling(held) => settling = Settling { made: settling.made, ..held },
+            Change::Activity(held) => activity = Activity { made: activity.made, ..held },
         }
     }
     if !visited {
         thread.seen = thread.ended;
     }
     let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
-    Ok(Replayed { thread, next_item, kept, origin, handed, settling, whole })
+    Ok(Replayed { thread, next_item, kept, origin, handed, activity, whole })
 }
 
 fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
@@ -920,7 +930,7 @@ pub(crate) mod tests {
         drop(store);
 
         assert_eq!(created.thread, Thread { started_by: Some(send_id), ..Thread::new(ThreadId(1), "test", "/") });
-        let made = created.settling.made.unwrap();
+        let made = created.activity.made.unwrap();
         let header = format!(
             "{{\"format\":\"lithium-thread\",\"version\":{VERSION},\"id\":1,\"agent\":\"test\",\"folder\":\"/\",\"visits\":true,\"send_id\":\"{send_id}\",\"made\":{made}}}\n"
         );
@@ -965,7 +975,7 @@ pub(crate) mod tests {
         assert_eq!((created.origin.started_at.as_deref(), without.origin.started_at), (Some(commit.as_str()), None));
         let first = std::fs::read_to_string(directory.thread_file(1)).unwrap();
         assert!(first.lines().next().unwrap().contains(&format!("\"started_at\":\"{commit}\"")), "{first}");
-        let made = without.settling.made.unwrap();
+        let made = without.activity.made.unwrap();
         let named = header(2, VERSION).replace("}\n", &format!(",\"send_id\":\"{send_id}\",\"made\":{made}}}\n"));
         assert_eq!(std::fs::read_to_string(directory.thread_file(2)).unwrap(), named);
         let store = Store::open(&directory.0).unwrap();

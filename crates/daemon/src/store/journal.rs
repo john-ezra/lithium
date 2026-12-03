@@ -1,4 +1,4 @@
-use super::{Change, HandedOver, Kept, Settling};
+use super::{Activity, Change, HandedOver, Kept};
 use lithium_protocol::{ItemId, ThreadEvent, encode};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -160,14 +160,14 @@ impl Journal {
         true
     }
 
-    /// Must be called inside a Tokio runtime.
-    pub(crate) fn settling(&self, settling: Settling) {
+    /// Records nothing once the store has closed. Must be called inside a Tokio runtime.
+    pub(crate) fn activity(&self, activity: Activity) {
         let mut open = lock(&self.0);
         if open.closed {
             return;
         }
         open.end_run();
-        open.pending.extend(encode(&Change::Settling(settling)));
+        open.pending.extend(encode(&Change::Activity(activity)));
         let _ = open.catch_up();
     }
 
@@ -303,7 +303,7 @@ fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
 pub(super) mod tests {
     use super::{COMBINE_FOR, Journal, OnDisk, Target, ThreadFile, Unwritten};
     use crate::store::tests::{TestDirectory, header};
-    use crate::store::{LoadedThread, Origin, Settling, Store, StoredThread, VERSION};
+    use crate::store::{Activity, LoadedThread, Origin, Store, StoredThread, VERSION};
     use lithium_protocol::{ItemId, ItemKind, SendId, Thread, ThreadEvent, ThreadId};
     use std::collections::VecDeque;
     use std::io;
@@ -386,7 +386,7 @@ pub(super) mod tests {
                 kept,
                 origin: Origin::default(),
                 handed: None,
-                settling: Settling::default(),
+                activity: Activity::default(),
                 file,
             }),
             synced,

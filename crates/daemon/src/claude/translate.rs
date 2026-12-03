@@ -1357,7 +1357,9 @@ struct RateLimitInfo {
 }
 
 impl RateLimitInfo {
-    /// An overage window's meaning the SDK does not say, so it is not shown.
+    /// A window that says only when it resets is passed over: what is heard of a window replaces all that was heard of
+    /// it, and Claude Code 2.1.335 sends one after each session's first request with its use only in `unifiedWindows`,
+    /// which is not read. The SDK does not say what an overage window means, so it is not shown.
     fn limit(self) -> Option<Limit> {
         const DAY: u32 = 24 * 60;
         let (minutes, models) = match self.rate_limit_type.as_deref()? {
@@ -1368,7 +1370,8 @@ impl RateLimitInfo {
             _ => return None,
         };
         let window = Window { minutes: NonZeroU32::new(minutes)?, models };
-        Limit::new(window, self.utilization.and_then(|fraction| Used::of_percent(fraction * 100.0)), self.resets_at)
+        let used = Used::of_percent(self.utilization? * 100.0)?;
+        Limit::new(window, Some(used), self.resets_at)
     }
 }
 
@@ -1768,6 +1771,7 @@ mod tests {
         Step::Limits(vec![Limit::new(window, used.map(|used| Used::try_from(used).unwrap()), resets).unwrap()])
     }
 
+    /// Use is in whole percent, and never 100 before all of it is used.
     #[test]
     fn a_rate_limit_event_tells_of_its_window_only_as_far_as_claude_code_says_it() {
         let steps = read_all(&[
@@ -1779,6 +1783,8 @@ mod tests {
             rate_limit(json!({"status": "allowed"})),
             rate_limit(json!({"rateLimitType": "seven_day"})),
             rate_limit(json!({"rateLimitType": "seven_day", "utilization": -0.2, "resetsAt": -1})),
+            rate_limit(json!({"status": "allowed", "resetsAt": 4, "rateLimitType": "seven_day",
+                "unifiedWindows": {"seven_day": {"utilization": 0.07, "resetsAt": 4, "status": "allowed"}}})),
             json!({"type": "rate_limit_event"}),
         ]);
 
@@ -1789,7 +1795,6 @@ mod tests {
                 window(300, None, Some(12), Some(1)),
                 window(week, None, Some(99), None),
                 window(week, Some(Models::Opus), Some(100), None),
-                window(week, Some(Models::Sonnet), None, Some(2)),
             ]
         );
     }

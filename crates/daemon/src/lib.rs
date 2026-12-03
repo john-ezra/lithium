@@ -32,7 +32,6 @@ mod schedules;
 mod scratch;
 mod search;
 mod service;
-mod settle;
 mod socket;
 mod store;
 mod subagents;

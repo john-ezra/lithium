@@ -5,8 +5,7 @@ use crate::agent::{
 use crate::checkpoint::Checkpoints;
 use crate::delegation;
 use crate::naming::{Said, TitledFrom, Titling};
-use crate::settle;
-use crate::store::{Journal, Settling, Store, StoredThread, Unrecorded};
+use crate::store::{Activity, Journal, Store, StoredThread, Unrecorded};
 use crate::subagents::Natives;
 use crate::watch::{self, WatchRead};
 use lithium_protocol::{
@@ -344,17 +343,8 @@ impl Thread {
         }
     }
 
-    pub(crate) fn settling(&self) -> Settling {
-        self.record.lock().settling
-    }
-
-    pub(crate) fn settle_when_ended(&self, now: u64, claimed: impl Fn(&PullRequestLink) -> bool) -> bool {
-        let mut state = self.record.lock();
-        let settled = state.thread.place.settled.is_some();
-        if settled || state.terminals > 0 || !settle::ended(&state.thread, state.settling, claimed) {
-            return false;
-        }
-        Record::organize_locked(&mut state, Organize::Settle, now).is_ok()
+    pub(crate) fn activity(&self) -> Activity {
+        self.record.lock().activity
     }
 
     pub(crate) fn latest_item(&self) -> Option<ItemId> {
@@ -931,7 +921,7 @@ struct State {
     /// Keeps the waiting messages from the agent while the branch is named, held or not.
     naming: bool,
     notice: Option<String>,
-    settling: Settling,
+    activity: Activity,
 }
 
 pub(crate) type FirstMessage = (String, Vec<Attachment>);
@@ -956,7 +946,7 @@ impl State {
 
 impl Record {
     fn open(stored: StoredThread, list: Listing) -> Self {
-        let StoredThread { thread, next_item, journal, settling, .. } = stored;
+        let StoredThread { thread, next_item, journal, activity, .. } = stored;
         let events = Some(broadcast::channel(EVENT_BACKLOG).0);
         let summary = thread.summary();
         // No one following the list is not a failure.
@@ -978,7 +968,7 @@ impl Record {
                 naming_branch: None,
                 naming: false,
                 notice: None,
-                settling,
+                activity,
             }),
             natives: Natives::none(),
         }
@@ -1475,8 +1465,8 @@ impl Record {
         if !held {
             Self::ahead_of_held(&mut state, item);
         }
-        let resumed = Settling { resumed: Some(crate::projects::now()), taken_back: false, ..state.settling };
-        Self::keep_settling(&mut state, resumed);
+        state.activity = state.activity.resumed_at(crate::projects::now());
+        state.journal.activity(state.activity);
         Self::unsettle_locked(&mut state);
         if let (Some(naming), Some(first)) = (state.naming_branch.take(), first) {
             state.naming = naming.send(first).is_ok();
@@ -1537,19 +1527,9 @@ impl Record {
         }
     }
 
-    /// Any message, the daemon's included, also lets a thread its user had made active again be settled by itself once
-    /// more.
     fn unsettle_locked(state: &mut State) {
         if state.thread.place.settled.is_some() {
             Self::publish_locked(state, ThreadEvent::Unsettled);
-        }
-        Self::keep_settling(state, Settling { taken_back: false, ..state.settling });
-    }
-
-    fn keep_settling(state: &mut State, settling: Settling) {
-        if state.settling != settling {
-            state.settling = settling;
-            state.journal.settling(settling);
         }
     }
 
@@ -1626,11 +1606,6 @@ impl Record {
         }
         let ends_watches = matches!(event, ThreadEvent::Settled { .. } | ThreadEvent::Archived { .. });
         let renamed = matches!(event, ThreadEvent::Renamed { .. });
-        let takes_back = match event {
-            ThreadEvent::Unsettled => true,
-            ThreadEvent::Pinned { .. } => place.settled.is_some(),
-            _ => false,
-        };
         Self::tell_locked(state, event);
         if ends_watches {
             Self::end_watches_locked(state);
@@ -1638,10 +1613,6 @@ impl Record {
         // A title the user gives stands over one being written.
         if renamed {
             Self::stop_titling(state);
-        }
-        // A thread its user made active again is settled by nothing but the user, until its next message.
-        if takes_back {
-            Self::keep_settling(state, Settling { taken_back: true, ..state.settling });
         }
         Ok(())
     }
