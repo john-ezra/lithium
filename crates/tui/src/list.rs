@@ -29,6 +29,7 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Chosen {
@@ -117,6 +118,9 @@ pub struct List {
     machines: Machines,
     down: HashMap<Machine, &'static str>,
     bindings: Rc<RefCell<Keys>>,
+    turn: usize,
+    /// The working marks drawn, which a turn of the spinner changes without drawing the rows again.
+    spinning: Vec<Text>,
 }
 
 struct Deletion {
@@ -257,18 +261,24 @@ impl Stands {
         }
     }
 
-    pub fn mark(self) -> &'static str {
+    /// `turn` counts the spinner's steps, so that every working mark drawn turns in step with the rest.
+    pub fn mark(self, turn: usize) -> &'static str {
         match self {
             Stands::Deleting => "·",
-            Stands::Done => "✓",
-            Stands::In(ThreadState::Working) => "●",
+            Stands::Done => "●",
+            Stands::In(ThreadState::Working) => SPINNER[turn % SPINNER.len()],
             Stands::In(ThreadState::Asking) => "◆",
             Stands::In(ThreadState::Failed) => "✕",
-            Stands::In(ThreadState::Waiting) => "○",
+            Stands::In(ThreadState::Waiting) => "…",
             Stands::In(ThreadState::Idle) => "",
         }
     }
 }
+
+/// The working mark turns, so that it reads as work under way and not as something asking to be looked at.
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+pub const SPIN_EVERY: Duration = Duration::from_millis(80);
 
 /// The longest word and a gap.
 const STATE_COLUMNS: usize = 9;
@@ -550,6 +560,8 @@ impl List {
             named,
             foot_rows: 1,
             bindings,
+            turn: 0,
+            spinning: Vec::new(),
         };
         list.set_column(false);
         list
@@ -1717,6 +1729,7 @@ impl List {
         self.title.fg(heading).set_text(title);
         let room = self.fits(app, keys);
         self.rows.clear();
+        self.spinning.clear();
         let open = self.row_shown(self.here);
         let family = self.family();
         let rows = rows(self, &family, self.archive, open, self.settled_open);
@@ -1755,6 +1768,7 @@ impl List {
         });
         let first = self.window.show(lines.len(), room, kept).start;
         let from = first + usize::from(lines.get(first).is_some_and(Option::is_none));
+        let mut spinning = Vec::new();
         for line in lines.iter().skip(from).take(room) {
             let Some(row) = line else {
                 self.rows.add(&View::new(app).height(1).shrink(0.0));
@@ -1798,7 +1812,7 @@ impl List {
                     let stands = self.row_stands(&family, *machine, thread);
                     let (word, color) = stands.word(&theme);
                     let (state, state_columns) = match narrow {
-                        true => (stands.mark(), MARK_COLUMNS),
+                        true => (stands.mark(self.turn), MARK_COLUMNS),
                         false => (word, STATE_COLUMNS),
                     };
                     let mut room = across.saturating_sub(state_columns);
@@ -1853,7 +1867,11 @@ impl List {
                     if is_open {
                         title.bold();
                     }
-                    view.add(&Text::new(app, state).fg(color).width(state_columns as u16).wrap(WrapMode::None));
+                    let state = Text::new(app, state).fg(color).width(state_columns as u16).wrap(WrapMode::None);
+                    if narrow && matches!(stands, Stands::In(ThreadState::Working)) {
+                        spinning.push(state.clone());
+                    }
+                    view.add(&state);
                     view.add(&title);
                     if let Some(project) = project {
                         view.add(&Text::new(app, format!("  {project}")).fg(theme.muted).wrap(WrapMode::None));
@@ -1880,6 +1898,14 @@ impl List {
                 }
             }
             self.rows.add(&view);
+        }
+        self.spinning = spinning;
+    }
+
+    pub fn spin(&mut self, turn: usize) {
+        self.turn = turn;
+        for mark in &self.spinning {
+            mark.set_text(Stands::In(ThreadState::Working).mark(turn));
         }
     }
 
