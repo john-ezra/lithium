@@ -43,6 +43,7 @@ pub enum Chosen {
     Defaults(ProjectAt),
     MarkUnread(ThreadAt),
     Organize { thread: ThreadAt, change: Organize },
+    ArchiveSettled(Vec<ThreadAt>),
     LeftArchive,
     Retitle(ThreadAt),
     TurnIntoProject(ThreadAt, String),
@@ -77,6 +78,7 @@ pub struct List {
     deleting: HashMap<ThreadAt, Deletion>,
     /// Each named as when its removal was confirmed.
     removing: HashMap<ProjectAt, String>,
+    shelving: Option<Shelving>,
     asking: Option<Asking>,
     pub popup: Layer,
     heading: Text,
@@ -128,6 +130,38 @@ struct Deletion {
 struct Said {
     text: String,
     refusing: bool,
+}
+
+/// The settled threads archived together, told of in one line once each has its answer.
+#[derive(Default)]
+struct Shelving {
+    /// Each named as when the shelf was archived, since an archived thread leaves the list before it is told of.
+    left: HashMap<ThreadAt, String>,
+    archived: usize,
+    refused: Vec<String>,
+    dropped: usize,
+}
+
+impl Shelving {
+    fn said(&self) -> Said {
+        let threads = |count: usize| match count {
+            1 => "1 settled thread".to_owned(),
+            count => format!("{count} settled threads"),
+        };
+        let mut said = Vec::new();
+        if self.archived > 0 {
+            said.push(format!("Archived {}.", threads(self.archived)));
+        }
+        said.extend(self.refused.iter().cloned());
+        if self.dropped > 0 {
+            said.push(format!(
+                "The link to the daemon dropped before it answered for {}, which it may have archived: the list shows \
+                 which once the link is back.",
+                threads(self.dropped)
+            ));
+        }
+        Said { text: said.join(" "), refusing: !self.refused.is_empty() || self.dropped > 0 }
+    }
 }
 
 struct Confirmation {
@@ -303,6 +337,7 @@ const NO_PROJECT_KEYS: &[Named] = &[
 const SHUT_KEYS: &[Named] = &[
     Own("enter", "show settled"),
     Own("esc", "back"),
+    Run(Command::Archive),
     Run(Command::AddProject),
     Run(Command::Settings),
     Own("↑↓", "choose"),
@@ -311,6 +346,7 @@ const SHUT_KEYS: &[Named] = &[
 const OPEN_KEYS: &[Named] = &[
     Own("enter", "hide settled"),
     Own("esc", "back"),
+    Run(Command::Archive),
     Run(Command::AddProject),
     Run(Command::Settings),
     Own("↑↓", "choose"),
@@ -479,6 +515,7 @@ impl List {
             confirming: None,
             deleting: HashMap::new(),
             removing: HashMap::new(),
+            shelving: None,
             asking: None,
             popup,
             heading,
@@ -572,6 +609,12 @@ impl List {
         self.removing.retain(|at, _| at.machine != machine);
         if self.removing.len() < before {
             self.tell(REMOVE_DROPPED.to_owned());
+        }
+        if let Some(shelving) = &mut self.shelving {
+            let before = shelving.left.len();
+            shelving.left.retain(|at, _| at.machine != machine);
+            shelving.dropped += before - shelving.left.len();
+            self.shelved();
         }
     }
 
@@ -902,11 +945,54 @@ impl List {
     }
 
     pub fn organized(&mut self, app: &App, thread: ThreadAt, change: &Organize) {
+        if self.answered_on_shelf(app, thread, change, None) {
+            return;
+        }
         if let (Organize::Archive | Organize::Unarchive, Some(summary)) = (change, self.threads.get(&thread)) {
             let (_, done) = organizing(change);
             let text = format!("{} {}.", capitalized(done), named(app, &summary.title));
             self.said = Some(Said { text, refusing: false });
         }
+    }
+
+    /// `reason` comes from outside, so it goes through [`shown_reason`] and nothing in it reaches past it.
+    pub fn not_organized(&mut self, app: &App, thread: ThreadAt, change: &Organize, reason: &str) {
+        if !self.answered_on_shelf(app, thread, change, Some(reason)) {
+            let (verb, _) = organizing(change);
+            self.tell(format!("Cannot {verb} it: {}", shown_reason(app, reason)));
+        }
+    }
+
+    /// Whether the answer was for a thread archived with the shelf, which is told of with the rest.
+    fn answered_on_shelf(&mut self, app: &App, thread: ThreadAt, change: &Organize, refused: Option<&str>) -> bool {
+        let Some(shelving) = self.shelving.as_mut().filter(|_| *change == Organize::Archive) else { return false };
+        let Some(title) = shelving.left.remove(&thread) else { return false };
+        match refused {
+            None => shelving.archived += 1,
+            Some(reason) => {
+                shelving.refused.push(format!("Cannot archive {}: {}", named(app, &title), shown_reason(app, reason)));
+            }
+        }
+        self.shelved();
+        true
+    }
+
+    fn shelved(&mut self) {
+        if let Some(shelving) = self.shelving.take_if(|shelving| shelving.left.is_empty()) {
+            self.said = Some(shelving.said());
+        }
+    }
+
+    /// Every thread the Settled shelf counts, whether it is open or shut.
+    fn on_shelf(&self) -> Vec<ThreadAt> {
+        let rows = rows(self, &self.family(), false, None, true);
+        let shelf = rows.iter().skip_while(|row| !matches!(row, Row::Settled { .. }));
+        shelf
+            .filter_map(|row| match row.spot() {
+                Spot::Thread(at) => Some(at),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn retitled(&mut self, app: &App, retitled: &Retitled) {
@@ -963,7 +1049,7 @@ impl List {
     }
 
     pub fn nth_thread(&self, row: u8, here: Option<ThreadAt>) -> Option<ThreadAt> {
-        let rows = rows(self, &self.family(), false, self.row_shown(here));
+        let rows = rows(self, &self.family(), false, self.row_shown(here), self.settled_open);
         let mut threads = rows.iter().filter_map(|row| match row.spot() {
             Spot::Thread(thread) => Some(thread),
             _ => None,
@@ -972,7 +1058,7 @@ impl List {
     }
 
     fn rows(&self) -> Vec<Row<'_>> {
-        rows(self, &self.family(), self.archive, self.row_shown(self.here))
+        rows(self, &self.family(), self.archive, self.row_shown(self.here), self.settled_open)
     }
 
     fn row_shown(&self, here: Option<ThreadAt>) -> Option<ThreadAt> {
@@ -1119,6 +1205,7 @@ impl List {
             Command::Retitle => shown && thread.is_some_and(|thread| !thread.titling),
             Command::Pin | Command::Settle => shown && thread.is_some(),
             Command::Defaults => shown && project,
+            Command::Archive if chosen == Some(Spot::Settled) => shown,
             Command::Archive | Command::Unread => shown && thread.is_some_and(|thread| !runs(thread.state)),
             Command::TurnIntoProject => {
                 shown && self.chosen_thread(app).is_some_and(|(at, thread)| self.alone(at) && !runs(thread.state))
@@ -1138,6 +1225,7 @@ impl List {
             Command::Pin if thread.is_some_and(|thread| thread.place.pinned.is_some()) => "Unpin thread",
             Command::Settle if thread.is_some_and(|thread| thread.place.settled.is_some()) => "Un-settle thread",
             Command::Delete if project => "Remove project",
+            Command::Archive if self.chosen(app) == Some(Spot::Settled) => "Archive settled threads",
             Command::Rename if project => "Rename project",
             Command::Rename => "Rename thread",
             command => entry_of(command).title,
@@ -1201,6 +1289,16 @@ impl List {
             }
             (Command::Archive, Some(Spot::Thread(thread))) => {
                 Some(Chosen::Organize { thread, change: Organize::Archive })
+            }
+            (Command::Archive, Some(Spot::Settled)) if self.shelving.is_some() => {
+                self.tell("They are being archived already: a daemon has yet to answer.".to_owned());
+                None
+            }
+            (Command::Archive, Some(Spot::Settled)) => {
+                let threads = self.on_shelf();
+                let left = threads.iter().filter_map(|at| Some((*at, self.threads.get(at)?.title.clone()))).collect();
+                self.shelving = Some(Shelving { left, ..Shelving::default() });
+                Some(Chosen::ArchiveSettled(threads))
             }
             (Command::Unarchive, Some(Spot::Thread(thread))) => {
                 Some(Chosen::Organize { thread, change: Organize::Unarchive })
@@ -1621,7 +1719,7 @@ impl List {
         self.rows.clear();
         let open = self.row_shown(self.here);
         let family = self.family();
-        let rows = rows(self, &family, self.archive, open);
+        let rows = rows(self, &family, self.archive, open, self.settled_open);
         let empty = match () {
             () if self.archive && rows.is_empty() => Some(&NO_ARCHIVED[..]),
             () if self.projects.is_empty() && !self.archive => Some(NO_PROJECTS),
@@ -1931,6 +2029,7 @@ impl List {
             Command::Settle if place.settled.is_some() => "un-settle",
             Command::Retitle if titling => "regenerating…",
             Command::Delete if project => "remove",
+            Command::Archive if self.cursor == Some(Spot::Settled) => "archive all",
             command => entry_of(command).hint,
         };
         let bindings = self.bindings.borrow();
@@ -2080,9 +2179,10 @@ pub(crate) fn runs(state: ThreadState) -> bool {
     matches!(state, ThreadState::Working | ThreadState::Asking | ThreadState::Waiting)
 }
 
-fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadAt>) -> Vec<Row<'a>> {
+/// A shut shelf lists only `here` of its threads.
+fn rows<'a>(list: &'a List, family: &Family, archive: bool, here: Option<ThreadAt>, open: bool) -> Vec<Row<'a>> {
     let (projects, threads, grouping) = (&list.projects, &list.threads, &list.grouping);
-    let (open, drafting) = (list.settled_open, list.drafting);
+    let drafting = list.drafting;
     let shown = |(at, _): &(&ThreadAt, &ThreadSummary)| family.parent(**at).is_none();
     let mut under: HashMap<ProjectAt, Vec<(Machine, &ThreadSummary)>> = HashMap::new();
     for (at, thread) in threads.iter().filter(shown).filter(|(_, thread)| thread.place.archived.is_some() == archive) {
@@ -2222,6 +2322,30 @@ mod tests {
             "▎ idle Earlier question test",
         ];
         assert_eq!(rows(&changed)[..8], expected, "{changed}");
+    }
+
+    #[test]
+    fn archiving_the_settled_shelf_archives_every_settled_thread_and_no_other() {
+        let mut threads = threads();
+        let kept = |id, folder, title, place| ThreadSummary { place, ..summary(id, folder, title, ThreadState::Idle) };
+        threads.push(kept(5, PROJECT, "Pinned work", Place { pinned: Some(1), ..Place::default() }));
+        threads.push(kept(6, PROJECT, "Settled work", Place { settled: Some(1), ..Place::default() }));
+        threads.push(kept(7, PROJECT, "Archived work", Place { archived: Some(1), settled: Some(1), pinned: None }));
+        threads.push(kept(9, "/srv/quiet", "Settled aside", Place { settled: Some(2), ..Place::default() }));
+        let (app, sent) = listing(100, 24, threads);
+        app.press("ctrl+p");
+        mark(&app, "▸ Settled");
+        sent.borrow_mut().clear();
+        app.press("e");
+
+        let mut archived: Vec<u64> = (sent.borrow().iter())
+            .filter_map(|message| match message {
+                ClientMessage::Organize { thread, change: Organize::Archive } => Some(thread.0),
+                _ => None,
+            })
+            .collect();
+        archived.sort_unstable();
+        assert_eq!(archived, [6, 9], "the shelf was shut, and holds these two alone");
     }
 
     #[test]
