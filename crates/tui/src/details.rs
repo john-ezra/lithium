@@ -92,7 +92,7 @@ impl Details {
         (row.among == self.among).then(|| self.opens.borrow().get(row.at).copied().flatten()).flatten()
     }
 
-    /// Whether what was drawn lists an agent at work, whose mark turns.
+    /// Whether what was drawn lists an agent whose mark turns.
     pub fn spins(&self) -> bool {
         self.spins.get()
     }
@@ -107,7 +107,7 @@ impl Details {
         let pen = Pen { app, theme: &theme, inside: usize::from(width.saturating_sub(2 * MARGIN)) };
         let rows = usize::from(height.saturating_sub(2));
         let agents = said.agents.related.iter().chain(&said.agents.active);
-        self.spins.set(agents.map(stands).any(|stands| matches!(stands, Stands::In(ThreadState::Working))));
+        self.spins.set(agents.map(stands).any(Stands::turns));
         let mut sections = pen.sections(said);
         let (mut lines, drawn) = pen.fitted(&sections, rows);
         let in_session = sections[drawn..].iter().all(|section| !section.in_session);

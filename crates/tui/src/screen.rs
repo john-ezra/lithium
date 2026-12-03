@@ -1061,7 +1061,7 @@ struct Screen {
     named: KeysLine,
     send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
     reach: Box<dyn Reach>,
-    /// The spinner's steps so far, which every working mark is drawn at.
+    /// The spinner's steps so far, which every turning mark is drawn at.
     turn: usize,
 }
 
@@ -3068,7 +3068,7 @@ impl Screen {
         }
     }
 
-    /// Changes only the working marks: those in the list without drawing its rows again, and the details' by drawing
+    /// Changes only the turning marks: those in the list without drawing its rows again, and the details' by drawing
     /// them again only while they show one.
     fn spin(&mut self, app: &App) {
         self.turn = self.turn.wrapping_add(1);
