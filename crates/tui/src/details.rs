@@ -13,7 +13,7 @@ use lithium_protocol::{Account, BackgroundCommand, Context, Limits, Thread, Thre
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub struct Said<'a> {
@@ -26,6 +26,8 @@ pub struct Said<'a> {
     pub accounts: Vec<&'a Account>,
     /// Seconds since the Unix epoch.
     pub now: u64,
+    /// As [`Stands::mark`] takes it.
+    pub turn: usize,
 }
 
 pub struct Details {
@@ -35,6 +37,7 @@ pub struct Details {
     among: u64,
     /// The pull request each row drawn opens.
     opens: Rc<RefCell<Vec<Option<PullRequestId>>>>,
+    spins: Cell<bool>,
 }
 
 /// As opencode's side panel has them.
@@ -81,12 +84,17 @@ impl Details {
             let at = usize::try_from(i64::from(y) - rect.screen_y as i64).ok()?;
             drawn.borrow().get(at).copied().flatten().map(|_| Click::Row(Clicked { among, at }))
         });
-        Self { view, text, room: room.clone(), among, opens }
+        Self { view, text, room: room.clone(), among, opens, spins: Cell::new(false) }
     }
 
     /// The pull request a click on the row opens.
     pub fn pointed(&self, row: Clicked) -> Option<PullRequestId> {
         (row.among == self.among).then(|| self.opens.borrow().get(row.at).copied().flatten()).flatten()
+    }
+
+    /// Whether what was drawn lists an agent at work, whose mark turns.
+    pub fn spins(&self) -> bool {
+        self.spins.get()
     }
 
     /// Returns whether what the session row would say is in it. Where the rows run out the last sections give way, and
@@ -98,6 +106,8 @@ impl Details {
         let (width, height) = self.room.size();
         let pen = Pen { app, theme: &theme, inside: usize::from(width.saturating_sub(2 * MARGIN)) };
         let rows = usize::from(height.saturating_sub(2));
+        let agents = said.agents.related.iter().chain(&said.agents.active);
+        self.spins.set(agents.map(stands).any(|stands| matches!(stands, Stands::In(ThreadState::Working))));
         let mut sections = pen.sections(said);
         let (mut lines, drawn) = pen.fitted(&sections, rows);
         let in_session = sections[drawn..].iter().all(|section| !section.in_session);
@@ -110,6 +120,16 @@ impl Details {
         let parted: Span<'static> = "\n".into();
         self.text.set_text(lines.join(&parted));
         in_session
+    }
+}
+
+fn stands(agent: &Agent) -> Stands {
+    match agent.state {
+        "asking" => Stands::In(ThreadState::Asking),
+        "running" | "starting" => Stands::In(ThreadState::Working),
+        "failed" => Stands::In(ThreadState::Failed),
+        "finished" => Stands::Done,
+        _ => Stands::In(ThreadState::Idle),
     }
 }
 
@@ -176,7 +196,7 @@ impl Pen<'_> {
                 None => self.accounts_limits(&said.accounts, said.now),
             },
             thread.and_then(|thread| self.pull_requests(thread)),
-            self.agents(&said.agents),
+            self.agents(&said.agents, said.turn),
             thread.and_then(|thread| self.commands(thread)),
         ];
         sections.into_iter().flatten().collect()
@@ -278,21 +298,15 @@ impl Pen<'_> {
     }
 
     /// Ended children are only counted, since the column takes no key to open them.
-    fn agents(&self, lineage: &Lineage) -> Option<Section> {
+    fn agents(&self, lineage: &Lineage, turn: usize) -> Option<Section> {
         if lineage.is_empty() {
             return None;
         }
         let theme = self.theme;
         let room = self.inside.saturating_sub(MARK_COLUMNS);
         let entry = |agent: &Agent| {
-            let stands = match agent.state {
-                "asking" => Stands::In(ThreadState::Asking),
-                "running" | "starting" => Stands::In(ThreadState::Working),
-                "failed" => Stands::In(ThreadState::Failed),
-                "finished" => Stands::Done,
-                _ => Stands::In(ThreadState::Idle),
-            };
-            let mark = format!("{:MARK_COLUMNS$}", stands.mark()).fg(stands.word(theme).1);
+            let stands = stands(agent);
+            let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(stands.word(theme).1);
             let end = match agent.ran_for() {
                 Some(ran) => ran.fg(theme.muted),
                 None if agent.state == "failed" => agent.state.fg(theme.error),
