@@ -1872,14 +1872,24 @@ impl Screen {
             }
             return None;
         }
-        // A pull request in the details opens as the chooser opens it, and the previous agents' row runs their command,
-        // whatever has the keys.
+        // A row of the details does what its key does elsewhere, whatever has the keys.
         if let Some(Click::Row(row)) = on
             && let Some(press) = self.details.pointed(row)
         {
             match press {
+                details::Press::Run(command) => {
+                    // The threads may have the keys, and a pane's command works only on the page.
+                    if self.over.is_some() {
+                        self.reveal(app);
+                    }
+                    if self.works(app, command) {
+                        self.run(app, command);
+                    }
+                }
                 details::Press::PullRequest(id) => self.open_pull_request(app, id),
                 details::Press::PreviousAgents => self.run(app, Command::PreviousAgents),
+                details::Press::Parent(thread) => self.open(app, thread),
+                details::Press::Child(thread) => self.open_beside(app, thread),
             }
             return Some(Then::Draw);
         }
@@ -2106,7 +2116,7 @@ impl Screen {
             Shown::Thread(conversation) => Some(conversation.borrow()),
             Shown::New(_) => None,
         };
-        let views = reachable && thread.is_some();
+        let views = self.has_views();
         let editing = thread.as_ref().is_some_and(|conversation| conversation.editing().is_some());
         let choosing = self.to_start();
         // A subagent's child takes no message, and runs only as its provider has it.
@@ -2124,7 +2134,7 @@ impl Screen {
             Command::NewWithoutProject => self.starts_alone().is_some(),
             Command::ThreadsColumn | Command::DetailsColumn => true,
             Command::Kept => !self.kept.is_empty(),
-            Command::Changes => views && !self.alone(),
+            Command::Changes => self.has_changes(),
             Command::PullRequest => views && self.current_pull_request().is_some(),
             Command::Terminal => views,
             Command::TerminalClose => in_terminal,
@@ -2176,6 +2186,15 @@ impl Screen {
             // The list's own, which [`List::works`] answers for.
             _ => false,
         }
+    }
+
+    /// Whether the thread shown has views to show beside it, whatever has the keys.
+    fn has_views(&self) -> bool {
+        self.reachable() && matches!(self.shown, Shown::Thread(_))
+    }
+
+    fn has_changes(&self) -> bool {
+        self.has_views() && !self.alone()
     }
 
     fn lists(&self, command: Command) -> bool {
@@ -2777,8 +2796,27 @@ impl Screen {
             now: (self.now)(),
             turn: self.turn,
             previous_open: self.previous_open(),
+            panes: self.panes_said(),
         };
         self.details.draw(app, &said)
+    }
+
+    /// Whatever has the keys, so that the rows stay as they are under a view that takes them.
+    fn panes_said(&self) -> Vec<details::Opens> {
+        let views = self.has_views();
+        let rows = [
+            (Command::SplitRight, "New pane", Companion::Launcher, views),
+            (Command::Changes, "Changes", Companion::Changes, self.has_changes()),
+            (Command::Terminal, "Terminal", Companion::Terminal, views),
+        ];
+        let bindings = self.keys.borrow();
+        let said = rows.into_iter().filter(|row| row.3).map(|(command, name, companion, _)| details::Opens {
+            name,
+            command,
+            key: bindings.key_of(command, |other| other == command),
+            open: self.panes.shows(companion),
+        });
+        said.collect()
     }
 
     fn session_says(&self, app: &App, width: usize) -> SessionSaid {
