@@ -568,7 +568,7 @@ mod tests {
         app.press("enter");
         assert_eq!(asked(&sent), LinearAsk::Connect { key: KEY.to_owned() });
         (0..2).for_each(|_| app.press("escape"));
-        app.press("ctrl+l");
+        app.press("alt+i");
         settled(&app);
         assert_eq!(asked(&sent), LinearAsk::Status);
         let project = project_of(PROJECT);

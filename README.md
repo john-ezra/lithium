@@ -58,16 +58,16 @@ Lithium adds the folder as a project if it is new, and shows a thread in it. Wit
 | Enter | Send the message |
 | Shift+Enter | Start a new line |
 | Esc | Stop the agent |
-| Ctrl+P | Show your projects and their threads |
+| Alt+L | Show your projects and their threads |
 | Alt+M | Choose the agent and its model |
-| Alt+A | Choose what the agent may do without asking |
-| Ctrl+O | Show the thread's changes |
-| Ctrl+] | Show or hide the thread's terminal |
-| Ctrl+K | Show the commands that work where you are |
-| Alt+K or F1 | Show every key |
+| Alt+Y | Choose what the agent may do without asking |
+| Alt+C | Show the thread's changes |
+| Alt+T | Show or hide the thread's terminal |
+| Alt+K | Show the commands that work where you are |
+| Alt+/ or F1 | Show every key |
 | Ctrl+C | Quit |
 
-Those last three are the ones to remember. Ctrl+K and Alt+K show everything else Lithium can do, and Ctrl+C closes the interface only, so the agents carry on and the next `lithium` finds them where they are.
+Those last three are the ones to remember. Alt+K and Alt+/ show everything else Lithium can do, and Ctrl+C closes the interface only, so the agents carry on and the next `lithium` finds them where they are.
 
 Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. [Keys](docs/TECHNICAL.md#keys) says what changes without it, as under tmux.
 

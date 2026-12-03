@@ -861,7 +861,7 @@ mod tests {
 
     fn shown(width: u16, height: u16, said: Result<Diff, &str>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(width, height, earlier());
-        app.press("ctrl+o");
+        app.press("alt+c");
         answer(&app, &sent, said);
         (app, sent)
     }
@@ -892,12 +892,12 @@ mod tests {
         let (app, sent) = showing(COVERED, 24, earlier());
         app.type_text("Half typed");
         settled(&app);
-        app.press("ctrl+o");
+        app.press("alt+c");
         answer(&app, &sent, Ok(changed()));
         app.press("escape");
         let back = settled(&app);
-        app.press("ctrl+o");
-        app.press("ctrl+o");
+        app.press("alt+c");
+        app.press("alt+c");
         let again = settled(&app);
 
         let asked: Vec<ThreadId> = sent
@@ -967,7 +967,7 @@ mod tests {
     #[test]
     fn only_the_answer_to_the_latest_request_shows() {
         let (app, sent) = showing(COVERED, 24, earlier());
-        app.press("ctrl+o");
+        app.press("alt+c");
         let first = asked(&sent);
         app.press("r");
         let mut older = changed();
@@ -1001,7 +1001,7 @@ mod tests {
     #[test]
     fn an_answer_the_link_lost_says_so_and_r_reads_again_once_it_is_back() {
         let (app, sent) = showing(COVERED, 24, earlier());
-        app.press("ctrl+o");
+        app.press("alt+c");
         settled(&app);
         app.proxy().send(crate::link::Disconnected { retrying: true, ..dropped() }).unwrap();
         let lost = settled(&app);
@@ -1069,7 +1069,7 @@ mod tests {
         let mut opening = Vec::new();
         for _ in 0..20 {
             opening.push(timed(&|| {
-                app.press("ctrl+o");
+                app.press("alt+c");
                 let mut message: DaemonMessage = lithium_protocol::decode(line.trim_end()).unwrap();
                 if let DaemonMessage::Diff { request, .. } = &mut message {
                     *request = asked(&sent);
@@ -1079,12 +1079,12 @@ mod tests {
             app.press("escape");
             settled(&app);
         }
-        app.press("ctrl+o");
+        app.press("alt+c");
         app.proxy().send(lithium_protocol::decode::<DaemonMessage>(line.trim_end()).unwrap()).unwrap();
         settled(&app);
         let across = if files == 1 { "in one file".to_owned() } else { format!("across {files} files") };
         println!("The interface, for 5,000 lines changed {across}, an answer of {} bytes:", line.len());
-        report("ctrl+o to the first screen", opening);
+        report("alt+c to the first screen", opening);
         for (what, key, times) in [
             ("down, a row", "down", 200),
             ("page down", "pagedown", 50),

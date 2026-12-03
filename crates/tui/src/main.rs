@@ -83,7 +83,7 @@ to it, or, where the daemon has no project, in the first project a member of thi
 without a project. The thread starts on the agent the daemon
 knows as <name>, or else on the agent a new thread in the project starts on: the project's own default, the agent last
 used, or the daemon's first agent. Given <folder>, shows the oldest thread of the project of <folder>, or, where it has none or <name> is
-given, a new thread in it, the daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, ctrl+p lists every project the
+given, a new thread in it, the daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, alt+l lists every project the
 daemon has, with its threads, and those of every other member of this machine's group, to open another, start one, or add,
 rename, or remove a project. With --on, the thread shown first, and the project of <folder>, are on <machine>, a
 member of this machine's group, by the name this machine knows it by, reached through this machine's daemon, and <folder> is a folder there, named by its

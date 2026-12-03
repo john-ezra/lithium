@@ -2861,16 +2861,16 @@ mod tests {
             app.proxy().send(message).unwrap();
         }
         app.type_text("draft");
-        app.press("ctrl+q");
-        app.press("ctrl+q");
+        app.press("alt+q");
+        app.press("alt+q");
         app.type_text(", changed");
         let editing = settled(&app);
         app.press("enter");
         let saved = settled(&app);
-        app.press("ctrl+q");
+        app.press("alt+q");
         app.press("ctrl+x");
         app.press("alt+shift+enter");
-        app.press("ctrl+q");
+        app.press("alt+q");
         app.type_text(" again");
         app.proxy().send(event(ThreadEvent::Steered { message: ItemId(5), at: None })).unwrap();
         let gone = settled(&app);
@@ -3958,7 +3958,7 @@ mod tests {
         }
         app.render();
 
-        for key in ["ctrl+x", "enter", "down", "enter"] {
+        for key in ["alt+v", "enter", "down", "enter"] {
             app.press(key);
         }
         let opened = app.render().text();
