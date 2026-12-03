@@ -19,9 +19,6 @@ Lithium installs through [mise](https://mise.jdx.dev), from this repository's re
 [settings]
 versions_host_exclude = ["john-ezra/lithium"]
 
-[settings.github]
-credential_command = "gh auth token"
-
 [tools]
 "github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s", postinstall = 'cd "$MISE_TOOL_INSTALL_PATH/lib/claude" && npm ci' }
 ```
@@ -37,7 +34,6 @@ mise puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service install` has
 
 Each line of those settings answers to something:
 
-- `credential_command`. The repository is private, so mise needs your sign-in to GitHub to read its releases, and this has it ask `gh`. mise's own reading of `gh`'s sign-in finds no token where `gh` keeps it in the system's keyring.
 - `versions_host_exclude`. mise asks a server of its own, `mise-versions.jdx.dev`, for a repository's releases before it asks GitHub, which tells that server the repository's name. A repository listed here is asked of GitHub alone.
 - `minimum_release_age = "0s"`. mise holds back a release until it is 24 hours old, and this has it take one the day it is cut.
 - `postinstall`. The archive holds Claude's adapter but not Anthropic's Agent SDK, which is Anthropic's to distribute. After each install and upgrade, this has npm fetch the SDK at the version the adapter's lockfile pins. Without it, Claude threads cannot start.
