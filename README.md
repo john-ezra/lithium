@@ -275,8 +275,6 @@ The repository is one Cargo workspace with five crates, and one adapter.
 - `crates/testing`, the crate `lithium-testing`, is support for the other crates' tests. No program links it.
 - `adapters/claude` is a small Node program that hosts Anthropic's Agent SDK and holds no logic. The daemon starts one for each Claude thread. Codex and Antigravity need no adapter, since the daemon speaks to their own programs.
 
-What a module does, and why it is shaped as it is, is in the module's own documentation and comments.
-
 ### Building
 
 OpenTUI's Rust crate links a prebuilt native library. Fetch it once:
