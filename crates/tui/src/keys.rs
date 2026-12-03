@@ -185,7 +185,7 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::Pin, "thread.pin", &["p"], Place::List, "pin", "Pin thread", &["pin", "unpin", "favorite"]),
     entry(Command::Settle, "thread.settle", &["s"], Place::List, "settle", "Settle thread", &["settle", "done"]),
     entry(Command::Defaults, "project.defaults", &["s"], Place::List, "defaults", "Set new thread defaults", &["defaults", "project settings"]),
-    entry(Command::Archive, "thread.archive", &["e"], Place::List, "archive", "Archive thread", &["archive"]),
+    entry(Command::Archive, "thread.archive", &["e"], Place::List, "archive", "Archive thread", &["archive", "settled"]),
     entry(Command::Unread, "thread.markUnread", &["u"], Place::List, "mark unread", "Mark unread", &["unread"]),
     entry(Command::TurnIntoProject, "thread.turnIntoProject", &["m"], Place::List, "turn into project", "Turn into project", &["project", "turn into project", "promote", "no project"]),
     entry(Command::Unarchive, "thread.unarchive", &["u"], Place::List, "unarchive", "Unarchive thread", &["unarchive", "restore"]),
