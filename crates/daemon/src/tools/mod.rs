@@ -4,6 +4,7 @@
 //! provider's program calls.
 
 mod arguments;
+mod background;
 mod bridge;
 mod capabilities;
 mod delegate;

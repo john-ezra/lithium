@@ -39,7 +39,7 @@ impl Guidance<'_> {
         match self.tools {
             Tools::Absent => Vec::new(),
             Tools::Attached => ORCHESTRATION.to_vec(),
-            Tools::Deferred => [&ORCHESTRATION[..], &[DEFERRED]].concat(),
+            Tools::Deferred => [&ORCHESTRATION[..], &[BACKGROUND_WAIT, DEFERRED]].concat(),
         }
     }
 
@@ -103,5 +103,11 @@ const ORCHESTRATION: [&str; 2] = [
      - Asked only to schedule: `schedule_task` without running its prompt.\n\
      - Lithium tools may load late. Try the name once before you call it absent.",
 ];
+
+/// For Claude alone, the one agent a background command's end wakes.
+const BACKGROUND_WAIT: &str = "### Background work you wait on\n\
+    \n\
+    To wait for a background command you started (tests, a build), call `background_wait` with `taskIds: \
+    [\"<id>\"]` before ending your turn. Do not mark work you leave running, or PRs.";
 
 const DEFERRED: &str = "Lithium MCP tools are deferred: load one with ToolSearch before you call it.";
