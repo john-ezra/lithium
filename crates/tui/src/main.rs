@@ -23,6 +23,7 @@ mod interface;
 mod issues;
 mod keys;
 mod keys_line;
+mod launcher;
 mod limits;
 mod link;
 mod list;

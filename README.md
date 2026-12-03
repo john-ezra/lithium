@@ -134,9 +134,14 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Choose branch | `composer.branch` | Alt+G | A new thread's page |
 | Start in a new worktree | `composer.workspace` | Ctrl+G | A new thread's page |
 | Toggle terminal | `terminal.toggle` | Ctrl+] | The page |
+| Split pane left and right | `pane.splitRight` | Ctrl+Alt+D | The page and the panes beside it |
+| Split pane top and bottom | `pane.splitDown` | Ctrl+Alt+Shift+D | The page and the panes beside it |
+| Close pane | `rightPanel.close` | Ctrl+Alt+W | The panes beside the page but the terminal |
 | Close terminal | `terminal.close` | Ctrl+Alt+W | The terminal |
-| Focus next pane | `workspace.focusNext` | F6 | The page and the companion beside it |
-| Focus previous pane | `workspace.focusPrevious` | Shift+F6 | The page and the companion beside it |
+| Zoom pane | `rightPanel.toggleMaximized` | Ctrl+Alt+E | The page and the panes beside it |
+| Move pane edge left, right, up, or down | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | The page and the panes beside it |
+| Focus next pane | `workspace.focusNext` | F6 | The page and the panes beside it |
+| Focus previous pane | `workspace.focusPrevious` | Shift+F6 | The page and the panes beside it |
 | Choose steps | `thread.calls` | Ctrl+X | The page |
 | Git actions | `git.actions` | Ctrl+G | A thread's page |
 | Open issues | `issues.open` | Ctrl+L | The page |
@@ -166,7 +171,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 
 Where two commands share a key, the one that works there and then runs.
 
-Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. Ctrl+1 to Ctrl+9, Ctrl+[, and Alt+Shift+Enter are among them. Without it, as under tmux, Shift+Enter arrives as Enter, so Ctrl+J starts a new line there, and each Alt key arrives as Esc followed by the key.
+Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. Ctrl+1 to Ctrl+9, Ctrl+[, Alt+Shift+Enter, and Ctrl+Alt+Shift+D are among them. Without it, as under tmux, Shift+Enter arrives as Enter, so Ctrl+J starts a new line there, and each Alt key arrives as Esc followed by the key.
 
 To change keys, write rules in `keybindings.json` in the state directory. The file is a JSON array, and each rule is a `key`, a `command` by its name in the table above, and, if wanted, a `when`:
 

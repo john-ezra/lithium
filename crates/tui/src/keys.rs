@@ -1,3 +1,4 @@
+use crate::panes::Toward;
 use opentui::input::{KeyEvent, Modifiers, Shortcut};
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -23,6 +24,11 @@ pub enum Command {
     TerminalClose,
     NextPane,
     PreviousPane,
+    SplitRight,
+    SplitDown,
+    ClosePane,
+    ZoomPane,
+    ResizePane(Toward),
     Rewind,
     Model,
     Effort,
@@ -141,7 +147,16 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::Branch, "composer.branch", &["alt+g"], Place::Page, "branch", "Choose branch", &["branch", "checkout", "switch", "base", "ref"]),
     entry(Command::Worktree, "composer.workspace", &["ctrl+g"], Place::Page, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]),
     entry(Command::Terminal, "terminal.toggle", &["ctrl+]"], Place::Page, "terminal", "Toggle terminal", &["terminal", "shell"]),
+    entry(Command::SplitRight, "pane.splitRight", &["ctrl+alt+d"], Place::Page, "split", "Split pane left and right", &["split", "pane", "new", "side by side", "vertical"]),
+    entry(Command::SplitDown, "pane.splitDown", &["ctrl+alt+shift+d"], Place::Page, "split down", "Split pane top and bottom", &["split", "pane", "new", "below", "horizontal"]),
+    // Before the terminal's own close, which takes its key in the terminal.
+    entry(Command::ClosePane, "rightPanel.close", &["ctrl+alt+w"], Place::Page, "close pane", "Close pane", &["close", "pane"]),
     unlisted(entry(Command::TerminalClose, "terminal.close", &["ctrl+alt+w"], Place::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),
+    entry(Command::ZoomPane, "rightPanel.toggleMaximized", &["ctrl+alt+e"], Place::Page, "zoom", "Zoom pane", &["zoom", "maximize", "fill", "pane"]),
+    entry(Command::ResizePane(Toward::Left), "pane.resizeLeft", &["ctrl+alt+left"], Place::Page, "resize", "Move pane edge left", &["resize", "pane", "edge", "narrower", "wider"]),
+    entry(Command::ResizePane(Toward::Right), "pane.resizeRight", &["ctrl+alt+right"], Place::Page, "resize", "Move pane edge right", &["resize", "pane", "edge", "narrower", "wider"]),
+    entry(Command::ResizePane(Toward::Up), "pane.resizeUp", &["ctrl+alt+up"], Place::Page, "resize", "Move pane edge up", &["resize", "pane", "edge", "shorter", "taller"]),
+    entry(Command::ResizePane(Toward::Down), "pane.resizeDown", &["ctrl+alt+down"], Place::Page, "resize", "Move pane edge down", &["resize", "pane", "edge", "shorter", "taller"]),
     entry(Command::NextPane, "workspace.focusNext", &["f6"], Place::Page, "next pane", "Focus next pane", &["focus", "pane", "next", "switch", "navigation"]),
     entry(Command::PreviousPane, "workspace.focusPrevious", &["shift+f6"], Place::Page, "previous pane", "Focus previous pane", &["focus", "pane", "previous", "switch", "navigation"]),
     entry(Command::Steps, "thread.calls", &["ctrl+x"], Place::Page, "steps", "Choose steps", &["steps", "calls", "tools", "thinking"]),
