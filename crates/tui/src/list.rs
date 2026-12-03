@@ -1278,6 +1278,19 @@ impl List {
         thread.is_some()
     }
 
+    pub fn has_row(&self, thread: ThreadAt) -> bool {
+        !self.archive && self.rows().iter().any(|row| row.spot() == Spot::Thread(thread))
+    }
+
+    /// Puts the mark on the thread's own row, which a thread shown under another's row does not have.
+    pub fn mark(&mut self, thread: ThreadAt) -> bool {
+        let marks = self.has_row(thread) && !self.asks_the_user();
+        if marks {
+            self.cursor = Some(Spot::Thread(thread));
+        }
+        marks
+    }
+
     /// None where no row fits, since none is drawn.
     fn chosen(&self, app: &App) -> Option<Spot> {
         self.cursor.filter(|_| self.fits(app, self.keys_least()) > 0)
@@ -1423,6 +1436,11 @@ impl List {
     /// The command chosen runs as its key would, the menu gone.
     fn act(&mut self, app: &App, key: &KeyEvent, actions: Actions, here: &Here) -> Option<Chosen> {
         let offered = self.actions(app, here);
+        let bindings = self.bindings.clone();
+        let entry = |command| offered.contains(&command).then_some(true);
+        if let Pressed::Runs(command) = bindings.borrow().pressed(key, Place::List, entry, |_| false) {
+            return self.run(app, command, here);
+        }
         let at = offered.iter().position(|command| *command == actions.on).unwrap_or(0);
         let by = match () {
             () if key.matches("enter") => return self.run(app, *offered.get(at)?, here),
