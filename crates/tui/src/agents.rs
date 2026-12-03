@@ -111,7 +111,9 @@ pub fn elapsed_short(ms: u64) -> String {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Chosen {
+    /// As the thread shown.
     Open(ThreadAt),
+    OpenBeside(ThreadAt),
     Stop(ThreadAt),
     /// The task the subagent runs as, of the thread whose agents show.
     StopSubagent(u32),
@@ -178,6 +180,7 @@ const TITLE_LEAST: usize = 12;
 
 const KEYS: &[Hint] = &[
     Hint::own("enter", "open"),
+    Hint::own("ctrl+enter", "open thread"),
     Hint::own("esc", "back"),
     Hint::own("x", "stop"),
     Hint::own("↑↓", "choose"),
@@ -240,8 +243,11 @@ impl Agents {
             () if key.matches("up") => self.cursor = self.cursor.saturating_sub(1),
             () if key.matches("down") => self.cursor = (self.cursor + 1).min(last),
             () if key.matches("escape") || back => return Some(Chosen::Back),
+            () if key.matches("ctrl+enter") => return self.chosen().and_then(|agent| agent.thread).map(Chosen::Open),
             () if key.matches("enter") => match self.drawn.get(self.cursor).copied()? {
-                Row::Agent(..) => return self.chosen().and_then(|agent| agent.thread).map(Chosen::Open),
+                // Panes show what belongs to the thread shown, which the thread it was delegated from does not.
+                Row::Agent(Group::Related, _) => return self.chosen().and_then(|agent| agent.thread).map(Chosen::Open),
+                Row::Agent(..) => return self.chosen().and_then(|agent| agent.thread).map(Chosen::OpenBeside),
                 Row::Previous => self.previous_open = !self.previous_open,
                 Row::More(group) => self.showing[group as usize] += MORE_SHOWN,
             },

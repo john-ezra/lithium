@@ -2,6 +2,7 @@
 //! the split at the root, which splits only side by side, so that the thread keeps the whole height.
 
 use crate::frame;
+use crate::machine::ThreadAt;
 
 /// Each shows in one pane at most, as the daemon keeps one terminal for a thread, so a pane is known by what it shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +11,8 @@ pub enum Companion {
     Terminal,
     /// A new pane, which offers what it can show.
     Launcher,
+    /// A thread delegated from the one shown, to read.
+    Child(ThreadAt),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

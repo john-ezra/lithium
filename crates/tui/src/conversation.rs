@@ -35,7 +35,9 @@ pub enum Key {
     Passed,
     Taken,
     Sends(Vec<ClientMessage>),
+    /// As the thread shown.
     Opens(ThreadAt),
+    OpensBeside(ThreadAt),
 }
 
 /// Sent when the conversation is scrolled away from its end or back to it, or comes to be longer than its rows or no
@@ -1235,10 +1237,7 @@ impl Conversation {
 
     /// The keys that answer what asks are never text, so the message box keeps every other key.
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> Key {
-        if self.scroll_key(key) {
-            return Key::Taken;
-        }
-        if let Some(did) = self.steps_key(app, key) {
+        if let Some(did) = self.read(app, key) {
             return did;
         }
         match self.asking.as_ref().filter(|_| self.reachable).map(|asking| &asking.answering) {
@@ -1334,6 +1333,14 @@ impl Conversation {
         key_named("ctrl+y").map(|choose| self.questions_key(app, &choose))
     }
 
+    /// Only the keys that move through the conversation, none that answers what it asks.
+    pub fn read(&mut self, app: &App, key: &KeyEvent) -> Option<Key> {
+        if self.scroll_key(key) {
+            return Some(Key::Taken);
+        }
+        self.steps_key(app, key)
+    }
+
     pub fn scroll_key(&self, key: &KeyEvent) -> bool {
         let rows = f64::from(self.given.conversation);
         if rows == 0.0 {
@@ -1377,6 +1384,10 @@ impl Conversation {
                 if let Some(&mark) = at.and_then(|at| marks.get(at + 1)) {
                     self.mark(app, Some(mark));
                 }
+            }
+            () if key.matches("ctrl+enter") => {
+                let Mark::Card(task) = marked else { return Some(Key::Taken) };
+                return Some(self.child(task).map_or(Key::Taken, Key::Opens));
             }
             () if key.matches("enter") || key.matches("space") => return Some(self.open_or_close(app, marked)),
             () if key.matches("escape") => self.mark(app, None),
@@ -1532,7 +1543,7 @@ impl Conversation {
                 return Key::Taken;
             }
             Mark::Step(step) => step,
-            Mark::Card(task) => return self.child(task).map_or(Key::Taken, Key::Opens),
+            Mark::Card(task) => return self.child(task).map_or(Key::Taken, Key::OpensBeside),
         };
         let mut asks = Vec::new();
         if self.opened.remove(&call) {
@@ -1590,11 +1601,15 @@ impl Conversation {
         self.marked.is_some()
     }
 
-    pub fn enter_does(&self) -> &'static str {
-        match self.marked {
-            Some(Mark::Card(_)) => "open",
-            _ => "open or close",
-        }
+    /// `None` while not choosing.
+    pub fn steps_hints(&self) -> Option<Vec<Hint>> {
+        let (enter, thread) = match self.marked? {
+            Mark::Card(_) => ("open", Some(Hint::own("ctrl+enter", "open thread"))),
+            _ => ("open or close", None),
+        };
+        let hints =
+            [Some(Hint::own("↑↓", "step")), Some(Hint::own("enter", enter)), thread, Some(Hint::own("esc", "back"))];
+        Some(hints.into_iter().flatten().collect())
     }
 
     pub fn has_steps(&self) -> bool {
