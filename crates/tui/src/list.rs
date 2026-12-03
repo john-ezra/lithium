@@ -704,6 +704,12 @@ impl List {
         self.threads.get(&id)
     }
 
+    pub fn settle(&self, thread: ThreadAt) -> Option<Chosen> {
+        let settled = self.threads.get(&thread)?.place.settled.is_some();
+        let change = if settled { Organize::Unsettle } else { Organize::Settle };
+        Some(Chosen::Organize { thread, change })
+    }
+
     pub fn on(&self, machine: Machine) -> OnMachine<'_> {
         OnMachine { list: self, machine }
     }
@@ -1194,11 +1200,7 @@ impl List {
                     if self.threads.get(&thread)?.place.pinned.is_some() { Organize::Unpin } else { Organize::Pin };
                 Some(Chosen::Organize { thread, change })
             }
-            (Command::Settle, Some(Spot::Thread(thread))) => {
-                let settled = self.threads.get(&thread)?.place.settled.is_some();
-                let change = if settled { Organize::Unsettle } else { Organize::Settle };
-                Some(Chosen::Organize { thread, change })
-            }
+            (Command::Settle, Some(Spot::Thread(thread))) => self.settle(thread),
             (Command::Archive, Some(Spot::Thread(thread))) => {
                 Some(Chosen::Organize { thread, change: Organize::Archive })
             }

@@ -49,7 +49,7 @@ use lithium_protocol::{
     Account, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head,
     ItemId, ItemKind, ModelList, NewWorktree, OptionValue, Organize, Project, ProjectId, PullRequestDetail,
     PullRequestLink, PullRequestSnapshot, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection,
-    SendId, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
+    SendId, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -1099,6 +1099,7 @@ fn page_first(command: Command) -> bool {
             | CycleHost
             | Branch
             | Find
+            | SettleCurrent
             | Git
             | Worktree
             | Issues
@@ -2083,6 +2084,7 @@ impl Screen {
                 reachable && !self.starting() && chooses && !subagent
             }
             Command::Find => thread.is_some(),
+            Command::SettleCurrent => self.shown_summary().is_some_and(|thread| thread.place.archived.is_none()),
             Command::Git => thread.is_some() && !self.alone(),
             Command::Worktree => choosing && self.offers_workspace(),
             Command::Host | Command::CycleHost => choosing && self.run_on().len() > 1,
@@ -2220,6 +2222,10 @@ impl Screen {
             Command::Effort => self.show_models(app, true),
             Command::Mode => self.show_modes(app),
             Command::Find => self.open_find(app, None, None),
+            Command::SettleCurrent => {
+                let chosen = self.shown_id().and_then(|id| self.list.settle(id));
+                self.list_chose(app, chosen);
+            }
             Command::Git => self.show_actions(app),
             Command::Worktree => {
                 self.choice.toggle(&self.message);
@@ -3211,6 +3217,10 @@ impl Screen {
             Shown::Thread(conversation) => Some(At::new(self.on, conversation.borrow().thread().id)),
             Shown::New(_) => None,
         }
+    }
+
+    fn shown_summary(&self) -> Option<&ThreadSummary> {
+        self.list.summary(self.shown_id()?)
     }
 
     /// `None` until its pane has its thread, and once its thread is gone.
@@ -5122,7 +5132,7 @@ impl Screen {
                     self.opening(thread.machine).push_back(Opening::Organize(thread.id, change));
                 } else {
                     let (_, done) = organizing(&change);
-                    self.list.tell(format!("Not {done}, as the daemon could not be reached."));
+                    self.tell_organizing(thread, format!("Not {done}, as the daemon could not be reached."));
                 }
             }
             Some(Chosen::TurnIntoProject(thread, title)) => {
@@ -5461,9 +5471,12 @@ impl Screen {
                 self.list.not_removed(At::new(machine, id));
                 self.list.tell(format!("Cannot remove it: {}", shown_reason(app, reason)));
             }
-            Opening::Organize(_, change) => {
+            Opening::Organize(thread, change) => {
                 let (verb, _) = organizing(&change);
-                self.list.tell(format!("Cannot {verb} it: {}", shown_reason(app, reason)));
+                self.tell_organizing(
+                    At::new(machine, thread),
+                    format!("Cannot {verb} it: {}", shown_reason(app, reason)),
+                );
             }
             Opening::ChangeAccount if machine == self.accounts_on => {
                 self.accounts.tell(app, reason);
@@ -5803,6 +5816,14 @@ impl Screen {
         }
     }
 
+    /// Said where the user is, since a thread is settled from its page as well as from the list.
+    fn tell_organizing(&mut self, thread: ThreadAt, said: String) {
+        match self.over {
+            Some(Over::List) => self.list.tell(said),
+            _ => self.tell(thread, &said),
+        }
+    }
+
     fn note(&mut self, note: String) {
         if !self.notes.contains(&note) {
             self.notes.push(note);
@@ -6102,6 +6123,9 @@ impl Screen {
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
             _ if self.place() == Place::List => self.list.title(app, command),
             Command::Worktree if self.choice.is_on() => "Start without a worktree",
+            Command::SettleCurrent if self.shown_summary().is_some_and(|thread| thread.place.settled.is_some()) => {
+                "Un-settle thread"
+            }
             command => keys::entry_of(command).title,
         }
     }
