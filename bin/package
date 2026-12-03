@@ -1,21 +1,9 @@
 #!/bin/sh
-# Builds the archive that installs Lithium on this machine, Linux on x86-64 or macOS on Apple silicon, as
-# target/dist/lithium-<version>-<platform>.tar.gz, with the workspace's version and the platform named as mise names
-# it, linux-x64 or macos-arm64. The archive holds one folder, of that name, which runs wherever it is unpacked:
+# Builds target/dist/lithium-<version>-<platform>.tar.gz for this machine, and publishes nothing. Each part's folder is
+# named relative to its program's, so the archive runs wherever it is unpacked.
 #
-#   bin/lithiumd, bin/lithium   the daemon and the interface
-#   lib/opentui/                OpenTUI's shared library, which the interface loads, and the notices it ships with
-#   lib/claude/                 Claude's adapter and the lockfile that pins its Agent SDK, which is Anthropic's to
-#                               distribute, so `npm ci` there fetches it from npm where Lithium is installed
-#   lib/Lithium.app/            on macOS, the app the daemon runs in, bin/lithiumd being a link to its program
-#
-# The build names each part's folder relative to the folder its program is in, so nothing needs to be set to run it;
-# node, claude, and every other program Lithium runs are still taken from PATH. Nothing is published.
-#
-# On macOS it signs the library, the app, and the interface, the app as null.lithium and the interface as lithium,
-# both with the entitlements in bin/package.entitlements: with the hardened runtime under LITHIUM_MAC_SIGN_IDENTITY,
-# or ad hoc where that is unset. Under a Developer ID, with LITHIUM_MAC_NOTARY_PROFILE naming a notarytool keychain
-# profile, it has Apple notarize them, and makes no archive unless Apple accepts them.
+# On macOS, LITHIUM_MAC_SIGN_IDENTITY names the signing identity, ad hoc where it is unset, and
+# LITHIUM_MAC_NOTARY_PROFILE the notarytool keychain profile to notarize under.
 set -eu
 cd "$(dirname "$0")/.."
 

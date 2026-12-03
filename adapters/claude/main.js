@@ -1,22 +1,21 @@
-// Hosts Anthropic's Agent SDK for the Lithium daemon, which holds every decision. The first line on stdin is the
-// options for one query(), passed on untouched but for the permission callback, which JSON cannot carry. Each later
-// line is {"type":"interrupt"}, which interrupts the query; {"type":"permission_result","id":...,"result":...}, the
-// daemon's answer to a permission request; a call of the query's, {"type":"supported_models","id":...,"fields":...},
-// {"type":"supported_commands","id":...,"fields":...}, {"type":"skills","id":...,"fields":...}, which reloads the
-// skills and lists them, {"type":"set_model","id":...,"model":...,"fields":...},
-// {"type":"apply_flag_settings","id":...,"settings":...,"fields":...},
-// {"type":"stop_task","id":...,"task_id":...,"fields":...}, or {"type":"usage","id":...,"fields":...}, which asks for
-// the plan's usage limits without the SDK's scan of local transcripts, which the adapter answers with
-// {"type":"call_result","id":...,"result":...}, holding only the fields named of what the SDK answered, or with
-// {"type":"call_error","id":...}, which says nothing of why, since what the SDK's error says is free-form and may name
-// the account; or else a user message for its prompt. Once the SDK says claude has started, the adapter writes
-// {"type":"initialized"}, with nothing of what the SDK answered, which names the account. Every message the SDK
-// yields goes to stdout whole, one line each, and when the query ends, the adapter exits. Each time the SDK asks
-// permission, the adapter writes {"type":"permission_request","id":...,"tool_name":...,"input":...,"options":...},
-// with what the callback was given but its signal, and returns the result the daemon answers with; if the SDK
-// withdraws the request first, the adapter writes {"type":"permission_withdrawn","id":...}. A failure of the
-// adapter itself is one line, {"type":"adapter_error","message":...}, and then the adapter exits. It writes nothing
-// to stderr itself: the daemon keeps only the end of what reaches there, to say why an adapter failed.
+// Hosts Anthropic's Agent SDK for the Lithium daemon, and decides nothing. One JSON message to a line.
+//
+// In, first the options for one query(), then any of:
+//   {"type":"interrupt"}
+//   {"type":"permission_result","id","result"}
+//   a call, each with "id" and "fields": supported_models, supported_commands, skills, set_model,
+//   apply_flag_settings, stop_task, usage
+//   anything else is a user message for the prompt
+//
+// Out, every message the SDK yields, whole, and:
+//   {"type":"initialized"}                  claude has started; carries nothing, since the SDK's answer names the account
+//   {"type":"call_result","id","result"}    only the fields the call named
+//   {"type":"call_error","id"}              no reason, since the SDK's error is free-form and may name the account
+//   {"type":"permission_request","id","tool_name","input","options"}
+//   {"type":"permission_withdrawn","id"}    the SDK withdrew the request before its answer
+//   {"type":"adapter_error","message"}      the adapter's own failure, and its last line
+//
+// Nothing here writes to stderr: the daemon keeps only the end of it, to say why an adapter failed.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 
 // Not node:readline, which also ends a line at U+2028 and U+2029, both of which JSON leaves unescaped.
@@ -70,7 +69,6 @@ function parse(line) {
   }
 }
 
-// The user messages the daemon sent that the prompt has yet to yield, and how to wake a prompt waiting for one.
 const waiting = [];
 let wake = () => {};
 let inputEnded = false;
@@ -83,7 +81,6 @@ async function* prompt() {
   }
 }
 
-// The permission requests the daemon has yet to answer, by the id the adapter gave each.
 const asking = new Map();
 let asked = 0;
 
@@ -97,10 +94,7 @@ function canUseTool(toolName, input, { signal, ...options }) {
   return new Promise((resolve) => asking.set(id, resolve));
 }
 
-/**
- * `value` with only `fields` of each object it is, or holds as a list, and nothing that is not asked for. A field is
- * a name, kept whole, or an object whose every name is kept with only the fields it maps to, the same way.
- */
+/** A field is a name, kept whole, or an object mapping each name to the fields kept of its value. */
 function only(value, fields) {
   if (Array.isArray(value)) return value.map((each) => only(each, fields));
   if (value === null || typeof value !== "object") return null;
@@ -112,7 +106,6 @@ function only(value, fields) {
   );
 }
 
-/** Answers the daemon's call `id` with what `calling` comes to, with only `fields` of it, or else that it failed. */
 async function answer(id, fields, calling) {
   try {
     write({ type: "call_result", id, result: only((await calling()) ?? null, fields) });
@@ -121,7 +114,6 @@ async function answer(id, fields, calling) {
   }
 }
 
-/** Hands each line after the options to `conversation`, the query, or to its prompt, until the input ends. */
 async function dispatch(conversation) {
   for await (const line of lines) {
     const message = parse(line);
