@@ -1,5 +1,5 @@
-//! How the terminal's columns are shared out among what shows side by side: the threads column, the page or the view
-//! over it, and the details column.
+//! How the terminal's columns are shared out among what shows side by side: the threads column, the thread's pane or
+//! the view over it, the companion beside the thread's pane, and the details column.
 //!
 //! The share is decided here, from numbers alone, as [`crate::page`] decides the page's rows. A view draws in the
 //! [`Room`] it is given and never by the terminal's size, so it need not know what shows beside it.
@@ -22,6 +22,19 @@ pub const PAGE_LEAST: u16 = 80;
 /// pixels.
 pub const LANE: u16 = 80;
 
+/// The columns the thread's pane keeps beside a companion, as T3 Code keeps its chat column 360 pixels wide beside its
+/// panel, in the cells of 8 pixels [`PAGE_LEAST`] counts in.
+pub const THREAD_LEAST: u16 = 45;
+
+/// The columns a companion keeps beside the thread's pane, as T3 Code keeps its panel 360 pixels wide.
+pub const COMPANION_LEAST: u16 = 45;
+
+/// The column of the line between the thread's pane and the companion beside it.
+pub const RULE: u16 = 1;
+
+/// The columns the two panes keep side by side, with the line between them.
+const PANES_LEAST: u16 = THREAD_LEAST + RULE + COMPANION_LEAST;
+
 /// A column that shows beside the page, which the user can hide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Column {
@@ -38,33 +51,48 @@ pub struct Wants {
     pub details: bool,
     /// Whether the threads have the keyboard, which makes them the view over the page wherever they get no column.
     pub listing: bool,
+    /// Whether a companion is open beside the thread's pane.
+    pub companion: bool,
 }
 
 /// The columns each gets. One given none does not show beside the page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Columns {
     pub threads: u16,
-    /// The page's, or those of the view over it.
+    /// The thread's pane's, or those of the view over it.
     pub page: u16,
+    /// The companion's, beside the thread's pane, after the [`RULE`] between them; none where no companion is open, or
+    /// where one is and the panes have no room side by side, so that whichever has the keys shows alone.
+    pub companion: u16,
     pub details: u16,
 }
 
-/// The columns of a terminal `width` columns wide that each of `wants` gets: the threads column while the page keeps
-/// [`PAGE_LEAST`] beside it, then the details column while the page still does and the threads do not cover it, and
-/// the page all that is left.
+/// The columns of a terminal `width` columns wide that each of `wants` gets: the threads column while the panes keep
+/// [`PAGE_LEAST`] beside it; then a companion open, beside the thread's pane, where the two keep their least side by
+/// side; then the details column while the panes still keep theirs and the threads do not cover it; and the panes all
+/// that is left, half each, as tmux splits a window, the thread's pane taking the column left over.
 pub fn share(width: u16, wants: Wants) -> Columns {
-    let mut page = width;
-    let mut take = |wanted: bool, columns: u16| match page.checked_sub(columns) {
-        Some(left) if wanted && left >= PAGE_LEAST => {
-            page = left;
+    let mut middle = width;
+    let threads = take(&mut middle, wants.threads, THREADS, PAGE_LEAST);
+    let covered = wants.listing && threads == 0;
+    let split = wants.companion && middle >= PANES_LEAST;
+    let least = if split { PANES_LEAST } else { PAGE_LEAST };
+    let details = take(&mut middle, wants.details && !covered, DETAILS, least);
+    let companion = if split { (middle - RULE) / 2 } else { 0 };
+    let page = if split { middle - RULE - companion } else { middle };
+    Columns { threads, page, companion, details }
+}
+
+/// `columns` of the `middle` columns, if they are `wanted` and the middle keeps `least` without them, which it then
+/// does; else none.
+fn take(middle: &mut u16, wanted: bool, columns: u16, least: u16) -> u16 {
+    match middle.checked_sub(columns) {
+        Some(left) if wanted && left >= least => {
+            *middle = left;
             columns
         }
         _ => 0,
-    };
-    let threads = take(wants.threads, THREADS);
-    let covered = wants.listing && threads == 0;
-    let details = take(wants.details && !covered, DETAILS);
-    Columns { threads, page, details }
+    }
 }
 
 /// The columns of a page `page` columns wide before its lane, and the lane's: for a `new` thread at most [`LANE`], in

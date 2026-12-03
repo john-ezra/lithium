@@ -6,7 +6,7 @@
 use crate::link::Link;
 use crate::machine::{Machine, Machines};
 use crate::screen::Start;
-use crate::testing::{TestDirectory, boxed, lists, rows, settled};
+use crate::testing::{COVERED, TestDirectory, boxed, lists, rows, settled};
 use lithium_protocol::{
     ClientMessage, DaemonMessage, Hello, ItemKind, PROTOCOL_VERSION, SendId, Thread, ThreadEvent, ThreadId, decode,
     encode,
@@ -273,6 +273,12 @@ impl Interface {
     fn send(&self, text: &str) {
         self.app.type_text(text);
         self.app.press("enter");
+    }
+
+    /// Shows the thread's terminal where it covers the thread, so that its rows read on their own, under the thread's.
+    fn open_terminal(&self) {
+        self.app.resize(COVERED, 60);
+        self.app.press("ctrl+]");
     }
 }
 
@@ -838,8 +844,8 @@ fn a_threads_terminal_outlives_the_interface_and_shows_again_once_it_is_back() {
     let interface = Interface::new_thread(&places);
     interface.send("First question");
     interface.stands("idle", 1);
-    interface.app.press("ctrl+]");
-    interface.once("the shell's prompt", |frame| rows(frame).get(1).is_some_and(|row| row == "$"));
+    interface.open_terminal();
+    interface.once("the shell's prompt", |frame| rows(frame).iter().any(|row| row == "$"));
     interface.app.type_text("echo \"in $(pwd).\"; sleep 1; echo later.");
     interface.app.press("enter");
     let ran = format!("in {}.", places.folder());
@@ -851,11 +857,11 @@ fn a_threads_terminal_outlives_the_interface_and_shows_again_once_it_is_back() {
     let interface = Interface::thread(places.socket(), thread);
     let back =
         interface.once("the thread", |frame| rows(frame).first().is_some_and(|bar| bar.ends_with("terminal open")));
-    interface.app.press("ctrl+]");
+    interface.open_terminal();
     let shown = interface.once("the terminal", |frame| rows(frame).iter().any(|row| row == "later."));
     interface.app.type_text("exit");
     interface.app.press("enter");
-    let ended = interface.once("the shell exited", |frame| rows(frame)[0].contains("shell exited"));
+    let ended = interface.once("the shell exited", |frame| frame.contains("shell exited"));
     interface.app.press("ctrl+]");
     let after = interface.once("the thread", |frame| says(frame, "idle"));
     daemon.stop();
@@ -875,8 +881,8 @@ fn showing_a_terminal(places: &Places, socket: PathBuf) -> Interface {
     let interface = Interface::showing(socket, |_, _| start());
     interface.send("First question");
     interface.stands("idle", 1);
-    interface.app.press("ctrl+]");
-    interface.once("the shell's prompt", |frame| rows(frame).get(1).is_some_and(|row| row == "$"));
+    interface.open_terminal();
+    interface.once("the shell's prompt", |frame| rows(frame).iter().any(|row| row == "$"));
     interface.app.type_text("echo drawn.");
     interface.app.press("enter");
     interface.once("the shell's output", |frame| rows(frame).iter().any(|row| row == "drawn."));
@@ -907,11 +913,11 @@ fn a_terminal_shown_as_its_daemon_restarts_keeps_what_it_drew_and_starts_no_shel
     let interface = showing_a_terminal(&places, relay.path.clone());
 
     relay.cut();
-    interface.once("the link down", |frame| rows(frame)[0].contains("reconnecting"));
+    interface.once("the link down", |frame| frame.contains("reconnecting"));
     daemon.stop();
     let daemon = Daemon::start(&places);
     relay.mend();
-    let ended = interface.once("the terminal ended", |frame| rows(frame)[0].contains("ended while disconnected ·"));
+    let ended = interface.once("the terminal ended", |frame| frame.contains("ended while disconnected"));
     interface.app.type_text("echo typed.");
     interface.app.press("enter");
     std::thread::sleep(Duration::from_millis(500));

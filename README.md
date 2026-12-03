@@ -135,6 +135,8 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Start in a new worktree | `composer.workspace` | Ctrl+G | A new thread's page |
 | Toggle terminal | `terminal.toggle` | Ctrl+] | The page |
 | Close terminal | `terminal.close` | Ctrl+Alt+W | The terminal |
+| Focus next pane | `workspace.focusNext` | F6 | The page and the companion beside it |
+| Focus previous pane | `workspace.focusPrevious` | Shift+F6 | The page and the companion beside it |
 | Choose steps | `thread.calls` | Ctrl+X | The page |
 | Git actions | `git.actions` | Ctrl+G | A thread's page |
 | Open issues | `issues.open` | Ctrl+L | The page |
