@@ -3,26 +3,42 @@
 
 use crate::frame;
 use crate::machine::ThreadAt;
+use serde::{Deserialize, Serialize};
 
 /// Each shows in one pane at most, as the daemon keeps one terminal for a thread, so a pane is known by what it shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Companion {
+/// `Child` names a child's thread: where it is on screen, or, as kept, the number of its task in the thread shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Companion<Child = ThreadAt> {
     Changes,
     Terminal,
     /// A new pane, which offers what it can show.
     Launcher,
     /// A thread delegated from the one shown, to read.
-    Child(ThreadAt),
+    Child(Child),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Pane {
-    #[default]
+impl<Child> Companion<Child> {
+    pub fn map_child<Other>(self, name: impl FnOnce(Child) -> Option<Other>) -> Option<Companion<Other>> {
+        Some(match self {
+            Companion::Changes => Companion::Changes,
+            Companion::Terminal => Companion::Terminal,
+            Companion::Launcher => Companion::Launcher,
+            Companion::Child(child) => Companion::Child(name(child)?),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pane<Child = ThreadAt> {
     Thread,
-    Companion(Companion),
+    #[serde(untagged)]
+    Companion(Companion<Child>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Axis {
     Across,
     Down,
@@ -45,22 +61,43 @@ impl Toward {
     }
 }
 
-/// What a part of a split gets is in proportion to its share, as far as the least of each part allows.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Node {
-    Pane(Pane),
-    Split(Axis, Vec<(Node, u16)>),
+/// What a part of a split gets is in proportion to its share, as far as the least of each part allows, so a share is
+/// not a size, and the panes keep their proportions in a window of another size.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Node<Child = ThreadAt> {
+    Split(Axis, Vec<(Node<Child>, u16)>),
+    #[serde(untagged)]
+    Pane(Pane<Child>),
 }
 
-impl Node {
+impl<Child: Copy> Node<Child> {
     /// In reading order: left to right, and each part from its top.
-    pub fn panes(&self) -> Vec<Pane> {
+    pub fn panes(&self) -> Vec<Pane<Child>> {
         match self {
             Node::Pane(pane) => vec![*pane],
             Node::Split(_, parts) => parts.iter().flat_map(|(part, _)| part.panes()).collect(),
         }
     }
 
+    /// `None` where no pane is left. A split left with one part gives way to it, and the parts left share its room.
+    fn map<Other>(&self, each: &mut impl FnMut(Companion<Child>) -> Option<Companion<Other>>) -> Option<Node<Other>> {
+        match self {
+            Node::Pane(Pane::Thread) => Some(Node::Pane(Pane::Thread)),
+            Node::Pane(Pane::Companion(companion)) => Some(Node::Pane(Pane::Companion(each(*companion)?))),
+            Node::Split(axis, parts) => {
+                let mut parts: Vec<_> =
+                    parts.iter().filter_map(|(part, share)| Some((part.map(each)?, *share))).collect();
+                match parts.len() {
+                    0 | 1 => parts.pop().map(|(part, _)| part),
+                    _ => Some(Node::Split(*axis, parts)),
+                }
+            }
+        }
+    }
+}
+
+impl Node {
     fn holds(&self, pane: Pane) -> bool {
         match self {
             Node::Pane(own) => *own == pane,
@@ -180,15 +217,41 @@ fn halves(length: u16) -> (u16, u16) {
     (room - room / 2, room / 2)
 }
 
-pub struct Panes {
-    tree: Node,
-    keys: Pane,
+/// Kept for each thread, so that coming back to it shows them as they were.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Panes<Child = ThreadAt> {
+    tree: Node<Child>,
+    keys: Pane<Child>,
     zoomed: bool,
 }
 
-impl Default for Panes {
+impl<Child> Default for Panes<Child> {
     fn default() -> Self {
         Self { tree: Node::Pane(Pane::Thread), keys: Pane::Thread, zoomed: false }
+    }
+}
+
+impl<Child: Copy> Panes<Child> {
+    pub fn companions(&self) -> Vec<Companion<Child>> {
+        let companions = self.tree.panes().into_iter().filter_map(|pane| match pane {
+            Pane::Companion(companion) => Some(companion),
+            Pane::Thread => None,
+        });
+        companions.collect()
+    }
+
+    /// Each companion as `each` gives it, leaving out those it gives none for. The keys go to the thread's pane where
+    /// the pane that had them is left out.
+    pub fn map<Other>(&self, mut each: impl FnMut(Companion<Child>) -> Option<Companion<Other>>) -> Panes<Other> {
+        let tree = self.tree.map(&mut each).unwrap_or(Node::Pane(Pane::Thread));
+        let keys = match self.keys {
+            Pane::Thread => Some(Pane::Thread),
+            Pane::Companion(companion) => each(companion).map(Pane::Companion),
+        };
+        match keys {
+            Some(keys) => Panes { tree, keys, zoomed: self.zoomed },
+            None => Panes { tree, keys: Pane::Thread, zoomed: false },
+        }
     }
 }
 
@@ -205,14 +268,6 @@ impl Panes {
     /// By the user's choice, rather than for want of room.
     pub fn zoomed(&self) -> bool {
         self.zoomed
-    }
-
-    pub fn companions(&self) -> Vec<Companion> {
-        let companions = self.tree.panes().into_iter().filter_map(|pane| match pane {
-            Pane::Companion(companion) => Some(companion),
-            Pane::Thread => None,
-        });
-        companions.collect()
     }
 
     /// On screen or not.

@@ -327,7 +327,8 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     let mut options = AppOptions::default().with_title("Lithium");
     options.palette_size = theme::COLORS;
     let app = App::new(options)?;
-    show(&app, links, machines, started_on, path, start, std::env::var("HOME").ok());
+    let state = Home::of_this_user().ok().map(|home| home.userdata());
+    show(&app, links, machines, started_on, path, start, Own { home: std::env::var("HOME").ok(), state });
     app.run()?;
     Ok(())
 }
@@ -348,6 +349,12 @@ fn first_thread(threads: &[ThreadSummary], project: ProjectId) -> Option<ThreadI
     listed.map(|thread| thread.id).min_by_key(|id| id.0)
 }
 
+/// The user's own places: their home, by which folders are named as shown, and where the interface keeps what it keeps.
+struct Own {
+    home: Option<String>,
+    state: Option<PathBuf>,
+}
+
 fn show(
     app: &App,
     mut made: Vec<(Machine, Link)>,
@@ -355,7 +362,7 @@ fn show(
     on: Machine,
     path: PathBuf,
     start: Start,
-    home: Option<String>,
+    Own { home, state }: Own,
 ) {
     let mut links = Links::new(path, app.proxy());
     for machine in machines.all() {
@@ -365,7 +372,6 @@ fn show(
             None => links.link(machine, machines.name(machine)),
         }
     }
-    let state = Home::of_this_user().ok().map(|home| home.userdata());
     let drafts = state.as_deref().map_or_else(Drafts::none, Drafts::in_state);
     let terminal = Box::new(notify::Terminal);
     let notifications = match &state {

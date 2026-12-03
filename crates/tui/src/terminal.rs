@@ -149,14 +149,14 @@ impl TerminalPage {
         self.shown.as_ref().map(|shown| shown.thread)
     }
 
-    pub fn open(&mut self, thread: ThreadId) -> ClientMessage {
-        // Opened, it shows, so it has room.
-        let room = self.terminal_room().unwrap_or(TerminalSize { cols: 1, rows: 1 });
+    /// `None` while the pane has no room, as the shell would take the size it is opened at.
+    pub fn open(&mut self, thread: ThreadId) -> Option<ClientMessage> {
+        let room = self.terminal_room()?;
         let (stage, following) = (Stage::Opening(Held::default()), self.following());
         self.shown = Some(Shown { thread, following, terminal: None, emulator: None, stage, room, closing: None });
         self.area.clear();
         self.area.add(&self.said);
-        ClientMessage::OpenTerminal { thread, size: room, following }
+        Some(ClientMessage::OpenTerminal { thread, size: room, following })
     }
 
     fn following(&mut self) -> u64 {
@@ -330,18 +330,19 @@ impl TerminalPage {
 
     pub fn draw(&self, app: &App, folder: &str, state: ThreadState, down: Option<&str>, keys: &BarKeys, lit: bool) {
         let theme = app.theme();
-        let Some(shown) = &self.shown else { return };
-        let closing = shown.closing.is_some();
+        // `None` while its pane waits for room or for the daemon to open it.
+        let shown = self.shown.as_ref();
+        let closing = shown.is_some_and(|shown| shown.closing.is_some());
         let asking = state == ThreadState::Asking && down.is_none();
-        let word = match (&shown.stage, down) {
+        let word = match (shown.map(|shown| &shown.stage), down) {
             (_, Some(down)) => down.to_owned(),
             (_, None) if asking => "asking".to_owned(),
-            (Stage::Ended { unseen }, None) => {
+            (Some(Stage::Ended { unseen }), None) => {
                 if *unseen { "ended while disconnected" } else { "shell exited" }.to_owned()
             }
             (_, None) => crate::list::state_word(state, &theme).0.to_owned(),
         };
-        let close = keys.close.as_ref().filter(|_| shown.may_run() && down.is_none());
+        let close = keys.close.as_ref().filter(|_| shown.is_some_and(Shown::may_run) && down.is_none());
         let named = |plain: bool| {
             let back = match (asking, plain) {
                 (true, true) => "answer in thread",
@@ -397,10 +398,10 @@ impl TerminalPage {
         self.bar.bg(background);
         self.title.fg(foreground).set_text(title);
         self.status.fg(quiet).set_text(lit);
-        let (said, color) = match &shown.stage {
-            Stage::Opening(_) => ("Opening the terminal…".to_owned(), theme.muted),
-            Stage::Failed(reason) => (format!("No terminal: {}", one_line(app, reason)), theme.error),
-            Stage::Running | Stage::Following | Stage::Ended { .. } => (String::new(), theme.foreground),
+        let (said, color) = match shown.map(|shown| &shown.stage) {
+            Some(Stage::Opening(_)) => ("Opening the terminal…".to_owned(), theme.muted),
+            Some(Stage::Failed(reason)) => (format!("No terminal: {}", one_line(app, reason)), theme.error),
+            Some(Stage::Running | Stage::Following | Stage::Ended { .. }) | None => (String::new(), theme.foreground),
         };
         self.said.fg(color).set_text(said);
     }
@@ -450,7 +451,7 @@ impl From<&Typed> for ClientMessage {
 #[cfg(test)]
 mod tests {
     use crate::testing::*;
-    use lithium_protocol::{Bytes, ClientMessage, DaemonMessage, TerminalEvent, TerminalId, TerminalSize};
+    use lithium_protocol::{Bytes, ClientMessage, DaemonMessage, TerminalEvent, TerminalId, TerminalSize, ThreadEvent};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -547,9 +548,20 @@ mod tests {
         assert_eq!(typed(&sent)[2..], [(b"x".to_vec(), false)]);
     }
 
+    /// What the shell is asked to take, by opening or resizing.
+    fn sizes(sent: &RefCell<Vec<ClientMessage>>) -> Vec<TerminalSize> {
+        let sent = sent.borrow();
+        let sizes = sent.iter().filter_map(|message| match message {
+            ClientMessage::OpenTerminal { size, .. } | ClientMessage::ResizeTerminal { size, .. } => Some(*size),
+            _ => None,
+        });
+        sizes.collect()
+    }
+
     #[test]
     fn a_terminal_hidden_for_want_of_room_keeps_its_size_until_it_shows_again() {
         let (app, sent) = opened(30);
+        app.proxy().send(event(ThreadEvent::Terminal { running: true })).unwrap();
 
         app.press("f6");
         settled(&app);
@@ -558,11 +570,23 @@ mod tests {
         let while_hidden = sent.borrow().clone();
         app.press("f6");
         settled(&app);
+        let shown = sizes(&sent);
+        // Away and back, so that the thread's panes come back with the terminal still hidden.
+        app.press("f6");
+        app.press("alt+n");
+        settled(&app);
+        sent.borrow_mut().clear();
+        app.press("ctrl+[");
+        settled(&app);
+        let back_hidden = sizes(&sent);
+        app.press("f6");
+        settled(&app);
 
         assert_eq!(while_hidden, []);
-        let resized =
-            sent.borrow().iter().filter(|message| matches!(message, ClientMessage::ResizeTerminal { .. })).count();
-        assert_eq!(resized, 1, "{:?}", sent.borrow());
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(back_hidden, []);
+        let opened = sizes(&sent);
+        assert!(!opened.is_empty() && opened.iter().all(|size| *size == shown[0]), "{:?}", sent.borrow());
     }
 
     #[test]

@@ -372,6 +372,7 @@ pub fn build(
     }));
     // So that the page the screen starts on is the first that back can go to.
     screen.borrow_mut().moved_to_page();
+    screen.borrow_mut().restore_panes(app);
     screen.borrow_mut().reveal(app);
     app.set_interval(AGES_EVERY, {
         let screen = Rc::downgrade(&screen);
@@ -1464,7 +1465,7 @@ impl Screen {
                         if let Some(started_by) =
                             self.list.deleted(app, At::new(machine, asked), not_removed.as_deref())
                         {
-                            self.kept_drafts.forget(started_by);
+                            self.forget(started_by);
                         }
                     }
                     Some(Opening::Delete(asked)) => self.list.not_deleted(At::new(machine, asked)),
@@ -2112,8 +2113,8 @@ impl Screen {
                 self.close_companion(app, Companion::Terminal);
             }
             Command::Changes => {
-                if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
-                    self.read_changes(app, thread);
+                if self.shown_id().is_some() && self.reachable() {
+                    self.engage(app, Companion::Changes);
                     self.open_companion(app, Companion::Changes);
                 }
             }
@@ -3318,6 +3319,8 @@ impl Screen {
         self.popup.fit(app, width, height);
         self.popup.view.visible(self.over.is_some_and(Over::pops_up));
         self.list.popup.fit(app, width, height);
+        // Every change to the panes is laid out here, so each is kept as it is made.
+        self.keep_panes();
     }
 
     fn share(&self, app: &App, zoomed: bool) -> frame::Columns {
@@ -4278,11 +4281,8 @@ impl Screen {
     }
 
     fn show_terminal(&mut self, app: &App) {
-        if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
+        if self.shown_id().is_some() && self.reachable() {
             self.open_companion(app, Companion::Terminal);
-            let open = self.terminal.open(thread.id);
-            (self.send)(thread.machine, open);
-            self.draw_companions(app);
         }
     }
 
@@ -4292,9 +4292,28 @@ impl Screen {
         if self.panes.shows(companion) {
             return self.keys_to(app, Pane::Companion(companion));
         }
-        let pane = ChildPane::new(app, KeysLine::new(&self.keys, &self.clicks));
-        self.main.add(&pane.view.absolute());
-        self.child_panes.insert(id, pane);
+        // Before its pane is laid out, which places only the children's panes there are.
+        self.engage(app, companion);
+        self.open_companion(app, companion);
+    }
+
+    /// What a companion needs, once among the panes, to show what it shows; [`Screen::release_companion`] undoes it.
+    /// The terminal opens as it is drawn with room.
+    fn engage(&mut self, app: &App, companion: Companion) {
+        let Some(thread) = self.shown_id() else { return };
+        match companion {
+            Companion::Changes => self.read_changes(app, thread),
+            Companion::Child(id) => {
+                let pane = ChildPane::new(app, KeysLine::new(&self.keys, &self.clicks));
+                self.main.add(&pane.view.absolute());
+                self.child_panes.insert(id, pane);
+                self.open_child(app, id);
+            }
+            Companion::Terminal | Companion::Launcher => {}
+        }
+    }
+
+    fn open_child(&mut self, app: &App, id: ThreadAt) {
         match () {
             () if self.followed.contains_key(&id) => self.show_child(app, id),
             () if self.opening_thread(id.machine, id.id) => {}
@@ -4303,7 +4322,49 @@ impl Screen {
             }
             () => self.unopened(app, id, "the daemon cannot be reached"),
         }
-        self.open_companion(app, companion);
+    }
+
+    /// The panes the thread shown had when it last showed, but for what is known to be gone: a child its task no longer
+    /// names or the list no longer has, and a terminal whose daemon says its shell has ended, which only the user starts
+    /// again.
+    fn remembered_panes(&self) -> Panes {
+        let Shown::Thread(conversation) = &self.shown else { return Panes::default() };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
+        let Some(kept) = thread.started_by.and_then(|started_by| self.interface.panes(started_by)) else {
+            return Panes::default();
+        };
+        let (children, ended) = (self.children(), !thread.terminal && self.reachable());
+        kept.map(|companion| match companion {
+            Companion::Terminal if ended => None,
+            companion => companion.map_child(|task| {
+                let id = children.of(thread.tasks.iter().find(|named| named.id == task)?)?;
+                (!self.list.has_listed(id.machine) || self.list.summary(id).is_some()).then_some(id)
+            }),
+        })
+    }
+
+    fn restore_panes(&mut self, app: &App) {
+        self.panes = self.remembered_panes();
+        // So that each companion engaged has its room.
+        self.frame(app);
+        for companion in self.panes.companions() {
+            self.engage(app, companion);
+        }
+    }
+
+    fn keep_panes(&mut self) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
+        let Some(started_by) = thread.started_by else { return };
+        let children = self.children();
+        let kept = self.panes.map(|companion| {
+            companion.map_child(|id| Some(thread.tasks.iter().find(|task| children.of(task) == Some(id))?.id))
+        });
+        let kept = (!kept.companions().is_empty()).then_some(kept);
+        drop(conversation);
+        self.interface.keep_panes(started_by, kept.as_ref());
     }
 
     /// So that a child's pane shows the copy of its thread the screen follows.
@@ -4481,11 +4542,14 @@ impl Screen {
         self.find.close();
         self.visited = None;
         self.moved_to_page();
-        if about.is_some() || (!companions.is_empty() && self.over.is_none()) {
+        self.restore_panes(app);
+        let changed = !companions.is_empty() || !self.panes.companions().is_empty();
+        if about.is_some() || (changed && self.over.is_none()) {
             self.reveal(app);
         } else {
-            if !companions.is_empty() {
+            if changed {
                 self.frame(app);
+                self.draw_companions(app);
             }
             self.draw_threads(app);
         }
@@ -4538,12 +4602,17 @@ impl Screen {
                     self.changes.draw(app, down, self.reachable(), lit, others);
                 }
                 Companion::Terminal => {
-                    // Only while the daemon can be told, so that a new room it was not told is asked for once it can
-                    // be.
-                    if self.reachable()
-                        && let Some(resize) = self.terminal.resized()
-                    {
-                        (self.send)(self.on, resize);
+                    // Only while the daemon can be told, so that a terminal it was not told of, or a new room, is
+                    // asked for once it can be.
+                    if self.reachable() {
+                        let unopened = self.shown_id().filter(|shown| self.terminal.thread() != Some(shown.id));
+                        let asked = match unopened {
+                            Some(shown) => self.terminal.open(shown.id),
+                            None => self.terminal.resized(),
+                        };
+                        if let Some(asked) = asked {
+                            (self.send)(self.on, asked);
+                        }
                     }
                     self.draw_terminal(app);
                 }
@@ -4950,11 +5019,20 @@ impl Screen {
                     self.followed.insert(id, thread);
                     return self.refresh(app);
                 }
+                let ended = !thread.terminal;
                 self.install(app, machine, thread);
                 if let Some(conversation) = self.conversation_of(id) {
                     conversation.borrow_mut().set_reachable(app, true);
                     if let Some(follow) = self.terminal.follow_again(id.id) {
                         (self.send)(machine, follow);
+                    }
+                }
+                // A terminal pane kept while the link was down that never opened is gone with its shell, as one
+                // restored then would have been.
+                if ended && self.shown_id() == Some(id) && self.terminal.thread() != Some(id.id) {
+                    let (middle, height) = self.panes_room(app);
+                    if self.panes.close(Companion::Terminal, middle, height) {
+                        self.release_companion(Companion::Terminal);
                     }
                 }
                 // The daemon takes each message once, however many times it comes.
@@ -5168,11 +5246,17 @@ impl Screen {
 
     fn gone(&mut self, app: &App, id: ThreadAt) {
         if let Some(started_by) = self.held(id).and_then(|thread| thread.started_by) {
-            self.kept_drafts.forget(started_by);
+            self.forget(started_by);
         }
         self.following.remove(&id);
         self.let_go(app, id, DELETED.to_owned());
         self.list_changed(app);
+    }
+
+    /// Of a thread deleted.
+    fn forget(&mut self, started_by: SendId) {
+        self.kept_drafts.forget(started_by);
+        self.interface.keep_panes(started_by, None);
     }
 
     fn start_refused(&mut self, app: &App, note: String) {
@@ -5596,6 +5680,10 @@ impl Screen {
         for id in self.shown_id().filter(|shown| shown.machine == machine).into_iter().chain(others) {
             self.opening(machine).push_back(Opening::Again(id.id));
             (self.send)(machine, ClientMessage::Open { thread: id.id });
+        }
+        let unopened = self.child_panes.keys().filter(|id| id.machine == machine && self.child(**id).is_none());
+        for id in unopened.copied().collect::<Vec<_>>() {
+            self.open_child(app, id);
         }
         if let Shown::New(New { folder, stage: Stage::Starting(starting), .. }) = &self.shown
             && self.on == machine
