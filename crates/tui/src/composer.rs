@@ -10,7 +10,7 @@ const GAP: usize = 2;
 
 pub struct Label {
     pub text: String,
-    pub color: Color,
+    pub style: Style,
     /// Parts it from the label before it on its side, and shows only where one does.
     pub lead: &'static str,
     pub key: Option<KeyEvent>,
@@ -81,7 +81,7 @@ impl Row {
             }
             let length = columns(app, &label.text);
             keys.extend(label.key.map(|key| (at..at + length, key)));
-            spans.push(label.text.clone().fg(label.color));
+            spans.push(Span::styled(label.text.clone(), label.style));
             at += length;
         }
         (spans, Line::keyed(keys))

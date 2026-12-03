@@ -1120,12 +1120,32 @@ impl List {
     }
 
     pub fn nth_thread(&self, row: u8, here: Option<ThreadAt>) -> Option<ThreadAt> {
+        self.thread_rows(here).get(usize::from(row).checked_sub(1)?).copied()
+    }
+
+    /// The threads listed after `thread`'s row, on round from the top, for the page to go on to once it settles.
+    pub fn after(&self, thread: ThreadAt) -> Vec<ThreadAt> {
+        let mut threads = self.thread_rows(Some(thread));
+        let row = self.row_shown(Some(thread));
+        let Some(at) = threads.iter().position(|listed| Some(*listed) == row) else { return Vec::new() };
+        threads.rotate_left(at + 1);
+        threads.pop();
+        threads
+    }
+
+    pub fn first_open(&self, among: &[ThreadAt]) -> Option<ThreadAt> {
+        let open = |thread: &ThreadSummary| thread.place.settled.is_none() && thread.place.archived.is_none();
+        among.iter().copied().find(|at| self.threads.get(at).is_some_and(open))
+    }
+
+    fn thread_rows(&self, here: Option<ThreadAt>) -> Vec<ThreadAt> {
         let rows = rows(self, &self.family(), false, self.row_shown(here), self.settled_open);
-        let mut threads = rows.iter().filter_map(|row| match row.spot() {
-            Spot::Thread(thread) => Some(thread),
-            _ => None,
-        });
-        threads.nth(usize::from(row).checked_sub(1)?)
+        rows.iter()
+            .filter_map(|row| match row.spot() {
+                Spot::Thread(thread) => Some(thread),
+                _ => None,
+            })
+            .collect()
     }
 
     fn rows(&self) -> Vec<Row<'_>> {

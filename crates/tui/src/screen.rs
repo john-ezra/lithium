@@ -261,6 +261,7 @@ pub fn build(
         submitted: HashMap::new(),
         opening: HashMap::new(),
         wanted: None,
+        onward: None,
         recalled: None,
         drafts: HashMap::new(),
         kept_drafts: kept,
@@ -694,6 +695,17 @@ enum Over {
     Settings,
 }
 
+/// As T3 Code's does, the page leaves a thread settled or archived while it shows, for the first open thread of `then`
+/// or, when none is, a new thread in its project.
+#[derive(PartialEq, Eq)]
+enum Onward {
+    /// For a thread settled, the threads listed after it as they stood when it was asked, since it then leaves its row.
+    /// For a thread archived, none.
+    Leaving { from: ThreadAt, then: Vec<ThreadAt> },
+    /// The page going on, behind the list, to this thread or, for `None`, a new thread. The list keeps the keys.
+    Listed(Option<ThreadAt>),
+}
+
 impl Over {
     fn pops_up(self) -> bool {
         self != Self::List
@@ -931,6 +943,7 @@ struct Screen {
     /// A daemon answers in the order asked.
     opening: HashMap<Machine, VecDeque<Opening>>,
     wanted: Option<ThreadAt>,
+    onward: Option<Onward>,
     recalled: Option<(ThreadAt, recall::Position)>,
     drafts: HashMap<ThreadAt, Draft>,
     kept_drafts: Drafts,
@@ -1300,12 +1313,14 @@ enum Primary {
     Idle,
 }
 
-fn primary_mark(primary: Primary) -> &'static str {
+const IDLE_BUTTON: f32 = 0.64;
+
+fn primary_word(primary: Primary) -> &'static str {
     match primary {
-        Primary::Stop => "■",
-        Primary::Save => "✓",
-        Primary::Resume => "▶",
-        Primary::Send | Primary::Idle => "↑",
+        Primary::Stop => "Stop",
+        Primary::Save => "Save",
+        Primary::Resume => "Resume",
+        Primary::Send | Primary::Idle => "Send",
     }
 }
 
@@ -1445,6 +1460,9 @@ impl Screen {
                     && asked == *thread
                 {
                     self.list.organized(app, At::new(machine, asked), &change);
+                    if matches!(change, Organize::Settle | Organize::Archive) {
+                        self.go_on(app, At::new(machine, asked));
+                    }
                 }
                 self.list_changed(app);
             }
@@ -2824,7 +2842,8 @@ impl Screen {
         let works = |command| self.works(app, command);
         let key = |command| bindings.key_of(command, works).and_then(|key| keys::key_named(&key));
         let label = |text: &str, color, lead, key, gives_way| {
-            (!text.is_empty()).then(|| Label { text: one_line(app, text), color, lead, key, gives_way })
+            let style = Style::new().fg(color);
+            (!text.is_empty()).then(|| Label { text: one_line(app, text), style, lead, key, gives_way })
         };
         let theme = app.theme();
         let new = match &self.shown {
@@ -2845,12 +2864,15 @@ impl Screen {
             Primary::Idle => None,
             Primary::Save | Primary::Resume | Primary::Send => keys::key_named("enter"),
         };
-        let color = match primary {
-            Primary::Stop => theme.error,
-            Primary::Idle => theme.muted,
-            Primary::Save | Primary::Resume | Primary::Send => theme.accent,
-        };
-        let button = Label { text: primary_mark(primary).to_owned(), color, lead: "", key: pressed, gives_way: 0 };
+        let fill = if primary == Primary::Stop { theme.error } else { theme.accent };
+        // The theme keeps the accent and the error color legible on the page, so the page's color is legible on them.
+        let ink = theme::painted(&theme).background;
+        // A send that cannot go yet is the same button faded into the box, at the opacity T3 Code gives it.
+        let shown =
+            |color| if primary == Primary::Idle { theme::mixed(theme.input_bg, color, IDLE_BUTTON) } else { color };
+        let style = Style::new().fg(shown(ink)).bg(shown(fill));
+        let text = format!(" {} ", primary_word(primary));
+        let button = Label { text, style, lead: "", key: pressed, gives_way: 0 };
         self.footer.show(app, left, vec![button], room);
         let Some(new) = new.filter(|new| !new.folder.is_empty()) else { return };
         let host = key(Command::Host);
@@ -3338,6 +3360,7 @@ impl Screen {
 
     fn show_page(&mut self, app: &App, machine: Machine, shown: Shown) {
         self.homing = false;
+        let listed = self.over == Some(Over::List);
         let edited = match &self.shown {
             Shown::Thread(conversation) => conversation.borrow_mut().end_edit(app),
             Shown::New(_) => None,
@@ -3401,6 +3424,10 @@ impl Screen {
         self.reveal(app);
         self.follow_delegated(app);
         self.find_waiting(app);
+        let went_on = self.onward.take_if(|onward| matches!(onward, Onward::Listed(_)));
+        if listed && went_on == Some(Onward::Listed(self.shown_id())) {
+            self.cover(app, Over::List);
+        }
     }
 
     fn show_list(&mut self, app: &App) {
@@ -5183,6 +5210,7 @@ impl Screen {
             }
             Some(Chosen::Organize { thread, change }) => {
                 if (self.send)(thread.machine, ClientMessage::Organize { thread: thread.id, change: change.clone() }) {
+                    self.leave(thread, &change);
                     self.opening(thread.machine).push_back(Opening::Organize(thread.id, change));
                 } else {
                     let (_, done) = organizing(&change);
@@ -5193,6 +5221,7 @@ impl Screen {
                 for thread in threads {
                     let archive = ClientMessage::Organize { thread: thread.id, change: Organize::Archive };
                     if (self.send)(thread.machine, archive) {
+                        self.leave(thread, &Organize::Archive);
                         self.opening(thread.machine).push_back(Opening::Organize(thread.id, Organize::Archive));
                     } else {
                         self.not_organized(app, thread, &Organize::Archive, UNREACHED);
@@ -5703,6 +5732,37 @@ impl Screen {
         self.refresh(app);
     }
 
+    fn leave(&mut self, thread: ThreadAt, change: &Organize) {
+        if self.shown_id() != Some(thread) {
+            return;
+        }
+        let then = match change {
+            Organize::Settle => self.list.after(thread),
+            Organize::Archive => Vec::new(),
+            _ => return,
+        };
+        self.onward = Some(Onward::Leaving { from: thread, then });
+    }
+
+    fn go_on(&mut self, app: &App, left: ThreadAt) {
+        let Some(Onward::Leaving { then, .. }) =
+            self.onward.take_if(|onward| matches!(onward, Onward::Leaving { from, .. } if *from == left))
+        else {
+            return;
+        };
+        if self.shown_id() != Some(left) {
+            return;
+        }
+        let next = self.list.first_open(&then);
+        if self.over == Some(Over::List) {
+            self.onward = Some(Onward::Listed(next));
+        }
+        match next {
+            Some(next) => self.open(app, next),
+            None => self.new_in_project(app),
+        }
+    }
+
     fn new_in_project(&mut self, app: &App) {
         let (folder, agent, project) = self.here();
         let project = project.and_then(|project| self.list.on(project.machine).project(project.id));
@@ -5875,6 +5935,7 @@ impl Screen {
     }
 
     fn not_organized(&mut self, app: &App, thread: ThreadAt, change: &Organize, reason: &str) {
+        self.onward.take_if(|onward| matches!(onward, Onward::Leaving { from, .. } if *from == thread));
         if let Some(said) = self.list.not_organized(app, thread, change, reason) {
             self.tell_organizing(thread, said);
         }
