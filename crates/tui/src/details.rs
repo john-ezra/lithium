@@ -71,7 +71,7 @@ type Line = Vec<Span<'static>>;
 struct Section {
     /// Shown whole, or not at all.
     head: Vec<Line>,
-    /// What a click on the head does.
+    /// What a click on the head does. A head that does something stays where all its entries give way.
     head_press: Option<Press>,
     /// As many show as fit, at most `most`, and a last row `indent` columns in counts the rest.
     entries: Vec<Vec<Line>>,
@@ -155,6 +155,15 @@ impl Section {
         Self { in_session, ..Self::listed(head, Vec::new(), 0) }
     }
 
+    /// The fewest rows it shows in.
+    fn least(&self) -> usize {
+        let first = match self.entries.first() {
+            Some(first) if self.head_press.is_none() => first.len() + usize::from(self.entries.len() > 1),
+            _ => 0,
+        };
+        self.head.len() + first
+    }
+
     /// None if it cannot show in `room` rows. Each row comes with what a click on it does.
     fn within(&self, pen: &Pen, room: usize) -> Option<Vec<(Line, Option<Press>)>> {
         let room = room.checked_sub(self.head.len())?;
@@ -166,12 +175,13 @@ impl Section {
             let rows: usize = self.entries[..*shown].iter().map(Vec::len).sum();
             rows + usize::from(*shown < self.entries.len()) <= room
         };
-        let shown = (1..=self.entries.len().min(self.most)).rev().find(fits)?;
+        let most = self.entries.len().min(self.most);
+        let shown = (1..=most).rev().find(fits).or(self.head_press.map(|_| 0))?;
         for (at, entry) in self.entries[..shown].iter().enumerate() {
             lines.extend(entry.iter().cloned().map(|line| (line, self.presses.get(at).copied())));
         }
         let rest = self.entries.len() - shown;
-        if rest > 0 {
+        if rest > 0 && fits(&shown) {
             lines.push((pen.muted(&format!("{:indent$}{rest} more", "", indent = self.indent)), None));
         }
         Some(lines)
@@ -188,9 +198,11 @@ impl Pen<'_> {
     /// Returns the rows, and how many sections they hold.
     fn fitted(&self, sections: &[Section], rows: usize) -> (Vec<(Line, Option<Press>)>, usize) {
         let (mut lines, mut drawn): (Vec<(Line, Option<Press>)>, usize) = (Vec::new(), 0);
-        for section in sections {
+        for (at, section) in sections.iter().enumerate() {
             let gap = usize::from(!lines.is_empty() && !section.joined);
-            let room = rows.checked_sub(lines.len() + gap);
+            // The sections drawn straight under it give way only with it.
+            let under: usize = sections[at + 1..].iter().take_while(|under| under.joined).map(Section::least).sum();
+            let room = rows.checked_sub(lines.len() + gap + under);
             let Some(shown) = room.and_then(|room| section.within(self, room)) else { break };
             lines.extend(std::iter::repeat_n((Line::new(), None), gap));
             lines.extend(shown);
