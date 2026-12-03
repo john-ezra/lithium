@@ -682,6 +682,8 @@ enum Shown {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Over {
     List,
+    /// The details column has the keys. Nothing shows over the page, and any key but its own is the page's.
+    Details,
     Chooser,
     Branches,
     Agents,
@@ -710,7 +712,7 @@ enum Onward {
 
 impl Over {
     fn pops_up(self) -> bool {
-        self != Self::List
+        !matches!(self, Self::List | Self::Details)
     }
 
     fn is_about_the_thread(self) -> bool {
@@ -724,9 +726,18 @@ impl Over {
             | Self::Writer
             | Self::Machines
             | Self::Settings => false,
-            Self::Chooser | Self::Branches | Self::Agents | Self::Actions | Self::Rewind => true,
+            Self::Details | Self::Chooser | Self::Branches | Self::Agents | Self::Actions | Self::Rewind => true,
         }
     }
+}
+
+/// Where the keys go from what has them.
+enum Focus {
+    List,
+    Pane(Pane),
+    /// To the panes, across their edge on that side.
+    Panes(Toward),
+    Details,
 }
 
 struct New {
@@ -1124,6 +1135,7 @@ fn page_first(command: Command) -> bool {
             | ClosePane
             | ZoomPane
             | ResizePane(_)
+            | Focus(_)
             | Rewind
             | Model
             | Effort
@@ -1146,7 +1158,7 @@ fn page_first(command: Command) -> bool {
 }
 
 /// They work in every pane, the terminal too.
-const PANE_COMMANDS: [Command; 10] = [
+const PANE_COMMANDS: [Command; 14] = [
     Command::NextPane,
     Command::PreviousPane,
     Command::SplitRight,
@@ -1157,6 +1169,10 @@ const PANE_COMMANDS: [Command; 10] = [
     Command::ResizePane(Toward::Right),
     Command::ResizePane(Toward::Up),
     Command::ResizePane(Toward::Down),
+    Command::Focus(Toward::Left),
+    Command::Focus(Toward::Right),
+    Command::Focus(Toward::Up),
+    Command::Focus(Toward::Down),
 ];
 
 /// As tmux's resize-pane keys with alt move an edge.
@@ -1190,7 +1206,7 @@ fn shown_by(over: Over, chooser: &Chooser) -> Option<Command> {
         Over::Keys => Some(Command::Keys),
         Over::Settings => Some(Command::Settings),
         // The list's own key that gives the page back is among its commands.
-        Over::List | Over::Accounts | Over::Schedules | Over::Writer | Over::Machines => None,
+        Over::List | Over::Details | Over::Accounts | Over::Schedules | Over::Writer | Over::Machines => None,
     }
 }
 
@@ -1710,6 +1726,12 @@ impl Screen {
         if key.matches("ctrl+c") {
             self.kept_drafts.flush();
         }
+        if self.over == Some(Over::Details) {
+            if self.details_key(app, key) {
+                return true;
+            }
+            self.reveal(app);
+        }
         if let Pressed::Runs(_) = self.command_key(app, key, |command| keys::entry_of(command).place == Place::Anywhere)
         {
             return true;
@@ -1817,6 +1839,9 @@ impl Screen {
     /// text to copy it is not taken for a click. The right button, which selects nothing, clicks only a thread's row.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<Then> {
         self.touch(app);
+        if self.over == Some(Over::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
+            self.reveal(app);
+        }
         let on = self.clicks.under(event);
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1880,21 +1905,7 @@ impl Screen {
         if let Some(Click::Row(row)) = on
             && let Some(press) = self.details.pointed(row)
         {
-            match press {
-                details::Press::Run(command) => {
-                    // The threads may have the keys, and a pane's command works only on the page.
-                    if self.over.is_some() {
-                        self.reveal(app);
-                    }
-                    if self.works(app, command) {
-                        self.run(app, command);
-                    }
-                }
-                details::Press::PullRequest(id) => self.open_pull_request(app, id),
-                details::Press::PreviousAgents => self.run(app, Command::PreviousAgents),
-                details::Press::Parent(thread) => self.open(app, thread),
-                details::Press::Child(thread) => self.open_beside(app, thread),
-            }
+            self.press(app, press);
             return Some(Then::Draw);
         }
         match on {
@@ -1906,6 +1917,51 @@ impl Screen {
             // It may have given a text box the keyboard, which a view's keys line then says.
             None => Some(Then::Draw),
         }
+    }
+
+    fn press(&mut self, app: &App, press: details::Press) {
+        match press {
+            details::Press::Run(command) => {
+                // The threads may have the keys, and a pane's command works only on the page.
+                if self.over.is_some() {
+                    self.reveal(app);
+                }
+                if self.works(app, command) {
+                    self.run(app, command);
+                }
+            }
+            details::Press::PullRequest(id) => self.open_pull_request(app, id),
+            details::Press::PreviousAgents => self.run(app, Command::PreviousAgents),
+            details::Press::Parent(thread) => self.open(app, thread),
+            details::Press::Child(thread) => self.open_beside(app, thread),
+        }
+    }
+
+    /// Says whether the key is the details' own.
+    fn details_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        let Some(marked) = self.details.marked() else { return false };
+        // A modifier pressed alone, which some terminals tell of, comes before the key it is held for.
+        if matches!(key.code, KeyCode::Other(_)) {
+            return true;
+        }
+        if self.command_key(app, key, |command| matches!(command, Command::Focus(_))) != Pressed::Unbound {
+            return true;
+        }
+        match () {
+            () if key.matches("up") => self.details.step(true),
+            () if key.matches("down") => self.details.step(false),
+            () if key.matches("escape") => self.reveal(app),
+            () if key.matches("enter") => {
+                // The keys follow what opens, and the previous agents open in the column.
+                if marked != details::Press::PreviousAgents {
+                    self.reveal(app);
+                }
+                self.press(app, marked);
+            }
+            () => return false,
+        }
+        self.say_details(app);
+        true
     }
 
     /// Does what a left click on a thread's row does, but opens what can be done to the thread rather than the thread.
@@ -1937,7 +1993,7 @@ impl Screen {
                 }
                 Some(Companion::Terminal | Companion::PullRequest(_)) => None,
             },
-            Some(Over::List) => None,
+            Some(Over::List | Over::Details) => None,
             Some(Over::Chooser) => self.chooser.point(app, row),
             Some(Over::Branches) => self.branch_picker.point(row),
             Some(Over::Agents) => self.agents.point(row),
@@ -1966,7 +2022,9 @@ impl Screen {
     fn over_key(&mut self, app: &App, over: Over, key: &KeyEvent) -> bool {
         let shown_by = shown_by(over, &self.chooser);
         let others: &[Command] = match over {
-            Over::List => &[Command::ThreadsColumn, Command::DetailsColumn, Command::Settings],
+            Over::List => {
+                &[Command::ThreadsColumn, Command::DetailsColumn, Command::Settings, Command::Focus(Toward::Right)]
+            }
             _ => &[],
         };
         let commands: Vec<Command> = shown_by.into_iter().chain(others.iter().copied()).collect();
@@ -1998,6 +2056,7 @@ impl Screen {
                 }
                 took
             }
+            Over::Details => self.details_key(app, key),
             Over::Chooser => self.chooser_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Branches => self.branches_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Agents => self.agents_key(app, key, back) && !key.matches("ctrl+c"),
@@ -2166,6 +2225,7 @@ impl Screen {
                 let fits = frame::fits(self.panes.tree(), middle, height);
                 self.panes_have_the_screen() && !self.panes.companions().is_empty() && fits
             }
+            Command::Focus(toward) => self.focus_to(toward).is_some(),
             Command::Rewind => self.rewinds(),
             Command::Agents => thread.is_some(),
             Command::PreviousAgents => {
@@ -2225,13 +2285,36 @@ impl Screen {
 
     /// Whether a command of the page gives the page the keys back before it runs from the list.
     fn leaves_the_list(&self, command: Command) -> bool {
-        let stays = matches!(command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings);
+        let stays =
+            matches!(command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings | Command::Focus(_));
         let either = keys::entry_of(command).place == Place::PageOrList;
         self.over == Some(Over::List) && either && !self.lists(command) && !stays
     }
 
     fn panes_have_the_screen(&self) -> bool {
         matches!(self.over, None | Some(Over::List))
+    }
+
+    /// The pane across that edge of the one that has the keys, and past the panes' own edge the column on that side:
+    /// the projects list, which shows for it, and the details, which take the keys only where a row of theirs does
+    /// something. A pane that shows alone has the panes' edges for its own.
+    fn focus_to(&self, toward: Toward) -> Option<Focus> {
+        match (self.over, toward) {
+            (Some(Over::List), Toward::Right) if !self.list.asks_the_user() => Some(Focus::Panes(Toward::Left)),
+            (Some(Over::Details), Toward::Left) => Some(Focus::Panes(Toward::Right)),
+            (None, _) => {
+                let beside = if self.laid.alone { None } else { self.panes.beside(toward) };
+                match (beside, toward) {
+                    (Some(pane), _) => Some(Focus::Pane(pane)),
+                    (None, Toward::Left) if !self.starting() => Some(Focus::List),
+                    (None, Toward::Right) if self.columns.details > 0 && self.details.takes_keys() => {
+                        Some(Focus::Details)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     fn starts_alone(&self) -> Option<Machine> {
@@ -2339,6 +2422,21 @@ impl Screen {
                     self.reveal(app);
                 }
             }
+            Command::Focus(toward) => match self.focus_to(toward) {
+                Some(Focus::List) => self.show_list(app),
+                Some(Focus::Pane(pane)) => self.keys_to(app, pane),
+                Some(Focus::Panes(edge)) => {
+                    if !self.laid.alone {
+                        self.panes.enter(edge);
+                    }
+                    self.reveal(app);
+                }
+                Some(Focus::Details) => {
+                    self.details.mark();
+                    self.cover(app, Over::Details);
+                }
+                None => {}
+            },
             Command::TerminalClose if !self.terminal.may_run() => self.close_companion(app, Companion::Terminal),
             Command::TerminalClose => {
                 if self.reachable() {
@@ -2763,9 +2861,10 @@ impl Screen {
         if let Shown::Thread(conversation) = &self.shown {
             self.find.show_count(app, conversation.borrow().found());
         }
-        let (hints, cue, aside) = match self.over.is_none() && self.keys_in().is_none() {
-            true => (hints, cue, aside),
-            false => (Vec::new(), Vec::new(), None),
+        let (hints, cue, aside) = match self.over {
+            None if self.keys_in().is_none() => (hints, cue, aside),
+            Some(Over::Details) => (details::HINTS.to_vec(), details::HINTS.to_vec(), None),
+            _ => (Vec::new(), Vec::new(), None),
         };
         let width = usize::from(self.lane.width());
         let room = width.saturating_sub(margins);
@@ -3543,6 +3642,9 @@ impl Screen {
         let (width, height) = app.size();
         let listing = self.beneath() == Some(Over::List);
         self.columns = self.share(app, self.panes.zoomed());
+        if self.over == Some(Over::Details) && self.columns.details == 0 {
+            return self.reveal(app);
+        }
         self.laid = frame::lay_out(&self.panes, self.columns.middle, height);
         let beside = self.columns.threads > 0;
         let thread = self.laid.area(Pane::Thread).unwrap_or_default();
@@ -3656,6 +3758,7 @@ impl Screen {
         match self.beneath() {
             None => true,
             Some(Over::List) => self.columns.threads > 0,
+            Some(Over::Details) => true,
             Some(_) => false,
         }
     }
@@ -3701,12 +3804,10 @@ impl Screen {
         }
         self.frame(app);
         self.draw_threads(app);
-        if over == Over::List || over.pops_up() {
-            self.refresh(app);
-        }
+        self.refresh(app);
         self.draw_companions(app);
         match over {
-            Over::List => {}
+            Over::List | Over::Details => {}
             // Shown, and given the keyboard, once it covers the page.
             Over::Chooser | Over::Branches => {}
             Over::Agents => {
@@ -5005,6 +5106,7 @@ impl Screen {
     fn hide(&mut self, over: Over) {
         match over {
             Over::List => self.list.hide(),
+            Over::Details => self.details.unmark(),
             Over::Chooser => self.chooser.hide(),
             Over::Branches => self.branch_picker.hide(),
             Over::Agents => self.agents.hide(),
@@ -5122,6 +5224,7 @@ impl Screen {
         let down = self.disconnected.get(&self.on).map(down_word);
         match view {
             Over::List => self.draw_threads(app),
+            Over::Details => {}
             Over::Chooser => self.chooser.draw(app),
             Over::Branches => {
                 let listed = self.shown_folder().and_then(|folder| self.branches.get(&(self.on, folder)));
@@ -6258,6 +6361,7 @@ impl Screen {
             None if finding => ("Here, on the page", self.named.all()),
             None => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),
             Some(Over::List) => ("Here, in the projects list", self.list.named.all()),
+            Some(Over::Details) => ("Here, in the details", details::HINTS.to_vec()),
             Some(Over::Chooser) => ("Here, in the chooser", self.chooser.named.all()),
             Some(Over::Branches) => ("Here, among the branches", self.branch_picker.named.all()),
             Some(Over::Agents) => ("Here, among the agents", self.agents.named.all()),
@@ -6319,6 +6423,7 @@ impl Screen {
     fn view_of(&self, over: Over) -> &View {
         match over {
             Over::List => &self.list.view,
+            Over::Details => &self.details.view,
             Over::Chooser => &self.chooser.view,
             Over::Branches => &self.branch_picker.view,
             Over::Agents => &self.agents.view,
