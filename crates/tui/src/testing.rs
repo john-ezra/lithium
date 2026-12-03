@@ -387,18 +387,26 @@ fn behind_line(row: &str) -> Option<&str> {
 }
 
 /// The row of `frame` the message box begins in, the empty one above its text, if the box shows: it is the last
-/// thing on the screen with a line down its left side, and empty rows are its first and its last.
+/// thing on the screen with a line down its left side, empty rows are its first and its last, and an empty row sets
+/// its footer off from its text where it has one.
 pub(crate) fn box_top(frame: &str) -> Option<usize> {
     let rows: Vec<Option<&str>> = frame.lines().map(behind_line).collect();
-    let last = rows.iter().rposition(Option::is_some).filter(|&last| rows[last] == Some(""))?;
-    let text = rows[..last].iter().rev().take_while(|row| row.is_some_and(|held| !held.is_empty())).count();
-    (last - text).checked_sub(1).filter(|&top| rows[top] == Some(""))
+    let empty = |row: usize| rows[row] == Some("");
+    let held = |row: usize| rows[row].is_some_and(|held| !held.is_empty());
+    let last = rows.iter().rposition(Option::is_some).filter(|&last| empty(last))?;
+    let above = |end: usize| (0..end).rev().find(|&row| !held(row));
+    let mut top = above(last)?;
+    if top > 0 && empty(top) && held(top - 1) {
+        top = above(top)?;
+    }
+    empty(top).then_some(top)
 }
 
-/// What the message box holds, as `frame` shows it, its rows each on a line; nothing where no box shows.
+/// What the message box holds, as `frame` shows it, its rows that are not empty each on a line; nothing where no
+/// box shows.
 pub(crate) fn boxed(frame: &str) -> String {
     let Some(top) = box_top(frame) else { return String::new() };
-    let rows = frame.lines().skip(top + 1).map_while(|row| behind_line(row).filter(|held| !held.is_empty()));
+    let rows = frame.lines().skip(top + 1).map_while(behind_line).filter(|held| !held.is_empty());
     rows.collect::<Vec<_>>().join("\n")
 }
 

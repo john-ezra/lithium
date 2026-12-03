@@ -159,16 +159,24 @@ pub fn build(
         .child(&asks)
         .child(&aside);
     let clicks = Clicks::default();
-    // Under the text, as T3 Code's composer footer: what a message sent now runs on, and the button that sends it.
+    // Under the text, as T3 Code's composer footer: what a message sent now runs on, and the button that sends it, set
+    // a row apart from the text, as opencode's prompt sets its own.
     let footer = composer::Row::new(app, &clicks);
+    footer.view.padding_edge(Edge::Top, page::FOOTER_ROWS - 1);
     // Raised from the page, with the line of the user's own words down its left side, and nothing under it.
     let message_box =
         theme::block(app).padding_y(1).child(&tray).child(&message).child(&subagent_bar).child(&footer.view);
     let composer = View::new(app).padding_edge(Edge::Left, BAR).padding_edge(Edge::Right, RIGHT).child(&message_box);
-    // Under a new thread's box, as T3 Code's context strip, its words in line with the box's own.
+    // Under a new thread's box, as T3 Code's context strip, its words in line with the box's own, and a row apart
+    // from it, as opencode's hints are from its prompt.
     let strip = composer::Row::new(app, &clicks);
     let within = LEFT - BAR - 1;
-    strip.view.padding_edge(Edge::Left, LEFT).padding_edge(Edge::Right, RIGHT + within).visible(false);
+    strip
+        .view
+        .padding_edge(Edge::Top, STRIP_ROWS - 1)
+        .padding_edge(Edge::Left, LEFT)
+        .padding_edge(Edge::Right, RIGHT + within)
+        .visible(false);
     // Its row begins and ends a column outside the page's words, for the space that leads the keys and the one that
     // ends them.
     let cue = Text::new(app, "").wrap(WrapMode::None);
@@ -1010,6 +1018,9 @@ const BUILD_IN: &str = "What should we build in ";
 /// The rows over a new thread's message box that say what the page asks: what it asks, the key to start another
 /// way, and a row's space.
 const HERO_ROWS: u16 = 3;
+
+/// The rows of the strip under a new thread's message box: an empty one between it and the box, and its own.
+const STRIP_ROWS: u16 = 2;
 
 /// The rows above and below a new thread's message box, of the `rows` its conversation would have, so that the box
 /// stands in the middle of them, as T3 Code's draft hero has its composer, with room above it for what the page asks:
@@ -3358,7 +3369,8 @@ impl Screen {
         self.refusal_row.height(given.refusal).visible(given.refusal > 0);
         // As T3 Code's draft shows its strip under the box, for a new thread with a folder to start in.
         let unplaced = self.unplaced();
-        let strip = u16::from(conversation.is_none() && !unplaced && given.message > 0 && given.conversation > 0);
+        let stripped = conversation.is_none() && !unplaced && given.message > 0 && given.conversation >= STRIP_ROWS;
+        let strip = if stripped { STRIP_ROWS } else { 0 };
         let (body, below) = match conversation {
             Some(_) => (given.conversation + given.gap + given.line + given.glance + given.keys, 0),
             None => around_box(given.conversation - strip),
@@ -8014,7 +8026,7 @@ mod tests {
     /// moment.
     #[test]
     fn on_a_terminal_too_short_for_the_keys_they_do_nothing_and_nothing_names_them() {
-        let (app, sent) = asked_long(6, false);
+        let (app, sent) = asked_long(7, false);
         let frame = settled(&app);
         app.press("ctrl+n");
         app.press("ctrl+y");
@@ -8027,7 +8039,7 @@ mod tests {
         settled(&app);
         app.press("ctrl+n");
 
-        assert_eq!(frame.lines().count(), 6, "{frame}");
+        assert_eq!(frame.lines().count(), 7, "{frame}");
         assert!(in_order(&frame, &["? Run cargo", PLACEHOLDER]), "{frame}");
         assert!(cut_in_panel(&frame), "the request's line is not cut to its rows:\n{frame}");
         assert!(!frame.contains("ctrl+y") && !frame.contains("ctrl+n"), "keys named that cannot act:\n{frame}");

@@ -4036,9 +4036,9 @@ mod tests {
     /// that no key chooses among choices that do not show.
     #[test]
     fn on_a_short_terminal_a_questions_choices_and_keys_show_whole_or_not_at_all() {
-        let (app, _) = questioned(80, 12, vec![features()]);
+        let (app, _) = questioned(80, 13, vec![features()]);
         let whole = settled(&app);
-        app.resize(80, 11);
+        app.resize(80, 12);
         let none = settled(&app);
 
         assert_eq!(panel(&whole).len(), 7, "{whole}");

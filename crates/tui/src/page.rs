@@ -55,12 +55,17 @@ pub struct Rows {
     pub cue: u16,
     /// The lines of the message box's text, which show only with a line, and with the [`BOX_ROWS`] around them.
     pub message: u16,
-    /// The footer under the message box's text, which shows with the box if it wants one.
+    /// The footer under the message box's text, with the row that sets it off from the text, [`FOOTER_ROWS`] in all,
+    /// which shows with the box if it wants one.
     pub footer: u16,
 }
 
 /// The rows the message box takes besides the lines of its text: the space above and below them.
 pub const BOX_ROWS: u16 = 2;
+
+/// The rows a footer takes in the message box: an empty one between it and the text, as opencode's prompt has, and
+/// its own.
+pub const FOOTER_ROWS: u16 = 2;
 
 /// The rows the conversation keeps before the glance at a request's input takes any.
 pub const CONVERSATION_LEAST: u16 = 5;
@@ -78,9 +83,9 @@ pub const CONVERSATION_BESIDE_SESSION: u16 = 3;
 pub fn share(height: u16, wants: Wants) -> Rows {
     let mut left = Left(height);
     let mut rows = Rows { bar: left.take(1), ..Rows::default() };
-    let footer = u16::from(wants.footer);
+    let footer = if wants.footer { FOOTER_ROWS } else { 0 };
     rows.message = left.take_whole(BOX_ROWS + footer + 1).min(1);
-    rows.footer = footer.min(rows.message);
+    rows.footer = if rows.message > 0 { footer } else { 0 };
     if let Some(request) = wants.request.filter(|request| request.keys > 0)
         && left.take_whole(request.keys.saturating_add(1)) > 0
     {
