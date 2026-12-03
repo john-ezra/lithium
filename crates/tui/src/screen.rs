@@ -27,7 +27,7 @@ use crate::keys_line::{self, KeysLine};
 use crate::launcher::{Aside, Launched, Launcher, Offer};
 use crate::limits::{self, Form, Said};
 use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
-use crate::list::{Chosen, Here, List, branch_shown, organizing, running_badge, standing_word, state_word};
+use crate::list::{Chosen, Here, List, SPIN_EVERY, branch_shown, organizing, running_badge, standing_word, state_word};
 use crate::machine::{self, At, Changed, Children, Machine, Machines, ProjectAt, ThreadAt};
 use crate::machines_page::{self, MachinesPage};
 use crate::menu::{self, Keyed, Menu};
@@ -374,6 +374,7 @@ pub fn build(
         named: page_keys,
         send: Box::new(send),
         reach,
+        turn: 0,
     }));
     // So that the page the screen starts on is the first that back can go to.
     screen.borrow_mut().moved_to_page();
@@ -402,6 +403,15 @@ pub fn build(
                     screen.draw_over(cx.app());
                 }
                 screen.count_running(cx.app());
+            }
+        }
+    });
+
+    app.set_interval(SPIN_EVERY, {
+        let screen = Rc::downgrade(&screen);
+        move |cx| {
+            if let Some(screen) = screen.upgrade() {
+                screen.borrow_mut().spin(cx.app());
             }
         }
     });
@@ -1050,6 +1060,8 @@ struct Screen {
     named: KeysLine,
     send: Box<dyn FnMut(Machine, ClientMessage) -> bool>,
     reach: Box<dyn Reach>,
+    /// The spinner's steps so far, which every working mark is drawn at.
+    turn: usize,
 }
 
 fn column_said(column: Column, shows: bool) -> String {
@@ -2698,6 +2710,7 @@ impl Screen {
                 .map(|(agent, offered)| offered.provider_accounts(&agent))
                 .unwrap_or_default(),
             now: (self.now)(),
+            turn: self.turn,
         };
         self.details.draw(app, &said)
     }
@@ -3044,6 +3057,18 @@ impl Screen {
         if self.over == Some(Over::Agents) {
             self.draw_over(app);
         } else if self.page_shows() && self.say_details(app) != self.detailed.get() {
+            self.refresh(app);
+        }
+    }
+
+    /// Changes only the working marks: those in the list without drawing its rows again, and the details' by drawing
+    /// them again only while they show one.
+    fn spin(&mut self, app: &App) {
+        self.turn = self.turn.wrapping_add(1);
+        if self.threads_show() {
+            self.list.spin(self.turn);
+        }
+        if self.details.spins() && self.page_shows() && self.say_details(app) != self.detailed.get() {
             self.refresh(app);
         }
     }
@@ -3470,8 +3495,12 @@ impl Screen {
         }
     }
 
+    fn threads_show(&self) -> bool {
+        self.columns.threads > 0 || self.beneath() == Some(Over::List)
+    }
+
     fn draw_threads(&mut self, app: &App) {
-        if self.columns.threads == 0 && self.beneath() != Some(Over::List) {
+        if !self.threads_show() {
             return;
         }
         let (folder, agent, project) = self.here();
