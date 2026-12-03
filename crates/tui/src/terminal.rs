@@ -482,7 +482,7 @@ mod tests {
 
     fn opened(height: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(COVERED, height, earlier());
-        app.press("ctrl+]");
+        app.press("alt+t");
         let size = room(height);
         terminal(&app, 1, screen(size, LISTED));
         settled(&app);
@@ -502,11 +502,11 @@ mod tests {
     }
 
     #[test]
-    fn every_key_but_ctrl_close_bracket_goes_to_the_terminal_and_its_replies_go_as_replies() {
+    fn every_key_but_the_terminals_own_goes_to_the_terminal_and_its_replies_go_as_replies() {
         let (app, sent) = opened(30);
 
         app.type_text("ls");
-        for key in ["enter", "ctrl+c", "esc", "ctrl+p", "ctrl+o", "tab"] {
+        for key in ["enter", "ctrl+c", "esc", "alt+l", "alt+c", "tab"] {
             app.press(key);
         }
         output(&app, b"\x1b[6n");
@@ -514,7 +514,7 @@ mod tests {
         settled(&app);
         settled(&app);
 
-        let expected: Vec<(Vec<u8>, bool)> = [&b"l"[..], b"s", b"\r", b"\x03", b"\x1b", b"\x10", b"\x0f", b"\t"]
+        let expected: Vec<(Vec<u8>, bool)> = [&b"l"[..], b"s", b"\r", b"\x03", b"\x1b", b"\x1bl", b"\x1bc", b"\t"]
             .into_iter()
             .map(|bytes| (bytes.to_vec(), false))
             .chain([(b"\x1b[3;3R".to_vec(), true)])
@@ -526,7 +526,7 @@ mod tests {
     #[test]
     fn what_is_typed_goes_only_to_the_pane_that_has_the_keys() {
         let (app, sent) = showing(200, 30, earlier());
-        app.press("ctrl+]");
+        app.press("alt+t");
         let asked = sent.borrow().iter().find_map(|message| match message {
             ClientMessage::OpenTerminal { size, .. } => Some(*size),
             _ => None,
@@ -535,11 +535,11 @@ mod tests {
         settled(&app);
 
         app.type_text("ls");
-        app.press("f6");
+        app.press("alt+o");
         app.type_text("Half typed");
         let in_thread = settled(&app);
         let typed_before = typed(&sent);
-        app.press("shift+f6");
+        app.press("ctrl+alt+o");
         app.type_text("x");
         settled(&app);
 
@@ -563,23 +563,23 @@ mod tests {
         let (app, sent) = opened(30);
         app.proxy().send(event(ThreadEvent::Terminal { running: true })).unwrap();
 
-        app.press("f6");
+        app.press("alt+o");
         settled(&app);
         app.resize(COVERED - 10, 30);
         settled(&app);
         let while_hidden = sent.borrow().clone();
-        app.press("f6");
+        app.press("alt+o");
         settled(&app);
         let shown = sizes(&sent);
         // Away and back, so that the thread's panes come back with the terminal still hidden.
-        app.press("f6");
+        app.press("alt+o");
         app.press("alt+n");
         settled(&app);
         sent.borrow_mut().clear();
-        app.press("ctrl+[");
+        app.press("alt+-");
         settled(&app);
         let back_hidden = sizes(&sent);
-        app.press("f6");
+        app.press("alt+o");
         settled(&app);
 
         assert_eq!(while_hidden, []);
@@ -659,8 +659,8 @@ mod tests {
         app.click(2, 2 + crate::page::OVER_COMPANION);
         let after = settled(&app);
         let typed_after = typed(&sent);
-        app.press("ctrl+]");
-        app.press("ctrl+]");
+        app.press("alt+t");
+        app.press("alt+t");
 
         assert_eq!(rows(&after), rows(&ended));
         assert_eq!(typed_after, []);
@@ -718,7 +718,7 @@ mod tests {
     fn keys_pressed_while_the_terminal_opens_reach_it_in_order_once_it_has() {
         let (app, sent) = showing(COVERED, 30, earlier());
 
-        app.press("ctrl+]");
+        app.press("alt+t");
         app.type_text("ls");
         for key in ["enter", "ctrl+c", "up"] {
             app.press(key);
@@ -751,7 +751,7 @@ mod tests {
         for (fails, said) in cases {
             let (app, sent) = showing(COVERED, 30, earlier());
 
-            app.press("ctrl+]");
+            app.press("alt+t");
             app.type_text("ls");
             fails(&app);
             let frame = settled(&app);
@@ -769,7 +769,7 @@ mod tests {
         // Focus reporting on, as Vim, Neovim, and tmux ask for.
         let focusing = || screen(size, b"\x1b[?1004h$ ");
 
-        app.press("ctrl+]");
+        app.press("alt+t");
         terminal(&app, 1, focusing());
         settled(&app);
         settled(&app);
@@ -800,7 +800,7 @@ mod tests {
     fn pastes_made_while_the_terminal_opens_reach_it_with_the_keys_in_order() {
         let (app, sent) = showing(COVERED, 30, earlier());
 
-        app.press("ctrl+]");
+        app.press("alt+t");
         app.type_text("a");
         app.paste("one two");
         app.press("enter");
@@ -816,7 +816,7 @@ mod tests {
     #[test]
     fn a_click_that_gives_the_view_focus_is_typing_and_only_the_focus_report_a_reply() {
         let (app, sent) = showing(COVERED, 30, earlier());
-        app.press("ctrl+]");
+        app.press("alt+t");
         let size = room(30);
         terminal(&app, 1, screen(size, b"\x1b[?1000h\x1b[?1006h\x1b[?1004h$ "));
         settled(&app);

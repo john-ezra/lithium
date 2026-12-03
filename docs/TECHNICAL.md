@@ -11,7 +11,7 @@ The daemon knows four agents:
 - `antigravity` is Antigravity, reached through `agy acp`.
 - `test` is a built-in agent that answers every message with the same text. It exists to check Lithium and uses no account.
 
-This page does not describe what each view does. The interface does that itself: Ctrl+K opens its commands, and Alt+K lists every key.
+This page does not describe what each view does. The interface does that itself: Alt+K opens its commands, and Alt+/ lists every key.
 
 ## Installing
 
@@ -95,50 +95,52 @@ A daemon run as a service takes these from the service, not from the shell, as [
 
 ## Keys
 
-Alt+K or F1 shows every key as it is bound now, and what is typed there narrows the list. Ctrl+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.
+Alt+/ or F1 shows every key as it is bound now, and what is typed there narrows the list. Alt+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.
+
+A command's key is Alt and one key, and Ctrl+Alt with the same key is that command's other form. In the projects list a letter alone acts on the marked row. Ctrl keeps what a terminal program means by it everywhere, such as Ctrl+C, Ctrl+V, and Ctrl+F, and Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
 
 The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key. It is a copy of the one table the interface reads, in `crates/tui/src/keys.rs`, so a change to a command there changes its row here.
 
 | Command | Name | Default key | Where |
 | --- | --- | --- | --- |
-| Show the palette | `commandPalette.toggle` | Ctrl+K | Anywhere but the terminal |
-| Show projects | `sidebar.toggle` | Ctrl+P | The page and the list |
+| Show the palette | `commandPalette.toggle` | Alt+K | Anywhere but the terminal |
+| Show projects | `sidebar.toggle` | Alt+L | The page and the list |
 | Stop thread | `thread.stop` | Esc | The page |
-| Put back what was kept | `composer.restoreKept` | Ctrl+R | The page |
+| Put back what was kept | `composer.restoreKept` | Alt+R | The page |
 | Queue message | `composer.sendAlternate` | Alt+Enter | The page |
 | Start in background | `composer.sendBackground` | Alt+Enter, Ctrl+Alt+Enter | A new thread's page |
 | Send and start new thread | `composer.sendAndNewThread` | Ctrl+Alt+Enter | A thread's page |
 | Send waiting message now | `thread.steerQueuedMessage` | Alt+Shift+Enter | The page |
-| Edit waiting message | `thread.editQueuedMessage` | Ctrl+Q | The page |
-| Show changes | `diff.toggle` | Ctrl+O | The page |
-| Show pull request | `pullRequest.toggle` | Ctrl+Alt+P | The page |
-| Edit from here | `thread.rewind` | Ctrl+E | The page |
-| Show agents | `thread.agents` | Ctrl+A | The page |
+| Edit waiting message | `thread.editQueuedMessage` | Alt+Q | The page |
+| Show changes | `diff.toggle` | Alt+C | The page |
+| Show pull request | `pullRequest.toggle` | Alt+P | The page |
+| Edit from here | `thread.rewind` | Alt+E | The page |
+| Show agents | `thread.agents` | Alt+A | The page |
 | Show or hide previous agents in the details column | `thread.previousAgents` | None | A thread's page |
 | Choose model | `modelPicker.toggle` | Alt+M | The page |
 | Choose reasoning effort | `composer.effort` | None | The page |
-| Choose permissions | `composer.mode` | Alt+A | The page |
+| Choose permissions | `composer.mode` | Alt+Y | The page |
 | Choose machine | `composer.host` | Alt+H | A new thread's page |
 | Switch to next machine | `composer.cycleHost` | None | A new thread's page |
-| Choose branch | `composer.branch` | Alt+G | A new thread's page |
-| Start in a new worktree | `composer.workspace` | Ctrl+G | A new thread's page |
-| Toggle terminal | `terminal.toggle` | Ctrl+] | The page |
-| Split pane left and right | `pane.splitRight` | Ctrl+Alt+D | The page and the panes beside it |
-| Split pane top and bottom | `pane.splitDown` | Ctrl+Alt+Shift+D | The page and the panes beside it |
-| Close pane | `rightPanel.close` | Ctrl+Alt+W | The panes beside the page but the terminal |
-| Close terminal | `terminal.close` | Ctrl+Alt+W | The terminal |
-| Zoom pane | `rightPanel.toggleMaximized` | Ctrl+Alt+E | The page and the panes beside it |
+| Choose branch | `composer.branch` | Alt+J | A new thread's page |
+| Start in a new worktree | `composer.workspace` | Alt+W | A new thread's page |
+| Toggle terminal | `terminal.toggle` | Alt+T | The page |
+| Split pane left and right | `pane.splitRight` | Alt+\ | The page and the panes beside it |
+| Split pane top and bottom | `pane.splitDown` | Ctrl+Alt+\ | The page and the panes beside it |
+| Close pane | `rightPanel.close` | Alt+X | The panes beside the page but the terminal |
+| Close terminal | `terminal.close` | Alt+X | The terminal |
+| Zoom pane | `rightPanel.toggleMaximized` | Alt+Z | The page and the panes beside it |
 | Move pane edge left, right, up, or down | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | The page and the panes beside it |
-| Focus next pane | `workspace.focusNext` | F6 | The page and the panes beside it |
-| Focus previous pane | `workspace.focusPrevious` | Shift+F6 | The page and the panes beside it |
-| Choose steps | `thread.calls` | Ctrl+X | The page |
-| Git actions | `git.actions` | Ctrl+G | A thread's page |
-| Open issues | `issues.open` | Ctrl+L | The page |
+| Focus next pane | `workspace.focusNext` | Alt+O | The page and the panes beside it |
+| Focus previous pane | `workspace.focusPrevious` | Ctrl+Alt+O | The page and the panes beside it |
+| Choose steps | `thread.calls` | Alt+V | The page |
+| Git actions | `git.actions` | Alt+G | A thread's page |
+| Open issues | `issues.open` | Alt+I | The page |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V | The page |
 | Find in current thread | `chat.find` | Ctrl+F | The page |
-| Settle or un-settle thread | `thread.settleCurrent` | Ctrl+Alt+S | The page |
-| Go back | `navigation.back` | Ctrl+[ | The page |
-| Go forward | `navigation.forward` | Ctrl+\ | The page |
+| Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page |
+| Go back | `navigation.back` | Alt+- | The page |
+| Go forward | `navigation.forward` | Alt+= | The page |
 | Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | Ctrl+1 to Ctrl+9 | The page and the list |
 | New thread | `chat.new` | N | The list |
 | New thread | `chat.newLocal` | Alt+N | A thread's page |
@@ -155,20 +157,20 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Turn into project | `thread.turnIntoProject` | M | The list |
 | Unarchive thread | `thread.unarchive` | U | The archive |
 | Add project | `project.add` | A | The list |
-| Hide or show the projects column | `sidebar.collapse` | Alt+T | The page and the list |
-| Hide or show the details column | `threadPanel.toggle` | Alt+I | The page and the list |
-| Open settings | `settings.open` | Alt+S | The page and the list |
-| Show keys | `keybindings.toggle` | Alt+K, F1 | Anywhere but the terminal |
+| Hide or show the projects column | `sidebar.collapse` | Alt+; | The page and the list |
+| Hide or show the details column | `threadPanel.toggle` | Alt+' | The page and the list |
+| Open settings | `settings.open` | Alt+, | The page and the list |
+| Show keys | `keybindings.toggle` | Alt+/, F1 | Anywhere but the terminal |
 
 Where two commands share a key, the one that works there and then runs.
 
-Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. Ctrl+1 to Ctrl+9, Ctrl+[, Ctrl+Enter, Alt+Shift+Enter, and Ctrl+Alt+Shift+D are among them. Without it, as under tmux, Shift+Enter arrives as Enter, so Ctrl+J starts a new line there; Ctrl+Enter arrives as Enter, so an agent opens beside its thread, and Enter in its pane opens it as the thread shown; and each Alt key arrives as Esc followed by the key.
+Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. Ctrl+1 to Ctrl+9, Ctrl+Enter, and Alt+Shift+Enter are among them. Without it, as under tmux, Shift+Enter arrives as Enter, so Ctrl+J starts a new line there; Ctrl+Enter arrives as Enter, so an agent opens beside its thread, and Enter in its pane opens it as the thread shown; and each Alt key arrives as Esc followed by the key, which the interface reads as that Alt key.
 
 To change keys, write rules in `keybindings.json` in the state directory. The file is a JSON array, and each rule is a `key`, a `command` by its name in the table above, and, if wanted, a `when`:
 
 ```json
 [
-  { "key": "alt+s", "command": "sidebar.toggle" },
+  { "key": "ctrl+p", "command": "sidebar.toggle" },
   { "key": "ctrl+shift+k", "command": "commandPalette.toggle", "when": "!terminalFocus" }
 ]
 ```
@@ -217,7 +219,7 @@ lithium pair --revoke <number>
 lithium pair --reachable-by (nobody | code | tailscale)
 ```
 
-Settings' Environments, opened with Alt+S, does all of this from the interface.
+Settings' Environments, which Alt+, opens, does all of this from the interface.
 
 Any two machines pair with a code. On one, `lithium pair --allow <name>` prints a code, good once and for five minutes, with a pairing link for each address its daemon listens at. On the other, `lithium pair <name> <ip:port> <code>` or `lithium pair <name> <pairing link>` dials it and proves the code in a Noise handshake, in which each learns the other's key. From then on the two know each other by key. `--revoke <number>` takes a code back before it is used.
 
