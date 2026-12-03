@@ -506,7 +506,7 @@ mod tests {
         let (app, sent) = opened(30);
 
         app.type_text("ls");
-        for key in ["enter", "ctrl+c", "esc", "ctrl+t", "ctrl+o", "tab"] {
+        for key in ["enter", "ctrl+c", "esc", "ctrl+p", "ctrl+o", "tab"] {
             app.press(key);
         }
         output(&app, b"\x1b[6n");
@@ -514,7 +514,7 @@ mod tests {
         settled(&app);
         settled(&app);
 
-        let expected: Vec<(Vec<u8>, bool)> = [&b"l"[..], b"s", b"\r", b"\x03", b"\x1b", b"\x14", b"\x0f", b"\t"]
+        let expected: Vec<(Vec<u8>, bool)> = [&b"l"[..], b"s", b"\r", b"\x03", b"\x1b", b"\x10", b"\x0f", b"\t"]
             .into_iter()
             .map(|bytes| (bytes.to_vec(), false))
             .chain([(b"\x1b[3;3R".to_vec(), true)])

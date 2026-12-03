@@ -230,7 +230,7 @@ impl Interface {
     }
 
     fn list(&self, titles: &[&str]) -> String {
-        self.app.press("ctrl+t");
+        self.app.press("ctrl+p");
         self.once(&format!("the list of {titles:?}"), |frame| {
             lists(frame) && titles.iter().all(|title| frame.contains(title))
         })
