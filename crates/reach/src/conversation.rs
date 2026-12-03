@@ -300,7 +300,7 @@ fn converse_with_the_test_agent(
     terminal.type_keys(CONTROL_O).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for(LINK, WAIT)?;
     terminal.wait_for(CHANGED.trim_end(), WAIT)?;
-    terminal.type_keys(CONTROL_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(CONTROL_P).map_err(|error| format!("cannot type into the interface: {error}"))?;
     // Shows only once the daemon has listed its threads, which may come after the thread has opened.
     terminal.wait_for("› idle", WAIT)?;
     terminal.type_keys(b"d").map_err(|error| format!("cannot type into the interface: {error}"))?;
@@ -413,7 +413,7 @@ const CONTROL_C: &[u8] = b"\x03";
 const CONTROL_BRACKET: &[u8] = b"\x1d";
 const CONTROL_G: &[u8] = b"\x07";
 const CONTROL_O: &[u8] = b"\x0f";
-const CONTROL_T: &[u8] = b"\x14";
+const CONTROL_P: &[u8] = b"\x10";
 const CONTROL_Y: &[u8] = b"\x19";
 const CONTROL_N: &[u8] = b"\x0e";
 const ESCAPE: &[u8] = b"\x1b";
