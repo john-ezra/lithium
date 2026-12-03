@@ -175,7 +175,7 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::Steps, "thread.calls", &["alt+v"], Place::PageOrList, "steps", "Choose steps", &["steps", "calls", "tools", "thinking"]),
     entry(Command::Git, "git.actions", &["alt+g"], Place::PageOrList, "git", "Git actions", &["git", "commit", "push", "pull request"]),
     entry(Command::Issues, "issues.open", &["alt+i"], Place::PageOrList, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"]),
-    entry(Command::Image, "composer.pasteImage", &["ctrl+v"], Place::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"]),
+    entry(Command::Image, "composer.pasteImage", &["ctrl+v", "ctrl+shift+v"], Place::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"]),
     entry(Command::Find, "chat.find", &["ctrl+f"], Place::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"]),
     entry(Command::SettleCurrent, "thread.settleCurrent", &["alt+s"], Place::Page, "settle", "Settle thread", &["settle", "done"]),
     entry(Command::Back, "navigation.back", &["alt+-"], Place::PageOrList, "back", "Go back", &["back", "previous", "history"]),
