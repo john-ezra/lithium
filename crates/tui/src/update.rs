@@ -22,7 +22,7 @@ release, and says which version it is now. Where that installed a newer version,
 running an older one, it names the daemon's threads at work, says that a restart ends their turns and every process in
 the threads' terminals, and asks whether to restart the daemon's service, as lithiumd service restart does, so that the
 daemon runs the newest. With --yes it restarts without asking, as a script, which has no terminal to ask at, needs it
-to. Once the daemon runs the newest, the older versions the install script unpacked are removed.";
+to. After that restart, or where no daemon is running, the older versions the install script unpacked are removed.";
 
 pub struct Update {
     pub installer: Installer,

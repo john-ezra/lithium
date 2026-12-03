@@ -22,16 +22,21 @@ Releases are built for Linux on x86-64 and for macOS on Apple silicon. Lithium u
 - `node`, `git`, and `gh`.
 - The agents you mean to use, each signed in: `claude`, `codex`, and `agy`.
 
-Install it, and have its daemon run from login on:
+Install it:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
+```
+
+The script puts `lithium` and `lithiumd` in `~/.local/bin`, and says so where that folder is not on your `PATH`. With it there, have the daemon run from login on:
+
+```sh
 lithiumd service install
 ```
 
 To upgrade later, run `lithium update`. Nothing upgrades Lithium unasked.
 
-Lithium also installs through [mise](https://mise.jdx.dev). Add it to mise's own settings, `~/.config/mise/config.toml`, and run `mise install` in place of the first line above:
+Lithium also installs through [mise](https://mise.jdx.dev). Add it to mise's own settings, `~/.config/mise/config.toml`, and run `mise install` in place of the script:
 
 ```toml
 [settings]

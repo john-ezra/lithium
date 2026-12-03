@@ -53,7 +53,7 @@ Each line of the mise settings in the README's steps answers to something:
 
 ### Upgrading
 
-To upgrade, run `lithium update`. It has what installed Lithium fetch the newest release, the install script or mise, then offers to restart the daemon's service so that the new version runs. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. Once the daemon runs the newest, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
+To upgrade, run `lithium update`. It has what installed Lithium fetch the newest release, the install script or mise, then offers to restart the daemon's service so that the new version runs. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
 
 ## Running
 
