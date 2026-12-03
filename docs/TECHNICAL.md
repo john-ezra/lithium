@@ -106,25 +106,25 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Show the palette | `commandPalette.toggle` | Alt+K | Anywhere but the terminal |
 | Show projects | `sidebar.toggle` | Alt+L | The page and the list |
 | Stop thread | `thread.stop` | Esc | The page |
-| Put back what was kept | `composer.restoreKept` | Alt+R | The page |
+| Put back what was kept | `composer.restoreKept` | Alt+R | The page and the list |
 | Queue message | `composer.sendAlternate` | Alt+Enter | The page |
 | Start in background | `composer.sendBackground` | Alt+Enter, Ctrl+Alt+Enter | A new thread's page |
 | Send and start new thread | `composer.sendAndNewThread` | Ctrl+Alt+Enter | A thread's page |
 | Send waiting message now | `thread.steerQueuedMessage` | Alt+Shift+Enter | The page |
-| Edit waiting message | `thread.editQueuedMessage` | Alt+Q | The page |
-| Show changes | `diff.toggle` | Alt+C | The page |
-| Show pull request | `pullRequest.toggle` | Alt+P | The page |
-| Edit from here | `thread.rewind` | Alt+E | The page |
-| Show agents | `thread.agents` | Alt+A | The page |
+| Edit waiting message | `thread.editQueuedMessage` | Alt+Q | The page and the list |
+| Show changes | `diff.toggle` | Alt+C | The page and the list |
+| Show pull request | `pullRequest.toggle` | Alt+P | The page and the list |
+| Edit from here | `thread.rewind` | Alt+E | The page and the list |
+| Show agents | `thread.agents` | Alt+A | The page and the list |
 | Show or hide previous agents in the details column | `thread.previousAgents` | None | A thread's page |
-| Choose model | `modelPicker.toggle` | Alt+M | The page |
-| Choose reasoning effort | `composer.effort` | None | The page |
-| Choose permissions | `composer.mode` | Alt+Y | The page |
+| Choose model | `modelPicker.toggle` | Alt+M | The page and the list |
+| Choose reasoning effort | `composer.effort` | None | The page and the list |
+| Choose permissions | `composer.mode` | Alt+Y | The page and the list |
 | Choose machine | `composer.host` | Alt+H | A new thread's page |
 | Switch to next machine | `composer.cycleHost` | None | A new thread's page |
 | Choose branch | `composer.branch` | Alt+J | A new thread's page |
 | Start in a new worktree | `composer.workspace` | Alt+W | A new thread's page |
-| Toggle terminal | `terminal.toggle` | Alt+T | The page |
+| Toggle terminal | `terminal.toggle` | Alt+T | The page and the list |
 | Split pane left and right | `pane.splitRight` | Alt+\ | The page and the panes beside it |
 | Split pane top and bottom | `pane.splitDown` | Ctrl+Alt+\ | The page and the panes beside it |
 | Close pane | `rightPanel.close` | Alt+X | The panes beside the page but the terminal |
@@ -133,19 +133,20 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Move pane edge left, right, up, or down | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | The page and the panes beside it |
 | Focus next pane | `workspace.focusNext` | Alt+O | The page and the panes beside it |
 | Focus previous pane | `workspace.focusPrevious` | Ctrl+Alt+O | The page and the panes beside it |
-| Choose steps | `thread.calls` | Alt+V | The page |
+| Choose steps | `thread.calls` | Alt+V | The page and the list |
 | Git actions | `git.actions` | Alt+G | A thread's page |
-| Open issues | `issues.open` | Alt+I | The page |
+| Open issues | `issues.open` | Alt+I | The page and the list |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V | The page |
-| Find in current thread | `chat.find` | Ctrl+F | The page |
+| Find in current thread | `chat.find` | Ctrl+F | The page and the list |
 | Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page |
-| Go back | `navigation.back` | Alt+- | The page |
-| Go forward | `navigation.forward` | Alt+= | The page |
+| Go back | `navigation.back` | Alt+- | The page and the list |
+| Go forward | `navigation.forward` | Alt+= | The page and the list |
 | Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | Ctrl+1 to Ctrl+9 | The page and the list |
 | New thread | `chat.new` | N | The list |
 | New thread | `chat.newLocal` | Alt+N | A thread's page |
 | New thread without a project | `chat.newWithoutProject` | Ctrl+Alt+N | Anywhere but the terminal |
 | Thread actions | `thread.actions` | . | The list, on a thread |
+| Thread actions | `thread.actionsCurrent` | Alt+. | A thread's page |
 | Delete thread, or remove project | `thread.delete` | D | The list |
 | Rename | `thread.rename` | R | The list |
 | Regenerate title | `thread.regenerateTitle` | G | The list |
@@ -162,7 +163,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Open settings | `settings.open` | Alt+, | The page and the list |
 | Show keys | `keybindings.toggle` | Alt+/, F1 | Anywhere but the terminal |
 
-Where two commands share a key, the one that works there and then runs.
+Where two commands share a key, the one that works there and then runs. Every command of the page but those that send, stop, and paste also runs while the projects list has the keys, and gives the page the keys back first. Alt+N, Alt+S, and Alt+. are the exceptions: in the list the bare key does the same to the marked row.
 
 Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. Ctrl+1 to Ctrl+9, Ctrl+Enter, and Alt+Shift+Enter are among them. Without it, as under tmux, Shift+Enter arrives as Enter, so Ctrl+J starts a new line there; Ctrl+Enter arrives as Enter, so an agent opens beside its thread, and Enter in its pane opens it as the thread shown; and each Alt key arrives as Esc followed by the key, which the interface reads as that Alt key.
 

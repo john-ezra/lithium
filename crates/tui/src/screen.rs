@@ -256,6 +256,7 @@ pub fn build(
         homing,
         over: None,
         under: None,
+        acting: false,
         followed: HashMap::new(),
         following,
         submitted: HashMap::new(),
@@ -935,6 +936,8 @@ struct Screen {
     over: Option<Over>,
     /// Only ever the list. `None` while no dialog shows, or one shows over the panes.
     under: Option<Over>,
+    /// The list has the keys only for the actions of the thread shown, and gives them back once it asks nothing more.
+    acting: bool,
     followed: HashMap<ThreadAt, Thread>,
     /// Nothing about a thread is sent until its connection follows it, as a daemon that came back on other state may
     /// have another conversation under the same number.
@@ -1130,6 +1133,7 @@ fn page_first(command: Command) -> bool {
             | Branch
             | Find
             | SettleCurrent
+            | ThreadActionsCurrent
             | Git
             | Worktree
             | Issues
@@ -1966,22 +1970,34 @@ impl Screen {
             _ => &[],
         };
         let commands: Vec<Command> = shown_by.into_iter().chain(others.iter().copied()).collect();
+        // A question the list asks takes every key itself.
+        let asks = self.list.asks_the_user();
         let pressed = self.pressed(key, |command| match over {
             // A key bound to one of the list's own commands after these is the list's.
-            Over::List => Some(self.works(app, command)),
+            Over::List => Some(self.works(app, command) && !(asks && self.leaves_the_list(command))),
             _ => commands.contains(&command).then_some(true),
         });
         let back = matches!(pressed, Pressed::Runs(command) if Some(command) == shown_by);
         if let Pressed::Runs(command) = pressed
             && !back
-            && commands.contains(&command)
+            && (commands.contains(&command) || self.leaves_the_list(command))
         {
             self.run(app, command);
             return true;
         }
         match over {
             // The app's own keys, such as ctrl+c, still reach it.
-            Over::List => self.list_key(app, key) && !key.matches("ctrl+c"),
+            Over::List => {
+                let acting = std::mem::take(&mut self.acting);
+                let took = self.list_key(app, key) && !key.matches("ctrl+c");
+                if acting && self.over == Some(Over::List) {
+                    match self.list.asks_the_user() {
+                        true => self.acting = true,
+                        false => self.reveal(app),
+                    }
+                }
+                took
+            }
             Over::Chooser => self.chooser_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Branches => self.branches_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Agents => self.agents_key(app, key, back) && !key.matches("ctrl+c"),
@@ -2139,16 +2155,16 @@ impl Screen {
             Command::Terminal => views,
             Command::TerminalClose => in_terminal,
             Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
-                self.over.is_none() && !self.panes.companions().is_empty()
+                self.panes_have_the_screen() && !self.panes.companions().is_empty()
             }
-            Command::SplitRight | Command::SplitDown => self.over.is_none() && views,
+            Command::SplitRight | Command::SplitDown => self.panes_have_the_screen() && views,
             // In the terminal its key closes the shell, and the thread's pane is never closed.
             Command::ClosePane => self.keys_in().is_some_and(|companion| companion != Companion::Terminal),
             // Only where the panes show side by side, zoomed or not.
             Command::ResizePane(_) => {
                 let (middle, height) = self.panes_room(app);
                 let fits = frame::fits(self.panes.tree(), middle, height);
-                self.over.is_none() && !self.panes.companions().is_empty() && fits
+                self.panes_have_the_screen() && !self.panes.companions().is_empty() && fits
             }
             Command::Rewind => self.rewinds(),
             Command::Agents => thread.is_some(),
@@ -2162,6 +2178,9 @@ impl Screen {
             }
             Command::Find => thread.is_some(),
             Command::SettleCurrent => self.shown_summary().is_some_and(|thread| thread.place.archived.is_none()),
+            Command::ThreadActionsCurrent => {
+                !self.starting() && self.shown_id().is_some_and(|thread| self.list.has_row(thread))
+            }
             Command::Git => thread.is_some() && !self.alone(),
             Command::Worktree => choosing && self.offers_workspace(),
             Command::Host | Command::CycleHost => choosing && self.run_on().len() > 1,
@@ -2197,9 +2216,22 @@ impl Screen {
         self.has_views() && !self.alone()
     }
 
+    /// Whether the list answers for the command and runs it: its own commands, while it has the keys.
     fn lists(&self, command: Command) -> bool {
-        let own = matches!(command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings);
-        self.place() == Place::List && keys::entry_of(command).place != Place::Anywhere && !own
+        let own =
+            keys::entry_of(command).place == Place::List || matches!(command, Command::Threads | Command::Jump(_));
+        self.place() == Place::List && own
+    }
+
+    /// Whether a command of the page gives the page the keys back before it runs from the list.
+    fn leaves_the_list(&self, command: Command) -> bool {
+        let stays = matches!(command, Command::ThreadsColumn | Command::DetailsColumn | Command::Settings);
+        let either = keys::entry_of(command).place == Place::PageOrList;
+        self.over == Some(Over::List) && either && !self.lists(command) && !stays
+    }
+
+    fn panes_have_the_screen(&self) -> bool {
+        matches!(self.over, None | Some(Over::List))
     }
 
     fn starts_alone(&self) -> Option<Machine> {
@@ -2233,6 +2265,9 @@ impl Screen {
             let chosen = self.list.run(app, command, &here);
             return self.list_chose(app, chosen);
         }
+        if self.leaves_the_list(command) {
+            self.reveal(app);
+        }
         match command {
             Command::Palette => self.show_search(app, Over::Search),
             Command::Keys => self.show_search(app, Over::Keys),
@@ -2244,6 +2279,15 @@ impl Screen {
             Command::AddProject => {
                 self.show_list(app);
                 self.run(app, command);
+            }
+            Command::ThreadActionsCurrent => {
+                if let Some(thread) = self.shown_id() {
+                    self.show_list(app);
+                    if self.list.mark(thread) {
+                        self.run(app, Command::ThreadActions);
+                        self.acting = self.list.asks_the_user();
+                    }
+                }
             }
             Command::NewLocal => self.new_in_project(app),
             Command::NewWithoutProject => {
@@ -3630,6 +3674,7 @@ impl Screen {
     }
 
     fn cover(&mut self, app: &App, over: Over) {
+        self.acting = false;
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().set_showing(app, false);
         }
@@ -5151,6 +5196,7 @@ impl Screen {
 
     fn reveal(&mut self, app: &App) {
         self.wanted = None;
+        self.acting = false;
         if let Some(over) = self.over.take() {
             self.hide(over);
         }
@@ -6306,7 +6352,7 @@ impl Screen {
             Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
             Command::PreviousAgents if self.previous_open() => "Hide previous agents",
-            _ if self.place() == Place::List => self.list.title(app, command),
+            _ if self.lists(command) => self.list.title(app, command),
             Command::Worktree if self.choice.is_on() => "Start without a worktree",
             Command::SettleCurrent if self.shown_summary().is_some_and(|thread| thread.place.settled.is_some()) => {
                 "Un-settle thread"
