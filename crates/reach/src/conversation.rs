@@ -508,7 +508,8 @@ const LINK: &str = "notes-link";
 /// check's stand-in for the user's shell as its `SHELL`, so that a thread's terminal runs none of the user's; with
 /// the test agent chosen to write what the user's provider would, a thread's title and a worktree's branch's name,
 /// which it cannot; and with `false` in place of `codex` and `agy`, which the daemon starts to ask for the user's
-/// usage limits once a client follows its list, so that no provider's program runs but the stand-in for `claude`.
+/// usage limits once a client follows its list, and of `node` where the Agent SDK is not installed, so that no
+/// provider's program runs but the stand-in for `claude`.
 struct DaemonRuns {
     /// The directory first on the daemon's `PATH`, where the check puts the programs the daemon starts.
     bin: PathBuf,
@@ -517,7 +518,8 @@ struct DaemonRuns {
     git: PathBuf,
     /// Where `git` keeps the programs it starts itself.
     git_programs: PathBuf,
-    /// What the daemon starts as `codex` and as `agy`, which ends at once, saying nothing.
+    /// What the daemon starts as `codex` and as `agy`, and as `node` where the Agent SDK is not installed, which ends
+    /// at once, saying nothing.
     silent: PathBuf,
     /// The directory of the settings `git` is given in place of the user's, and of the files they name.
     settings: PathBuf,
@@ -633,11 +635,13 @@ fn adapter_directory() -> PathBuf {
 
 impl Claude {
     /// The conversation with Claude, with `stand_in` for `claude` and the first `node` on `PATH`, put first on the
-    /// `PATH` the daemon `runs` with, or `None` where the SDK is not installed. Installed at another version than its
-    /// lockfile pins, it is not the SDK to observe.
+    /// `PATH` the daemon `runs` with, or `None` where the SDK is not installed, with `false` put there as `node`
+    /// instead, since the daemon starts the adapter to ask for the user's usage limits in any conversation. Installed
+    /// at another version than its lockfile pins, it is not the SDK to observe.
     fn installed(runs: &DaemonRuns, stand_in: &Path) -> Result<Option<Self>, String> {
         let directory = adapter_directory();
         if pinned_sdk(&directory)?.is_none() {
+            runs.put(&runs.silent, "node")?;
             return Ok(None);
         }
         let here = std::env::current_dir().map_err(|error| format!("cannot learn the working directory: {error}"))?;
