@@ -148,6 +148,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Open issues | `issues.open` | Ctrl+L | The page |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V | The page |
 | Find in current thread | `chat.find` | Ctrl+F | The page |
+| Settle or un-settle thread | `thread.settleCurrent` | Ctrl+Alt+S | The page |
 | Go back | `navigation.back` | Ctrl+[ | The page |
 | Go forward | `navigation.forward` | Ctrl+\ | The page |
 | Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | Ctrl+1 to Ctrl+9 | The page and the list |
