@@ -239,7 +239,7 @@ impl Background {
 
 impl Drop for Background {
     fn drop(&mut self) {
-        self.record.show_commands(Vec::new());
+        self.record.end_commands();
     }
 }
 

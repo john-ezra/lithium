@@ -23,8 +23,7 @@ use crate::guidance::{Guidance, Tools};
 use crate::subagents::Subagents;
 use crate::tools::{Bridge, Issued, Server};
 use lithium_protocol::{
-    Answer, BackgroundCommand, CommandList, Context, ItemId, ItemKind, Limit, ModelList, RuntimeMode, Selection, Takes,
-    ThreadId,
+    Answer, CommandList, Context, ItemId, ItemKind, Limit, ModelList, RuntimeMode, Selection, Takes, ThreadId,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -464,9 +463,6 @@ struct Kept {
     background: bool,
     /// Goes with the adapter, whose program runs the commands, and they with it.
     commands: Option<Background>,
-    /// Those Claude Code last listed, where the thread has yet to be told: Claude, told a command has ended, begins a
-    /// turn on it, and until that turn begins a command it waits for must still hold the thread.
-    untold: Option<Vec<BackgroundCommand>>,
     natives: subagents::Natives,
     usage: usage::Usage,
     /// They go to the adapter as it is read.
@@ -528,7 +524,6 @@ impl Kept {
             held: VecDeque::new(),
             notified: Vec::new(),
             background: false,
-            untold: None,
             commands,
             natives,
             usage: usage::Usage::new(account),
@@ -580,15 +575,8 @@ impl Kept {
 
     fn backgrounded(&mut self, background: translate::Background) {
         self.background = background.works;
-        self.untold = Some(background.commands);
-        if self.notified.is_empty() {
-            self.tell_commands();
-        }
-    }
-
-    fn tell_commands(&mut self) {
-        if let (Some(commands), Some(untold)) = (&self.commands, self.untold.take()) {
-            commands.tell(untold);
+        if let Some(commands) = &self.commands {
+            commands.tell(background.commands);
         }
     }
 
@@ -955,7 +943,6 @@ impl ClaudeAgent {
     /// message up, what it writes is read as [`translate::taking`] says, and a turn it begins meanwhile is held until a
     /// line says whose it is.
     async fn follow(&mut self, mut kept: Kept, turn: &mut Turn, answering: Option<String>) -> Result<(), Unfinished> {
-        kept.tell_commands();
         let mut reading = Reading {
             translator: Translator::answering(answering.clone()),
             items: HashMap::new(),
@@ -1002,7 +989,6 @@ impl ClaudeAgent {
                             turn.taken_up();
                             // Claude took the message up and not a task of its own, of which nothing is left to say.
                             kept.notified.clear();
-                            kept.tell_commands();
                             taking = None;
                             (begun.take().into_iter().flatten().chain([line]).collect(), false)
                         }
