@@ -873,6 +873,7 @@ enum Opening {
 }
 
 const DROPPED: &str = "the link to the daemon dropped before it answered";
+const UNREACHED: &str = "the daemon could not be reached";
 
 const DELETED: &str = "this conversation was deleted";
 
@@ -5115,6 +5116,16 @@ impl Screen {
                     self.list.tell(format!("Not {done}, as the daemon could not be reached."));
                 }
             }
+            Some(Chosen::ArchiveSettled(threads)) => {
+                for thread in threads {
+                    let archive = ClientMessage::Organize { thread: thread.id, change: Organize::Archive };
+                    if (self.send)(thread.machine, archive) {
+                        self.opening(thread.machine).push_back(Opening::Organize(thread.id, Organize::Archive));
+                    } else {
+                        self.list.not_organized(app, thread, &Organize::Archive, UNREACHED);
+                    }
+                }
+            }
             Some(Chosen::TurnIntoProject(thread, title)) => {
                 if (self.send)(thread.machine, ClientMessage::ProjectFromThread { thread: thread.id }) {
                     self.opening(thread.machine).push_back(Opening::ProjectFromThread(title));
@@ -5451,10 +5462,7 @@ impl Screen {
                 self.list.not_removed(At::new(machine, id));
                 self.list.tell(format!("Cannot remove it: {}", shown_reason(app, reason)));
             }
-            Opening::Organize(_, change) => {
-                let (verb, _) = organizing(&change);
-                self.list.tell(format!("Cannot {verb} it: {}", shown_reason(app, reason)));
-            }
+            Opening::Organize(id, change) => self.list.not_organized(app, At::new(machine, id), &change, reason),
             Opening::ChangeAccount if machine == self.accounts_on => {
                 self.accounts.tell(app, reason);
                 self.draw_over(app);
