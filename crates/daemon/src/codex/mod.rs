@@ -308,7 +308,9 @@ impl Commands {
         if new.is_empty() {
             return;
         }
-        self.running.extend(new.into_iter().map(|(id, text)| (id.clone(), BackgroundCommand { text: text.clone() })));
+        // Codex is not woken as one ends, so there is nothing to wait for one by.
+        let told = |text: &String| BackgroundCommand { id: None, text: text.clone(), awaited: false };
+        self.running.extend(new.into_iter().map(|(id, text)| (id.clone(), told(text))));
         self.tell();
     }
 

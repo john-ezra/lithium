@@ -9,7 +9,7 @@ use std::collections::HashSet;
 pub enum RunStatus {
     Queued,
     Running,
-    /// Of a thread, as [`Thread::status`] gives it, also that its tasks hold it.
+    /// Of a thread, as [`Thread::status`] gives it, also that its tasks or a command its agent waits for hold it.
     Waiting,
     Completed,
     Failed,
@@ -88,7 +88,7 @@ impl Thread {
         let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
         let queued = || runs.iter().find(|run| run.status == RunStatus::Queued);
         let latest = runs.iter().rfind(|run| run.status != RunStatus::Queued).map(|run| run.status);
-        let held = || (self.tasks_running() > 0).then_some(RunStatus::Waiting);
+        let held = || (self.tasks_running() > 0 || self.awaits_a_command()).then_some(RunStatus::Waiting);
         let failed = || latest.filter(|status| *status == RunStatus::Failed);
         active.or_else(queued).map(|run| run.status).or_else(failed).or_else(held).or(latest)
     }
@@ -100,7 +100,10 @@ impl Thread {
     /// Held messages wait for the user, so they leave a thread settled.
     pub fn settled(&self) -> bool {
         let told = |task: &Task| task.ended.is_some() && task.delivered.is_some();
-        self.running_turn.is_none() && self.next_waiting().is_none() && self.tasks.iter().all(told)
+        self.running_turn.is_none()
+            && self.next_waiting().is_none()
+            && self.tasks.iter().all(told)
+            && !self.awaits_a_command()
     }
 
     pub fn listed(&self) -> Value {

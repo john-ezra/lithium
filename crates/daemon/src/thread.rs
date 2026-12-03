@@ -469,6 +469,10 @@ impl Thread {
         self.record.lock().turn.is_some()
     }
 
+    pub(crate) fn await_commands(&self, ids: &[String], awaited: bool) -> Vec<String> {
+        self.record.await_commands(ids, awaited)
+    }
+
     pub(crate) fn issues(&self) -> Vec<IssueLink> {
         self.record.lock().thread.issues.clone()
     }
@@ -1415,12 +1419,33 @@ impl Record {
         }
     }
 
-    /// Not recorded in the thread's file, as they run only while the provider's program does.
-    pub(crate) fn show_commands(&self, commands: Vec<BackgroundCommand>) {
+    /// Not recorded in the thread's file, as they run only while the provider's program does. One the agent waits for
+    /// is still waited for while it is among them.
+    pub(crate) fn show_commands(&self, mut commands: Vec<BackgroundCommand>) {
         let mut state = self.lock();
+        let awaited = |id: &Option<String>| state.thread.commands.iter().any(|was| was.awaited && was.id == *id);
+        for command in &mut commands {
+            command.awaited = command.id.is_some() && awaited(&command.id);
+        }
         if state.thread.commands != commands {
             Self::tell_locked(&mut state, ThreadEvent::Commands { commands });
         }
+    }
+
+    /// Those of `ids` that run and can be waited for, which are now waited for or not as `awaited` says.
+    pub(crate) fn await_commands(&self, ids: &[String], awaited: bool) -> Vec<String> {
+        let mut state = self.lock();
+        let (mut commands, mut matched) = (state.thread.commands.clone(), Vec::new());
+        for command in &mut commands {
+            if let Some(id) = command.id.as_ref().filter(|id| ids.contains(id)) {
+                command.awaited = awaited;
+                matched.push(id.clone());
+            }
+        }
+        if state.thread.commands != commands {
+            Self::tell_locked(&mut state, ThreadEvent::Commands { commands });
+        }
+        matched
     }
 
     pub(crate) fn start(&self, starting: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {

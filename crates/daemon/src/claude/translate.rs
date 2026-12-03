@@ -423,6 +423,9 @@ struct Kind {
 
 #[derive(Deserialize)]
 struct Task {
+    /// What Claude Code told Claude the task goes by as it started.
+    #[serde(default, deserialize_with = "lenient")]
+    task_id: Option<String>,
     /// A task that watches rather than works, which Claude Code does not count as working.
     #[serde(default, deserialize_with = "lenient")]
     ambient: Option<bool>,
@@ -456,7 +459,8 @@ impl Background {
             let description = task.description.as_deref().map(str::trim).filter(|text| !text.is_empty());
             description.unwrap_or(UNDESCRIBED).to_owned()
         };
-        let commands = works.iter().filter(|task| command(task)).map(|task| BackgroundCommand { text: text(task) });
+        let told = |task: &Task| BackgroundCommand { id: task.task_id.clone(), text: text(task), awaited: false };
+        let commands = works.iter().filter(|task| command(task)).map(told);
         Self { works: !works.is_empty(), commands: commands.collect() }
     }
 }
