@@ -17,9 +17,9 @@ pub const DETAILS: u16 = 40;
 /// The columns the page keeps before a column shows beside it, as T3 Code keeps its main column 640 pixels.
 pub const PAGE_LEAST: u16 = 80;
 
-/// The columns the page's conversation and message box keep to, in the middle of a page wider, as T3 Code's composer
-/// and timeline keep to its 46rem chat content lane. The terminal's classic width, near both opencode's home prompt of
-/// 75 columns and 46rem in cells of 8 to 9 pixels.
+/// The columns a new thread's message box keeps to, in the middle of a page wider, as opencode's home keeps its prompt
+/// to 75 columns. The terminal's classic width, near both that and T3 Code's 46rem chat content lane in cells of 8 to 9
+/// pixels.
 pub const LANE: u16 = 80;
 
 /// A column that shows beside the page, which the user can hide.
@@ -67,9 +67,11 @@ pub fn share(width: u16, wants: Wants) -> Columns {
     Columns { threads, page, details }
 }
 
-/// The columns of a page `page` columns wide before its lane, and the lane's: at most [`LANE`], in its middle.
-pub fn lane(page: u16) -> (u16, u16) {
-    let lane = page.min(LANE);
+/// The columns of a page `page` columns wide before its lane, and the lane's: for a `new` thread at most [`LANE`], in
+/// its middle, and for one started the whole page, as opencode's session spans its transcript and prompt across all
+/// the room between its sidebars.
+pub fn lane(page: u16, new: bool) -> (u16, u16) {
+    let lane = if new { page.min(LANE) } else { page };
     ((page - lane) / 2, lane)
 }
 

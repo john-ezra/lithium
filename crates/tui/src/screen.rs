@@ -185,7 +185,7 @@ pub fn build(
     let find = FindLine::new(app, &lane);
     let menu = Menu::new(app, &lane, &clicks);
     let body = View::new(app).column();
-    // What shows under the conversation, in the page's lane, as T3 Code's composer keeps to its chat content lane.
+    // What shows under the conversation, or around a new thread's message box, in the page's lane.
     let foot = View::new(app)
         .column()
         .child(&others_row)
@@ -196,8 +196,8 @@ pub fn build(
         .child(&below)
         // A popup over what is above it, out of the foot's flow.
         .child(&menu.view);
-    // The bar and what is under it span the page, as T3 Code's header does, and so does the conversation, as T3 Code's
-    // timeline scrolls from anywhere in its column though what it shows keeps to the lane.
+    // The bar and what is under it span the page, as T3 Code's header does, and so does the conversation, as
+    // opencode's session transcript does.
     let page = View::new(app)
         .column()
         .grow(1.0)
@@ -3553,11 +3553,7 @@ impl Screen {
         self.columns = frame::share(width, wants);
         let beside = self.columns.threads > 0;
         self.room.set(self.columns.page, height);
-        let (before, lane) = frame::lane(self.columns.page);
-        self.lane.set(lane, height);
-        for view in [&self.find.view, &self.foot, &self.hero] {
-            view.margin_edge(Edge::Left, before).width(lane);
-        }
+        self.fit_lane();
         self.beside.set(self.columns.details, height);
         self.details.view.width(self.columns.details).visible(self.columns.details > 0);
         self.threads.set(if beside { self.columns.threads } else { width }, height);
@@ -3568,6 +3564,16 @@ impl Screen {
         self.popup.fit(app, width, height);
         self.popup.view.visible(self.over.is_some_and(Over::pops_up));
         self.list.popup.fit(app, width, height);
+    }
+
+    /// Gives the page's lane its columns, as [`frame::lane`] decides for the thread shown.
+    fn fit_lane(&self) {
+        let (page, height) = self.room.size();
+        let (before, lane) = frame::lane(page, matches!(self.shown, Shown::New(_)));
+        self.lane.set(lane, height);
+        for view in [&self.find.view, &self.foot, &self.hero] {
+            view.margin_edge(Edge::Left, before).width(lane);
+        }
     }
 
     /// What shows under a dialog, or else what has the keyboard: the page, as none, or the view in its place, or the
@@ -4636,6 +4642,7 @@ impl Screen {
             self.hide(under);
         }
         let was = std::mem::replace(&mut self.shown, shown);
+        self.fit_lane();
         // A command a daemon offers in a folder is its own, though another's has a folder of the same path.
         if machine != self.on {
             self.menu.forget();
