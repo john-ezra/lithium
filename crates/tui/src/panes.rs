@@ -96,8 +96,8 @@ impl Node {
         parts[at].0.split(pane, axis, with, part_width, part_height)
     }
 
-    /// Its share and the line beside it go to the part before it, or else the one after, as tmux gives a closed pane's
-    /// room. Returns the nearest pane of the part that took it.
+    /// Its share goes to the part before it, or else the one after, as tmux gives a closed pane's room. Returns the
+    /// nearest pane of the part that took it.
     fn take(&mut self, pane: Pane) -> Option<Pane> {
         let Node::Split(_, parts) = self else { return None };
         let at = parts.iter().position(|(part, _)| part.holds(pane))?;
@@ -106,7 +106,7 @@ impl Node {
         }
         let (_, share) = parts.remove(at);
         let to = at.saturating_sub(1);
-        parts[to].1 = parts[to].1.saturating_add(share).saturating_add(frame::RULE);
+        parts[to].1 = parts[to].1.saturating_add(share);
         let beside = if at > 0 { parts[to].0.last() } else { parts[to].0.first() };
         if parts.len() == 1 {
             *self = parts.remove(0).0;
