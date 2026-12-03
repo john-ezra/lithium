@@ -34,7 +34,7 @@ use crate::menu::{self, Keyed, Menu};
 use crate::notify::{Notifications, Watched};
 use crate::page;
 use crate::panes::{Axis, Companion, Pane, Panes, Toward};
-use crate::pull_request::{self, PullRequestPane};
+use crate::pull_request::{self, PullRequestId, PullRequestPane};
 use crate::recall::{self, Direction};
 use crate::rewind::{self, Rewind};
 use crate::schedules::{self, Schedules};
@@ -932,8 +932,8 @@ struct Screen {
     launcher: Launcher,
     /// One for each child's pane open.
     child_panes: HashMap<ThreadAt, ChildPane>,
-    /// One for each pull request's pane open, by its number.
-    pull_request_panes: HashMap<u64, PullRequestPane>,
+    /// One for each pull request's pane open.
+    pull_request_panes: HashMap<PullRequestId, PullRequestPane>,
     pull_requests_asked: u64,
     rooms: Rooms,
     rules: Text,
@@ -1339,9 +1339,11 @@ impl Screen {
                 }
                 self.refresh(app);
                 match event {
-                    ThreadEvent::PullRequestSynced { number, snapshot, .. } => self.synced(app, *number, snapshot),
+                    ThreadEvent::PullRequestSynced { host, repository, number, snapshot } => {
+                        self.synced(app, PullRequestId::named(host, repository, *number), snapshot);
+                    }
                     ThreadEvent::PullRequestFound { found: Some(found) } if let Some(snapshot) = &found.snapshot => {
-                        self.synced(app, found.number, snapshot);
+                        self.synced(app, PullRequestId::of(found), snapshot);
                     }
                     _ => {}
                 }
@@ -1818,9 +1820,9 @@ impl Screen {
         }
         // A pull request in the details opens as the chooser opens it, whatever has the keys.
         if let Some(Click::Row(row)) = on
-            && let Some(number) = self.details.pointed(row)
+            && let Some(id) = self.details.pointed(row)
         {
-            self.open_pull_request(app, number);
+            self.open_pull_request(app, id);
             return Some(Then::Draw);
         }
         match on {
@@ -1974,7 +1976,7 @@ impl Screen {
                 !key.matches("ctrl+c")
             }
             Companion::Child(id) => self.child_key(app, id, key),
-            Companion::PullRequest(number) => self.pull_request_key(app, number, key, back),
+            Companion::PullRequest(id) => self.pull_request_key(app, id, key, back),
         }
     }
 
@@ -2170,10 +2172,10 @@ impl Screen {
             }
             Command::Terminal => self.show_terminal(app),
             Command::PullRequest => {
-                if let Some(number) = self.current_pull_request() {
-                    match self.panes.shows(Companion::PullRequest(number)) {
-                        true => self.close_companion(app, Companion::PullRequest(number)),
-                        false => self.open_pull_request(app, number),
+                if let Some(id) = self.current_pull_request() {
+                    match self.panes.shows(Companion::PullRequest(id)) {
+                        true => self.close_companion(app, Companion::PullRequest(id)),
+                        false => self.open_pull_request(app, id),
                     }
                 }
             }
@@ -3350,7 +3352,7 @@ impl Screen {
         let page_height = if self.thread_covered() { Length::from(thread.height) } else { Length::Auto };
         self.page.grow(0.0).width(thread.width).height(page_height);
         let children = self.child_panes.keys().map(|id| Companion::Child(*id));
-        let pull_requests = self.pull_request_panes.keys().map(|number| Companion::PullRequest(*number));
+        let pull_requests = self.pull_request_panes.keys().map(|id| Companion::PullRequest(*id));
         let views = [Companion::Changes, Companion::Terminal, Companion::Launcher].into_iter();
         let companions: Vec<Companion> = views.chain(children).chain(pull_requests).collect();
         for companion in companions {
@@ -3409,9 +3411,8 @@ impl Screen {
                 let pane = self.child_panes.get(&id).expect("a child's pane is kept while it is open");
                 (&pane.view, pane.room())
             }
-            Companion::PullRequest(number) => {
-                let pane =
-                    self.pull_request_panes.get(&number).expect("a pull request's pane is kept while it is open");
+            Companion::PullRequest(id) => {
+                let pane = self.pull_request_panes.get(&id).expect("a pull request's pane is kept while it is open");
                 (&pane.view, pane.room())
             }
         }
@@ -4373,44 +4374,39 @@ impl Screen {
                 self.child_panes.insert(id, pane);
                 self.open_child(app, id);
             }
-            Companion::PullRequest(number) => {
-                let Some(conversation) = self.conversation_of(thread) else { return };
-                let conversation = conversation.borrow();
-                let Some(link) = conversation.thread().shown_pull_request(number) else { return };
-                let named = KeysLine::new(&self.keys, &self.clicks);
-                let pane = PullRequestPane::new(app, named, link.host.clone(), link.repository.clone());
-                drop(conversation);
+            Companion::PullRequest(id) => {
+                let pane = PullRequestPane::new(app, KeysLine::new(&self.keys, &self.clicks));
                 self.main.add(&pane.view.absolute());
-                self.pull_request_panes.insert(number, pane);
-                self.read_pull_request(app, number);
+                self.pull_request_panes.insert(id, pane);
+                self.read_pull_request(app, id);
             }
             Companion::Terminal | Companion::Launcher => {}
         }
     }
 
     /// As T3 Code opens the one its panel is asked for: beside the thread, or given the keys where it shows.
-    fn open_pull_request(&mut self, app: &App, number: u64) {
-        let companion = Companion::PullRequest(number);
+    fn open_pull_request(&mut self, app: &App, id: PullRequestId) {
+        let companion = Companion::PullRequest(id);
         if self.panes.shows(companion) {
             return self.keys_to(app, Pane::Companion(companion));
         }
         self.engage(app, companion);
-        if self.pull_request_panes.contains_key(&number) {
+        if self.pull_request_panes.contains_key(&id) {
             self.open_companion(app, companion);
         }
     }
 
-    fn current_pull_request(&self) -> Option<u64> {
+    fn current_pull_request(&self) -> Option<PullRequestId> {
         let Shown::Thread(conversation) = &self.shown else { return None };
-        conversation.borrow().thread().current_pull_request().map(|link| link.number)
+        conversation.borrow().thread().current_pull_request().map(PullRequestId::of)
     }
 
-    fn read_pull_request(&mut self, app: &App, number: u64) {
+    fn read_pull_request(&mut self, app: &App, id: PullRequestId) {
         let Some(thread) = self.shown_id().filter(|thread| self.up(thread.machine)) else { return };
-        let Some(pane) = self.pull_request_panes.get_mut(&number) else { return };
+        let Some(pane) = self.pull_request_panes.get_mut(&id) else { return };
         self.pull_requests_asked += 1;
         let request = self.pull_requests_asked;
-        let (host, repository) = (pane.host.clone(), pane.repository.clone());
+        let ((host, repository), number) = (id.place(), id.number());
         pane.ask(request, (self.now)());
         if !(self.send)(
             thread.machine,
@@ -4423,16 +4419,16 @@ impl Screen {
     fn pull_request_read(&mut self, app: &App, request: u64, said: Result<&PullRequestDetail, &String>) {
         let said = said.map_err(String::as_str);
         let mut panes = self.pull_request_panes.iter_mut();
-        let answered = panes.find_map(|(number, pane)| pane.answered(app, request, said).then_some(*number));
-        if let Some(number) = answered {
-            self.draw_pull_request(app, number);
+        let answered = panes.find_map(|(id, pane)| pane.answered(app, request, said).then_some(*id));
+        if let Some(id) = answered {
+            self.draw_pull_request(app, id);
         }
     }
 
     /// The daemon read it apart from the pane, as it keeps linked pull requests current.
-    fn synced(&mut self, app: &App, number: u64, snapshot: &PullRequestSnapshot) {
-        if self.pull_request_panes.get(&number).is_some_and(|pane| pane.differs(snapshot)) {
-            self.read_pull_request(app, number);
+    fn synced(&mut self, app: &App, id: PullRequestId, snapshot: &PullRequestSnapshot) {
+        if self.pull_request_panes.get(&id).is_some_and(|pane| pane.differs(snapshot)) {
+            self.read_pull_request(app, id);
         }
     }
 
@@ -4442,10 +4438,10 @@ impl Screen {
         if !self.focused || self.away() {
             return;
         }
-        let due: Vec<u64> =
-            self.pull_request_panes.iter().filter(|(_, pane)| pane.due(now)).map(|(number, _)| *number).collect();
-        for number in due {
-            self.read_pull_request(app, number);
+        let due: Vec<PullRequestId> =
+            self.pull_request_panes.iter().filter(|(_, pane)| pane.due(now)).map(|(id, _)| *id).collect();
+        for id in due {
+            self.read_pull_request(app, id);
         }
     }
 
@@ -4456,10 +4452,10 @@ impl Screen {
     /// As T3 Code, on the user's return what was read a while before is read again.
     fn returned(&mut self, app: &App) {
         let now = (self.now)();
-        let stale: Vec<u64> =
-            self.pull_request_panes.iter().filter(|(_, pane)| pane.stale(now)).map(|(number, _)| *number).collect();
-        for number in stale {
-            self.read_pull_request(app, number);
+        let stale: Vec<PullRequestId> =
+            self.pull_request_panes.iter().filter(|(_, pane)| pane.stale(now)).map(|(id, _)| *id).collect();
+        for id in stale {
+            self.read_pull_request(app, id);
         }
     }
 
@@ -4471,29 +4467,29 @@ impl Screen {
         }
     }
 
-    fn pull_request_key(&mut self, app: &App, number: u64, key: &KeyEvent, back: bool) -> bool {
-        let Some(pane) = self.pull_request_panes.get(&number) else { return false };
+    fn pull_request_key(&mut self, app: &App, id: PullRequestId, key: &KeyEvent, back: bool) -> bool {
+        let Some(pane) = self.pull_request_panes.get(&id) else { return false };
         if back || key.matches("escape") {
-            self.close_companion(app, Companion::PullRequest(number));
+            self.close_companion(app, Companion::PullRequest(id));
             return true;
         }
         if key.matches("r") {
-            self.read_pull_request(app, number);
+            self.read_pull_request(app, id);
         } else {
             pane.scroll_key(key);
         }
-        self.draw_pull_request(app, number);
+        self.draw_pull_request(app, id);
         !key.matches("ctrl+c")
     }
 
     /// Its bar names it as the details do, and says how it stands as last read.
-    fn draw_pull_request(&mut self, app: &App, number: u64) {
+    fn draw_pull_request(&mut self, app: &App, id: PullRequestId) {
         let theme = app.theme();
-        let lit = self.keys_in() == Some(Companion::PullRequest(number));
+        let lit = self.keys_in() == Some(Companion::PullRequest(id));
         let bindings = self.keys.borrow();
         let works = |command| self.works(app, command);
         let key = |command| bindings.hint(command, keys::entry_of(command).hint, works);
-        let Some(pane) = self.pull_request_panes.get(&number) else { return };
+        let Some(pane) = self.pull_request_panes.get(&id) else { return };
         let hints = [
             Some(Hint::own("esc", "close")),
             Some(Hint::own("r", "read again")),
@@ -4509,8 +4505,9 @@ impl Screen {
             Shown::Thread(conversation) => Some(conversation.borrow()),
             Shown::New(_) => None,
         };
-        let linked = conversation.as_ref().and_then(|conversation| conversation.thread().shown_pull_request(number));
+        let linked = conversation.as_ref().and_then(|conversation| id.in_thread(conversation.thread()));
         let synced = linked.and_then(|link| link.snapshot.as_ref()).map(|snapshot| snapshot.title.as_str());
+        let number = id.number();
         let title = match pane.title().or(synced) {
             Some(title) => format!("#{number} {}", one_line(app, title)),
             None => format!("Pull request #{number}"),
@@ -4523,7 +4520,7 @@ impl Screen {
             (None, None) => "reading",
         };
         let now = (self.now)();
-        if let Some(pane) = self.pull_request_panes.get_mut(&number) {
+        if let Some(pane) = self.pull_request_panes.get_mut(&id) {
             pane.draw(app, &title, status, lit, hints, now);
         }
     }
@@ -4552,7 +4549,7 @@ impl Screen {
         let (children, ended) = (self.children(), !thread.terminal && self.reachable());
         kept.map(|companion| match companion {
             Companion::Terminal if ended => None,
-            Companion::PullRequest(number) if thread.shown_pull_request(number).is_none() => None,
+            Companion::PullRequest(id) if id.in_thread(thread).is_none() => None,
             companion => companion.map_child(|task| {
                 let id = children.of(thread.tasks.iter().find(|named| named.id == task)?)?;
                 (!self.list.has_listed(id.machine) || self.list.summary(id).is_some()).then_some(id)
@@ -4642,8 +4639,8 @@ impl Screen {
                     pane.view.detach();
                 }
             }
-            Companion::PullRequest(number) => {
-                if let Some(pane) = self.pull_request_panes.remove(&number) {
+            Companion::PullRequest(id) => {
+                if let Some(pane) = self.pull_request_panes.remove(&id) {
                     pane.view.detach();
                 }
             }
@@ -4690,7 +4687,7 @@ impl Screen {
         if let Shown::Thread(conversation) = &self.shown {
             let conversation = conversation.borrow();
             let thread = conversation.thread();
-            let current = thread.current_pull_request().map(|link| link.number);
+            let current = thread.current_pull_request().map(PullRequestId::of);
             for link in thread.shown_pull_requests() {
                 let title = link.snapshot.as_ref().map(|snapshot| one_line(app, &snapshot.title)).unwrap_or_default();
                 let name = if title.is_empty() {
@@ -4698,8 +4695,9 @@ impl Screen {
                 } else {
                     format!("#{} {title}", link.number)
                 };
-                let aside = if current == Some(link.number) { Aside::Letter("p") } else { Aside::Kind("pull request") };
-                others.push(Offer { companion: Companion::PullRequest(link.number), name, aside });
+                let id = PullRequestId::of(link);
+                let aside = if current == Some(id) { Aside::Letter("p") } else { Aside::Kind("pull request") };
+                others.push(Offer { companion: Companion::PullRequest(id), name, aside });
             }
             let reached = self.children();
             for task in thread.tasks.iter().rev() {
@@ -4719,7 +4717,7 @@ impl Screen {
             Some(Launched::Chose(Companion::Changes)) => self.run(app, Command::Changes),
             Some(Launched::Chose(Companion::Terminal)) => self.run(app, Command::Terminal),
             Some(Launched::Chose(Companion::Child(id))) => self.open_beside(app, id),
-            Some(Launched::Chose(Companion::PullRequest(number))) => self.open_pull_request(app, number),
+            Some(Launched::Chose(Companion::PullRequest(id))) => self.open_pull_request(app, id),
             Some(Launched::Chose(Companion::Launcher)) | None => self.draw_companions(app),
         }
     }
@@ -4864,7 +4862,7 @@ impl Screen {
                     self.launcher.draw(app, offers, lit);
                 }
                 Companion::Child(id) => self.draw_child(app, id),
-                Companion::PullRequest(number) => self.draw_pull_request(app, number),
+                Companion::PullRequest(id) => self.draw_pull_request(app, id),
             }
         }
     }
@@ -5932,9 +5930,9 @@ impl Screen {
             self.open_child(app, id);
         }
         if self.on == machine {
-            let pull_requests: Vec<u64> = self.pull_request_panes.keys().copied().collect();
-            for number in pull_requests {
-                self.read_pull_request(app, number);
+            let pull_requests: Vec<PullRequestId> = self.pull_request_panes.keys().copied().collect();
+            for id in pull_requests {
+                self.read_pull_request(app, id);
             }
         }
         if let Shown::New(New { folder, stage: Stage::Starting(starting), .. }) = &self.shown
@@ -5992,9 +5990,9 @@ impl Screen {
                 "Here, in the agent's pane",
                 self.child_panes.get(&id).map(|pane| pane.named.all()).unwrap_or_default(),
             ),
-            None if let Some(Companion::PullRequest(number)) = self.keys_in() => (
+            None if let Some(Companion::PullRequest(id)) = self.keys_in() => (
                 "Here, in the pull request",
-                self.pull_request_panes.get(&number).map(|pane| pane.named.all()).unwrap_or_default(),
+                self.pull_request_panes.get(&id).map(|pane| pane.named.all()).unwrap_or_default(),
             ),
             None if finding => ("Here, on the page", self.named.all()),
             None => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),

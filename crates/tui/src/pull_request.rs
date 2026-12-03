@@ -10,13 +10,15 @@ use crate::limits::duration;
 use crate::list::standing_word;
 use crate::theme;
 use lithium_protocol::{
-    CheckStatus, ChecksStanding, Discussion, PullRequestCheck, PullRequestDetail, PullRequestSnapshot,
-    PullRequestStanding, PullRequestState, Remark, Reviewer, Verdict, checks_standing,
+    CheckStatus, ChecksStanding, Discussion, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
+    PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, Verdict, checks_standing,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::cell::RefCell;
 
 /// As T3 Code reads an open pull request's checks again: sooner while any runs, or before any has shown.
 const RUNNING_EVERY: u64 = 45;
@@ -31,6 +33,77 @@ const AGAIN_AFTER: u64 = 10;
 
 const NO_DESCRIPTION: &str = "_No description provided._";
 
+/// A pull request by what names it: its host, repository, and number, since two repositories may each have one of the
+/// same number. It is passed as cheaply as the other panes' names, by a handle to the name, and saved as the name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PullRequestId(usize);
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Name {
+    host: String,
+    repository: String,
+    number: u64,
+}
+
+thread_local! {
+    /// Each name met, once, at its handle's place.
+    static NAMES: RefCell<Vec<Name>> = const { RefCell::new(Vec::new()) };
+}
+
+impl PullRequestId {
+    pub fn of(link: &PullRequestLink) -> Self {
+        Self::named(&link.host, &link.repository, link.number)
+    }
+
+    pub fn named(host: &str, repository: &str, number: u64) -> Self {
+        Self::of_name(Name { host: host.to_owned(), repository: repository.to_owned(), number })
+    }
+
+    fn of_name(name: Name) -> Self {
+        NAMES.with_borrow_mut(|names| match names.iter().position(|met| *met == name) {
+            Some(at) => Self(at),
+            None => {
+                names.push(name);
+                Self(names.len() - 1)
+            }
+        })
+    }
+
+    fn name<T>(self, read: impl FnOnce(&Name) -> T) -> T {
+        NAMES.with_borrow(|names| read(&names[self.0]))
+    }
+
+    pub fn number(self) -> u64 {
+        self.name(|name| name.number)
+    }
+
+    /// Its host and repository.
+    pub fn place(self) -> (String, String) {
+        self.name(|name| (name.host.clone(), name.repository.clone()))
+    }
+
+    pub fn names(self, link: &PullRequestLink) -> bool {
+        self.name(|name| link.names(&name.host, &name.repository, name.number))
+    }
+
+    /// Of those the thread shows.
+    pub fn in_thread(self, thread: &Thread) -> Option<&PullRequestLink> {
+        thread.shown_pull_requests().iter().find(|link| self.names(link))
+    }
+}
+
+impl Serialize for PullRequestId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.name(|name| name.serialize(serializer))
+    }
+}
+
+impl<'de> Deserialize<'de> for PullRequestId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Name::deserialize(deserializer).map(Self::of_name)
+    }
+}
+
 pub struct PullRequestPane {
     pub view: View,
     bar: View,
@@ -41,8 +114,6 @@ pub struct PullRequestPane {
     keys: Text,
     pub named: KeysLine,
     room: Room,
-    pub host: String,
-    pub repository: String,
     read: Option<PullRequestDetail>,
     /// Why the last read gave nothing, in words for the user.
     failed: Option<String>,
@@ -64,7 +135,7 @@ struct Built {
 }
 
 impl PullRequestPane {
-    pub fn new(app: &App, named: KeysLine, host: String, repository: String) -> Self {
+    pub fn new(app: &App, named: KeysLine) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let bar =
@@ -77,24 +148,7 @@ impl PullRequestPane {
         let view = View::new(app).column().child(&bar).child(&scroll).child(&keys).visible(false);
         let room = Room::new(0, 0);
         let (read, failed, asked, built) = (None, None, None, None);
-        Self {
-            view,
-            bar,
-            title,
-            status,
-            scroll,
-            column,
-            keys,
-            named,
-            room,
-            host,
-            repository,
-            read,
-            failed,
-            asked,
-            asked_at: 0,
-            built,
-        }
+        Self { view, bar, title, status, scroll, column, keys, named, room, read, failed, asked, asked_at: 0, built }
     }
 
     pub fn room(&self) -> &Room {
@@ -127,8 +181,8 @@ impl PullRequestPane {
     pub fn due(&self, now: u64) -> bool {
         let every = match &self.read {
             Some(read) if read.state == PullRequestState::Open => match checks_standing(&read.checks) {
-                None | Some(ChecksStanding::Running) => RUNNING_EVERY,
-                Some(_) => SETTLED_EVERY,
+                Some(standing) if !standing.running() => SETTLED_EVERY,
+                _ => RUNNING_EVERY,
             },
             Some(_) => ENDED_EVERY,
             None => RUNNING_EVERY,
@@ -418,20 +472,18 @@ fn kept(discussion: &Discussion) -> bool {
     !discussion.finished && discussion.remarks.iter().any(|remark| !remark.bot || verdict(remark))
 }
 
-/// As T3 Code sums them up.
+/// As T3 Code words them.
 fn checks_said(checks: &[PullRequestCheck], theme: &Theme) -> (String, Color) {
-    let count = |of: fn(CheckStatus) -> bool| checks.iter().filter(|check| of(check.status)).count();
     let total = checks.len();
-    let (failed, waiting) = (count(CheckStatus::failed), count(|status| status == CheckStatus::ActionRequired));
-    let (pending, passed) =
-        (count(|status| status == CheckStatus::Pending), count(|status| status == CheckStatus::Success));
-    match () {
-        () if total == 0 => ("No checks reported".to_owned(), theme.muted),
-        () if failed > 0 => (format!("{failed} of {total} failing"), theme.error),
-        () if waiting > 0 => (format!("{waiting} {} awaiting action", plural(waiting, "check")), theme.warning),
-        () if pending > 0 => (format!("{pending} of {total} running"), theme.warning),
-        () if passed == total => ("All checks passed".to_owned(), theme.success),
-        () => (format!("{passed} of {total} passing"), theme.success),
+    match checks_standing(checks) {
+        None => ("No checks reported".to_owned(), theme.muted),
+        Some(ChecksStanding::Failing(failed)) => (format!("{failed} of {total} failing"), theme.error),
+        Some(ChecksStanding::AwaitingAction(waiting)) => {
+            (format!("{waiting} {} awaiting action", plural(waiting, "check")), theme.warning)
+        }
+        Some(ChecksStanding::Running(running)) => (format!("{running} of {total} running"), theme.warning),
+        Some(ChecksStanding::Passing(passed)) if passed == total => ("All checks passed".to_owned(), theme.success),
+        Some(ChecksStanding::Passing(passed)) => (format!("{passed} of {total} passing"), theme.success),
     }
 }
 

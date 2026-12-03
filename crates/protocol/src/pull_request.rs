@@ -64,29 +64,38 @@ impl CheckStatus {
     pub fn failed(self) -> bool {
         matches!(self, Self::Failure | Self::Cancelled)
     }
-
-    pub fn running(self) -> bool {
-        matches!(self, Self::Pending | Self::ActionRequired)
-    }
 }
 
-/// How the checks stand together: failing if any failed, else running if any runs, else passing if any passed. `None`
-/// with no check, or none of these.
+/// How the checks stand together, as T3 Code sums them up, each with how many checks stand so: failing if any failed,
+/// else awaiting action if any waits on someone, else running if any runs, else passing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChecksStanding {
-    Failing,
-    Running,
-    Passing,
+    Failing(usize),
+    AwaitingAction(usize),
+    Running(usize),
+    /// Fewer than all where the others were skipped or neutral.
+    Passing(usize),
 }
 
-pub fn checks_standing(checks: &[PullRequestCheck]) -> Option<ChecksStanding> {
-    let any = |of: fn(CheckStatus) -> bool| checks.iter().any(|check| of(check.status));
-    match () {
-        () if any(CheckStatus::failed) => Some(ChecksStanding::Failing),
-        () if any(CheckStatus::running) => Some(ChecksStanding::Running),
-        () if any(|status| status == CheckStatus::Success) => Some(ChecksStanding::Passing),
-        () => None,
+impl ChecksStanding {
+    pub fn running(self) -> bool {
+        matches!(self, Self::AwaitingAction(_) | Self::Running(_))
     }
+}
+
+/// `None` with no check.
+pub fn checks_standing(checks: &[PullRequestCheck]) -> Option<ChecksStanding> {
+    let count = |of: fn(CheckStatus) -> bool| checks.iter().filter(|check| of(check.status)).count();
+    let failed = count(CheckStatus::failed);
+    let waiting = count(|status| status == CheckStatus::ActionRequired);
+    let running = count(|status| status == CheckStatus::Pending);
+    Some(match () {
+        () if checks.is_empty() => return None,
+        () if failed > 0 => ChecksStanding::Failing(failed),
+        () if waiting > 0 => ChecksStanding::AwaitingAction(waiting),
+        () if running > 0 => ChecksStanding::Running(running),
+        () => ChecksStanding::Passing(count(|status| status == CheckStatus::Success)),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,10 +159,5 @@ impl Thread {
         let open = |link: &&PullRequestLink| link.standing().is_none_or(PullRequestStanding::is_open);
         let ended = |link: &&PullRequestLink| link.snapshot.as_ref().and_then(|snapshot| snapshot.ended);
         shown.iter().rev().find(open).or_else(|| shown.iter().max_by_key(ended))
-    }
-
-    /// Of those [`Thread::shown_pull_requests`] holds.
-    pub fn shown_pull_request(&self, number: u64) -> Option<&PullRequestLink> {
-        self.shown_pull_requests().iter().find(|link| link.number == number)
     }
 }

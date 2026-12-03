@@ -3,6 +3,7 @@
 
 use crate::frame;
 use crate::machine::ThreadAt;
+use crate::pull_request::PullRequestId;
 use serde::{Deserialize, Serialize};
 
 /// Each shows in one pane at most, as the daemon keeps one terminal for a thread, so a pane is known by what it shows.
@@ -16,8 +17,8 @@ pub enum Companion<Child = ThreadAt> {
     Launcher,
     /// A thread delegated from the one shown, to read.
     Child(Child),
-    /// One of the thread's pull requests, by its number.
-    PullRequest(u64),
+    /// One of the thread's pull requests.
+    PullRequest(PullRequestId),
 }
 
 impl<Child> Companion<Child> {
@@ -27,7 +28,7 @@ impl<Child> Companion<Child> {
             Companion::Terminal => Companion::Terminal,
             Companion::Launcher => Companion::Launcher,
             Companion::Child(child) => Companion::Child(name(child)?),
-            Companion::PullRequest(number) => Companion::PullRequest(number),
+            Companion::PullRequest(id) => Companion::PullRequest(id),
         })
     }
 }

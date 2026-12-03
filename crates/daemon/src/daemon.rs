@@ -1559,7 +1559,10 @@ mod tests {
     use crate::test_agent::TestAgent;
     use crate::thread::Sent;
     use lithium_protocol::AccountChange;
-    use lithium_protocol::{Attachment, ItemId, ItemKind, Reviewer, ThreadEvent, ThreadState, Verdict};
+    use lithium_protocol::{
+        Attachment, ChecksStanding, ItemId, ItemKind, ThreadEvent, ThreadState, Verdict, checks_standing,
+    };
+    use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2262,13 +2265,17 @@ mod tests {
         let read = daemon.pull_request(thread, "github.com", "owner/repo", 7).unwrap();
         let read = runtime.block_on(read).unwrap();
 
-        let reviewer = |name: &str, verdict, stale| Reviewer { name: name.to_owned(), verdict, stale };
+        let stands: BTreeMap<&str, (Option<Verdict>, bool)> = read
+            .reviewers
+            .iter()
+            .map(|reviewer| (reviewer.name.as_str(), (reviewer.verdict, reviewer.stale)))
+            .collect();
         let reviewers = [
-            reviewer("asked", None, false),
-            reviewer("before", Some(Verdict::Approved), true),
-            reviewer("Now", Some(Verdict::Approved), false),
+            ("asked", (None, false)),
+            ("before", (Some(Verdict::Approved), true)),
+            ("Now", (Some(Verdict::Approved), false)),
         ];
-        assert_eq!(read.reviewers, reviewers);
-        assert_eq!(lithium_protocol::checks_standing(&read.checks), Some(lithium_protocol::ChecksStanding::Failing));
+        assert_eq!(stands, BTreeMap::from(reviewers));
+        assert_eq!(checks_standing(&read.checks), Some(ChecksStanding::Failing(1)));
     }
 }

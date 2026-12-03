@@ -8,6 +8,7 @@ use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
 use crate::limits::{self, Fill, Gauge, Gauged, NOT_YET_KNOWN};
 use crate::list::{Stands, standing_word};
+use crate::pull_request::PullRequestId;
 use lithium_protocol::{Account, BackgroundCommand, Context, Limits, Thread, ThreadState};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -32,8 +33,8 @@ pub struct Details {
     text: Text,
     room: Room,
     among: u64,
-    /// The pull request each row drawn opens, by its number.
-    opens: Rc<RefCell<Vec<Option<u64>>>>,
+    /// The pull request each row drawn opens.
+    opens: Rc<RefCell<Vec<Option<PullRequestId>>>>,
 }
 
 /// As opencode's side panel has them.
@@ -63,8 +64,8 @@ struct Section {
     indent: usize,
     /// Shown whole after the list, or not at all.
     tail: Vec<Line>,
-    /// The pull request each entry opens, by its number; empty where the entries open nothing.
-    opens: Vec<u64>,
+    /// The pull request each entry opens; empty where the entries open nothing.
+    opens: Vec<PullRequestId>,
     /// Whether the session row says it too.
     in_session: bool,
 }
@@ -83,8 +84,8 @@ impl Details {
         Self { view, text, room: room.clone(), among, opens }
     }
 
-    /// The number of the pull request a click on the row opens.
-    pub fn pointed(&self, row: Clicked) -> Option<u64> {
+    /// The pull request a click on the row opens.
+    pub fn pointed(&self, row: Clicked) -> Option<PullRequestId> {
         (row.among == self.among).then(|| self.opens.borrow().get(row.at).copied().flatten()).flatten()
     }
 
@@ -104,7 +105,7 @@ impl Details {
             sections.retain(|section| !section.in_session);
             lines = pen.fitted(&sections, rows).0;
         }
-        let (lines, opens): (Vec<Line>, Vec<Option<u64>>) = lines.into_iter().unzip();
+        let (lines, opens): (Vec<Line>, Vec<Option<PullRequestId>>) = lines.into_iter().unzip();
         *self.opens.borrow_mut() = opens;
         let parted: Span<'static> = "\n".into();
         self.text.set_text(lines.join(&parted));
@@ -118,7 +119,7 @@ impl Section {
     }
 
     /// None if it cannot show in `room` rows. Each row comes with the pull request it opens.
-    fn within(&self, pen: &Pen, room: usize) -> Option<Vec<(Line, Option<u64>)>> {
+    fn within(&self, pen: &Pen, room: usize) -> Option<Vec<(Line, Option<PullRequestId>)>> {
         let room = room.checked_sub(self.head.len() + self.tail.len())?;
         let plain = |lines: &[Line]| lines.iter().cloned().map(|line| (line, None)).collect::<Vec<_>>();
         let mut lines = plain(&self.head);
@@ -151,8 +152,8 @@ struct Pen<'a> {
 
 impl Pen<'_> {
     /// Returns the rows, and how many sections they hold.
-    fn fitted(&self, sections: &[Section], rows: usize) -> (Vec<(Line, Option<u64>)>, usize) {
-        let (mut lines, mut drawn): (Vec<(Line, Option<u64>)>, usize) = (Vec::new(), 0);
+    fn fitted(&self, sections: &[Section], rows: usize) -> (Vec<(Line, Option<PullRequestId>)>, usize) {
+        let (mut lines, mut drawn): (Vec<(Line, Option<PullRequestId>)>, usize) = (Vec::new(), 0);
         for section in sections {
             let gap = usize::from(!lines.is_empty());
             let room = rows.checked_sub(lines.len() + gap);
@@ -269,7 +270,7 @@ impl Pen<'_> {
         };
         let shown = thread.shown_pull_requests();
         let entries: Vec<Vec<Line>> = shown.iter().map(entry).collect();
-        let opens = shown.iter().map(|link| link.number).collect();
+        let opens = shown.iter().map(PullRequestId::of).collect();
         let head = vec![self.heading("Pull requests", None)];
         let (most, tail) = (PULL_REQUESTS_MOST, Vec::new());
         let listed = Section { head, entries, most, indent: 0, tail, opens, in_session: false };
