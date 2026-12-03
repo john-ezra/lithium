@@ -1290,6 +1290,10 @@ impl List {
             (Command::Archive, Some(Spot::Thread(thread))) => {
                 Some(Chosen::Organize { thread, change: Organize::Archive })
             }
+            (Command::Archive, Some(Spot::Settled)) if self.shelving.is_some() => {
+                self.tell("They are being archived already: a daemon has yet to answer.".to_owned());
+                None
+            }
             (Command::Archive, Some(Spot::Settled)) => {
                 let threads = self.on_shelf();
                 let left = threads.iter().filter_map(|at| Some((*at, self.threads.get(at)?.title.clone()))).collect();
