@@ -22,8 +22,8 @@ pub struct Said<'a> {
     /// Each in the message box's words.
     pub runs_on: Option<(String, String)>,
     pub agents: Lineage,
-    /// Their limits show only where the page has no thread.
-    pub accounts: &'a [Account],
+    /// The accounts of the provider the new thread would start on. Their limits show only where the page has no thread.
+    pub accounts: Vec<&'a Account>,
     /// Seconds since the Unix epoch.
     pub now: u64,
 }
@@ -173,7 +173,7 @@ impl Pen<'_> {
             thread.map(|thread| self.context(thread.context)),
             match thread {
                 Some(thread) => self.limits(&thread.limits, said.now),
-                None => self.accounts_limits(said.accounts, said.now),
+                None => self.accounts_limits(&said.accounts, said.now),
             },
             thread.and_then(|thread| self.pull_requests(thread)),
             self.agents(&said.agents),
@@ -225,9 +225,9 @@ impl Pen<'_> {
         Some(Section::whole(head, true))
     }
 
-    fn accounts_limits(&self, accounts: &[Account], now: u64) -> Option<Section> {
+    fn accounts_limits(&self, accounts: &[&Account], now: u64) -> Option<Section> {
         let theme = self.theme;
-        let entry = |account: &Account| {
+        let entry = |account: &&Account| {
             let name = one_line(self.app, &account.name).fg(theme.foreground);
             match (&account.limits, limits::gauged(&account.limits, now, theme)) {
                 (Limits::NotYetKnown, Gauged::Unknown(why)) => Some(vec![self.spread(name, Some(why.fg(theme.muted)))]),

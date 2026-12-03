@@ -845,6 +845,12 @@ impl Offered {
         self.accounts.iter().find(|account| account.id == agent).map_or(agent, |account| account.name.as_str())
     }
 
+    /// The accounts of the agent's provider, the agent's own among them.
+    fn provider_accounts(&self, agent: &str) -> Vec<&Account> {
+        let provider = self.accounts.iter().find(|account| account.id == agent).map(|account| &account.provider);
+        self.accounts.iter().filter(|account| Some(&account.provider) == provider).collect()
+    }
+
     /// `own` is included so that the built-in test agent is offered only where it was asked for.
     fn offered_to_choose(&self, own: Option<&str>) -> Vec<String> {
         let offered =
@@ -2686,7 +2692,11 @@ impl Screen {
             thread: conversation.as_ref().map(|conversation| conversation.thread()),
             runs_on: self.runs_on(app).map(|runs_on| (runs_on.model_and_options(), runs_on.mode)),
             agents: self.agents_of().map(|(_, agents)| agents).unwrap_or_default(),
-            accounts: self.offered(self.on).map_or(&[], |offered| offered.accounts.as_slice()),
+            accounts: self
+                .shown_agent()
+                .zip(self.offered(self.on))
+                .map(|(agent, offered)| offered.provider_accounts(&agent))
+                .unwrap_or_default(),
             now: (self.now)(),
         };
         self.details.draw(app, &said)
