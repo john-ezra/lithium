@@ -127,6 +127,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Show pull request | `pullRequest.toggle` | Ctrl+Alt+P | The page |
 | Edit from here | `thread.rewind` | Ctrl+E | The page |
 | Show agents | `thread.agents` | Ctrl+A | The page |
+| Show or hide previous agents in the details column | `thread.previousAgents` | None | A thread's page |
 | Choose model | `modelPicker.toggle` | Alt+M | The page |
 | Choose reasoning effort | `composer.effort` | None | The page |
 | Choose permissions | `composer.mode` | Alt+A | The page |

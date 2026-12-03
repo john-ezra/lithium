@@ -319,6 +319,7 @@ pub fn build(
         session_room: Cell::new(false),
         details,
         detailed: Cell::new(false),
+        previous_agents: None,
         now,
         composer,
         message_box,
@@ -1012,6 +1013,8 @@ struct Screen {
     details: Details,
     /// The details then say all the session row would, so the row is not drawn.
     detailed: Cell<bool>,
+    /// The thread whose ended agents list in the details, as T3 Code keeps them open for one thread at a time.
+    previous_agents: Option<ThreadAt>,
     /// Seconds since the Unix epoch.
     now: Rc<dyn Fn() -> u64>,
     composer: View,
@@ -1131,6 +1134,7 @@ fn page_first(command: Command) -> bool {
             | Worktree
             | Issues
             | Agents
+            | PreviousAgents
             | Back
             | Forward
             | Jump(_)
@@ -1868,11 +1872,15 @@ impl Screen {
             }
             return None;
         }
-        // A pull request in the details opens as the chooser opens it, whatever has the keys.
+        // A pull request in the details opens as the chooser opens it, and the previous agents' row runs their command,
+        // whatever has the keys.
         if let Some(Click::Row(row)) = on
-            && let Some(id) = self.details.pointed(row)
+            && let Some(press) = self.details.pointed(row)
         {
-            self.open_pull_request(app, id);
+            match press {
+                details::Press::PullRequest(id) => self.open_pull_request(app, id),
+                details::Press::PreviousAgents => self.run(app, Command::PreviousAgents),
+            }
             return Some(Then::Draw);
         }
         match on {
@@ -2134,6 +2142,10 @@ impl Screen {
             }
             Command::Rewind => self.rewinds(),
             Command::Agents => thread.is_some(),
+            Command::PreviousAgents => {
+                let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
+                self.columns.details > 0 && previous()
+            }
             Command::Model | Command::Effort | Command::Mode => {
                 let chooses = self.selection().is_some() && self.shown_agent().is_some();
                 reachable && !self.starting() && chooses && !subagent
@@ -2273,6 +2285,10 @@ impl Screen {
             }
             Command::Rewind => self.cover(app, Over::Rewind),
             Command::Agents => self.cover(app, Over::Agents),
+            Command::PreviousAgents => {
+                self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
+                self.draw(app);
+            }
             Command::Model => self.show_models(app, false),
             Command::Effort => self.show_models(app, true),
             Command::Mode => self.show_modes(app),
@@ -2760,6 +2776,7 @@ impl Screen {
                 .unwrap_or_default(),
             now: (self.now)(),
             turn: self.turn,
+            previous_open: self.previous_open(),
         };
         self.details.draw(app, &said)
     }
@@ -3289,6 +3306,10 @@ impl Screen {
             Shown::Thread(conversation) => Some(At::new(self.on, conversation.borrow().thread().id)),
             Shown::New(_) => None,
         }
+    }
+
+    fn previous_open(&self) -> bool {
+        self.previous_agents.is_some_and(|thread| Some(thread) == self.shown_id())
     }
 
     fn shown_summary(&self) -> Option<&ThreadSummary> {
@@ -6246,6 +6267,7 @@ impl Screen {
         match command {
             Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
+            Command::PreviousAgents if self.previous_open() => "Hide previous agents",
             _ if self.place() == Place::List => self.list.title(app, command),
             Command::Worktree if self.choice.is_on() => "Start without a worktree",
             Command::SettleCurrent if self.shown_summary().is_some_and(|thread| thread.place.settled.is_some()) => {

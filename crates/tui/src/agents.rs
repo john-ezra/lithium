@@ -61,10 +61,6 @@ impl Lineage {
         self.previous.iter().filter(|agent| agent.state == "failed").count()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.related.is_empty() && self.active.is_empty() && self.previous.is_empty()
-    }
-
     pub fn heading(&self) -> String {
         match self.running() {
             0 => "Agents".to_owned(),
