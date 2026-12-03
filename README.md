@@ -19,7 +19,7 @@ Lithium has no account of its own and sends no analytics or usage data to anyone
 
 Releases are built for Linux on x86-64 and for macOS on Apple silicon. Lithium installs through [mise](https://mise.jdx.dev), and it uses these from your `PATH` without installing any of them:
 
-- `node` with its `npm`, `git`, and `gh`.
+- `node`, `git`, and `gh`.
 - The agents you mean to use, each signed in: `claude`, `codex`, and `agy`.
 
 Add Lithium to mise's own settings, `~/.config/mise/config.toml`:
@@ -29,7 +29,7 @@ Add Lithium to mise's own settings, `~/.config/mise/config.toml`:
 versions_host_exclude = ["john-ezra/lithium"]
 
 [tools]
-"github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s", postinstall = 'cd "$MISE_TOOL_INSTALL_PATH/lib/claude" && npm ci' }
+"github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s" }
 ```
 
 Then install it, and have its daemon run from login on:
