@@ -1,16 +1,6 @@
-//! Telling the user that a thread wants them, as T3 Code's thread notifications do: when a thread's turn completes,
-//! when one fails, and when one comes to ask the user's permission or questions, by the terminal's bell, by a desktop
-//! notification the terminal shows, or both, as the user chooses. A thread a task was delegated to is not watched on
-//! its own: its parent's row asks for what it asks.
-//!
-//! What a thread was is noted each time the list changes, and a thread first seen is noted without a word, so that
-//! nothing is told of what came before the interface saw it. The bell rings once for all that one change tells, and
-//! a desktop notification shows for each only while the terminal says it is not focused. Nothing runs to tell the
-//! user: the bell and the notification are written to the terminal, which shows a notification only where it says it
-//! takes them.
-//!
-//! The choice is kept on this machine, as T3 Code keeps it for each device, in `notifications` in Lithium's state
-//! directory, as one word, and starts off, as T3 Code's does.
+//! A thread first seen is noted without a word, so nothing is told of what came before the interface saw it. Nothing
+//! runs to tell the user: the bell and the notification are written to the terminal. The choice is kept as one word in
+//! `notifications` in Lithium's state directory.
 
 use crate::fit::one_line;
 use crate::machine::ThreadAt;
@@ -20,7 +10,6 @@ use opentui::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// How the user is told, as T3 Code's setting offers it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
@@ -31,10 +20,9 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Every way, in the order T3 Code's setting offers them.
     pub const ALL: [Mode; 4] = [Mode::Off, Mode::Notifications, Mode::Sound, Mode::NotificationsWithSound];
 
-    /// The word the choice is kept by, T3 Code's own.
+    /// The word the choice is kept by on disk.
     fn word(self) -> &'static str {
         match self {
             Mode::Off => "off",
@@ -48,7 +36,6 @@ impl Mode {
         Mode::ALL.into_iter().find(|mode| mode.word() == word).unwrap_or_default()
     }
 
-    /// What T3 Code calls it.
     pub fn label(self) -> &'static str {
         match self {
             Mode::Off => "Off",
@@ -67,17 +54,14 @@ impl Mode {
     }
 }
 
-/// A thread's row, as the notifications watch it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Watched {
     pub state: ThreadState,
-    /// Whether it, or a thread under it, asks the user.
+    /// Includes a thread under it.
     pub asks: bool,
-    /// Whether it has finished since the user last saw it.
     pub unseen: bool,
 }
 
-/// Why the user is told of a thread, by T3 Code's titles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
     Completed,
@@ -94,9 +78,7 @@ impl Why {
         }
     }
 
-    /// Why a thread that was `before` and is `now` tells the user, if it does.
     fn between(before: Watched, now: Watched) -> Option<Self> {
-        // A thread its tasks held is told of once they end, as T3 Code announces a run only once nothing holds it.
         let ran = crate::list::runs(before.state);
         match () {
             () if now.asks && !before.asks => Some(Why::Input),
@@ -107,17 +89,12 @@ impl Why {
     }
 }
 
-/// Where the user is told: the terminal, or a test's record.
 pub trait Tell {
-    /// Rings the terminal's bell.
     fn ring(&mut self, app: &App);
-    /// Shows a desktop notification titled `title`, saying `body`.
     fn show(&mut self, app: &App, title: &str, body: &str);
-    /// Whether the terminal says it shows desktop notifications.
     fn shows(&self, app: &App) -> bool;
 }
 
-/// The terminal the interface runs in.
 pub struct Terminal;
 
 impl Tell for Terminal {
@@ -136,22 +113,18 @@ impl Tell for Terminal {
 
 pub struct Notifications {
     mode: Mode,
-    /// Where the choice is kept, if anywhere.
     file: Option<PathBuf>,
-    /// Each row's thread as the list last showed it.
     watched: HashMap<ThreadAt, Watched>,
     tell: Box<dyn Tell>,
 }
 
 impl Notifications {
-    /// Notifications told through `tell`, chosen as `notifications` in the state directory `state` keeps it.
     pub fn in_state(state: &Path, tell: Box<dyn Tell>) -> Self {
         let file = state.join("notifications");
         let mode = std::fs::read_to_string(&file).map_or(Mode::Off, |word| Mode::from_word(word.trim()));
         Self { mode, file: Some(file), watched: HashMap::new(), tell }
     }
 
-    /// Notifications told through `tell`, off and kept nowhere, as where no state directory can be named.
     pub fn kept_nowhere(tell: Box<dyn Tell>) -> Self {
         Self { mode: Mode::Off, file: None, watched: HashMap::new(), tell }
     }
@@ -160,23 +133,18 @@ impl Notifications {
         self.mode
     }
 
-    /// Chooses `mode`, and keeps it; but not one with desktop notifications where the terminal says it shows none, as
-    /// T3 Code will not choose those where the browser cannot show them, and then says why not.
     pub fn choose(&mut self, app: &App, mode: Mode) -> Option<&'static str> {
         if mode.desktop() && !self.tell.shows(app) {
             return Some("This terminal shows no desktop notifications. Sound only is still available.");
         }
         self.mode = mode;
         if let Some(file) = &self.file {
-            // As T3 Code's storage drops a write it cannot make, the choice holds until the interface ends.
+            // A write that fails is dropped; the choice holds until the interface ends.
             let _ = keep(file, mode.word());
         }
         None
     }
 
-    /// Notes each row's thread as `rows` now give it, by its machine and id, its title, and how it stands, and tells the user of
-    /// those that have come to want them, if the user chose to be told, with desktop notifications only while the
-    /// terminal is not `focused`.
     pub fn watch<'a>(&mut self, app: &App, focused: bool, rows: impl Iterator<Item = (ThreadAt, &'a str, Watched)>) {
         let mut told = Vec::new();
         let mut watched = HashMap::new();
@@ -206,7 +174,6 @@ impl Notifications {
     }
 }
 
-/// Writes `word` as the whole of `file`, in a folder private to the user.
 fn keep(file: &Path, word: &str) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     if let Some(folder) = file.parent() {

@@ -15,7 +15,6 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::num::NonZeroU32;
 
-/// Encodes `message`, checks it is exactly one line, and decodes it back.
 fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(message: &T) {
     let line = encode(message);
     let text = std::str::from_utf8(&line).expect("a line is UTF-8");
@@ -648,8 +647,6 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     }
 }
 
-/// A window of a limit tells something or it is not read: one that says neither how much is used nor when it resets,
-/// or a use past the whole of the window, refuses the line, as does a window named in any words at all.
 #[test]
 fn a_limit_is_read_only_when_it_says_a_use_or_a_reset_and_only_by_a_window_of_lithiums_own() {
     let read = |limit: serde_json::Value| serde_json::from_value::<Limit>(limit).map(|limit| limit.used());
@@ -668,10 +665,6 @@ fn a_limit_is_read_only_when_it_says_a_use_or_a_reset_and_only_by_a_window_of_li
     assert_eq!(said, [Some(Some(Used::try_from(40).unwrap())), Some(None), None, None, None, None, None]);
 }
 
-/// A use is said in whole percent, which is 100 only once all of the window is used, and a number that is no use of
-/// a window is not said, from whichever provider it comes.
-/// A setting that is only white space says nothing, so it is read as one not said, as a thread's file written before
-/// that was held may hold it.
 #[test]
 fn a_blank_setting_is_read_as_one_not_said() {
     let read = |line: &str| decode::<Settings>(line).unwrap();
@@ -711,8 +704,6 @@ fn an_item_that_fails_stands_failed_and_the_others_are_untouched() {
     assert_eq!(states, [ItemState::Failed, ItemState::Open]);
 }
 
-/// A message waits apart from the conversation, so the turn running when it was sent keeps adding to the
-/// conversation above it, and it joins the conversation only when its own turn starts.
 #[test]
 fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items_before_it() {
     let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
@@ -769,8 +760,6 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
     assert_eq!((thread.waiting.len(), thread.running_turn), (0, Some(ItemId(1))));
 }
 
-/// A turn the agent starts by itself answers no message, so the agent's reason for it opens it in the conversation
-/// and names it, as a message names the turn that answers it, and a message sent meanwhile waits behind it.
 #[test]
 fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
     let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
@@ -833,7 +822,6 @@ fn the_hello_is_the_same_line_in_every_version() {
     assert_eq!(decode::<Hello>("{\"protocol\":9,\"added_later\":true}").unwrap(), Hello { protocol: 9 });
 }
 
-/// The daemon names a stored file by its hash, so a hash is read only in its one written form.
 #[test]
 fn a_content_hash_is_written_as_64_lowercase_hex_digits_and_read_only_in_that_form() {
     let hash = ContentHash(std::array::from_fn(|n| n as u8 * 8));
@@ -846,8 +834,6 @@ fn a_content_hash_is_written_as_64_lowercase_hex_digits_and_read_only_in_that_fo
     }
 }
 
-/// An identifier is read only in the one form it is written in, so that no other spelling of it names another message,
-/// and one is made only from the system's randomness, each new: 128 bits, which a thousand made at once never repeat.
 #[test]
 fn a_send_id_is_32_lowercase_hex_digits_each_made_new_and_read_only_in_that_form() {
     let made: Vec<SendId> = (0..1000).map(|_| SendId::new().unwrap()).collect();
@@ -867,8 +853,6 @@ fn a_send_id_is_32_lowercase_hex_digits_each_made_new_and_read_only_in_that_form
     assert!(decode::<SendId>("7").is_err(), "a number was read as an identifier");
 }
 
-/// A thread holds a message by the identifier its client sent it with, waiting and once it joins the conversation,
-/// so a client can tell which of its messages a thread took without looking at their text.
 #[test]
 fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
     let (first, second, never) = (SendId::new().unwrap(), SendId::new().unwrap(), SendId::new().unwrap());
@@ -912,8 +896,6 @@ fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
     assert_eq!((thread.items[0].text.as_str(), thread.items[0].send_id), ("Same", Some(first)));
 }
 
-/// What a line held may be conversation, and a decode error ends up in a log, so the error keeps only how the line
-/// failed and where.
 #[test]
 fn a_line_that_does_not_decode_is_described_by_how_and_where_it_failed_never_by_what_it_held() {
     for (line, how) in [
@@ -933,8 +915,6 @@ fn a_line_that_does_not_decode_is_described_by_how_and_where_it_failed_never_by_
     }
 }
 
-/// A request stays open until it is answered, and then holds the answer, so a client that comes later sees it, with
-/// the call it is about.
 #[test]
 fn a_request_holds_the_call_it_is_about_and_then_its_answer() {
     let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
@@ -972,8 +952,7 @@ fn a_request_holds_the_call_it_is_about_and_then_its_answer() {
     );
 }
 
-/// Every value from `first` that `next` leads to, in order. Each `next` matches every variant, so a variant added to
-/// the protocol is not one the round trip can leave out.
+/// Each `next` matches every variant, so that a variant added to the protocol cannot be left out of the round trip.
 fn every<T>(first: T, next: impl Fn(&T) -> Option<T>) -> Vec<T> {
     let mut all = vec![first];
     while let Some(after) = next(all.last().expect("never empty")) {

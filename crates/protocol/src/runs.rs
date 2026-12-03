@@ -1,23 +1,15 @@
-//! A thread's turns as T3 Code's thread tools tell them, as runs: each opened by an item, the user's message or the
-//! agent's reason for starting one by itself, and named by it, in the order they began, followed by the messages that
-//! wait, each a run queued. What the daemon's tools and `lithium thread` say of a thread is read from here, so that
-//! both say the same.
-//!
-//! A message the user sends into a running turn joins that turn's run and opens none of its own, as T3 Code tells a
-//! steer as part of the run it was sent into, so runs begin only at [`Thread::turns`].
+//! What the daemon's tools and `lithium thread` say of a thread is read from here, so that both say the same. A message
+//! steered into a running turn joins that turn's run, so runs begin only at [`Thread::turns`].
 
 use crate::{Head, Item, ItemId, ItemKind, ItemState, Task, Thread, ThreadState};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-/// Where a run stands, in T3 Code's words for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
-    /// Its message waits for the turns before it.
     Queued,
     Running,
-    /// It runs, and waits for the user to answer a permission request or reply to questions; of a thread, as
-    /// [`Thread::status`] tells it, also that its tasks hold it.
+    /// Of a thread, as [`Thread::status`] gives it, also that its tasks hold it.
     Waiting,
     Completed,
     Failed,
@@ -36,26 +28,23 @@ impl RunStatus {
         }
     }
 
-    /// Whether the run has ended, so that nothing more comes of it.
     pub fn ended(self) -> bool {
         matches!(self, RunStatus::Completed | RunStatus::Failed | RunStatus::Interrupted)
     }
 }
 
-/// One of a thread's runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
-    /// The item that opened it, or the waiting message it is to answer.
+    /// For a queued run, the waiting message it is to answer.
     pub id: ItemId,
-    /// Its place among the thread's runs, counting from 1.
+    /// Counting from 1.
     pub ordinal: u32,
     pub status: RunStatus,
-    /// Where its items are among the thread's, from the one that opened it to the next run's: none for one queued.
+    /// Empty for a queued run.
     pub items: std::ops::Range<usize>,
 }
 
 impl Thread {
-    /// The thread's runs, in the order they began, then those queued, in the order they wait.
     pub fn runs(&self) -> Vec<Run> {
         let opened: HashSet<ItemId> = self.turns.iter().copied().collect();
         let starts: Vec<usize> =
@@ -82,7 +71,6 @@ impl Thread {
         runs
     }
 
-    /// Where the run opened by `id`, whose items are `items`, stands.
     fn run_status(&self, id: ItemId, items: &[Item]) -> RunStatus {
         if self.running_turn == Some(id) {
             let asks = |item: &Item| item.kind.asks_the_user() && item.state == ItemState::Open;
@@ -95,9 +83,6 @@ impl Thread {
         }
     }
 
-    /// Where the thread stands, as T3 Code's thread tools say: as its run that runs, or else its first run queued,
-    /// or else its last run if it failed, or else waiting while a task of its has yet to end, as T3 Code's background
-    /// work holds a thread, or else its last run, or `None`, idle, before any.
     pub fn status(&self) -> Option<RunStatus> {
         let runs = self.runs();
         let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
@@ -108,20 +93,16 @@ impl Thread {
         active.or_else(queued).map(|run| run.status).or_else(failed).or_else(held).or(latest)
     }
 
-    /// How many permission requests and questions wait for the user's answer.
     pub fn pending_requests(&self) -> usize {
         self.items.iter().filter(|item| item.kind.asks_the_user() && item.state == ItemState::Open).count()
     }
 
-    /// Whether the thread has settled: no turn runs, no message waits but those held, which wait for the user as T3
-    /// Code's held queue does, and every task it delegated has ended and been told of, so nothing more is to come of
-    /// what it was asked.
+    /// Held messages wait for the user, so they leave a thread settled.
     pub fn settled(&self) -> bool {
         let told = |task: &Task| task.ended.is_some() && task.delivered.is_some();
         self.running_turn.is_none() && self.next_waiting().is_none() && self.tasks.iter().all(told)
     }
 
-    /// The thread as a list of threads gives it.
     pub fn listed(&self) -> Value {
         let selection = self.selection.as_ref();
         let model = selection.and_then(|selection| selection.model.as_ref()).map(|model| model.id.as_str());
@@ -144,8 +125,6 @@ impl Thread {
         })
     }
 
-    /// The thread as a read of it gives it: as a list does, and where its folder stands, its active run, how many
-    /// runs it has had, and how many requests wait for the user.
     pub fn detail(&self) -> Value {
         let runs = self.runs();
         let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
@@ -162,13 +141,11 @@ impl Thread {
     }
 }
 
-/// Whether an item of `kind` is a message, as a read of a thread's messages gives them: the user's, the agent's
-/// replies, and the daemon's telling the agent of ended tasks.
+/// [`ItemKind::Wake`] is the daemon telling the agent of ended tasks.
 pub fn is_message(kind: ItemKind) -> bool {
     matches!(kind, ItemKind::UserMessage | ItemKind::AssistantText | ItemKind::Wake)
 }
 
-/// The name T3 Code's thread tools give an item of `kind`.
 pub fn item_type(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::UserMessage => "user_message",
@@ -185,7 +162,6 @@ pub fn item_type(kind: ItemKind) -> &'static str {
     }
 }
 
-/// The name T3 Code's thread tools give where `item` stands.
 pub fn item_status(item: &Item) -> &'static str {
     match item.state {
         ItemState::Open if item.kind.asks_the_user() => "waiting",
@@ -216,8 +192,6 @@ mod tests {
         thread.runs().iter().map(|run| (run.id.0, run.status)).collect()
     }
 
-    /// A message the user sends into a running turn is answered by that turn, so it is told as part of its run, which
-    /// runs until the turn ends; one that waits for a turn of its own is a run of its own.
     #[test]
     fn a_message_steered_into_a_running_turn_is_part_of_its_run() {
         let mut thread = Thread::new(ThreadId(1), "test", "/");

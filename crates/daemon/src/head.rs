@@ -1,6 +1,4 @@
-//! Where each thread's folder stands in Git, kept in the thread as Git last said. It is read when asked, as when a
-//! client opens the thread or lists the daemon's threads, and whenever one of the thread's turns ends, and never by
-//! polling: one read at a time for each thread, and one for all the asking that came while one was running.
+//! Never polled: one read at a time for each thread, and one more for all the asking that came while one was running.
 
 use crate::git::Git;
 use crate::thread::Thread;
@@ -10,13 +8,11 @@ use std::sync::{Arc, Weak};
 use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
 use tokio::sync::mpsc;
 
-/// What asks for one thread's folder to be read.
 #[derive(Clone)]
 pub(crate) struct Heads(mpsc::UnboundedSender<()>);
 
 impl Heads {
-    /// Starts reading where `thread`'s folder stands with `git` whenever asked and whenever a turn of the thread ends,
-    /// until the thread or this is gone. Must be called inside a Tokio runtime.
+    /// Runs until the thread or this is gone. Must be called inside a Tokio runtime.
     pub(crate) fn follow(thread: &Arc<Thread>, git: Git) -> Self {
         Self::follow_with(thread, move |folder| {
             let git = git.clone();
@@ -24,7 +20,6 @@ impl Heads {
         })
     }
 
-    /// Starts reading as [`Self::follow`] does, with `head`, which says where a folder stands.
     fn follow_with<F: Future<Output = Option<Head>> + Send + 'static>(
         thread: &Arc<Thread>,
         head: impl Fn(PathBuf) -> F + Send + 'static,
@@ -36,7 +31,7 @@ impl Heads {
         Self(asking)
     }
 
-    /// Asks where the folder stands now. The thread is told once Git has said, if Git says otherwise than before.
+    /// The thread is told once Git has said, and only if Git says otherwise than before.
     pub(crate) fn read(&self) {
         // The reader ends only with the thread, after which no one can ask.
         let _ = self.0.send(());
@@ -89,8 +84,6 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::Semaphore;
 
-    /// However many turns end, and however often a read is asked for, while a read is running, one more read is
-    /// enough to say where the folder stands after all of them.
     #[tokio::test(flavor = "multi_thread")]
     async fn every_ask_and_every_turns_end_during_a_read_are_answered_by_one_more_read() {
         let directory = TestDirectory::new();

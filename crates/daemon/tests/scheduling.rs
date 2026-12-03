@@ -1,5 +1,3 @@
-//! Scheduled tasks, as a client adds them: the daemon runs each at its time, and keeps them across its restarts.
-
 mod client;
 
 use client::{Client, Run, SocketPath};
@@ -10,10 +8,9 @@ use lithiumd::{Agent, Agents, Start, Turn, TurnFuture};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Each message an agent was given, with when, in milliseconds since the Unix epoch.
+/// When is in milliseconds since the Unix epoch.
 type Given = Arc<Mutex<Vec<(String, u64)>>>;
 
-/// An agent that notes each message it is given in `given`, and replies to it at once.
 struct Noting {
     given: Given,
 }
@@ -40,7 +37,6 @@ fn now() -> u64 {
     u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap()
 }
 
-/// Adds the folder beside the daemon's socket as a project, and returns it.
 async fn project(client: &mut Client, path: &SocketPath) -> ProjectId {
     let folder = path.0.parent().unwrap().join("project");
     client.send(ClientMessage::AddProject { folder: folder.to_str().unwrap().to_owned() }).await;
@@ -50,7 +46,6 @@ async fn project(client: &mut Client, path: &SocketPath) -> ProjectId {
     }
 }
 
-/// Adds the task `prompt`, run as `schedule` says in `project`, and returns the tasks once the daemon has it.
 async fn add(client: &mut Client, project: ProjectId, prompt: &str, schedule: Schedule) -> Vec<ScheduledTask> {
     let task = NewSchedule { title: None, prompt: prompt.to_owned(), schedule, project, worktree: false, agent: None };
     client.send(ClientMessage::Schedule { request: 1, act: ScheduleAct::Add { task } }).await;
@@ -68,7 +63,6 @@ async fn add(client: &mut Client, project: ProjectId, prompt: &str, schedule: Sc
     }
 }
 
-/// The tasks as the daemon next tells of them.
 async fn schedules(client: &mut Client) -> Vec<ScheduledTask> {
     loop {
         match client.message().await {
@@ -79,8 +73,6 @@ async fn schedules(client: &mut Client) -> Vec<ScheduledTask> {
     }
 }
 
-/// A task to run once a moment from now runs at its time, its prompt the first message of a new thread of its
-/// project, and is spent, and so removed, once that thread's turn has answered it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_to_run_once_runs_at_its_time_and_is_spent() {
     let (path, given) = (SocketPath::new(), Given::default());
@@ -105,7 +97,6 @@ async fn a_task_to_run_once_runs_at_its_time_and_is_spent() {
     assert_eq!(threads.iter().map(|thread| thread.project).collect::<Vec<_>>(), [project]);
 }
 
-/// A task the daemon holds is there, as it was, when the daemon comes back.
 #[test]
 fn a_task_is_kept_across_a_restart() {
     let (path, given) = (SocketPath::new(), Given::default());

@@ -1,6 +1,3 @@
-//! A thread's terminal, opened, typed into, left, and come back to over the daemon's real socket, as the interface
-//! does.
-
 mod client;
 mod repository;
 
@@ -18,7 +15,6 @@ use std::time::Duration;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 
-/// A screen of `size`, as a client draws a terminal.
 fn screen(size: TerminalSize) -> vt100::Parser {
     let (rows, cols) = (NonZeroU16::new(size.rows).unwrap(), NonZeroU16::new(size.cols).unwrap());
     vt100::Parser::new(rows, cols, 0)
@@ -28,23 +24,19 @@ fn agents() -> Agents {
     Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::ZERO)))
 }
 
-/// A folder of the test's own beside the socket, named as the daemon names it.
+/// Canonical, as the daemon names folders.
 fn folder(path: &SocketPath) -> String {
     let folder = path.0.parent().unwrap().join("work");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::canonicalize(folder).unwrap().into_os_string().into_string().unwrap()
 }
 
-/// What a client shows of a thread's terminal, drawn from what the daemon sends of it.
 struct Shown {
     thread: ThreadId,
     screen: vt100::Parser,
-    /// How many times the daemon sent the terminal as it stands.
     screens: usize,
     ended: bool,
-    /// Whether the daemon said a terminal runs for the thread, as it last said.
     running: Option<bool>,
-    /// The terminal shown, as the daemon last named it.
     terminal: Option<TerminalId>,
 }
 
@@ -82,7 +74,6 @@ impl Shown {
         }
     }
 
-    /// Takes what the daemon sends until `until` holds of what is shown.
     async fn until(&mut self, client: &mut Client, until: impl Fn(&Self) -> bool) {
         while !until(self) {
             match client.message().await {
@@ -97,7 +88,7 @@ fn shows_line(line: &str) -> impl Fn(&Shown) -> bool {
     move |shown: &Shown| shown.contents().lines().any(|shown| shown == line)
 }
 
-/// Whether the process `pid` runs, as `/proc` says on Linux, where one that has exited and is yet to be reaped does not.
+/// A process that has exited and is yet to be reaped is still in `/proc`, as a zombie, and does not run.
 #[cfg(target_os = "linux")]
 fn runs(pid: libc::pid_t) -> bool {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
@@ -105,18 +96,16 @@ fn runs(pid: libc::pid_t) -> bool {
     state.is_some_and(|state| !matches!(state, "Z" | "X"))
 }
 
-/// Whether the process `pid` is there to take a signal, as the daemon itself asks on macOS of what is in a session,
-/// so that one it found gone as it ended a terminal is gone here too.
+/// Asks as the daemon does on macOS, so that a process it found gone as it ended a terminal is gone here too.
 #[cfg(not(target_os = "linux"))]
 fn runs(pid: libc::pid_t) -> bool {
     // SAFETY: a signal of 0 is never sent; kill takes integers and touches no memory.
     unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
 }
 
-/// What makes a client that reads nothing fall behind a terminal, on any system, then `then`: at once more than its
-/// socket and the messages that may wait for it hold, which leaves the daemon waiting on it, and then more lines
-/// than a terminal keeps for a follower, each written on its own, and so each a message of its own however fast the
-/// terminal is read.
+/// Writes first more than the socket and the messages waiting for it hold, which leaves the daemon waiting on the
+/// client; then more lines than a terminal keeps for a follower, each written alone and so each its own message however
+/// fast the terminal is read.
 fn falling_behind(then: &str) -> String {
     let lines = "i=0; while [ $i -lt 200 ]; do echo \"line $i\"; sleep 0.01; i=$((i+1)); done";
     format!("yes | head -c 1000000; {lines}; {then}\r")
@@ -126,9 +115,6 @@ async fn type_in(client: &mut Client, thread: ThreadId, text: &str) {
     client.send(ClientMessage::TerminalInput { thread, bytes: Bytes::from(text.as_bytes()), reply: false }).await;
 }
 
-/// A terminal opened from a thread runs its shell in the thread's folder, on the daemon's machine, and the thread
-/// says one runs. It goes on once the client that opened it leaves, and a client that comes back to it finds what
-/// it wrote meanwhile; once its shell exits, the thread says none runs.
 #[test]
 fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it() {
     let path = SocketPath::new();
@@ -165,8 +151,6 @@ fn a_terminal_runs_in_its_threads_folder_and_outlives_the_client_that_opened_it(
     run.stop();
 }
 
-/// A client that follows a thread's terminal may ask what has changed in the thread's folder, and is answered among
-/// what the terminal sends, with what its shell changed there; and the terminal goes on as it did.
 #[test]
 fn what_changed_in_a_folder_is_answered_beside_its_terminal_and_tells_of_what_its_shell_did() {
     let path = SocketPath::new();
@@ -198,9 +182,6 @@ fn what_changed_in_a_folder_is_answered_beside_its_terminal_and_tells_of_what_it
     run.stop();
 }
 
-/// A client that asks to follow a terminal, as one coming back on a new connection does, starts none: it is told only
-/// that the terminal no longer runs, whether the daemon never ran it or it has ended since. Only a client that opens the thread's terminal, as the user asks, starts
-/// one.
 #[test]
 fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
     let path = SocketPath::new();
@@ -234,9 +215,6 @@ fn following_a_terminal_starts_none_and_is_told_when_none_runs() {
     run.stop();
 }
 
-/// Deleting a thread whose terminal runs ends the terminal, and every process in its shell's session, a job that
-/// ignores the hangup among them. A client that follows the thread and its terminal is told the terminal ended, and
-/// that the thread has gone.
 #[test]
 fn deleting_a_thread_ends_its_terminal_and_everything_in_it() {
     let path = SocketPath::new();
@@ -278,8 +256,6 @@ fn deleting_a_thread_ends_its_terminal_and_everything_in_it() {
     run.stop();
 }
 
-/// A client that comes back to a terminal after the daemon has restarted, as an interface does once its link is back,
-/// is told it ended, as the run before this one ended it.
 #[test]
 fn a_client_back_after_its_daemon_restarted_is_told_its_terminal_ended() {
     let path = SocketPath::new();
@@ -308,8 +284,6 @@ fn a_client_back_after_its_daemon_restarted_is_told_its_terminal_ended() {
     run.stop();
 }
 
-/// A client may ask for the terminal of a thread the daemon does not have, as one another client has just deleted:
-/// it is told so, and its connection goes on.
 #[test]
 fn a_terminal_asked_for_a_thread_the_daemon_does_not_have_is_answered_and_the_connection_kept() {
     let path = SocketPath::new();
@@ -332,8 +306,6 @@ fn a_terminal_asked_for_a_thread_the_daemon_does_not_have_is_answered_and_the_co
     run.stop();
 }
 
-/// A client that cannot keep up with a terminal's output is sent the terminal as it stands instead of what it
-/// missed, and ends showing what the terminal shows.
 #[test]
 fn a_client_that_falls_behind_a_terminal_is_sent_it_as_it_stands() {
     let path = SocketPath::new();
@@ -365,19 +337,15 @@ fn a_client_that_falls_behind_a_terminal_is_sent_it_as_it_stands() {
     run.stop();
 }
 
-/// The daemon itself, run as its own process with the login shell it starts for the user, here at home in the test's
-/// own folder. Dropped, it is stopped as a signal stops it, by the id it was started with.
 struct Spawned {
     process: std::process::Child,
 }
 
 impl Spawned {
-    /// Starts the daemon and connects to it once it listens.
     fn start(path: &SocketPath) -> (Self, Connection) {
         Self::start_as(path, |_| {})
     }
 
-    /// Starts the daemon, set up first by `setting`, and connects to it once it listens.
     fn start_as(path: &SocketPath, setting: impl FnOnce(&mut std::process::Command)) -> (Self, Connection) {
         let home = path.0.parent().unwrap().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -407,7 +375,6 @@ impl Spawned {
         }
     }
 
-    /// Stops the daemon as a signal does, and returns how it ended and what it wrote to its log.
     fn stop(mut self) -> (std::process::ExitStatus, String) {
         let ended = self.signal_and_wait();
         let mut stderr = String::new();
@@ -430,14 +397,12 @@ impl Drop for Spawned {
     }
 }
 
-/// A connection to a [`Spawned`] daemon, read only when the test reads it.
 struct Connection {
     lines: io::BufReader<UnixStream>,
     writer: UnixStream,
 }
 
 impl Connection {
-    /// Exchanges hellos over `stream`.
     fn new(stream: UnixStream) -> Self {
         stream.set_read_timeout(Some(HUNG)).unwrap();
         let mut connection = Self { writer: stream.try_clone().unwrap(), lines: io::BufReader::new(stream) };
@@ -455,7 +420,6 @@ impl Connection {
         self.writer.write_all(line).unwrap();
     }
 
-    /// The next message, or `None` once the daemon closes the connection.
     fn next(&mut self) -> Option<DaemonMessage> {
         let mut line = String::new();
         match self.lines.read_line(&mut line).unwrap() {
@@ -464,7 +428,6 @@ impl Connection {
         }
     }
 
-    /// Starts a thread on the test agent in `folder`, or follows `thread`, as `message` asks.
     fn opened(&mut self, message: &ClientMessage) -> ThreadId {
         self.send(message);
         loop {
@@ -486,7 +449,6 @@ impl Connection {
         })
     }
 
-    /// Takes what the daemon sends of the threads of `shown`, each into its own, until `until` holds of them all.
     fn until(&mut self, shown: &mut [Shown], until: impl Fn(&Shown) -> bool) {
         while !shown.iter().all(&until) {
             let message = self.next().expect("the daemon closed the connection");
@@ -501,9 +463,7 @@ impl Connection {
     }
 }
 
-/// What passes through a terminal, what is typed and what its programs write, is the user's content, and none of it
-/// reaches the daemon's log, even as the daemon fails to read a client's line of it. This runs the daemon itself,
-/// with the login shell it starts for the user, as only the daemon reports to its own stderr.
+/// Runs the daemon as its own process, since only the daemon reports to its own stderr.
 #[test]
 fn nothing_typed_into_a_terminal_or_written_by_it_reaches_the_daemons_log() {
     let path = SocketPath::new();
@@ -526,10 +486,8 @@ fn nothing_typed_into_a_terminal_or_written_by_it_reaches_the_daemons_log() {
     assert!(!stderr.contains("MARKER"), "the log holds what passed through the terminal:\n{stderr}");
 }
 
-/// A daemon started with signals ignored and blocked, as `nohup` ignores the hangup and a service manager may ignore or
-/// block others, gives none of that to a terminal's shell, which starts with every signal at its default and none
-/// blocked, as a terminal emulator starts it. So what the shell runs takes each of those signals, as it says once sent
-/// it; and on Linux the system says none is ignored or blocked.
+/// The daemon starts with signals ignored and blocked, as under `nohup`, which ignores the hangup, or a service
+/// manager, which may ignore or block others.
 #[test]
 fn a_shell_starts_with_every_signal_at_its_default_however_the_daemon_was_started() {
     let path = SocketPath::new();

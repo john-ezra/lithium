@@ -1,23 +1,9 @@
-//! The daemon as a service of the user's login session, which `lithiumd service` installs, restarts, and removes:
-//! a systemd user unit on Linux and a launchd agent on macOS, as T3 Code installs its own server. The service starts
-//! the daemon at login, starts it again when it fails, and runs it as `lithiumd --login`, so that it takes the `PATH`
-//! the user's login shell sets up, as [`take_login_environment`] says.
-//!
-//! The service holds Lithium's settings, as T3 Code's holds its home: each of [`SETTINGS`] set where `install` runs is
-//! written into it, and nothing else gives them to the service's daemon. So the service has the one source for them,
-//! and an interface started where `install` ran agrees with it. Where `LITHIUM_LISTEN` is not set and Tailscale is
-//! installed, the service is given `LITHIUM_LISTEN=tailscale`, so that an installed daemon listens on the tailnet with
-//! nothing set, while a daemon started by hand with nothing set listens nowhere.
-//!
-//! The service runs the program by the path it was reached by, links and all, so that one reached through a link
-//! that an upgrade moves, as mise's own for a version, runs the new version once the service restarts.
-//!
-//! The daemon ends every process in its threads' terminals as it stops, and its agents end every process their
-//! commands started, and one of them may be the command that stops it. So each command does whatever it changes on
-//! disk first, and ends with the one request to the service manager that stops the daemon, which the manager carries
-//! out whether or not the command that asked lives to hear the answer. The one exception is `install` on macOS, whose
-//! agent launchd reads again only by letting it go and taking it again, two requests: it makes them from a session of
-//! its own, which the ending of the daemon's terminals does not reach, though an agent's ending of its command does.
+//! Each of [`SETTINGS`] set where `install` runs is written into the service, and nothing else gives them to its
+//! daemon, so that an interface started where `install` ran agrees with it. The service runs the program by the path it
+//! was reached by, links and all, so that one reached through a link an upgrade moves, as mise's for a version is, runs
+//! the new version once the service restarts. The daemon ends its terminals' processes as it stops, and its agents end
+//! their commands, either of which may be a command here. So each command changes the disk first, and ends with the one
+//! request that stops the daemon, which the manager carries out whether or not the command lives to hear the answer.
 
 mod login;
 mod manager;
@@ -31,11 +17,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-/// The argument that has the daemon's program manage its service.
 pub const COMMAND: &str = "service";
 
-/// The argument that has the daemon take what the user's login shell sets up before it starts, as the service runs
-/// it.
 pub const LOGIN: &str = "--login";
 
 const USAGE: &str = "\
@@ -48,14 +31,11 @@ LITHIUM_SOCKET that is set where it runs, and LITHIUM_LISTEN=tailscale where tha
 and starts it, or starts it again where it runs; restart starts it again, as after an upgrade; uninstall stops it and
 removes it. The service is named lithiumd, or as LITHIUM_SERVICE says.";
 
-/// The settings the service is given, as `install` finds them in its own environment.
 const SETTINGS: [&str; 3] = ["LITHIUM_LISTEN", "LITHIUM_HOME", "LITHIUM_SOCKET"];
 
-/// Those of [`SETTINGS`] that are paths, which the service is given named from the root: it runs in the user's home,
-/// not where `install` ran.
+/// Given named from the root: the service runs in the user's home, not where `install` ran.
 const PATHS: [&str; 2] = ["LITHIUM_HOME", "LITHIUM_SOCKET"];
 
-/// Carries out `lithiumd service` as the arguments after it say.
 pub fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
     let (word, more) = (args.next(), args.next());
     let done = match (word.as_ref().and_then(|word| word.to_str()), more) {
@@ -76,18 +56,14 @@ pub fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-/// This user's service, on this system's service manager.
 struct Service {
     name: String,
     manager: Manager,
-    /// The user's home directory.
     home: PathBuf,
-    /// Where the service manager reads it from.
     file: PathBuf,
 }
 
-/// The service named `lithiumd`, or as `LITHIUM_SERVICE` says, so that one installed to be tried leaves the user's
-/// own alone.
+/// `LITHIUM_SERVICE` names another, so that one installed to be tried leaves the user's own alone.
 fn service() -> Result<Service, String> {
     let name = match std::env::var("LITHIUM_SERVICE") {
         Ok(name) if !name.is_empty() => name,
@@ -144,7 +120,6 @@ impl Service {
         Ok(format!("The service {} is stopped and removed.", self.name))
     }
 
-    /// Fails, saying so, if the service is not installed.
     fn installed(&self) -> Result<(), String> {
         match self.file.try_exists() {
             Ok(true) => Ok(()),
@@ -156,8 +131,6 @@ impl Service {
     }
 }
 
-/// Each of [`SETTINGS`] set in this program's environment, with its value, a relative path made absolute against the
-/// folder this runs in, as T3 Code resolves its home, so that it names what it names here.
 fn settings() -> Result<Vec<(&'static str, String)>, String> {
     let mut settings = Vec::new();
     for variable in SETTINGS {
@@ -178,9 +151,7 @@ fn settings() -> Result<Vec<(&'static str, String)>, String> {
     Ok(settings)
 }
 
-/// What `install` says the service runs with, so that a setting dropped by leaving it out is seen, and, if it gave the
-/// service `LITHIUM_LISTEN` itself, `on_tailnet`, that it did, and what other machines its daemon then lets in, as
-/// `stored`, the setting the daemon will find, says.
+/// Tells the user what the service runs with, so that a setting dropped by leaving it out is seen.
 fn given(settings: &[(&str, String)], on_tailnet: bool, stored: Result<Option<ReachableBy>, String>) -> String {
     let given = if settings.is_empty() {
         "none of LITHIUM_LISTEN, LITHIUM_HOME, and LITHIUM_SOCKET".to_owned()
@@ -196,9 +167,6 @@ fn given(settings: &[(&str, String)], on_tailnet: bool, stored: Result<Option<Re
     )
 }
 
-/// What other machines the daemon of a service given a place to listen, if `named`, by `install` itself, if
-/// `on_tailnet`, lets in, and where it listens, as the setting it will find, `stored`, says: the setting, where there
-/// is one, as the daemon puts it in force, and else what `LITHIUM_LISTEN` says.
 fn reached(named: bool, on_tailnet: bool, stored: Result<Option<ReachableBy>, String>) -> String {
     let tailnet = format!("this machine's Tailscale address, port {SHARED_PORT}");
     let defaulted =
@@ -262,7 +230,6 @@ fn reached(named: bool, on_tailnet: bool, stored: Result<Option<ReachableBy>, St
     }
 }
 
-/// `value` as a shell reads it back, quoted where it must be.
 fn shell_quoted(value: &str) -> String {
     if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/._-:,@%+=".contains(&byte)) {
         value.to_owned()
@@ -271,8 +238,7 @@ fn shell_quoted(value: &str) -> String {
     }
 }
 
-/// Writes `text` to `file`, making the folders to it, beside it first and then renamed into place, so that the
-/// service manager never reads half of it.
+/// Written beside it first and then renamed into place, so that the service manager never reads half of it.
 fn write(file: &Path, text: &str) -> std::io::Result<()> {
     let folder = file.parent().ok_or_else(|| std::io::Error::other("it is in no folder"))?;
     std::fs::create_dir_all(folder)?;

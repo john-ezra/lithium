@@ -1,7 +1,5 @@
-//! JSON-RPC 2.0 as the Agent Client Protocol carries it, one message to a line: the calls Lithium makes and the
-//! answers that match them, and the requests and notifications the agent sends. The messages Lithium writes are
-//! the protocol's own types; what it reads is read only as far as telling one kind of message from another, so that
-//! a message of any shape still reaches whoever reads its parameters.
+//! What Lithium reads is read only as far as telling one kind of message from another, so that a message of any shape
+//! still reaches whoever reads its parameters.
 
 use crate::jsonrpc::{self, Message};
 use agent_client_protocol_schema::v1::{Error, ErrorCode, JsonRpcMessage, Notification, Request, RequestId, Response};
@@ -10,27 +8,23 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use std::collections::HashSet;
 
-/// The calls Lithium has made to one agent process, numbered from 0. Lithium never stops waiting for a call's
-/// answer while the process lives: a turn either has its answer or ends the process, and a new process numbers its
-/// calls afresh, so an answer to a call no longer awaited cannot be told from one to no call at all.
+/// Numbered from 0 in each process. Lithium never stops waiting for a call's answer while the process lives: an answer
+/// to a call no longer awaited could not be told from one to no call at all.
 #[derive(Default)]
 pub(crate) struct Calls {
     next: i64,
-    /// The calls whose answers are awaited, by id.
     waiting: HashSet<i64>,
 }
 
-/// A line the agent wrote, as far as Lithium tells it apart.
 #[derive(Debug)]
 pub(crate) enum Incoming {
-    /// The answer to the call `id`: its result, or why the agent refused it.
     Answer {
         id: i64,
         outcome: Result<Box<RawValue>, Refusal>,
     },
-    /// An answer that matches no call Lithium awaits: one it never made, or one already answered.
+    /// An answer to no awaited call: one never made, or one already answered.
     Stray,
-    /// The agent asks something of Lithium, which must answer it, by its `id` as the agent wrote it.
+    /// Lithium must answer it, by its `id` as the agent wrote it.
     Request {
         id: RequestId,
         method: String,
@@ -42,19 +36,16 @@ pub(crate) enum Incoming {
     },
 }
 
-/// Why the agent refused a call, in its own code and words.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Refusal {
     pub code: ErrorCode,
     pub message: String,
 }
 
-/// A line that is not a JSON-RPC message of any kind.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Unreadable;
 
 impl Calls {
-    /// The line that calls `method` with `params`, and the call's id.
     pub(crate) fn call(&mut self, method: &'static str, params: impl Serialize) -> (i64, Value) {
         let id = self.next;
         self.next += 1;
@@ -63,8 +54,7 @@ impl Calls {
         (id, to_line(&JsonRpcMessage::wrap(request)))
     }
 
-    /// What the agent's line `line` is, a message only as JSON-RPC 2.0 frames one, which names its version. An
-    /// answer is matched to its call once: the same answer again is stray.
+    /// An answer is matched to its call once: the same answer again is stray.
     pub(crate) fn read(&mut self, line: &str) -> Result<Incoming, Unreadable> {
         match jsonrpc::read::<RequestId>(line, Some("2.0")).map_err(|_| Unreadable)? {
             Message::Request { id, method, params } => Ok(Incoming::Request { id, method, params }),
@@ -81,7 +71,6 @@ impl Calls {
     }
 }
 
-/// The refusal `error` holds, or, if it is not of the protocol's shape, one that says only that.
 fn refusal(error: &RawValue) -> Refusal {
     match serde_json::from_str::<Error>(error.get()) {
         Ok(error) => Refusal { code: error.code, message: error.message },
@@ -89,17 +78,15 @@ fn refusal(error: &RawValue) -> Refusal {
     }
 }
 
-/// The line that notifies the agent of `method` with `params`.
 pub(crate) fn notify(method: &'static str, params: impl Serialize) -> Value {
     to_line(&JsonRpcMessage::wrap(Notification { method: method.into(), params: Some(params) }))
 }
 
-/// The line that answers the agent's request `id` with `result`.
 pub(crate) fn reply(id: RequestId, result: impl Serialize) -> Value {
     to_line(&JsonRpcMessage::wrap(Response::<_, Error>::Result { id, result }))
 }
 
-/// The line that answers the agent's request `id` as one for a method Lithium does not serve.
+/// An agent waits for the answer to every request it makes, so one Lithium does not serve is still answered.
 pub(crate) fn refuse(id: RequestId) -> Value {
     to_line(&JsonRpcMessage::wrap(Response::<(), Error>::Error { id, error: Error::method_not_found() }))
 }
@@ -145,8 +132,6 @@ mod tests {
         assert_eq!(refusal.code, ErrorCode::Other(0));
     }
 
-    /// An agent waits for the answer to every request it makes, so one Lithium does not serve is answered with the
-    /// protocol's error for that, by the id the agent gave it.
     #[test]
     fn a_request_lithium_does_not_serve_is_answered_as_a_method_it_does_not_have() {
         assert_eq!(

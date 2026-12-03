@@ -1,9 +1,6 @@
-//! `lithium update`: upgrades Lithium through the mise that installed it, as `mise upgrade` does, and then, as T3
-//! Code's `t3 update` does, restarts the daemon's service, as `lithiumd service restart` does, with the user's consent:
-//! given with `--yes`, or asked at a terminal, since a restart ends every turn under way and every process in the
-//! threads' terminals. A restart that is due it notes in the state directory's [`RESTART_PENDING`], as T3 Code's
-//! update notes its own, so that a later update asks again, where it was not made, though nothing newer is installed
-//! then.
+//! A restart ends every turn under way and every process in the threads' terminals, so it waits on the user's consent.
+//! A restart not made is noted in [`RESTART_PENDING`], so that a later update asks again though nothing newer is
+//! installed.
 
 use crate::drafts::write_whole;
 use crate::fit::printable_line;
@@ -26,39 +23,29 @@ it names the daemon's threads at work, says that a restart ends their turns and 
 terminals, and asks whether to restart the daemon's service, as lithiumd service restart does, so that the daemon runs
 the newest. With --yes it restarts without asking, as a script, which has no terminal to ask at, needs it to.";
 
-/// What `lithium update` runs, and the program it updates.
 pub struct Update {
-    /// The `mise` it asks and runs.
     pub mise: PathBuf,
-    /// This program, with every link in its path resolved, which a version of the tool to upgrade holds.
+    /// Every link resolved, so that the path lies inside the mise install that holds it.
     pub program: PathBuf,
-    /// The `lithiumd` beside this program as it was started, links and all, which once the upgrade is done is the
-    /// new version's where it was started through mise's link for the newest version.
+    /// Links kept, so that after the upgrade it is the new version's where this program was started through mise's link
+    /// to the newest.
     pub daemon: PathBuf,
-    /// Lithium's state directory, where it notes that the daemon runs an older version than is installed.
     pub state: PathBuf,
-    /// How it has the user's consent to restart the daemon.
     pub consent: Consent,
 }
 
-/// How `lithium update` has the user's consent to restart the daemon.
 pub enum Consent {
-    /// Given beforehand, with `--yes`.
     Given,
-    /// Asked: the function is handed the question, and says whether the user answered yes.
     Asked(Box<dyn Fn(&str) -> bool>),
-    /// Not to be had, as where there is no terminal to ask at.
     Withheld,
 }
 
-/// One version of a tool that mise lists as installed.
 #[derive(Deserialize)]
 struct Installed {
     version: String,
     install_path: PathBuf,
 }
 
-/// Reads the arguments after `update`, and says whether they give consent to restart the daemon.
 pub fn command(args: impl Iterator<Item = OsString>) -> Result<bool, String> {
     let mut yes = false;
     for arg in args {
@@ -71,8 +58,6 @@ pub fn command(args: impl Iterator<Item = OsString>) -> Result<bool, String> {
 }
 
 impl Update {
-    /// This program's, with the `mise` on `PATH`, this user's state directory, and consent given where `yes`, else
-    /// asked where stdin and stdout are a terminal, and else withheld.
     pub fn of_this_program(yes: bool) -> Result<Self, String> {
         let unnamed = |error: io::Error| format!("cannot find this program: {error}");
         let program = std::env::current_exe().and_then(|program| program.canonicalize()).map_err(unnamed)?;
@@ -86,9 +71,6 @@ impl Update {
         Ok(Self { mise: PathBuf::from("mise"), program, daemon, state: home.userdata(), consent })
     }
 
-    /// Upgrades the tool that holds this program, saying what came of it as it goes, and where that installed a newer
-    /// version, or the daemon was left running an older one, restarts the daemon listening at `socket` with the
-    /// user's consent. Fails, saying why, where it changed nothing or mise did not upgrade.
     pub async fn run(&self, socket: &Path) -> Result<(), String> {
         let (tool, before) = self.tool().map_err(|why| {
             format!(
@@ -118,7 +100,6 @@ impl Update {
         Ok(())
     }
 
-    /// The tool mise lists that holds this program, and its newest installed version.
     fn tool(&self) -> Result<(String, String), String> {
         let holds = |version: &Installed| {
             let folder = version.install_path.canonicalize().unwrap_or_else(|_| version.install_path.clone());
@@ -133,7 +114,6 @@ impl Update {
         Ok((tool, newest))
     }
 
-    /// Each tool mise lists as installed, by its name, with its versions.
     fn installed(&self) -> Result<BTreeMap<String, Vec<Installed>>, String> {
         let unrun = |error: io::Error| match error.kind() {
             io::ErrorKind::NotFound => "there is no mise on PATH".to_owned(),
@@ -150,9 +130,8 @@ impl Update {
         serde_json::from_slice(&listed.stdout).map_err(|error| format!("mise's list of what it installed is {error}"))
     }
 
-    /// Restarts the daemon listening at `socket`, so that it runs `version`, where the user consents, having said
-    /// what a restart ends. It first notes that the daemon runs an older version, which the daemon restarted clears,
-    /// so that an update stopped at the question is asked again as one answered no is.
+    /// The pending restart is noted before asking, so that an update stopped at the question asks again as one answered
+    /// no does. The restarted daemon clears the note.
     async fn restart(&self, socket: &Path, version: &str) {
         match Link::connect(socket).await {
             Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
@@ -181,7 +160,6 @@ impl Update {
         }
     }
 
-    /// Runs `lithiumd service restart`, so that the daemon runs `version`, and says what came of it.
     fn restart_service(&self, version: &str) {
         let still = "The daemon runs the version it started with until it is restarted.";
         match Command::new(&self.daemon).args(["service", "restart"]).stdin(Stdio::null()).output() {
@@ -194,14 +172,12 @@ impl Update {
         }
     }
 
-    /// Notes in the state directory that the daemon runs a version older than `version`, which is installed.
     fn note_restart_pending(&self, version: &str) -> io::Result<()> {
         let incoming = self.state.join(format!(".incoming-{RESTART_PENDING}-{}", std::process::id()));
         write_whole(&self.state, &incoming, &self.state.join(RESTART_PENDING), &format!("{version}\n"))
     }
 }
 
-/// What is said of the daemon's `threads` that are at work, or that none is.
 fn at_work(threads: &[lithium_protocol::ThreadSummary]) -> String {
     let at_work: Vec<String> = threads
         .iter()
@@ -218,7 +194,6 @@ fn at_work(threads: &[lithium_protocol::ThreadSummary]) -> String {
     }
 }
 
-/// Why the daemon's threads at work are not named, the daemon having answered `error` when asked.
 fn unnamed(error: &io::Error) -> String {
     format!(
         "The daemon's threads at work cannot be named, as it could not be asked: {}.",
@@ -226,7 +201,6 @@ fn unnamed(error: &io::Error) -> String {
     )
 }
 
-/// Asks `question` at the terminal, and says whether the user answered yes, which is what Enter alone answers.
 fn ask(question: &str) -> bool {
     print!("{question} [Y/n] ");
     let _ = io::stdout().flush();
@@ -240,7 +214,7 @@ fn ask(question: &str) -> bool {
     }
 }
 
-/// The newest of a tool's `versions`, which mise lists oldest first.
+/// mise lists versions oldest first.
 fn newest(versions: &[Installed]) -> Option<&str> {
     versions.last().map(|installed| installed.version.as_str())
 }
@@ -257,9 +231,6 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// An update restarts the daemon only with the user's consent, since a restart ends the turns and the terminals'
-    /// work under way, and one that did not restart it asks again on the next update though nothing newer is installed
-    /// then, whether or not the daemon, as one of another protocol, can be asked about its threads.
     #[test]
     fn an_update_restarts_the_daemon_only_with_consent_and_asks_again_until_it_does() {
         let places = TestDirectory::new("update");

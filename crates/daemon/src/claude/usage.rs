@@ -1,8 +1,6 @@
-//! The limits on a claude.ai plan as Claude Code says them when asked, through the SDK's usage call, as T3 Code asks
-//! for them: the five-hour window, the seven-day window of every model's use, and the weekly window of each family of
-//! models the plan counts apart, such as Fable's, which what Claude Code says unasked during a turn cannot name. The
-//! daemon asks a thread's adapter as each turn ends, and hears the answer whenever it next reads that adapter, so that
-//! no turn waits on it; and, outside any turn, an adapter started only to ask.
+//! Only this call names the weekly window of each family of models a plan counts apart, which what Claude Code says
+//! unasked during a turn cannot. The daemon asks as each turn ends and hears the answer whenever it next reads the
+//! adapter, so that no turn waits on it.
 
 use super::translate::{self, Answered, Each, lenient};
 use crate::account::Account;
@@ -13,37 +11,31 @@ use std::num::NonZeroU32;
 
 const WEEK: u32 = 7 * 24 * 60;
 
-/// What the adapter passes on of the SDK's answer: the windows Lithium reads, each with how much of it is used and when
-/// it resets, and the name of the models a scoped one counts, and nothing else of the plan or the account.
+/// Only these fields of the SDK's answer pass the adapter, and nothing else of the plan or the account.
 pub(super) fn fields() -> Value {
     let window = ["utilization", "resets_at"];
     let scoped = ["display_name", "utilization", "resets_at"];
     json!([{"rate_limits": [{"five_hour": window, "seven_day": window, "model_scoped": scoped}]}])
 }
 
-/// The usage call of a thread's adapter, and the account of the thread's agent, which hears the answer.
 pub(super) struct Usage {
     account: Option<Account>,
-    /// The id of the call last made, until it is answered.
+    /// Until it is answered. An answer to a call made before this one is passed over.
     asked: Option<u64>,
 }
 
 impl Usage {
-    /// Asks of an adapter that runs a session for an agent whose account is `account`, if it runs one.
     pub(super) fn new(account: Option<Account>) -> Self {
         Self { account, asked: None }
     }
 
-    /// The call that asks for the limits as the adapter's call `id`, or `None` for an adapter that runs no thread's
-    /// session, which has no account to tell. An answer to a call made before this one is passed over.
     pub(super) fn ask(&mut self, id: u64) -> Option<Value> {
         self.account.as_ref()?;
         self.asked = Some(id);
         Some(json!({"type": "usage", "id": id, "fields": fields()}))
     }
 
-    /// Hears `line`, which the adapter wrote, if it answers the call last made: what it says of the limits goes to the
-    /// account. An answer that refuses, as one for an account that is not on a plan does, says nothing.
+    /// An answer that refuses, as one for an account that is not on a plan does, says nothing.
     pub(super) fn hear(&mut self, line: &str) {
         let (Some(account), Some(id)) = (&self.account, self.asked) else { return };
         let Some(answered) = translate::answer(line, id) else { return };
@@ -54,8 +46,8 @@ impl Usage {
     }
 }
 
-/// The windows `answer` tells of, each in Lithium's own values. A scoped window of a family of models Lithium does not
-/// know is not shown, since its name is the provider's to choose.
+/// A scoped window of a family of models Lithium does not know is not shown, since its name is the provider's to
+/// choose.
 pub(super) fn limits(answer: Value) -> Vec<Limit> {
     let Ok(Answer { rate_limits: Some(limits) }) = serde_json::from_value(answer) else { return Vec::new() };
     let window =
@@ -69,7 +61,6 @@ pub(super) fn limits(answer: Value) -> Vec<Limit> {
     overall.chain(scoped).collect()
 }
 
-/// The family of models Claude Code names `name`, as a scoped window's label gives it.
 fn family(name: &str) -> Option<Models> {
     let name = name.trim();
     let named = |family: &str| name.eq_ignore_ascii_case(family);
@@ -109,13 +100,12 @@ struct Scoped {
     said: Said,
 }
 
-/// What the answer says of a window.
 #[derive(Deserialize)]
 struct Said {
-    /// How much of the window is used, in percent, unlike the fraction Claude Code says during a turn.
+    /// In percent, unlike the fraction Claude Code says during a turn.
     #[serde(default, deserialize_with = "lenient")]
     utilization: Option<f64>,
-    /// When the window resets, in ISO 8601, unlike the seconds Claude Code says during a turn.
+    /// In ISO 8601, unlike the seconds Claude Code says during a turn.
     #[serde(default, deserialize_with = "lenient")]
     resets_at: Option<String>,
 }

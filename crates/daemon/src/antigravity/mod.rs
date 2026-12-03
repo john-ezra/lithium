@@ -1,9 +1,5 @@
-//! Antigravity, reached by speaking the Agent Client Protocol to `agy acp` over its standard input and output.
-//! Lithium is the protocol's client: it opens a session in the thread's folder, sends each message as a prompt,
-//! shows what Antigravity streams back, puts Antigravity's permission requests to the user, and passes on the
-//! user's interrupt. It offers Antigravity nothing of its own to use but the daemon's tools: no reading or writing of
-//! files and no terminals, so everything else Antigravity does it does itself, and asks permission for as its settings
-//! say.
+//! Lithium offers Antigravity no reading or writing of files and no terminals, only the daemon's tools, so everything
+//! else Antigravity does it does itself, asking permission as its settings say.
 
 mod attach;
 mod rpc;
@@ -45,34 +41,29 @@ use tokio::time::Instant;
 use translate::{Configurable, Key, Levels, Step, Translator};
 use write::Halted;
 
-/// Starts an `agy acp`, or a stand-in for one, for a thread, or for none, as to write or to ask which models it offers,
-/// in the folder given, holding what it is handed for as long as it runs, started as the account's setup says.
+/// Holds what it is handed for as long as it runs.
 type Launch = dyn Fn(Option<ThreadId>, PathBuf, Option<Issued>, Setup) -> Pin<Box<dyn Future<Output = io::Result<Adapter>> + Send>>
     + Send
     + Sync;
 
-/// How the daemon reaches Antigravity: how it starts `agy acp` for a thread, the bridge to the daemon's tools, if
-/// Antigravity is offered them, and the models its sessions offer.
 #[derive(Clone)]
 pub struct Antigravity {
     launch: Arc<Launch>,
     groups: Groups,
     bridge: Option<Bridge>,
-    /// The models the last session opened offered, which are the user's choice of models, and the account's setup it
-    /// was started under: until one under the setup it has now has, they are asked of a session opened only to ask.
+    /// With the account's setup it was started under: until a session under the setup it has now has said, the models
+    /// are asked of a session opened only to ask.
     models: Arc<Mutex<Option<Said>>>,
-    /// Held while the models are asked, so that they are asked once at a time, with how the last ask failed, if it did.
+    /// Held while the models are asked, so that they are asked once at a time.
     asking: Arc<tokio::sync::Mutex<Option<Failed>>>,
-    /// The thinking each model offered when a session ran on it.
+    /// As each model offered when a session ran on it.
     levels: Levels,
     offered: Arc<Mutex<Offered>>,
-    /// How the account's `agy` is started.
     launching: Launching,
-    /// The program asked for the user's usage limits, as `agy usage --json` asks it, if it can be.
+    /// Run as `agy usage --json`; `None` where this `agy` cannot be asked.
     usage: Option<&'static str>,
 }
 
-/// The models a session offered, the one a new session runs on unless told, if it said, and how its `agy` was started.
 #[derive(Clone)]
 struct Said {
     under: Setup,
@@ -80,16 +71,13 @@ struct Said {
     default: Option<String>,
 }
 
-/// An ask of the models that failed: of `agy` started as `setup` says, when, and why, for the user.
 struct Failed {
     setup: Setup,
     at: Instant,
     reason: String,
 }
 
-/// The commands Antigravity's sessions offer, as each last said: by the folder of the session's thread, and those
-/// the last to say offered, for a folder no session has said of yet, as T3 Code keeps them; and where to say each
-/// folder whose commands a session has changed.
+/// By the folder of the session's thread, and those the last to say offered, for a folder no session has said of yet.
 struct Offered {
     by_folder: HashMap<PathBuf, Vec<lithium_protocol::Command>>,
     last: Vec<lithium_protocol::Command>,
@@ -104,14 +92,11 @@ impl Default for Offered {
     }
 }
 
-/// The sign-in method of an account that signs in with an API key, as Antigravity names it.
 const API_KEY: &str = "gemini-api-key";
 
-/// The folder, in an account's own, that `agy` keeps its settings for the protocol in, as T3 Code names it.
 const APP_DATA: &str = "antigravity-acp";
 
-/// The variables of the daemon's environment that would sign `agy` in otherwise than as the account says, or point it
-/// at another folder, which T3 Code takes out of the environment of an `agy` it starts in a profile of its own.
+/// Would sign `agy` in otherwise than as the account says, or point it at another folder.
 const NOT_THE_ACCOUNTS: &[&str] = &[
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
@@ -129,10 +114,8 @@ const NOT_THE_ACCOUNTS: &[&str] = &[
     "AGY_CLI_DISABLE_AUTO_UPDATE",
 ];
 
-/// Has `command` start `agy` as the account's `setup` says: in the daemon's environment under the account's
-/// variables, or, for an account that signs in with an API key, as T3 Code starts it for that sign-in, in the
-/// account's own folder in the state directory, told to sign in with the key, which it is handed in its environment
-/// alone, so that the sign-in `agy` keeps in the user's own folder is neither read nor changed.
+/// An account that signs in with an API key runs in its own folder in the state directory, handed the key in its
+/// environment alone, so that the sign-in `agy` keeps in the user's own folder is neither read nor changed.
 fn set_up(command: &mut Command, setup: &Setup) -> io::Result<()> {
     let mut environment = setup.environment(std::env::vars_os());
     if let Some(key) = &setup.key {
@@ -156,13 +139,10 @@ fn set_up(command: &mut Command, setup: &Setup) -> io::Result<()> {
     Ok(())
 }
 
-/// How long `agy usage` may take, as long as T3 Code gives it.
 const USAGE_WITHIN: Duration = Duration::from_secs(30);
 
-/// The most of what `agy usage` prints that is read, far more than its report of two groups of buckets takes.
 const USAGE_MOST: usize = 64 * 1024;
 
-/// What `program`, started as `setup` says, says of the user's usage limits, as [`Antigravity::asker`] asks.
 async fn limits(program: &'static str, groups: Groups, setup: Setup) -> Option<Vec<Limit>> {
     if setup.key.is_some() {
         return None;
@@ -171,7 +151,7 @@ async fn limits(program: &'static str, groups: Groups, setup: Setup) -> Option<V
     command.args(["usage", "--json"]).current_dir(std::env::current_dir().ok()?);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     set_up(&mut command, &setup).ok()?;
-    // Asked in the background, it is never to update itself, as T3 Code tells it for the same ask.
+    // Asked in the background, it is never to update itself.
     command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     let started = groups.start_alone("Antigravity's agy usage", &mut command).ok()?;
     let kept = Kept { stdout: USAGE_MOST, stderr: 0 };
@@ -179,24 +159,17 @@ async fn limits(program: &'static str, groups: Groups, setup: Setup) -> Option<V
     (written.status.success() && !written.cut).then(|| usage::limits(&written.stdout))?
 }
 
-/// Why no models are listed for Antigravity, when it is not signed in.
 const NOT_SIGNED_IN: &str = "Antigravity is not signed in, so it did not say which models it offers. Run `agy` in a \
                              terminal and sign in there, then look again.";
 
-/// Why no models are listed for Antigravity, when its session to ask did not say them.
 const UNSAID: &str = "Antigravity did not say which models it offers.";
 
-/// How long an ask of the models may take, as long as T3 Code gives its refresh of them.
 const ASK_WITHIN: Duration = Duration::from_secs(90);
 
-/// Why no models are listed for Antigravity, when its session to ask took longer than [`ASK_WITHIN`], as T3 Code says.
 const ASK_TIMED_OUT: &str = "Antigravity model refresh timed out. Try again or check Google sign-in.";
 
-/// How long a failed ask of the models is answered as it failed rather than asked again, as long as T3 Code waits
-/// after a failed refresh of a repository's branches.
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(30);
 
-/// Why no models are listed for Antigravity, when its session to ask halted so.
 fn unasked(halted: Halted) -> String {
     match halted {
         Halted::Unstarted(error) => format!("Antigravity would not start to say which models it offers: {error}"),
@@ -205,8 +178,7 @@ fn unasked(halted: Halted) -> String {
     }
 }
 
-/// `error`, from starting `command` in `folder`, in the user's words when it is that the program is not on the
-/// daemon's `PATH`. Starting says only that something was not found, which may also be the folder.
+/// Starting says only that something was not found, which may also be the folder.
 fn unstarted(error: io::Error, command: &Command, folder: &Path) -> io::Error {
     let program = Path::new(command.as_std().get_program());
     if error.kind() == io::ErrorKind::NotFound && program.components().count() == 1 && folder.is_dir() {
@@ -217,8 +189,6 @@ fn unstarted(error: io::Error, command: &Command, folder: &Path) -> io::Error {
 }
 
 impl Antigravity {
-    /// Reaches Antigravity through whatever `launch` makes for a thread's folder, which speaks the protocol as
-    /// `agy acp` does.
     pub fn new(launch: impl Fn(&Path) -> io::Result<Adapter> + Send + Sync + 'static) -> Self {
         // What `launch` makes has no process of its own to hold a token for, so any it is handed is dead at once.
         let launch = move |_, folder: PathBuf, _, _| -> Pin<Box<dyn Future<Output = _> + Send>> {
@@ -238,9 +208,7 @@ impl Antigravity {
         }
     }
 
-    /// Reaches Antigravity through processes started from the command `command` makes, each in the thread's folder
-    /// and in the daemon's whole environment, as `agy` run there by the user would be, under the account's variables;
-    /// or, for an account that signs in with an API key, as [`set_up`] says.
+    /// In the daemon's whole environment, as `agy` run there by the user would be, under the account's variables.
     pub fn spawning(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
         let groups = Groups::default();
         let launch = {
@@ -271,24 +239,17 @@ impl Antigravity {
         }
     }
 
-    /// Offers Antigravity the daemon's tools, through `bridge`, which each session an `agy` opens, resumes, or loads
-    /// starts as the tool server `lithium`, with a token made as the `agy` starts and live until its process group
-    /// has ended. Only an `agy` [`Self::spawning`] starts holds its token, as what [`Self::new`] makes has no process
-    /// of its own.
+    /// Each session an `agy` opens, resumes, or loads starts `bridge` as the tool server `lithium`, with a token live
+    /// until the `agy`'s process group has ended. Only an `agy` [`Self::spawning`] starts holds a token.
     pub fn offering(self, bridge: Bridge) -> Self {
         Self { bridge: Some(bridge), ..self }
     }
 
-    /// This Antigravity, for an account whose `agy` is started as `launching` says at the time, which offers the
-    /// models and commands its own sessions do.
     pub fn on(&self, launching: Launching) -> Self {
         let (models, asking, levels, offered) = (Arc::default(), Arc::default(), Levels::default(), Arc::default());
         Self { launching, models, asking, levels, offered, ..self.clone() }
     }
 
-    /// How Antigravity lists the models it offers, as [`Self::models`] says, each with the thinking it offered when a
-    /// session ran on it, as T3 Code shows a model's levels once a session has said them, and the one a new session
-    /// runs on unless told as the one that runs where none is chosen, as T3 Code marks it its default.
     pub fn lister(&self) -> Lister {
         let antigravity = self.clone();
         Arc::new(move || {
@@ -308,10 +269,8 @@ impl Antigravity {
         })
     }
 
-    /// The models the account's sessions offer: as the last session opened under the account's setup as it is now
-    /// offered them, or else as [`Self::ask_models`] asks them, once at a time, which every list waiting on it is
-    /// answered with, and not asked again for [`ASK_AGAIN_AFTER`] once it fails. The error says, for the user, why
-    /// there are none.
+    /// Asked once at a time, every list waiting on it answered with the one ask, and not asked again for
+    /// [`ASK_AGAIN_AFTER`] once it fails. The error says, for the user, why there are none.
     async fn models(&self) -> Result<Said, String> {
         let known = |setup: &Setup| match &*self.models.lock().expect("the models are consistent") {
             Some(said) if said.under == *setup => Some(said.clone()),
@@ -335,10 +294,8 @@ impl Antigravity {
         asked
     }
 
-    /// The models a session offers, as T3 Code refreshes Antigravity's: from an `agy` started as `setup` says only to
-    /// ask, for no thread, in the daemon's own folder, which opens a session offered no tools and is sent no prompt,
-    /// and is let go once it has said. They are kept as those of the last session opened. The error says, for the
-    /// user, why there are none.
+    /// From an `agy` started only to ask, in the daemon's own folder, whose session is offered no tools and sent no
+    /// prompt. The error says, for the user, why there are none.
     async fn ask_models(&self, setup: Setup) -> Result<Said, String> {
         let here = std::env::current_dir().map_err(|_| UNSAID.to_owned())?;
         let (_helper, opened) = write::Helper::open(self, &here, setup.clone()).await.map_err(unasked)?;
@@ -352,9 +309,7 @@ impl Antigravity {
         Ok(said)
     }
 
-    /// How Antigravity lists the commands it offers a message in a folder: as the last session of a thread in that
-    /// folder said, or else as the last session to say said. It has no skills of its own to list, since T3 Code finds
-    /// them only by reading Antigravity's own files.
+    /// Lists no skills: T3 Code finds them only by reading Antigravity's own files, which Lithium does not.
     pub fn commander(&self) -> Commander {
         let offered = Arc::clone(&self.offered);
         Arc::new(move |folder| {
@@ -364,12 +319,10 @@ impl Antigravity {
         })
     }
 
-    /// The folders in which a session has changed the commands Antigravity offers, each as it says so.
     pub fn changed_commands(&self) -> broadcast::Receiver<PathBuf> {
         self.offered.lock().expect("the commands offered are consistent").changed.subscribe()
     }
 
-    /// The `agy` on `PATH`, whose sign-in it uses.
     pub fn installed() -> Self {
         let agy = Self::spawning(|| {
             let mut agy = Command::new("agy");
@@ -379,27 +332,20 @@ impl Antigravity {
         Self { usage: Some("agy"), ..agy }
     }
 
-    /// How Antigravity is asked for the user's usage limits outside any turn, as T3 Code asks: by the account's own
-    /// `agy usage --json`, in the daemon's own folder, under the account's variables, if this `agy` can be asked. An
-    /// account that signs in with an API key, which no plan's limits apply to, is not asked, and says none.
+    /// An account that signs in with an API key, which no plan's limits apply to, is not asked.
     pub fn asker(&self) -> Option<Asker> {
         let (program, groups, launching) = (self.usage?, self.groups.clone(), self.launching.clone());
         Some(Arc::new(move || Box::pin(limits(program, groups.clone(), launching.now()))))
     }
 
-    /// Starts no more processes, and ends every one this Antigravity started that is still running, and everything
-    /// those started, asking them first, and returns once they have.
     pub async fn stop(&self) {
         self.groups.stop().await;
     }
 
-    /// Kills every process this Antigravity started that has not been reaped, and everything in its group, at once.
     pub fn kill_now(&self) {
         self.groups.kill_all();
     }
 
-    /// An agent for a thread whose folder is `folder`, an absolute path, resuming `kept`, the identifier of the
-    /// thread's session, if it has one.
     pub fn agent(&self, folder: &Path, kept: Option<String>) -> AntigravityAgent {
         AntigravityAgent {
             antigravity: self.clone(),
@@ -410,81 +356,63 @@ impl Antigravity {
     }
 }
 
-/// Antigravity, answering one thread in one session, whose identifier is kept in the thread's record, so that an
-/// `agy` started again for the thread, by this daemon or a later one, resumes the same conversation.
+/// The session's identifier is kept in the thread's record, so that an `agy` started again for the thread, by this
+/// daemon or a later one, resumes the same conversation.
 pub struct AntigravityAgent {
     antigravity: Antigravity,
     folder: PathBuf,
     session: Option<String>,
-    /// The `agy` of the last turn, kept only when that turn ended as Antigravity said it did, and read between turns
-    /// until it ends.
+    /// Kept only when the last turn ended as Antigravity said it did, and read between turns until it ends.
     connection: Option<Connection>,
 }
 
-/// One `agy` with a session open in it.
 struct Connection {
     adapter: Adapter,
     calls: Calls,
     session: String,
-    /// What the session can be set to run on, and runs on.
     config: Configurable,
-    /// What `agy` takes in a prompt besides text, as it said as it started.
     prompts: attach::Prompts,
-    /// Whether this `agy` takes a prompt sent while a turn runs into that turn.
     steers: bool,
-    /// The folder of the session's thread, and where the commands it offers are kept.
+    /// Also where the commands the session offers are kept.
     folder: PathBuf,
     offered: Arc<Mutex<Offered>>,
 }
 
-/// How a turn fails when Antigravity is not signed in, which it says by refusing a call as the protocol says.
 /// Signing in is the user's to do, in `agy` itself: Lithium starts none of its ways of signing in.
 const SIGN_IN: &str = "Antigravity is not signed in, so it did not take this message. Run `agy` in a terminal and \
                        sign in there, then send the message again.";
 
-/// How a turn fails when Antigravity refuses the prompt once it has begun to answer it, and so has taken the message.
+/// Once Antigravity has begun to answer, it has taken the message.
 const PARTWAY: &str = "Antigravity stopped partway through this turn.";
 
-/// How a turn fails when Antigravity says it is not signed in once it has begun to answer the prompt.
 const SIGNED_OUT_PARTWAY: &str = "Antigravity stopped partway through this turn because it is not signed in. Run `agy` \
                                   in a terminal and sign in there, then send your next message.";
 
-/// How a turn fails when `agy` does not answer as the protocol says, before Lithium has sent it anything but the
-/// opening of the protocol.
 const UNFOLLOWABLE: &str = "Antigravity did not answer as the Agent Client Protocol says, so Lithium cannot follow \
                             it, and this message was not sent.";
 
-/// How a turn fails when the session the thread had is gone, which the next message replaces.
 const LOST: &str = "Antigravity no longer has this thread's session, so it did not take this message. Send it again \
                     to carry on in a new session, which will not know what was said before.";
 
-/// What a turn whose session would not be set to run on what the user chose says Antigravity did.
 const UNCHOSEN: &str = "would not run on the model or mode chosen";
 
-/// How a turn fails when the user interrupts it before the message is sent.
 const INTERRUPTED: &str = "Interrupted before this message was sent.";
 
-/// How a turn fails when `agy` stops before it is sent the message.
 const NOT_SENT: &str = "Antigravity stopped before it was sent this message, so it did not reach Antigravity.";
 
-/// How a turn fails when `agy` stops after it was sent the message.
 const STOPPED: &str = "Antigravity stopped before the turn finished.";
 
-/// Why a call made before the message was sent got no result.
 enum Unanswered {
     Refused(Refusal),
-    /// `agy`'s output ended first.
     Stopped,
-    /// The user interrupted the turn first.
     Interrupted,
-    /// No answer came within [`ANSWER_WITHIN`] of the call.
     Late,
 }
 
 impl Connection {
-    /// Sends a call of `method`, and reads what `agy` writes until it answers, which it owes at once, answering
-    /// whatever it asks meanwhile, since no turn is yet asking the user anything, and dropping what it tells, as the
-    /// history a loaded session replays, which the thread already shows.
+    /// `agy` owes the answer at once. What it asks meanwhile is answered, since no turn is yet asking the user
+    /// anything, and what it tells is dropped, such as the history a loaded session replays, which the thread already
+    /// shows.
     async fn call(
         &mut self,
         method: &'static str,
@@ -515,8 +443,7 @@ impl Connection {
         }
     }
 
-    /// Acts on a line `agy` wrote while no turn could ask the user anything: before the message was sent, or between
-    /// turns.
+    /// For a line written while no turn could ask the user anything: before the message was sent, or between turns.
     fn unasked(&mut self, incoming: Result<Incoming, Unreadable>) {
         match incoming {
             Ok(Incoming::Request { id, method, .. }) if method == "session/request_permission" => {
@@ -538,8 +465,6 @@ impl Connection {
         }
     }
 
-    /// Takes what the parameters of a `session/update` notification say of the session, keeping the commands it
-    /// offers, if they say, and saying so if they changed.
     fn hear_update(&mut self, params: Option<&RawValue>) {
         self.config.hear_update(&self.session, params);
         if let Some(commands) = self.config.commands.take() {
@@ -553,10 +478,9 @@ impl Connection {
         }
     }
 
-    /// Sets the session to run on `selection`, as T3 Code sets it: its mode, as [`translate::mode_for`] says, the
-    /// model, if one is chosen, and then its thinking, if one is chosen that the model offers. Each is set only where
-    /// the session runs on something else. The thread then runs on
-    /// what Antigravity last said the session runs on, which may have changed between turns.
+    /// Each of mode, model, and thinking is set only where the session runs on something else, and thinking only if the
+    /// model offers it. The thread then runs on what Antigravity last said the session runs on, which may have changed
+    /// between turns.
     async fn choose(&mut self, selection: &Selection, turn: &mut Turn) -> Result<(), Unanswered> {
         let mode = translate::mode_for(selection, &self.config.modes);
         let settable = self.config.mode_option.is_some() || !self.config.modes.is_empty();
@@ -583,7 +507,7 @@ impl Connection {
             self.config.model = Some(id.clone());
             self.config.hear_answer(&answered);
         }
-        // A value Antigravity refuses as invalid is passed over, leaving the session at its own, as T3 Code does.
+        // A value Antigravity refuses as invalid is passed over, leaving the session at its own.
         if let Some((option, level)) = self.config.thinking_chosen(&selection.options) {
             let set = SetSessionConfigOptionRequest::new(self.session.clone(), option, level.as_str());
             match self.call("session/set_config_option", set, turn).await {
@@ -598,9 +522,8 @@ impl Connection {
         Ok(())
     }
 
-    /// Sends `text` as a prompt in the session, writes it whole, and returns the call's id; or `None` if `agy` ends
-    /// first, so that the prompt did not reach it. The prompt's answer is the model's work, which may take as long as
-    /// the work does, so only the user's interrupt ends the wait, which needs no more than that `agy` is let go.
+    /// `None` if `agy` ends first. The prompt's answer is the model's work, which may take as long as the work does, so
+    /// only the user's interrupt ends the wait.
     async fn prompt(&mut self, text: &str, turn: &mut Turn) -> Result<Option<i64>, TurnFailed> {
         let blocks = attach::prompt(text, turn.attachments(), self.prompts).await?;
         let prompt = PromptRequest::new(self.session.clone(), blocks);
@@ -621,31 +544,26 @@ impl Connection {
     }
 }
 
-/// The daemon's tools as `agy` is to start them for a session: `tools` as the server `lithium`.
 fn mcp_server(tools: &Server) -> McpServer {
     let env = tools.env.iter().map(|(name, value)| EnvVariable::new(*name, value)).collect();
     let args = tools.args.iter().map(|arg| (*arg).to_owned()).collect();
     McpServer::Stdio(McpServerStdio::new(TOOL_SERVER, &tools.command).args(args).env(env))
 }
 
-/// The name Antigravity knows the daemon's tool server by.
 const TOOL_SERVER: &str = "lithium";
 
-/// What a session is opened with to have `agy` add Lithium's guidance to the session's own prompt, where it stays
-/// through a compaction: all of it, where T3 Code has only how to link pull requests added and sends the rest with the
-/// user's message. `tools` says whether the daemon's tools are attached to the session. It names no model, since the
-/// session's prompt is set as the session opens and the user may change the model after.
+/// All of Lithium's guidance goes in the session's prompt, where it stays through a compaction; T3 Code adds only how
+/// to link pull requests there and sends the rest with the user's message. It names no model: the prompt is set as the
+/// session opens, and the user may change the model after.
 fn appending(tools: Tools) -> Meta {
     let guidance = Guidance { harness: "Antigravity", model: None, effort: None, tools }.text();
     Meta::from_iter([("antigravity".to_owned(), serde_json::json!({"systemPrompt": {"append": guidance}}))])
 }
 
-/// The answer to a permission request that allows nothing, as the protocol answers one whose turn is cancelled.
 fn cancelled() -> RequestPermissionResponse {
     RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
 }
 
-/// The answer to a permission request that picks the option `option`, or else allows nothing.
 fn chosen(option: Option<String>) -> RequestPermissionResponse {
     match option {
         Some(option) => {
@@ -658,8 +576,6 @@ fn chosen(option: Option<String>) -> RequestPermissionResponse {
     }
 }
 
-/// A permission request put to the user: the request's id, and the options that allow once, allow always, and
-/// reject once.
 struct Open {
     request: RequestId,
     allow_once: Option<String>,
@@ -668,9 +584,8 @@ struct Open {
 }
 
 impl AntigravityAgent {
-    /// A connection that has been written the prompt `text` whole, and the prompt's id, its session set to run on what
-    /// the user chose: the one kept from the last turn, unless it is found to have ended, or else a new one, which
-    /// resumes the session if there is one. The prompt is written whole once, whichever it is.
+    /// The connection kept from the last turn, unless it is found to have ended, or else a new one, which resumes the
+    /// session if there is one. The prompt is written whole once, whichever it is.
     async fn deliver(&mut self, text: &str, turn: &mut Turn) -> Result<(Connection, i64), TurnFailed> {
         let selection = turn.selection();
         if let Some(mut connection) = self.connection.take() {
@@ -707,8 +622,6 @@ impl AntigravityAgent {
         }
     }
 
-    /// Starts `agy`, agrees how to speak the protocol with it, and opens the thread's session in it: a new one, kept
-    /// for the thread, or else the thread's own, resumed.
     async fn connect(&mut self, turn: &mut Turn) -> Result<Connection, TurnFailed> {
         let would_not_start = |error: io::Error| TurnFailed(format!("Antigravity would not start: {error}"));
         let issued = self.antigravity.bridge.as_ref().map(|bridge| bridge.issue(turn.thread())).transpose();
@@ -801,9 +714,7 @@ impl AntigravityAgent {
         }
     }
 
-    /// Takes what `opened`, the result of opening the session in `connection`, started as `setup` says, says it can
-    /// be set to run on, which the thread runs on, and the models it offers, which are the user's choice from then on.
-    /// Only a session `new`, not resumed, runs on the model a session runs on unless told, as T3 Code takes it.
+    /// Only a new session, not a resumed one, runs on the model a session runs on unless told.
     fn hear_opened(&self, connection: &mut Connection, opened: &RawValue, setup: &Setup, new: bool, turn: &mut Turn) {
         connection.config.hear_answer(opened);
         turn.settings(connection.config.settings());
@@ -818,7 +729,6 @@ impl AntigravityAgent {
         }
     }
 
-    /// Why the turn failed when a call made before the message was sent went unanswered, in words for the user.
     async fn unanswered(connection: &mut Connection, unanswered: Unanswered, failed: &str) -> TurnFailed {
         TurnFailed(match unanswered {
             Unanswered::Refused(Refusal { code: ErrorCode::AuthRequired, .. }) => SIGN_IN.to_owned(),
@@ -835,18 +745,14 @@ impl AntigravityAgent {
         })
     }
 
-    /// Forgets the thread's session, which Antigravity no longer has or cannot resume, so that the next message opens
-    /// a new one.
     fn lost(&mut self, turn: &mut Turn) -> TurnFailed {
         self.session = None;
         turn.keep("");
         TurnFailed(LOST.to_owned())
     }
 
-    /// Reports the turn that answers the prompt `prompt` until Antigravity answers it, which keeps `agy` for the
-    /// next turn, or `agy` stops, passing on the user's interrupt and answers, and the messages they send into the
-    /// turn, each as a prompt of its own, as T3 Code sends one, whose answer then ends the turn in place of the last's.
-    /// Until then `agy` is this future's alone, so that dropping the future ends it.
+    /// Each message sent into the turn goes as a prompt of its own, whose answer then ends the turn in place of the
+    /// last's. Until then `agy` is this future's alone, so that dropping the future ends it.
     async fn follow(&mut self, mut connection: Connection, mut prompt: i64, turn: &mut Turn) -> Result<(), TurnFailed> {
         let mut translator = Translator::new(&connection.session);
         let mut natives = subagents::Natives::new(turn.subagents());
@@ -875,8 +781,8 @@ impl AntigravityAgent {
                         FromUser::Interrupt => {}
                         FromUser::Answer { request, answer } => {
                             if let Some(open) = asked.remove(&request) {
-                                // As T3 Code answers it: allowing for the session is Antigravity's allowing always,
-                                // which Antigravity keeps for the rest of the thread.
+                                // Allowing for the session is Antigravity's allowing always, which it keeps for the
+                                // rest of the thread.
                                 let option = match answer {
                                     Answer::Allow => open.allow_once,
                                     Answer::AllowForSession => open.allow_always.or(open.allow_once),
@@ -1001,8 +907,6 @@ impl AntigravityAgent {
     }
 }
 
-/// Makes the changes to the turn that `steps` call for, telling `natives` of the subagents they say of, and noting in
-/// `taken` whether any answers the message, which takes it up.
 async fn apply(
     steps: Vec<Step>,
     turn: &mut Turn,
@@ -1056,7 +960,7 @@ async fn apply(
 }
 
 impl Agent for AntigravityAgent {
-    /// Antigravity tells of the limits on its plan only as `agy usage` is asked, outside any turn.
+    /// Only as `agy usage` is asked, outside any turn.
     fn hears_limits(&self) -> bool {
         self.antigravity.usage.is_some()
     }
@@ -1077,9 +981,9 @@ impl Agent for AntigravityAgent {
         })
     }
 
-    /// Antigravity starts no turn by itself, so this never returns. It reads the kept `agy` between turns, which
-    /// writes what was sent to it, such as the answer to a request still open as the last turn ended, answers what
-    /// it asks as no turn can, and lets it go once its output ends. Dropped, it loses nothing.
+    /// Never returns: Antigravity starts no turn by itself. Between turns it reads the kept `agy`, which may still
+    /// write, such as the answer to a request open as the last turn ended, answers what it asks as no turn can, and
+    /// lets it go once its output ends. Dropped, it loses nothing.
     fn wake(&mut self) -> WakeFuture<'_> {
         Box::pin(async move {
             loop {
@@ -1110,24 +1014,17 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    /// `agy`'s answer to `initialize`, the first call, agreeing on version 1 of the protocol.
     const INITIALIZED: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":1}}\n";
 
-    /// `agy`'s answer to `session/new`, the second call, opening the session "session".
     const OPENED: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"sessionId\":\"session\"}}\n";
 
-    /// `agy`'s answer to `session/prompt`, the third call, ending the turn as it should.
     const ENDED: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"stopReason\":\"end_turn\"}}\n";
 
-    /// An Antigravity whose one `agy` plays `script`, as [`playing`] says, noting in `sent` the lines it is sent, and
-    /// counting in `let_go` each the daemon lets go.
     fn agy(script: Script, sent: &Arc<Mutex<Vec<Vec<String>>>>, let_go: &Arc<AtomicUsize>) -> AntigravityAgent {
         let launch = playing("Antigravity's agy", vec![script], Arc::clone(sent), Arc::clone(let_go));
         Antigravity::new(move |_| launch()).agent(Path::new("/"), None)
     }
 
-    /// The conversation once the message "First" has been answered, which must be within twice the time an answer
-    /// owed has, and how long that took, noting in `sent` the lines `agy` was sent.
     async fn answered_noting(
         script: Script,
         sent: &Arc<Mutex<Vec<Vec<String>>>>,
@@ -1136,8 +1033,6 @@ mod tests {
         answered_within(Box::new(agent), ANSWER_WITHIN * 2).await.expect("the turn never ended")
     }
 
-    /// `agy` owes at once the answer to each call made before the prompt, so one that has not come once it is due will
-    /// not come: the turn ends then, without waiting on the user, saying the message was not sent, and `agy` is let go.
     #[tokio::test(start_paused = true)]
     async fn an_answer_agy_owes_that_has_not_come_when_due_ends_the_turn_before_the_message_is_sent() {
         let let_go = Arc::default();
@@ -1158,8 +1053,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), counted).await.expect("agy was not let go");
     }
 
-    /// Antigravity can be chosen on a daemon that has just started, before any thread of it has run: it lists the
-    /// models a session opened only to ask offers, which is sent no prompt.
     #[tokio::test(start_paused = true)]
     async fn before_any_thread_has_run_it_lists_the_models_a_session_opened_to_ask_offers() {
         let model = |id: &str| json!({"value": id, "name": id.to_uppercase()});
@@ -1186,14 +1079,11 @@ mod tests {
         assert!(sent[0].iter().all(|line| !line.contains("session/prompt")), "{sent:?}");
     }
 
-    /// An Antigravity whose `agy` answers its first calls with `writes` and then reads nothing more, as [`deaf_after`]
-    /// says, counting in `let_go` each the daemon lets go.
     fn deaf(writes: Vec<Vec<u8>>, let_go: &Arc<AtomicUsize>) -> AntigravityAgent {
         let launch = deaf_after("Antigravity's agy", writes, Arc::clone(let_go));
         Antigravity::new(move |_| launch()).agent(Path::new("/"), None)
     }
 
-    /// Returns once `let_go` counts one, or fails the test if it has not within a second.
     async fn let_go_of(let_go: &AtomicUsize) {
         let counted = async {
             while let_go.load(Ordering::SeqCst) < 1 {
@@ -1203,8 +1093,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), counted).await.expect("agy was not let go");
     }
 
-    /// The user can interrupt a turn while its message is still being written to `agy`, and the turn ends at once:
-    /// `agy` has not read all of the message, so it has no turn to cancel, and it is let go.
     #[tokio::test(start_paused = true)]
     async fn an_interrupt_while_the_message_is_written_ends_the_turn_at_once() {
         let let_go = Arc::default();
@@ -1222,10 +1110,8 @@ mod tests {
         assert_eq!(items(&thread), expected.map(|(kind, text)| (kind, text.to_owned())));
     }
 
-    /// The Agent Client Protocol's ids include `null`: a request with that id is a request, which Lithium answers by
-    /// it, refusing what it does not serve, and an error with that id answers a request whose id could not be read,
-    /// which is none Lithium made, since it numbers every call, so it is passed over, and the call's answer is
-    /// still awaited.
+    /// The protocol's ids include `null`: an error with that id answers a request whose id could not be read, which is
+    /// none Lithium made, since it numbers every call.
     #[tokio::test(start_paused = true)]
     async fn a_null_id_from_agy_names_a_request_answered_by_it_or_an_error_answering_no_call() {
         let asked = br#"{"jsonrpc":"2.0","id":null,"method":"fs/read_text_file","params":{"path":"/x"}}"#;

@@ -1,8 +1,3 @@
-//! How a request of Codex's is put to the user, and how the user's answer is said back. A request is shown by what it
-//! asks: the command and where it runs and what it would reach, the files an edit changes and the folder it would
-//! write under, the access asked for, with Codex's reason, or a tool server's own words. What a mode lets Codex do
-//! unasked is answered without the user, as T3 Code answers it.
-
 use super::protocol::{
     Access, Asking, CommandApprovalParams, Decision, DecisionResponse, ElicitationAction, ElicitationParams,
     ElicitationResponse, FileChangeApprovalParams, FileSystemPath, PermissionProfile, PermissionsApprovalParams,
@@ -14,31 +9,28 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
-/// A request put to the user.
 pub struct Question {
-    /// Codex's id for the tool call the request is of, if it is of one.
+    /// Codex's id for the tool call the request is of.
     pub call: Option<String>,
-    /// The request in one line.
+    /// One line; `detail` gives the request whole.
     pub text: String,
-    /// The lines that give the request whole.
     pub detail: Vec<String>,
     pub asked: Asked,
 }
 
-/// What a request that Lithium answers asks, by which an answer to it is said.
 pub enum Asked {
-    /// To run a command or make an edit, as the request of the kind given asks, which Codex then does or does without.
     Decision(Asking),
-    /// To be granted more access, as Codex asks for it.
     Permissions(Value),
-    /// A tool server's word, which allowing gives as the answer `once`, and allowing for the session as `session`,
-    /// where the server offers that.
-    Elicitation { once: Value, session: Option<Value> },
+    /// Allowing gives `once` as the answer, and allowing for the session gives `session`, where the server offers that.
+    Elicitation {
+        once: Value,
+        session: Option<Value>,
+    },
 }
 
 impl Asked {
-    /// The answers the request takes besides allowing once and denying: allowing for the session, which Codex
-    /// offers for every request but a tool server's, and a tool server where it says so.
+    /// Codex offers allowing for the session for every request but a tool server's, and a tool server only where it
+    /// says so.
     pub fn takes(&self) -> Takes {
         let session = match self {
             Self::Decision(_) | Self::Permissions(_) => true,
@@ -47,10 +39,6 @@ impl Asked {
         Takes { session, words: false }
     }
 
-    /// The result that answers the request as `answer` says. Allowed once, a decision is taken once, and access is
-    /// granted for the turn alone; allowed for the session, Codex takes the same again in the session without
-    /// asking, and access is granted for the session; denied, Codex does without, and a request for access is
-    /// granted none.
     pub fn result(&self, answer: &Answer) -> Value {
         let decision = |decision| serde_json::json!(DecisionResponse { decision });
         let access = |permissions, scope| serde_json::json!(PermissionsResponse { permissions, scope });
@@ -68,8 +56,6 @@ impl Asked {
         }
     }
 
-    /// The kind of request that, once one of it is allowed for the session, Codex is let make again without asking
-    /// for the rest of the session, as T3 Code lets it: any command, or any edit.
     pub fn kept_for_session(&self) -> Option<Asking> {
         match self {
             Self::Decision(kind) => Some(*kind),
@@ -78,8 +64,7 @@ impl Asked {
     }
 }
 
-/// The kinds of request the user has allowed for the session, in the mode they were allowed in, which Codex is
-/// let make again without asking, as T3 Code lets it, until the mode changes.
+/// Allowed in `mode`, and forgotten when the mode changes.
 #[derive(Default)]
 pub struct Allowed {
     mode: Option<RuntimeMode>,
@@ -87,14 +72,11 @@ pub struct Allowed {
 }
 
 impl Allowed {
-    /// The answer to a request of the kind `kind` in `mode` that allows it for the session unasked, if one of its
-    /// kind was allowed so in that mode.
     pub fn unasked(&mut self, kind: Asking, mode: RuntimeMode) -> Option<Value> {
         self.take_mode(mode);
         self.kinds.contains(&kind).then(|| Asked::Decision(kind).result(&Answer::AllowForSession))
     }
 
-    /// Keeps the user's allowing of `asked` for the session in `mode`, if it lets Codex make its kind of request again.
     pub fn keep(&mut self, asked: &Asked, mode: RuntimeMode) {
         self.take_mode(mode);
         if let Some(kind) = asked.kept_for_session().filter(|kind| !self.kinds.contains(kind)) {
@@ -102,7 +84,6 @@ impl Allowed {
         }
     }
 
-    /// Forgets what was allowed in another mode than `mode`.
     fn take_mode(&mut self, mode: RuntimeMode) {
         if self.mode.replace(mode) != Some(mode) {
             self.kinds.clear();
@@ -110,13 +91,11 @@ impl Allowed {
     }
 }
 
-/// The answer to a tool server's request that is `action`, with what a form is filled in with, and `meta`.
 fn elicited(action: ElicitationAction, content: Option<Value>, meta: Option<Value>) -> Value {
     json!(ElicitationResponse { action, content, meta })
 }
 
-/// The result that answers a request of the kind `kind` as denied, which needs nothing else of the request: a tool
-/// server's is cancelled, as nobody refused it.
+/// A tool server's is cancelled, as nobody refused it.
 pub fn denial(kind: Asking) -> Value {
     let asked = match kind {
         Asking::Command | Asking::FileChange => Asked::Decision(kind),
@@ -126,9 +105,8 @@ pub fn denial(kind: Asking) -> Value {
     asked.result(&Answer::Deny)
 }
 
-/// The answer to `request` given without asking the user in `mode`, if it is not put to the user. In Full access a
-/// command runs, unless it would reach the network, which Codex asks by the user's own rules for it, and a tool
-/// server's request is allowed; one Lithium cannot allow is cancelled in any mode.
+/// In Full access a command that would reach the network is still asked, since Codex asks that by the user's own rules
+/// for it. A request Lithium cannot allow is cancelled in any mode.
 pub fn unasked(request: &ServerRequest, mode: RuntimeMode) -> Option<Value> {
     let full = mode == RuntimeMode::FullAccess;
     match request {
@@ -147,7 +125,6 @@ pub fn unasked(request: &ServerRequest, mode: RuntimeMode) -> Option<Value> {
     }
 }
 
-/// What the user is asked of `request`, a request of the turn `translator` translates, if one does.
 pub fn question(translator: Option<&Translator>, request: &ServerRequest) -> Question {
     match request {
         ServerRequest::Command(asked) => command(translator, asked),
@@ -157,8 +134,6 @@ pub fn question(translator: Option<&Translator>, request: &ServerRequest) -> Que
     }
 }
 
-/// A request to run a command, titled by the call it is of, or else by the first line of the command, and shown with
-/// the whole command, where it runs, and the host it would reach.
 fn command(translator: Option<&Translator>, asked: &CommandApprovalParams) -> Question {
     let text = match (
         translator.and_then(|translator| translator.call(&asked.item_id)),
@@ -176,8 +151,6 @@ fn command(translator: Option<&Translator>, asked: &CommandApprovalParams) -> Qu
     Question { call: Some(asked.item_id.clone()), text, detail, asked: Asked::Decision(Asking::Command) }
 }
 
-/// A request to edit files, titled by the call that makes the edit, and shown with the changes it makes and the folder
-/// it asks to write anything under for the rest of the session.
 fn file_change(translator: Option<&Translator>, asked: &FileChangeApprovalParams) -> Question {
     let (text, mut detail) = match translator.and_then(|translator| translator.call(&asked.item_id)) {
         Some((title, changes)) => (title.to_owned(), changes.to_vec()),
@@ -188,8 +161,6 @@ fn file_change(translator: Option<&Translator>, asked: &FileChangeApprovalParams
     Question { call: Some(asked.item_id.clone()), text, detail, asked: Asked::Decision(Asking::FileChange) }
 }
 
-/// A request for more access, for this turn, shown as each path it would read or write and whether it would use the
-/// network, or as Codex wrote it where Lithium cannot read it.
 fn permissions(asked: &PermissionsApprovalParams) -> Question {
     let mut detail = match serde_json::from_value::<PermissionProfile>(asked.permissions.clone()) {
         Ok(profile) => grants(&profile),
@@ -202,8 +173,7 @@ fn permissions(asked: &PermissionsApprovalParams) -> Question {
     Question { call: Some(asked.item_id.clone()), text, detail, asked: asked_for }
 }
 
-/// A tool server's request, in its own words, which [`unasked`] has found Lithium can allow, and which may be allowed
-/// for the session where the server offers that.
+/// Only for a request [`unasked`] has found Lithium can allow.
 fn elicitation(asked: &ElicitationParams) -> Question {
     let once = acceptance(asked, false).unwrap_or_else(|| elicited(ElicitationAction::Cancel, None, None));
     let session = offers_session(asked).then(|| acceptance(asked, true)).flatten();
@@ -215,8 +185,6 @@ fn elicitation(asked: &ElicitationParams) -> Question {
     Question { call: None, text, detail, asked: Asked::Elicitation { once, session } }
 }
 
-/// Whether a tool server offers to keep allowing its request for the session, as T3 Code finds it does: by a value
-/// of what it says of the request for keeping, or of a choice of its form, that speaks of the session.
 fn offers_session(asked: &ElicitationParams) -> bool {
     let persist = asked.meta.as_ref().and_then(|meta| meta.get("persist"));
     let said = match persist {
@@ -233,12 +201,10 @@ fn offers_session(asked: &ElicitationParams) -> bool {
     said.into_iter().any(for_session) || choices.into_iter().any(|choice| for_session(&choice))
 }
 
-/// Whether `text` speaks of the session, which then names allowing for the session.
 fn for_session(text: &str) -> bool {
     text.to_lowercase().contains("session")
 }
 
-/// The values a form's field lets the user choose among.
 fn choices(field: &Field) -> Vec<String> {
     match &field.one_of {
         Some(choices) => choices.iter().map(|choice| choice.value.clone()).collect(),
@@ -246,7 +212,6 @@ fn choices(field: &Field) -> Vec<String> {
     }
 }
 
-/// A form a tool server asks to be filled in, as far as allowing it once needs.
 #[derive(Deserialize)]
 struct Form {
     #[serde(default)]
@@ -255,7 +220,6 @@ struct Form {
     required: Option<Vec<String>>,
 }
 
-/// One field of a [`Form`].
 #[derive(Default, Deserialize)]
 struct Field {
     #[serde(default, rename = "type")]
@@ -278,11 +242,8 @@ struct Choice {
     value: String,
 }
 
-/// The answer that allows a tool server's request once, or for the session if `session`, as T3 Code fills it in:
-/// each field of its form with the choice that allows once, or that speaks of the session, or no to a field that
-/// would keep the allowing for good, or else its default, saying for the session that it is kept for the session; or
-/// `None` where Lithium cannot allow it, as a page to visit, a form whose required fields that leaves empty, or a
-/// kind T3 Code does not answer.
+/// A field that would keep the allowing for good is answered no. `None` where Lithium cannot allow the request, as a
+/// page to visit, or a form whose required fields this leaves empty.
 fn acceptance(asked: &ElicitationParams, session: bool) -> Option<Value> {
     if !matches!(asked.mode.as_str(), "form" | "openai/form" | "openaiForm") {
         return None;
@@ -308,13 +269,11 @@ fn acceptance(asked: &ElicitationParams, session: bool) -> Option<Value> {
     Some(elicited(ElicitationAction::Accept, Some(Value::Object(content)), meta))
 }
 
-/// Whether `text` speaks of keeping an allowing, for the session or for good.
 fn keeps(text: &str) -> bool {
     let text = text.to_lowercase();
     ["session", "always", "permanent", "forever", "persistent"].iter().any(|word| text.contains(word))
 }
 
-/// Whether a form's field `key` asks whether to keep the allowing.
 fn keeps_field(key: &str, field: &Field) -> bool {
     keeps(key)
         || key.eq_ignore_ascii_case("persist")
@@ -322,8 +281,6 @@ fn keeps_field(key: &str, field: &Field) -> bool {
         || field.description.as_deref().is_some_and(keeps)
 }
 
-/// Whether the choice `choice` allows once: "allow", "accept", "approve", or "once", alone or followed by "once",
-/// "once only", or "this time", and keeping nothing.
 fn allows_once(choice: &str) -> bool {
     let choice = choice.trim().to_lowercase();
     let Some(rest) = ["once", "accept", "approve", "allow"].iter().find_map(|word| choice.strip_prefix(word)) else {
@@ -340,8 +297,7 @@ fn allows_once(choice: &str) -> bool {
     (rest.is_empty() || once) && !keeps(&choice)
 }
 
-/// A line for each path `profile` grants access to, once however many times Codex lists it, and one if it lets Codex
-/// use the network.
+/// Each path once, however many times Codex lists it.
 fn grants(profile: &PermissionProfile) -> Vec<String> {
     let mut grants = Vec::new();
     if let Some(files) = &profile.file_system {
@@ -365,7 +321,6 @@ fn grants(profile: &PermissionProfile) -> Vec<String> {
     grants
 }
 
-/// Where access is to.
 fn place(path: &FileSystemPath) -> String {
     match path {
         FileSystemPath::Path { path } => path.clone(),
@@ -383,12 +338,10 @@ fn place(path: &FileSystemPath) -> String {
     }
 }
 
-/// A line for each member given, by its name.
 fn lines(members: &[(&str, Option<&str>)]) -> Vec<String> {
     members.iter().filter_map(|(name, value)| value.map(|value| format!("{name}: {value}"))).collect()
 }
 
-/// The line that gives Codex's reason, if it gave one with something in it.
 fn because(reason: Option<&str>) -> Option<String> {
     reason.filter(|reason| first_line(reason).is_some()).map(|reason| format!("reason: {reason}"))
 }

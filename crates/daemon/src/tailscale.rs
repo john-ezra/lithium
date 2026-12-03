@@ -1,10 +1,6 @@
-//! Asking this machine's Tailscale, through its own command and nothing else, as T3 Code asks it: who this machine is
-//! and which devices the tailnet has, from `tailscale status --json`, and who is at the far end of a TCP connection,
-//! from `tailscale whois --proto tcp --json`. The command is `tailscale` on `PATH`, or, on macOS, where the app does not put it there,
-//! the one inside the app. Lithium reads none of Tailscale's files.
-//!
-//! What Tailscale says is never logged or quoted: its errors can hold keys and the names of devices, so a failure is
-//! told by what kind it is, in fixed words, as T3 Code tells it.
+//! Tailscale is asked only through its own command; Lithium reads none of its files. What Tailscale says is never
+//! logged or quoted, since its errors can hold keys and the names of devices, so a failure is told only by its kind, in
+//! fixed words.
 
 use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
@@ -15,19 +11,17 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-/// How long Tailscale's command has to answer, as T3 Code gives it.
 const ANSWERED_WITHIN: Duration = Duration::from_millis(3_500);
 
-/// Where the macOS app keeps the command, which the app does not put on `PATH`.
+/// The app does not put the command on `PATH`.
 const MAC_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 
-/// Why Tailscale could not be asked, in fixed words for the user.
+/// Shown to the user in fixed words, never in Tailscale's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unavailable {
     NotInstalled,
     NotRunning,
     SignedOut,
-    /// Tailscale runs but has yet to give this machine an address.
     NoAddress,
     Unanswered,
     /// Tailscale would not answer this user, or answered with what cannot be read.
@@ -47,7 +41,6 @@ impl fmt::Display for Unavailable {
     }
 }
 
-/// Whose a device is, as this machine's Tailscale says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Owner {
     /// Signed in as the same Tailscale user as this machine, neither tagged nor shared in.
@@ -72,9 +65,8 @@ impl fmt::Display for Owner {
 }
 
 impl Owner {
-    /// Whose the device signed in as `user`, `tagged` or not and `shared` in or not, is to this machine, signed in as
-    /// `own`. A tagged device is a device of no user's, whatever user Tailscale files it under, and a device or a
-    /// machine whose user Tailscale does not name is no one's own, as two users unnamed are not the same user.
+    /// A tagged device is no user's, whatever user Tailscale files it under, and two users Tailscale does not name are
+    /// not the same user.
     fn of(user: Option<i64>, tagged: bool, shared: bool, own: Option<i64>) -> Self {
         match (user, own) {
             _ if tagged => Self::Tagged,
@@ -86,33 +78,28 @@ impl Owner {
     }
 }
 
-/// What Tailscale says of this machine and its tailnet.
 #[derive(Debug)]
 pub(crate) struct Status {
-    /// This machine's addresses on the tailnet, IPv4 and IPv6.
     pub addresses: Vec<IpAddr>,
-    /// Every other device on the tailnet, in the order of their names.
+    /// In the order of their names.
     pub devices: Vec<Device>,
-    /// The user this machine is signed in as, where Tailscale names one.
     user: Option<i64>,
 }
 
-/// A device on the tailnet other than this machine.
 #[derive(Debug)]
 pub(crate) struct Device {
     pub name: String,
-    /// Its IPv4 addresses on the tailnet.
+    /// IPv4 only.
     pub addresses: Vec<IpAddr>,
     pub online: bool,
     pub owner: Owner,
 }
 
-/// Whether the command is here to be asked, which asks it nothing.
+/// Asks Tailscale nothing.
 pub(crate) fn installed() -> bool {
     program().is_some()
 }
 
-/// What Tailscale says of this machine and its tailnet, while it runs and is signed in.
 pub(crate) async fn status() -> Result<Status, Unavailable> {
     let printed = match ask(&["status", "--json"]).await? {
         Answer::Printed(printed) => printed,
@@ -145,8 +132,7 @@ pub(crate) async fn status() -> Result<Status, Unavailable> {
 }
 
 impl Status {
-    /// What Tailscale calls the device at the far end of a TCP connection from `source`, and whose it is to this
-    /// machine; `None` where Tailscale places no device there, or names one that does not hold `source`'s address.
+    /// `None` where Tailscale places no device there, or names one that does not hold `source`'s address.
     pub(crate) async fn whois(&self, source: SocketAddr) -> Result<Option<(String, Owner)>, Unavailable> {
         let source_given = source.to_string();
         let printed = match ask(&["whois", "--proto", "tcp", "--json", &source_given]).await? {
@@ -169,13 +155,11 @@ impl Status {
     }
 }
 
-/// What the command did once it ended: what it printed, or, having failed, what it said of why.
 enum Answer {
     Printed(Vec<u8>),
     Failed(String),
 }
 
-/// Runs the command with `args`, to its end or [`ANSWERED_WITHIN`], whichever comes first, killing it at the latter.
 async fn ask(args: &[&str]) -> Result<Answer, Unavailable> {
     let program = program().ok_or(Unavailable::NotInstalled)?;
     let mut command = tokio::process::Command::new(program);
@@ -196,8 +180,6 @@ async fn ask(args: &[&str]) -> Result<Answer, Unavailable> {
     })
 }
 
-/// What Tailscale's words of a failure, `said`, in lower case, say of it, as T3 Code reads them, if they say anything
-/// it knows.
 fn diagnosed(said: &str) -> Option<Unavailable> {
     let any = |words: &[&str]| words.iter().any(|word| said.contains(word));
     if any(&["not logged in", "logged out", "need login", "needs login"]) {
@@ -214,7 +196,6 @@ fn diagnosed(said: &str) -> Option<Unavailable> {
     }
 }
 
-/// The command: `tailscale` on `PATH`, or else, on macOS, the app's.
 fn program() -> Option<PathBuf> {
     let on_path = std::env::var_os("PATH").and_then(|path| {
         std::env::split_paths(&path).map(|folder| folder.join("tailscale")).find(|path| executable(path))
@@ -229,13 +210,11 @@ fn executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
 }
 
-/// The IPv4 addresses among `addresses`, as T3 Code takes only those.
 fn ipv4(addresses: &[IpAddr]) -> Vec<IpAddr> {
     addresses.iter().copied().filter(IpAddr::is_ipv4).collect()
 }
 
-/// A device's name, as T3 Code names one: the first label of its name on the tailnet, which follows a rename there,
-/// or else the name its system gives itself, or, with neither, its first address.
+/// The tailnet name comes first because it follows a rename there.
 fn name_of(dns_name: Option<&str>, host_name: Option<&str>, addresses: &[IpAddr]) -> String {
     let label = dns_name.and_then(|name| name.split('.').next()).map(str::trim).filter(|label| !label.is_empty());
     let host = host_name.map(str::trim).filter(|host| !host.is_empty());
@@ -313,7 +292,7 @@ struct HostInfoJson {
     sharee: bool,
 }
 
-/// A list or a map Tailscale writes as `null` where it has none, as Go writes an empty slice or map.
+/// Tailscale writes an empty list or map as `null`, as Go writes an empty slice or map.
 fn null_as_empty<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(deserializer: D) -> Result<T, D::Error> {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }

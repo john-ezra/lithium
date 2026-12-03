@@ -1,7 +1,4 @@
-//! What a pull request's watch asks of GitHub: first whether anything it tells of changed since it last asked, the
-//! pull request, its head's check runs, and its head's commit statuses, each a conditional request, which GitHub
-//! answers for nothing when nothing did; and then, where something did, the pull request read as the watch reads it.
-//! The read names the user's own login, which is used only to leave out his own comments, and kept nowhere.
+//! The user's own login is read only to leave out his own comments, and is kept nowhere.
 
 use super::pulls::{CHECK_FIELDS, Check, checks};
 use super::{Revalidated, Target, graphql, revalidate};
@@ -10,32 +7,29 @@ use lithium_protocol::{PullRequestSnapshot, PullRequestState};
 use serde_json::{Value, json};
 use std::path::Path;
 
-/// A pull request as a watch reads it.
 pub(crate) struct Read {
     pub(crate) state: PullRequestState,
     pub(crate) title: String,
     pub(crate) head_branch: String,
     pub(crate) base_branch: String,
     pub(crate) is_draft: bool,
-    /// When it merged, or closed unmerged, as [`super::pulls::ended_of`] gives it.
+    /// In milliseconds since the Unix epoch.
     pub(crate) ended: Option<u64>,
     pub(crate) head: Option<String>,
     pub(crate) checks: Vec<Check>,
-    /// `mergeable`, `conflicting`, or `unknown`, while GitHub has yet to work it out.
+    /// `mergeable`, `conflicting`, or `unknown` while GitHub has yet to work it out.
     pub(crate) mergeability: &'static str,
     /// Its comments, its reviews with words or a verdict, and the comments of its review threads, oldest first.
     pub(crate) remarks: Vec<Remark>,
-    /// The login of the user `gh` is signed in as.
+    /// The login `gh` is signed in as.
     pub(crate) viewer: Option<String>,
     pub(crate) author: Option<String>,
     pub(crate) merged_by: Option<String>,
     pub(crate) merge_commit: Option<String>,
-    /// The latest removal of it from the merge queue, if it has been removed from one.
     pub(crate) queue_removal: Option<QueueRemoval>,
 }
 
 impl Read {
-    /// The pull request as its link keeps it.
     pub(crate) fn snapshot(&self) -> PullRequestSnapshot {
         PullRequestSnapshot {
             state: self.state,
@@ -48,13 +42,12 @@ impl Read {
     }
 }
 
-/// A comment, a review, or a comment on a review thread.
 #[derive(Clone)]
 pub(crate) struct Remark {
     pub(crate) id: String,
     pub(crate) author: Option<String>,
     pub(crate) body: String,
-    /// When it was last edited, or else written.
+    /// When it was last edited, or else written, in milliseconds since the Unix epoch.
     pub(crate) at: u64,
     pub(crate) path: Option<String>,
     pub(crate) review_state: Option<String>,
@@ -69,7 +62,6 @@ pub(crate) struct QueueRemoval {
 
 const REMARK_FIELDS: &str = "id url body createdAt lastEditedAt isMinimized author { login }";
 
-/// The pull request `target` names, as a watch reads it.
 pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Read, String> {
     let query = format!(
         "query($owner: String!, $name: String!, $number: Int!, $queue: Boolean!) {{
@@ -179,7 +171,6 @@ pub(crate) async fn read(git: &Git, folder: &Path, target: &Target) -> Result<Re
     })
 }
 
-/// The validators GitHub last gave for what a watch revalidates of one pull request, and the head they were of.
 #[derive(Default)]
 pub(crate) struct Validators {
     pull: Option<String>,
@@ -189,8 +180,7 @@ pub(crate) struct Validators {
 }
 
 impl Validators {
-    /// Whether the pull request `target` names, its head's check runs, or its head's commit statuses changed since
-    /// these validators were given, or were never asked of, which takes them anew.
+    /// Also true where they were never asked of. Takes the new validators GitHub gives in their place.
     pub(crate) async fn changed(&mut self, git: &Git, folder: &Path, target: &Target) -> Result<bool, String> {
         let root = format!("repos/{}/{}", target.owner, target.name);
         let pull = format!("{root}/pulls/{}", target.number);
@@ -221,8 +211,7 @@ impl Validators {
     }
 }
 
-/// The milliseconds since the Unix epoch of the time `iso`, as GitHub writes one, `2026-11-28T09:30:00Z`, to the
-/// second or finer, in UTC.
+/// `iso` as GitHub writes a time, `2026-11-28T09:30:00Z`, to the second or finer, in UTC.
 pub(super) fn millis(iso: &str) -> Option<u64> {
     let (date, time) = iso.trim().strip_suffix('Z')?.split_once('T')?;
     let mut date = date.splitn(3, '-').map(|part| part.parse::<i64>().ok());

@@ -1,7 +1,3 @@
-//! What the agents' pull request tools ask of GitHub, as T3 Code asks it: a pull request read with its checks and its
-//! conversation, its diff, the repository's pull requests, a merge pinned to the head the agent read, a review, a reply
-//! on a review thread or a comment, an edit, and the logs of its failed checks, and their re-run.
-
 use super::{Printed, Target, graphql, graphql_tolerating, pr, rest};
 use crate::git::Git;
 use lithium_protocol::{PullRequestSnapshot, PullRequestState};
@@ -10,24 +6,20 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// The most of a check's log that is read, from its start, as T3 Code reads one.
 const LOG_PRINTED: usize = 16 * 1024 * 1024;
 
-/// The most characters of a log's tail given, so that one minified or progress-bar line fills no agent's context.
+/// So that one minified or progress-bar line fills no agent's context.
 const LOG_TAIL_CHARS: usize = 32_000;
 
-/// The most failing checks whose logs are read unless one is named, so that many fill no agent's context.
+/// Unless one is named, so that many fill no agent's context.
 const LOGS_READ: usize = 5;
 
-/// Why no pull request was found to act on.
 pub(crate) enum Unlocated {
     /// The thread's branch has none, or the folder is on no branch.
     BranchHasNone,
     Failed(String),
 }
 
-/// The pull request numbered `number`, of `repository` where one is given and else of the folder's, or, without a
-/// number, the one of the folder's branch, `branch`, as [`super::branch_pull_request`] finds it.
 pub(crate) async fn locate(
     git: &Git,
     folder: &Path,
@@ -58,12 +50,11 @@ fn json_of(text: &str) -> Result<Value, String> {
     serde_json::from_str(text).map_err(|_| "GitHub CLI returned invalid JSON.".to_owned())
 }
 
-/// A pull request as a read of it finds it.
 pub(crate) struct Detail {
     pub(crate) title: String,
     pub(crate) state: PullRequestState,
     pub(crate) is_draft: bool,
-    /// When it merged, or closed unmerged, as [`ended_of`] gives it.
+    /// In milliseconds since the Unix epoch.
     pub(crate) ended: Option<u64>,
     pub(crate) author: Option<String>,
     pub(crate) head_branch: String,
@@ -75,15 +66,13 @@ pub(crate) struct Detail {
     pub(crate) body: String,
     pub(crate) checks: Vec<Check>,
     pub(crate) threads: Vec<ReviewThread>,
-    /// Whether it has more review threads than were read.
     pub(crate) threads_truncated: bool,
-    /// Its comments and reviews with words or a verdict, oldest first.
+    /// Oldest first; only those with words or a verdict.
     pub(crate) comments: Vec<Comment>,
     pub(crate) comments_truncated: bool,
 }
 
 impl Detail {
-    /// The pull request as its link keeps it.
     pub(crate) fn snapshot(&self) -> PullRequestSnapshot {
         PullRequestSnapshot {
             state: self.state,
@@ -96,7 +85,6 @@ impl Detail {
     }
 }
 
-/// A check of a pull request's head, as T3 Code tells of one.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Check {
@@ -109,7 +97,6 @@ pub(crate) struct Check {
 }
 
 impl Check {
-    /// Whether it failed, as T3 Code counts a failure.
     pub(crate) fn failed(&self) -> bool {
         matches!(self.status, "failure" | "cancelled")
     }
@@ -155,8 +142,7 @@ pub(super) const CHECK_FIELDS: &str = "
         checkSuite { workflowRun { event runNumber workflow { id name } } }
     }";
 
-/// The pull request `target` names, read whole but for its diff: its head from GitHub, never from anything kept, as
-/// an agent pins a merge to it.
+/// Its head comes from GitHub, never from anything kept, since an agent pins a merge to it.
 pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<Detail, String> {
     let query = format!(
         "query($owner: String!, $name: String!, $number: Int!, $headRef: String!) {{
@@ -278,7 +264,6 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
     })
 }
 
-/// A pull request's state, as GitHub names it.
 pub(super) fn state_of(state: &Value) -> PullRequestState {
     match state.as_str() {
         Some("MERGED") => PullRequestState::Merged,
@@ -287,8 +272,7 @@ pub(super) fn state_of(state: &Value) -> PullRequestState {
     }
 }
 
-/// When the pull request `pull` tells of merged, or closed unmerged, in milliseconds since the Unix epoch, as its
-/// `state`, `mergedAt`, and `closedAt` say, which T3 Code settles a thread by: none of one that is open.
+/// In milliseconds since the Unix epoch; `None` while it is open.
 pub(super) fn ended_of(pull: &Value) -> Option<u64> {
     let at = match state_of(&pull["state"]) {
         PullRequestState::Open => return None,
@@ -298,7 +282,7 @@ pub(super) fn ended_of(pull: &Value) -> Option<u64> {
     at.as_str().and_then(super::watch::millis)
 }
 
-/// A check as GitHub's GraphQL API, or `gh pr list`, tells of one: a check run or a commit status.
+/// A check run or a commit status, as GitHub's GraphQL API or `gh pr list` tells of one.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct RawCheck {
@@ -338,7 +322,6 @@ struct Workflow {
     name: Option<String>,
 }
 
-/// What a check came to, as T3 Code reads a check run's status and conclusion, or a commit status's state.
 fn status_of(check: &RawCheck) -> &'static str {
     let status = check.status.as_deref().map(str::to_uppercase);
     if status.as_deref().is_some_and(|status| !status.is_empty() && status != "COMPLETED") {
@@ -355,8 +338,6 @@ fn status_of(check: &RawCheck) -> &'static str {
     }
 }
 
-/// The checks of a head, as T3 Code makes them of GitHub's list: each named check once, its latest run, and a
-/// cancelled run of a pull request's workflow left out where a later run of that workflow replaced it.
 pub(super) fn checks(contexts: &[Value]) -> Vec<Check> {
     let raw: Vec<RawCheck> = contexts.iter().filter_map(|context| RawCheck::deserialize(context).ok()).collect();
     let lineage = |run: &WorkflowRun| format!("{} {}", run.workflow.id, run.event);
@@ -411,8 +392,6 @@ pub(super) fn checks(contexts: &[Value]) -> Vec<Check> {
     kept.into_iter().map(|(_, check, _)| check).collect()
 }
 
-/// How a pull request's checks stand together, as T3 Code rolls them up: failing where any failed, pending where
-/// any runs, passing where any passed, and else none.
 pub(crate) fn checks_state(checks: &[Check]) -> Option<&'static str> {
     if checks.iter().any(Check::failed) {
         Some("failing")
@@ -425,14 +404,13 @@ pub(crate) fn checks_state(checks: &[Check]) -> Option<&'static str> {
     }
 }
 
-/// The patch of the pull request `target` names, as much as is read of it, and whether that is all of it.
+/// The `bool` says whether that is all of it.
 pub(crate) async fn diff(git: &Git, folder: &Path, target: &Target) -> Result<(String, bool), String> {
     let asked = ["pr", "diff", &target.url, "--color", "never"];
     let Printed { text, cut } = super::gh_given(git, folder, &asked, None, super::PRINTED).await?;
     Ok((text, cut))
 }
 
-/// A pull request as a listing of a repository's tells of one.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Listed {
@@ -449,17 +427,13 @@ pub(crate) struct Listed {
     pub(crate) updated_at: String,
 }
 
-/// What a listing of a repository's pull requests asks for.
 pub(crate) struct Listing<'a> {
     pub(crate) state: &'a str,
     pub(crate) involvement: &'a str,
     pub(crate) query: Option<&'a str>,
-    /// How many, from the first, to read.
     pub(crate) most: usize,
 }
 
-/// The first of the folder's repository's pull requests that `listing` asks for, recently updated first, as T3 Code
-/// searches for them.
 pub(crate) async fn list(git: &Git, folder: &Path, listing: &Listing<'_>) -> Result<Vec<Listed>, String> {
     let mut search: Vec<String> = match listing.state {
         "open" => vec!["is:open".to_owned()],
@@ -507,7 +481,7 @@ pub(crate) async fn list(git: &Git, folder: &Path, listing: &Listing<'_>) -> Res
         .collect())
 }
 
-/// The head of the pull request `target` names, and the pull request as its link keeps it, as GitHub has them now.
+/// As GitHub has them now, never from anything kept.
 pub(crate) async fn head_and_snapshot(
     git: &Git,
     folder: &Path,
@@ -519,7 +493,6 @@ pub(crate) async fn head_and_snapshot(
     Ok((said["headRefOid"].as_str().map(str::to_owned), snapshot_of(&said)))
 }
 
-/// A pull request as its link keeps it, of what `gh pr view` said of one.
 fn snapshot_of(said: &Value) -> PullRequestSnapshot {
     let text = |key: &str| said[key].as_str().unwrap_or_default().to_owned();
     PullRequestSnapshot {
@@ -532,15 +505,13 @@ fn snapshot_of(said: &Value) -> PullRequestSnapshot {
     }
 }
 
-/// A pull request as the sync of links reads it: as its link keeps it, with when GitHub says it last changed and
-/// when it closed, in milliseconds since the Unix epoch, which say how soon it is worth reading again.
+/// Times in milliseconds since the Unix epoch, which say how soon it is worth reading again.
 pub(crate) struct Summary {
     pub(crate) snapshot: PullRequestSnapshot,
     pub(crate) updated_at: Option<u64>,
     pub(crate) closed_at: Option<u64>,
 }
 
-/// The pull request `target` names, as GitHub has it now, read as the sync of links reads one.
 pub(crate) async fn summary(git: &Git, folder: &Path, target: &Target) -> Result<Summary, String> {
     let asked =
         ["view", &target.url, "--json", "state,title,headRefName,baseRefName,isDraft,updatedAt,mergedAt,closedAt"];
@@ -549,8 +520,6 @@ pub(crate) async fn summary(git: &Git, folder: &Path, target: &Target) -> Result
     Ok(Summary { snapshot: snapshot_of(&said), updated_at: at("updatedAt"), closed_at: at("closedAt") })
 }
 
-/// Whether `expected` names the commit `head`, as T3 Code takes it: the whole of its hash, or seven or more of its
-/// first hexadecimal digits.
 pub(crate) fn is_head(head: &str, expected: &str) -> bool {
     let wanted = expected.to_lowercase();
     match wanted.len() >= 7 && wanted.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -559,8 +528,7 @@ pub(crate) fn is_head(head: &str, expected: &str) -> bool {
     }
 }
 
-/// The head of the pull request `target` names, as GitHub has it now, if `expected` names it, and else why not, for
-/// the agent: a write pinned to a head is refused once the head has moved from it.
+/// A write pinned to a head is refused once the head has moved from it. The error is read by the agent.
 pub(crate) async fn pinned_head(git: &Git, folder: &Path, target: &Target, expected: &str) -> Result<String, String> {
     let (head, _) = head_and_snapshot(git, folder, target).await?;
     match head {
@@ -572,8 +540,6 @@ pub(crate) async fn pinned_head(git: &Git, folder: &Path, target: &Target, expec
     }
 }
 
-/// Merges the pull request `target` names by `method`, or turns on its auto-merge where `auto` asks, pinned to the
-/// commit `head`.
 pub(crate) async fn merge(
     git: &Git,
     folder: &Path,
@@ -590,18 +556,15 @@ pub(crate) async fn merge(
     pr(git, folder, &asked, None).await.map(drop)
 }
 
-/// Submits the review `review` of the pull request `target` names, as GitHub's API takes one.
 pub(crate) async fn review(git: &Git, folder: &Path, target: &Target, review: &Value) -> Result<(), String> {
     let path = format!("repos/{}/{}/pulls/{}/reviews", target.owner, target.name, target.number);
     rest(git, folder, &target.host, "POST", &path, Some(review), super::PRINTED).await.map(drop)
 }
 
-/// Comments `body` on the pull request `target` names.
 pub(crate) async fn comment(git: &Git, folder: &Path, target: &Target, body: &str) -> Result<(), String> {
     pr(git, folder, &["comment", &target.url, "--body-file", "-"], Some(body)).await.map(drop)
 }
 
-/// Says why the review thread `thread` is not one of the pull request `target` names, if it is not.
 async fn check_thread(git: &Git, folder: &Path, target: &Target, thread: &str) -> Result<(), String> {
     let query = "query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread {
         pullRequest { number repository { nameWithOwner } } } } }";
@@ -614,7 +577,6 @@ async fn check_thread(git: &Git, folder: &Path, target: &Target, thread: &str) -
     Err(format!("{thread} is not a review thread of PR #{}.", target.number))
 }
 
-/// Replies `body` on the review thread `thread` of the pull request `target` names.
 pub(crate) async fn reply(git: &Git, folder: &Path, target: &Target, thread: &str, body: &str) -> Result<(), String> {
     check_thread(git, folder, target, thread).await?;
     let query = "mutation($thread: ID!, $body: String!) {
@@ -622,7 +584,6 @@ pub(crate) async fn reply(git: &Git, folder: &Path, target: &Target, thread: &st
     graphql(git, folder, &target.host, query, json!({"thread": thread, "body": body})).await.map(drop)
 }
 
-/// Resolves the review thread `thread` of the pull request `target` names, or opens it again.
 pub(crate) async fn resolve(
     git: &Git,
     folder: &Path,
@@ -638,7 +599,6 @@ pub(crate) async fn resolve(
     graphql(git, folder, &target.host, query, json!({"thread": thread})).await.map(drop)
 }
 
-/// Runs `gh pr` with `args` on the pull request `target` names, with `input` on its standard input where there is one.
 pub(crate) async fn edit(
     git: &Git,
     folder: &Path,
@@ -651,8 +611,6 @@ pub(crate) async fn edit(
     pr(git, folder, &asked, input).await.map(drop)
 }
 
-/// The checks of the pull request `target` names that a log or a re-run is for: the one named `named`, whatever case
-/// it is written in, or else each that failed.
 pub(crate) async fn chosen_checks(
     git: &Git,
     folder: &Path,
@@ -671,7 +629,6 @@ pub(crate) async fn chosen_checks(
     Ok(matching)
 }
 
-/// The GitHub Actions job a check's address shows, if it is one.
 fn job_of(url: Option<&str>) -> Option<String> {
     let url = url?;
     let digits = |text: &str| -> Option<String> {
@@ -693,7 +650,6 @@ fn job_of(url: Option<&str>) -> Option<String> {
     None
 }
 
-/// A check's log, as T3 Code reads one.
 #[derive(Serialize)]
 pub(crate) struct Log {
     pub(crate) name: String,
@@ -703,8 +659,6 @@ pub(crate) struct Log {
     pub(crate) detail: Option<String>,
 }
 
-/// The last `lines` lines of each of `checks`' logs, at most [`LOGS_READ`] of them unless `named`, the rest each said
-/// to be left unread.
 pub(crate) async fn logs(
     git: &Git,
     folder: &Path,
@@ -744,7 +698,6 @@ pub(crate) async fn logs(
     Ok(logs)
 }
 
-/// Why a job has no log, as its check run says, as one that never started or whose log expired: or else `failed`.
 async fn missing_log(git: &Git, folder: &Path, target: &Target, job: &str, failed: String) -> String {
     let root = format!("repos/{}/{}/check-runs/{job}", target.owner, target.name);
     let read = |path: String| async move {
@@ -766,8 +719,7 @@ async fn missing_log(git: &Git, folder: &Path, target: &Target, job: &str, faile
     lines.join("\n")
 }
 
-/// The last `lines` lines of `text`, where a failure usually is, at most [`LOG_TAIL_CHARS`] characters of them, and
-/// whether that is less than the whole.
+/// The end of a log is where a failure usually is. The `bool` says whether that is less than the whole.
 fn tail(text: &str, lines: usize) -> (String, bool) {
     let all: Vec<&str> = text.strip_suffix('\n').unwrap_or(text).split('\n').collect();
     let log = all[all.len().saturating_sub(lines)..].join("\n");
@@ -778,7 +730,6 @@ fn tail(text: &str, lines: usize) -> (String, bool) {
     }
 }
 
-/// A re-run of a check, as T3 Code tells of one.
 #[derive(Serialize)]
 pub(crate) struct Rerun {
     pub(crate) name: String,
@@ -786,8 +737,8 @@ pub(crate) struct Rerun {
     pub(crate) detail: Option<String>,
 }
 
-/// Re-runs `checks`, as T3 Code does on GitHub: a run's failed jobs together, where they are just the ones chosen,
-/// and else one job of each run, as GitHub re-runs one job of a run at a time.
+/// GitHub re-runs one job of a run at a time, so a run's failed jobs are re-run together only where they are just the
+/// ones chosen.
 pub(crate) async fn rerun(git: &Git, folder: &Path, target: &Target, checks: Vec<Check>) -> Result<Vec<Rerun>, String> {
     let root = format!("repos/{}/{}/actions", target.owner, target.name);
     let read = |path: String| async move {

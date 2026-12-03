@@ -1,6 +1,5 @@
-//! Has the interface find OpenTUI's shared library, as it starts, in the folder `LITHIUM_OPENTUI_LIBRARY_DIR`
-//! names: an absolute folder as it is, and a relative one from the folder the program is in, which the loader takes
-//! with every link in the program's path resolved.
+//! A relative `LITHIUM_OPENTUI_LIBRARY_DIR` is taken from the program's folder, which the loader finds with every link
+//! in the program's path resolved.
 
 use std::path::Path;
 

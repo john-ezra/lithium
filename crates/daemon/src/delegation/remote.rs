@@ -1,16 +1,6 @@
-//! Delegation to another machine, as T3 Code's remote delegation: the task's child is an ordinary thread of the daemon
-//! of another member of this machine's group, started there through a link as the interface starts one, on that machine's own
-//! agents, in its project of the parent's repository, given the task's text and what it runs on and nothing else. The
-//! parent keeps the task as it keeps any, naming the machine and the thread there, and this daemon follows that thread
-//! over a link until it settles, then ends the task with what it came to, so that the parent is woken as for a child of
-//! its own. A link that drops, or a daemon of either machine that restarts, is followed again, backing off from two
-//! seconds to five minutes; a machine removed from the group, here or by any member, or a thread deleted there, fails the
-//! task. A machine being switched off has each task delegated there told to stop first, as [`tell_to_stop`] says.
-//!
-//! An agent works on another machine only where this machine's agent link to it is on, and [`reach`], the one way an
-//! agent's call comes to a machine, refuses it otherwise. A task delegated there before the link went off is not the
-//! agent's call but this daemon's own work, so following it and stopping it reach the machine all the same, as T3
-//! Code follows a task to its end once its linked environments are switched off.
+//! An agent works on another machine only where this machine's agent link to it is on, and [`reach`] is the one way an
+//! agent's call comes to a machine. A task delegated there before the link went off is this daemon's own work, so
+//! following and stopping it reach the machine all the same.
 
 use super::{Asked, Refusal, inline, kept, result, title};
 use crate::connection::{Lines, Writer};
@@ -29,43 +19,34 @@ use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinSet;
 
-/// How long a follow waits before it tries again a machine that did not answer, at first and at most.
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LONGEST_RETRY: Duration = Duration::from_secs(5 * 60);
 
-/// How many bytes of a connection may wait between this daemon and the link that carries it.
 const BETWEEN: usize = 64 * 1024;
 
-/// How long switching a machine off gives that machine to take the stop of one task delegated there, from dialing it
-/// to its answer.
+/// Per task, from dialing the machine to its answer.
 const TOLD_WITHIN: Duration = Duration::from_secs(5);
 
-/// How long a call waits for the models of an agent on another machine.
 const MODELS_WITHIN: Duration = Duration::from_secs(10);
 
-/// A connection to the daemon of another machine, over a link, as a client of that daemon.
 pub(crate) struct Far {
     lines: Lines<ReadHalf<DuplexStream>>,
     writer: Writer<WriteHalf<DuplexStream>>,
 }
 
-/// Why another machine's daemon gave no connection: for a while, as a machine asleep, or `lasting`, as one that
-/// removed from the group, or whose daemon speaks another protocol.
+/// `lasting` where trying again cannot help: the machine left the group, or its daemon speaks another protocol.
 pub(crate) struct Unreached {
-    /// In words an agent may read, which name the machine and say nothing of where it is.
+    /// Names the machine and says nothing of where it is, since an agent reads it.
     pub reason: String,
     pub lasting: bool,
 }
 
 impl Unreached {
-    /// The refusal of a call that needed the machine.
     pub(crate) fn refusal(self) -> Refusal {
         Refusal::new(if self.lasting { "capability_denied" } else { "orchestration_error" }, self.reason)
     }
 }
 
-/// A connection, for an agent of this machine, to the daemon of the member this one knows as `machine`, once each
-/// has said hello; refused where this machine's agent link to it is off.
 pub(crate) async fn reach(machines: &Arc<Machines>, machine: &str) -> Result<Far, Unreached> {
     match machines.agent_link(machine) {
         Ok(Some(false)) => return Err(Unreached { reason: not_linked(machine), lasting: true }),
@@ -75,7 +56,6 @@ pub(crate) async fn reach(machines: &Arc<Machines>, machine: &str) -> Result<Far
     connect(machines, machine).await
 }
 
-/// What an agent is told of `machine`, whose agent link is off, in T3 Code's words for an environment not linked.
 fn not_linked(machine: &str) -> String {
     format!(
         "This machine is not linked to {machine} for its agents, so no agent here works there: the user turns it \
@@ -83,8 +63,7 @@ fn not_linked(machine: &str) -> String {
     )
 }
 
-/// A connection to the daemon of the member this one knows as `machine`, once each has said hello, whatever its
-/// agent link says.
+/// Whatever the agent link says; an agent's call goes through [`reach`].
 async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<Far, Unreached> {
     let unlinked = |none: NoLink| Unreached { reason: none.for_agent(), lasting: none.lasting() };
     let channel = machines.link(machine).await.map_err(unlinked)?;
@@ -108,14 +87,12 @@ impl Far {
         self.writer.send(message).await
     }
 
-    /// The far daemon's next message, or `None` once the connection has ended.
     async fn next(&mut self) -> io::Result<Option<DaemonMessage>> {
         let Some(line) = self.lines.next_line().await? else { return Ok(None) };
         let unreadable = |error| io::Error::new(io::ErrorKind::InvalidData, format!("the far daemon sent {error}"));
         decode(&line).map(Some).map_err(unreadable)
     }
 
-    /// The first of the far daemon's next messages that `answers` takes, applying each event of `following` to it.
     async fn answer<T>(
         &mut self,
         mut following: Option<&mut Snapshot>,
@@ -136,7 +113,7 @@ impl Far {
         }
     }
 
-    /// The thread `thread`, as the far daemon has it, which the connection then follows; `Ok(None)` where it has none.
+    /// The connection then follows the thread.
     pub(crate) async fn open(&mut self, thread: ThreadId) -> io::Result<Option<Snapshot>> {
         self.send(&ClientMessage::Open { thread }).await?;
         self.answer(None, |message| match message {
@@ -147,7 +124,6 @@ impl Far {
         .await
     }
 
-    /// The far daemon's agents, those that take a choice of what they run on, and its projects.
     pub(crate) async fn list(&mut self) -> io::Result<(Vec<String>, Vec<String>, Vec<Project>)> {
         self.send(&ClientMessage::List).await?;
         self.answer(None, |message| match message {
@@ -157,7 +133,6 @@ impl Far {
         .await
     }
 
-    /// The models of `agent` there, once its provider has said, or `None` if it has not within [`MODELS_WITHIN`].
     pub(crate) async fn models(&mut self, agent: &str) -> io::Result<Option<ModelList>> {
         self.send(&ClientMessage::Models { agent: agent.to_owned() }).await?;
         let answered = self.answer(None, |message| match message {
@@ -171,14 +146,11 @@ impl Far {
     }
 }
 
-/// `far`, a connection to `machine`, following the thread `thread` there, with the thread as the far daemon has it, or
-/// why there is none: `Ok(None)` for a thread the far daemon no longer has.
 async fn opened(mut far: Far, machine: &str, thread: ThreadId) -> Result<Option<(Far, Snapshot)>, Unreached> {
     let dropped = |_| Unreached { reason: format!("the link to {machine} dropped"), lasting: false };
     Ok(far.open(thread).await.map_err(dropped)?.map(|snapshot| (far, snapshot)))
 }
 
-/// The thread `thread` of the machine `machine`, as its daemon has it now, for an agent to read.
 pub(crate) async fn read(machines: &Arc<Machines>, machine: &str, thread: ThreadId) -> Result<Snapshot, Refusal> {
     let far = reach(machines, machine).await.map_err(Unreached::refusal)?;
     match opened(far, machine, thread).await {
@@ -188,9 +160,7 @@ pub(crate) async fn read(machines: &Arc<Machines>, machine: &str, thread: Thread
     }
 }
 
-/// Delegates the task `asked` describes from `parent` to the machine `machine`, in its project `project`, or else in
-/// its project of the parent's repository, starting its child there, and returns the task as the parent's record holds
-/// it; or the task a call of the same key started.
+/// A call made again with the same `request` is answered with the task it started.
 pub(crate) async fn delegate(
     daemon: &Arc<Daemon>,
     parent: Arc<Thread>,
@@ -323,7 +293,6 @@ pub(crate) async fn delegate(
     Ok(task)
 }
 
-/// The folder of the one project among `projects`, those of `machine`, whose repository is the one `parent` works in.
 async fn matching(
     daemon: &Daemon,
     parent: &Thread,
@@ -369,24 +338,18 @@ async fn matching(
     }
 }
 
-/// Projects as a refusal names them, by title and id.
 fn named(projects: &[Project]) -> String {
     let named: Vec<String> = projects.iter().map(|project| format!("{} ({})", project.title, project.id.0)).collect();
     if named.is_empty() { "none".to_owned() } else { named.join(", ") }
 }
 
-/// What came of following a task's thread there over one connection.
 enum Followed {
-    /// With the connection it was followed over, which may be asked more of the thread's daemon.
     Settled(Box<(Far, Snapshot)>),
     Gone,
     EndedHere,
     Dropped,
 }
 
-/// Follows the thread there of the task `task` of `parent`, over `live` first where it is given, and again over a new
-/// link each time one drops, until it settles there, and then ends the task with what it came to; or until the task
-/// ends here first, as a cancel ends it.
 pub(crate) async fn follow(
     machines: Arc<Machines>,
     store: Store,
@@ -442,8 +405,7 @@ fn gone(machine: &str, thread: ThreadId) -> (TaskStatus, String) {
     (TaskStatus::Failed, format!("The thread {} on {machine} was deleted before its task ended.", thread.0))
 }
 
-/// Follows `thread` over `far` until it settles, is deleted there, the link drops, or the task `task` of `parent`
-/// ends here; stopping it there first if the task was cancelled here while no link carried the stop.
+/// Stops the thread there first if the task was cancelled here while no link carried the stop.
 async fn watch(mut far: Far, mut thread: Snapshot, parent: &Thread, task: u32) -> Followed {
     let Some(mut events) = parent.events() else { return Followed::EndedHere };
     if parent.disposed(task) && far.send(&ClientMessage::Stop { thread: thread.id }).await.is_err() {
@@ -474,9 +436,6 @@ async fn watch(mut far: Far, mut thread: Snapshot, parent: &Thread, task: u32) -
     }
 }
 
-/// Cancels `task` of `parent`, a task on another machine, as T3 Code cancels one: its end wakes nothing, its thread
-/// there is stopped as the user's stop does, and it ends here as cancelled at once, saying so where the stop could not
-/// reach its machine, as the thread may still run there. A task that has ended keeps what it came to.
 pub(crate) fn cancel(machines: Arc<Machines>, parent: Arc<Thread>, task: &Task, reason: Option<String>) {
     parent.dispose(task.id);
     let (Some(machine), None) = (task.machine.clone(), &task.ended) else { return };
@@ -491,7 +450,6 @@ pub(crate) fn cancel(machines: Arc<Machines>, parent: Arc<Thread>, task: &Task, 
     });
 }
 
-/// Stops the thread `thread` of `machine` as the user's stop does, once its daemon has taken the stop.
 async fn stop(machines: &Arc<Machines>, machine: &str, thread: ThreadId) -> Result<(), String> {
     let mut far = connect(machines, machine).await.map_err(|unreached| unreached.reason)?;
     far.send(&ClientMessage::Stop { thread }).await.map_err(|error| error.to_string())?;
@@ -499,9 +457,8 @@ async fn stop(machines: &Arc<Machines>, machine: &str, thread: ThreadId) -> Resu
     far.open(thread).await.map(|_| ()).map_err(|error| error.to_string())
 }
 
-/// Tells `machine`, as it is switched off, to stop each task a thread of this daemon delegated there that has yet to
-/// end, all at once and each within [`TOLD_WITHIN`], and ends each here as [`switched_off`] says, which wakes its
-/// parent, as it did not ask for it. Says how many that machine took the stop of, and how many it did not.
+/// Ending each here wakes its parent, which did not ask for it. Returns how many tasks the machine took the stop of,
+/// and how many it did not.
 pub(crate) async fn tell_to_stop(daemon: &Daemon, machine: &str) -> (u32, u32) {
     let mut telling = JoinSet::new();
     for parent in daemon.threads() {
@@ -523,8 +480,7 @@ pub(crate) async fn tell_to_stop(daemon: &Daemon, machine: &str) -> (u32, u32) {
     (told, not_told)
 }
 
-/// How a task delegated to `machine` ends as that machine is switched off, `told` saying whether its thread there
-/// was told to stop. It names the machine as the agent does, and nothing of where it is.
+/// Names the machine as the agent does, and nothing of where it is.
 fn switched_off(machine: &str, told: bool) -> (TaskStatus, String) {
     let cancelled = format!("Cancelled: {machine} was switched off on this machine.");
     let text = match told {

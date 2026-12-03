@@ -1,8 +1,5 @@
-//! `reach-shell` stands in for the user's login shell in the check's conversation, as the shell the daemon starts in
-//! a thread's terminal, so that the check sees what the daemon does to run a terminal with no shell of the user's,
-//! and none of the files a shell reads as it starts. It writes its prompt, and answers each line typed with what it
-//! heard and its prompt again, as [`lithium_reach::shell_stand_in`] words them, until it hears `exit`, its input
-//! ends, or its terminal hangs up, which ends it as a hangup ends a shell.
+//! `reach-shell` stands in for the user's login shell in a thread's terminal during the check's conversation, so that
+//! the check sees what the daemon does to run a terminal, and none of the files a shell reads as it starts.
 
 use std::process::ExitCode;
 

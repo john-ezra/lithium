@@ -6,8 +6,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tokio::io::AsyncReadExt;
 
-/// One daemon's machines, on a state directory of its own, listening at a loopback port the system picked if it was
-/// started so.
 struct Daemon {
     machines: Arc<Machines>,
     listening: Option<tokio::task::JoinHandle<()>>,
@@ -23,14 +21,12 @@ impl Daemon {
         Self { machines, listening: None, _store: store, directory }
     }
 
-    /// A daemon whose codes are good for `lifetime`.
     fn lasting(lifetime: Duration) -> Self {
         let mut daemon = Self::new();
         daemon.machines = Arc::new(Machines { lifetime, ..Machines::new(daemon.machines.directory.clone()) });
         daemon
     }
 
-    /// Listens at a loopback port the system picks, and returns where.
     async fn listen(&mut self) -> SocketAddr {
         let (serve, _) = mpsc::unbounded_channel();
         let place = Listen::At("127.0.0.1:0".parse().unwrap());
@@ -75,7 +71,6 @@ async fn said_of(machines: &Arc<Machines>, request: MachinesRequest) -> Machines
     }
 }
 
-/// The members `answer` lists.
 fn listed(answer: MachinesAnswer) -> Vec<Member> {
     match answer {
         MachinesAnswer::Machines { members, .. } => members,
@@ -83,7 +78,6 @@ fn listed(answer: MachinesAnswer) -> Vec<Member> {
     }
 }
 
-/// A member named `name`, dialed at `addresses`, switched on, with no agent link, never connected.
 fn member(name: &str, addresses: &[SocketAddr]) -> Member {
     let addresses = addresses.to_vec();
     Member {
@@ -97,7 +91,6 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
     }
 }
 
-/// A target that made a code for "Framework", listening, and a caller that paired with it as "Mac mini".
 async fn paired() -> (Daemon, Daemon, SocketAddr) {
     let (mut target, caller) = (Daemon::new(), Daemon::new());
     let address = target.listen().await;
@@ -117,10 +110,6 @@ async fn a_code_makes_two_daemons_one_group_and_each_lists_the_other_as_kept() {
     assert_eq!(listed(said_of(&again(&caller), MachinesRequest::List).await), [member("Mac mini", &[address])]);
 }
 
-/// The two lists an earlier Lithium kept become the roster with nothing done by the user: every machine in either a
-/// member, under the name this daemon had for it, the one it was reached by where it had both, with its switch, its
-/// agent link, read as on where the list predates it, and when it last connected kept, and a machine only allowed a
-/// member that cannot be dialed. The lists are left as they were.
 #[tokio::test]
 async fn the_lists_of_an_earlier_lithium_become_the_group_with_names_switches_and_agent_links_kept() {
     let daemon = Daemon::new();
@@ -202,8 +191,6 @@ async fn the_machines_files_are_the_users_alone() {
     }
 }
 
-/// Setting that nobody can reach the machine ends every connection another machine opened, at whatever stage: a link that has sent only its first byte, and a pairing by code part way through its handshake,
-/// which then keeps nothing, however it goes on.
 #[tokio::test]
 async fn set_to_be_reached_by_nobody_a_machine_ends_every_connection_it_accepted_and_keeps_no_pairing_from_one() {
     let target = Daemon::new();

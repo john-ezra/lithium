@@ -1,6 +1,3 @@
-//! What a client sends again, when it cannot tell whether the daemon took it: the daemon takes each message and each
-//! start once for the identifier its client named it by, across connections and across its own restarts.
-
 mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
@@ -8,10 +5,8 @@ use lithium_protocol::{ClientMessage, DaemonMessage, ItemKind, SendId, Thread, T
 use lithiumd::{Agent, Agents, Start, Turn, TurnFuture};
 use std::sync::{Arc, Mutex};
 
-/// What each agent of a daemon was given to answer, in order, by every thread.
 type Given = Arc<Mutex<Vec<String>>>;
 
-/// An agent that notes each message it is given in `given`, and replies to it at once.
 struct Noting {
     given: Given,
 }
@@ -29,14 +24,12 @@ impl Agent for Noting {
     }
 }
 
-/// An agent that answers each message in many numbered pieces at once, so that its thread's events are still on
-/// their way to a client as the client asks something more, and holds the first reply between the pieces before and
-/// after [`HELD_AFTER`] until `go_on` lets it go on.
+/// Replies in many pieces, so that the thread's events are still on their way to a client as the client asks something
+/// more.
 struct Streaming {
     go_on: Option<Arc<tokio::sync::Notify>>,
 }
 
-/// The piece of the first reply after which the agent holds it.
 const HELD_AFTER: u32 = 149;
 
 impl Agent for Streaming {
@@ -56,7 +49,6 @@ impl Agent for Streaming {
     }
 }
 
-/// The agents of a daemon whose `noting` agent notes in `given` what it is given.
 fn noting(given: &Given) -> Agents {
     let given = given.clone();
     Agents::new().register("noting", move |_, _| Box::new(Noting { given: given.clone() }))
@@ -83,22 +75,18 @@ fn start(folder: &str, send_id: SendId) -> ClientMessage {
     }
 }
 
-/// The thread's user messages, by their text and their identifiers, waiting or in the conversation, in order.
 fn messages(thread: &Thread) -> Vec<(&str, Option<SendId>)> {
     let spoken = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage);
     let spoken = spoken.map(|item| (item.text.as_str(), item.send_id));
     spoken.chain(thread.waiting.iter().map(|message| (message.text.as_str(), message.send_id))).collect()
 }
 
-/// Whether the message sent by `send_id` has been answered and the thread has nothing more to do. A connection's
-/// messages are taken in the order they came, so once a message sent after others is answered, those were taken.
+/// A connection's messages are taken in the order they came, so once a later one is answered, those before it were
+/// taken.
 fn answered(send_id: SendId) -> impl Fn(&Thread) -> bool {
     move |thread| thread.running_turn.is_none() && thread.waiting.is_empty() && thread.holds(send_id)
 }
 
-/// A message sent again on another connection, as an interface sends again what a dropped link may have lost, is the
-/// message the thread holds already: the agent is given it once, the conversation holds it once, and the client
-/// following on either connection sees it waiting once, by the identifier it was sent with.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_sent_again_on_another_connection_is_taken_once_and_given_to_the_agent_once() {
     let path = SocketPath::new();
@@ -123,9 +111,6 @@ async fn a_message_sent_again_on_another_connection_is_taken_once_and_given_to_t
     assert_eq!(reopened, thread);
 }
 
-/// The identifiers a thread holds are in its file with its messages, so a daemon that comes back knows them: a
-/// message sent again to it, whether its first sending was answered or still waited as the daemon stopped, is taken
-/// once.
 #[test]
 fn a_message_taken_before_the_daemon_restarts_is_taken_once_after_it() {
     let path = SocketPath::new();
@@ -139,8 +124,8 @@ fn a_message_taken_before_the_daemon_restarts_is_taken_once_after_it() {
         thread.id
     });
     daemon.stop();
-    // A thread that is not served takes no message, so its file is written by hand, as a daemon stopped as the
-    // message came would leave it.
+    // A thread that is not served takes no message, so its file is written by hand, as a daemon stopped as the message
+    // came would leave it.
     let file = path.state().join("threads").join(format!("{}.jsonl", id.0));
     let waiting = lithium_protocol::ThreadEvent::MessageWaiting {
         item: lithium_protocol::ItemId(2),
@@ -172,9 +157,6 @@ fn a_message_taken_before_the_daemon_restarts_is_taken_once_after_it() {
     assert_eq!(messages(&thread), sent);
 }
 
-/// An identifier names a message within its thread. Sent again with other text, which only a broken client does, it
-/// still names the message the thread holds, which stays as it was; sent to another thread, it names a message of
-/// that thread's own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeat_whose_text_differs_changes_nothing_and_an_identifier_names_a_message_only_in_its_thread() {
     let path = SocketPath::new();
@@ -196,8 +178,6 @@ async fn a_repeat_whose_text_differs_changes_nothing_and_an_identifier_names_a_m
     assert_eq!(*given.lock().unwrap(), ["First", "Last", "Elsewhere"]);
 }
 
-/// A thread kept before messages and starts were named still opens, with messages that name nothing, and takes the
-/// messages sent to it as any thread does.
 #[test]
 fn a_thread_kept_before_identifiers_opens_and_takes_messages_as_any_thread_does() {
     let path = SocketPath::new();
@@ -231,7 +211,6 @@ fn a_thread_kept_before_identifiers_opens_and_takes_messages_as_any_thread_does(
     assert_eq!(*given.lock().unwrap(), ["After"]);
 }
 
-/// The thread a start made, as the daemon answers it.
 async fn opened(client: &mut Client) -> Result<Thread, String> {
     match client.message().await {
         Some(DaemonMessage::Opened { thread }) => Ok(thread),
@@ -240,10 +219,8 @@ async fn opened(client: &mut Client) -> Result<Thread, String> {
     }
 }
 
-/// A start sent again, as an interface sends again one whose answer a dropped link lost, is answered as the first
-/// was, with the thread it started, which carries the start's identifier, at once or after the daemon comes back, and
-/// starts nothing more. A start of another identifier starts another. One sent again while the first is still being
-/// made is the daemon's own test's, which can hold the first inside its making.
+/// A start sent again while the first is still being made is tested in the daemon's own tests, which can hold the first
+/// inside its making.
 #[test]
 fn a_start_sent_again_is_answered_with_the_thread_it_started_and_starts_nothing_more() {
     let path = SocketPath::new();
@@ -280,8 +257,6 @@ fn a_start_sent_again_is_answered_with_the_thread_it_started_and_starts_nothing_
     assert_eq!(listed, [first.id, another]);
 }
 
-/// A start the daemon refused left nothing behind, so the same start sent again is carried out afresh, and a thread
-/// deleted takes the identifier of its start with it, so the start sent again after starts another.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_refused_or_whose_thread_was_deleted_is_carried_out_afresh_when_sent_again() {
     let path = SocketPath::new();
@@ -308,11 +283,6 @@ async fn a_start_refused_or_whose_thread_was_deleted_is_carried_out_afresh_when_
     assert_ne!(started, after_deleting, "a deleted thread was opened again by its start");
 }
 
-/// A start sent again on the connection that follows its thread already, as a client that cannot tell whether its
-/// answer came may send it, is answered as the first was, with the thread as it stands then, which takes the place of
-/// what came of the thread before it; and the thread's events go on after it, once each. A client that takes the
-/// answer as its copy, and applies what follows, ends with the thread as the daemon has it, though the start came again
-/// between two pieces of the agent's reply.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_sent_again_on_the_connection_that_follows_its_thread_is_answered_as_the_first_was() {
     let path = SocketPath::new();

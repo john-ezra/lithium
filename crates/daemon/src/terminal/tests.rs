@@ -7,14 +7,11 @@ use std::time::{Duration, Instant};
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 
-/// The thread whose terminal a test runs.
 const THREAD: ThreadId = ThreadId(1);
 
-/// How long a test waits for a terminal before taking the test as hung.
 const HUNG: Duration = Duration::from_secs(30);
 
-/// A folder of a test's own, which a test's shell runs in and takes as its home, so that it reads no one's start-up
-/// files and keeps any history there.
+/// Also the shell's home, so that it reads no one's start-up files.
 struct Scratch {
     _directory: TestDirectory,
     folder: PathBuf,
@@ -28,7 +25,6 @@ impl Scratch {
         Self { _directory: directory, folder }
     }
 
-    /// Terminals whose shell is `sh`, interactive, at home here, run with `arguments`.
     fn terminals(&self, arguments: &[&str]) -> Terminals {
         let home = format!("HOME={}", self.folder.display());
         let shell = ["/usr/bin/env", &home, "ENV=", "HISTFILE=/dev/null", "PS1=$ ", "/bin/sh"];
@@ -36,30 +32,25 @@ impl Scratch {
     }
 }
 
-/// What a terminal told, as it was told.
 fn told() -> (impl Fn(bool) + Send + 'static, mpsc::Receiver<bool>) {
     let (tell, told) = mpsc::channel();
     (move |running| tell.send(running).unwrap(), told)
 }
 
-/// A client's view of a terminal it follows: a screen of its own, fed what the terminal hands on.
 struct Watching {
     screen: Screen,
     feed: Feed,
-    /// How many times the terminal was handed on as it stands.
     screens: usize,
     ended: bool,
 }
 
 impl Watching {
-    /// Watches what `feed` hands on, from the terminal as it stands.
     async fn new(feed: Feed) -> Self {
         let mut watching = Self { screen: Screen::new(SIZE), feed, screens: 0, ended: false };
         assert!(watching.step().await, "the terminal handed on nothing");
         watching
     }
 
-    /// Takes what the feed hands on next, if it hands on anything more.
     async fn step(&mut self) -> bool {
         let Some(event) = self.feed.next().await else { return false };
         match event {
@@ -76,7 +67,6 @@ impl Watching {
         true
     }
 
-    /// What the terminal shows once `until` holds of it.
     async fn until(&mut self, until: impl Fn(&str) -> bool) -> String {
         let waited = tokio::time::timeout(HUNG, async {
             while !until(&self.screen.contents()) {
@@ -87,14 +77,12 @@ impl Watching {
         shown.unwrap_or_else(|_| panic!("the terminal never showed what was waited for:\n{}", self.screen.contents()))
     }
 
-    /// Waits for the terminal to end, and for the feed to hand on nothing after.
     async fn ended(&mut self) {
         tokio::time::timeout(HUNG, async { while self.step().await {} }).await.expect("the terminal never ended");
         assert!(self.ended, "the feed stopped without saying the terminal ended");
     }
 }
 
-/// The ids a test's shell wrote after `label`, once the terminal shows them.
 async fn ids(watching: &mut Watching, label: &str) -> Vec<libc::pid_t> {
     let marked = format!("{label} ");
     let shown =
@@ -103,19 +91,15 @@ async fn ids(watching: &mut Watching, label: &str) -> Vec<libc::pid_t> {
     line[marked.len()..line.len() - 1].split(' ').map(|id| id.parse().unwrap()).collect()
 }
 
-/// Whether what the terminal's own screen shows holds to `holds`, while it runs.
 fn shows(terminal: &Terminal, holds: impl Fn(&str) -> bool) -> bool {
     matches!(&terminal.shared.lock().stage, Stage::Running(live) if holds(&live.screen.contents()))
 }
 
-/// Whether the process `pid` is gone, reaped.
 fn gone(pid: libc::pid_t) -> bool {
     // SAFETY: a signal of 0 is never sent; kill touches no memory.
     unsafe { libc::kill(pid, 0) == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
 }
 
-/// A terminal's shell runs in the folder it was started in, told it runs in an xterm of every colour, and what is
-/// typed reaches it, and what it writes reaches whoever follows the terminal.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shell_runs_in_its_folder_and_what_is_typed_reaches_it_and_what_it_writes_comes_back() {
     let scratch = Scratch::new();
@@ -133,8 +117,6 @@ async fn a_shell_runs_in_its_folder_and_what_is_typed_reaches_it_and_what_it_wri
     assert_eq!(told.recv_timeout(HUNG), Ok(false));
 }
 
-/// The terminal goes on while no one follows it: a client that follows it again is shown what it shows now, its
-/// programs' output since included, and goes on from there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_follows_a_terminal_again_is_shown_it_as_it_stands() {
     let scratch = Scratch::new();
@@ -145,7 +127,6 @@ async fn a_client_that_follows_a_terminal_again_is_shown_it_as_it_stands() {
     watching.until(|shown| shown.lines().any(|line| line == "first.")).await;
 
     drop(following);
-    // Once the terminal itself shows what was drawn while no one followed it.
     let waited = Instant::now();
     while !shows(&terminal, |shown| shown.starts_with("drawn on the alternate screen.")) {
         assert!(waited.elapsed() < HUNG, "the terminal never drew what it was to draw while no one followed it");
@@ -160,7 +141,6 @@ async fn a_client_that_follows_a_terminal_again_is_shown_it_as_it_stands() {
     assert!(shown.lines().any(|line| line == "first."), "{shown}");
 }
 
-/// A shell that exits ends its terminal, which tells whoever follows it, and is then told to have ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shell_that_exits_ends_its_terminal() {
     let scratch = Scratch::new();
@@ -175,15 +155,11 @@ async fn a_shell_that_exits_ends_its_terminal() {
     assert!(watching.screen.contents().lines().any(|line| line == "bye."), "{}", watching.screen.contents());
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
     assert!(terminal.ended());
-    // Who follows it only after it ended is told only that it did.
     let (_, mut after) = terminal.open(SIZE);
     let ended = Some(TerminalEvent::Ended);
     assert_eq!((after.next().await, after.next().await), (ended, None));
 }
 
-/// A follower that has fallen behind as the shell exits, having taken none of what was sent it, is handed the terminal
-/// as it stood at the end, once, in place of all it missed, and then that it ended; and the terminal then holds
-/// nothing of what it showed for anyone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_then_that_it_ended() {
     let scratch = Scratch::new();
@@ -193,7 +169,7 @@ async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_the
     let (_behind, mut behind) = terminal.open(SIZE);
     assert!(matches!(behind.next().await, Some(TerminalEvent::Screen { .. })));
 
-    // Held, taking nothing, until the terminal has ended.
+    // `behind` takes nothing until the terminal has ended.
     following.type_in(b"echo first.; echo last.; exit\r", false);
     let waited = Instant::now();
     while !terminal.ended() {
@@ -217,16 +193,12 @@ async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_the
     assert!(state.followers.iter().all(|follower| follower.last.is_none()), "a last screen outlived its handing on");
 }
 
-/// A terminal that is dropped ends every process in its shell's session, each asked with the hangup a closing terminal
-/// gives, and a job stopped from the terminal is continued to take it: the job, which says so as it takes it, ends
-/// then, by itself, and is never killed. Each has half as long as a test waits to end once asked, so that only what the
-/// job says tells how it ended, however slowly it runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_terminal_continues_a_stopped_job_to_take_the_hangup() {
     let scratch = Scratch::new();
-    // With job control, as an interactive shell has it, the job runs in a process group of its own. It is stopped
-    // only once it heeds the hangup. The shell outlives the hangup until the job has taken it, so that the job's
-    // group is never left without it, which would have the system continue the job instead.
+    // With `set -m` the job runs in a process group of its own, as in an interactive shell. The shell outlives the
+    // hangup until the job has taken it: a group left without its shell would have the system continue the job instead.
+    // Half of `HUNG` to end, so that only what the job writes tells how it ended, however slowly the test runs.
     let script = "set -m; sh -c 'trap \"echo took > hangup; exit 0\" HUP; : > heeds; while :; do sleep 1; done' & \
                   job=$!; while [ ! -e heeds ]; do sleep 0.01; done; kill -STOP $job; trap '' HUP; \
                   echo \"ids $$ $job.\"; while [ ! -e hangup ]; do sleep 0.01; done";
@@ -244,7 +216,6 @@ async fn a_dropped_terminal_continues_a_stopped_job_to_take_the_hangup() {
     assert!(ids.iter().all(|&id| gone(id)), "the shell or its job is left");
 }
 
-/// A shell that ignores the hangup is killed once its time to end is up, and only then has its terminal ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shell_that_ignores_the_hangup_is_killed_once_its_time_to_end_is_up() {
     let scratch = Scratch::new();
@@ -259,20 +230,17 @@ async fn a_shell_that_ignores_the_hangup_is_killed_once_its_time_to_end_is_up() 
     drop(terminal);
     watching.ended().await;
 
-    // However slowly it all runs, it ends no sooner than this.
     let ended = dropped.elapsed();
     assert!(ended >= ASKED_TO_END, "the shell that ignores the hangup ended after {ended:?}, before its time was up");
     assert!(gone(shell), "the shell is left");
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
 }
 
-/// A process that leaves the shell's session, for one of its own, has left the terminal, and is not ended with it;
-/// the terminal still ends, though the process holds it still.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_process_that_left_the_session_is_not_ended_and_the_terminal_still_ends() {
     let scratch = Scratch::new();
-    // The process says it has left once it has.
+    // Echoed from inside `setsid`, so the id shows only once the process has left the session.
     let script = "setsid sh -c 'echo \"left $$.\"; exec sleep 600' & while :; do sleep 1; done";
     let terminal = scratch.terminals(&["-c", script]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
     let (_following, feed) = terminal.open(SIZE);
@@ -288,8 +256,6 @@ async fn a_process_that_left_the_session_is_not_ended_and_the_terminal_still_end
     assert!(survived, "the process that left the session was ended");
 }
 
-/// The client that last followed, resized, or typed into a terminal drives it: the terminal takes its size, and only
-/// its replies to what the terminal's programs ask reach them.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_terminal_takes_its_drivers_size_and_only_its_drivers_replies() {
     let scratch = Scratch::new();
@@ -309,7 +275,6 @@ async fn the_terminal_takes_its_drivers_size_and_only_its_drivers_replies() {
     assert_eq!(ids(&mut watching, "narrow").await, [20, 60]);
 }
 
-/// What is typed into a terminal whose programs read none of it waits up to a bound, beyond which it is dropped.
 #[tokio::test(flavor = "multi_thread")]
 async fn typing_into_a_terminal_that_reads_nothing_keeps_a_bounded_amount() {
     let scratch = Scratch::new();
@@ -327,7 +292,6 @@ async fn typing_into_a_terminal_that_reads_nothing_keeps_a_bounded_amount() {
     assert!(live.typed.len() <= TYPED_WAITING);
 }
 
-/// A daemon that stops ends every terminal, and starts none after.
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_ends_every_terminal_and_starts_none_after() {
     let scratch = Scratch::new();

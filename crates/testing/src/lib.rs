@@ -1,6 +1,4 @@
-//! Support for the tests of Lithium's crates, which each takes only as a dev-dependency, so that none of it is part
-//! of what the crates build for anyone else: a folder of a test's own, which goes once the test is done, however it
-//! ends.
+//! Taken only as a dev-dependency, so none of it is part of what the crates build for anyone else.
 
 use lithium_protocol::temporary_path_for_sockets;
 use std::io;
@@ -9,23 +7,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-/// How long a removal goes on trying while something the test started still writes in its folder, as a daemon's
-/// task may for a moment once a test has failed in the middle of what it asked: far longer than any one write takes,
-/// and short enough that a failing test whose folder something writes in for ever ends soon after.
+/// A daemon's task may still write in a test's folder for a moment after the test has failed in the middle of what it
+/// asked.
 const SETTLING: Duration = Duration::from_secs(5);
 
-/// A folder of a test's own, private to this user, which goes, with all it holds, once it is dropped. It is named
-/// with every link resolved, as the system and Git name it, so that a test's paths compare with theirs where the
-/// temporary directory is reached through a link, as macOS's is. It hands out every path a socket is bound or reached
-/// at inside it, so that none is longer than the room it was made with.
+/// Named with every link resolved, as the system and Git name it, so that paths compare where the temporary directory
+/// is reached through a link, as macOS's is. Every socket path inside it comes from `socket`, so none is longer than
+/// its room.
 pub struct TestFolder {
     path: PathBuf,
     room: usize,
 }
 
 impl TestFolder {
-    /// A new folder named for `name`, the process, and a count, placed so that a socket fits anywhere up to `room`
-    /// bytes inside it, whatever `TMPDIR` is.
+    /// Placed so that a socket fits anywhere up to `room` bytes inside it, whatever `TMPDIR` is.
     pub fn new(name: &str, room: usize) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let own = format!("{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
@@ -39,9 +34,8 @@ impl TestFolder {
         &self.path
     }
 
-    /// The path `inside` the folder, at which a socket may be bound or reached. Panics, at the caller, if `inside`
-    /// goes further than the room the folder was made with, on every system, rather than only on one whose temporary
-    /// directory leaves no slack.
+    /// Panics at the caller if `inside` goes past the folder's room, on every system, rather than only on one whose
+    /// temporary directory leaves no slack.
     #[track_caller]
     pub fn socket(&self, inside: &str) -> PathBuf {
         let further = "/".len() + inside.len();
@@ -58,11 +52,9 @@ impl TestFolder {
     }
 }
 
-/// The folder is removed, or the test is told why it could not be. Where it cannot be at once, every folder in it is
-/// given back the permissions a test may have taken, and the removal is tried again while something the test started
-/// still writes in it. A test that was otherwise passing then fails, saying why, since what got in the way was the
-/// test's own; one already failing, which a second panic would abort, says so on its stderr only if the folder is
-/// left.
+/// A folder that cannot be removed at once gets back the permissions a test may have taken, and removal is retried
+/// while something the test started still writes in it. A test otherwise passing then fails, since what got in the way
+/// was its own; one already failing, which a second panic would abort, says so on its stderr.
 impl Drop for TestFolder {
     fn drop(&mut self) {
         let folder = &self.path;
@@ -89,7 +81,6 @@ impl Drop for TestFolder {
     }
 }
 
-/// Removes `folder` with all it holds; one that is not there is removed already.
 fn remove(folder: &Path) -> io::Result<()> {
     match std::fs::remove_dir_all(folder) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -97,7 +88,7 @@ fn remove(folder: &Path) -> io::Result<()> {
     }
 }
 
-/// Gives `folder`, and every folder in it, but none a link leads to, back to its owner to read, write, and search.
+/// Not into a folder a link leads to.
 fn writable(folder: &Path) {
     let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700));
     let Ok(entries) = std::fs::read_dir(folder) else { return };
@@ -113,7 +104,6 @@ mod tests {
     use super::*;
     use lithium_protocol::LONGEST_SOCKET_PATH;
 
-    /// A folder is made private to this user, with every link in its path resolved, and goes once dropped.
     #[test]
     fn a_folder_is_made_private_and_goes_once_dropped() {
         let folder = TestFolder::new("lithium-testing-test", 0);
@@ -127,7 +117,6 @@ mod tests {
         assert!(!path.exists(), "the folder is left");
     }
 
-    /// A socket path as far inside a folder as its room allows fits the system, and a socket is bound there.
     #[test]
     fn a_socket_path_handed_out_fits_the_system() {
         let room = 10;

@@ -1,5 +1,4 @@
-//! A daemon whose threads outnumber the files it may have open, served over a real socket with its state on a real
-//! disk. The limit on open files applies to the whole process, so this test has a process of its own.
+//! The limit on open files applies to the whole process, so this test has a process of its own.
 
 mod client;
 
@@ -9,10 +8,8 @@ use lithiumd::{Agents, REPLY, TestAgent};
 use std::io;
 use std::time::Duration;
 
-/// The most files this process may have open while a test runs, which the threads outnumber.
 const LIMIT: u64 = 64;
 
-/// Lets this process have at most [`LIMIT`] files open.
 fn limit_open_files() {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: both calls only read and change this process's own limit, from a value valid for it.
@@ -23,18 +20,14 @@ fn limit_open_files() {
     }
 }
 
-/// The test agent, replying at once.
 fn quick() -> TestAgent {
     TestAgent::new(Duration::ZERO)
 }
 
-/// The kinds and texts of the thread's items.
 fn items(thread: &Thread) -> Vec<(ItemKind, &str)> {
     thread.items.iter().map(|item| (item.kind, item.text.as_str())).collect()
 }
 
-/// Two hundred threads, each its own file, far more than the files the daemon may open. They all load and list, any
-/// of them is served, and every change reaches its file.
 #[test]
 fn a_daemon_whose_threads_outnumber_the_files_it_may_open_loads_lists_serves_and_saves_them_all() {
     limit_open_files();

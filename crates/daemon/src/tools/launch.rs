@@ -1,6 +1,4 @@
-//! `thread_launch`: an agent starts a thread of its own, top level, not a task it delegates, in a project's folder or
-//! a new worktree of it, or without a project, as T3 Code's tool of that name does. It runs on the caller's agent,
-//! model, and modes unless told otherwise, and never in a mode broader than the caller's.
+//! A launched thread never runs in a mode broader than the caller's.
 
 use super::Caller;
 use super::arguments::{flag, interaction_mode, invalid, number, object, one_of, runtime_mode, text};
@@ -10,7 +8,7 @@ use crate::delegation::{self, mode_name};
 use lithium_protocol::{NewWorktree, Options, ProjectId, RuntimeMode, Selection};
 use serde_json::{Map, Value, json};
 
-/// The longest first message an agent may give, and key it may name a launch by, in characters.
+/// In characters.
 const MESSAGE_LIMIT: usize = 120_000;
 const REQUEST_LIMIT: usize = 256;
 

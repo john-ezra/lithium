@@ -1,9 +1,6 @@
-//! The threads without a project, as T3 Code has them: each works in a folder of its own, made as the thread starts,
-//! in the scratch folder, which is `scratch` in Lithium's home. The project that holds them is an ordinary project,
-//! known by having the scratch folder as its own, with no mark besides, and made the first time it is asked for.
-//!
-//! Where Lithium's home is inside a Git work tree there are none, as T3 Code has it: a thread's folder there would
-//! be part of that repository, and show its branch and its changes as its own.
+//! The project that holds the threads without a project is an ordinary project, known only by having the scratch folder
+//! as its own. Where Lithium's home is inside a Git work tree there are none: a thread's folder there would be part of
+//! that repository, and show its branch and its changes as its own.
 
 use crate::git::{Git, WorkTree};
 use lithium_protocol::{Home, SendId};
@@ -11,15 +8,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
-/// What the project that holds the threads without a project is titled as it is made, as T3 Code titles its own.
 pub(crate) const TITLE: &str = "No project";
 
-/// Where the threads without a project are kept, and whether this daemon offers them.
 pub(crate) struct Scratch {
-    /// Lithium's home, which the store has made.
     home: Home,
-    /// The top of the Git work tree the home is inside, or that it is inside none, once Git has said: asked the
-    /// first time it is needed, and kept from then on, as T3 Code keeps it until it is restarted.
+    /// `None` until Git has said: asked the first time it is needed, and kept from then on.
     inside: tokio::sync::Mutex<Option<Option<String>>>,
 }
 
@@ -28,8 +21,7 @@ impl Scratch {
         Self { home, inside: tokio::sync::Mutex::default() }
     }
 
-    /// The scratch folder, named with every link resolved as far as it is there, as a project's folder is; or why this
-    /// daemon offers no threads without a project, in words for the user. Nothing is made.
+    /// Named with every link resolved as far as it is there, as a project's folder is. Nothing is made.
     pub(crate) async fn folder(&self, git: &Git) -> Result<String, String> {
         let unavailable = || "threads without a project are not available from this daemon".to_owned();
         let home = self.home.path();
@@ -57,14 +49,12 @@ impl Scratch {
     }
 }
 
-/// Whether `folder` is a thread's own in the scratch folder `scratch`: the folder above it is that one, with every
-/// link of both resolved where it can be, as T3 Code tells it.
 pub(crate) fn holds(scratch: &str, folder: &str) -> bool {
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     Path::new(folder).parent().is_some_and(|above| real(above) == real(Path::new(scratch)))
 }
 
-/// `path`, absolute, with every link resolved in as much of it as is there, the rest as written.
+/// Links are resolved in as much of it as is there, and the rest is kept as written.
 fn resolved(path: &Path) -> PathBuf {
     let there = path.ancestors().find_map(|above| Some((std::fs::canonicalize(above).ok()?, above)));
     let Some((mut resolved, above)) = there else { return path.to_owned() };
@@ -73,11 +63,7 @@ fn resolved(path: &Path) -> PathBuf {
     resolved
 }
 
-/// Makes a thread a folder of its own in the scratch folder `root`, which is there, and names it, as T3 Code names
-/// its own: by the day `at`, in seconds since the Unix epoch, as UTC has it, the opening words of `text`, the
-/// thread's first message, and the last eight digits of `start`, which names the thread's start. A name is taken by
-/// making its folder, so no two threads take one: where a folder of the name is there already, the whole of `start`
-/// takes the place of its end, and after that eight digits of a new identifier are added, until a name is free.
+/// A name is taken by making its folder, so no two threads take one. `at` is in seconds since the Unix epoch.
 pub(crate) fn claim(root: &Path, at: i64, text: &str, start: SendId) -> io::Result<PathBuf> {
     let (day, words, start) = (day(at)?, words(text), start.to_string());
     let named = |id: &str| {
@@ -101,15 +87,11 @@ pub(crate) fn claim(root: &Path, at: i64, text: &str, start: SendId) -> io::Resu
     Ok(folder)
 }
 
-/// The day of `at`, seconds since the Unix epoch, in UTC, as `2026-11-22`.
 fn day(at: i64) -> io::Result<String> {
     let at = jiff::Timestamp::from_second(at).map_err(io::Error::other)?;
     Ok(at.strftime("%Y-%m-%d").to_string())
 }
 
-/// The words of `text` a folder is named by, as T3 Code takes them: its Latin letters without their accents, in lower
-/// case, its first five runs of `a` to `z` and digits joined by `-`, cut to 48 characters and ending in no `-`, or
-/// nothing where it has none, as a message in another script.
 fn words(text: &str) -> String {
     let plain: String = text
         .chars()
@@ -128,8 +110,7 @@ fn words(text: &str) -> String {
     joined.trim_end_matches('-').to_owned()
 }
 
-/// The ASCII letters for a Latin letter that Unicode's decomposition leaves whole, or splits with a mark that is
-/// not a combining one, as T3 Code's table has them.
+/// For the Latin letters that Unicode's decomposition leaves whole, or splits with a mark that is not a combining one.
 fn fold(letter: char) -> Option<&'static str> {
     Some(match letter {
         'Ŀ' | 'Ł' => "L",

@@ -1,25 +1,6 @@
-//! Exchanging rosters with the other members of the group, over a connection of their own, as the protocol crate's
-//! `machines` documentation describes it under "Between members": the requests one member sends another and their
-//! answers, the asking of a member, which this daemon's exchanges and its questions of agent links share, its side as
-//! the caller of an exchange, and its side as the target of every request. A question of agent links goes to a member
-//! that has yet to be given the present roster only after it, over the same connection, as an exchange gives it, so
-//! that the member holds every machine the question names, and every one this daemon lists.
-//!
-//! When this daemon exchanges is fixed by events alone, and never by a timer, as polling would dial machines that have
-//! nothing new. It exchanges with each member that is switched on here and can be dialed: with every one as the daemon
-//! starts, and as the machines page opens or is refreshed; with each that has yet to be given its present roster, at
-//! once whenever its roster's entries change; and with one that has yet to be, whenever a link comes to stand between
-//! the two, either way. A member removed here is told once, at once, by the daemon that removed it, where it can be
-//! dialed and was switched on, so that it lets go of the group, and told its own entry alone; any other learns of the
-//! removal as it would of any change. Each time is one attempt, at the member's addresses in order until one answers,
-//! as a link's are: one that fails is left to the next time, with no retry. A member running a Lithium before the
-//! group closes the connection, as it does every kind it does not know, and so is never exchanged with, while its
-//! links work as before.
-//!
-//! Which roster each member has been given is known in memory alone, by a number this daemon gives its roster, one
-//! more each time its entries change: a member was given it where this daemon answered it with that roster, or took
-//! from it an answer that was that roster whole. A daemon started again has given no member anything, which is why it
-//! exchanges with every one as it starts.
+//! Exchanges are started by events alone, never by a timer, since polling would dial machines that have nothing new.
+//! Each is one attempt, at the member's addresses in order until one answers; one that fails is left to the next time.
+//! Which roster each member was given is known in memory alone, so a daemon started again exchanges with every member.
 
 use super::link::{Fault, LINKED_WITHIN, dial};
 use super::noise::{self, PublicKey, read_frame};
@@ -38,20 +19,22 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-/// What one member asks another, one JSON object to a transport message.
+/// One JSON object to a transport message.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
-    /// The caller's roster whole, which the target takes, answering with its own.
-    Roster { members: Vec<Entry> },
-    /// The target's agent links, which it answers with.
+    /// The target takes it, answering with its own.
+    Roster {
+        members: Vec<Entry>,
+    },
     AgentLinks,
-    /// Turns the target's agent link to the member whose key is `to` on or off, where it holds one, and asks for its
-    /// agent links then.
-    SetAgentLink { to: PublicKey, on: bool },
+    /// Where the target holds that member; answered with its agent links then.
+    SetAgentLink {
+        to: PublicKey,
+        on: bool,
+    },
 }
 
-/// What a member answers a request with.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
@@ -61,43 +44,38 @@ pub(super) enum Answer {
     AgentLinks {
         links: Vec<KeptLink>,
     },
-    /// A request of a `type` this daemon does not know.
+    /// The answer to a request of a `type` this daemon does not know.
     Unknown,
 }
 
-/// One agent link as it crosses between members: whether the agents of the machine that keeps it may start work on
-/// the member whose key is `to`.
+/// Whether the agents of the machine that keeps it may start work on the member whose key is `to`.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct KeptLink {
     pub to: PublicKey,
     pub on: bool,
 }
 
-/// Why a member gave no answer.
 pub(super) enum Unasked {
     /// No address of it took the connection in time, or it answered nothing in time, or nothing that could be read.
     Unanswered,
-    /// It closed the handshake, as a machine does that does not hold this one as a member, and as one of a Lithium
-    /// before the group does, which knows no connection between members.
+    /// It closed the handshake, as a machine does that does not hold this one as a member, and as one of a Lithium from
+    /// before the group does.
     NotTaken,
     /// The connection failed once it was made.
     Failed(io::Error),
 }
 
-/// A member to exchange with, at its addresses as they stood when it was asked for.
 struct Due {
     key: PublicKey,
     addresses: Vec<SocketAddr>,
 }
 
-/// The number of the present roster, which member was given which, and where exchanges are asked for.
 pub(super) struct Exchanges {
     /// One more each time the roster's entries change, which [`Machines::rewrite`] alone does.
     present: AtomicU64,
-    /// The number of the roster each member was last given, by its key.
+    /// The number of the roster each member was last given.
     given: Mutex<HashMap<PublicKey, u64>>,
     asks: mpsc::UnboundedSender<Due>,
-    /// What the task that makes the exchanges takes them from, until it does.
     asked: Mutex<Option<mpsc::UnboundedReceiver<Due>>>,
 }
 
@@ -109,13 +87,12 @@ impl Default for Exchanges {
 }
 
 impl Exchanges {
-    /// Takes the roster's entries as changed, and returns the number of the roster now present. Called with the roster
-    /// held for writing.
+    /// Must be called with the roster held for writing.
     pub(super) fn revise(&self) -> u64 {
         self.present.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// The number of the roster present. Called with the roster held for writing, to be sure of it.
+    /// Must be called with the roster held for writing, to be sure of it.
     pub(super) fn present(&self) -> u64 {
         self.present.load(Ordering::Relaxed)
     }
@@ -124,15 +101,14 @@ impl Exchanges {
         lock(&self.given).insert(key, present);
     }
 
-    /// Whether the member whose key is `key` has been given the present roster.
     fn has_present(&self, key: &PublicKey) -> bool {
         lock(&self.given).get(key) == Some(&self.present())
     }
 }
 
 impl Machines {
-    /// Exchanges with every member, as the daemon starts, and then makes each exchange asked for, each on its own, so
-    /// that a member away holds up none, for as long as the future runs, every exchange under way ending with it.
+    /// Each exchange runs on its own, so that a member away holds up none. Every exchange under way ends with the
+    /// future.
     pub(crate) fn keep_exchanging(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
         self.exchange_with_all(true);
         let asked = lock(&self.exchanges.asked).take();
@@ -152,20 +128,16 @@ impl Machines {
         }
     }
 
-    /// Asks for an exchange with each member that is switched on here and can be dialed: every one, where `all`, or
-    /// else each that has yet to be given the present roster.
+    /// Every member where `all`, or else each that has yet to be given the present roster.
     pub(super) fn exchange_with_all(&self, all: bool) {
         self.ask_exchanges(|_| true, all);
     }
 
-    /// Asks for an exchange with the member whose key is `key`, if it is switched on here, can be dialed, and has yet
-    /// to be given the present roster.
     pub(super) fn exchange_if_due(&self, key: &PublicKey) {
         self.ask_exchanges(|member| member == key, false);
     }
 
-    /// Asks for one exchange with the machine whose key is `key`, just removed, at `addresses`, so that it learns of
-    /// it.
+    /// So that it learns of its removal.
     pub(super) fn tell_removed(&self, key: PublicKey, addresses: Vec<SocketAddr>) {
         if !addresses.is_empty() {
             let _ = self.exchanges.asks.send(Due { key, addresses });
@@ -185,7 +157,6 @@ impl Machines {
         }
     }
 
-    /// Exchanges rosters with the machine `due` names.
     async fn exchange(self: Arc<Self>, Due { key, addresses }: Due) {
         let given = match self.connect(&key, addresses).await {
             Ok(mut connection) => {
@@ -200,10 +171,8 @@ impl Machines {
         }
     }
 
-    /// Asks the member whose key is `key` `request`, over a connection between members made at the first of
-    /// `addresses` that takes it, and closes the connection once answered: its answer, or why there is none. Where the
-    /// member has yet to be given the present roster, it is given it first, over the same connection, so that it holds
-    /// every member this daemon names in what it asks, and answers of each.
+    /// A member yet to be given the present roster is given it first, over the same connection, so that it holds every
+    /// member this daemon names in what it asks.
     pub(super) async fn ask(
         &self,
         key: &PublicKey,
@@ -223,8 +192,6 @@ impl Machines {
         answered
     }
 
-    /// A connection between members to the one whose key is `key`, made at the first of `addresses` that takes it, one
-    /// attempt each, within [`LINKED_WITHIN`] for each, or why there is none.
     async fn connect(&self, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Connection, Unasked> {
         let own = self.key().map_err(|error| Unasked::Failed(io::Error::other(error)))?;
         for address in addresses {
@@ -238,8 +205,6 @@ impl Machines {
         Err(Unasked::Unanswered)
     }
 
-    /// Tells the member whose key is `key`, over `connection`, the group, as [`Roster::told_to`] says, and takes the
-    /// roster it answers with.
     async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<(), Unasked> {
         let roster = self.roster().map_err(|error| Unasked::Failed(io::Error::other(error)))?;
         if let Answer::Roster { members } = connection.ask(&Request::Roster { members: roster.told_to(key) }).await?
@@ -250,8 +215,7 @@ impl Machines {
         Ok(())
     }
 
-    /// Takes `members`, the roster the member whose key is `key` answered with, holding that member as given the
-    /// present roster where that is what it answered, whole.
+    /// Holds that member as given the present roster only where it answered with that roster whole.
     fn take(&self, key: PublicKey, members: Vec<Entry>) -> Result<(), String> {
         let own = self.key()?.public();
         let taken = self.rewrite(|roster| {
@@ -264,8 +228,8 @@ impl Machines {
         Ok(())
     }
 
-    /// Answers a connection between members whose first byte has been read: the connection once its handshake proves
-    /// the key of a member, or of a machine removed, with that key, or none, having sent nothing.
+    /// `stream`'s first byte has been read. `None`, having sent nothing, unless the handshake proves the key of a
+    /// member or of a machine removed.
     pub(super) async fn grouped(&self, stream: TcpStream) -> io::Result<Option<Grouped>> {
         let held = |roster: &Roster, caller: &PublicKey| {
             roster.of(caller).is_some_and(|kept| kept.here.is_some() || kept.entry.removed)
@@ -274,8 +238,6 @@ impl Machines {
         Ok(accepted.map(|(stream, transport, caller)| Grouped { stream, transport, caller }))
     }
 
-    /// Answers each request the member sends over `grouped`, in order, until it closes the connection or sends
-    /// nothing for [`ANSWERED_WITHIN`].
     pub(super) async fn serve_group(&self, grouped: Grouped) {
         let Grouped { mut stream, mut transport, caller } = grouped;
         loop {
@@ -308,8 +270,7 @@ impl Machines {
         }
     }
 
-    /// Takes `members`, the roster of the member whose key is `caller`, and returns this daemon's as it then stands,
-    /// holding the caller as given it; or, to a machine removed here, its own entry alone, taking nothing from it.
+    /// To a machine removed here, answers its own entry alone and takes nothing from it.
     fn answer_roster(&self, caller: PublicKey, members: Vec<Entry>) -> Result<Vec<Entry>, String> {
         let own = self.key()?.public();
         let roster = self.roster()?;
@@ -327,14 +288,12 @@ impl Machines {
     }
 }
 
-/// A connection this daemon made to another member, whose handshake has ended.
 struct Connection {
     stream: TcpStream,
     transport: snow::TransportState,
 }
 
 impl Connection {
-    /// The member's answer to `request`, within [`ANSWERED_WITHIN`], or why there is none.
     async fn ask(&mut self, request: &Request) -> Result<Answer, Unasked> {
         let asked = async {
             send(&mut self.stream, &mut self.transport, request).await?;
@@ -352,14 +311,12 @@ impl Connection {
     }
 }
 
-/// A connection between members whose handshake has ended, and the key of the member that made it.
 pub(super) struct Grouped {
     stream: TcpStream,
     transport: snow::TransportState,
     caller: PublicKey,
 }
 
-/// Sends `message` as one transport message.
 async fn send(
     stream: &mut TcpStream,
     transport: &mut snow::TransportState,
@@ -368,7 +325,7 @@ async fn send(
     noise::write_transport(stream, transport, &encode(message)).await
 }
 
-/// The next transport message, read as a `T`, or `None` where it is not one, as a request of a later Lithium.
+/// `None` where it is not a `T`, as a request of a later Lithium.
 async fn heard<T: for<'de> Deserialize<'de>>(
     stream: &mut TcpStream,
     transport: &mut snow::TransportState,

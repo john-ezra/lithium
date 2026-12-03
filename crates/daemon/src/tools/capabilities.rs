@@ -1,5 +1,3 @@
-//! `orchestrator_capabilities`: what the calling thread runs on, and what a task it delegated could run on.
-
 use super::Caller;
 use super::arguments::text;
 use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
@@ -28,11 +26,9 @@ pub(super) const TOOL: Tool = Tool {
     call,
 };
 
-/// What a task delegated to an agent starts on, where the agent takes no choice of what it runs on.
 const ON_ITS_DEFAULT: &str = "Lithium cannot choose this agent's model or modes yet, so a child there starts on the \
                               agent's own default model and mode.";
 
-/// What a task delegated to an agent may run on, where the agent's models have not been listed while Lithium runs.
 const UNLISTED: &str = "Lithium has not listed this agent's models yet: name one by its id, or leave it out for \
                         the agent's own default.";
 
@@ -80,7 +76,6 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> Calling {
     })
 }
 
-/// Every agent of the machine `machine`, as its daemon lists them, as [`call`] lists this machine's.
 async fn there(caller: &Caller, machine: &str, modes: &[&str]) -> Result<Vec<Value>, Failure> {
     let refused = |refusal: crate::delegation::Refusal| Failure { code: refusal.code, message: refusal.message };
     let unreached = |unreached: remote::Unreached| refused(unreached.refusal());
@@ -105,7 +100,6 @@ async fn there(caller: &Caller, machine: &str, modes: &[&str]) -> Result<Vec<Val
     Ok(said)
 }
 
-/// A model as a task's target names it.
 fn listed(model: &Model) -> Value {
     json!({"id": model.id, "name": model.name})
 }

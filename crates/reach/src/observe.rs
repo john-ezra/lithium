@@ -1,20 +1,7 @@
-//! Watching a program through `ptrace`, the kernel's interface for debuggers. The program is started as a child of
-//! the watching thread, asks to be traced before it runs any of its own code, and from then on stops at the entry
-//! and exit of every system call, in every thread and every process it starts, until the watcher lets it go on.
-//! At each entry the watcher asks the kernel which call it is and with what arguments, and judges it by the table in
-//! `calls.rs`: every path or address it names is read out of the program's memory and followed, as the kernel will
-//! follow it, from where the watcher stands. It records which program the thread runs, by the file the kernel names
-//! for it. Whatever it cannot learn is recorded as unseen, which no rule allows. The first call refused, or unseen,
-//! ends every program at once, before the kernel runs it. A call the table denies the kernel never runs: the watcher
-//! changes it at its entry to no call at all, and at its exit makes it fail as a kernel without it would.
-//!
-//! This proves what a program does when it is not trying to hide. It is no proof against code written to deceive a
-//! tracer: a second thread can change any argument the kernel reads from the program's memory (a path, an address, a
-//! message header, the clone parameters), or any link on disk, between the watcher's look and the kernel's.
-//!
-//! It does not see the program's own start, which the check chooses, nor what is done through a descriptor the
-//! program holds, which reaches only what the descriptor refers to: one it opened or connected, judged as it was, or
-//! one it was started with, which the check chooses.
+//! Traces with `ptrace` and judges each call's entry by the table in `calls.rs`; the first call refused or unseen ends
+//! every program before the kernel runs it. No proof against code written to deceive a tracer: another thread can
+//! change a path, an address, or a link between the watcher's look and the kernel's. What is done through a descriptor
+//! the program holds is judged only as the descriptor was when opened, or as the check started it.
 
 use crate::calls::{self, Flags, PathArg, Treatment};
 use crate::reach::{Address, Named, Reach, Reached};
@@ -33,35 +20,26 @@ use std::process::{Command, ExitStatus};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// How long the watcher is given to report once everything it watches has been killed, which is far longer than it
-/// takes.
 const BACKSTOP: Duration = Duration::from_secs(5);
 
-/// A program running under observation.
 pub struct Observed {
-    /// Refers to the program's process however long it lives, so a signal can never reach another that takes its
-    /// number.
+    /// A pidfd, so a signal can never reach another process that takes its number.
     process: OwnedFd,
-    /// The watcher's report, until `finish` takes it.
     result: Option<Report>,
 }
 
 type Report = mpsc::Receiver<io::Result<Observation>>;
 
-/// What a program, and every program it started, reached for, in the order each asked, and how the program ended.
 #[derive(Debug)]
 pub struct Observation {
     pub reaches: Vec<Reached>,
     pub status: ExitStatus,
-    /// The call at which the observer ended the program and everything it started, before the kernel ran it: the
-    /// first it refuses or could not see, after which nothing the program does could be trusted to be seen.
+    /// The first call refused or unseen, which the kernel never ran; nothing after it could be trusted to be seen.
     pub ended_at: Option<Reached>,
 }
 
 impl Observed {
-    /// Starts `command` under observation, on a thread of its own that watches it and every thread and process it
-    /// starts until all of them have ended. The command's standard streams should be files or terminals: a pipe it
-    /// was given to make is closed.
+    /// The command's standard streams should be files or terminals: a pipe it was given to make is closed.
     pub fn start(mut command: Command) -> io::Result<Self> {
         // SAFETY: the closure runs in the forked child, and only makes one system call.
         unsafe {
@@ -95,12 +73,10 @@ impl Observed {
         Ok(Self { process, result: Some(result) })
     }
 
-    /// Sends `signal` to the program.
     pub fn signal(&self, signal: c_int) -> io::Result<()> {
         send_signal(&self.process, signal)
     }
 
-    /// Waits for the program and everything it started to end, killing them if that takes longer than `within`.
     pub fn finish(mut self, within: Duration) -> io::Result<Observation> {
         let result = self.result.take().expect("only finish takes the report");
         match result.recv_timeout(within) {
@@ -109,7 +85,6 @@ impl Observed {
         }
     }
 
-    /// Kills the program, which ends everything it started, and waits for the watcher's `result`.
     fn end(&self, result: &Report) -> io::Result<Observation> {
         // Gone already is fine: the report is on its way.
         let _ = self.signal(libc::SIGKILL);
@@ -127,9 +102,7 @@ impl Drop for Observed {
     }
 }
 
-/// A pidfd for `root`, a child just started, once it has stopped where its program begins and been set to report
-/// what the tracer needs. A child that cannot be set so is killed: untraced once its tracer ends, it would run on
-/// unobserved.
+/// A child that cannot be set to report is killed: untraced once its tracer ends, it would run on unobserved.
 fn watched(root: pid_t) -> io::Result<OwnedFd> {
     // SAFETY: pidfd_open takes a process id and flags and returns a new descriptor or -1.
     let process = match unsafe { libc::syscall(libc::SYS_pidfd_open, root, 0) } {
@@ -171,33 +144,22 @@ fn send_signal(process: &OwnedFd, signal: c_int) -> io::Result<()> {
 
 struct Tracer {
     root: pid_t,
-    /// How the root ended, once it has.
     ended: Option<ExitStatus>,
-    /// The call at which the tracer ended everything, once it has.
     ended_at: Option<Reached>,
     reaches: Vec<Reached>,
-    /// The program each thread runs, once learned, until it runs another.
     programs: HashMap<pid_t, PathBuf>,
-    /// Each thread in the middle of a call the tracer has made fail.
+    /// Threads in a call `skip_call` emptied, to be failed at its exit.
     denying: HashSet<pid_t>,
-    /// Every thread that has stopped for the tracer at least once and not yet ended.
     stopped_once: HashSet<pid_t>,
 }
 
-/// What the tracer does about a thread's stop or end.
 #[derive(Debug, PartialEq, Eq)]
 enum Next {
-    /// Nothing: the thread has ended.
     Forget,
-    /// Kill every thread left, as the root has ended.
     EndOthers,
-    /// Judge the system call the thread stopped at, then let it go on.
     Call,
-    /// Forget the number the thread had before it ran a new program, then let it go on.
     Exec,
-    /// Let the thread go on, delivering this signal if it is not 0.
     Resume(c_int),
-    /// Kill the thread.
     End,
 }
 
@@ -208,7 +170,6 @@ impl Tracer {
         Self { root, ended: None, ended_at: None, reaches, programs, denying, stopped_once }
     }
 
-    /// Lets the root run, recording what it and everything it starts reach for, until all of them have ended.
     fn watch(mut self) -> io::Result<Observation> {
         resume(self.root, 0);
         loop {
@@ -241,7 +202,6 @@ impl Tracer {
         Ok(Observation { reaches: self.reaches, status, ended_at: self.ended_at })
     }
 
-    /// What to do about `thread`, which `waitpid` reported with `status`.
     fn next(&mut self, thread: pid_t, status: c_int) -> Next {
         if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
             self.forget(thread);
@@ -268,9 +228,8 @@ impl Tracer {
         }
     }
 
-    /// Records `reaches`, made by `thread`, ending everything at the first the rules refuse whatever else is seen, or
-    /// that the observer could not see: past either, nothing the programs do can be trusted to be seen, nor what
-    /// they start to be ended, and the check has failed already.
+    /// Ends everything at the first reach refused or unseen, whatever else is seen: past either, nothing the programs
+    /// do can be trusted to be seen.
     fn record(&mut self, thread: pid_t, mut reaches: Vec<Reach>) {
         let by = match self.program_of(thread) {
             Ok(program) => Some(program),
@@ -290,7 +249,6 @@ impl Tracer {
         self.reaches.extend(reaches);
     }
 
-    /// The program `thread` runs, which changes only when it runs another.
     fn program_of(&mut self, thread: pid_t) -> io::Result<PathBuf> {
         if let Some(program) = self.programs.get(&thread) {
             return Ok(program.clone());
@@ -300,16 +258,14 @@ impl Tracer {
         Ok(program)
     }
 
-    /// Forgets what the tracer holds of `thread`, which has ended.
     fn forget(&mut self, thread: pid_t) {
         self.programs.remove(&thread);
         self.denying.remove(&thread);
         self.stopped_once.remove(&thread);
     }
 
-    /// Forgets the number `thread` had before it ran a new program, and what the tracer held of the program it ran
-    /// and of the thread whose number it takes. The thread that runs one takes the number of its process's first
-    /// thread, and its own number is gone without an end of its own being reported.
+    /// A thread that runs a new program takes the number of its process's first thread, and its own number is gone
+    /// without an end of its own being reported.
     fn forget_former(&mut self, thread: pid_t) {
         self.programs.remove(&thread);
         self.denying.remove(&thread);
@@ -364,7 +320,6 @@ impl Tracer {
     }
 }
 
-/// That the observer could not read `what`, and why.
 fn unread(what: impl fmt::Display, why: impl fmt::Display) -> Reach {
     Reach::Unseen { what: format!("the observer could not read {what}: {why}") }
 }
@@ -374,8 +329,8 @@ fn kill(thread: pid_t) {
     unsafe { libc::kill(thread, libc::SIGKILL) };
 }
 
-/// The architecture whose system call numbers `libc` gives, as the kernel's audit interface names it, and the bits
-/// that mark a number as another set's that the processor also takes under that name, as x32's on x86-64.
+/// The audit architecture `libc`'s call numbers are for, and the bits that mark another set the processor takes under
+/// that name, as x32's on x86-64.
 #[cfg(target_arch = "x86_64")]
 const NATIVE: (u32, u64) = (0xc000_003e, 0x4000_0000);
 #[cfg(target_arch = "aarch64")]
@@ -385,10 +340,8 @@ fn is_native(arch: u32, nr: u64) -> bool {
     arch == NATIVE.0 && nr & NATIVE.1 == 0
 }
 
-/// Why a call of another architecture's numbering is refused: the table, and so the observer, reads only the native.
 const ANOTHER_ARCHITECTURE: &str = "the observer reads only calls of the architecture it runs on";
 
-/// What the system call numbered `nr`, entered by `thread` with `args`, reaches for, as the call table judges it.
 fn judged(thread: pid_t, nr: c_long, args: [u64; 6]) -> Vec<Reach> {
     let Some((call, treatment)) = calls::treatment(nr) else { return Vec::new() };
     match decode(thread, call, treatment, args) {
@@ -397,7 +350,6 @@ fn judged(thread: pid_t, nr: c_long, args: [u64; 6]) -> Vec<Reach> {
     }
 }
 
-/// The reaches of `call`, treated as `treatment`, or what the observer could not see of it.
 fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6]) -> Result<Vec<Reach>, Reach> {
     Ok(match treatment {
         Treatment::Open(arg) => {
@@ -436,8 +388,8 @@ fn decode(thread: pid_t, call: &'static str, treatment: Treatment, args: [u64; 6
     })
 }
 
-/// The path `arg` of a call entered with `args`, or `None` when it names none: a null pointer, or an empty path, but
-/// for a program's start, where it names the file of the directory descriptor beside it.
+/// `None` for a null pointer or an empty path, but for a program's start, where an empty path names the file of the
+/// directory descriptor beside it.
 fn path_arg(thread: pid_t, call: &str, arg: PathArg, args: &[u64; 6], exec: bool) -> Result<Option<Named>, Reach> {
     if args[arg.path] == 0 {
         return Ok(None);
@@ -451,7 +403,6 @@ fn path_arg(thread: pid_t, call: &str, arg: PathArg, args: &[u64; 6], exec: bool
     name(thread, call, directory, path).map(Some)
 }
 
-/// `path`, as `call` names it from the directory open as `directory`, and where it leads.
 fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Named, Reach> {
     let path = PathBuf::from(OsString::from_vec(path));
     let path = if path.is_absolute() {
@@ -473,8 +424,6 @@ fn name(thread: pid_t, call: &str, directory: c_int, path: Vec<u8>) -> Result<Na
     Ok(Named { written: by_name(&path), leads_to })
 }
 
-/// A part of a path the walk could not look at on the way along it, or a link there it could not read, so that where
-/// the path leads is unknown.
 #[derive(Debug)]
 struct Unlooked {
     at: PathBuf,
@@ -483,20 +432,16 @@ struct Unlooked {
     error: io::Error,
 }
 
-/// That the observer could not look at the `part`, `place`.
 fn unlooked(part: &Unlooked, place: impl fmt::Display) -> Reach {
     unread(format!("the {} at {} {place}", part.what, part.at.display()), &part.error)
 }
 
-/// The most links the kernel follows in resolving one path.
+/// The kernel's limit of links followed in resolving one path.
 const MOST_LINKS: usize = 40;
 
-/// Where the absolute `path` leads, followed from here as the kernel follows it for `thread`. Each `..` goes up from
-/// where the walk has got to. Past the first part that is missing, or a file where a directory should be, where the
-/// kernel goes no further, the rest is taken as written; the walk ends, too, at a link the kernel will not follow: one
-/// too many, or one in a process's entry in `/proc` that names no path, as one to a socket does. A part it cannot look
-/// at for any other reason, or a link it cannot read, leaves where the path leads unknown, and is what it returns
-/// instead.
+/// Follows the absolute `path` as the kernel does for `thread`: each `..` goes up from where the walk has got to. Past
+/// a missing part, or a file where a directory should be, the rest is taken as written. The walk stops at a link the
+/// kernel will not follow: one too many, or one in a process's `/proc` entry that names no path, as a socket's does.
 fn walk(thread: pid_t, path: &Path) -> Result<PathBuf, Unlooked> {
     let mut at = PathBuf::from("/");
     let mut links = 0;
@@ -534,7 +479,6 @@ fn walk(thread: pid_t, path: &Path) -> Result<PathBuf, Unlooked> {
     Ok(at)
 }
 
-/// The names in `path`, last first, with each `..` kept and each `.` dropped.
 fn parts(path: &Path) -> Vec<OsString> {
     let mut parts: Vec<OsString> = path
         .components()
@@ -548,8 +492,8 @@ fn parts(path: &Path) -> Vec<OsString> {
     parts
 }
 
-/// `path`, with `thread`'s own entries in `/proc`, which each process sees as its own, named by number, so that the
-/// walk follows the program's and not the observer's.
+/// `/proc/self` and `/proc/thread-self` are each process's own, so they are named by number to follow the program's and
+/// not the observer's.
 fn own_entry(thread: pid_t, path: PathBuf) -> PathBuf {
     if path == Path::new("/proc/thread-self") {
         if let Some(process) = process_of(thread) {
@@ -563,14 +507,12 @@ fn own_entry(thread: pid_t, path: PathBuf) -> PathBuf {
     path
 }
 
-/// Whether `path` lies in a process's own entry in `/proc`, where links name what the process holds.
 fn is_in_process_entry(path: &Path) -> bool {
     let mut parts = path.components().skip(1);
     parts.next() == Some(Component::Normal("proc".as_ref()))
         && parts.next().and_then(|entry| entry.as_os_str().to_str()).is_some_and(|entry| entry.parse::<u32>().is_ok())
 }
 
-/// `path` with `.` and `..` worked out by name.
 fn by_name(path: &Path) -> PathBuf {
     let mut normal = PathBuf::new();
     for component in path.components() {
@@ -585,13 +527,11 @@ fn by_name(path: &Path) -> PathBuf {
     normal
 }
 
-/// The process the thread `thread` belongs to.
 fn process_of(thread: pid_t) -> Option<pid_t> {
     let status = std::fs::read_to_string(format!("/proc/{thread}/status")).ok()?;
     status.lines().find_map(|line| line.strip_prefix("Tgid:"))?.trim().parse().ok()
 }
 
-/// The socket address of `length` bytes at `address`, named by `call`.
 fn socket_address(thread: pid_t, call: &'static str, address: u64, length: u64) -> Result<Reach, Reach> {
     let what = || format!("the address {call} names");
     let mut bytes = vec![0; (length as usize).min(size_of::<libc::sockaddr_storage>())];
@@ -604,15 +544,14 @@ fn socket_address(thread: pid_t, call: &'static str, address: u64, length: u64) 
     Ok(Reach::Address { call, address })
 }
 
-/// A socket address as the kernel lays it out, with a Unix socket's path as the program wrote it.
+/// A Unix socket's path is as the program wrote it, not yet followed.
 #[derive(Debug, PartialEq, Eq)]
 enum Laid {
     Path(Vec<u8>),
     Other(Address),
 }
 
-/// The address `bytes` hold, laid out as the kernel's `sockaddr` structures are, or `None` if they are too short for
-/// their family.
+/// `None` when the bytes are too short for their family.
 fn decode_address(bytes: &[u8]) -> Option<Laid> {
     let field = |at: usize| -> Option<[u8; 4]> { bytes.get(at..at + 4)?.try_into().ok() };
     let family = c_int::from(u16::from_ne_bytes(bytes.get(..2)?.try_into().ok()?));
@@ -636,8 +575,7 @@ fn decode_address(bytes: &[u8]) -> Option<Laid> {
     }))
 }
 
-/// The addresses named by the `count` message headers of `size` bytes each at `headers`, each of which begins
-/// with a `msghdr`, as the `call` that sends them takes them.
+/// Each of the `count` headers, `size` bytes apart, begins with a `msghdr`.
 fn message_addresses(
     thread: pid_t,
     call: &'static str,
@@ -678,7 +616,7 @@ fn read_value<T: Copy>(thread: pid_t, address: u64) -> io::Result<T> {
     Ok(unsafe { value.assume_init() })
 }
 
-/// The string ending in a NUL at `address`, read a page at a time, since the page after its end may be unmapped.
+/// Read a page at a time, since the page after its end may be unmapped.
 fn read_c_string(thread: pid_t, address: u64) -> io::Result<Vec<u8>> {
     const PAGE: u64 = 4096;
     let mut string = Vec::new();
@@ -703,7 +641,6 @@ fn syscall_info(thread: pid_t) -> io::Result<libc::ptrace_syscall_info> {
     Ok(unsafe { info.assume_init() })
 }
 
-/// Makes the call `thread` is stopped entering no call at all, so that the kernel runs nothing.
 fn skip_call(thread: pid_t) -> io::Result<()> {
     #[cfg(target_arch = "x86_64")]
     {
@@ -712,7 +649,6 @@ fn skip_call(thread: pid_t) -> io::Result<()> {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        /// The register set of the call's number.
         const NT_ARM_SYSTEM_CALL: usize = 0x404;
         let mut none: c_int = -1;
         let set = libc::iovec { iov_base: (&raw mut none).cast(), iov_len: size_of::<c_int>() };
@@ -720,7 +656,7 @@ fn skip_call(thread: pid_t) -> io::Result<()> {
     }
 }
 
-/// Makes the call `thread` is stopped leaving, which [`skip_call`] made no call, fail as one the kernel lacks.
+/// Fails, at its exit, a call [`skip_call`] emptied, as one the kernel lacks.
 fn fail_call(thread: pid_t) -> io::Result<()> {
     let failed = -libc::ENOSYS as i64 as usize;
     #[cfg(target_arch = "x86_64")]
@@ -729,7 +665,6 @@ fn fail_call(thread: pid_t) -> io::Result<()> {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        /// The register set of the general registers.
         const NT_PRSTATUS: usize = 1;
         let mut registers = MaybeUninit::<libc::user_regs_struct>::zeroed();
         let mut set =
@@ -743,7 +678,6 @@ fn fail_call(thread: pid_t) -> io::Result<()> {
     }
 }
 
-/// Lets the stopped `thread` go on to its next system call's entry or exit, delivering `signal` if it is not 0.
 fn resume(thread: pid_t, signal: c_int) {
     // A thread killed while stopped cannot be resumed, and its end is reported as any other.
     let _ = ptrace(libc::PTRACE_SYSCALL, thread, 0, signal as usize);

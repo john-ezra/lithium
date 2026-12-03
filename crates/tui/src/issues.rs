@@ -1,11 +1,4 @@
-//! The Linear issues of the teams the user's projects are bound to, which ctrl+l shows as a dialog, grouped by team, as
-//! T3 Code's issues page lists them, with what its settings say of the connection and the teams the project shown
-//! reads its issues from. The same view, as Settings' Source control & issues, takes the personal API key, shown only
-//! as dots while it is typed, as T3 Code's settings take it; the issues of a daemon with no key say to add one there,
-//! as T3 Code's issues page lists nothing of a tracker not connected.
-//!
-//! An issue chosen is linked to the thread shown, or unlinked, as T3 Code's "Link to this thread" does, and a new
-//! thread can be started from it, in the project bound to its team, with the issue in its box.
+//! The personal API key shows only as dots while it is typed.
 
 use crate::actions::Line;
 use crate::click::{Clicked, Clicks, Pointed};
@@ -23,24 +16,13 @@ use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 
-/// What the screen is to do for a key in the view.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
     Back,
-    /// Ask `ask` of the daemon, as the request numbered `request`.
-    Ask {
-        request: u64,
-        ask: LinearAsk,
-    },
-    /// Show a new thread in `project`, with `text` in its box.
-    Start {
-        project: ProjectId,
-        text: String,
-    },
+    Ask { request: u64, ask: LinearAsk },
+    Start { project: ProjectId, text: String },
 }
 
-/// Where the view shows from: the thread shown, if the daemon has one, with the issues linked to it, and the project
-/// of the page shown, by its id and title, if it is in one.
 pub struct Here<'a> {
     pub thread: Option<ThreadId>,
     pub linked: &'a [IssueLink],
@@ -50,15 +32,10 @@ pub struct Here<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Issues,
-    /// The key being typed.
     Key,
-    /// The teams of the project shown, the one chosen at `cursor`.
-    Teams {
-        cursor: usize,
-    },
+    Teams { cursor: usize },
 }
 
-/// Where Linear's users make a personal API key, as T3 Code links to it.
 const KEY_HELP: &str = "https://linear.app/settings/account/security";
 
 pub struct Issues {
@@ -67,29 +44,24 @@ pub struct Issues {
     status: Text,
     rows: View,
     keys: Text,
-    /// What the keys line names, which the keys view lists whole.
     pub named: KeysLine,
-    /// Where it draws.
     room: Room,
     stage: Stage,
-    /// How the connection stands, once the daemon has said.
     said: Option<LinearStatus>,
-    /// The issues of each team, once the daemon has listed them.
     listed: Option<Vec<TeamIssues>>,
-    /// The issue chosen, counted through every team's.
+    /// Counted through every team's issues.
     cursor: usize,
-    /// Which lines show of those under the summary: the issues, or the teams.
     window: Window<usize>,
-    /// The key being typed, which nothing draws but as dots, and which goes once it is sent.
+    /// Nothing draws it but as dots, and it goes once it is sent.
     typed: String,
     requests: u64,
-    /// The latest ask whose answer says how the connection stands, the latest for the issues, and the latest link.
+    /// The latest ask whose answer says how the connection stands, the latest for the issues, and the latest link; an
+    /// answer to any other is ignored.
     asked: u64,
     listing: u64,
     linking: u64,
-    /// Whether an ask the view waits on is yet to be answered.
     waiting: bool,
-    /// Why the last ask failed, until the next.
+    /// Until the next ask.
     failed: Option<String>,
 }
 
@@ -125,13 +97,10 @@ impl Issues {
         }
     }
 
-    /// Shows the issues, and gives what to ask the daemon: how the connection stands, after which the issues are
-    /// listed again.
     pub fn show(&mut self) -> Asked {
         self.shown(Stage::Issues)
     }
 
-    /// Shows the connection, to take a personal API key, and gives what to ask the daemon: how the connection stands.
     pub fn show_key(&mut self) -> Asked {
         self.shown(Stage::Key)
     }
@@ -143,7 +112,6 @@ impl Issues {
         self.status_ask(LinearAsk::Status)
     }
 
-    /// Whether the view shows the connection, rather than the issues.
     pub fn shows_key(&self) -> bool {
         self.stage == Stage::Key
     }
@@ -153,8 +121,7 @@ impl Issues {
         self.typed.clear();
     }
 
-    /// Forgets the connection and the issues it holds, and every ask yet to be answered, for another daemon's yet to
-    /// be told.
+    /// Every ask yet to be answered is forgotten too, for another daemon's connection, yet to be told.
     pub fn forget(&mut self) {
         (self.said, self.listed, self.cursor) = (None, None, 0);
         (self.asked, self.listing, self.linking, self.waiting) = (0, 0, 0, false);
@@ -166,14 +133,12 @@ impl Issues {
         Asked::Ask { request: self.requests, ask }
     }
 
-    /// Asks `ask`, which the daemon answers with how the connection stands.
     fn status_ask(&mut self, ask: LinearAsk) -> Asked {
         let asked = self.ask(ask);
         self.asked = self.requests;
         asked
     }
 
-    /// Takes what the daemon answered to the request numbered `request`, and gives what to ask next, if anything.
     pub fn answered(&mut self, request: u64, answer: &LinearAnswer) -> Option<Asked> {
         if ![self.asked, self.listing, self.linking].contains(&request) {
             return None;
@@ -200,14 +165,12 @@ impl Issues {
         None
     }
 
-    /// That what the view waits on will not be answered, as the link has dropped.
     pub fn unanswered(&mut self, why: &str) {
         if std::mem::take(&mut self.waiting) {
             self.failed = Some(why.to_owned());
         }
     }
 
-    /// Takes `text`, pasted, into the key being typed.
     pub fn paste(&mut self, text: &str) {
         if self.stage == Stage::Key {
             self.typed.extend(text.chars().filter(|character| !character.is_control()));
@@ -218,20 +181,17 @@ impl Issues {
         self.said.as_ref().is_some_and(|said| said.account.is_some())
     }
 
-    /// Every team's issues, in the order they show, each with its team.
     fn rows_listed(&self) -> Vec<(&TeamIssues, &IssueRow)> {
         let teams = self.listed.iter().flatten();
         teams.flat_map(|team| team.issues.iter().map(move |issue| (team, issue))).collect()
     }
 
-    /// The teams the project `project` reads its issues from, the first being where agents file new ones.
+    /// The first is where agents file new ones.
     fn bound(&self, project: ProjectId) -> Vec<String> {
         let bindings = self.said.iter().flat_map(|said| &said.bindings);
         bindings.filter(|binding| binding.project == project).flat_map(|binding| binding.teams.clone()).collect()
     }
 
-    /// Acts on `key`, given where the view shows from and whether the daemon can be reached, and says what the screen
-    /// is to do, if anything.
     pub fn key(&mut self, key: &KeyEvent, here: &Here, reachable: bool, back: bool) -> Option<Asked> {
         match self.stage {
             Stage::Key => self.key_typed(key, reachable),
@@ -287,7 +247,7 @@ impl Issues {
             }
             None => bound.push(team),
         }
-        // Shown so at once, as T3 Code shows a pick before the daemon has kept it.
+        // Shown so at once, before the daemon has kept it.
         if let Some(said) = &mut self.said {
             said.bindings.retain(|binding| binding.project != project);
             if !bound.is_empty() {
@@ -330,7 +290,6 @@ impl Issues {
         None
     }
 
-    /// Links the issue chosen to the thread shown, or unlinks it if it is linked.
     fn link(&mut self, here: &Here) -> Option<Asked> {
         let thread = here.thread?;
         let (team, issue) = self.rows_listed().get(self.cursor).copied()?;
@@ -344,9 +303,8 @@ impl Issues {
         Some(asked)
     }
 
-    /// Puts the mark on `row`, if it is one of the issues or the teams drawn, as a click on it does: on an issue and no
-    /// more, since each of the keys named does something else with it, and on a team before doing what space does
-    /// there.
+    /// On an issue it puts the mark and no more, since each of the keys named does something else with it; on a team it
+    /// then does what space does there.
     pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
         let at = self.window.pointed(row)?;
         match self.stage {
@@ -360,8 +318,6 @@ impl Issues {
         Some(Pointed::Marked)
     }
 
-    /// Draws the view as it stands, from `here`, of the machine named `machine` where the interface links to more than
-    /// one, saying `down` of the link while it is down.
     pub fn draw(&mut self, app: &App, here: &Here, machine: Option<&str>, down: Option<&str>, reachable: bool) {
         let theme = app.theme();
         dialog::dress(app, &self.title, Some(&self.status), &self.keys);
@@ -401,7 +357,6 @@ impl Issues {
         };
         self.keys.set_text(self.named.row(app, self.key_names(here, reachable), usize::from(width)));
         let room = usize::from(height).saturating_sub(1 + self.named.rows());
-        // The lines above the body stay, and the body scrolls to keep the line chosen in view.
         let rows = room.saturating_sub(lines.len()).max(1);
         let shown = self.window.show(body.len(), rows, chosen.map(|chosen| (mark, chosen..chosen + 1)));
         lines.extend(body.into_iter().skip(shown.start).take(shown.len()));
@@ -411,7 +366,6 @@ impl Issues {
         }
     }
 
-    /// How the connection stands, as T3 Code's settings sum it up.
     fn summary_line(&self, app: &App, inside: usize) -> Line {
         let theme = app.theme();
         let Some(said) = &self.said else { return Line::text(" Linear", theme.muted) };
@@ -437,7 +391,6 @@ impl Issues {
         Line::text(cut_end(app, &text, inside), color)
     }
 
-    /// The issues of each team, and the line of the issue chosen among them.
     fn issue_lines(&self, app: &App, here: &Here, inside: usize) -> (Vec<Line>, Option<usize>) {
         let theme = app.theme();
         let mut lines = Vec::new();
@@ -491,8 +444,6 @@ impl Issues {
         ]
     }
 
-    /// The teams of the connected workspace, each marked if the project shown reads its issues from it, and the line
-    /// of the team chosen.
     fn team_lines(&self, app: &App, here: &Here, cursor: usize, inside: usize) -> (Vec<Line>, Option<usize>) {
         let theme = app.theme();
         let said = "Pick one or more Linear teams for each project. Their issues list beside the repository's own, and \
@@ -508,7 +459,7 @@ impl Issues {
             let named = teams.iter().find(|team| team.key.eq_ignore_ascii_case(key));
             named.map_or_else(|| key.clone(), |team| one_line(app, &team.name))
         };
-        // As T3 Code's picker shows what a project reads, in the order agents file new issues by.
+        // In the order agents file new issues by.
         let value = if bound.is_empty() {
             "Not bound".to_owned()
         } else {
@@ -574,8 +525,6 @@ impl Issues {
     }
 }
 
-/// What the thread's bar says of the issues linked to it, as T3 Code's badge on a thread says it: the key of the one,
-/// or how many.
 pub fn badge(links: &[IssueLink]) -> String {
     match links {
         [] => String::new(),
@@ -594,7 +543,6 @@ mod tests {
 
     const KEY: &str = "lin_api_stand_in_0123456789";
 
-    /// The daemon's `answer` to the screen's latest ask of Linear, and the frame drawn once it has taken it.
     fn answer(app: &TestApp, sent: &RefCell<Vec<ClientMessage>>, answer: LinearAnswer) -> String {
         let Some(ClientMessage::Linear { request, .. }) = sent.borrow().last().cloned() else { panic!("not asked") };
         app.proxy().send(DaemonMessage::Linear { request, answer }).unwrap();
@@ -608,8 +556,6 @@ mod tests {
         }
     }
 
-    /// The key typed shows only as dots, reaches the daemon whole, and shows nowhere after; and once Linear is
-    /// connected, an issue chosen among its team's is linked to the thread shown.
     #[test]
     fn the_key_shows_only_as_dots_and_an_issue_chosen_links_to_the_thread_shown() {
         let (app, sent) = listing(100, 24, threads());

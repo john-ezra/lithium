@@ -10,13 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 
-/// The longest a daemon that is stopping waits for its agents to end what they started. Each ending is bounded on its
-/// own, well within this; this bounds whatever no one foresaw.
+/// A backstop: each agent's ending is bounded on its own, well within this.
 const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
-/// Runs the daemon, or, as `lithiumd --login`, the daemon in what the user's login shell sets up, as its service runs
-/// it; or, as `lithiumd tools`, the bridge a provider's program reaches the daemon's tools through, which starts no
-/// runtime; or, as `lithiumd service`, the command that installs, restarts, and removes its service.
+/// `lithiumd tools` starts no runtime.
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     match args.next() {
@@ -94,11 +91,9 @@ async fn daemon() -> ExitCode {
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}
     }
-    // Stopping goes in this order: no new client, as serving ends; every thread file the daemon changed written and
-    // synced to disk as the store closes, after which nothing more is recorded; and only then the agents ended, so
-    // that a turn they are cut off in reads back as cut off by the daemon stopping, every `git` ended, so that a
-    // worktree being made, which the store can no longer keep a thread for, is taken away, and every terminal ended,
-    // with what runs in it.
+    // Order matters. Clients stop first; the store then closes, syncing every thread file, after which nothing is
+    // recorded; only then are the agents ended, so that a turn cut off reads back as cut off by the stop, and every
+    // `git`, so that a worktree being made, which the store can no longer keep a thread for, is taken away.
     let saved = store.close();
     let stopping =
         async { tokio::join!(claude.stop(), codex.stop(), antigravity.stop(), git.stop(), terminals.stop()) };
@@ -117,9 +112,8 @@ async fn daemon() -> ExitCode {
     }
 }
 
-/// Raises this process's soft limit on open files to its hard limit, at most 2^20, as Node does at start, so that the
-/// agents the daemon starts and the builds they run inherit that room rather than a login's default, which is 256 on
-/// macOS. A system that refuses the raise leaves the limit as it was.
+/// To the hard limit, at most 2^20, as Node does, so that the agents and their builds inherit that room rather than a
+/// login's default, which is 256 on macOS.
 fn raise_open_files_limit() {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: getrlimit only writes this process's own limit into `limit`, and setrlimit only changes it, refusing a
@@ -132,7 +126,6 @@ fn raise_open_files_limit() {
     }
 }
 
-/// Removes the marker at `marker` that a restart is due, unless it names a version newer than this daemon's.
 fn clear_restart_pending(marker: &Path) {
     let Ok(awaited) = std::fs::read_to_string(marker) else { return };
     if newer(awaited.trim(), env!("CARGO_PKG_VERSION")) {
@@ -143,26 +136,19 @@ fn clear_restart_pending(marker: &Path) {
     }
 }
 
-/// Whether `version` is a version of numbers parted by dots that comes after `than`.
 fn newer(version: &str, than: &str) -> bool {
     let numbers = |version: &str| version.split('.').map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().ok();
     matches!((numbers(version), numbers(than)), (Some(version), Some(than)) if version > than)
 }
 
-/// How a daemon that has stopped ends.
 #[derive(Debug, PartialEq, Eq)]
 enum Ending {
-    /// It returns, having stopped cleanly.
     Stopped,
-    /// It returns with a failing status.
     Failed,
-    /// It exits at once with a failing status, without waiting for what has not ended.
     Now,
 }
 
-/// Ends the agents once the store has closed, `saved` saying whether the disk has every change the store recorded:
-/// waits for `stopping` to end them, for at most `within`, and otherwise kills them with `kill_now`. Writes to `log`
-/// how the stop went.
+/// `saved` says whether the disk has every change the store recorded.
 async fn end_agents(
     saved: bool,
     stopping: impl Future,
@@ -190,9 +176,7 @@ async fn end_agents(
     }
 }
 
-/// `agents` with every agent a client can start threads on, by name, the first also for a client that names none:
-/// each of the user's accounts with each provider, the first named as its provider is, and the test agent. Each
-/// provider is registered here and nowhere else.
+/// The first is also the agent for a client that names none. Each provider is registered here and nowhere else.
 fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Antigravity, git: &Git) -> Agents {
     let (claude, codex, antigravity) = (claude.clone(), codex.clone(), antigravity.clone());
     let (claude_git, codex_git) = (git.clone(), git.clone());
@@ -248,8 +232,6 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
 mod tests {
     use super::{Ending, STOPPED_WITHIN, end_agents};
 
-    /// The last line of a stop says whether the disk has every change, whether the agents stopped when asked or were
-    /// killed for not stopping, and a stop that kills them ends at once, failing.
     #[tokio::test(start_paused = true)]
     async fn the_last_line_of_a_stop_says_whether_every_change_is_on_disk_though_the_agents_would_not_stop() {
         let waited = "lithiumd: stopped without waiting any longer for its agents to end what they started";

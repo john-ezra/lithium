@@ -1,20 +1,15 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The longest path a Unix socket may be bound or reached at on every system Lithium runs on: macOS allows 104
-/// bytes with the zero that ends it, and Linux 108.
+/// macOS allows 104 bytes with the terminating zero, and Linux 108.
 pub const LONGEST_SOCKET_PATH: usize = 104 - 1;
 
-/// The path `name` in the temporary directory or, where a socket's path up to `room` bytes longer would be too long
-/// for the system there, in `/tmp`, so that a socket fits at it, or anywhere up to `room` bytes inside it, whatever
-/// `TMPDIR` is. It is named with every link resolved, as the system names it, and nothing is made at it. Fails if
-/// neither place leaves the room.
+/// Falls back to `/tmp` where the temporary directory leaves no room for a socket path up to `room` bytes longer,
+/// whatever `TMPDIR` is. Links are resolved, and nothing is made at the path.
 pub fn temporary_path_for_sockets(name: &str, room: usize) -> io::Result<PathBuf> {
     first_with_room([std::env::temp_dir(), PathBuf::from("/tmp")], name, room)
 }
 
-/// The path `name` in the first of `places`, each with every link resolved, at which a socket's path up to `room`
-/// bytes longer fits.
 fn first_with_room(places: [PathBuf; 2], name: &str, room: usize) -> io::Result<PathBuf> {
     let fits = |path: &Path| path.as_os_str().len() + room <= LONGEST_SOCKET_PATH;
     for place in places {
@@ -31,12 +26,8 @@ fn first_with_room(places: [PathBuf; 2], name: &str, room: usize) -> io::Result<
     ))
 }
 
-/// Where this user's daemon listens for clients on the same machine: `$LITHIUM_SOCKET` when it is set, else
-/// `lithium/lithiumd.sock` in `$XDG_RUNTIME_DIR`, else `lithium-<uid>/lithiumd.sock` in the temporary
-/// directory, which other accounts may share.
-///
-/// The daemon and every local client must agree on this path and on [`LocalUser::check_peer`], which is why they
-/// live with the protocol.
+/// The daemon and every local client must agree on this path and on [`LocalUser::check_peer`], which is why they live
+/// with the protocol. The `<uid>` is there because other accounts may share the temporary directory.
 pub fn local_socket_path() -> PathBuf {
     if let Some(path) = std::env::var_os("LITHIUM_SOCKET").filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
@@ -47,16 +38,11 @@ pub fn local_socket_path() -> PathBuf {
     }
 }
 
-/// Lithium's home on this machine, which holds everything it keeps, laid out as T3 Code lays out its own: its state in
-/// `userdata`, the worktrees the daemon makes in `worktrees`, and the folders of the threads without a project in
-/// `scratch`. The daemon and the interface must agree on it as on the socket, which is why it lives with the
-/// protocol.
+/// The daemon and the interface must agree on it as on the socket, which is why it lives with the protocol.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Home(PathBuf);
 
 impl Home {
-    /// This user's: `$LITHIUM_HOME` when it is set, else `.lithium` in the home directory, on macOS as on Linux,
-    /// named from the root either way.
     pub fn of_this_user() -> io::Result<Self> {
         let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
         let home = variable("LITHIUM_HOME")
@@ -66,7 +52,6 @@ impl Home {
         Ok(Self(std::path::absolute(home)?))
     }
 
-    /// The home at `path`.
     pub fn at(path: impl Into<PathBuf>) -> Self {
         Self(path.into())
     }
@@ -75,31 +60,25 @@ impl Home {
         &self.0
     }
 
-    /// The state directory: where the daemon keeps its threads and the rest of its state, and the interface its own
-    /// files.
     pub fn userdata(&self) -> PathBuf {
         self.0.join("userdata")
     }
 
-    /// Where the daemon makes the worktrees it makes for threads.
     pub fn worktrees(&self) -> PathBuf {
         self.0.join("worktrees")
     }
 
-    /// The scratch folder, where each thread without a project has a folder of its own.
     pub fn scratch(&self) -> PathBuf {
         self.0.join("scratch")
     }
 }
 
-/// The file in the state directory that says the daemon runs an older version of Lithium than is installed, which
-/// `lithium update` leaves before it asks to restart the daemon, holding the version installed, and the daemon removes
-/// as it starts, unless it names a version newer than the daemon's own, as T3 Code's service clears its own marker.
+/// Left in the state directory by `lithium update`, holding the installed version, before it asks the daemon to
+/// restart. The daemon removes it as it starts, unless it names a version newer than its own.
 pub const RESTART_PENDING: &str = "restart-pending";
 
-/// Why a program of Lithium's must not go on, where `LITHIUM_STATE_DIR` is set. It named the state directory before
-/// everything Lithium keeps went under its home, and is no longer read: a run that sets it to stay off the user's own
-/// state would, were it passed over, be on the user's own home.
+/// `LITHIUM_STATE_DIR` is no longer read. A run that sets it to stay off the user's own state would otherwise land on
+/// the user's own home.
 pub fn refuse_unread_settings() -> Result<(), String> {
     match std::env::var_os("LITHIUM_STATE_DIR").filter(|value| !value.is_empty()) {
         None => Ok(()),
@@ -109,10 +88,8 @@ pub fn refuse_unread_settings() -> Result<(), String> {
     }
 }
 
-/// The path this program was started by, as the shell that started it found it, links and all, where that leads to
-/// this program, and else this program's own path. A path with a slash in it was given as it is; a bare name was
-/// found on `PATH`. Once an upgrade moves a link in that path, as mise moves its own for a version, the path leads to
-/// another program and this one's own path is returned instead.
+/// The path as the shell found it, links and all, while it still leads to this program. Once an upgrade moves a link in
+/// it, as mise does for a version, this program's own path is returned instead.
 pub fn started_as() -> io::Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
@@ -132,20 +109,17 @@ pub fn started_as() -> io::Result<PathBuf> {
     Ok(given.filter(|given| given.canonicalize().is_ok_and(|given| given == this)).unwrap_or(this))
 }
 
-/// An account on this machine, by its user id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalUser(pub u32);
 
 impl LocalUser {
-    /// The user this process acts as.
     pub fn current() -> Self {
         // SAFETY: geteuid takes no arguments, touches no memory, and cannot fail.
         Self(unsafe { libc::geteuid() })
     }
 
-    /// Refuses, with `PermissionDenied`, the other end of a local connection unless the kernel reports it as this
-    /// user. Each side reads `peer` off its own connection before sending or reading anything: a socket's path
-    /// proves nothing about who answers at it, and whoever does reads every message.
+    /// Each side checks its own connection before sending or reading anything: a socket's path proves nothing about who
+    /// answers at it.
     pub fn check_peer(self, peer: u32) -> io::Result<()> {
         if peer == self.0 {
             return Ok(());
@@ -161,7 +135,6 @@ impl LocalUser {
 mod tests {
     use super::*;
 
-    /// A folder of the test's own, removed with what it holds when dropped.
     struct Own(PathBuf);
 
     impl Drop for Own {
@@ -170,8 +143,6 @@ mod tests {
         }
     }
 
-    /// A path for sockets is put in the first place that leaves the room asked for, named where the links on the way
-    /// to it lead, and in no place if none leaves it.
     #[test]
     fn a_path_for_sockets_is_in_the_first_place_that_leaves_room_for_them() {
         let own = Own(Path::new("/tmp").join(format!("lithium-protocol-test-{}", std::process::id())));

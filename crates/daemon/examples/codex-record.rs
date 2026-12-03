@@ -1,19 +1,11 @@
-//! Records a session with Codex for the daemon's tests, standing between the daemon and `codex app-server`: it runs
-//! the command it is given, passes each line on as it comes, either way, and appends each to the transcript it is
-//! given, in T3 Code's format, which the tests replay. A transcript holds every app-server a conversation had, in
-//! order, each beginning with its `initialize`, and ending with a `runtime_exit` when the app-server exits by itself;
-//! a recorder stopped with its app-server, as a stopping daemon stops them, writes none.
-//!
-//! A recording holds the whole conversation, and the paths, account, and machine it ran on, so it is made on purpose,
-//! from a throwaway conversation in a scratch folder, and every line is read before it is kept. To record, put a
-//! program called `codex` first on the daemon's `PATH` that runs
+//! Records a session with Codex for the daemon's tests, standing between the daemon and `codex app-server`.
+//! A recording holds the paths, account, and machine it ran on: make it from a throwaway conversation in a scratch
+//! folder, and read every line before keeping it. To record, put a program called `codex` first on the daemon's `PATH`
+//! that runs
 //!
 //! ```sh
 //! exec target/debug/examples/codex-record <transcript> <the real codex> "$@"
 //! ```
-//!
-//! The real `codex` may be a shim that finds `codex` on `PATH` again, and so this tool once more: a recorder started
-//! by a recorder only runs the command it is given.
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -23,7 +15,8 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 
-/// Set for every command a recorder runs.
+/// Set for every command a recorder runs, so that a recorder started by a recorder, through a `codex` shim that finds
+/// this one on `PATH` again, only runs the command it is given.
 const RECORDING: &str = "LITHIUM_CODEX_RECORDING_BY";
 
 fn main() -> ExitCode {
@@ -87,20 +80,17 @@ fn main() -> ExitCode {
     let mut recorder = recorder.lock().unwrap();
     recorder.write(&json!({"type": "runtime_exit"}));
     drop(recorder);
-    // The daemon's side may still be open; nothing it sends now has anywhere to go.
+    // Not joined: the daemon's side may still be open, and nothing it sends now has anywhere to go.
     drop(outbound);
     ExitCode::from(status.code().unwrap_or(1) as u8)
 }
 
 struct Recorder {
     file: File,
-    /// The method of each request still unanswered, by the direction it went and its id, to label its answer.
     asked: HashMap<(bool, String), String>,
 }
 
 impl Recorder {
-    /// Appends `line`, which went as `kind` says, labelled with its method, or with the method of the request it
-    /// answers.
     fn note(&mut self, kind: &str, line: &str) {
         let frame: Value = serde_json::from_str(line).unwrap_or_else(|_| Value::String(line.to_owned()));
         let outbound = kind == "expect_outbound";
@@ -117,7 +107,7 @@ impl Recorder {
         self.write(&json!({"type": kind, "label": label, "frame": frame}));
     }
 
-    /// Appends `line` whole, in one write, so that no line is ever torn.
+    /// In one write, so that no line is ever torn.
     fn write(&mut self, line: &Value) {
         self.file.write_all(format!("{line}\n").as_bytes()).expect("the transcript can be written");
     }

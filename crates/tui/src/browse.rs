@@ -1,11 +1,5 @@
-//! The folders the list shows under its question of which folder to add as a project, as T3 Code's Add project
-//! browses them: what is typed reads as the folder listed and the part of a name typed in it; the daemon of the
-//! machine the project goes on lists that folder's folders, which the part typed narrows, ranked as T3 Code ranks
-//! them; and the keys go into a folder, up out of one, complete a name, and add the path.
-//!
-//! A listing is the answer to the folder asked for last, of the machine asked, and shows, and is acted on, only while
-//! that is the folder typed: one for a path typed earlier, or of another machine, is never taken, so that Enter never
-//! adds a folder the listing of another made it seem to name.
+//! A listing is taken, shown, and acted on only as the answer to the folder asked for last, of the machine asked, and
+//! only while that is the folder typed, so that Enter never adds a folder another's listing made it seem to name.
 
 use crate::chooser::Drawn;
 use crate::fit::one_line;
@@ -17,52 +11,42 @@ use opentui::input::KeyEvent;
 use opentui::prelude::App;
 use unicode_normalization::UnicodeNormalization;
 
-/// Why a path from `.` lists nothing and adds nothing, as T3 Code says it, with no project open to start from.
 pub const NEEDS_PROJECT: &str = "Relative paths require an open project.";
 
-/// What the listing says while the daemon has yet to list the folder, and of a path that is not there, as T3 Code's
-/// palette says them, and its heading.
 const LOADING: &str = "Loading folders...";
 const CREATES: &str = "Press Enter to create this folder and add it as a project.";
 const HEADING: &str = "Directories";
 
-/// The bases of T3 Code's ranking of a folder's name by the part typed: whole, at its start, at a word's start, and
-/// inside it, and last with the part's characters in order but apart, so that no tier overlaps the next.
+/// Tiers of a name's rank by the part typed: whole, at its start, at a word's start, and inside it, with `APART` for
+/// the part's characters in order but apart. No tier overlaps the next.
 const BASES: [u32; 4] = [0, 1000, 2000, 3000];
 const APART: u32 = 4000;
 const WORD_MARKS: &[char] = &[' ', '-', '_', '.'];
 
-/// The folder the user browses to, on `machine`, while the list asks for it.
 pub struct Browser {
     machine: Machine,
-    /// The folder of the project open on the machine, which a path from `.` starts from, if one is.
+    /// The folder a path from `.` starts from: the project open on the machine, if one is.
     from: Option<String>,
-    /// The folder asked for last, and the number of the request.
+    /// The request's number, and the folder.
     asked: Option<(u64, String)>,
-    /// What the daemon said of the folder asked for last, once it has.
     listed: Option<Listed>,
-    /// The row highlighted, counting `..` where it shows, if one is, as none is until Up or Down is pressed.
+    /// Counts `..` where it shows.
     highlighted: Option<usize>,
 }
 
-/// What a key does to what is typed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Nothing more than the browser shows.
     Stays,
-    /// What is typed becomes this.
     Types(String),
-    /// The path to add.
     Adds(String),
 }
 
-/// A row of the listing.
 enum Row<'a> {
     Up(String),
     Folder(&'a Folder),
 }
 
-/// What is typed as browsing reads it: the folder listed, which ends in `/`, and the part of a name typed in it.
+/// `folder` ends in `/`.
 struct Typed<'a> {
     folder: &'a str,
     part: &'a str,
@@ -77,13 +61,10 @@ impl Browser {
         self.machine
     }
 
-    /// Whether `key` is the browser's, rather than what is typed.
     pub fn takes(key: &KeyEvent) -> bool {
         ["up", "down", "tab", "alt+enter"].into_iter().any(|named| key.matches(named))
     }
 
-    /// What to ask the daemon for `value`, typed now, numbered by `request`: its folder, where it is not the one
-    /// asked for last, which then is, the listing of the one before going.
     pub fn asks(&mut self, value: &str, request: impl FnOnce() -> u64) -> Option<ClientMessage> {
         let typed = typed(value).filter(|_| self.can_list(value))?;
         if self.asked.as_ref().is_some_and(|(_, folder)| folder == typed.folder) {
@@ -97,16 +78,12 @@ impl Browser {
         Some(ClientMessage::Browse { path: typed.folder.to_owned(), from, request })
     }
 
-    /// Takes it that the folder asked for last will not be listed, as the request did not reach the daemon or its
-    /// connection ended, so that it is asked for again.
     pub fn unasked(&mut self) {
         self.asked = None;
         self.listed = None;
         self.highlighted = None;
     }
 
-    /// Takes what the daemon of `machine` said of the folder the request numbered `request` asked for, and says whether
-    /// it shows: only an answer to the last request of this machine does.
     pub fn listed(&mut self, machine: Machine, request: u64, listed: Listed) -> bool {
         if machine != self.machine || self.asked.as_ref().is_none_or(|(asked, _)| *asked != request) {
             return false;
@@ -116,21 +93,14 @@ impl Browser {
         true
     }
 
-    /// Highlights the `row`th of the rows, counting `..` where it shows, as a click on it does before it does what
-    /// Enter does there.
     pub fn highlight(&mut self, row: usize) {
         self.highlighted = Some(row);
     }
 
-    /// Takes it that what is typed changed, which leaves no row highlighted, as T3 Code clears it as the user types.
     pub fn typed_anew(&mut self) {
         self.highlighted = None;
     }
 
-    /// What `key`, which [`Self::takes`] or is Enter, does with `value` typed: Up and Down move the highlight through
-    /// the rows and back to none; Enter on a row, or Tab, goes into its folder, or up from `..`; Tab with none
-    /// highlighted completes the part typed as far as the folders it matches agree, and goes into the one left; and
-    /// Enter with none highlighted, or Alt+Enter, adds the path [`Self::adds`] gives.
     pub fn key(&mut self, key: &KeyEvent, value: &str) -> Step {
         let rows = self.rows(value).len();
         let moved = match () {
@@ -165,8 +135,6 @@ impl Browser {
         step.map_or(Step::Stays, Step::Types)
     }
 
-    /// The path Enter adds for `value`, as T3 Code's does: the folder listed, as the daemon read it, where the path
-    /// ends in `/`; the folder listed whose name is what was typed, where one is; and else the path as typed.
     pub fn adds(&self, value: &str) -> String {
         let as_typed = value.trim().to_owned();
         let Some(typed) = typed(value).filter(|_| self.can_list(value)) else { return as_typed };
@@ -177,9 +145,8 @@ impl Browser {
         }
     }
 
-    /// Whether adding `value` makes its folder, as T3 Code's button says it before it is pressed: where the daemon has
-    /// listed the folder typed and the path names nothing listed, whether or not a row is highlighted, since the path
-    /// typed is the one added.
+    /// Whether adding `value` makes its folder, whether or not a row is highlighted, since the path typed is the one
+    /// added.
     fn creates(&self, value: &str) -> bool {
         let Some(typed) = typed(value).filter(|_| self.can_list(value)) else { return false };
         let Some(listing) = self.listing(value) else { return false };
@@ -189,8 +156,6 @@ impl Browser {
         }
     }
 
-    /// The keys that work with `value` typed, the most important first, and what Enter does named as T3 Code's button
-    /// names it.
     pub fn keys(&self, value: &str) -> Vec<Hint> {
         let adds = if self.creates(value) { "create & add" } else { "add" };
         let browses = typed(value).is_some() && self.can_list(value);
@@ -204,9 +169,6 @@ impl Browser {
         keys.into_iter().chain([Hint::own("esc", "cancel")]).collect()
     }
 
-    /// The lines of the listing for `value` typed, as [`crate::chooser::draw_choices`] draws them: why there is none,
-    /// that the daemon has yet to list the folder, the folders under their heading, `..` first where there is a folder
-    /// above, and that Enter makes the folder where nothing is listed.
     pub fn lines(&self, app: &App, value: &str) -> Vec<Drawn> {
         if typed(value).is_none() {
             return Vec::new();
@@ -236,19 +198,16 @@ impl Browser {
         lines
     }
 
-    /// Whether `value` can be listed: all but a path from `.` with no project open to start from.
     fn can_list(&self, value: &str) -> bool {
         self.from.is_some() || !relative(value)
     }
 
-    /// What the daemon said of the folder of `value`, where it is the folder asked for last and the daemon has said.
     fn listing(&self, value: &str) -> Option<&Listed> {
         let typed = typed(value)?;
         self.asked.as_ref().filter(|(_, folder)| folder == typed.folder)?;
         self.listed.as_ref()
     }
 
-    /// The folders listed of the folder of `value`, if it has been.
     fn folders(&self, value: &str) -> &[Folder] {
         match self.listing(value) {
             Some(Listed::Folders { folders, .. }) => folders,
@@ -256,7 +215,6 @@ impl Browser {
         }
     }
 
-    /// The rows for `value`: `..` where there is a folder above the one listed, then the folders that show.
     fn rows(&self, value: &str) -> Vec<Row<'_>> {
         let Some(typed) = typed(value).filter(|_| self.can_list(value)) else { return Vec::new() };
         let up = parent(typed.folder).map(Row::Up);
@@ -265,20 +223,17 @@ impl Browser {
     }
 }
 
-/// `value` as browsing reads it, where it is a path to browse, from `/`, `~/`, `./`, or `../`, as T3 Code's are.
 fn typed(value: &str) -> Option<Typed<'_>> {
     let browses = ["/", "~/", "./", "../"].into_iter().any(|start| value.starts_with(start));
     let cut = value.rfind('/').filter(|_| browses)? + 1;
     Some(Typed { folder: &value[..cut], part: &value[cut..] })
 }
 
-/// Whether `value` is a path from `.` or `..`.
 fn relative(value: &str) -> bool {
     let value = value.trim();
     matches!(value, "." | "..") || value.starts_with("./") || value.starts_with("../")
 }
 
-/// The folder above `folder`, as typed, ending in `/`, as T3 Code finds it: none above `/`, `~/`, `./`, or `../`.
 fn parent(folder: &str) -> Option<String> {
     let trimmed = folder.trim();
     let trimmed = match trimmed.trim_end_matches('/') {
@@ -296,9 +251,7 @@ fn parent(folder: &str) -> Option<String> {
     trimmed.rfind('/').map(|at| trimmed[..=at].to_owned())
 }
 
-/// The folders of `folders` that the part typed, `part`, matches, best first, as T3 Code ranks them, and the one
-/// whose name it is, if one is. Names that begin with a dot show only once the part does, and a name stored
-/// decomposed, as macOS stores it, matches as typed composed.
+/// A name stored decomposed, as macOS stores it, matches as typed composed.
 fn visible<'a>(folders: &'a [Folder], part: &str) -> (Vec<&'a Folder>, Option<&'a Folder>) {
     let composed: String = part.nfc().collect();
     let (lower, lower_composed) = (part.to_lowercase(), composed.to_lowercase());
@@ -329,8 +282,7 @@ fn visible<'a>(folders: &'a [Folder], part: &str) -> (Vec<&'a Folder>, Option<&'
     (visible, exact)
 }
 
-/// What Tab completes `part` to among `visible`, as a shell does and T3 Code's Tab does: the one name that begins
-/// with it, whole, or the longest beginning the names that do all share, whatever its case, where that is longer.
+/// `true` when it is one name, whole.
 fn completion(visible: &[&Folder], part: &str) -> Option<(String, bool)> {
     let lower = part.to_lowercase();
     let lower_composed: String = part.nfc().collect::<String>().to_lowercase();

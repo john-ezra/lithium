@@ -1,11 +1,5 @@
-//! Finds the daemon's threads that match what the user types, as T3 Code's command palette finds them: each thread
-//! by its title, the branch its folder is on, and its project's title, ranked by how well they match, and then the
-//! threads whose messages match, each by the best of its messages, ranked the same way, leaving out those already
-//! found by title. A thread an agent delegated a task to has no row of its own, and is not searched.
-//!
-//! Titles, branches, and projects match as [`lithium_protocol::matching`] says. Where T3 Code lifts a thread the user
-//! has used lately or opened often, Lithium, which records no opens, and the times of a thread's messages only since
-//! it began to keep them, takes the newer thread.
+//! Where T3 Code lifts a thread the user has used lately or opened often, Lithium takes the newer thread: it records no
+//! opens, and has the times of a thread's messages only since it began to keep them.
 
 use lithium_protocol::matching::{
     Field, MID_WORD, ThreadMatch, alphanumeric, cjk, find, fold_search_query, is_exact, marked, match_class, merged,
@@ -17,35 +11,30 @@ use lithium_protocol::{
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-/// The most threads found by title, as T3 Code's palette lists.
 const THREAD_LIMIT: usize = 20;
 
-/// The most threads found by their messages, as T3 Code's palette lists under "In messages".
 const MESSAGE_LIMIT: usize = 10;
 
-/// The most matching messages read for a query, newest first, as T3 Code stops so that a common word costs no more
-/// as the history grows; a quoted phrase, whose candidates mostly fail, reads more.
+/// Reading stops here so that a common word costs no more as the history grows. A quoted phrase, whose candidates
+/// mostly fail, reads more.
 const MESSAGE_HITS: usize = 2_000;
 const PHRASE_HITS: usize = 10_000;
 
-/// The most of a query searched for, as T3 Code searches a pasted wall of text by its start.
 const QUERY_MOST: usize = 200;
 
-/// The most characters of a snippet, and how far before the match it may start.
 const SNIPPET_LENGTH: usize = 240;
 const SNIPPET_LEAD: usize = 24;
 
-/// The most whitespace between two words of a quoted query in a message: a line break and its indentation.
+/// A line break and its indentation.
 const PHRASE_GAP: usize = 16;
 
-/// The widest stretch of a message in which its words count as near each other, about what a result row shows.
+/// About what a result row shows.
 const NEAR_SPAN: usize = 60;
 
 const MESSAGE_PREFIX: f64 = 0.8;
 const PHRASE_BONUS: f64 = 0.25;
 const NEAR_BONUS: f64 = 0.1;
 
-/// What a thread is searched by besides its messages.
 struct Subject {
     id: ThreadId,
     title: String,
@@ -54,34 +43,27 @@ struct Subject {
 }
 
 impl Subject {
-    /// How well the thread matches the folded `query`, as [`score_thread`] says.
     fn score(&self, query: &str, typos: bool) -> Option<ThreadMatch> {
         score_thread(query, &self.title, self.branch.as_deref(), self.project.as_deref(), typos)
     }
 }
 
-/// What a search found: the threads by title, best first, and then the threads by their messages, best first.
 #[derive(Debug, Default)]
 pub(crate) struct Found {
     pub threads: Vec<FoundThread>,
     pub messages: Vec<FoundMessage>,
 }
 
-/// A search under way: the query, and the best message of each thread read so far.
 pub(crate) struct Searching {
-    /// The query as titles are matched against it, folded.
     titles: String,
-    /// What messages are matched by, or `None` where the query has no word long enough to search messages for.
+    /// `None` where the query has no word long enough to search messages for.
     matcher: Option<Matcher>,
     query: String,
-    /// The threads read so far.
     subjects: Vec<Subject>,
-    /// The matching messages still to read before the search stops reading more.
     hits_left: usize,
     best: HashMap<ThreadId, Hit>,
 }
 
-/// A thread's best message so far, and how many of its messages match as well.
 struct Hit {
     item: ItemId,
     user: bool,
@@ -104,10 +86,7 @@ impl Searching {
         Self { titles, matcher, query, subjects: Vec::new(), hits_left, best: HashMap::new() }
     }
 
-    /// Reads `thread`, of the project titled `project`, unless it is archived or an agent delegated a task to it, as
-    /// T3 Code searches neither: its title and branch,
-    /// and its messages, newest first, as far as the search reads, the user's and the agent's finished replies, as
-    /// they read, a link as its words. The search reads newest threads first wherever it is given them in that order.
+    /// Threads must be given newest first.
     pub(crate) fn read(&mut self, thread: &Snapshot, project: Option<&str>) {
         if thread.delegated_from.is_some() || thread.place.archived.is_some() {
             return;
@@ -156,7 +135,6 @@ impl Searching {
         }
     }
 
-    /// What was found among the threads read.
     pub(crate) fn found(mut self) -> Found {
         if self.titles.is_empty() {
             return Found::default();
@@ -216,20 +194,17 @@ impl Searching {
     }
 }
 
-/// A word of a query as messages are searched for it.
 struct MessageToken {
     chars: Vec<char>,
-    /// Too short to be found inside a word.
     must_start_word: bool,
-    /// Long enough to be searched for, and so to grade a match, rather than only narrow it.
+    /// Long enough to grade a match, rather than only narrow it.
     grades: bool,
 }
 
-/// What messages are matched by: every word of the query of three characters or more, or two Chinese, Japanese, or
-/// Korean ones, must be in a message, and the shorter words narrow the matches without grading them.
+/// Every word of three characters or more, or of two Chinese, Japanese, or Korean ones, must be in a message; shorter
+/// words narrow the matches without grading them.
 struct Matcher {
     tokens: Vec<MessageToken>,
-    /// Every word, in the order typed.
     words: Vec<Vec<char>>,
     exact: bool,
     long: usize,
@@ -260,9 +235,7 @@ impl Matcher {
         Some(Self { tokens, words, exact: is_exact(query), long })
     }
 
-    /// How well `text` matches, and where a snippet should start to show it, or `None` if a word is missing, or a
-    /// short one only inside words: 1 where every word is whole, 0.8 where one only starts a word, 0.3 where one is
-    /// only inside words, and more where the words stand together as typed, or near each other.
+    /// `None` if a word is missing, or a short one is only inside words.
     fn grade(&self, text: &[char]) -> Option<(f64, usize)> {
         let folded: Vec<char> = text.iter().copied().map(folded).collect();
         let (mut quality, mut positions) = (1.0f64, Vec::new());
@@ -288,7 +261,7 @@ impl Matcher {
     }
 }
 
-/// Whether the word at `index` of `text` starts there, or the token there opens with punctuation of its own.
+/// True also where the token there opens with punctuation of its own.
 fn starts_word_at(text: &[char], index: usize) -> bool {
     let character = text[index];
     if !alphanumeric(character) && !symbol(character) {
@@ -298,19 +271,16 @@ fn starts_word_at(text: &[char], index: usize) -> bool {
     word_start(at(index.checked_sub(2)), at(index.checked_sub(1)), character, at(Some(index + 1)))
 }
 
-/// Whether a word of `text` ends just before `end`.
 fn ends_word_at(text: &[char], end: usize) -> bool {
     end >= text.len() || !alphanumeric(text[end]) || starts_word_at(text, end)
 }
 
-/// Whether `run` is a commit's id or part of a UUID: seven or more hexadecimal digits, with a digit among them.
+/// A commit's id or part of a UUID.
 fn hex_id(run: &[char]) -> bool {
     run.len() >= 7 && run.iter().all(char::is_ascii_hexdigit) && run.iter().any(char::is_ascii_digit)
 }
 
-/// Where `token` best stands in `folded`, the fold of `text`: the places it is a whole word, else where it starts
-/// one, else inside a word, and how well; never past the start of a hex id, though a pasted id's start counts. With
-/// `first_only`, the first whole word ends the search.
+/// Never inside a hex id past its start, though a pasted id's start counts.
 fn find_message_token(text: &[char], folded: &[char], token: &[char], first_only: bool) -> Option<(Vec<usize>, f64)> {
     let (mut quality, mut at) = (0.0f64, Vec::new());
     let mut run = (0usize, 0usize, false);
@@ -347,9 +317,6 @@ fn find_message_token(text: &[char], folded: &[char], token: &[char], first_only
     (!at.is_empty()).then_some((at, quality))
 }
 
-/// Where the `words` first stand together in `folded`, as typed, whatever whitespace is between them: as whole words,
-/// or for an `exact` query with at most [`PHRASE_GAP`] of whitespace between them, starting and ending words as single
-/// words do; `None` for a single word.
 fn together(text: &[char], folded: &[char], words: &[Vec<char>], exact: bool) -> Option<(usize, usize)> {
     if words.len() < 2 {
         return None;
@@ -380,7 +347,6 @@ fn together(text: &[char], folded: &[char], words: &[Vec<char>], exact: bool) ->
     None
 }
 
-/// The shortest stretch holding one place of each word, by its start and length, from each word's places.
 fn shortest_span(places: &[Vec<usize>]) -> (usize, usize) {
     let mut hits: Vec<(usize, usize)> =
         places.iter().enumerate().flat_map(|(word, at)| at.iter().map(move |&index| (index, word))).collect();
@@ -408,7 +374,7 @@ fn shortest_span(places: &[Vec<usize>]) -> (usize, usize) {
     best
 }
 
-/// `text` as a message reads: each Markdown link as its words, since the address does not show.
+/// Each Markdown link reads as its words, since the address does not show.
 fn as_read(text: &str) -> Vec<char> {
     let characters: Vec<char> = text.chars().collect();
     let mut read = Vec::with_capacity(characters.len());
@@ -434,8 +400,7 @@ fn as_read(text: &str) -> Vec<char> {
     read
 }
 
-/// Up to [`SNIPPET_LENGTH`] characters of `text`, starting a few words before the match at `start`, its emphasis and
-/// code marks taken out, as they do not show, its whitespace made single spaces, with an ellipsis where it was cut.
+/// Emphasis and code marks are taken out, as they do not show.
 fn snippet(text: &[char], start: usize) -> String {
     let mut from = start.saturating_sub(SNIPPET_LEAD);
     if from > 0
@@ -453,8 +418,6 @@ fn snippet(text: &[char], start: usize) -> String {
     format!("{}{shown}{}", if from > 0 { "…" } else { "" }, if cut { "…" } else { "" })
 }
 
-/// Where `snippet` holds a word `matcher` searches for, each that is too short to be found inside a word only where
-/// it starts one, or, for a quoted query, only where its words stand together.
 fn token_ranges(snippet: &str, matcher: &Matcher) -> Vec<(usize, usize)> {
     let field = Field::new(snippet);
     let original: Vec<char> = snippet.chars().collect();
@@ -486,9 +449,6 @@ fn token_ranges(snippet: &str, matcher: &Matcher) -> Vec<(usize, usize)> {
     merged(ranges)
 }
 
-/// What to find in the thread to come to the match `snippet` shows, as the snippet writes it: the quoted query's
-/// words as they stand together in it, or the query's words together, or else the longest word of it, whole where it
-/// is whole.
 fn find_for(snippet: &str, query: &str, matcher: &Matcher) -> String {
     let original: Vec<char> = snippet.chars().collect();
     let folded: Vec<char> = original.iter().copied().map(folded).collect();
@@ -540,9 +500,6 @@ mod tests {
         thread
     }
 
-    /// A query finds threads by title, best first, then by branch, saying so, and then, under them, the threads
-    /// whose messages match that its title search did not find, each by its best message; a thread an agent was
-    /// delegated a task in is not searched.
     #[test]
     fn threads_are_found_by_title_and_branch_and_then_by_the_text_of_their_messages() {
         use ItemKind::{AssistantText, UserMessage};

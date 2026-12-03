@@ -1,6 +1,3 @@
-//! `environment_links`: the members of this machine's group whose agent link is on, which an agent can delegate a task
-//! to, and whether each answers now, as T3 Code's `t3_environment_links` lists its peer links alone.
-
 use super::Caller;
 use super::mcp::{Access, Calling, Failure, Tool};
 use crate::delegation::remote;
@@ -19,7 +16,6 @@ pub(super) const TOOL: Tool = Tool {
     call,
 };
 
-/// What to do when the machine the user means is not listed.
 const NOT_LISTED: &str = "Not listed: not linked for agents here yet. The user adds a machine to the group with `lithium \
                           pair`, and turns on its agent link under Agent links on the machines page.";
 

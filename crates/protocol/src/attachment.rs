@@ -2,15 +2,15 @@ use crate::hex;
 use crate::terminal::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Content handed to an item: by an agent, such as a tool's output or an image, or by the user, a file attached to a
-/// message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Attachment {
-    /// Text short enough to keep in the conversation, whole.
-    Inline { media_type: String, text: String },
-    /// Content the daemon keeps once, in a file of its own named by the content's SHA-256. A text content keeps
-    /// its opening as `preview`, so the conversation reads sensibly without the file.
+    Inline {
+        media_type: String,
+        text: String,
+    },
+    /// Kept once, in a file named by its SHA-256. Text keeps its opening as `preview`, so the conversation reads
+    /// sensibly without the file.
     Stored {
         media_type: String,
         sha256: ContentHash,
@@ -19,8 +19,7 @@ pub enum Attachment {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preview: Option<String>,
     },
-    /// A file the user attached to a message, as an [`Upload`] gave it, which the daemon keeps once, in a file of its
-    /// own named by the content's SHA-256 and the extension of `name`, so that the agent reads it by its path as the
+    /// Kept in a file named by its SHA-256 and the extension of `name`, so that the agent reads it by its path as the
     /// kind of file it is.
     File {
         name: String,
@@ -34,7 +33,6 @@ pub enum Attachment {
 }
 
 impl Attachment {
-    /// What the content is, such as `text/plain` or `image/png`.
     pub fn media_type(&self) -> &str {
         match self {
             Self::Inline { media_type, .. } | Self::Stored { media_type, .. } | Self::File { media_type, .. } => {
@@ -44,29 +42,25 @@ impl Attachment {
     }
 }
 
-/// A file the user attaches to a message, sent whole with it, as the client read it from the user's machine: the
-/// daemon may run on another.
+/// Sent whole, since the daemon may run on another machine than the client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Upload {
-    /// What the user knows it by, such as the name of the file it was read from.
     pub name: String,
-    /// What it is, such as `image/png` or `text/plain`. An image's starts `image/`.
     pub media_type: String,
     pub bytes: Bytes,
-    /// Whether it is text the user pasted, which the agent is pointed to rather than handed, so that it reads only
-    /// what it needs of it.
+    /// Text the user pasted, which the agent is pointed to rather than handed, so that it reads only what it needs of
+    /// it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pasted: bool,
 }
 
 impl Upload {
-    /// Whether it is an image.
     pub fn is_image(&self) -> bool {
         self.media_type.starts_with("image/")
     }
 }
 
-/// A SHA-256, written as 64 lowercase hexadecimal digits.
+/// Written as 64 lowercase hexadecimal digits.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ContentHash(pub [u8; 32]);
 

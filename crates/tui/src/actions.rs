@@ -1,13 +1,4 @@
-//! The Git actions of a thread's folder, which ctrl+g shows as a dialog, as T3 Code's Git control has them: where the
-//! folder stands, the one action that fits it best, on enter, and the commit, the push, and the pull request each on a
-//! key of its own, with why it cannot be run where it cannot. A commit is reviewed first, in a form of its own: the
-//! files it is to hold, any of which can be left out, and its message, which the user's provider writes where it is
-//! left empty. An action that would push the repository's default branch asks first whether to go on there or on a new
-//! branch.
-//!
-//! The daemon runs each action, and tells the view each step as it begins and what the action came to, which the view
-//! shows until another is run or the view is closed. What the daemon sends is from outside, so each path and each
-//! reason is made one line before it shows.
+//! What the daemon sends is from outside, so each path and each reason is made one line before it shows.
 
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
@@ -25,53 +16,41 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::collections::HashSet;
 
-/// What the screen is to do for a key in the view.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
     Back,
-    /// Have the daemon run `act`, as the request numbered `request`.
-    Act {
-        request: u64,
-        act: GitAct,
-    },
+    Act { request: u64, act: GitAct },
 }
 
-/// What the view knows of where the folder stands.
 enum Read {
     Reading,
     Known(Box<GitStatus>),
     Unavailable(String),
 }
 
-/// What the view shows, below where the folder stands.
 enum Stage {
     Menu,
     Commit(Form),
     Confirm(Pending),
 }
 
-/// A commit being reviewed: the files left out of it, and which of the files is chosen. The keyboard is on the
-/// message while its box has it, and else on the files.
 struct Form {
     excluded: HashSet<String>,
     cursor: usize,
 }
 
-/// An action on the default branch, waiting for the user to say whether to go on there, on a new branch, or not.
 struct Pending {
     action: GitAction,
     branch: String,
     includes_commit: bool,
 }
 
-/// What came of the last action, for the user.
 struct Said {
     title: String,
     description: Option<String>,
     failed: bool,
 }
 
-/// The one action that fits where the folder stands, as T3 Code picks it.
 #[derive(Debug, PartialEq, Eq)]
 struct Quick {
     label: &'static str,
@@ -97,22 +76,17 @@ pub struct Actions {
     message_box: View,
     message: Textarea,
     keys: Text,
-    /// What the keys line names, which the keys view lists whole.
     pub named: KeysLine,
-    /// Where it draws.
     room: Room,
     thread: Option<ThreadAt>,
     read: Read,
     stage: Stage,
-    /// The latest request for where the folder stands, the only one whose answer is taken, and the last request of any
-    /// kind.
+    /// The only request for where the folder stands whose answer is taken; `requests` counts every kind.
     asked: u64,
     requests: u64,
-    /// Which of the folder's files show.
     window: Window<usize>,
-    /// Whether the latest request for where the folder stands is yet to be answered.
     reading: bool,
-    /// The action running, by its request, and the step it has begun, if it has said.
+    /// Its request, and the step it has begun, if it has said.
     running: Option<(u64, Option<String>)>,
     said: Option<Said>,
 }
@@ -159,8 +133,6 @@ impl Actions {
         }
     }
 
-    /// Shows the actions of `thread`, which forgets what it knew of another's, and gives the number of the request
-    /// that asks where its folder stands.
     pub fn show(&mut self, thread: ThreadAt) -> u64 {
         if self.thread != Some(thread) {
             (self.thread, self.running, self.said, self.stage) = (Some(thread), None, None, Stage::Menu);
@@ -171,8 +143,6 @@ impl Actions {
         self.reading()
     }
 
-    /// Hides the view, which forgets what the last action came to, as T3 Code's notice of it goes, unless an action
-    /// runs, whose end then shows when the view is next opened.
     pub fn hide(&mut self) {
         self.view.visible(false);
         self.message_box.visible(false);
@@ -186,15 +156,12 @@ impl Actions {
         self.thread
     }
 
-    /// Asks again where the folder stands, and gives the number of the request. What was read before shows until the
-    /// answer comes.
     pub fn reading(&mut self) -> u64 {
         self.requests += 1;
         (self.asked, self.reading) = (self.requests, true);
         self.asked
     }
 
-    /// Takes where the daemon `said` the folder stands for the request numbered `request`, if it is the latest.
     pub fn status_read(&mut self, request: u64, said: Result<&GitStatus, &str>) {
         if request == self.asked {
             self.reading = false;
@@ -205,7 +172,6 @@ impl Actions {
         }
     }
 
-    /// Takes the step the action numbered `request` has begun, if it is the one running.
     pub fn progressed(&mut self, request: u64, step: &str) {
         if let Some((running, at)) = &mut self.running
             && *running == request
@@ -214,8 +180,7 @@ impl Actions {
         }
     }
 
-    /// Takes what the action numbered `request` came to, and says whether it was the one running, after which the
-    /// folder is to be read again.
+    /// `true` when it was the one running, after which the folder is to be read again.
     pub fn ended(&mut self, request: u64, came_to: Result<&GitDone, (&str, &str)>) -> bool {
         if self.running.as_ref().is_none_or(|(running, _)| *running != request) {
             return false;
@@ -230,7 +195,6 @@ impl Actions {
         true
     }
 
-    /// That the action run, or the reading asked for, will not be answered, as the link has dropped.
     pub fn unanswered(&mut self, why: &str) {
         if self.running.take().is_some() {
             let description = Some(why.to_owned());
@@ -248,8 +212,7 @@ impl Actions {
         }
     }
 
-    /// Acts on `key`, given whether the daemon can be reached, and says whether the view took it and what the screen is
-    /// to do, if anything. A key the view does not take goes on to the message being typed.
+    /// A key the view does not take goes on to the message being typed.
     pub fn key(&mut self, app: &App, key: &KeyEvent, reachable: bool, back: bool) -> (bool, Option<Asked>) {
         let asked = match &mut self.stage {
             Stage::Menu => self.menu_key(key, reachable, back),
@@ -259,8 +222,7 @@ impl Actions {
         (true, asked)
     }
 
-    /// Whether an action may start now: the daemon can be reached, none runs, and the latest reading of where the
-    /// folder stands has answered, so that no action is taken on what the folder was.
+    /// The latest reading must have answered, so that no action is taken on what the folder was.
     fn acts(&self, reachable: bool) -> bool {
         reachable && self.running.is_none() && !self.reading
     }
@@ -293,7 +255,6 @@ impl Actions {
         None
     }
 
-    /// Runs `action`, unless it would push the default branch, when the user is asked first.
     fn run_checked(&mut self, status: &GitStatus, action: GitAction) -> Option<Asked> {
         if status.default_branch
             && action != GitAction::Commit
@@ -389,13 +350,10 @@ impl Actions {
         (true, None)
     }
 
-    /// Whether the keyboard is on the files of a commit being reviewed, rather than in its message.
     fn on_files(&self) -> bool {
         !self.message.is_focused()
     }
 
-    /// Puts the mark on `row`, if it is one of the files of a commit being reviewed, and the keyboard on the files, as
-    /// a click on it does, which then does what space does there.
     pub fn point(&mut self, app: &App, row: Clicked) -> Option<Pointed> {
         let at = self.window.pointed(row)?;
         let Stage::Commit(form) = &mut self.stage else { return None };
@@ -404,8 +362,6 @@ impl Actions {
         key_named("space").map(Pointed::Press)
     }
 
-    /// Draws the view as it stands, for the thread `title`, whose folder shows as `folder`, saying `down` of the link
-    /// while it is down.
     pub fn draw(&mut self, app: &App, title: &str, folder: &str, down: Option<&str>, reachable: bool) {
         let theme = app.theme();
         dialog::dress(app, &self.title, Some(&self.status), &self.keys);
@@ -431,7 +387,6 @@ impl Actions {
         let room = usize::from(height)
             .saturating_sub(1 + self.named.rows() + if self.message_box.is_visible() { 5 } else { 0 });
         let mut lines = self.place_lines(app, folder, inside);
-        // What an action came to keeps its rows under the rest, and the files give way to it.
         let said = self.said_line(app, inside);
         let left = room.saturating_sub(lines.len() + if said.is_some() { 2 } else { 0 });
         lines.extend(match &self.stage {
@@ -447,7 +402,6 @@ impl Actions {
         }
     }
 
-    /// Where the folder stands: the folder, and the branch with its upstream and how far it is from it.
     fn place_lines(&self, app: &App, folder: &str, inside: usize) -> Vec<Line> {
         let theme = app.theme();
         let mut lines = vec![Line::pair("Folder", cut_start(app, folder, inside.saturating_sub(9)), theme.foreground)];
@@ -480,15 +434,12 @@ impl Actions {
         lines
     }
 
-    /// The menu's lines, in at most `room` rows, which the files take what is left of. An action that can run now
-    /// takes a click, which presses its key.
     fn menu_lines(&self, app: &App, inside: usize, room: usize) -> Vec<Line> {
         let theme = app.theme();
         let status = self.status();
         let busy = self.running.is_some();
         let mut lines = Vec::new();
         let quick = quick(status, busy);
-        // Nothing is offered while the folder is read again, as the bar says.
         let (color, hint) = match quick.act {
             Some(_) if !self.reading => (theme.foreground, ""),
             Some(_) => (theme.muted, ""),
@@ -512,7 +463,6 @@ impl Actions {
         lines
     }
 
-    /// The commit form's lines, in at most `room` rows, which the files take what is left of.
     fn form_lines(&self, app: &App, form: &Form, inside: usize, room: usize) -> Vec<Line> {
         let theme = app.theme();
         let said = "Review and confirm your commit. Leave the message blank to auto-generate one.";
@@ -531,7 +481,6 @@ impl Actions {
         for line in crate::fit::wrapped(app, &description, inside.saturating_sub(1)) {
             lines.push(Line::text(format!(" {line}"), theme.foreground));
         }
-        // As T3 Code says it, under what the action does and above the choices, which then offer no feature branch.
         let unavailable = feature_branch_unavailable(pending, self.status());
         for line in
             unavailable.iter().flat_map(|unavailable| crate::fit::wrapped(app, unavailable, inside.saturating_sub(1)))
@@ -548,7 +497,6 @@ impl Actions {
         lines
     }
 
-    /// What came of the last action, or the step the one running has begun.
     fn said_line(&self, app: &App, inside: usize) -> Option<Line> {
         let theme = app.theme();
         if let Some((_, step)) = &self.running {
@@ -611,7 +559,6 @@ impl Actions {
     }
 }
 
-/// The key line's name for the quick action.
 fn quick_key(quick: &Quick) -> Hint {
     match quick.label {
         "Commit" => Hint::own("enter", "commit"),
@@ -624,9 +571,6 @@ fn quick_key(quick: &Quick) -> Hint {
     }
 }
 
-/// The files a commit of everything would hold, each with its lines gained and lost, and the sums of those included,
-/// as many as `window` shows of them in `room` rows; for a commit being reviewed, `form`, with whether the keyboard is
-/// on its files, those left out marked so, the one chosen marked and kept in view, and each taking a click.
 fn files_lines(
     app: &App,
     status: &GitStatus,
@@ -675,7 +619,6 @@ fn files_lines(
     lines
 }
 
-/// The one action that fits where the folder stands, `status`, while an action runs if `busy`, as T3 Code picks it.
 fn quick(status: Option<&GitStatus>, busy: bool) -> Quick {
     let hint = |label, hint| Quick { label, act: None, hint };
     let run = |label, action| Quick { label, act: Some(QuickAct::Run(action)), hint: "" };
@@ -720,13 +663,10 @@ fn quick(status: Option<&GitStatus>, busy: bool) -> Quick {
     }
 }
 
-/// Whether the branch's pull request is open.
 fn open_pull_request(status: &GitStatus) -> bool {
     status.pull_request == Some(PullRequestState::Open)
 }
 
-/// The commit, the push, and the pull request, each with why it cannot be run now, if it cannot, as T3 Code has them;
-/// no pull request where the branch's is open, and the commit alone for a repository with no remote.
 fn menu(status: &GitStatus) -> Vec<(&'static str, Option<&'static str>)> {
     let (branch, behind) = (status.branch.is_some(), status.behind > 0);
     let pushes_somewhere = status.upstream.is_some() || status.primary_remote;
@@ -747,8 +687,8 @@ fn menu(status: &GitStatus) -> Vec<(&'static str, Option<&'static str>)> {
     let pull_request = match () {
         () if !branch => Some("Detached HEAD: check out a branch before creating a pull request."),
         () if !pushes_somewhere => Some("Add an \"origin\" remote before creating a pull request."),
-        // T3 Code counts no commits ahead of the default branch on the default branch itself, so that its reason, of
-        // no local commits, would be false beside the commits it is ahead of its upstream by; it then says none.
+        // On the default branch no commits count as ahead of it, so "no local commits" would be false beside those it
+        // is ahead of its upstream by: no reason is given.
         () if status.default_branch && status.ahead > 0 => Some(""),
         () if status.ahead_of_default.unwrap_or(status.ahead) == 0 => {
             Some("No local commits to include in a pull request.")
@@ -759,8 +699,6 @@ fn menu(status: &GitStatus) -> Vec<(&'static str, Option<&'static str>)> {
     vec![commit, ("Push", push), ("Create PR", pull_request)]
 }
 
-/// What the question before an action on the default branch says: its title, what it does, and what going on there
-/// is called.
 fn default_branch_copy(pending: &Pending) -> (&'static str, String, String) {
     let branch = &pending.branch;
     let ends = "You can continue on this ref or create a feature ref and run the same action there.";
@@ -788,8 +726,7 @@ fn default_branch_copy(pending: &Pending) -> (&'static str, String, String) {
     }
 }
 
-/// Why the action waiting cannot go on a new branch instead, if it cannot: the new branch is named from the commit the
-/// action makes, so one that makes none cannot.
+/// The new branch is named from the commit the action makes, so one that makes none cannot go on a new branch.
 fn feature_branch_unavailable(pending: &Pending, status: Option<&GitStatus>) -> Option<String> {
     let branch = &pending.branch;
     if !status.is_none_or(GitStatus::has_changes) {
@@ -806,8 +743,6 @@ fn feature_branch_unavailable(pending: &Pending, status: Option<&GitStatus>) -> 
     })
 }
 
-/// A row of the view: text on its left, in a color, and on its right something quieter, if anything; what a click
-/// on it does, if anything; and whether it is the row chosen.
 pub(crate) struct Line {
     text: String,
     color: Color,
@@ -816,11 +751,9 @@ pub(crate) struct Line {
     chosen: bool,
 }
 
-/// What a click on a line does.
 enum Does {
-    /// What pressing the key the line names does.
     Press(KeyEvent),
-    /// What the key that chooses does with the mark on it, the line being this one of those that take the mark.
+    /// Its index among the lines that take the mark.
     Mark(usize),
 }
 
@@ -833,12 +766,10 @@ impl Line {
         Self::text("", Color::TRANSPARENT)
     }
 
-    /// A named part of where the folder stands, as `Folder` and its path.
     fn pair(name: &str, value: String, color: Color) -> Self {
         Self::text(format!(" {name:<8}{value}"), color)
     }
 
-    /// An action on `key`, `label`, with `said` after it, as why it cannot be run.
     fn item(app: &App, key: &str, label: &str, said: &str, color: Color, inside: usize) -> Self {
         let text = format!(" {key:<7}{label}");
         let room = inside.saturating_sub(columns(app, &text) + 2);
@@ -851,25 +782,21 @@ impl Line {
         self
     }
 
-    /// The line, a click on which presses the key `key` names, which is the key that acts on it.
     pub(crate) fn pressing(mut self, key: &str) -> Self {
         self.does = key_named(key).map(Does::Press);
         self
     }
 
-    /// The line, a click on which acts with the view's mark on it, as the `at`th of the lines that take the mark.
     pub(crate) fn marked(mut self, at: usize) -> Self {
         self.does = Some(Does::Mark(at));
         self
     }
 
-    /// The line, the row chosen if `chosen`.
     pub(crate) fn chosen(mut self, chosen: bool) -> Self {
         self.chosen = chosen;
         self
     }
 
-    /// The widget that shows the line, a click on which does what the line says, as `window` is told.
     pub(crate) fn show(self, app: &App, window: &Window<usize>) -> View {
         let view = View::new(app).row().justify(Justify::SpaceBetween).overflow(Overflow::Hidden);
         if self.chosen {
@@ -901,7 +828,6 @@ mod tests {
         GitStatus { branch: Some("work".to_owned()), primary_remote: true, ..GitStatus::default() }
     }
 
-    /// The one action enter runs is the one T3 Code would, for each way a folder can stand.
     #[test]
     fn enter_runs_the_action_t3_code_picks() {
         let file = lithium_protocol::ChangedFile { path: "a".to_owned(), insertions: 1, deletions: 0 };
@@ -924,13 +850,10 @@ mod tests {
         assert_eq!(act(GitStatus { ahead_of_default: Some(0), ..tracked }), None);
     }
 
-    /// The screen's latest request, and what it asked.
     fn last(sent: &RefCell<Vec<ClientMessage>>) -> ClientMessage {
         sent.borrow().last().cloned().expect("the screen asked")
     }
 
-    /// The Git actions of a thread on the default branch with a change, shown at `width` columns, as the daemon read
-    /// them.
     fn on_default_branch(width: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(width, 24, earlier());
         app.press("ctrl+g");
@@ -953,8 +876,6 @@ mod tests {
         (app, sent)
     }
 
-    /// In a commit's review with more files than its rows hold, the file Space leaves out is the one marked on screen,
-    /// and the commit holds every file but that one.
     #[test]
     fn the_file_left_out_of_a_commit_is_the_one_marked_on_screen() {
         let (app, sent) = showing(100, 24, earlier());
@@ -984,8 +905,6 @@ mod tests {
         assert_eq!(files, (0..16).filter(|at| *at != 13).map(path).collect::<Vec<_>>());
     }
 
-    /// Enter on the default branch pushes nothing until the user has said to go on there, or on a new branch, which
-    /// the commit then goes on.
     #[test]
     fn the_default_branch_is_pushed_only_once_the_user_says_so() {
         for (key, feature_branch) in [("enter", false), ("f", true)] {

@@ -1,19 +1,3 @@
-//! The searchable view, which lists one of two things. The keys view, which f1 or alt+k shows, and Settings'
-//! Keybindings, lists every key: first the keys of the view it was opened over that are that view's own and no command,
-//! then every command by where it works, the same wherever it was opened, as T3 Code's settings list its keybindings in
-//! groups under a search; what is typed narrows it, and it only shows, so enter runs nothing.
-//!
-//! The command palette, which ctrl+k shows as a dialog over whatever shows, as T3 Code's does. With nothing typed it
-//! lists under "Actions" every command that works where it was opened, with its key, and then, as "Recent Threads", the
-//! threads started last but the thread shown. What is typed matches the commands, Settings' sections under "Actions",
-//! as T3 Code's palette lists its settings, and the projects here, and is sent to the daemon once typing pauses, which
-//! finds the threads whose title, branch, or project match and those whose messages do. The groups rank as T3 Code
-//! ranks them: each by the best match in it, "Actions", "Threads", and "Projects" in that order where they match alike,
-//! the others cut to their best few beside threads that match, the thread shown last among the threads, and "In
-//! messages" last of all, each with the message where it matched. Typed after `>`, only the actions are matched. Enter
-//! runs the command chosen, opens Settings at the section chosen, opens the project chosen at its latest thread, or
-//! opens the thread chosen, at its match where a message matched, which find then looks for.
-
 use crate::click::{Clicked, Clicks, Pointed};
 use crate::dialog;
 use crate::fit::{columns, cut_end, folder_as_shown, one_line};
@@ -34,54 +18,39 @@ use opentui::prelude::*;
 use opentui::style::Span;
 use std::time::Duration;
 
-/// How long typing pauses before what was typed is sent, as T3 Code waits to search messages.
 pub const PAUSE: Duration = Duration::from_millis(120);
 
-/// The most threads shown with nothing typed, as T3 Code's palette shows of its recent threads.
 const RECENT: usize = 12;
 
-/// The columns a thread's state takes, as the list gives it.
+/// Matches `STATE_COLUMNS` in the thread list.
 const STATE_COLUMNS: usize = 9;
 
-/// The fewest columns a title is cut to before what is said beside it gives way to it.
 const TITLE_LEAST: usize = 12;
 
-/// The most threads found by title that show, and the most rows of another group that show beside them, as T3 Code's
-/// palette shows.
 const THREAD_LIMIT: usize = 20;
 const SECONDARY_LIMIT: usize = 3;
 
-/// What each view says to type while nothing is typed, the keys view as T3 Code's "Search keybindings".
 const PALETTE_ASKS: &str = "Search commands, projects, and threads...";
 const KEYS_ASK: &str = "Search keys...";
 
-/// What, typed first, has only the commands matched, as T3 Code's palette has it.
 const ACTIONS_ONLY: char = '>';
 
 const KEYS: &[Hint] =
     &[Hint::own("enter", "open"), Hint::own("esc", "back"), Hint::own("↑↓", "choose"), Hint::own("ctrl+c", "quit")];
 
-/// The keys view's own keys.
 const KEYS_VIEW_KEYS: &[Hint] = &[Hint::own("esc", "back"), Hint::own("↑↓", "move"), Hint::own("ctrl+c", "quit")];
 
-/// The most columns the keys view's column of keys takes.
 const KEY_MOST: usize = 20;
 
-/// A key the keys view lists.
 pub struct Listed {
-    /// What it does.
     pub does: String,
-    /// The key that runs it now, or none where no key does, which the row then says, as T3 Code says Unassigned.
     pub key: Option<String>,
-    /// What narrows where it works, beside the heading it is listed under.
     pub place: String,
-    /// The other words it is found by.
     pub words: Vec<&'static str>,
 }
 
 impl Listed {
-    /// Whether it matches `query`, in lower case: in what it does, its key, where it works, or its other words, as
-    /// T3 Code's search of its keybindings matches a row.
+    /// `query` must already be in lower case.
     fn matches(&self, query: &str) -> bool {
         let found = |text: &str| text.to_lowercase().contains(query);
         let key = self.key.as_deref().unwrap_or(UNASSIGNED);
@@ -89,59 +58,41 @@ impl Listed {
     }
 }
 
-/// What the keys view says in place of the key of a command no key runs, as T3 Code does.
 const UNASSIGNED: &str = "unassigned";
 
-/// The keys the keys view lists under one heading.
 pub type Section = (&'static str, Vec<Listed>);
 
-/// A command the palette offers, named as it is where the palette was opened, with the key that runs it there.
 pub struct Offered {
     pub command: Command,
     pub title: &'static str,
     pub key: Option<String>,
 }
 
-/// What the user chose in the palette.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Chosen {
-    /// The command, to run where the palette was opened.
     Run(Command),
-    /// Settings, at the section.
     Settings(settings::Section),
-    /// The project, at its latest thread that is neither settled nor archived, or else at a new thread.
     Project(ProjectId),
     Open(ThreadId),
-    /// The thread `thread`, with find looking for `find` from the message `item`.
-    Find {
-        thread: ThreadId,
-        item: ItemId,
-        find: String,
-    },
+    Find { thread: ThreadId, item: ItemId, find: String },
     Back,
 }
 
-/// What the daemon found for the request it answered.
 struct Answer {
     threads: Vec<FoundThread>,
     messages: Vec<FoundMessage>,
 }
 
-/// A row that can be chosen: a command, by its place among those offered, a project, or a thread, by what matched of
-/// it.
 #[derive(Clone)]
 enum Choice {
     Command(usize),
     Section(settings::Section),
     Project(ProjectId),
-    /// A thread listed with nothing typed, or found by its title, or else by what `hint` says.
     Thread(ThreadId, Option<lithium_protocol::Hint>),
     Message(FoundMessage),
-    /// A key the keys view lists, by its section and its place in it.
     Key(usize, usize),
 }
 
-/// What tells a row from every other while the rows change under it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChoiceKey {
     Command(Command),
@@ -152,9 +103,8 @@ enum ChoiceKey {
     Key(usize, usize),
 }
 
-/// How well a row matched what is typed, as T3 Code ranks its palette's rows: its quality, the quality its group ranks
-/// by, which a match only in keywords, or the thread shown, holds down, whether a word matched at a word's start, and
-/// whether every word matched whole.
+/// `group` is the quality its group ranks by, held down for a match only in keywords or for the thread shown. `strong`
+/// is a match at a word's start; `whole` is every word matched whole.
 #[derive(Clone, Copy)]
 struct Rank {
     quality: f64,
@@ -164,14 +114,12 @@ struct Rank {
 }
 
 impl Rank {
-    /// What rows sort by first: a word's start or better, then the class of the match, then a whole word's.
     fn order(&self) -> (u8, u8, bool) {
         let class = match_class(self.quality);
         (class.min(2), class, self.whole)
     }
 }
 
-/// `rows` best first, as T3 Code sorts a group's rows; rows that rank alike keep their order.
 fn ranked(mut rows: Vec<(Choice, Rank)>) -> Vec<(Choice, Rank)> {
     rows.sort_by(|(_, one), (_, other)| other.order().cmp(&one.order()).then(other.quality.total_cmp(&one.quality)));
     rows
@@ -185,37 +133,24 @@ pub struct Search {
     rows: View,
     notice: Text,
     keys: Text,
-    /// What the palette's keys line names, which the keys view lists whole.
     pub named: KeysLine,
-    /// The keys the view lists, while it is the keys view and not the palette.
     listed: Option<Vec<Section>>,
-    /// The number of the last request sent, while it waits for its answer.
     asked: Option<u64>,
     requests: u64,
-    /// The last answer to come to the request it answered, which shows until a later answer comes.
     answer: Option<Answer>,
-    /// Counts each change of what is typed, so that only the last sends it once typing pauses.
+    /// Counts each change of what is typed, so that only the last one sends once typing pauses.
     typed: u64,
-    /// Why the search could not be made, until something is typed again.
     said: Option<String>,
-    /// The thread the screen shows, which shows last among those found and not with nothing typed.
     shown: Option<ThreadId>,
-    /// The commands that work where the palette was opened.
     offered: Vec<Offered>,
-    /// Whether Settings opens where the palette was opened, and so whether what is typed finds its sections.
     settings: bool,
-    /// The row chosen.
     chosen: Option<ChoiceKey>,
-    /// Which of the lines show.
     window: Window<ChoiceKey>,
-    /// The home directory, which a project's folder shows from as `~`.
     home: Option<String>,
-    /// Where it draws.
     room: Room,
 }
 
 impl Search {
-    /// A palette not shown, hidden, which shows folders in `home`, the home directory, from a `~`.
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks, home: Option<String>) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
@@ -253,8 +188,6 @@ impl Search {
         }
     }
 
-    /// Shows the palette with nothing typed, offering the commands `offered`, and Settings' sections, to what is
-    /// typed, if `settings`, for a screen that shows the thread `shown`, if it shows one, and gives it the keyboard.
     pub fn show(&mut self, shown: Option<ThreadId>, offered: Vec<Offered>, settings: bool) {
         self.shown = shown;
         (self.offered, self.settings) = (offered, settings);
@@ -263,14 +196,12 @@ impl Search {
         self.shown_anew();
     }
 
-    /// Shows the keys view with nothing typed, listing `listed`, and gives it the keyboard.
     pub fn show_keys(&mut self, listed: Vec<Section>) {
         self.listed = Some(listed);
         self.input.placeholder(KEYS_ASK);
         self.shown_anew();
     }
 
-    /// Takes `listed` as what the keys view lists now, with what is typed in it as it is.
     pub fn list_keys(&mut self, listed: Vec<Section>) {
         self.listed = Some(listed);
     }
@@ -290,22 +221,16 @@ impl Search {
         self.view.visible(false);
     }
 
-    /// Has `typed` run whenever what is typed changes.
     pub fn on_typed(&self, mut typed: impl FnMut(&mut Cx<'_>) + 'static) {
         self.input.on_change(move |cx, _| typed(cx));
     }
 
-    /// Takes it that what is typed has changed, and says the number of the change, which [`Self::due`] is given once
-    /// typing has paused for [`PAUSE`].
     pub fn typed(&mut self) -> u64 {
         self.said = None;
         self.typed += 1;
         self.typed
     }
 
-    /// What to send the daemon for the change numbered `typed`, if it is still the last and something is typed: with
-    /// nothing typed nothing is asked, and the recent threads show, and nothing is asked for what is typed after `>`,
-    /// which only the commands match.
     pub fn due(&mut self, typed: u64) -> Option<ClientMessage> {
         if typed != self.typed {
             return None;
@@ -321,7 +246,6 @@ impl Search {
         Some(ClientMessage::Search { query, request: self.requests })
     }
 
-    /// Takes what the daemon found for the request numbered `request`, which shows if it answers the last.
     pub fn found(&mut self, request: u64, threads: &[FoundThread], messages: &[FoundMessage]) -> bool {
         if self.asked != Some(request) {
             return false;
@@ -331,21 +255,16 @@ impl Search {
         true
     }
 
-    /// Takes it that the last request, if one waits for its answer, will not be answered, for `reason`.
     pub fn unanswered(&mut self, reason: &str) {
         if self.asked.take().is_some() {
             self.said = Some(format!("Not searched, as {reason}."));
         }
     }
 
-    /// Says `said`, why something was not done, under the rows, until something is typed.
     pub fn tell(&mut self, said: String) {
         self.said = Some(said);
     }
 
-    /// Acts on `key`, and says what the user chose by it, if anything: up and down move among the rows, enter chooses
-    /// the one chosen, but a key the keys view lists, which it only shows, and escape, or the key that shows the
-    /// view, which `back` says it is, goes back. Every other key is what is typed.
     pub fn key(&mut self, key: &KeyEvent, list: &OnMachine, back: bool) -> Option<Option<Chosen>> {
         let choices = self.choices(list);
         let at = self.at(&choices);
@@ -377,13 +296,11 @@ impl Search {
         Some(chosen)
     }
 
-    /// Chooses `row`, if it is one of the rows drawn, as a click on it does, which then does what enter does there.
     pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
         self.chosen = Some(self.window.pointed(row)?);
         Some(Pointed::enter())
     }
 
-    /// What tells `choice` from every other row.
     fn choice_key(&self, choice: &Choice) -> ChoiceKey {
         match choice {
             Choice::Command(at) => ChoiceKey::Command(self.offered[*at].command),
@@ -395,7 +312,6 @@ impl Search {
         }
     }
 
-    /// The keys the keys view lists that what is typed matches, under their headings, in the order given.
     fn keys_matching(&self, listed: &[Section]) -> Vec<(&'static str, Vec<Choice>)> {
         let query = self.input.value().trim().to_lowercase();
         let sections = listed.iter().enumerate().map(|(section, (heading, keys))| {
@@ -405,8 +321,6 @@ impl Search {
         sections.collect()
     }
 
-    /// The rows that can be chosen, as what is typed matches the commands offered, the projects and threads of `list`,
-    /// and the messages of the last answer, under their headings in the order they show.
     fn sections(&self, list: &OnMachine) -> Vec<(&'static str, Vec<Choice>)> {
         if let Some(listed) = &self.listed {
             return self.keys_matching(listed);
@@ -441,7 +355,6 @@ impl Search {
                 let named = [offered.title, entry.hint].into_iter().chain(entry.keywords.iter().copied());
                 terms(Choice::Command(at), &named.collect::<Vec<_>>(), typos)
             });
-            // As T3 Code's palette lists its settings, only once something is typed.
             let sections = settings::Section::all().filter(|_| self.settings).filter_map(|section| {
                 let named = [section.name()].into_iter().chain(section.words().iter().copied());
                 terms(Choice::Section(section), &named.collect::<Vec<_>>(), typos)
@@ -455,8 +368,8 @@ impl Search {
             });
             matched.collect()
         };
-        // The daemon finds the threads; each is matched here again, as T3 Code matches it, so that the groups rank by
-        // one measure, and one found for what was typed before drops out once it no longer matches.
+        // Matched here again, though the daemon found them, so that every group ranks by one measure and a thread found
+        // for earlier typing drops out once it no longer matches.
         let found: &[FoundThread] = self.answer.as_ref().map_or(&[], |answer| &answer.threads);
         let threads = |typos: bool| -> Vec<(Choice, Rank)> {
             let matched = found.iter().filter_map(|found| {
@@ -467,7 +380,6 @@ impl Search {
                 };
                 let project = list.project(summary.project).map(|project| project.title.as_str());
                 let matched = score_thread(&query, &summary.title, branch, project, typos)?;
-                // As T3 Code has the thread shown decide nothing of where its group ranks.
                 let group = if Some(found.thread) == self.shown { 0.0 } else { matched.quality };
                 let rank = Rank { quality: matched.quality, group, strong: matched.strong, whole: matched.whole_words };
                 Some((Choice::Thread(found.thread, found.hint.clone()), rank))
@@ -481,7 +393,7 @@ impl Search {
             }
         };
         let mut matched = groups(false);
-        // As T3 Code allows typos only where nothing matched at a word's start, beside which they are noise.
+        // Typo matches are noise beside a match at a word's start.
         if !matched.iter().flat_map(|(_, rows)| rows).any(|(_, rank)| rank.strong) {
             matched = groups(true);
         }
@@ -530,14 +442,11 @@ impl Search {
         self.sections(list).into_iter().flat_map(|(_, choices)| choices).collect()
     }
 
-    /// Where the row chosen is among `choices`, which is the first where none is chosen or the one chosen is gone.
     fn at(&self, choices: &[Choice]) -> Option<usize> {
         let chosen = self.chosen.and_then(|chosen| choices.iter().position(|choice| self.choice_key(choice) == chosen));
         chosen.or((!choices.is_empty()).then_some(0))
     }
 
-    /// Draws the palette as it stands, with `list` for what each thread found is, saying the link is `down` while it
-    /// is.
     pub fn draw(&mut self, app: &App, list: &OnMachine, down: Option<&str>) {
         let theme = app.theme();
         dialog::dress(app, &self.title, Some(&self.status), &self.keys);
@@ -566,7 +475,6 @@ impl Search {
         self.rows.clear();
         let mut lines: Vec<(View, bool, Option<ChoiceKey>)> = Vec::new();
         for (heading, choices) in sections.iter().filter(|(_, choices)| !choices.is_empty()) {
-            // Each section a row apart from what is above it, the first from the row typed in.
             lines.push((View::new(app).height(1), false, None));
             let heading = Text::new(app, cut_end(app, heading, inside)).bold().padding_x(1);
             lines.push((View::new(app).row().child(&heading.wrap(WrapMode::None)), false, None));
@@ -580,7 +488,6 @@ impl Search {
                 }
             }
         }
-        // Said once the search is done, as T3 Code says it: here once the daemon has answered, or where it is not asked.
         let actions_only = self.input.value().starts_with(ACTIONS_ONLY);
         if lines.is_empty() && (self.answer.is_some() || actions_only || self.listed.is_some()) {
             let said = match (&self.listed, actions_only) {
@@ -592,7 +499,6 @@ impl Search {
             self.rows.add(&none.wrap(WrapMode::None));
             return;
         }
-        // The last line of the row chosen is the last that must show, and the line before it shows where it fits.
         let last = lines.iter().position(|(_, last, _)| *last);
         let mark = self.chosen.zip(last).map(|(chosen, last)| (chosen, last.saturating_sub(1)..last + 1));
         let shown = self.window.show(lines.len(), room, mark);
@@ -604,9 +510,6 @@ impl Search {
         }
     }
 
-    /// The lines of the row of `choice`: of a command, its title and its key; of a project, its title and its folder;
-    /// and of a thread, where it stands and its title, and under them the message that matched, or why it matched, or
-    /// else its project and its branch.
     fn choice_lines(&self, app: &App, list: &OnMachine, choice: &Choice, chosen: bool) -> Vec<View> {
         let theme = app.theme();
         let inside = usize::from(self.room.width()).saturating_sub(2);
@@ -644,8 +547,6 @@ impl Search {
         first.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
         let (word, color) = list.row_word(summary, &theme);
         first.add(&Text::new(app, word).fg(color).width(STATE_COLUMNS as u16).wrap(WrapMode::None));
-        // As T3 Code names beside the title the project of a row whose second line says what matched, but where that
-        // is the project.
         let context = match choice {
             Choice::Thread(_, Some(hint)) if hint.field != HintField::Project => project.clone(),
             Choice::Message(_) => project.clone(),
@@ -689,7 +590,6 @@ impl Search {
         vec![first, second]
     }
 
-    /// The one line of a row named `name`, with `beside` muted at its right, which gives way to the name.
     fn named_line(&self, app: &App, name: &str, beside: &str, chosen: bool) -> View {
         let theme = app.theme();
         let inside = usize::from(self.room.width()).saturating_sub(2);
@@ -708,8 +608,6 @@ impl Search {
         line
     }
 
-    /// The one line of a key the keys view lists: its key, in a column as wide as the widest listed needs, what it
-    /// does, and muted at its right where it works, which gives way to what it does.
     fn key_line(&self, app: &App, listed: &Listed, chosen: bool) -> View {
         let theme = app.theme();
         let room = usize::from(self.room.width()).saturating_sub(4);
@@ -737,9 +635,7 @@ impl Search {
     }
 }
 
-/// `text`, from outside and on one line, muted, with what `marks` mark in it as T3 Code marks a match: in the
-/// text's own color, bold. Its control characters show nothing, as a terminal leaves them, which keeps the marks
-/// where they were made.
+/// Control characters are dropped from each piece rather than from `text`, so the marks stay where they were made.
 fn marked(text: &str, marks: &[Marked], theme: &Theme) -> Vec<Span<'static>> {
     let characters: Vec<char> = text.chars().collect();
     let piece = |from: usize, to: usize| -> String {

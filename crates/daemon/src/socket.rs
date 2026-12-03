@@ -5,16 +5,15 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tokio::net::{UnixListener, UnixStream};
 
-/// The Unix socket the daemon listens on. The socket file is removed when this is dropped.
+/// The socket file is removed when this is dropped.
 pub struct LocalSocket {
     listener: UnixListener,
     path: PathBuf,
 }
 
 impl LocalSocket {
-    /// Listens at `path`, creating its directory private to this user if it is missing. A socket file left by a
-    /// daemon that died is replaced; one that a running daemon still answers on is an `AddrInUse` error, and so is any
-    /// other kind of file at `path`. Must be called inside a Tokio runtime.
+    /// A socket file left by a daemon that died is replaced; one a running daemon still answers on, or any other kind
+    /// of file at `path`, is an `AddrInUse` error. Must be called inside a Tokio runtime.
     pub fn bind(path: &Path) -> io::Result<Self> {
         let directory = path.parent().filter(|directory| !directory.as_os_str().is_empty()).unwrap_or(Path::new("."));
         DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
@@ -35,8 +34,8 @@ impl LocalSocket {
         Ok(Self { listener, path: path.to_owned() })
     }
 
-    /// The next connection from this user. A connection from any other account is closed unread, with a line on
-    /// stderr, and the wait goes on.
+    /// Whoever is accepted is sent the thread, so a connection from any other account is closed unread, and the wait
+    /// goes on.
     pub async fn accept(&self) -> io::Result<UnixStream> {
         self.accept_from(LocalUser::current()).await
     }
@@ -59,7 +58,6 @@ impl Drop for LocalSocket {
     }
 }
 
-/// Whether `path` is a socket nothing answers on.
 fn is_abandoned_socket(path: &Path) -> bool {
     let is_socket = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket());
     is_socket
@@ -73,7 +71,6 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// Whoever is accepted is sent the thread, so only this user's own account may be.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_of_another_account_is_closed_unread_and_the_next_rightful_client_is_accepted() {
         let directory = crate::store::tests::TestDirectory::new();

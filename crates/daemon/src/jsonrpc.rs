@@ -1,46 +1,22 @@
-//! What makes a line a message of JSON-RPC, for every provider whose program speaks it: Codex's app-server and
-//! Antigravity's `agy`. Each reads what a message holds with types of its own; this says only what a message is, so
-//! that a line is one by the same rule whoever reads it.
-//!
-//! A line is a message only if all of these hold, and is no message otherwise:
-//!
-//! - It is a JSON object. An array, or any other value, is not, however its items line up.
-//! - A member is there whenever its name is, whatever its value, `null` included. Members not named here are not
-//!   read.
-//! - Where the protocol requires a version, `jsonrpc` is there and is the string `"2.0"`, as the Agent Client Protocol
-//!   requires; where it does not, as Codex's does not, `jsonrpc` is not read.
-//! - `method`, if it is there, is a string; `id`, if it is there, is an id as the protocol has them: for Codex a number
-//!   or a string, for the Agent Client Protocol a number, a string, or `null`.
-//! - It is exactly one of: a request, with `method` and `id` and neither `result` nor `error`; a notification, with
-//!   `method` and none of `id`, `result`, and `error`; or a response, with `id`, no `method`, and exactly one of
-//!   `result`, whatever it holds, `null` included, and `error`, whatever its shape. An id of `null` names a request, or
-//!   an error answering a request whose id could not be read, and never a result.
-//!
-//! `params`, whatever it holds, is read by whoever reads the message. What a message with a `null` id means is the
-//! reader's: Antigravity answers such a request by that id, as any request, and passes over such an error as one
-//! answering no call it made, since it numbers every call.
+//! Shared by every provider whose program speaks JSON-RPC, so that a line is a message by the same rule whoever reads
+//! it. A member whose value is `null` is still there. An id of `null` names a request, or an error answering a request
+//! whose id could not be read, and never a result.
 
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use std::collections::HashMap;
 
-/// A message of JSON-RPC, its parts unread, with ids of the type `Id`.
 #[derive(Debug)]
 pub(crate) enum Message<Id> {
-    /// The program asks something, and waits for the answer to `id`.
     Request { id: Id, method: String, params: Option<Box<RawValue>> },
-    /// The program tells something, and waits for nothing.
     Notification { method: String, params: Option<Box<RawValue>> },
-    /// The program answers the request `id`: with its result, or with an error, of whatever shape.
     Response { id: Id, outcome: Result<Box<RawValue>, Box<RawValue>> },
 }
 
-/// A line that is no message of JSON-RPC.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct NoMessage;
 
-/// `line` as a message, as the module's documentation says, whose ids are `Id`, and which names `version` of JSON-RPC
-/// where the protocol requires it.
+/// `version` is the `jsonrpc` the protocol requires, or `None` for a protocol that requires none, as Codex's.
 pub(crate) fn read<Id: DeserializeOwned>(line: &str, version: Option<&str>) -> Result<Message<Id>, NoMessage> {
     let mut members: HashMap<String, Box<RawValue>> = serde_json::from_str(line).map_err(|_| NoMessage)?;
     let mut member = |name: &str| members.remove(name);
@@ -64,7 +40,6 @@ pub(crate) fn read<Id: DeserializeOwned>(line: &str, version: Option<&str>) -> R
     }
 }
 
-/// The member `raw` as a `T`, or no message if it is not one.
 fn as_<T: DeserializeOwned>(raw: &RawValue) -> Result<T, NoMessage> {
     serde_json::from_str(raw.get()).map_err(|_| NoMessage)
 }
@@ -73,7 +48,6 @@ fn as_<T: DeserializeOwned>(raw: &RawValue) -> Result<T, NoMessage> {
 mod tests {
     use super::*;
 
-    /// What kind of message `line` is, with ids that are numbers, never `null`.
     fn kind(line: &str, version: Option<&str>) -> Result<&'static str, NoMessage> {
         kind_with::<i64>(line, version)
     }
@@ -87,8 +61,6 @@ mod tests {
         })
     }
 
-    /// A line is a message only as JSON-RPC frames one, whoever reads it: a request, a notification, or a response
-    /// with exactly one of a result and an error, which may be `null` and may be of any shape.
     #[test]
     fn a_line_is_a_message_only_as_json_rpc_frames_one() {
         let messages = [
@@ -115,9 +87,6 @@ mod tests {
         }
     }
 
-    /// `null` is an id only where the protocol's ids include it, as the Agent Client Protocol's do: then it names a
-    /// request, or an error answering a request whose id could not be read, and never a result. Where the protocol's
-    /// ids do not include it, as Codex's do not, a line whose id is `null` is no message, and not a notification.
     #[test]
     fn a_null_id_is_an_id_only_where_the_protocol_has_one_and_never_on_a_result() {
         let nullable = |line| kind_with::<Option<i64>>(line, None);

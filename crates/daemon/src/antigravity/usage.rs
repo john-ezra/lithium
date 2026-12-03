@@ -1,15 +1,13 @@
-//! The limits on an Antigravity plan, as `agy usage --json` says them, as T3 Code reads them: two groups of models
-//! counted apart, Gemini's and the other makers' it offers, Claude and GPT, each with a five-hour and a weekly bucket,
-//! each saying what fraction of it is left and when it resets. Each bucket becomes a window in Lithium's own values,
-//! named by its group and its length, never in `agy`'s words, which are its to change.
+//! `agy` counts two groups of models apart, Gemini's and the other makers', each with a five-hour and a weekly bucket.
+//! Each bucket becomes a window in Lithium's own values, never in `agy`'s words, which are its to change.
 
 use lithium_protocol::{Limit, Models, Used, Window};
 use serde::Deserialize;
 use serde_json::Value;
 use std::num::NonZeroU32;
 
-/// The windows `printed`, all that `agy usage --json` printed, tells of, or `None` if it tells of none, as when `agy`
-/// is not signed in, says it failed, or is older than 1.5.22, which has no `usage`.
+/// `None` when it tells of none, as when `agy` is not signed in, says it failed, or is older than 1.5.22, which has no
+/// `usage`.
 pub(super) fn limits(printed: &[u8]) -> Option<Vec<Limit>> {
     let printed: Printed = serde_json::from_slice(printed).ok()?;
     if printed.status != "SUCCESS" {
@@ -57,7 +55,6 @@ struct Bucket {
 }
 
 impl Bucket {
-    /// The window it is, or `None` for one of a group or a length Lithium does not know.
     fn limit(self) -> Option<Limit> {
         let models = match self.id.split_once('-')?.0 {
             "gemini" => Models::Gemini,
@@ -81,7 +78,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// What `agy` 1.5.22 printed, with its words for each group and bucket and the fields Lithium does not read.
+    /// As `agy` 1.5.22 printed it, with the fields Lithium does not read.
     fn printed(gemini_weekly_left: f64) -> Vec<u8> {
         let bucket = |id: &str, window: &str, left: f64, reset: &str| {
             json!({"id": id, "name": "Limit Remaining", "description": "", "window": window,
@@ -101,8 +98,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A bucket's fraction is what is left, so a window shows what is used; one not yet touched resets at no time the
-    /// page can say; and a bucket of a length Lithium does not know is not shown.
     #[test]
     fn each_bucket_shows_as_much_used_as_agy_says_is_not_left() {
         let at = |text: &str| u64::try_from(text.parse::<jiff::Timestamp>().unwrap().as_second()).ok();
