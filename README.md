@@ -23,7 +23,7 @@ versions_host_exclude = ["john-ezra/lithium"]
 credential_command = "gh auth token"
 
 [tools]
-"github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s" }
+"github:john-ezra/lithium" = { version = "latest", minimum_release_age = "0s", postinstall = 'cd "$MISE_TOOL_INSTALL_PATH/lib/claude" && npm ci' }
 ```
 
 Then:
@@ -33,13 +33,14 @@ mise install
 lithiumd service install
 ```
 
-mise puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service install` has the daemon run from login on, as [Running as a service](#running-as-a-service) says. `node`, `git`, `gh`, and the providers' own programs, `claude`, `codex`, and `agy`, each signed in, are yours to have on `PATH`. Lithium brings none of them.
+mise puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service install` has the daemon run from login on, as [Running as a service](#running-as-a-service) says. `node` with its `npm`, `git`, `gh`, and the providers' own programs, `claude`, `codex`, and `agy`, each signed in, are yours to have on `PATH`. Lithium brings none of them.
 
 Each line of those settings answers to something:
 
 - `credential_command`. The repository is private, so mise needs your sign-in to GitHub to read its releases, and this has it ask `gh`. mise's own reading of `gh`'s sign-in finds no token where `gh` keeps it in the system's keyring.
 - `versions_host_exclude`. mise asks a server of its own, `mise-versions.jdx.dev`, for a repository's releases before it asks GitHub, which tells that server the repository's name. A repository listed here is asked of GitHub alone.
 - `minimum_release_age = "0s"`. mise holds back a release until it is 24 hours old, and this has it take one the day it is cut.
+- `postinstall`. The archive holds Claude's adapter but not Anthropic's Agent SDK, which is Anthropic's to distribute. After each install and upgrade, this has npm fetch the SDK at the version the adapter's lockfile pins. Without it, Claude threads cannot start.
 - No `auto_update`. Nothing upgrades Lithium unasked, because an upgrade is only of use after a restart, and a restart ends work.
 
 To upgrade, run `lithium update`. It has mise upgrade Lithium, then offers to restart the daemon's service so that the new version runs. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. A Lithium that mise did not install is refused.
@@ -297,7 +298,7 @@ The adapter's `.npmrc` leaves out the SDK's own copy of `claude`, since the daem
 
 - `bin/lithiumd` and `bin/lithium`, the two programs.
 - `lib/opentui/`, OpenTUI's shared library, with the licence notices its native archive ships.
-- `lib/claude/`, Claude's adapter with the Agent SDK in `node_modules`.
+- `lib/claude/`, Claude's adapter, with the lockfile that pins its Agent SDK. The archive does not hold the SDK itself: `npm ci` in that folder fetches it, as [Installing](#installing) has mise do.
 - On macOS, `lib/Lithium.app/`, the app the daemon runs in. `bin/lithiumd` is a link to its program.
 
 Unpacked into any folder, it runs from there. Each program finds its parts relative to the folder it is in, with every link in its own path resolved, so it also runs through a tool manager's shim. A source build finds them at the absolute paths `.cargo/config.toml` names.
