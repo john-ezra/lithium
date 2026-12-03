@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds target/dist/lithium-<version>-<platform>.tar.gz for this machine, and publishes nothing. Each part's folder is
-# named relative to its program's, so the archive runs wherever it is unpacked.
+# Builds target/dist/lithium-<version>-<platform>.tar.gz for this machine, with its SHA-256 beside it in a file of the
+# same name and .sha256, and publishes nothing. Each part's folder is named relative to its program's, so the archive
+# runs wherever it is unpacked.
 #
 # On macOS, LITHIUM_MAC_SIGN_IDENTITY names the signing identity, ad hoc where it is unset, and
 # LITHIUM_MAC_NOTARY_PROFILE the notarytool keychain profile to notarize under.
@@ -90,6 +91,9 @@ adapter=adapters/claude
 cp "$adapter/main.js" "$adapter/package.json" "$adapter/package-lock.json" "$adapter/.npmrc" "$root/lib/claude/"
 (cd "$root/lib/claude" && npm ci >&2)
 
+# The copy lithium update runs, for an install this script made.
+cp install.sh "$root/"
+
 # macOS keeps a permission, such as reaching ~/Documents, against an app's signing identity as well as its identifier.
 # The linker's ad hoc signature names each program by a hash of its build, so every upgrade would be a stranger to it.
 if [ "$platform" = macos-arm64 ]; then
@@ -142,4 +146,10 @@ fi
 tar "$@" -czf "$work/$name.tar.gz" -C "$work" "$name"
 mkdir -p "$target/dist"
 mv "$work/$name.tar.gz" "$target/dist/"
-echo "package: made $target/dist/$name.tar.gz" >&2
+# Named without its folder, as install.sh's download of it is.
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$target/dist" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+else
+    (cd "$target/dist" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+fi
+echo "package: made $target/dist/$name.tar.gz and its .sha256" >&2

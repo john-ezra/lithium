@@ -1,0 +1,133 @@
+#!/bin/sh
+# Installs Lithium from a release's archive. Needs sh, curl, tar, and sha256sum or shasum.
+#
+#   curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
+#
+# Given `upgrade`, as lithium update gives it, it moves an install it made to the newest release and leaves the
+# commands where they are.
+#
+#   LITHIUM_VERSION           the version to install, in place of the newest release
+#   LITHIUM_HOME              Lithium's home, in place of ~/.lithium
+#   LITHIUM_INSTALL_BIN_DIR   where the lithium and lithiumd commands go, in place of ~/.local/bin
+#   LITHIUM_RELEASE_BASE_URL  where a release's files are downloaded from, in place of GitHub
+#
+# Each version unpacks into a folder of its own in the home's versions, where `current` is a link to the one in use.
+# The commands are links through `current`, so an upgrade moves that one link, and the path a service was installed by
+# goes on leading to the newest.
+set -eu
+
+fail() {
+    printf 'lithium install: %s\n' "$1" >&2
+    exit 1
+}
+
+# A 404 is told apart so that a release still waiting for this system's archive says so.
+fetch() {
+    code=$(curl -sSL -o "$2" -w '%{http_code}' "$1") || fail "cannot download $1"
+    case "$code" in
+        404) fail "release $version has no archive for $platform, or not yet: $1 is not there" ;;
+        [45]??) fail "$1 answered HTTP $code" ;;
+    esac
+}
+
+# Nothing runs until the whole script has arrived, so one cut short in the pipe from curl does nothing.
+main() {
+    mode=${1:-install}
+    case "$mode" in
+        install | upgrade) ;;
+        *) fail "takes upgrade or nothing, and was given $mode" ;;
+    esac
+
+    repository=john-ezra/lithium
+    base=${LITHIUM_RELEASE_BASE_URL:-https://github.com/$repository/releases/download}
+    home=${LITHIUM_HOME:-$HOME/.lithium}
+    bin_dir=${LITHIUM_INSTALL_BIN_DIR:-$HOME/.local/bin}
+    case "$home" in /*) ;; *) home=$PWD/$home ;; esac
+    case "$bin_dir" in /*) ;; *) bin_dir=$PWD/$bin_dir ;; esac
+    home=${home%/}
+    bin_dir=${bin_dir%/}
+    versions=$home/versions
+
+    case "$(uname -s)-$(uname -m)" in
+        Linux-x86_64) platform=linux-x64 ;;
+        Linux-aarch64) platform=linux-arm64 ;;
+        Darwin-arm64) platform=macos-arm64 ;;
+        *) fail "no release is built for $(uname -s) $(uname -m)" ;;
+    esac
+    command -v curl >/dev/null 2>&1 || fail "curl is required"
+    command -v tar >/dev/null 2>&1 || fail "tar is required"
+    if command -v sha256sum >/dev/null 2>&1; then
+        checksum() { sha256sum < "$1" | cut -d' ' -f1; }
+    elif command -v shasum >/dev/null 2>&1; then
+        checksum() { shasum -a 256 < "$1" | cut -d' ' -f1; }
+    else
+        fail "sha256sum or shasum is required"
+    fi
+
+    # Before anything is downloaded, so that a refusal leaves nothing behind.
+    if [ "$mode" = upgrade ]; then
+        [ -L "$versions/current" ] || fail "$home holds no install this script made"
+    else
+        for command in lithium lithiumd; do
+            link=$bin_dir/$command
+            if [ -L "$link" ]; then
+                [ "$(readlink "$link")" = "$versions/current/bin/$command" ] ||
+                    fail "$link is a link to something else: remove it and run this again, or set LITHIUM_INSTALL_BIN_DIR"
+            elif [ -e "$link" ]; then
+                fail "another $command is already at $link: remove it and run this again, or set LITHIUM_INSTALL_BIN_DIR"
+            fi
+        done
+    fi
+
+    version=${LITHIUM_VERSION:-}
+    if [ -z "$version" ]; then
+        # A page of github.com, which is not held to the hourly limit of GitHub's API.
+        newest=$(curl -fsSL -H 'Accept: application/json' "https://github.com/$repository/releases/latest") ||
+            fail "cannot ask GitHub for the newest release"
+        version=$(printf '%s\n' "$newest" | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
+    fi
+    # It names a folder beside `current`.
+    case "$version" in
+        [0-9]*) ;;
+        *) fail "cannot tell which version to install: set LITHIUM_VERSION, as 1.2.3" ;;
+    esac
+    case "$version" in
+        *[!0-9A-Za-z.-]*) fail "$version is not a version: set LITHIUM_VERSION, as 1.2.3" ;;
+    esac
+
+    name=lithium-$version-$platform
+    if [ ! -d "$versions/$version" ]; then
+        mkdir -p "$versions"
+        staging=$(mktemp -d "$versions/.staging-XXXXXX")
+        trap 'rm -rf "$staging"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        printf 'Downloading Lithium %s\n' "$version" >&2
+        fetch "$base/v$version/$name.tar.gz.sha256" "$staging/sha256"
+        fetch "$base/v$version/$name.tar.gz" "$staging/$name.tar.gz"
+        expected=$(cut -d' ' -f1 < "$staging/sha256")
+        [ -n "$expected" ] && [ "$(checksum "$staging/$name.tar.gz")" = "$expected" ] ||
+            fail "$name.tar.gz is not the file its release's checksum is of"
+        tar -xzf "$staging/$name.tar.gz" -C "$staging"
+        "$staging/$name/bin/lithium" --help >/dev/null 2>&1 || fail "the lithium in $name.tar.gz does not run here"
+        # Only now does the version's folder exist, so one that exists is whole.
+        mv "$staging/$name" "$versions/$version"
+        rm -rf "$staging"
+        trap - EXIT
+    fi
+    ln -sfn "$version" "$versions/current"
+
+    [ "$mode" = install ] || return 0
+    mkdir -p "$bin_dir"
+    for command in lithium lithiumd; do
+        [ -L "$bin_dir/$command" ] || ln -s "$versions/current/bin/$command" "$bin_dir/$command"
+    done
+    printf 'Lithium %s is installed.\n' "$version"
+    case ":$PATH:" in
+        *":$bin_dir:"*) ;;
+        *) printf '%s is not on your PATH: add it, then open a new terminal.\n' "$bin_dir" ;;
+    esac
+    printf 'lithiumd service install has the daemon run from login on, and lithium opens the interface.\n'
+}
+
+main "$@"
