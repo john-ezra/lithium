@@ -2473,11 +2473,7 @@ impl Screen {
                 }
             }
             Command::Issues => self.show_issues(app, Issues::show),
-            Command::Image => {
-                app.read_clipboard_as(&attach::CLIPBOARD_IMAGES, |cx, outcome| {
-                    let _ = cx.app().proxy().send(Clipped(outcome));
-                });
-            }
+            Command::Image => Self::clip(app),
             Command::Stop => {
                 let Shown::Thread(conversation) = &self.shown else { return };
                 let stopping = conversation.borrow().stopping();
@@ -2569,6 +2565,12 @@ impl Screen {
         self.message.is_focused() && self.editing().is_none()
     }
 
+    fn clip(app: &App) {
+        app.read_clipboard_as(&attach::CLIPBOARD_IMAGES, |cx, outcome| {
+            let _ = cx.app().proxy().send(Clipped(outcome));
+        });
+    }
+
     fn clipped(&mut self, app: &App, outcome: ClipboardOutcome) {
         match attach::clipboard_image(outcome, &self.attached) {
             Ok(image) => self.attached.push(image),
@@ -2581,6 +2583,11 @@ impl Screen {
     fn paste(&mut self, app: &App, text: &str) -> bool {
         if self.editing().is_some() {
             return false;
+        }
+        // A terminal's paste carries only text, so with an image on the clipboard some send an empty paste.
+        if text.is_empty() {
+            Self::clip(app);
+            return true;
         }
         match attach::pasted(text, &self.attached, self.home.as_deref()) {
             Pasted::Text => return false,

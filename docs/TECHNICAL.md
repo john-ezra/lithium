@@ -139,7 +139,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Choose steps | `thread.calls` | Alt+V | The page and the list |
 | Git actions | `git.actions` | Alt+G | A thread's page and the list |
 | Open issues | `issues.open` | Alt+I | The page and the list |
-| Attach image from clipboard | `composer.pasteImage` | Ctrl+V | The page |
+| Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V | The page |
 | Find in current thread | `chat.find` | Ctrl+F | The page and the list |
 | Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page |
 | Go back | `navigation.back` | Alt+- | The page and the list |
