@@ -7,8 +7,9 @@ mod client;
 use ItemKind::{AssistantText, Failure, Interruption, Notice, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::{
-    Answer, Attachment, ClientMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Model, OptionValue, Request,
-    RuntimeMode, Selection, SendId, Setting, Settings, Takes, Task, TaskStatus, Thread, ThreadId, Used, Window,
+    Answer, Attachment, ClientMessage, DaemonMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Model,
+    OptionValue, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Task, TaskStatus, Thread, ThreadId,
+    Used, Window,
 };
 use lithiumd::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -748,6 +749,76 @@ async fn a_command_the_user_denies_is_declined_and_codex_carries_on() {
     let [Attachment::Inline { text, .. }] = &request.attachments[..] else { panic!("{request:#?}") };
     assert_eq!(text, "command: /bin/bash -lc 'rm draft.txt'\ncwd: /work\nreason: Removing a file needs your approval.");
     assert_eq!(given, [turn_start(3, "conversation", "Tidy up"), decided(0, "decline")]);
+}
+
+/// The commands Codex leaves running in background terminals as its turn ends show while they run: the list counts
+/// them beside the thread, and the thread names them, until Codex says each ended, as it does once it ends, whether
+/// in a later turn or between turns.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_codex_leaves_running_show_until_codex_says_they_ended() {
+    let command = |id: &str, run: &str, status: &str| {
+        json!({
+            "type": "commandExecution", "id": id, "command": format!("/bin/bash -lc '{run}'"), "cwd": "/work",
+            "commandActions": [{"type": "unknown", "command": run}], "status": status
+        })
+    };
+    let [replied, completed] = reply("second", "Still serving.");
+    let mut exchanges = greeted(false);
+    exchanges.extend([
+        exchange(
+            json!({"id": 3, "method": "turn/start"}),
+            [
+                turn_started(3, "first"),
+                told("item/started", "first", command("build", "npm run build", "inProgress")),
+                told("item/started", "first", command("serve", "npm run dev", "inProgress")),
+                turn_completed("first", "completed"),
+            ],
+        ),
+        exchange(
+            json!({"id": 4, "method": "turn/start"}),
+            [
+                turn_started(4, "second"),
+                told("item/completed", "first", command("build", "npm run build", "completed")),
+                replied,
+                completed,
+                told("item/completed", "first", command("serve", "npm run dev", "completed")),
+            ],
+        ),
+        // A message yet to come keeps the app-server open, so that only Codex's word ends the commands.
+        exchange(json!({"id": 5, "method": "turn/start"}), []),
+    ]);
+    let (path, given) = (SocketPath::new(), Arc::new(Mutex::new(Vec::new())));
+    start_daemon(&path, scripted(vec![exchanges], given.clone()));
+    let mut watcher = Client::join(&path.0).await;
+    watcher.list().await;
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+    let named = |thread: &Thread| {
+        let mut named: Vec<_> = thread.commands.iter().map(|command| command.text.clone()).collect();
+        named.sort();
+        named
+    };
+
+    client.exchange_on(&mut thread, "Build and serve", supervised()).await;
+    client.follow_until(&mut thread, |thread| thread.commands.len() == 2).await;
+    let both = named(&thread);
+    counts(&mut watcher, thread.id, 2).await;
+    client.exchange_on(&mut thread, "Anything else?", supervised()).await;
+    client.follow_until(&mut thread, |thread| thread.commands.is_empty()).await;
+    counts(&mut watcher, thread.id, 0).await;
+
+    assert_eq!(both, ["npm run build", "npm run dev"]);
+}
+
+/// Reads the list `watcher` follows until it counts `running` commands beside `thread`.
+async fn counts(watcher: &mut Client, thread: ThreadId, running: u32) {
+    loop {
+        if let Some(DaemonMessage::Listed { thread: listed }) = watcher.message().await
+            && listed.id == thread
+            && listed.commands_running == running
+        {
+            return;
+        }
+    }
 }
 
 /// Once a command is allowed for the session, Codex is let run any command unasked for the rest of the session, as T3
