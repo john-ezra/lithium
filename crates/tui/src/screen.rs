@@ -260,6 +260,7 @@ pub fn build(
         submitted: HashMap::new(),
         opening: HashMap::new(),
         wanted: None,
+        onward: None,
         recalled: None,
         drafts: HashMap::new(),
         kept_drafts: kept,
@@ -693,6 +694,17 @@ enum Over {
     Settings,
 }
 
+/// As T3 Code's does, the page leaves a thread settled or archived while it shows, for the first open thread of `then`
+/// or, when none is, a new thread in its project.
+#[derive(PartialEq, Eq)]
+enum Onward {
+    /// For a thread settled, the threads listed after it as they stood when it was asked, since it then leaves its row.
+    /// For a thread archived, none.
+    Leaving { from: ThreadAt, then: Vec<ThreadAt> },
+    /// The page going on, behind the list, to this thread or, for `None`, a new thread. The list keeps the keys.
+    Listed(Option<ThreadAt>),
+}
+
 impl Over {
     fn pops_up(self) -> bool {
         self != Self::List
@@ -930,6 +942,7 @@ struct Screen {
     /// A daemon answers in the order asked.
     opening: HashMap<Machine, VecDeque<Opening>>,
     wanted: Option<ThreadAt>,
+    onward: Option<Onward>,
     recalled: Option<(ThreadAt, recall::Position)>,
     drafts: HashMap<ThreadAt, Draft>,
     kept_drafts: Drafts,
@@ -1446,6 +1459,9 @@ impl Screen {
                     && asked == *thread
                 {
                     self.list.organized(app, At::new(machine, asked), &change);
+                    if matches!(change, Organize::Settle | Organize::Archive) {
+                        self.go_on(app, At::new(machine, asked));
+                    }
                 }
                 self.list_changed(app);
             }
@@ -3320,6 +3336,7 @@ impl Screen {
 
     fn show_page(&mut self, app: &App, machine: Machine, shown: Shown) {
         self.homing = false;
+        let listed = self.over == Some(Over::List);
         let edited = match &self.shown {
             Shown::Thread(conversation) => conversation.borrow_mut().end_edit(app),
             Shown::New(_) => None,
@@ -3383,6 +3400,10 @@ impl Screen {
         self.reveal(app);
         self.follow_delegated(app);
         self.find_waiting(app);
+        let went_on = self.onward.take_if(|onward| matches!(onward, Onward::Listed(_)));
+        if listed && went_on == Some(Onward::Listed(self.shown_id())) {
+            self.cover(app, Over::List);
+        }
     }
 
     fn show_list(&mut self, app: &App) {
@@ -5165,6 +5186,7 @@ impl Screen {
             }
             Some(Chosen::Organize { thread, change }) => {
                 if (self.send)(thread.machine, ClientMessage::Organize { thread: thread.id, change: change.clone() }) {
+                    self.leave(thread, &change);
                     self.opening(thread.machine).push_back(Opening::Organize(thread.id, change));
                 } else {
                     let (_, done) = organizing(&change);
@@ -5175,6 +5197,7 @@ impl Screen {
                 for thread in threads {
                     let archive = ClientMessage::Organize { thread: thread.id, change: Organize::Archive };
                     if (self.send)(thread.machine, archive) {
+                        self.leave(thread, &Organize::Archive);
                         self.opening(thread.machine).push_back(Opening::Organize(thread.id, Organize::Archive));
                     } else {
                         self.not_organized(app, thread, &Organize::Archive, UNREACHED);
@@ -5685,6 +5708,37 @@ impl Screen {
         self.refresh(app);
     }
 
+    fn leave(&mut self, thread: ThreadAt, change: &Organize) {
+        if self.shown_id() != Some(thread) {
+            return;
+        }
+        let then = match change {
+            Organize::Settle => self.list.after(thread),
+            Organize::Archive => Vec::new(),
+            _ => return,
+        };
+        self.onward = Some(Onward::Leaving { from: thread, then });
+    }
+
+    fn go_on(&mut self, app: &App, left: ThreadAt) {
+        let Some(Onward::Leaving { then, .. }) =
+            self.onward.take_if(|onward| matches!(onward, Onward::Leaving { from, .. } if *from == left))
+        else {
+            return;
+        };
+        if self.shown_id() != Some(left) {
+            return;
+        }
+        let next = self.list.first_open(&then);
+        if self.over == Some(Over::List) {
+            self.onward = Some(Onward::Listed(next));
+        }
+        match next {
+            Some(next) => self.open(app, next),
+            None => self.new_in_project(app),
+        }
+    }
+
     fn new_in_project(&mut self, app: &App) {
         let (folder, agent, project) = self.here();
         let project = project.and_then(|project| self.list.on(project.machine).project(project.id));
@@ -5857,6 +5911,7 @@ impl Screen {
     }
 
     fn not_organized(&mut self, app: &App, thread: ThreadAt, change: &Organize, reason: &str) {
+        self.onward.take_if(|onward| matches!(onward, Onward::Leaving { from, .. } if *from == thread));
         if let Some(said) = self.list.not_organized(app, thread, change, reason) {
             self.tell_organizing(thread, said);
         }
