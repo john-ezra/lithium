@@ -1,7 +1,7 @@
 //! A view draws in the [`Room`] it is given and never by the terminal's size, so it need not know what shows beside it.
 
 use crate::page;
-use crate::panes::{Axis, Node, Pane, Panes};
+use crate::panes::{Axis, Node, Pane, Panes, Toward};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -122,6 +122,45 @@ pub struct Laid {
 impl Laid {
     pub fn area(&self, pane: Pane) -> Option<Area> {
         self.panes.iter().find(|(shown, _)| *shown == pane).map(|(_, area)| *area)
+    }
+
+    /// The pane across that edge of `pane` that shares the most of the edge, and the first of those that share as much.
+    /// `None` at the panes' own edge, which a pane that shows alone has on every side.
+    pub fn beside(&self, pane: Pane, toward: Toward) -> Option<Pane> {
+        let from = self.area(pane).filter(|_| !self.alone)?;
+        let across = |area: &Area| match toward {
+            Toward::Left => area.x + area.width + RULE == from.x,
+            Toward::Right => from.x + from.width + RULE == area.x,
+            Toward::Up => area.y + area.height + RULE == from.y,
+            Toward::Down => from.y + from.height + RULE == area.y,
+        };
+        let shared = |area: &Area| {
+            let (start, end, other_start, other_end) = match toward {
+                Toward::Left | Toward::Right => (from.y, from.y + from.height, area.y, area.y + area.height),
+                Toward::Up | Toward::Down => (from.x, from.x + from.width, area.x, area.x + area.width),
+            };
+            end.min(other_end).saturating_sub(start.max(other_start))
+        };
+        let beside = self.panes.iter().filter(|(_, area)| across(area) && shared(area) > 0);
+        beside.rev().max_by_key(|(_, area)| shared(area)).map(|(pane, _)| *pane)
+    }
+
+    /// The pane the keys come to across the panes' own edge on that side: `keys` where it reaches that edge or shows
+    /// alone, and else the first pane that reaches it.
+    pub fn entered(&self, edge: Toward, keys: Pane) -> Pane {
+        let reach = |area: &Area| match edge {
+            Toward::Left => area.x,
+            Toward::Up => area.y,
+            Toward::Right => area.x + area.width,
+            Toward::Down => area.y + area.height,
+        };
+        let reaches = self.panes.iter().map(|(_, area)| reach(area));
+        let far = if matches!(edge, Toward::Left | Toward::Up) { reaches.min() } else { reaches.max() };
+        let mut at_edge = self.panes.iter().filter(|(_, area)| Some(reach(area)) == far).map(|(pane, _)| *pane);
+        match self.alone || at_edge.clone().any(|pane| pane == keys) {
+            true => keys,
+            false => at_edge.next().unwrap_or(keys),
+        }
     }
 }
 

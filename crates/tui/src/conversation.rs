@@ -1350,8 +1350,8 @@ impl Conversation {
         match () {
             () if key.matches("pageup") => drop(self.scroll.scroll_by(0.0, -page)),
             () if key.matches("pagedown") => drop(self.scroll.scroll_by(0.0, page)),
-            () if key.matches("alt+up") => drop(self.scroll.scroll_by(0.0, -1.0)),
-            () if key.matches("alt+down") => drop(self.scroll.scroll_by(0.0, 1.0)),
+            () if key.matches("ctrl+up") => drop(self.scroll.scroll_by(0.0, -1.0)),
+            () if key.matches("ctrl+down") => drop(self.scroll.scroll_by(0.0, 1.0)),
             () if key.matches("ctrl+home") => drop(self.scroll.scroll_to(0.0, 0.0)),
             () if key.matches("ctrl+end") => drop(self.scroll.scroll_to_bottom()),
             () => return false,

@@ -97,7 +97,7 @@ A daemon run as a service takes these from the service, not from the shell, as [
 
 Alt+/ or F1 shows every key as it is bound now, and what is typed there narrows the list. Alt+K opens the command palette, which lists the commands that work where it was opened. Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits.
 
-A command's key is Alt and one key, and Ctrl+Alt with the same key is that command's other form. In the projects list a letter alone acts on the marked row. Ctrl keeps what a terminal program means by it everywhere, such as Ctrl+C, Ctrl+V, and Ctrl+F, and Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
+A command's key is Alt and one key, and Ctrl+Alt with the same key is that command's other form. In the projects list a letter alone acts on the marked row. Alt and an arrow moves the keys to what is on that side: the next pane, and past the last pane the projects list on the left and the details column on the right. In the details column the arrows choose a row, Enter does what a click on it does, and any other key goes back to the page and acts there. Ctrl keeps what a terminal program means by it everywhere, such as Ctrl+C, Ctrl+V, and Ctrl+F, and Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word, as Ctrl+Left and Ctrl+Right move by word. Ctrl+Up and Ctrl+Down scroll the conversation by a line. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
 
 The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key. It is a copy of the one table the interface reads, in `crates/tui/src/keys.rs`, so a change to a command there changes its row here.
 
@@ -131,6 +131,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Close terminal | `terminal.close` | Alt+X | The terminal |
 | Zoom pane | `rightPanel.toggleMaximized` | Alt+Z | The page, the panes beside it, and the list |
 | Move pane edge left, right, up, or down | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | The page, the panes beside it, and the list |
+| Focus left, right, up, or down | `workspace.focusLeft`, `workspace.focusRight`, `workspace.focusUp`, `workspace.focusDown` | Alt+Left, Alt+Right, Alt+Up, Alt+Down | The page, the panes beside it, and the list |
 | Focus next pane | `workspace.focusNext` | Alt+O | The page, the panes beside it, and the list |
 | Focus previous pane | `workspace.focusPrevious` | Ctrl+Alt+O | The page, the panes beside it, and the list |
 | Choose steps | `thread.calls` | Alt+V | The page and the list |
