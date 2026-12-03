@@ -17,13 +17,13 @@ This page does not describe what each view does. The interface does that itself:
 
 The [README's steps](../README.md#installing) install Lithium through [mise](https://mise.jdx.dev), from this repository's releases. Each release carries the archive that [Building](#building) describes, for Linux on x86-64 and for macOS on Apple silicon.
 
-mise puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service install` has the daemon run from login on, as [Running as a service](#running-as-a-service) says. `node` with its `npm`, `git`, `gh`, and the providers' own programs, `claude`, `codex`, and `agy`, each signed in, are yours to have on `PATH`. Lithium brings none of them.
+mise puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service install` has the daemon run from login on, as [Running as a service](#running-as-a-service) says. `node`, `git`, `gh`, and the providers' own programs, `claude`, `codex`, and `agy`, each signed in, are yours to have on `PATH`. Lithium brings none of them.
 
 Each line of the mise settings in those steps answers to something:
 
 - `versions_host_exclude`. mise asks a server of its own, `mise-versions.jdx.dev`, for a repository's releases before it asks GitHub, which tells that server the repository's name. A repository listed here is asked of GitHub alone.
 - `minimum_release_age = "0s"`. mise holds back a release until it is 24 hours old, and this has it take one the day it is cut.
-- `postinstall`. The archive holds Claude's adapter but not Anthropic's Agent SDK, which is Anthropic's to distribute. After each install and upgrade, this has npm fetch the SDK at the version the adapter's lockfile pins. Without it, Claude threads cannot start, so a config written before releases left the SDK out needs this line before its next upgrade. Where an upgrade has already run without it, `cd "$(mise where github:john-ezra/lithium)/lib/claude" && npm ci` fetches the SDK, and the next Claude thread starts.
+- No `postinstall`. The archive carries Anthropic's Agent SDK, so a config written while releases left it out can drop that line.
 - No `auto_update`. Nothing upgrades Lithium unasked, because an upgrade is only of use after a restart, and a restart ends work.
 
 To upgrade, run `lithium update`. It has mise upgrade Lithium, then offers to restart the daemon's service so that the new version runs. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. A Lithium that mise did not install is refused.
@@ -298,7 +298,7 @@ The adapter's `.npmrc` leaves out the SDK's own copy of `claude`, since the daem
 
 - `bin/lithiumd` and `bin/lithium`, the two programs.
 - `lib/opentui/`, OpenTUI's shared library, with the licence notices its native archive ships.
-- `lib/claude/`, Claude's adapter, with the lockfile that pins its Agent SDK. The archive does not hold the SDK itself: `npm ci` in that folder fetches it, as [Installing](#installing) has mise do.
+- `lib/claude/`, Claude's adapter, with Anthropic's Agent SDK at the version its lockfile pins.
 - On macOS, `lib/Lithium.app/`, the app the daemon runs in. `bin/lithiumd` is a link to its program.
 
 Unpacked into any folder, it runs from there. Each program finds its parts relative to the folder it is in, with every link in its own path resolved, so it also runs through a tool manager's shim. A source build finds them at the absolute paths `.cargo/config.toml` names.
