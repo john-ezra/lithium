@@ -160,7 +160,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Pin or unpin thread | `thread.pin` | P | The list |
 | Settle or un-settle thread | `thread.settle` | S | The list |
 | Set new thread defaults | `project.defaults` | S | The list, on a project |
-| Archive thread | `thread.archive` | E | The list |
+| Archive thread, or every settled thread | `thread.archive` | E | The list |
 | Mark unread | `thread.markUnread` | U | The list |
 | Turn into project | `thread.turnIntoProject` | M | The list |
 | Unarchive thread | `thread.unarchive` | U | The archive |
