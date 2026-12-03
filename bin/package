@@ -13,6 +13,11 @@ case "$(uname -s)-$(uname -m)" in
         library=libopentui.so
         daemon=bin
         ;;
+    Linux-aarch64)
+        platform=linux-arm64
+        library=libopentui.so
+        daemon=bin
+        ;;
     Darwin-arm64)
         platform=macos-arm64
         library=libopentui.dylib
