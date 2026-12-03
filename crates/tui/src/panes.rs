@@ -78,35 +78,30 @@ impl Node {
             return true;
         };
         let Some(at) = parts.iter().position(|(part, _)| part.holds(pane)) else { return false };
-        let sizes = frame::sizes(*along, parts, width, height);
         if *along == axis && parts[at].0 == Node::Pane(pane) {
-            // Each share becomes its part's size as laid out, so that only the pane's room is divided.
-            for (part, size) in parts.iter_mut().zip(&sizes) {
-                part.1 = *size;
-            }
+            let sizes = settle(*along, parts, width, height);
             let (kept, new) = halves(sizes[at]);
             parts[at].1 = kept;
             parts.insert(at + 1, (Node::Pane(with), new));
             return true;
         }
-        let (part_width, part_height) = match along {
-            Axis::Across => (sizes[at], height),
-            Axis::Down => (width, sizes[at]),
-        };
+        let (part_width, part_height) = within(*along, frame::sizes(*along, parts, width, height)[at], width, height);
         parts[at].0.split(pane, axis, with, part_width, part_height)
     }
 
-    /// Its share goes to the part before it, or else the one after, as tmux gives a closed pane's room. Returns the
-    /// nearest pane of the part that took it.
-    fn take(&mut self, pane: Pane) -> Option<Pane> {
-        let Node::Split(_, parts) = self else { return None };
+    /// As tmux does, in a node laid out `width` by `height`: its room and the line beside it go to the part before it,
+    /// or else the one after, and no other pane changes size. Returns the nearest pane of the part that took it.
+    fn take(&mut self, pane: Pane, width: u16, height: u16) -> Option<Pane> {
+        let Node::Split(axis, parts) = self else { return None };
         let at = parts.iter().position(|(part, _)| part.holds(pane))?;
         if parts[at].0 != Node::Pane(pane) {
-            return parts[at].0.take(pane);
+            let (part_width, part_height) = within(*axis, frame::sizes(*axis, parts, width, height)[at], width, height);
+            return parts[at].0.take(pane, part_width, part_height);
         }
-        let (_, share) = parts.remove(at);
+        let sizes = settle(*axis, parts, width, height);
+        parts.remove(at);
         let to = at.saturating_sub(1);
-        parts[to].1 = parts[to].1.saturating_add(share);
+        parts[to].1 = parts[to].1.saturating_add(sizes[at] + frame::RULE);
         let beside = if at > 0 { parts[to].0.last() } else { parts[to].0.first() };
         if parts.len() == 1 {
             *self = parts.remove(0).0;
@@ -139,10 +134,7 @@ impl Node {
         let Node::Split(axis, parts) = self else { return None };
         let at = parts.iter().position(|(part, _)| part.holds(pane))?;
         let sizes = frame::sizes(*axis, parts, width, height);
-        let (part_width, part_height) = match axis {
-            Axis::Across => (sizes[at], height),
-            Axis::Down => (width, sizes[at]),
-        };
+        let (part_width, part_height) = within(*axis, sizes[at], width, height);
         if let Some(moved) = parts[at].0.resize(pane, toward, cells, part_width, part_height) {
             return Some(moved);
         }
@@ -154,14 +146,28 @@ impl Node {
         let (from, to) = if grows { (before + 1, before) } else { (before, before + 1) };
         let moved = cells.min(sizes[from].saturating_sub(frame::least_along(*axis, &parts[from].0)));
         if moved > 0 {
-            // Each share becomes its part's size as laid out, so that the edge moves by cells.
-            for (part, size) in parts.iter_mut().zip(&sizes) {
-                part.1 = *size;
-            }
+            settle(*axis, parts, width, height);
             parts[from].1 -= moved;
             parts[to].1 += moved;
         }
         Some(moved > 0)
+    }
+}
+
+/// Each share becomes its part's size as laid out, so that a change counts in cells and only the parts it is about
+/// change size; the shares stay in proportion as the window changes.
+fn settle(axis: Axis, parts: &mut [(Node, u16)], width: u16, height: u16) -> Vec<u16> {
+    let sizes = frame::sizes(axis, parts, width, height);
+    for (part, size) in parts.iter_mut().zip(&sizes) {
+        part.1 = *size;
+    }
+    sizes
+}
+
+fn within(axis: Axis, size: u16, width: u16, height: u16) -> (u16, u16) {
+    match axis {
+        Axis::Across => (size, height),
+        Axis::Down => (width, size),
     }
 }
 
@@ -245,8 +251,9 @@ impl Panes {
         (self.keys, self.zoomed) = (with, false);
     }
 
-    pub fn close(&mut self, companion: Companion) -> bool {
-        let Some(beside) = self.tree.take(Pane::Companion(companion)) else { return false };
+    /// In a middle `width` by `height`, none zoomed.
+    pub fn close(&mut self, companion: Companion, width: u16, height: u16) -> bool {
+        let Some(beside) = self.tree.take(Pane::Companion(companion), width, height) else { return false };
         if self.keys == Pane::Companion(companion) {
             self.keys = beside;
         }

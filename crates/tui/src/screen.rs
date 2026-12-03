@@ -4214,7 +4214,8 @@ impl Screen {
     }
 
     fn close_companion(&mut self, app: &App, companion: Companion) {
-        if self.panes.close(companion) {
+        let (middle, height) = self.panes_room(app);
+        if self.panes.close(companion, middle, height) {
             self.release_companion(companion);
         }
         self.reveal(app);
