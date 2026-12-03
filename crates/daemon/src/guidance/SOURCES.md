@@ -7,7 +7,8 @@ The text in `mod.rs` beside this file is adapted from T3 Code, `github.com/pingd
 | `Guidance::runtime`, the `<runtime_info>` line | `buildRuntimeInstructions` in `packages/provider-core/src/server/runtimeInstructions.ts` |
 | `PULL_REQUEST_LINKING` | `PULL_REQUEST_LINKING_INSTRUCTIONS` in the same file |
 | `ORCHESTRATION` | `t3CodeOrchestrationSections` in `packages/provider-core/src/server/orchestrationInstructions.ts`, with native subagents |
-| `DEFERRED` | The last sentence of `CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS` in `apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts` |
+| `BACKGROUND_WAIT` | `CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS` in `apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts`, but for its last sentence, at commit `e00ef1f0eeca006ae43be6dd54be6ca069ea0a4a` |
+| `DEFERRED` | The last sentence of `CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS` |
 | `LICENSE` | `LICENSE`, unchanged |
 
 How Claude and Codex are handed the text follows T3 Code too: Claude's in `makeClaudeQueryOptions` in `apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts`, and Codex's in `apps/server/src/provider/CodexDeveloperInstructions.ts` and `buildCodexTurnStartParams` in `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts`. No code is copied from those; Lithium's adapters do what they describe.
@@ -35,4 +36,4 @@ T3 Code's sentences are kept wherever they are true of Lithium, with "T3 Code" a
   - the paragraph on deferred tools reached through `tool_search` and `tool_call`, since Lithium attaches its tool server to the session directly and holds no tool back;
   - the fallback that calls the tools through the terminal, since Lithium has no such command;
   - the browser and device sections, since Lithium has none of their tools.
-- Of the two sections T3 Code adds for Claude alone, on `t3_background_wait` and on `send_to_user`, only the sentence saying the tools are deferred and loaded with ToolSearch is kept, since Claude Code holds Lithium's tools back too; Lithium has neither tool.
+- Of the two sections T3 Code adds for Claude alone, the one on `t3_background_wait` is kept, naming a background command and not a Monitor, which Lithium's `background_wait` has not been run against. The one on `send_to_user` is left out: Lithium has no such tool.

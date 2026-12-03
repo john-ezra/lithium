@@ -27,6 +27,7 @@ const BRIDGE: &str = env!("CARGO_BIN_EXE_lithiumd");
 const HOLD: &str = "Hold the turn.";
 const EXIT: &str = "Exit after the turn.";
 const STOP: &str = "Stop in the middle of the turn.";
+const BUILD: &str = "Wait for the build.";
 const STDERR: &str = "Only stderr holds this.";
 
 const RUNS_ON: &str = "stand-in-model";
@@ -34,6 +35,7 @@ const LISTED_AS: &str = "stand-in";
 
 const STAND_IN: &str = r#"
 OPTIONS=$1
+until_made() { while [ ! -e "$1" ] && [ -d "${1%/*}" ]; do sleep 0.05; done; }
 read -r options || exit 0
 printf '%s\n' "$options" > "$OPTIONS.part"
 mv "$OPTIONS.part" "$OPTIONS"
@@ -43,6 +45,19 @@ while read -r message; do
     uuid=${uuid%%\"*}
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"s","model":"stand-in-model","permissionMode":"default","user_message_uuids":["%s"]}\n' "$uuid"
     case "$message" in *"Hold the turn."*) read -r _ || exit 0 ;; esac
+    case "$message" in *"Wait for the build."*)
+        printf '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"build","task_type":"local_bash","description":"Build"},{"task_id":"serve","task_type":"local_bash","description":"Serve"}],"session_id":"s"}\n'
+        until_made "$OPTIONS.marked"
+        printf '{"type":"assistant","message":{"id":"m","role":"assistant","content":[{"type":"text","text":"Building."}]},"parent_tool_use_id":null,"session_id":"s"}\n'
+        printf '{"type":"result","subtype":"success","is_error":false,"result":"Building.","session_id":"s","user_message_uuid":"%s"}\n' "$uuid"
+        until_made "$OPTIONS.built"
+        printf '{"type":"system","subtype":"task_notification","task_id":"build","status":"completed","summary":"Background command \\"Build\\" completed (exit code 0)","session_id":"s"}\n'
+        printf '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"serve","task_type":"local_bash","description":"Serve"}],"session_id":"s"}\n'
+        printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"s","model":"stand-in-model","permissionMode":"default"}\n'
+        printf '{"type":"assistant","message":{"id":"n","role":"assistant","content":[{"type":"text","text":"Built."}]},"parent_tool_use_id":null,"session_id":"s"}\n'
+        printf '{"type":"result","subtype":"success","is_error":false,"result":"Built.","session_id":"s"}\n'
+        continue ;;
+    esac
     printf '{"type":"assistant","message":{"id":"m","role":"assistant","content":[{"type":"text","text":"Done."}]},"parent_tool_use_id":null,"session_id":"s"}\n'
     case "$message" in *"Stop in the middle of the turn."*) echo 'Only stderr holds this.' >&2; exit 3 ;; esac
     printf '{"type":"result","subtype":"success","is_error":false,"result":"Done.","session_id":"s","user_message_uuid":"%s"}\n' "$uuid"
@@ -495,6 +510,37 @@ async fn a_delegated_tasks_result_reaches_the_parents_record_and_wakes_it() {
         child.items.first().map(|item| (item.kind, item.text.as_str())),
         Some((ItemKind::UserMessage, "Say hello."))
     );
+}
+
+/// Of the two commands the stand-in leaves running, the child waits for the one that ends; the other is as a server
+/// it leaves running, which holds nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_whose_child_waits_for_a_background_command_ends_with_what_the_child_says_once_woken() {
+    let path = SocketPath::new();
+    let _claude = start_daemon(&path);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    std::fs::remove_file(options_file(&path)).unwrap();
+    let made = |gate: &str| std::fs::write(options_file(&path).with_extension(gate), "").unwrap();
+
+    let (_, child) = started(&bridge.delegate(json!({"task": BUILD, "target": {"agent": "claude"}})).await);
+    let mut child_client = Client::join(&path.0).await;
+    let mut child_thread = child_client.open(child).await;
+    child_client.follow_until(&mut child_thread, |child| child.commands.len() == 2).await;
+    let mut child_bridge = Bridged::start(&server(&path).await);
+    child_bridge.initialize().await;
+    let waiting = json!({"name": "background_wait", "arguments": {"taskIds": ["build"]}});
+    let marked = child_bridge.ask("tools/call", waiting).await;
+    made("marked");
+    child_client.follow_until(&mut child_thread, |child| child.running_turn.is_none()).await;
+    made("built");
+    client.follow_until(&mut thread, |thread| thread.task(1).is_some_and(|task| task.ended.is_some())).await;
+
+    assert_eq!(marked["result"]["structuredContent"], json!({"matched": ["build"], "unmatched": []}), "{marked}");
+    let ended = thread.task(1).unwrap().ended.clone().unwrap();
+    assert_eq!(ended.status, TaskStatus::Completed);
+    assert_eq!(ended.result, Attachment::Inline { media_type: "text/markdown".to_owned(), text: "Built.".to_owned() });
 }
 
 #[tokio::test(flavor = "multi_thread")]

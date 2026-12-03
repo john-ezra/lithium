@@ -1292,7 +1292,14 @@ impl ThreadEvent {
 /// Not a [`Task`]: no agent runs it, and its end may wake the agent but has no result of its own to tell.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundCommand {
+    /// What its agent knows it by, where the agent is woken as it ends; `None` where it is not, so that nothing can
+    /// wait for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub text: String,
+    /// Its agent said it waits for it, which a server left running is never said of.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaited: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1315,7 +1322,8 @@ pub struct Task {
     /// The thread's latest item as the task started, after which the task shows; `None` in a thread without items.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<ItemId>,
-    /// Set once the child settles: no turn running, no message waiting, and no task of its own unended or untold.
+    /// Set once the child settles: no turn running, no message waiting, no task of its own unended or untold, and no
+    /// command it waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<TaskEnd>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1437,8 +1445,8 @@ pub struct Thread {
     /// Not kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starting: Option<String>,
-    /// Oldest first. Not kept, since none outlive the provider's program. While any runs, the thread is still at work,
-    /// whatever its state says.
+    /// Oldest first. Not kept, since none outlive the provider's program. One its agent waits for holds the thread as
+    /// an unended task does, until the agent has begun the turn its end wakes it to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<BackgroundCommand>,
     /// `None` for an agent that takes no such choice.
@@ -2510,6 +2518,10 @@ impl Thread {
         u32::try_from(self.commands.len()).unwrap_or(u32::MAX)
     }
 
+    pub fn awaits_a_command(&self) -> bool {
+        self.commands.iter().any(|command| command.awaited)
+    }
+
     pub fn remote_children(&self) -> impl Iterator<Item = (&str, ThreadId)> {
         self.tasks.iter().filter_map(|task| Some((task.machine.as_deref()?, task.child)))
     }
@@ -2584,7 +2596,7 @@ impl Thread {
             return match self.items.last() {
                 _ if self.next_waiting().is_some() || held() => ThreadState::Working,
                 Some(last) if last.kind == ItemKind::Failure => ThreadState::Failed,
-                _ if self.tasks_running() > 0 => ThreadState::Waiting,
+                _ if self.tasks_running() > 0 || self.awaits_a_command() => ThreadState::Waiting,
                 _ => ThreadState::Idle,
             };
         };

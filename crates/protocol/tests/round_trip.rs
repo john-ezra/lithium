@@ -206,7 +206,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         limits: limits.clone(),
         context: Some(Context { used: 45_000, size: Some(200_000) }),
         starting: Some(text.clone()),
-        commands: vec![BackgroundCommand { text: text.clone() }],
+        commands: vec![
+            BackgroundCommand { id: None, text: text.clone(), awaited: false },
+            BackgroundCommand { id: Some(text.clone()), text: text.clone(), awaited: true },
+        ],
         selection: selections.last().cloned(),
         tasks: vec![
             task.clone(),
@@ -670,7 +673,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::ContextChanged { context: Context { used: 999, size: None } },
         ThreadEvent::Starting { starting: Some(text.clone()) },
         ThreadEvent::Starting { starting: None },
-        ThreadEvent::Commands { commands: vec![BackgroundCommand { text: text.clone() }] },
+        ThreadEvent::Commands { commands: vec![BackgroundCommand { id: None, text: text.clone(), awaited: false }] },
         ThreadEvent::Commands { commands: Vec::new() },
         ThreadEvent::TaskStarted { task: Box::new(task.clone()) },
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone(), at: None },

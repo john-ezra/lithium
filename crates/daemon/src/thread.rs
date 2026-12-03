@@ -469,6 +469,10 @@ impl Thread {
         self.record.lock().turn.is_some()
     }
 
+    pub(crate) fn await_commands(&self, ids: &[String], awaited: bool) -> Vec<String> {
+        self.record.await_commands(ids, awaited)
+    }
+
     pub(crate) fn issues(&self) -> Vec<IssueLink> {
         self.record.lock().thread.issues.clone()
     }
@@ -922,6 +926,9 @@ struct State {
     naming: bool,
     notice: Option<String>,
     activity: Activity,
+    /// The commands the agent waits for that its program stopped listing while no turn ran. They are shown still, since
+    /// the agent is woken to their end only as its next turn begins.
+    ended: Vec<String>,
 }
 
 pub(crate) type FirstMessage = (String, Vec<Attachment>);
@@ -969,6 +976,7 @@ impl Record {
                 naming: false,
                 notice: None,
                 activity,
+                ended: Vec::new(),
             }),
             natives: Natives::none(),
         }
@@ -1030,6 +1038,12 @@ impl Record {
         };
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
         state.turn = Some(Running { to_agent, interrupt: Some(interrupt), pending });
+        let ended = std::mem::take(&mut state.ended);
+        if !ended.is_empty() {
+            let went = |command: &BackgroundCommand| command.id.as_ref().is_some_and(|id| ended.contains(id));
+            let commands = state.thread.commands.iter().filter(|command| !went(command)).cloned().collect();
+            Self::tell_locked(&mut state, ThreadEvent::Commands { commands });
+        }
         Some((item, from_user, interrupted))
     }
 
@@ -1415,12 +1429,59 @@ impl Record {
         }
     }
 
-    /// Not recorded in the thread's file, as they run only while the provider's program does.
-    pub(crate) fn show_commands(&self, commands: Vec<BackgroundCommand>) {
+    /// Not recorded in the thread's file, as they run only while the provider's program does. One the agent waits for
+    /// is waited for while it is among them, and stays shown past them until the thread's next turn begins, where none
+    /// runs.
+    pub(crate) fn show_commands(&self, mut commands: Vec<BackgroundCommand>) {
         let mut state = self.lock();
+        let idle = state.turn.is_none();
+        let (mut shown, mut ended) = (Vec::new(), Vec::new());
+        for was in state.thread.commands.iter().filter(|was| was.awaited) {
+            match commands.iter_mut().find(|command| command.id == was.id) {
+                Some(command) => command.awaited = true,
+                None if idle => {
+                    ended.extend(was.id.clone());
+                    shown.push(was.clone());
+                }
+                None => {}
+            }
+        }
+        shown.append(&mut commands);
+        state.ended = ended;
+        if state.thread.commands != shown {
+            Self::tell_locked(&mut state, ThreadEvent::Commands { commands: shown });
+        }
+    }
+
+    /// The provider's program has ended, and every command with it.
+    pub(crate) fn end_commands(&self) {
+        let mut state = self.lock();
+        state.ended.clear();
+        if !state.thread.commands.is_empty() {
+            Self::tell_locked(&mut state, ThreadEvent::Commands { commands: Vec::new() });
+        }
+    }
+
+    /// Those of `ids` that can be waited for, which are now waited for or not as `awaited` says.
+    pub(crate) fn await_commands(&self, ids: &[String], awaited: bool) -> Vec<String> {
+        let mut state = self.lock();
+        let (mut commands, mut matched) = (state.thread.commands.clone(), Vec::new());
+        for command in &mut commands {
+            if let Some(id) = command.id.as_ref().filter(|id| ids.contains(id)) {
+                command.awaited = awaited;
+                matched.push(id.clone());
+            }
+        }
+        if !awaited {
+            // One shown past its end was shown only because it was waited for.
+            let went = |id: &String| matched.contains(id) && state.ended.contains(id);
+            commands.retain(|command| !command.id.as_ref().is_some_and(went));
+            state.ended.retain(|id| !matched.contains(id));
+        }
         if state.thread.commands != commands {
             Self::tell_locked(&mut state, ThreadEvent::Commands { commands });
         }
+        matched
     }
 
     pub(crate) fn start(&self, starting: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {
