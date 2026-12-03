@@ -15,18 +15,45 @@ This page does not describe what each view does. The interface does that itself:
 
 ## Installing
 
-The [README's steps](../README.md#installing) install Lithium through [mise](https://mise.jdx.dev), from this repository's releases. Each release carries the archive that [Building](#building) describes, for Linux on x86-64 and for macOS on Apple silicon.
+The [README's steps](../README.md#installing) install Lithium from this repository's releases, by its own script or through [mise](https://mise.jdx.dev). Each release carries the archive that [Building](#building) describes, for Linux on x86-64 and for macOS on Apple silicon.
 
-mise puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service install` has the daemon run from login on, as [Running as a service](#running-as-a-service) says. `node`, `git`, `gh`, and the providers' own programs, `claude`, `codex`, and `agy`, each signed in, are yours to have on `PATH`. Lithium brings none of them.
+Either way puts `lithium` and `lithiumd` on `PATH`, and `lithiumd service install` has the daemon run from login on, as [Running as a service](#running-as-a-service) says. `node`, `git`, `gh`, and the providers' own programs, `claude`, `codex`, and `agy`, each signed in, are yours to have on `PATH`. Lithium brings none of them.
 
-Each line of the mise settings in those steps answers to something:
+### The install script
+
+`install.sh` needs `sh`, `curl`, `tar`, and `sha256sum` or `shasum`. It downloads the newest release's archive for this machine, checks it against the SHA-256 the release carries beside it, and unpacks it into Lithium's home:
+
+```
+~/.lithium/versions/
+  <version>/           each version, in a folder of its own
+  current              a link to the version in use
+~/.local/bin/
+  lithium, lithiumd    links through current
+```
+
+It changes no shell file: where `~/.local/bin` is not on `PATH` it says so, and adding it is yours. It replaces no `lithium` or `lithiumd` that it did not put there.
+
+| Variable | What it sets |
+| --- | --- |
+| `LITHIUM_VERSION` | The version to install, in place of the newest release. |
+| `LITHIUM_HOME` | Lithium's home, in place of `~/.lithium`. |
+| `LITHIUM_INSTALL_BIN_DIR` | Where the two commands go, in place of `~/.local/bin`. |
+| `LITHIUM_RELEASE_BASE_URL` | Where a release's files are downloaded from, in place of GitHub. |
+
+Set one for the script, not for `curl`, as `curl ... | LITHIUM_VERSION=1.2.3 sh`.
+
+### mise
+
+Each line of the mise settings in the README's steps answers to something:
 
 - `versions_host_exclude`. mise asks a server of its own, `mise-versions.jdx.dev`, for a repository's releases before it asks GitHub, which tells that server the repository's name. A repository listed here is asked of GitHub alone.
 - `minimum_release_age = "0s"`. mise holds back a release until it is 24 hours old, and this has it take one the day it is cut.
 - No `postinstall`. The archive carries Anthropic's Agent SDK, so a config written while releases left it out can drop that line.
 - No `auto_update`. Nothing upgrades Lithium unasked, because an upgrade is only of use after a restart, and a restart ends work.
 
-To upgrade, run `lithium update`. It has mise upgrade Lithium, then offers to restart the daemon's service so that the new version runs. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. A Lithium that mise did not install is refused.
+### Upgrading
+
+To upgrade, run `lithium update`. It has what installed Lithium fetch the newest release, the install script or mise, then offers to restart the daemon's service so that the new version runs. A restart ends every running turn and every process in the threads' terminals, so it first names the threads at work and asks. `lithium update --yes` restarts without asking, which a script needs, since nothing is asked where stdin and stdout are not both a terminal. Where the restart is not made, the old daemon keeps running and the next `lithium update` asks again. A new interface speaks to an old daemon only where the two share a protocol, as [Releasing](#releasing) numbers them. After that restart, or where no daemon is running, the older versions' folders in `versions` are removed. A Lithium that neither installed is refused.
 
 ## Running
 
@@ -75,6 +102,7 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
     keybindings.json     your own keys, if you set any
     interface.json       which columns are hidden, and the panes each thread had open
   worktrees/             the worktrees the daemon makes for threads
+  versions/              the versions the install script unpacked, and its link to the one in use
   scratch/               the folders of threads started without a project
 ```
 
@@ -199,7 +227,7 @@ lithiumd service uninstall
 
 - **Your shell's `PATH`.** A service manager gives a service none of what a terminal's shell sets up. So the service runs `lithiumd --login`, which first asks your login shell for `PATH` and takes it. The daemon then finds `node`, `claude`, `codex`, `agy`, `git`, and `gh` as a terminal does, where a tool manager such as mise supplies them.
 - **Settings.** `install` writes `LITHIUM_LISTEN`, `LITHIUM_HOME`, and `LITHIUM_SOCKET` into the service, each as it is set where `install` runs, and the service's daemon takes them from there alone. To change one, run `install` again with every setting the service should have, as `LITHIUM_LISTEN=192.0.2.7:7300 lithiumd service install`. One left out is dropped. The exception is `LITHIUM_LISTEN` left unset on a machine that has the `tailscale` command, where `install` gives the service `LITHIUM_LISTEN=tailscale` and says so.
-- **Upgrades.** The service runs the daemon by the path `install` was started by, links and all. Through mise that is the `latest` link, which mise moves as it upgrades, so `lithiumd service restart` then runs the new version. Settings that pin one exact version need `install` again after the pin changes.
+- **Upgrades.** The service runs the daemon by the path `install` was started by, links and all. Through the install script that is a link through `current`, and through mise the `latest` link. An upgrade moves either, so `lithiumd service restart` then runs the new version. Settings that pin one exact version need `install` again after the pin changes.
 - **Restarts.** A restart ends every running turn and every process in the threads' terminals. Nothing restarts the service but you, or `lithium update` once you agree.
 - **The log.** On Linux it goes to the journal, read with `journalctl --user -u lithiumd.service`. On macOS it goes to `~/Library/Logs/lithiumd.log`.
 - **After logout, on Linux.** systemd stops a user's services when the last session ends unless lingering is on. `install` turns it on with `loginctl enable-linger`. Where it cannot, it stops before writing anything and says to run `sudo loginctl enable-linger "$(id -un)"` and install again.
@@ -294,12 +322,13 @@ The Claude adapter needs Node and the Agent SDK, at the version its lockfile pin
 
 The adapter's `.npmrc` leaves out the SDK's own copy of `claude`, since the daemon points the SDK at the `claude` on `PATH`. That program's login is the one Claude threads use.
 
-`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, or `macos-arm64`. It makes that one file and nothing else. The archive holds one folder of the same name:
+`bin/package` builds the archive that installs Lithium on the machine it runs on, as `target/dist/lithium-<version>-<platform>.tar.gz`, where the platform is `linux-x64`, `linux-arm64`, or `macos-arm64`. Beside it goes `lithium-<version>-<platform>.tar.gz.sha256`, the archive's SHA-256 as `sha256sum` writes it. It makes those two files and nothing else. The archive holds one folder of the same name:
 
 - `bin/lithiumd` and `bin/lithium`, the two programs.
 - `lib/opentui/`, OpenTUI's shared library, with the licence notices its native archive ships.
 - `lib/claude/`, Claude's adapter, with Anthropic's Agent SDK at the version its lockfile pins.
 - On macOS, `lib/Lithium.app/`, the app the daemon runs in. `bin/lithiumd` is a link to its program.
+- `install.sh`, the copy of the install script that `lithium update` runs.
 
 Unpacked into any folder, it runs from there. Each program finds its parts relative to the folder it is in, with every link in its own path resolved, so it also runs through a tool manager's shim. A source build finds them at the absolute paths `.cargo/config.toml` names.
 
@@ -341,12 +370,14 @@ A session with Codex is recorded by `cargo run -p lithiumd --example codex-recor
 
 ### Releasing
 
-A release is a tag, `v` and the workspace's version in `Cargo.toml`, on a commit of `main`, with the two archives `bin/package` builds. One is made on a Linux machine and one on a Mac, since each is built on the system it is for.
+A release is a tag, `v` and the workspace's version in `Cargo.toml`, on a commit of `main`, with the two archives `bin/package` builds and the `.sha256` file of each. One is made on a Linux machine and one on a Mac, since each is built on the system it is for.
 
 Versions are numbered `0.<minor>.<patch>`. The minor number rises when the protocol's version does, which is when an interface and a daemon of the two versions cannot speak to each other. The patch number rises otherwise.
 
 1. Raise `version` in `Cargo.toml` in a pull request of its own, and merge it.
-2. On Linux, in a checkout at the commit that landed it: `bin/package`, then `gh release create v<version> --target <commit> --title "Lithium <version>" --notes "<what changed>" target/dist/lithium-<version>-linux-x64.tar.gz`, which makes the tag.
-3. On the Mac, in a checkout at the tag, with the Developer ID certificate in the login keychain and a notarytool keychain profile for its team: `LITHIUM_MAC_SIGN_IDENTITY="Developer ID Application: <name> (<team>)" LITHIUM_MAC_NOTARY_PROFILE=<profile> bin/package`, then `gh release upload v<version> target/dist/lithium-<version>-macos-arm64.tar.gz`.
+2. On Linux, in a checkout at the commit that landed it: `bin/package`, then `gh release create v<version> --target <commit> --title "Lithium <version>" --notes "<what changed>" target/dist/lithium-<version>-linux-x64.tar.gz target/dist/lithium-<version>-linux-x64.tar.gz.sha256`, which makes the tag.
+3. On the Mac, in a checkout at the tag, with the Developer ID certificate in the login keychain and a notarytool keychain profile for its team: `LITHIUM_MAC_SIGN_IDENTITY="Developer ID Application: <name> (<team>)" LITHIUM_MAC_NOTARY_PROFILE=<profile> bin/package`, then `gh release upload v<version> target/dist/lithium-<version>-macos-arm64.tar.gz target/dist/lithium-<version>-macos-arm64.tar.gz.sha256`.
 
-mise takes the newest release as `latest`, so between the second step and the third a Mac finds no archive for itself in it.
+The install script and mise both take the newest release, so between the second step and the third a Mac finds no archive for itself in it.
+
+The README's install line downloads `install.sh` from `main`, so a change to it reaches new installs when it merges, not at the next release.
