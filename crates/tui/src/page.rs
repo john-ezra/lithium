@@ -1,4 +1,4 @@
-//! How a thread's page shares out the terminal's rows among what it shows.
+//! How a thread's page shares out the terminal's rows among what it shows, or keeps over a companion that covers it.
 //!
 //! The share is decided here, from numbers alone, rather than left to the layout, so that what shows is the same on
 //! every terminal and the keys that answer a request can know that they are on screen.
@@ -114,6 +114,17 @@ pub fn share(height: u16, wants: Wants) -> Rows {
         rows.conversation -= 1;
     }
     rows
+}
+
+/// The rows of a page over a companion that covers it: its bar and its session row, which keep what the thread is and
+/// the limits in view.
+pub const OVER_COMPANION: u16 = 2;
+
+/// The rows of a page `height` rows high over a companion that covers it: those of [`OVER_COMPANION`], as far as they
+/// go, and none for anything else.
+pub fn over_companion(height: u16) -> Rows {
+    let mut left = Left(height);
+    Rows { bar: left.take(1), session: left.take(OVER_COMPANION - 1), ..Rows::default() }
 }
 
 /// Whether a page given `given` has room for the session row, whether it was wanted or not.

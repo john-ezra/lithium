@@ -32,6 +32,7 @@ mod machines_page;
 mod menu;
 mod notify;
 mod page;
+mod panes;
 mod recall;
 #[cfg(test)]
 mod reconnecting;

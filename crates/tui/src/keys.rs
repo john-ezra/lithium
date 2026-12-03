@@ -41,6 +41,10 @@ pub enum Command {
     Terminal,
     /// Closes the thread's terminal, ending its shell and what it runs, as T3 Code's `terminal.close` does.
     TerminalClose,
+    /// Gives the keys to the next pane, or the one before, as T3 Code's `workspace.focusNext` and
+    /// `workspace.focusPrevious` move through its areas, from the terminal too.
+    NextPane,
+    PreviousPane,
     Rewind,
     /// Shows the model picker: the models and the chosen model's options, as T3 Code's `modelPicker.toggle` does.
     Model,
@@ -188,6 +192,8 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::Worktree, "composer.workspace", &["ctrl+g"], Place::Page, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"]),
     entry(Command::Terminal, "terminal.toggle", &["ctrl+]"], Place::Page, "terminal", "Toggle terminal", &["terminal", "shell"]),
     unlisted(entry(Command::TerminalClose, "terminal.close", &["ctrl+alt+w"], Place::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),
+    entry(Command::NextPane, "workspace.focusNext", &["f6"], Place::Page, "next pane", "Focus next pane", &["focus", "pane", "next", "switch", "navigation"]),
+    entry(Command::PreviousPane, "workspace.focusPrevious", &["shift+f6"], Place::Page, "previous pane", "Focus previous pane", &["focus", "pane", "previous", "switch", "navigation"]),
     entry(Command::Steps, "thread.calls", &["ctrl+x"], Place::Page, "steps", "Choose steps", &["steps", "calls", "tools", "thinking"]),
     entry(Command::Git, "git.actions", &["ctrl+g"], Place::Page, "git", "Git actions", &["git", "commit", "push", "pull request"]),
     entry(Command::Issues, "issues.open", &["ctrl+l"], Place::Page, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"]),
