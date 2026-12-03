@@ -84,8 +84,11 @@ native=.native/opentui
 cp "$native/$library" "$native"/LICENSE* "$native"/AUTHORS* "$native"/PATENTS* "$native/FFMPEG-SOURCE.md" \
     "$root/lib/opentui/"
 
+# Installed afresh from the lockfile, so that the repository's own installed SDK, whatever it is, never reaches an
+# install.
 adapter=adapters/claude
 cp "$adapter/main.js" "$adapter/package.json" "$adapter/package-lock.json" "$adapter/.npmrc" "$root/lib/claude/"
+(cd "$root/lib/claude" && npm ci >&2)
 
 # macOS keeps a permission, such as reaching ~/Documents, against an app's signing identity as well as its identifier.
 # The linker's ad hoc signature names each program by a hash of its build, so every upgrade would be a stranger to it.
