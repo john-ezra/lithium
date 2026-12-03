@@ -313,7 +313,7 @@ impl Actions {
             }
             return (true, None);
         }
-        let new_branch = key.matches("ctrl+n");
+        let new_branch = key.matches("alt+n");
         if key.matches("enter") || new_branch {
             let selected: Vec<String> = files.iter().filter(|file| !form.excluded.contains(*file)).cloned().collect();
             if selected.is_empty() || !acts {
@@ -533,7 +533,7 @@ impl Actions {
             }
             Stage::Commit(_) => [
                 idle.then_some(Hint::own("enter", "commit")),
-                idle.then_some(Hint::own("ctrl+n", "commit on new branch")),
+                idle.then_some(Hint::own("alt+n", "commit on new branch")),
                 Some(if self.on_files() { Hint::own("tab", "message") } else { Hint::own("tab", "files") }),
                 self.on_files().then_some(Hint::own("space", "include")),
                 self.on_files().then_some(Hint::own("a", "all")),
