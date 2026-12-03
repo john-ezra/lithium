@@ -124,6 +124,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Send waiting message now | `thread.steerQueuedMessage` | Alt+Shift+Enter | The page |
 | Edit waiting message | `thread.editQueuedMessage` | Ctrl+Q | The page |
 | Show changes | `diff.toggle` | Ctrl+O | The page |
+| Show pull request | `pullRequest.toggle` | Ctrl+P | The page |
 | Edit from here | `thread.rewind` | Ctrl+E | The page |
 | Show agents | `thread.agents` | Ctrl+A | The page |
 | Choose model | `modelPicker.toggle` | Alt+M | The page |

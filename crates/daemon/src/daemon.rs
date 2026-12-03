@@ -5,6 +5,7 @@ use crate::checkpoint::Checkpoints;
 use crate::files;
 use crate::git::{Git, Made, WorkTree};
 use crate::git_actions::Acting;
+use crate::github::{Target, pulls};
 use crate::head::Heads;
 use crate::limits::Asking;
 use crate::linear::{self, Linear};
@@ -24,8 +25,9 @@ use crate::tools::Tools;
 use crate::writer::{Write, Writer};
 use lithium_protocol::{
     BranchList, CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStanding,
-    GitStatus, ItemId, Model, ModelList, NewWorktree, Project, ProjectId, ProjectRepository, Remembered, Removable,
-    RuntimeMode, Selection, SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
+    GitStatus, ItemId, Model, ModelList, NewWorktree, Project, ProjectId, ProjectRepository, PullRequestDetail,
+    Remembered, Removable, RuntimeMode, Selection, SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId,
+    ThreadSummary,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -967,6 +969,25 @@ impl Daemon {
         Some(async move { crate::git_actions::tell_status(&git, Path::new(&folder), &syncing, tell).await })
     }
 
+    /// What it reads of the pull request's state goes to every thread that links it, as the agent's own reads do.
+    pub(crate) fn pull_request(
+        self: &Arc<Self>,
+        id: ThreadId,
+        host: &str,
+        repository: &str,
+        number: u64,
+    ) -> Option<impl Future<Output = Result<PullRequestDetail, String>> + Send + 'static> {
+        let folder = self.lock().get(&id)?.thread.folder();
+        let (daemon, target) = (self.clone(), Target::of(host, repository, number));
+        let unnamed = format!("{repository} names no repository on GitHub.");
+        Some(async move {
+            let target = target.ok_or(unnamed)?;
+            let detail = pulls::detail(&daemon.git, Path::new(&folder), &target).await?;
+            crate::sync::record(&daemon, &target, &detail.snapshot());
+            Ok(detail.shown())
+        })
+    }
+
     /// Also runs the user's own programs for a thread, such as `gh`.
     pub(crate) fn git(&self) -> &Git {
         &self.git
@@ -1538,7 +1559,7 @@ mod tests {
     use crate::test_agent::TestAgent;
     use crate::thread::Sent;
     use lithium_protocol::AccountChange;
-    use lithium_protocol::{Attachment, ItemId, ItemKind, ThreadEvent, ThreadState};
+    use lithium_protocol::{Attachment, ItemId, ItemKind, Reviewer, ThreadEvent, ThreadState, Verdict};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2191,5 +2212,63 @@ mod tests {
             1,
             "one start made more files"
         );
+    }
+
+    #[test]
+    fn a_pull_request_read_shows_only_the_verdicts_that_stand_on_its_head_and_any_failed_check_as_failing() {
+        use serde_json::json;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let (folder, bin) = (directory.beside("folder"), directory.beside("bin"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        git(&folder, &["init", "--quiet"]);
+        let review = |login: &str, state: &str, at: &str, commit: &str| {
+            json!({"id": at, "body": "", "state": state, "submittedAt": at, "isMinimized": false,
+                "author": {"login": login, "__typename": "User"}, "commit": {"oid": commit}})
+        };
+        let check = |name: &str, end: &str| json!({"__typename": "CheckRun", "name": name, "conclusion": end});
+        let pull = json!({
+            "url": "https://github.com/owner/repo/pull/7", "state": "OPEN", "title": "Add the greeting",
+            "isDraft": false, "headRefName": "work", "baseRefName": "main", "headRefOid": "new", "mergeable": "MERGEABLE",
+            "author": {"login": "me"}, "body": "",
+            "reviewRequests": {"nodes": [{"requestedReviewer": {"login": "asked"}}]},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
+                check("build", "SUCCESS"), check("test", "FAILURE"), check("lint", "SKIPPED"),
+            ]}}}}]},
+            "reviews": {"nodes": [
+                review("before", "APPROVED", "2026-01-01T00:00:00Z", "old"),
+                review("dismissed", "APPROVED", "2026-01-01T00:00:00Z", "new"),
+                review("dismissed", "DISMISSED", "2026-01-02T00:00:00Z", "new"),
+                review("Now", "CHANGES_REQUESTED", "2026-01-01T00:00:00Z", "old"),
+                review("now", "APPROVED", "2026-01-03T00:00:00Z", "new"),
+                review("asked", "COMMENTED", "2026-01-03T00:00:00Z", "new"),
+            ]},
+            "comments": {"nodes": []}, "reviewThreads": {"nodes": []},
+        });
+        let answer = json!({"data": {"repository": {"pullRequest": pull}}});
+        std::fs::write(bin.join("pull.json"), answer.to_string()).unwrap();
+        let gh = "#!/bin/sh\ncase \"$1 $2\" in\n  'api graphql') cat \"$(dirname \"$0\")/pull.json\";;\n  *) exit 1;;\nesac\n";
+        std::fs::write(bin.join("gh"), gh).unwrap();
+        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let runs = isolated().given(&[("PATH", std::ffi::OsStr::new(&path))]);
+        let agents = Agents::new().register("test", |_, _| -> Box<dyn Agent> { Box::new(TestAgent::default()) });
+        let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), agents, runs, no_terminals()).unwrap());
+        let started = daemon.start(SendId::new().unwrap(), None, folder.to_str().unwrap(), None, None);
+        let thread = runtime.block_on(started).unwrap().id();
+
+        let read = daemon.pull_request(thread, "github.com", "owner/repo", 7).unwrap();
+        let read = runtime.block_on(read).unwrap();
+
+        let reviewer = |name: &str, verdict, stale| Reviewer { name: name.to_owned(), verdict, stale };
+        let reviewers = [
+            reviewer("asked", None, false),
+            reviewer("before", Some(Verdict::Approved), true),
+            reviewer("Now", Some(Verdict::Approved), false),
+        ];
+        assert_eq!(read.reviewers, reviewers);
+        assert_eq!(lithium_protocol::checks_standing(&read.checks), Some(lithium_protocol::ChecksStanding::Failing));
     }
 }

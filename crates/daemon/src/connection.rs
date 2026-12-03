@@ -563,6 +563,22 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
+                    ClientMessage::PullRequest { thread: id, request, host, repository, number } => {
+                        let Some(read) = daemon.pull_request(id, &host, &repository, number) else {
+                            let reason = no_such_thread(id);
+                            writer.send(&DaemonMessage::NoPullRequest { thread: id, request, reason }).await?;
+                            continue;
+                        };
+                        let outbox = outbox.clone();
+                        reading.spawn(async move {
+                            let answer = match read.await {
+                                Ok(read) => DaemonMessage::PullRequest { thread: id, request, pull_request: Box::new(read) },
+                                Err(reason) => DaemonMessage::NoPullRequest { thread: id, request, reason },
+                            };
+                            let _ = outbox.send(answer).await;
+                        });
+                        continue;
+                    }
                     ClientMessage::Diff { thread: id, request, turn } => {
                         if let Some(earlier) = asked.take() {
                             earlier.abort();

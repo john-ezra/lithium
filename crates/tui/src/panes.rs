@@ -16,6 +16,8 @@ pub enum Companion<Child = ThreadAt> {
     Launcher,
     /// A thread delegated from the one shown, to read.
     Child(Child),
+    /// One of the thread's pull requests, by its number.
+    PullRequest(u64),
 }
 
 impl<Child> Companion<Child> {
@@ -25,6 +27,7 @@ impl<Child> Companion<Child> {
             Companion::Terminal => Companion::Terminal,
             Companion::Launcher => Companion::Launcher,
             Companion::Child(child) => Companion::Child(name(child)?),
+            Companion::PullRequest(number) => Companion::PullRequest(number),
         })
     }
 }

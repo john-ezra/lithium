@@ -24,7 +24,7 @@ use crate::interface::Interface;
 use crate::issues::{self, Issues};
 use crate::keys::{self, Command, Hint, Keys, Place, Pressed};
 use crate::keys_line::{self, KeysLine};
-use crate::launcher::{Launched, Launcher, Offer};
+use crate::launcher::{Aside, Launched, Launcher, Offer};
 use crate::limits::{self, Form, Said};
 use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
 use crate::list::{Chosen, Here, List, branch_shown, organizing, running_badge, standing_word, state_word};
@@ -34,6 +34,7 @@ use crate::menu::{self, Keyed, Menu};
 use crate::notify::{Notifications, Watched};
 use crate::page;
 use crate::panes::{Axis, Companion, Pane, Panes, Toward};
+use crate::pull_request::{self, PullRequestPane};
 use crate::recall::{self, Direction};
 use crate::rewind::{self, Rewind};
 use crate::schedules::{self, Schedules};
@@ -46,9 +47,9 @@ use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
 use lithium_protocol::{
     Account, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head,
-    ItemId, ItemKind, ModelList, NewWorktree, OptionValue, Organize, Project, ProjectId, PullRequestLink, Remembered,
-    Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection, SendId, Task, TaskStatus, Thread, ThreadEvent, ThreadId,
-    ThreadState, Upload,
+    ItemId, ItemKind, ModelList, NewWorktree, OptionValue, Organize, Project, ProjectId, PullRequestDetail,
+    PullRequestLink, PullRequestSnapshot, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection,
+    SendId, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadState, Upload,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -198,7 +199,7 @@ pub fn build(
     page_keys.clicked_in(&cue);
     let aside_keys = named();
     aside_keys.clicked_in(&aside);
-    let details = Details::new(app, &beside);
+    let details = Details::new(app, &beside, &clicks);
     let rules = Text::new(app, "").wrap(WrapMode::None).absolute().position(Edge::Left, 0).position(Edge::Top, 0);
     let refused_text = Text::new(app, "").wrap(WrapMode::None);
     let refused = View::new(app).absolute().height(1).z_index(1).child(&refused_text).visible(false);
@@ -248,6 +249,7 @@ pub fn build(
             body.add(&hero);
         }
     }
+    let touched = now();
     let screen = Rc::new(RefCell::new(Screen {
         shown,
         homing,
@@ -273,6 +275,8 @@ pub fn build(
         terminal,
         launcher,
         child_panes: HashMap::new(),
+        pull_request_panes: HashMap::new(),
+        pull_requests_asked: 0,
         rooms,
         rules,
         refused,
@@ -362,6 +366,7 @@ pub fn build(
         history_at: 0,
         stepping: None,
         focused: true,
+        touched,
         clicks: clicks.clone(),
         pressed: None,
         notifications,
@@ -431,11 +436,23 @@ pub fn build(
         let screen = screen.clone();
         move |cx, On { machine, said }: &On<DaemonMessage>| screen.borrow_mut().heard(cx.app(), *machine, said)
     });
+    app.set_interval(PULL_REQUESTS_EVERY, {
+        let screen = Rc::downgrade(&screen);
+        move |cx| {
+            if let Some(screen) = screen.upgrade() {
+                screen.borrow_mut().read_pull_requests_due(cx.app());
+            }
+        }
+    });
+
     app.on_terminal_focus({
         let screen = screen.clone();
-        move |_, focused| {
+        move |cx, focused| {
             let mut screen = screen.borrow_mut();
             screen.focused = focused;
+            if focused && !screen.away() {
+                screen.returned(cx.app());
+            }
             screen.visit();
         }
     });
@@ -915,6 +932,9 @@ struct Screen {
     launcher: Launcher,
     /// One for each child's pane open.
     child_panes: HashMap<ThreadAt, ChildPane>,
+    /// One for each pull request's pane open, by its number.
+    pull_request_panes: HashMap<u64, PullRequestPane>,
+    pull_requests_asked: u64,
     rooms: Rooms,
     rules: Text,
     /// Why the pane that has the keys was not split, until the next key or click.
@@ -1015,6 +1035,8 @@ struct Screen {
     stepping: Option<usize>,
     /// Taken as focused until the terminal says otherwise.
     focused: bool,
+    /// When the user last pressed a key or clicked, in seconds since the Unix epoch.
+    touched: u64,
     clicks: Clicks,
     pressed: Option<(Option<Click>, (u16, u16))>,
     notifications: Notifications,
@@ -1054,6 +1076,7 @@ fn page_first(command: Command) -> bool {
             | Settings
             | Kept
             | Changes
+            | PullRequest
             | Terminal
             | NextPane
             | PreviousPane
@@ -1223,6 +1246,9 @@ const KEYS_EVERY: Duration = Duration::from_secs(1);
 
 const HEADS_EVERY: Duration = Duration::from_secs(2);
 
+/// How often the panes of pull requests are asked whether they are due to be read again.
+const PULL_REQUESTS_EVERY: Duration = Duration::from_secs(5);
+
 /// So the start of a long name, such as a cloud provider's model identifier, still fits the footer.
 const SETTING_MOST: usize = 24;
 
@@ -1312,6 +1338,13 @@ impl Screen {
                     self.empty_box();
                 }
                 self.refresh(app);
+                match event {
+                    ThreadEvent::PullRequestSynced { number, snapshot, .. } => self.synced(app, *number, snapshot),
+                    ThreadEvent::PullRequestFound { found: Some(found) } if let Some(snapshot) = &found.snapshot => {
+                        self.synced(app, found.number, snapshot);
+                    }
+                    _ => {}
+                }
                 if let ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. } = event
                     && self.over == Some(Over::Issues)
                 {
@@ -1435,6 +1468,10 @@ impl Screen {
             }
             DaemonMessage::Diff { request, diff, .. } => self.answered(app, *request, Ok(diff)),
             DaemonMessage::NoDiff { request, reason, .. } => self.answered(app, *request, Err(reason)),
+            DaemonMessage::PullRequest { request, pull_request, .. } => {
+                self.pull_request_read(app, *request, Ok(pull_request));
+            }
+            DaemonMessage::NoPullRequest { request, reason, .. } => self.pull_request_read(app, *request, Err(reason)),
             DaemonMessage::GitStatus { request, status, .. } => self.git_said(app, |actions| {
                 actions.status_read(*request, Ok(status));
                 false
@@ -1619,6 +1656,7 @@ impl Screen {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        self.touch(app);
         self.refused.visible(false);
         if key.matches("ctrl+c") {
             self.kept_drafts.flush();
@@ -1729,6 +1767,7 @@ impl Screen {
     /// A click is the left button pressed and let go on the same thing with no text selected between, so that selecting
     /// text to copy it is not taken for a click.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<Then> {
+        self.touch(app);
         let on = self.clicks.under(event);
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1777,6 +1816,13 @@ impl Screen {
             }
             return None;
         }
+        // A pull request in the details opens as the chooser opens it, whatever has the keys.
+        if let Some(Click::Row(row)) = on
+            && let Some(number) = self.details.pointed(row)
+        {
+            self.open_pull_request(app, number);
+            return Some(Then::Draw);
+        }
         match on {
             Some(Click::Key(key)) => Some(Then::Press(key)),
             Some(Click::Row(row)) => Some(match self.point(app, row)? {
@@ -1803,7 +1849,7 @@ impl Screen {
                     self.draw_companions(app);
                     Some(Pointed::Marked)
                 }
-                Some(Companion::Terminal) => None,
+                Some(Companion::Terminal | Companion::PullRequest(_)) => None,
             },
             Some(Over::List) => None,
             Some(Over::Chooser) => self.chooser.point(app, row),
@@ -1883,10 +1929,12 @@ impl Screen {
         let opened_by = match companion {
             Companion::Changes => Some(Command::Changes),
             Companion::Terminal => Some(Command::Terminal),
+            Companion::PullRequest(_) => Some(Command::PullRequest),
             Companion::Launcher | Companion::Child(_) => None,
         };
         let others: &[Command] = match companion {
             Companion::Changes => &[Command::Threads, Command::Terminal],
+            Companion::PullRequest(_) => &[Command::Threads, Command::Changes, Command::Terminal],
             Companion::Terminal => &[Command::TerminalClose],
             Companion::Launcher => &[Command::Threads, Command::Changes, Command::Terminal],
             Companion::Child(_) => &[Command::Threads, Command::Changes, Command::Terminal, Command::Steps],
@@ -1926,6 +1974,7 @@ impl Screen {
                 !key.matches("ctrl+c")
             }
             Companion::Child(id) => self.child_key(app, id, key),
+            Companion::PullRequest(number) => self.pull_request_key(app, number, key, back),
         }
     }
 
@@ -2004,6 +2053,7 @@ impl Screen {
             Command::ThreadsColumn | Command::DetailsColumn => true,
             Command::Kept => !self.kept.is_empty(),
             Command::Changes => views && !self.alone(),
+            Command::PullRequest => views && self.current_pull_request().is_some(),
             Command::Terminal => views,
             Command::TerminalClose => in_terminal,
             Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
@@ -2119,6 +2169,14 @@ impl Screen {
                 }
             }
             Command::Terminal => self.show_terminal(app),
+            Command::PullRequest => {
+                if let Some(number) = self.current_pull_request() {
+                    match self.panes.shows(Companion::PullRequest(number)) {
+                        true => self.close_companion(app, Companion::PullRequest(number)),
+                        false => self.open_pull_request(app, number),
+                    }
+                }
+            }
             Command::NextPane | Command::PreviousPane => {
                 if self.panes.step(command == Command::PreviousPane) {
                     self.reveal(app);
@@ -3292,8 +3350,9 @@ impl Screen {
         let page_height = if self.thread_covered() { Length::from(thread.height) } else { Length::Auto };
         self.page.grow(0.0).width(thread.width).height(page_height);
         let children = self.child_panes.keys().map(|id| Companion::Child(*id));
-        let companions: Vec<Companion> =
-            [Companion::Changes, Companion::Terminal, Companion::Launcher].into_iter().chain(children).collect();
+        let pull_requests = self.pull_request_panes.keys().map(|number| Companion::PullRequest(*number));
+        let views = [Companion::Changes, Companion::Terminal, Companion::Launcher].into_iter();
+        let companions: Vec<Companion> = views.chain(children).chain(pull_requests).collect();
         for companion in companions {
             let (view, room) = self.companion_view(companion);
             match self.laid.area(Pane::Companion(companion)) {
@@ -3348,6 +3407,11 @@ impl Screen {
             Companion::Launcher => (&self.launcher.view, &self.rooms.launcher),
             Companion::Child(id) => {
                 let pane = self.child_panes.get(&id).expect("a child's pane is kept while it is open");
+                (&pane.view, pane.room())
+            }
+            Companion::PullRequest(number) => {
+                let pane =
+                    self.pull_request_panes.get(&number).expect("a pull request's pane is kept while it is open");
                 (&pane.view, pane.room())
             }
         }
@@ -4309,7 +4373,158 @@ impl Screen {
                 self.child_panes.insert(id, pane);
                 self.open_child(app, id);
             }
+            Companion::PullRequest(number) => {
+                let Some(conversation) = self.conversation_of(thread) else { return };
+                let conversation = conversation.borrow();
+                let Some(link) = conversation.thread().shown_pull_request(number) else { return };
+                let named = KeysLine::new(&self.keys, &self.clicks);
+                let pane = PullRequestPane::new(app, named, link.host.clone(), link.repository.clone());
+                drop(conversation);
+                self.main.add(&pane.view.absolute());
+                self.pull_request_panes.insert(number, pane);
+                self.read_pull_request(app, number);
+            }
             Companion::Terminal | Companion::Launcher => {}
+        }
+    }
+
+    /// As T3 Code opens the one its panel is asked for: beside the thread, or given the keys where it shows.
+    fn open_pull_request(&mut self, app: &App, number: u64) {
+        let companion = Companion::PullRequest(number);
+        if self.panes.shows(companion) {
+            return self.keys_to(app, Pane::Companion(companion));
+        }
+        self.engage(app, companion);
+        if self.pull_request_panes.contains_key(&number) {
+            self.open_companion(app, companion);
+        }
+    }
+
+    fn current_pull_request(&self) -> Option<u64> {
+        let Shown::Thread(conversation) = &self.shown else { return None };
+        conversation.borrow().thread().current_pull_request().map(|link| link.number)
+    }
+
+    fn read_pull_request(&mut self, app: &App, number: u64) {
+        let Some(thread) = self.shown_id().filter(|thread| self.up(thread.machine)) else { return };
+        let Some(pane) = self.pull_request_panes.get_mut(&number) else { return };
+        self.pull_requests_asked += 1;
+        let request = self.pull_requests_asked;
+        let (host, repository) = (pane.host.clone(), pane.repository.clone());
+        pane.ask(request, (self.now)());
+        if !(self.send)(
+            thread.machine,
+            ClientMessage::PullRequest { thread: thread.id, request, host, repository, number },
+        ) {
+            pane.unanswered(app, DROPPED);
+        }
+    }
+
+    fn pull_request_read(&mut self, app: &App, request: u64, said: Result<&PullRequestDetail, &String>) {
+        let said = said.map_err(String::as_str);
+        let mut panes = self.pull_request_panes.iter_mut();
+        let answered = panes.find_map(|(number, pane)| pane.answered(app, request, said).then_some(*number));
+        if let Some(number) = answered {
+            self.draw_pull_request(app, number);
+        }
+    }
+
+    /// The daemon read it apart from the pane, as it keeps linked pull requests current.
+    fn synced(&mut self, app: &App, number: u64, snapshot: &PullRequestSnapshot) {
+        if self.pull_request_panes.get(&number).is_some_and(|pane| pane.differs(snapshot)) {
+            self.read_pull_request(app, number);
+        }
+    }
+
+    /// As T3 Code reads by itself only while its window shows and the user has not been away.
+    fn read_pull_requests_due(&mut self, app: &App) {
+        let now = (self.now)();
+        if !self.focused || self.away() {
+            return;
+        }
+        let due: Vec<u64> =
+            self.pull_request_panes.iter().filter(|(_, pane)| pane.due(now)).map(|(number, _)| *number).collect();
+        for number in due {
+            self.read_pull_request(app, number);
+        }
+    }
+
+    fn away(&self) -> bool {
+        (self.now)().saturating_sub(self.touched) >= pull_request::IDLE_AFTER
+    }
+
+    /// As T3 Code, on the user's return what was read a while before is read again.
+    fn returned(&mut self, app: &App) {
+        let now = (self.now)();
+        let stale: Vec<u64> =
+            self.pull_request_panes.iter().filter(|(_, pane)| pane.stale(now)).map(|(number, _)| *number).collect();
+        for number in stale {
+            self.read_pull_request(app, number);
+        }
+    }
+
+    fn touch(&mut self, app: &App) {
+        let away = self.away();
+        self.touched = (self.now)();
+        if away {
+            self.returned(app);
+        }
+    }
+
+    fn pull_request_key(&mut self, app: &App, number: u64, key: &KeyEvent, back: bool) -> bool {
+        let Some(pane) = self.pull_request_panes.get(&number) else { return false };
+        if back || key.matches("escape") {
+            self.close_companion(app, Companion::PullRequest(number));
+            return true;
+        }
+        if key.matches("r") {
+            self.read_pull_request(app, number);
+        } else {
+            pane.scroll_key(key);
+        }
+        self.draw_pull_request(app, number);
+        !key.matches("ctrl+c")
+    }
+
+    /// Its bar names it as the details do, and says how it stands as last read.
+    fn draw_pull_request(&mut self, app: &App, number: u64) {
+        let theme = app.theme();
+        let lit = self.keys_in() == Some(Companion::PullRequest(number));
+        let bindings = self.keys.borrow();
+        let works = |command| self.works(app, command);
+        let key = |command| bindings.hint(command, keys::entry_of(command).hint, works);
+        let Some(pane) = self.pull_request_panes.get(&number) else { return };
+        let hints = [
+            Some(Hint::own("esc", "close")),
+            Some(Hint::own("r", "read again")),
+            pane.scrolls().then(|| Hint::own("pgup pgdn", "scroll")),
+            key(Command::Threads),
+            Some(Hint::own("ctrl+c", "quit")),
+            key(Command::NextPane),
+        ];
+        let hints: Vec<Hint> = hints.into_iter().flatten().collect();
+        drop(bindings);
+        // Until it is read, what the daemon last synced of it stands in.
+        let conversation = match &self.shown {
+            Shown::Thread(conversation) => Some(conversation.borrow()),
+            Shown::New(_) => None,
+        };
+        let linked = conversation.as_ref().and_then(|conversation| conversation.thread().shown_pull_request(number));
+        let synced = linked.and_then(|link| link.snapshot.as_ref()).map(|snapshot| snapshot.title.as_str());
+        let title = match pane.title().or(synced) {
+            Some(title) => format!("#{number} {}", one_line(app, title)),
+            None => format!("Pull request #{number}"),
+        };
+        let standing = pane.standing().or(linked.and_then(PullRequestLink::standing));
+        drop(conversation);
+        let status = match (self.disconnected.get(&self.on), standing) {
+            (Some(disconnected), _) => down_word(disconnected),
+            (None, Some(standing)) => standing_word(standing, &theme).0,
+            (None, None) => "reading",
+        };
+        let now = (self.now)();
+        if let Some(pane) = self.pull_request_panes.get_mut(&number) {
+            pane.draw(app, &title, status, lit, hints, now);
         }
     }
 
@@ -4337,6 +4552,7 @@ impl Screen {
         let (children, ended) = (self.children(), !thread.terminal && self.reachable());
         kept.map(|companion| match companion {
             Companion::Terminal if ended => None,
+            Companion::PullRequest(number) if thread.shown_pull_request(number).is_none() => None,
             companion => companion.map_child(|task| {
                 let id = children.of(thread.tasks.iter().find(|named| named.id == task)?)?;
                 (!self.list.has_listed(id.machine) || self.list.summary(id).is_some()).then_some(id)
@@ -4426,6 +4642,11 @@ impl Screen {
                     pane.view.detach();
                 }
             }
+            Companion::PullRequest(number) => {
+                if let Some(pane) = self.pull_request_panes.remove(&number) {
+                    pane.view.detach();
+                }
+            }
             Companion::Changes | Companion::Launcher => {}
         }
     }
@@ -4452,23 +4673,44 @@ impl Screen {
         self.refused.position(Edge::Left, x).position(Edge::Top, y).width(width).bg(theme.surface).visible(true);
     }
 
-    /// After the views, the thread's children newest first, as the agents dialog lists them.
+    /// After the views, the thread's pull requests in the order linked, then its children newest first, as the agents
+    /// dialog lists them. The pull request T3 Code's panel would open takes its letter.
     fn offers(&self, app: &App) -> Vec<Offer> {
-        let views =
-            [(Companion::Changes, Command::Changes, "Changes"), (Companion::Terminal, Command::Terminal, "Terminal")];
-        let views = views.into_iter().filter(|(_, command, _)| self.works(app, *command));
-        let views = views.map(|(companion, _, name)| Offer { companion, name: name.to_owned() });
-        let mut children: Vec<Offer> = Vec::new();
+        let views = [
+            (Companion::Changes, Command::Changes, "Changes", "c"),
+            (Companion::Terminal, Command::Terminal, "Terminal", "t"),
+        ];
+        let views = views.into_iter().filter(|(_, command, ..)| self.works(app, *command));
+        let views = views.map(|(companion, _, name, letter)| Offer {
+            companion,
+            name: name.to_owned(),
+            aside: Aside::Letter(letter),
+        });
+        let mut others: Vec<Offer> = Vec::new();
         if let Shown::Thread(conversation) = &self.shown {
+            let conversation = conversation.borrow();
+            let thread = conversation.thread();
+            let current = thread.current_pull_request().map(|link| link.number);
+            for link in thread.shown_pull_requests() {
+                let title = link.snapshot.as_ref().map(|snapshot| one_line(app, &snapshot.title)).unwrap_or_default();
+                let name = if title.is_empty() {
+                    format!("Pull request #{}", link.number)
+                } else {
+                    format!("#{} {title}", link.number)
+                };
+                let aside = if current == Some(link.number) { Aside::Letter("p") } else { Aside::Kind("pull request") };
+                others.push(Offer { companion: Companion::PullRequest(link.number), name, aside });
+            }
             let reached = self.children();
-            for task in conversation.borrow().thread().tasks.iter().rev() {
+            for task in thread.tasks.iter().rev() {
                 let Some(id) = reached.of(task) else { continue };
-                if !children.iter().any(|child| child.companion == Companion::Child(id)) {
-                    children.push(Offer { companion: Companion::Child(id), name: task.title.clone() });
+                if !others.iter().any(|child| child.companion == Companion::Child(id)) {
+                    let (companion, name) = (Companion::Child(id), task.title.clone());
+                    others.push(Offer { companion, name, aside: Aside::Kind("agent") });
                 }
             }
         }
-        views.chain(children).filter(|offer| !self.panes.shows(offer.companion)).collect()
+        views.chain(others).filter(|offer| !self.panes.shows(offer.companion)).collect()
     }
 
     fn launch(&mut self, app: &App, launched: Option<Launched>) {
@@ -4477,6 +4719,7 @@ impl Screen {
             Some(Launched::Chose(Companion::Changes)) => self.run(app, Command::Changes),
             Some(Launched::Chose(Companion::Terminal)) => self.run(app, Command::Terminal),
             Some(Launched::Chose(Companion::Child(id))) => self.open_beside(app, id),
+            Some(Launched::Chose(Companion::PullRequest(number))) => self.open_pull_request(app, number),
             Some(Launched::Chose(Companion::Launcher)) | None => self.draw_companions(app),
         }
     }
@@ -4621,6 +4864,7 @@ impl Screen {
                     self.launcher.draw(app, offers, lit);
                 }
                 Companion::Child(id) => self.draw_child(app, id),
+                Companion::PullRequest(number) => self.draw_pull_request(app, number),
             }
         }
     }
@@ -4764,7 +5008,9 @@ impl Screen {
         match keys {
             None if self.find.is_open() => self.find.focus(),
             None => self.message.focus(),
-            Some(Companion::Changes | Companion::Launcher | Companion::Child(_)) => app.blur(),
+            Some(Companion::Changes | Companion::Launcher | Companion::Child(_) | Companion::PullRequest(_)) => {
+                app.blur();
+            }
             Some(Companion::Terminal) => {
                 // While it opens the terminal has no widget to take the keyboard, so the screen keeps its keys.
                 app.blur();
@@ -5685,6 +5931,12 @@ impl Screen {
         for id in unopened.copied().collect::<Vec<_>>() {
             self.open_child(app, id);
         }
+        if self.on == machine {
+            let pull_requests: Vec<u64> = self.pull_request_panes.keys().copied().collect();
+            for number in pull_requests {
+                self.read_pull_request(app, number);
+            }
+        }
         if let Shown::New(New { folder, stage: Stage::Starting(starting), .. }) = &self.shown
             && self.on == machine
             && (self.send)(machine, starting.message(folder))
@@ -5739,6 +5991,10 @@ impl Screen {
             None if let Some(Companion::Child(id)) = self.keys_in() => (
                 "Here, in the agent's pane",
                 self.child_panes.get(&id).map(|pane| pane.named.all()).unwrap_or_default(),
+            ),
+            None if let Some(Companion::PullRequest(number)) = self.keys_in() => (
+                "Here, in the pull request",
+                self.pull_request_panes.get(&number).map(|pane| pane.named.all()).unwrap_or_default(),
             ),
             None if finding => ("Here, on the page", self.named.all()),
             None => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),
