@@ -2781,7 +2781,7 @@ const CLEAR_FROM: u16 = 6;
 const INDENT: u16 = LEFT - BAR;
 
 /// Code in the colour of what went well, which a reply is full of, where OpenTUI's reads as a warning.
-fn said_colors(theme: &Theme) -> MarkdownColors {
+pub fn said_colors(theme: &Theme) -> MarkdownColors {
     MarkdownColors { code: theme.success, ..MarkdownColors::from_theme(theme) }
 }
 

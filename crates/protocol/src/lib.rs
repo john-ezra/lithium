@@ -29,6 +29,7 @@ mod local;
 mod log;
 pub mod machines;
 pub mod matching;
+mod pull_request;
 pub mod runs;
 mod schedule;
 mod search;
@@ -53,6 +54,10 @@ pub use local::{
     temporary_path_for_sockets,
 };
 pub use log::log_panics_by_place_only;
+pub use pull_request::{
+    CheckStatus, ChecksStanding, Discussion, PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict,
+    checks_standing,
+};
 pub use schedule::{
     NewSchedule, RunStatus, SHORTEST_INTERVAL, Schedule, ScheduleAct, ScheduleId, ScheduledTask, ThreadMode,
 };
@@ -67,7 +72,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 74;
+pub const PROTOCOL_VERSION: u32 = 75;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +273,16 @@ pub enum ClientMessage {
         request: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<ItemId>,
+    },
+    /// Read through the user's own `gh` in the thread's folder, as he signed it in. The answer names `request` and may
+    /// come after answers to later requests; an unknown thread, or a pull request GitHub did not give, gets a
+    /// [`DaemonMessage::NoPullRequest`].
+    PullRequest {
+        thread: ThreadId,
+        request: u64,
+        host: String,
+        repository: String,
+        number: u64,
     },
     /// The answer names `request` and may come after answers to later requests. A second answer with the same `request`
     /// follows if a fetch of the upstream, started or found under way by the asking, ends within seconds and changes
@@ -670,6 +685,16 @@ pub enum DaemonMessage {
         reason: String,
     },
     NoDiff {
+        thread: ThreadId,
+        request: u64,
+        reason: String,
+    },
+    PullRequest {
+        thread: ThreadId,
+        request: u64,
+        pull_request: Box<PullRequestDetail>,
+    },
+    NoPullRequest {
         thread: ThreadId,
         request: u64,
         reason: String,
@@ -1527,6 +1552,15 @@ pub enum PullRequestStanding {
 }
 
 impl PullRequestStanding {
+    pub fn of(state: PullRequestState, is_draft: bool) -> Self {
+        match state {
+            PullRequestState::Open if is_draft => Self::Draft,
+            PullRequestState::Open => Self::Open,
+            PullRequestState::Merged => Self::Merged,
+            PullRequestState::Closed => Self::Closed,
+        }
+    }
+
     pub fn is_open(self) -> bool {
         matches!(self, Self::Open | Self::Draft)
     }
@@ -1534,12 +1568,7 @@ impl PullRequestStanding {
 
 impl PullRequestSnapshot {
     pub fn standing(&self) -> PullRequestStanding {
-        match self.state {
-            PullRequestState::Open if self.is_draft => PullRequestStanding::Draft,
-            PullRequestState::Open => PullRequestStanding::Open,
-            PullRequestState::Merged => PullRequestStanding::Merged,
-            PullRequestState::Closed => PullRequestStanding::Closed,
-        }
+        PullRequestStanding::of(self.state, self.is_draft)
     }
 }
 

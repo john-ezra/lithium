@@ -1,16 +1,20 @@
 //! The column takes no key. It says what the session row says, in the row's words: where it says all of that, the page
 //! leaves the row out, and where it has too few rows for all of it, it leaves all of it to the row, so that nothing is
-//! said twice.
+//! said twice. A click on a pull request opens it beside the thread, as the "New pane" chooser does by key.
 
 use crate::agents::{self, Agent, Lineage};
+use crate::click::{Click, Clicked, Clicks};
 use crate::fit::{columns, cut_end, one_line, wrapped_within};
 use crate::frame::Room;
 use crate::limits::{self, Fill, Gauge, Gauged, NOT_YET_KNOWN};
 use crate::list::{Stands, standing_word};
+use crate::pull_request::PullRequestId;
 use lithium_protocol::{Account, BackgroundCommand, Context, Limits, Thread, ThreadState};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub struct Said<'a> {
     /// None for a thread yet to start.
@@ -28,6 +32,9 @@ pub struct Details {
     pub view: View,
     text: Text,
     room: Room,
+    among: u64,
+    /// The pull request each row drawn opens.
+    opens: Rc<RefCell<Vec<Option<PullRequestId>>>>,
 }
 
 /// As opencode's side panel has them.
@@ -57,16 +64,29 @@ struct Section {
     indent: usize,
     /// Shown whole after the list, or not at all.
     tail: Vec<Line>,
+    /// The pull request each entry opens; empty where the entries open nothing.
+    opens: Vec<PullRequestId>,
     /// Whether the session row says it too.
     in_session: bool,
 }
 
 impl Details {
-    pub fn new(app: &App, room: &Room) -> Self {
+    pub fn new(app: &App, room: &Room, clicks: &Clicks) -> Self {
         let text = Text::new(app, "").wrap(WrapMode::None);
         let view = View::new(app).shrink(0.0).padding_x(MARGIN).padding_y(1);
         let view = view.overflow(Overflow::Hidden).child(&text).visible(false);
-        Self { view, text, room: room.clone() }
+        let (among, opens) = (clicks.rows(), Rc::new(RefCell::new(Vec::new())));
+        let drawn = opens.clone();
+        clicks.within(&text, move |rect, _, y| {
+            let at = usize::try_from(i64::from(y) - rect.screen_y as i64).ok()?;
+            drawn.borrow().get(at).copied().flatten().map(|_| Click::Row(Clicked { among, at }))
+        });
+        Self { view, text, room: room.clone(), among, opens }
+    }
+
+    /// The pull request a click on the row opens.
+    pub fn pointed(&self, row: Clicked) -> Option<PullRequestId> {
+        (row.among == self.among).then(|| self.opens.borrow().get(row.at).copied().flatten()).flatten()
     }
 
     /// Returns whether what the session row would say is in it. Where the rows run out the last sections give way, and
@@ -85,6 +105,8 @@ impl Details {
             sections.retain(|section| !section.in_session);
             lines = pen.fitted(&sections, rows).0;
         }
+        let (lines, opens): (Vec<Line>, Vec<Option<PullRequestId>>) = lines.into_iter().unzip();
+        *self.opens.borrow_mut() = opens;
         let parted: Span<'static> = "\n".into();
         self.text.set_text(lines.join(&parted));
         in_session
@@ -93,15 +115,16 @@ impl Details {
 
 impl Section {
     fn whole(head: Vec<Line>, in_session: bool) -> Self {
-        Self { head, entries: Vec::new(), most: 0, indent: 0, tail: Vec::new(), in_session }
+        Self { head, entries: Vec::new(), most: 0, indent: 0, tail: Vec::new(), opens: Vec::new(), in_session }
     }
 
-    /// None if it cannot show in `room` rows.
-    fn within(&self, pen: &Pen, room: usize) -> Option<Vec<Line>> {
+    /// None if it cannot show in `room` rows. Each row comes with the pull request it opens.
+    fn within(&self, pen: &Pen, room: usize) -> Option<Vec<(Line, Option<PullRequestId>)>> {
         let room = room.checked_sub(self.head.len() + self.tail.len())?;
-        let mut lines = self.head.clone();
+        let plain = |lines: &[Line]| lines.iter().cloned().map(|line| (line, None)).collect::<Vec<_>>();
+        let mut lines = plain(&self.head);
         if self.entries.is_empty() {
-            lines.extend(self.tail.iter().cloned());
+            lines.extend(plain(&self.tail));
             return Some(lines);
         }
         let fits = |shown: &usize| {
@@ -109,12 +132,14 @@ impl Section {
             rows + usize::from(*shown < self.entries.len()) <= room
         };
         let shown = (1..=self.entries.len().min(self.most)).rev().find(fits)?;
-        lines.extend(self.entries[..shown].iter().flatten().cloned());
+        for (at, entry) in self.entries[..shown].iter().enumerate() {
+            lines.extend(entry.iter().cloned().map(|line| (line, self.opens.get(at).copied())));
+        }
         let rest = self.entries.len() - shown;
         if rest > 0 {
-            lines.push(pen.muted(&format!("{:indent$}{rest} more", "", indent = self.indent)));
+            lines.push((pen.muted(&format!("{:indent$}{rest} more", "", indent = self.indent)), None));
         }
-        lines.extend(self.tail.iter().cloned());
+        lines.extend(plain(&self.tail));
         Some(lines)
     }
 }
@@ -127,13 +152,13 @@ struct Pen<'a> {
 
 impl Pen<'_> {
     /// Returns the rows, and how many sections they hold.
-    fn fitted(&self, sections: &[Section], rows: usize) -> (Vec<Line>, usize) {
-        let (mut lines, mut drawn): (Vec<Line>, usize) = (Vec::new(), 0);
+    fn fitted(&self, sections: &[Section], rows: usize) -> (Vec<(Line, Option<PullRequestId>)>, usize) {
+        let (mut lines, mut drawn): (Vec<(Line, Option<PullRequestId>)>, usize) = (Vec::new(), 0);
         for section in sections {
             let gap = usize::from(!lines.is_empty());
             let room = rows.checked_sub(lines.len() + gap);
             let Some(shown) = room.and_then(|room| section.within(self, room)) else { break };
-            lines.extend(std::iter::repeat_n(Line::new(), gap));
+            lines.extend(std::iter::repeat_n((Line::new(), None), gap));
             lines.extend(shown);
             drawn += 1;
         }
@@ -216,7 +241,8 @@ impl Pen<'_> {
         };
         let entries: Vec<Vec<Line>> = accounts.iter().filter_map(entry).collect();
         let head = vec![self.heading("Limits", None)];
-        let listed = Section { head, entries, most: usize::MAX, indent: 0, tail: Vec::new(), in_session: false };
+        let (most, tail, opens) = (usize::MAX, Vec::new(), Vec::new());
+        let listed = Section { head, entries, most, indent: 0, tail, opens, in_session: false };
         (!listed.entries.is_empty()).then_some(listed)
     }
 
@@ -242,10 +268,12 @@ impl Pen<'_> {
             let title = title.filter(|title| !title.is_empty()).map(|title| self.muted(&title));
             [named.into_iter().flatten().collect()].into_iter().chain(title).collect()
         };
-        let entries: Vec<Vec<Line>> = thread.shown_pull_requests().iter().map(entry).collect();
+        let shown = thread.shown_pull_requests();
+        let entries: Vec<Vec<Line>> = shown.iter().map(entry).collect();
+        let opens = shown.iter().map(PullRequestId::of).collect();
         let head = vec![self.heading("Pull requests", None)];
-        let listed =
-            Section { head, entries, most: PULL_REQUESTS_MOST, indent: 0, tail: Vec::new(), in_session: false };
+        let (most, tail) = (PULL_REQUESTS_MOST, Vec::new());
+        let listed = Section { head, entries, most, indent: 0, tail, opens, in_session: false };
         (!listed.entries.is_empty()).then_some(listed)
     }
 
@@ -301,7 +329,7 @@ impl Pen<'_> {
             }
         };
         let most = lineage.related.len() + agents::FIRST_SHOWN;
-        Some(Section { head, entries, most, indent: MARK_COLUMNS, tail, in_session: false })
+        Some(Section { head, entries, most, indent: MARK_COLUMNS, tail, opens: Vec::new(), in_session: false })
     }
 
     fn commands(&self, thread: &Thread) -> Option<Section> {
@@ -312,7 +340,8 @@ impl Pen<'_> {
         let entries: Vec<Vec<Line>> = thread.commands.iter().map(entry).collect();
         let running = format!("{} running", entries.len()).fg(theme.muted);
         let head = vec![self.heading("Commands", Some(running))];
-        let listed = Section { head, entries, most: COMMANDS_MOST, indent: 0, tail: Vec::new(), in_session: false };
+        let (most, tail, opens) = (COMMANDS_MOST, Vec::new(), Vec::new());
+        let listed = Section { head, entries, most, indent: 0, tail, opens, in_session: false };
         (!listed.entries.is_empty()).then_some(listed)
     }
 
