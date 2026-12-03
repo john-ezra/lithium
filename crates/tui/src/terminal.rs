@@ -585,7 +585,8 @@ mod tests {
         assert_eq!(while_hidden, []);
         assert_eq!(shown.len(), 1, "{shown:?}");
         assert_eq!(back_hidden, []);
-        assert!(sizes(&sent).iter().all(|size| *size == shown[0]), "{:?}", sent.borrow());
+        let opened = sizes(&sent);
+        assert!(!opened.is_empty() && opened.iter().all(|size| *size == shown[0]), "{:?}", sent.borrow());
     }
 
     #[test]

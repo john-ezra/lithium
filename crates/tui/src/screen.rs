@@ -5019,11 +5019,20 @@ impl Screen {
                     self.followed.insert(id, thread);
                     return self.refresh(app);
                 }
+                let ended = !thread.terminal;
                 self.install(app, machine, thread);
                 if let Some(conversation) = self.conversation_of(id) {
                     conversation.borrow_mut().set_reachable(app, true);
                     if let Some(follow) = self.terminal.follow_again(id.id) {
                         (self.send)(machine, follow);
+                    }
+                }
+                // A terminal pane kept while the link was down that never opened is gone with its shell, as one
+                // restored then would have been.
+                if ended && self.shown_id() == Some(id) && self.terminal.thread() != Some(id.id) {
+                    let (middle, height) = self.panes_room(app);
+                    if self.panes.close(Companion::Terminal, middle, height) {
+                        self.release_companion(Companion::Terminal);
                     }
                 }
                 // The daemon takes each message once, however many times it comes.
