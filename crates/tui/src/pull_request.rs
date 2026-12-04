@@ -485,7 +485,7 @@ impl PullRequestPane {
                 }
             }
             // The rest are the box's to take, but while it posts.
-            Asking::Write(_) => return (!idle, None),
+            Asking::Write(_) => return (!idle && !key.matches("ctrl+c"), None),
             _ => return (!key.matches("ctrl+c"), None),
         };
         // A box being written in stays until what it holds is posted, so that a failure loses none of it.
@@ -664,6 +664,9 @@ impl PullRequestPane {
         self.changes.view.visible(self.face == Face::Changes);
         self.draw_asking(app, inside);
         self.draw_said(app);
+        if self.face == Face::Summary {
+            self.draw_body(app, theme, width, now);
+        }
         let keys = match (self.face, &self.asking) {
             (_, Some(asking)) => {
                 let hints = match asking {
@@ -723,8 +726,11 @@ impl PullRequestPane {
         self.keys.height(u16::try_from(self.named.rows()).unwrap_or(u16::MAX));
         if self.face == Face::Changes {
             self.changes.draw(app);
-            return;
         }
+    }
+
+    /// The review threads it builds, and the mark left on one still there, are what the keys line then offers.
+    fn draw_body(&mut self, app: &App, theme: Theme, width: u16, now: u64) {
         theme::scrollbars(&self.scroll, &theme);
         let built = Built {
             read: self.read.clone(),

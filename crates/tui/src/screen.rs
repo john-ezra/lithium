@@ -1423,6 +1423,10 @@ impl Screen {
                     ThreadEvent::PullRequestFound { found: Some(found) } if let Some(snapshot) = &found.snapshot => {
                         self.synced(app, PullRequestId::of(found), snapshot);
                     }
+                    // Its pane offers to start or stop the watch by how the thread holds it.
+                    ThreadEvent::PullRequestWatched { host, repository, number, .. } => {
+                        self.draw_pull_request(app, PullRequestId::named(host, repository, *number));
+                    }
                     _ => {}
                 }
                 if let ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. } = event
