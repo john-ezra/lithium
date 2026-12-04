@@ -1,7 +1,8 @@
-//! What passes through a terminal is content, as the conversation is: none of it reaches the daemon's log. What a
-//! terminal showed is kept only while it runs, and then only until each follower present at its end has been handed its
-//! last screen or has left. A follower that falls behind is sent the screen as it stands instead of what it missed, so
-//! the screen's size bounds what it is sent however much was written.
+//! What passes through a terminal is content, as the conversation is: none of it reaches the daemon's log or its disk.
+//! What a terminal showed is kept, in memory, only while it runs, and then only until each follower present at its end
+//! has been handed its last screen or has left. A follower that falls behind is sent the screen and its history as they
+//! stand instead of what it missed, so the history's bounds and the screen's size bound what it is sent however much
+//! was written.
 
 mod pty;
 mod screen;
