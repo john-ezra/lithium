@@ -78,6 +78,8 @@ pub(crate) fn earlier() -> Thread {
         folder: "/home/someone/project".to_owned(),
         tasks: Vec::new(),
         delegated_from: None,
+        forked_from: None,
+        inherited_turns: Vec::new(),
         turns: vec![ItemId(0)],
         turn_ends: Default::default(),
         issues: Vec::new(),
