@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// Each file comes once, in the order Git gives them, the files Git does not track last.
+/// Each file comes once, in the order Git gives them, the files Git does not track last; a pull request's, in the order
+/// GitHub gives them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diff {
     pub since: Since,
@@ -18,6 +19,8 @@ pub enum Since {
     Now(String),
     /// From the checkpoint before the turn this item opened to the one after it.
     Turn(crate::ItemId),
+    /// A pull request's, as GitHub gives them: from where its branch left the branch it merges into, to its head.
+    PullRequest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

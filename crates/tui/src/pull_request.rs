@@ -1,7 +1,11 @@
-//! One of the thread's pull requests beside it, as T3 Code's pull request tab summarizes one, read through the user's
-//! own `gh` and read again as often as T3 Code reads it. It takes no key that changes the pull request.
+//! One of the thread's pull requests beside it, read through the user's own `gh` and read again as often as T3 Code
+//! reads it. It has two faces, as T3 Code's pull request panel has its summary and its code tabs: the pull request
+//! summarized, and its changes as GitHub gives them, drawn as the changes pane draws a thread's. It takes no key that
+//! changes the pull request.
 
+use crate::click::{Clicked, Clicks, Pointed};
 use crate::conversation::said_colors;
+use crate::diff_view::DiffView;
 use crate::fit::{columns, cut_end, one_line, shown_reason};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -10,8 +14,8 @@ use crate::limits::duration;
 use crate::list::standing_word;
 use crate::theme;
 use lithium_protocol::{
-    CheckStatus, ChecksStanding, Discussion, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
-    PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, Verdict, checks_standing,
+    CheckStatus, ChecksStanding, Diff, Discussion, PullRequestCheck, PullRequestDetail, PullRequestLink,
+    PullRequestSnapshot, PullRequestStanding, PullRequestState, Remark, Reviewer, Thread, Verdict, checks_standing,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -111,9 +115,11 @@ pub struct PullRequestPane {
     status: Text,
     scroll: ScrollBox,
     column: View,
+    changes: DiffView,
     keys: Text,
     pub named: KeysLine,
     room: Room,
+    face: Face,
     read: Option<PullRequestDetail>,
     /// Why the last read gave nothing, in words for the user.
     failed: Option<String>,
@@ -122,6 +128,22 @@ pub struct PullRequestPane {
     asked_at: u64,
     /// What the body was last built from, so that it is built again only when that changes.
     built: Option<Built>,
+    /// The latest request for its changes; none until they first show.
+    changes_asked: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Face {
+    Summary,
+    Changes,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// The pull request, and its changes if they have been read.
+    Read,
+    /// Its changes, shown for the first time.
+    Changes,
 }
 
 #[derive(Clone, PartialEq)]
@@ -135,7 +157,7 @@ struct Built {
 }
 
 impl PullRequestPane {
-    pub fn new(app: &App, named: KeysLine) -> Self {
+    pub fn new(app: &App, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let bar =
@@ -143,12 +165,33 @@ impl PullRequestPane {
         let column = View::new(app).column().gap(1).padding_x(1);
         let scroll = ScrollBox::new(app).grow(1.0).focusable(false);
         scroll.add(&column);
+        let room = Room::new(0, 0);
+        let changes = DiffView::new(app, &room, &named, clicks);
+        changes.view.visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
         named.clicked_in(&keys);
-        let view = View::new(app).column().child(&bar).child(&scroll).child(&keys).visible(false);
-        let room = Room::new(0, 0);
-        let (read, failed, asked, built) = (None, None, None, None);
-        Self { view, bar, title, status, scroll, column, keys, named, room, read, failed, asked, asked_at: 0, built }
+        let view = View::new(app).column().child(&bar).child(&scroll).child(&changes.view).child(&keys).visible(false);
+        let (read, failed, asked, built, changes_asked) = (None, None, None, None, None);
+        let face = Face::Summary;
+        Self {
+            view,
+            bar,
+            title,
+            status,
+            scroll,
+            column,
+            changes,
+            keys,
+            named,
+            room,
+            face,
+            read,
+            failed,
+            asked,
+            asked_at: 0,
+            built,
+            changes_asked,
+        }
     }
 
     pub fn room(&self) -> &Room {
@@ -159,17 +202,47 @@ impl PullRequestPane {
         (self.asked, self.asked_at) = (Some(request), now);
     }
 
-    /// Only the latest request's answer is taken. One that failed leaves an earlier read in place.
-    pub fn answered(&mut self, app: &App, request: u64, said: Result<&PullRequestDetail, &str>) -> bool {
+    /// Only the latest request's answer is taken, which then says whether to read the changes again: they have been
+    /// read, and the pull request has changed since it was last read, as T3 Code reads its code tab again when the pull
+    /// request's time of change moves. One that failed leaves an earlier read in place.
+    pub fn answered(&mut self, app: &App, request: u64, said: Result<&PullRequestDetail, &str>) -> Option<bool> {
         if self.asked != Some(request) {
-            return false;
+            return None;
         }
         self.asked = None;
         match said {
-            Ok(read) => (self.read, self.failed) = (Some(read.clone()), None),
-            Err(why) => self.failed = Some(format!("Cannot read it: {}", shown_reason(app, why))),
+            Ok(read) => {
+                let moved = self.read.as_ref().is_some_and(|was| was.updated != read.updated);
+                (self.read, self.failed) = (Some(read.clone()), None);
+                Some(moved && self.reads_changes())
+            }
+            Err(why) => {
+                self.failed = Some(format!("Cannot read it: {}", shown_reason(app, why)));
+                Some(false)
+            }
         }
-        true
+    }
+
+    /// Once its changes have first shown.
+    pub fn reads_changes(&self) -> bool {
+        self.changes_asked.is_some()
+    }
+
+    /// The file chosen stays chosen by its path if the answer still has it.
+    pub fn ask_changes(&mut self, request: u64) {
+        self.changes_asked = Some(request);
+        self.changes.read(true);
+    }
+
+    /// Only the latest request's first answer is taken.
+    pub fn changes_answered(&mut self, app: &App, request: u64, said: Result<&Diff, &str>) -> bool {
+        self.changes_asked == Some(request) && self.changes.answered(app, said)
+    }
+
+    pub fn changes_unanswered(&mut self, app: &App, why: &str) {
+        if self.reads_changes() {
+            self.changes.unanswered(app, why);
+        }
     }
 
     pub fn unanswered(&mut self, app: &App, why: &str) {
@@ -210,7 +283,33 @@ impl PullRequestPane {
         self.read.as_ref().map(|read| read.title.as_str())
     }
 
-    pub fn scroll_key(&self, key: &KeyEvent) -> bool {
+    /// Its own keys: the rest, the screen's.
+    pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Asked> {
+        if key.matches("r") {
+            return Some(Asked::Read);
+        }
+        if key.matches("c") {
+            self.face = match self.face {
+                Face::Summary => Face::Changes,
+                Face::Changes => Face::Summary,
+            };
+            return (self.face == Face::Changes && !self.reads_changes()).then_some(Asked::Changes);
+        }
+        match self.face {
+            Face::Summary => self.scroll_key(key),
+            Face::Changes => self.changes.key(app, key),
+        }
+        None
+    }
+
+    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+        match self.face {
+            Face::Summary => None,
+            Face::Changes => self.changes.point(row),
+        }
+    }
+
+    fn scroll_key(&self, key: &KeyEvent) {
         let rows = f64::from(self.scroll.rect().height.max(1.0));
         let page = (rows - 2.0).max(1.0);
         match () {
@@ -220,17 +319,22 @@ impl PullRequestPane {
             () if key.matches("down") || key.matches("ctrl+down") => drop(self.scroll.scroll_by(0.0, 1.0)),
             () if key.matches("home") || key.matches("ctrl+home") => drop(self.scroll.scroll_to(0.0, 0.0)),
             () if key.matches("end") || key.matches("ctrl+end") => drop(self.scroll.scroll_to_bottom()),
-            () => return false,
+            () => {}
         }
-        true
     }
 
-    pub fn scrolls(&self) -> bool {
+    fn scrolls(&self) -> bool {
         self.scroll.content_view().rect().height > self.scroll.rect().height
     }
 
-    /// `now` is in seconds since the Unix epoch.
-    pub fn draw(&mut self, app: &App, title: &str, status: &str, lit: bool, hints: Vec<Hint>, now: u64) {
+    /// What its bar says on the changes face, which shows them, rather than how the pull request stands.
+    pub fn changes_status(&self) -> Option<String> {
+        (self.face == Face::Changes).then(|| self.changes.status())
+    }
+
+    /// `others` are the screen's keys for the projects and the next pane. `now` is in seconds since the Unix epoch.
+    pub fn draw(&mut self, app: &App, title: &str, status: &str, lit: bool, others: [Option<Hint>; 2], now: u64) {
+        let [threads, next] = others;
         let theme = app.theme();
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let (width, _) = self.room.size();
@@ -240,8 +344,42 @@ impl PullRequestPane {
         let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
         self.title.fg(words).set_text(cut_end(app, title, room));
         self.status.fg(words).set_text(status);
-        self.keys.fg(theme.muted).set_text(self.named.row(app, hints, usize::from(width)));
+        self.scroll.visible(self.face == Face::Summary);
+        self.changes.view.visible(self.face == Face::Changes);
+        let keys = match self.face {
+            Face::Summary => {
+                let hints = [
+                    Some(Hint::own("esc", "close")),
+                    Some(Hint::own("c", "changes")),
+                    Some(Hint::own("r", "read again")),
+                    self.scrolls().then(|| Hint::own("pgup pgdn", "scroll")),
+                    threads,
+                    Some(Hint::own("ctrl+c", "quit")),
+                    next,
+                ];
+                self.named.row(app, hints.into_iter().flatten().collect(), usize::from(width))
+            }
+            Face::Changes => self.changes.keys_line(app, |own| {
+                let hints = [
+                    Some(Hint::own("esc", "close")),
+                    Some(Hint::own("c", "summary")),
+                    own.file,
+                    own.way,
+                    own.scroll,
+                    Some(Hint::own("r", "read again")),
+                    threads.clone(),
+                    Some(Hint::own("ctrl+c", "quit")),
+                    next.clone(),
+                ];
+                hints.into_iter().flatten().collect()
+            }),
+        };
+        self.keys.fg(theme.muted).set_text(keys);
         self.keys.height(u16::try_from(self.named.rows()).unwrap_or(u16::MAX));
+        if self.face == Face::Changes {
+            self.changes.draw(app);
+            return;
+        }
         theme::scrollbars(&self.scroll, &theme);
         let built = Built { read: self.read.clone(), failed: self.failed.clone(), width, theme, minute: now / 60 };
         if self.built.as_ref() != Some(&built) {
@@ -506,4 +644,106 @@ fn plural(count: usize, noun: &str) -> String {
 fn capitalized(word: &str) -> String {
     let mut letters = word.chars();
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::*;
+    use lithium_protocol::{
+        Change, ClientMessage, Contents, DaemonMessage, Diff, FileDiff, LinkSource, PullRequestDetail, PullRequestLink,
+        PullRequestSnapshot, PullRequestState, Since, ThreadEvent,
+    };
+    use std::cell::RefCell;
+
+    fn detail(updated: u64) -> PullRequestDetail {
+        PullRequestDetail {
+            url: "https://github.com/someone/project/pull/7".to_owned(),
+            title: "Run the checks".to_owned(),
+            state: PullRequestState::Open,
+            is_draft: false,
+            author: None,
+            head_branch: "checks".to_owned(),
+            base_branch: "main".to_owned(),
+            updated: Some(updated),
+            changed_files: 1,
+            additions: 1,
+            deletions: 0,
+            labels: Vec::new(),
+            body: String::new(),
+            checks: Vec::new(),
+            reviewers: Vec::new(),
+            discussions: Vec::new(),
+            discussions_cut: false,
+        }
+    }
+
+    fn changed(path: &str) -> Diff {
+        let hunks = Contents::Hunks("@@ -0,0 +1 @@\n+one\n".to_owned());
+        let file = FileDiff { path: path.to_owned(), from: None, change: Change::Added, lines: None, contents: hunks };
+        Diff { since: Since::PullRequest, files: vec![file], cut: Vec::new() }
+    }
+
+    fn asked(sent: &RefCell<Vec<ClientMessage>>, changes: bool) -> Vec<u64> {
+        let sent = sent.borrow();
+        let asked = sent.iter().filter_map(|message| match message {
+            ClientMessage::PullRequest { request, .. } if !changes => Some(*request),
+            ClientMessage::PullRequestDiff { request, .. } if changes => Some(*request),
+            _ => None,
+        });
+        asked.collect()
+    }
+
+    #[test]
+    fn its_changes_are_read_again_once_it_is_seen_to_have_changed_and_an_older_read_never_shows() {
+        let mut thread = earlier();
+        thread.pull_requests = vec![PullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "someone/project".to_owned(),
+            number: 7,
+            url: "https://github.com/someone/project/pull/7".to_owned(),
+            source: LinkSource::Agent,
+            snapshot: None,
+            watch: None,
+            linked: None,
+        }];
+        let (app, sent) = showing(COVERED, 24, thread);
+        let give = |message: DaemonMessage| {
+            app.proxy().send(message).unwrap();
+            settled(&app)
+        };
+        let read = |updated: u64| {
+            let request = *asked(&sent, false).last().expect("the pull request was asked for");
+            give(DaemonMessage::PullRequest { thread: THREAD, request, pull_request: Box::new(detail(updated)) })
+        };
+        let synced = |title: &str| {
+            let snapshot = PullRequestSnapshot {
+                state: PullRequestState::Open,
+                title: title.to_owned(),
+                head_branch: "checks".to_owned(),
+                base_branch: "main".to_owned(),
+                is_draft: false,
+                ended: None,
+            };
+            let (host, repository) = ("github.com".to_owned(), "someone/project".to_owned());
+            give(event(ThreadEvent::PullRequestSynced { host, repository, number: 7, snapshot }))
+        };
+        app.press("alt+p");
+        read(1000);
+        app.press("c");
+        settled(&app);
+        let first = asked(&sent, true)[0];
+        give(DaemonMessage::PullRequestDiff { thread: THREAD, request: first, diff: changed("before.rs") });
+        synced("Renamed");
+        let unchanged = read(1000);
+        synced("Renamed again");
+        read(2000);
+        let late = give(DaemonMessage::PullRequestDiff { thread: THREAD, request: first, diff: changed("late.rs") });
+        let second = *asked(&sent, true).last().unwrap();
+        let after = give(DaemonMessage::PullRequestDiff { thread: THREAD, request: second, diff: changed("after.rs") });
+
+        assert!(unchanged.contains("before.rs"), "{unchanged}");
+        assert_eq!(asked(&sent, true).len(), 2);
+        assert!(!late.contains("late.rs"), "{late}");
+        assert!(after.contains("after.rs"), "{after}");
+    }
 }

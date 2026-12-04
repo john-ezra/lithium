@@ -16,8 +16,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// Covers what Git prints of the files it tracks and what the daemon reads of those it does not, together, and caps
-/// what is sent.
-const LONGEST: usize = 4 * 1024 * 1024;
+/// what is sent; a pull request's patch, which the same view shows, is read as far as this.
+pub(crate) const LONGEST: usize = 4 * 1024 * 1024;
 
 /// Caps both what is read of one file Git does not track and the change sent for any one file.
 const LONGEST_FILE: usize = 256 * 1024;
@@ -102,6 +102,121 @@ impl Git {
         let cut = if tracked.cut { vec![Cut::Long { bytes: LONGEST as u64, every_file }] } else { Vec::new() };
         Ok(Diff { since: Since::Turn(turn), files: shown(files.into_iter().map(|named| named.file).collect()), cut })
     }
+}
+
+/// A pull request's patch as GitHub gives it, which is Git's with no listing before it, so each file's kind of change,
+/// paths, and count of lines are read from its own section. A patch `cut` ends within its last section, and whatever
+/// followed it is not listed.
+pub(crate) fn pull_request_diff(patch: &[u8], cut: bool) -> Diff {
+    let mut sections = sections(patch);
+    // A section cut within its first line names no file for certain.
+    let unread = cut.then(|| sections.pop()).flatten().filter(|section| section.contains(&b'\n'));
+    let mut files: Vec<FileDiff> = sections.into_iter().filter_map(patched).collect();
+    files.extend(unread.and_then(patched).map(|file| FileDiff { lines: None, contents: Contents::Unread, ..file }));
+    let cut = if cut { vec![Cut::Long { bytes: LONGEST as u64, every_file: false }] } else { Vec::new() };
+    Diff { since: Since::PullRequest, files: shown(files), cut }
+}
+
+/// Its paths are read where Git writes them whole: the lines naming a rename or copy, then those that open the hunks,
+/// then, for a file with neither, the line that heads it, which names the file twice.
+fn patched(section: &[u8]) -> Option<FileDiff> {
+    let mut lines = section.split(|byte| *byte == b'\n');
+    let header = lines.next()?.strip_prefix(b"diff --git ")?;
+    let (mut old, mut new) = headed(header).unzip();
+    let (mut change, mut binary) = (Change::Modified, false);
+    for line in lines.take_while(|line| !line.starts_with(b"@@")) {
+        let after = |prefix: &[u8]| line.strip_prefix(prefix).map(unquoted);
+        if line.starts_with(b"new file mode ") {
+            change = Change::Added;
+        } else if line.starts_with(b"deleted file mode ") {
+            change = Change::Deleted;
+        } else if let Some(path) = after(b"rename from ").or_else(|| after(b"copy from ")) {
+            change = if line.starts_with(b"rename") { Change::Renamed } else { Change::Copied };
+            old = Some(path);
+        } else if let Some(path) = after(b"rename to ").or_else(|| after(b"copy to ")) {
+            new = Some(path);
+        } else if let Some(path) = line.strip_prefix(b"--- ").and_then(|path| opened(path, b"a/")) {
+            old = Some(path);
+        } else if let Some(path) = line.strip_prefix(b"+++ ").and_then(|path| opened(path, b"b/")) {
+            new = Some(path);
+        } else if line.starts_with(b"Binary files ") || line == b"GIT binary patch" {
+            binary = true;
+        }
+    }
+    let text = |path: Vec<u8>| String::from_utf8_lossy(&path).into_owned();
+    let (path, from) = match change {
+        Change::Deleted => (old.or(new)?, None),
+        Change::Renamed | Change::Copied => (new?, old),
+        _ => (new.or(old)?, None),
+    };
+    let (lines, contents) = match binary {
+        true => (None, Contents::Binary),
+        false => {
+            let hunks = hunks(section);
+            let counted = |mark: char| hunks.lines().filter(|line| line.starts_with(mark)).count() as u64;
+            (Some(Lines { added: counted('+'), removed: counted('-') }), Contents::Hunks(hunks))
+        }
+    };
+    Some(FileDiff { path: text(path), from: from.map(text), change, lines, contents })
+}
+
+/// The path a line opening the hunks names after its `prefix`, or `None` for `/dev/null`. Git ends the line with a tab
+/// where the path holds a space.
+fn opened(path: &[u8], prefix: &[u8]) -> Option<Vec<u8>> {
+    let path = unquoted(path.strip_suffix(b"\t").unwrap_or(path));
+    path.strip_prefix(prefix).map(<[u8]>::to_vec)
+}
+
+/// The paths `a/<path> b/<path>` of a file neither renamed nor copied, the same on both sides.
+fn headed(header: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if header.starts_with(b"\"") {
+        let mut end = 1;
+        while let Some(byte) = header.get(end) {
+            match byte {
+                b'\\' => end += 2,
+                b'"' => break,
+                _ => end += 1,
+            }
+        }
+        end += 1;
+        let old = unquoted(header.get(..end)?);
+        let new = unquoted(header.get(end + 1..)?);
+        return Some((old.strip_prefix(b"a/")?.to_vec(), new.strip_prefix(b"b/")?.to_vec()));
+    }
+    let half = header.len().checked_sub(1)? / 2;
+    let (old, new) = (&header[..half], header.get(half + 1..)?);
+    let (old, new) = (old.strip_prefix(b"a/")?, new.strip_prefix(b"b/")?);
+    (header[half] == b' ' && old == new).then(|| (old.to_vec(), new.to_vec()))
+}
+
+/// The inverse of [`quoted`]; a path not in quotes is as written.
+fn unquoted(path: &[u8]) -> Vec<u8> {
+    let Some(inside) = path.strip_prefix(b"\"").and_then(|path| path.strip_suffix(b"\"")) else { return path.to_vec() };
+    let mut plain = Vec::with_capacity(inside.len());
+    let mut bytes = inside.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            plain.push(byte);
+            continue;
+        }
+        plain.push(match bytes.next() {
+            Some(b'a') => 0x07,
+            Some(b'b') => 0x08,
+            Some(b't') => b'\t',
+            Some(b'n') => b'\n',
+            Some(b'v') => 0x0b,
+            Some(b'f') => 0x0c,
+            Some(b'r') => b'\r',
+            Some(digit @ b'0'..=b'7') => {
+                let rest: Vec<u8> = bytes.by_ref().take(2).collect();
+                let digits = [digit].into_iter().chain(rest);
+                digits.fold(0u8, |value, digit| value.wrapping_mul(8).wrapping_add(digit.wrapping_sub(b'0')))
+            }
+            Some(other) => other,
+            None => b'\\',
+        });
+    }
+    plain
 }
 
 fn shown(mut files: Vec<FileDiff>) -> Vec<FileDiff> {
@@ -639,6 +754,47 @@ mod tests {
             assert!(matches!(files[0].contents, Contents::Hunks(_)));
             assert_eq!(files[1].contents, Contents::Unread, "ended at {within}");
         }
+    }
+
+    /// As GitHub gives a pull request's: a file renamed with a line changed, a binary file added, a file deleted, a file
+    /// whose quoted name only the line heading it gives, and a file the patch was cut within.
+    const PULL_REQUEST: &[u8] = b"diff --git a/old.rs b/new.rs\nsimilarity index 90%\nrename from old.rs\n\
+        rename to new.rs\nindex 1111111..2222222 100644\n--- a/old.rs\n+++ b/new.rs\n@@ -1,2 +1,2 @@\n kept\n-was\n+is\n\
+        diff --git a/logo.png b/logo.png\nnew file mode 100644\nindex 0000000..3333333\n\
+        Binary files /dev/null and b/logo.png differ\n\
+        diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\nindex 4444444..0000000\n--- a/gone.txt\n\
+        +++ /dev/null\n@@ -1 +0,0 @@\n-bye\n\
+        diff --git \"a/caf\\303\\251 menu.txt\" \"b/caf\\303\\251 menu.txt\"\nold mode 100644\nnew mode 100755\n\
+        diff --git a/last.rs b/last.rs\nindex 5555555..6666666 100644\n--- a/last.rs\n+++ b/last.rs\n\
+        @@ -1,3 +1,3 @@\n one\n-two\n+tw";
+
+    #[test]
+    fn a_pull_requests_patch_shows_each_files_change_and_a_file_it_was_cut_within_as_unread() {
+        let diff = pull_request_diff(PULL_REQUEST, true);
+
+        let read = |file: &FileDiff| match &file.contents {
+            Contents::Hunks(_) => "hunks",
+            Contents::Binary => "binary",
+            Contents::Unread => "unread",
+            _ => "other",
+        };
+        let listed: Vec<_> = diff
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.from.as_deref(), file.change, file.lines, read(file)))
+            .collect();
+        let lines = |added, removed| Some(Lines { added, removed });
+        assert_eq!(
+            listed,
+            [
+                ("new.rs", Some("old.rs"), Change::Renamed, lines(1, 1), "hunks"),
+                ("logo.png", None, Change::Added, None, "binary"),
+                ("gone.txt", None, Change::Deleted, lines(0, 1), "hunks"),
+                ("caf\u{e9} menu.txt", None, Change::Modified, lines(0, 0), "hunks"),
+                ("last.rs", None, Change::Modified, None, "unread"),
+            ]
+        );
+        assert_eq!(diff.cut, [Cut::Long { bytes: LONGEST as u64, every_file: false }]);
     }
 
     #[test]

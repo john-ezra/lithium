@@ -13,6 +13,7 @@ mod composer;
 mod conversation;
 mod details;
 mod dialog;
+mod diff_view;
 mod drafts;
 mod family;
 mod find;
