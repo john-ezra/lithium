@@ -1321,7 +1321,7 @@ mod tests {
         settled(&app);
         let request = *asked(&sent, false).last().unwrap();
         let mut moved = detail(2000);
-        moved.title = "Run every check".to_owned();
+        moved.title = "Run every check again".to_owned();
         moved.head = Some("0123456789abcdef".to_owned());
         app.proxy()
             .send(DaemonMessage::PullRequest { thread: THREAD, request, pull_request: Box::new(moved) })
@@ -1332,7 +1332,7 @@ mod tests {
 
         let (_, merge) = act(&sent);
         let head = "abcdef1234567890".to_owned();
-        assert!(reread.contains("Run every check"), "{reread}");
+        assert!(reread.contains("Run every check again"), "{reread}");
         assert_eq!(merge, PullRequestAct::Merge { method: MergeMethod::Squash, head });
     }
 
