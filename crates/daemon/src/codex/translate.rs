@@ -1,12 +1,12 @@
 //! Reads and writes no pipes, so a session's notifications can be checked in order, alone.
 
 use super::protocol::{
-    Approval, ApprovalName, CommandAction, FileChange, ItemNotification, LimitId, McpResult, Notification,
-    RateLimitSnapshot, RateLimitWindow, RequestId, Sandbox, SandboxKind, SettingsNotification, ThreadItem,
-    ThreadResponse, TokenUsageNotification, ToolStatus, Turn, TurnStatus,
+    Approval, ApprovalName, CommandAction, FileChange, ItemNotification, LimitId, McpResult, Notification, PlanStep,
+    PlanStepStatus, RateLimitSnapshot, RateLimitWindow, RequestId, Sandbox, SandboxKind, SettingsNotification,
+    ThreadItem, ThreadResponse, TokenUsageNotification, ToolStatus, Turn, TurnStatus,
 };
 use crate::agent::{Compacted, Given};
-use lithium_protocol::{Context, ItemKind, Limit, Setting, Settings, Used, Window};
+use lithium_protocol::{Context, ItemKind, Limit, Setting, Settings, Todo, TodoState, Used, Window};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
@@ -42,6 +42,8 @@ pub enum Step {
     /// Codex sends this when a turn started on another model or mode changes what the conversation runs on.
     Settled(Settings),
     Context(Context),
+    /// Codex's plan, whole.
+    Todos(Vec<Todo>),
 }
 
 pub fn settings(loaded: &ThreadResponse) -> Settings {
@@ -195,6 +197,17 @@ impl Translator {
             Notification::TokenUsageUpdated(TokenUsageNotification { token_usage: usage }) => {
                 let size = usage.model_context_window.filter(|size| *size > 0);
                 steps.push(Step::Context(Context { used: usage.last.total_tokens, size }));
+            }
+            Notification::PlanUpdated(updated) => {
+                let todo = |step: PlanStep| {
+                    let state = match step.status {
+                        PlanStepStatus::InProgress => TodoState::InProgress,
+                        PlanStepStatus::Completed => TodoState::Done,
+                        PlanStepStatus::Pending | PlanStepStatus::Other => TodoState::Pending,
+                    };
+                    Todo { text: step.step, state }
+                };
+                steps.push(Step::Todos(updated.plan.into_iter().map(todo).collect()));
             }
             _ => {}
         }

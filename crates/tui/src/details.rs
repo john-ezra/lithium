@@ -15,7 +15,8 @@ use crate::limits::{self, Fill, Gauge, Gauged, NOT_YET_KNOWN};
 use crate::list::{Stands, standing_word};
 use crate::machine::ThreadAt;
 use crate::pull_request::PullRequestId;
-use lithium_protocol::{Account, BackgroundCommand, Context, Limits, Thread, ThreadState};
+use crate::todos;
+use lithium_protocol::{Account, BackgroundCommand, Context, Limits, Thread, ThreadState, Todo};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -298,7 +299,7 @@ impl Pen<'_> {
             thread.and_then(|thread| self.pull_requests(thread)),
         ];
         let agents = self.agents(&said.agents, said.previous_open, said.turn);
-        let after = thread.and_then(|thread| self.commands(thread));
+        let after = thread.map(|thread| [self.todos(thread), self.commands(thread)]).into_iter().flatten().flatten();
         before.into_iter().flatten().chain(agents).chain(after).collect()
     }
 
@@ -465,6 +466,22 @@ impl Pen<'_> {
             sections.push(Section { head_press, indent: MARK_COLUMNS, presses, more_press, joined, ..listed });
         }
         sections
+    }
+
+    /// Every task, where T3 Code shows only the one at hand until a button opens the rest, which the column has no key
+    /// for.
+    fn todos(&self, thread: &Thread) -> Option<Section> {
+        let (theme, todos) = (self.theme, todos::latest(thread)?);
+        let room = self.inside.saturating_sub(MARK_COLUMNS);
+        let entry = |todo: &Todo| {
+            let mark = todos::mark(todo.state, theme);
+            let mark = Span { content: format!("{:MARK_COLUMNS$}", mark.content).into(), ..mark };
+            let text = cut_end(self.app, &one_line(self.app, &todo.text), room).fg(todos::color(todo.state, theme));
+            vec![vec![mark, text]]
+        };
+        let head = vec![self.heading(todos::HEADING, Some(todos::count(todos, theme)))];
+        let listed = Section::listed(head, todos.iter().map(entry).collect(), usize::MAX);
+        Some(Section { indent: MARK_COLUMNS, ..listed })
     }
 
     fn commands(&self, thread: &Thread) -> Option<Section> {

@@ -8,7 +8,8 @@ use lithium_protocol::{
     PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remark, Remembered,
     Removable, Reply, Request, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill,
     Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId,
-    ThreadState, ThreadSummary, TurnEnd, Uncommitted, Used, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
+    ThreadState, ThreadSummary, Todo, TodoState, TurnEnd, Uncommitted, Used, Verdict, WaitingMessage, WatchWake,
+    Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -49,6 +50,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         Question { header: String::new(), text: text.clone(), choices: vec![choice.clone(), choice], several: true },
     ];
     let replies = vec![Reply::Wrote(text.clone()), Reply::Chose(vec![0, 1])];
+    let todos = [TodoState::Pending, TodoState::InProgress, TodoState::Done]
+        .map(|state| Todo { text: text.clone(), state })
+        .to_vec();
     let send_id = SendId::new().unwrap();
     let settings = Settings {
         model: Setting::new(text.clone()),
@@ -156,6 +160,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             ItemKind::Question,
             ItemKind::Notice,
             ItemKind::Compaction,
+            ItemKind::Todos,
         ]
         .into_iter()
         .zip(0..)
@@ -173,6 +178,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             }),
             questions: (kind == ItemKind::Question)
                 .then(|| Questions { asked: questions.clone(), replies: replies.clone() }),
+            todos: if kind == ItemKind::Todos { todos.clone() } else { Vec::new() },
             send_id: (kind == ItemKind::UserMessage).then_some(send_id),
             started: Some(1_764_547_200_000 + id),
             ended: (id % 3 != 0).then_some(1_764_547_260_000 + id),
@@ -650,6 +656,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Woke { item, text: text.clone(), at: None },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone(), at: None },
         ThreadEvent::TextAppended { item, text: text.clone() },
+        ThreadEvent::TodosChanged { item, length: 3, changed: vec![(0, todos[0].clone()), (2, todos[2].clone())] },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[0].clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[1].clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[2].clone() },

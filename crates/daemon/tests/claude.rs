@@ -9,7 +9,7 @@ use client::{Client, Run, SocketPath, temp_folder};
 use lithium_protocol::{
     AccountChange, Answer, Attachment, Bytes, ClientMessage, CommandList, DaemonMessage, Heard, Item, ItemId, ItemKind,
     ItemState, Limit, Limits, ModelList, Organize, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings,
-    Takes, TaskStatus, Thread, ThreadEvent, ThreadId, Upload, Used, Window,
+    Takes, TaskStatus, Thread, ThreadEvent, ThreadId, Todo, TodoState, Upload, Used, Window,
 };
 use lithiumd::{Adapter, Agents, Claude, Commander, Lister, Provided, Provider};
 use serde::Deserialize;
@@ -1836,6 +1836,45 @@ async fn a_recorded_session_in_which_claude_asks_questions_replays_with_the_repl
     let fruits = "2. Which of these three fruits do you like: apple, pear, or plum? You may choose several.";
     assert_eq!(asked, [(colours, 2, false), (fruits, 3, true)]);
     assert_eq!(questions.replies, replies);
+}
+
+/// Recorded from Claude Code 2.1.336 on Sonnet 4.6, which gives Claude its task tools, and again with them switched off,
+/// when it gives Claude `TodoWrite` instead. The recordings keep nothing of the account, the machine, or the user's
+/// configuration: paths and identifiers were replaced, and all but what Lithium reads was left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn claudes_list_of_its_work_shows_as_its_tools_last_left_it_whichever_tools_it_has() {
+    let done = |texts: [&str; 3]| texts.map(|text| Todo { text: text.to_owned(), state: TodoState::Done }).to_vec();
+    let cases = [
+        ("lithium/task_tools.jsonl", done(["Create a.txt", "Create b.txt", "Create c.txt"])),
+        (
+            "lithium/todo_write.jsonl",
+            done([
+                "Create a.txt containing 'a.txt'",
+                "Create b.txt containing 'b.txt'",
+                "Create c.txt containing 'c.txt'",
+            ]),
+        ),
+    ];
+    for (recorded, last) in cases {
+        let recording = Recording::read_recorded(recorded);
+        let (prompt, expected) = (recording.prompts().remove(0), recording.sent.clone());
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let path = SocketPath::new();
+        start_daemon(&path, scripted(recording.processes, given.clone()));
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+        client.exchange(&mut thread, &prompt).await;
+
+        let lists: Vec<&[Todo]> =
+            thread.items.iter().filter(|item| item.kind == ItemKind::Todos).map(|item| &item.todos[..]).collect();
+        assert_eq!(lists, [&last[..]], "{recorded}");
+        let launches = given.lock().unwrap().clone();
+        assert_eq!(
+            without_ids(&launches[0][1..]),
+            expected,
+            "{recorded}: the daemon's lines differ from the recording's"
+        );
+    }
 }
 
 /// The recording keeps nothing of the account, the machine, the user's configuration, or what Claude wrote. The moment

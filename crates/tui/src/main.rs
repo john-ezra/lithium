@@ -55,6 +55,7 @@ mod terminal;
 mod testing;
 mod theme;
 mod thread_command;
+mod todos;
 mod update;
 mod window;
 mod worktree;
