@@ -3,7 +3,7 @@
 
 use super::{Git, PRINTED, Purpose, Ran, STATUS_PRINTED};
 use crate::child::group::{Kept, Started, Written};
-use lithium_protocol::{ChangedFile, GitStatus};
+use lithium_protocol::{ChangedFile, GitStatus, ThreadId};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -439,9 +439,19 @@ impl Git {
         command
     }
 
-    /// In a session of its own, ended as the daemon stops, as Git's own are.
-    pub(crate) fn start_own(&self, named: &'static str, command: &mut tokio::process::Command) -> io::Result<Started> {
-        self.groups.start_session(named, command)
+    /// In a session of its own, ended as the daemon stops, as Git's own are, or with the thread's others by
+    /// [`Self::end_all_of`].
+    pub(crate) fn start_own(
+        &self,
+        thread: ThreadId,
+        named: &'static str,
+        command: &mut tokio::process::Command,
+    ) -> io::Result<Started> {
+        self.groups.start_session_of(Some(thread), named, command)
+    }
+
+    pub(crate) async fn end_all_of(&self, thread: ThreadId) {
+        self.groups.end_all_of(thread).await;
     }
 
     pub(crate) async fn program(

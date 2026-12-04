@@ -2569,6 +2569,12 @@ impl Thread {
         self.waiting.iter().any(|waiting| waiting.id == message) && !self.is_wake(message)
     }
 
+    /// A child thread's first message, the task its parent's agent gave it. Its project's setup may come before it.
+    pub fn parent_task(&self) -> Option<ItemId> {
+        self.delegated_from.as_ref()?;
+        self.items.iter().find(|item| item.kind == ItemKind::UserMessage).map(|item| item.id)
+    }
+
     pub fn is_wake(&self, message: ItemId) -> bool {
         self.woken_by(message).next().is_some() || self.watch_wake(message).is_some()
     }

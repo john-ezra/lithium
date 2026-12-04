@@ -263,7 +263,9 @@ async fn result(
             };
             (TaskStatus::Failed, text)
         }
-        Some(last) if last.kind == ItemKind::Interruption => (
+        // Its agent never began where the setup it waited for comes last, which only stopping it leaves so; one that
+        // failed fails the turn after it.
+        Some(last) if matches!(last.kind, ItemKind::Interruption | ItemKind::Setup) => (
             TaskStatus::Interrupted,
             replied(&thread.items).unwrap_or_else(|| "Child task ended with status interrupted.".to_owned()),
         ),

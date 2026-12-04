@@ -1306,9 +1306,10 @@ impl Daemon {
         });
         // Its terminal, if one runs, begins to end as it is dropped.
         drop(served);
-        let terminals = self.terminals.clone();
+        let (terminals, git) = (self.terminals.clone(), self.git.clone());
+        // Before its worktree is removed, so that nothing the thread started still writes there.
         let ending = async move {
-            tokio::join!(thread.stop(), terminals.end_all_of(id));
+            tokio::join!(thread.stop(), terminals.end_all_of(id), git.end_all_of(id));
             if let Some((checkpoints, places)) = forgetting {
                 let places: Vec<&Path> = places.iter().flatten().map(Path::new).collect();
                 checkpoints.forget_all(&places).await;

@@ -687,11 +687,7 @@ impl Conversation {
                 Body::Wake(words)
             }
             ItemKind::UserMessage => {
-                // A child thread's first message is the task its parent's agent gave it.
-                if self.thread.delegated_from.is_some()
-                    && self.thread.items.iter().find(|said| said.kind == ItemKind::UserMessage).map(|first| first.id)
-                        == Some(item.id)
-                {
+                if self.thread.parent_task() == Some(item.id) {
                     column.add(&Text::new(app, "Task from its parent").fg(theme.muted).italic());
                 }
                 let typed = Text::new(app, "");
@@ -2145,16 +2141,18 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: 
 }
 
 /// Shown as T3 Code's setup card shows it: what is running, the last lines it printed while it runs, and why it failed
-/// where it did. Opened, it shows the command and all it printed.
+/// where it did. Opened once it has ended, it shows the command and all it printed.
 fn draw_setup(lines: &Lines, app: &App, room: usize, item: &Item, opened: bool, drawing: &Drawing) {
     let theme = drawing.theme;
     let command = match &item.input {
         Some(Input::Command { command: Attachment::Inline { text, .. } }) => text.trim(),
         _ => "",
     };
-    let line = if command.is_empty() || opened { item.text.clone() } else { format!("{} · {command}", item.text) };
+    // A running one has nothing kept to show whole yet, so it shows what it prints as it runs.
+    let whole = opened && item.state != ItemState::Open;
+    let line = if command.is_empty() || whole { item.text.clone() } else { format!("{} · {command}", item.text) };
     let mark = call_mark(item.state, theme);
-    if opened {
+    if whole {
         lines.show_whole(app, room, mark, &line);
         let color = if item.state == ItemState::Failed { theme.error } else { theme.muted };
         lines.unfold(app, room, item, drawing, color);
@@ -2163,7 +2161,8 @@ fn draw_setup(lines: &Lines, app: &App, room: usize, item: &Item, opened: bool, 
     let (under, color): (Vec<String>, Color) = match item.state {
         ItemState::Open => {
             lines.show(app, room, mark, &line, "running", false);
-            (drawing.printed.to_vec(), theme.muted)
+            let printed = drawing.printed.iter().map(|printed| printable(printed));
+            (printed.filter(|printed| !printed.trim().is_empty()).collect(), theme.muted)
         }
         // As T3 Code's card shows the end of what a failed setup printed. Where that was kept apart, the daemon gives
         // its end with why it failed.

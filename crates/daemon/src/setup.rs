@@ -134,7 +134,7 @@ impl Running {
         command.arg0(login).arg("-c").arg(&self.command).current_dir(folder);
         command.env(PROJECT_ROOT, &self.root).env(WORKTREE_PATH, folder).envs(PLAIN);
         command.stdin(Stdio::null()).stdout(Stdio::from(writer.try_clone()?)).stderr(Stdio::from(writer));
-        let started = self.git.start_own(NAMED, &mut command);
+        let started = self.git.start_own(self.thread.id(), NAMED, &mut command);
         // Its copies of the pipe's end close here, so that the pipe ends once the command's processes have.
         drop(command);
         let started = started?;
@@ -208,9 +208,10 @@ impl Printed {
         self.unsaid = true;
     }
 
-    /// A carriage return redraws a line in place, as a progress bar does, so it ends a line as a newline does.
+    /// A carriage return redraws a line in place, as a progress bar does, so it ends a line as a newline does. A line
+    /// that is only terminal control, as an installer prints even with colour off, takes no place.
     fn lines(&self) -> Vec<String> {
-        let text = String::from_utf8_lossy(&self.kept);
+        let text = without_terminal_control(&String::from_utf8_lossy(&self.kept));
         let lines = text.split(['\n', '\r']).map(str::trim_end).filter(|line| !line.is_empty());
         let mut last: Vec<String> = lines.rev().take(PRINTED_LINES).map(|line| cut(line, PRINTED_LINE)).collect();
         last.reverse();
@@ -229,6 +230,43 @@ impl Printed {
     }
 }
 
+/// As T3 Code's `stripTerminalControl`: escape sequences, one cut off at the end included, and every control character
+/// but a tab and the ends of lines.
+fn without_terminal_control(text: &str) -> String {
+    let (mut kept, mut chars) = (String::with_capacity(text.len()), text.chars().peekable());
+    while let Some(char) = chars.next() {
+        match char {
+            ESCAPE if chars.next_if_eq(&'[').is_some() => {
+                skip(&mut chars, |char| ('0'..='?').contains(&char));
+                skip(&mut chars, |char| (' '..='/').contains(&char));
+                chars.next_if(|char| ('@'..='~').contains(char));
+            }
+            // Ended by a bell, or by an escape and a backslash.
+            ESCAPE if chars.next_if_eq(&']').is_some() => {
+                skip(&mut chars, |char| char != BELL && char != ESCAPE);
+                if chars.next_if_eq(&BELL).is_none() && chars.next_if_eq(&ESCAPE).is_some() {
+                    chars.next_if_eq(&'\\');
+                }
+            }
+            ESCAPE => {
+                skip(&mut chars, |char| (' '..='/').contains(&char));
+                chars.next_if(|char| ('0'..='~').contains(char));
+            }
+            '\t' | '\n' | '\r' => kept.push(char),
+            char if char.is_control() => {}
+            char => kept.push(char),
+        }
+    }
+    kept
+}
+
+const ESCAPE: char = '\u{1b}';
+const BELL: char = '\u{7}';
+
+fn skip(chars: &mut std::iter::Peekable<std::str::Chars>, within: impl Fn(char) -> bool) {
+    while chars.next_if(|char| within(*char)).is_some() {}
+}
+
 fn cut(line: &str, most: usize) -> String {
     match line.char_indices().nth(most) {
         Some((at, _)) => line[..at].to_owned(),
@@ -239,6 +277,7 @@ fn cut(line: &str, most: usize) -> String {
 #[cfg(test)]
 mod tests {
     use crate::daemon::{Agents, Daemon};
+    use crate::delegation::{self, Asked};
     use crate::git::Git;
     use crate::git::tests::git;
     use crate::store::Store;
@@ -246,26 +285,13 @@ mod tests {
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
     use crate::thread::{Sent, Thread};
-    use lithium_protocol::{ItemKind, ItemState, NewWorktree, ProjectAction, SendId};
+    use lithium_protocol::{ItemKind, ItemState, NewWorktree, ProjectAction, SendId, TaskStatus};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
+    use tokio::runtime::Runtime;
 
-    fn until(what: &str, thread: &Thread, holds: impl Fn(&[ItemKind]) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let kinds = || {
-            let done = |item: &&lithium_protocol::Item| item.state != ItemState::Open;
-            thread.read(|thread| thread.items.iter().filter(done).map(|item| item.kind).collect::<Vec<_>>()).unwrap()
-        };
-        while !holds(&kinds()) {
-            assert!(Instant::now() < deadline, "{what} never came: {:?}", kinds());
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[test]
-    fn a_failed_setup_the_agent_waits_for_keeps_the_next_message_from_it_even_one_sent_after_it_failed() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let directory = TestDirectory::new();
+    /// A daemon whose project in a repository of its own has `command` as a setup the agent waits for.
+    fn setting_up(runtime: &Runtime, directory: &TestDirectory, command: &str) -> (Arc<Daemon>, String) {
         let repository = directory.beside("repository");
         std::fs::create_dir_all(&repository).unwrap();
         let repository = std::fs::canonicalize(repository).unwrap();
@@ -274,27 +300,82 @@ mod tests {
         git(&repository, &[&identity[..], &["commit", "--quiet", "--allow-empty", "-m", "First"]].concat());
         let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::ZERO)));
         let (git, terminals) = (Git::with_settings("/dev/null"), Terminals::with_shell(["/bin/false"]));
-        let daemon = Daemon::open(Store::open(&directory.0).unwrap(), agents, git, terminals).unwrap();
-        let folder = repository.to_str().unwrap();
-        let start = |worktree| runtime.block_on(daemon.start(SendId::new().unwrap(), None, folder, worktree, None));
-        let project = start(None).unwrap().project();
+        let daemon = Arc::new(Daemon::open(Store::open(&directory.0).unwrap(), agents, git, terminals).unwrap());
+        let folder = repository.into_os_string().into_string().unwrap();
+        let first = runtime.block_on(daemon.start(SendId::new().unwrap(), None, &folder, None, None)).unwrap();
         let action = ProjectAction {
             id: "setup".to_owned(),
             name: "Setup".to_owned(),
-            command: "exit 3".to_owned(),
+            command: command.to_owned(),
             run_on_worktree_create: true,
             agent_waits: true,
         };
-        runtime.block_on(daemon.set_project_actions(project, vec![action])).unwrap();
+        runtime.block_on(daemon.set_project_actions(first.project(), vec![action])).unwrap();
+        (daemon, folder)
+    }
 
-        let thread = start(Some(&NewWorktree::default())).unwrap();
-        until("the setup's end", &thread, |done| done.contains(&ItemKind::Setup));
+    fn until(what: &str, holds: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !holds() {
+            assert!(Instant::now() < deadline, "{what} never came");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn ended(thread: &Thread, kind: ItemKind) -> bool {
+        thread.read(|thread| thread.items.iter().any(|item| item.kind == kind && item.state != ItemState::Open))
+            == Some(true)
+    }
+
+    #[test]
+    fn a_failed_setup_the_agent_waits_for_keeps_the_next_message_from_it_even_one_sent_after_it_failed() {
+        let runtime = Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let (daemon, folder) = setting_up(&runtime, &directory, "exit 3");
+
+        let worktree = NewWorktree::default();
+        let thread = runtime.block_on(daemon.start(SendId::new().unwrap(), None, &folder, Some(&worktree), None));
+        let thread = thread.unwrap();
+        until("the setup's end", || ended(&thread, ItemKind::Setup));
         thread.send(Sent::typed("Build it")).unwrap();
-        until("the first turn's end", &thread, |done| done.contains(&ItemKind::Failure));
+        until("the first turn's end", || ended(&thread, ItemKind::Failure));
         let refused = thread.read(|thread| thread.items.iter().any(|item| item.kind == ItemKind::AssistantText));
         thread.send(Sent::typed("Build it")).unwrap();
 
         assert_eq!(refused, Some(false), "the agent was given the message the setup kept from it");
-        until("the agent's reply", &thread, |done| done.contains(&ItemKind::AssistantText));
+        until("the agent's reply", || ended(&thread, ItemKind::AssistantText));
+    }
+
+    #[test]
+    fn a_delegated_task_stopped_as_the_setup_it_waits_for_runs_ends_interrupted() {
+        let runtime = Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let directory = TestDirectory::new();
+        let (daemon, folder) = setting_up(&runtime, &directory, "sleep 30");
+        let parent = runtime.block_on(daemon.start(SendId::new().unwrap(), None, &folder, None, None)).unwrap();
+        let asked = Asked {
+            task: "Check the dates".to_owned(),
+            title: None,
+            worktree: true,
+            role: None,
+            agent: None,
+            model: None,
+            mode: None,
+            plan: None,
+            request: None,
+        };
+        let Ok(task) = runtime.block_on(delegation::delegate(&daemon, parent.id(), asked)) else {
+            panic!("the task was not delegated")
+        };
+        let child = daemon.thread(task.child).unwrap();
+        let setting_up = || child.read(|thread| thread.items.iter().any(|item| item.kind == ItemKind::Setup));
+        until("the setup", || setting_up() == Some(true));
+
+        delegation::stop(&daemon, &child);
+        until("the task's end", || parent.task(task.id).is_some_and(|task| task.ended.is_some()));
+
+        let status = parent.task(task.id).and_then(|task| task.ended).map(|ended| ended.status);
+        assert_eq!(status, Some(TaskStatus::Interrupted), "the parent was told the stopped task was done");
     }
 }
