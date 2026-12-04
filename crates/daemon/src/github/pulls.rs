@@ -1,8 +1,8 @@
 use super::{Printed, Target, graphql, graphql_tolerating, pr, rest};
 use crate::git::Git;
 use lithium_protocol::{
-    CheckRerun, CheckStatus, Diff, Discussion, MergeMethod, PullRequestCheck, PullRequestDetail, PullRequestSnapshot,
-    PullRequestState, Remark, Reviewer, Verdict,
+    CheckRerun, CheckStatus, Diff, Discussion, MergeMethod, PullRequestAccess, PullRequestCheck, PullRequestDetail,
+    PullRequestSnapshot, PullRequestState, Remark, Reviewer, Verdict,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -69,6 +69,7 @@ pub(crate) struct Detail {
     pub(crate) auto_merge_enabled: bool,
     /// Those the repository allows.
     pub(crate) merge_methods: Vec<MergeMethod>,
+    pub(crate) access: PullRequestAccess,
     /// In milliseconds since the Unix epoch.
     pub(crate) updated: Option<u64>,
     pub(crate) changed_files: u64,
@@ -131,6 +132,7 @@ impl Detail {
             base_branch: self.base_branch.clone(),
             head: self.head_sha.clone(),
             merge_methods: self.merge_methods.clone(),
+            access: self.access,
             updated: self.updated,
             changed_files: self.changed_files,
             additions: self.additions,
@@ -278,9 +280,10 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
     let query = format!(
         "query($owner: String!, $name: String!, $number: Int!, $headRef: String!) {{
           repository(owner: $owner, name: $name) {{
-          mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed
+          mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerPermission
           pullRequest(number: $number) {{
             url title body state isDraft mergeable headRefName baseRefName headRefOid mergedAt closedAt updatedAt
+            viewerCanUpdate viewerDidAuthor
             additions deletions changedFiles
             author {{ login }}
             autoMergeRequest {{ enabledAt }}
@@ -417,6 +420,14 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
         .filter(|(allowed, _)| repository[*allowed] == true)
         .map(|(_, method)| method)
         .collect(),
+        // As T3 Code, a permission GitHub does not say is taken as given, and GitHub refuses what it must.
+        access: PullRequestAccess {
+            writes: repository["viewerPermission"].as_str().is_none_or(|permission| {
+                matches!(permission.trim().to_ascii_uppercase().as_str(), "ADMIN" | "MAINTAIN" | "WRITE")
+            }),
+            updates: pull["viewerCanUpdate"] != false,
+            authored: pull["viewerDidAuthor"] == true,
+        },
         updated: pull["updatedAt"].as_str().and_then(super::watch::millis),
         changed_files: pull["changedFiles"].as_u64().unwrap_or_default(),
         additions: pull["additions"].as_u64().unwrap_or_default(),

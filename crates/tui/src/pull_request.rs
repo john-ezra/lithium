@@ -16,9 +16,9 @@ use crate::list::standing_word;
 use crate::theme::{self, Themed};
 use crate::window::Window;
 use lithium_protocol::{
-    CheckStatus, ChecksStanding, Diff, Discussion, MergeMethod, PullRequestAct, PullRequestActed, PullRequestCheck,
-    PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestStanding, PullRequestState, Remark, Reviewer,
-    Thread, Verdict, checks_standing,
+    CheckStatus, ChecksStanding, Diff, Discussion, MergeMethod, PullRequestAccess, PullRequestAct, PullRequestActed,
+    PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestStanding, PullRequestState,
+    Remark, Reviewer, Thread, Verdict, checks_standing,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -540,14 +540,15 @@ impl PullRequestPane {
             .as_ref()
             .and_then(|marked| read.discussions.iter().find(|discussion| discussion.id.as_ref() == Some(marked)));
         let hidden = read.discussions.iter().filter(|discussion| !kept(discussion)).count();
+        let PullRequestAccess { writes, updates, authored } = read.access;
         Offered {
             write: idle,
-            merge: idle && open && !read.is_draft && read.head.is_some() && !read.merge_methods.is_empty(),
-            ready: (idle && open).then_some(read.is_draft),
-            close: (idle && read.state != PullRequestState::Merged).then_some(open),
-            rerun: idle && open && read.checks.iter().any(|check| check.status.failed()),
+            merge: idle && writes && open && !read.is_draft && read.head.is_some() && !read.merge_methods.is_empty(),
+            ready: (idle && updates && open).then_some(read.is_draft),
+            close: (idle && updates && read.state != PullRequestState::Merged).then_some(open),
+            rerun: idle && writes && open && read.checks.iter().any(|check| check.status.failed()),
             watch: watch.filter(|watching| idle && (*watching || open)).map(|watching| !watching),
-            resolve: marked.filter(|_| idle).map(|discussion| !discussion.finished),
+            resolve: marked.filter(|_| idle && (writes || authored)).map(|discussion| !discussion.finished),
             hidden: (hidden > 0 || self.all).then_some(self.all),
         }
     }
@@ -1169,8 +1170,8 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::{
         Change, ClientMessage, Contents, DaemonMessage, Diff, Discussion, FileDiff, LinkSource, MergeMethod,
-        PullRequestAct, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState, Remark, Since,
-        Thread, ThreadEvent,
+        PullRequestAccess, PullRequestAct, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState,
+        Remark, Since, Thread, ThreadEvent,
     };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
@@ -1187,6 +1188,7 @@ mod tests {
             base_branch: "main".to_owned(),
             head: Some("abcdef1234567890".to_owned()),
             merge_methods: vec![MergeMethod::Merge, MergeMethod::Squash],
+            access: PullRequestAccess { writes: true, updates: true, authored: false },
             updated: Some(updated),
             changed_files: 1,
             additions: 1,

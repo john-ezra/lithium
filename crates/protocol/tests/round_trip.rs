@@ -4,12 +4,12 @@ use lithium_protocol::{
     Defaults, DelegatedFrom, Delivery, Diff, Discussion, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct,
     GitAction, GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource, Item,
     ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Marked, MergeMethod, Model, ModelList, ModelOption,
-    Models, NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestAct, PullRequestActed,
-    PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch,
-    Question, Questions, Remark, Remembered, Removable, Reply, Request, Reviewer, RuntimeMode, Selection, SendId,
-    Setting, Settings, SignIn, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize,
-    Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, TurnEnd, Uncommitted, Used, Verdict, WaitingMessage,
-    WatchWake, Window, decode, encode,
+    Models, NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestAccess, PullRequestAct,
+    PullRequestActed, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState,
+    PullRequestWatch, Question, Questions, Remark, Remembered, Removable, Reply, Request, Reviewer, RuntimeMode,
+    Selection, SendId, Setting, Settings, SignIn, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent,
+    TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, TurnEnd, Uncommitted, Used,
+    Verdict, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -401,6 +401,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         base_branch: text.clone(),
         head: Some(text.clone()),
         merge_methods: vec![MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
+        access: PullRequestAccess { writes: true, updates: false, authored: true },
         updated: Some(u64::MAX),
         changed_files: 1,
         additions: 2,

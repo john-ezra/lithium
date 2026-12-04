@@ -18,6 +18,8 @@ pub struct PullRequestDetail {
     /// Those its repository allows, in this order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merge_methods: Vec<MergeMethod>,
+    #[serde(default)]
+    pub access: PullRequestAccess,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated: Option<u64>,
     pub changed_files: u64,
@@ -157,6 +159,17 @@ pub struct Remark {
     /// A review's state, as GitHub names it: `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, or `DISMISSED`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<String>,
+}
+
+/// What GitHub lets the user do to a pull request, as T3 Code reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestAccess {
+    /// May push to its repository, and so merge it, re-run its checks, and resolve its review threads.
+    pub writes: bool,
+    /// May mark it ready or draft, and close or reopen it.
+    pub updates: bool,
+    /// Opened it, and so may resolve its review threads too.
+    pub authored: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

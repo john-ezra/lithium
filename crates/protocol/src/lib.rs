@@ -56,8 +56,8 @@ pub use local::{
 };
 pub use log::log_panics_by_place_only;
 pub use pull_request::{
-    CheckRerun, CheckStatus, ChecksStanding, Discussion, MergeMethod, PullRequestAct, PullRequestActed,
-    PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict, checks_standing,
+    CheckRerun, CheckStatus, ChecksStanding, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
+    PullRequestActed, PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict, checks_standing,
 };
 pub use schedule::{
     NewSchedule, RunStatus, SHORTEST_INTERVAL, Schedule, ScheduleAct, ScheduleId, ScheduledTask, ThreadMode,
