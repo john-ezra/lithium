@@ -1,9 +1,10 @@
 //! It says what the session row says, in the row's words: where it says all of that, the page leaves the row out, and
 //! where it has too few rows for all of it, it leaves all of it to the row, so that nothing is said twice. A click on a
 //! row does what a key does elsewhere: one on a pane's row runs its command, one on a pull request or an agent opens it
-//! beside the thread, as the "New pane" chooser and the agents' view do, and one on the previous agents' row opens or
-//! closes them, as their command does. While the column has the keys, a mark is on one of those rows, and Enter does
-//! what a click on it does.
+//! beside the thread, as the "New pane" chooser and the agents' view do, one on the previous agents' row opens or
+//! closes them, as their command does, and one on the row that counts the agents left out opens the agents' view on all
+//! of them, since the column has no room to. While the column has the keys, a mark is on one of those rows, and Enter
+//! does what a click on it does.
 
 use crate::agents::{self, Agent, Lineage};
 use crate::click::{Click, Clicked, Clicks};
@@ -53,6 +54,8 @@ pub enum Press {
     Run(Command),
     PullRequest(PullRequestId),
     PreviousAgents,
+    /// The agents' view, with every agent of the group the column left some out of.
+    MoreAgents(agents::Group),
     /// The thread delegated or forked from, which shows in the thread's place.
     Parent(ThreadAt),
     /// A thread delegated to, which opens beside.
@@ -102,6 +105,8 @@ struct Section {
     indent: usize,
     /// What a click on each entry does; empty where the entries do nothing.
     presses: Vec<Option<Press>>,
+    /// What a click on the row that counts the rest does.
+    more_press: Option<Press>,
     /// Whether the session row says it too.
     in_session: bool,
     /// Drawn straight under the section before it, without the empty row between.
@@ -215,8 +220,8 @@ fn stands(agent: &Agent) -> Stands {
 
 impl Section {
     fn listed(head: Vec<Line>, entries: Vec<Vec<Line>>, most: usize) -> Self {
-        let (head_press, presses) = (None, Vec::new());
-        Self { head, head_press, entries, most, indent: 0, presses, in_session: false, joined: false }
+        let (head_press, presses, more_press) = (None, Vec::new(), None);
+        Self { head, head_press, entries, most, indent: 0, presses, more_press, in_session: false, joined: false }
     }
 
     fn whole(head: Vec<Line>, in_session: bool) -> Self {
@@ -250,7 +255,7 @@ impl Section {
         }
         let rest = self.entries.len() - shown;
         if rest > 0 && fits(&shown) {
-            lines.push((pen.muted(&format!("{:indent$}{rest} more", "", indent = self.indent)), None));
+            lines.push((pen.muted(&format!("{:indent$}{rest} more", "", indent = self.indent)), self.more_press));
         }
         Some(lines)
     }
@@ -436,7 +441,9 @@ impl Pen<'_> {
             let head = vec![self.spread(lineage.heading().fg(theme.foreground).bold(), None)];
             let most = lineage.related.len() + agents::FIRST_SHOWN;
             let presses = shown().map(press).collect();
-            sections.push(Section { indent: MARK_COLUMNS, presses, ..Section::listed(head, entries, most) });
+            let more_press = Some(Press::MoreAgents(agents::Group::Active));
+            let listed = Section::listed(head, entries, most);
+            sections.push(Section { indent: MARK_COLUMNS, presses, more_press, ..listed });
         }
         if !lineage.previous.is_empty() {
             let failed = lineage.failed();
@@ -453,8 +460,9 @@ impl Pen<'_> {
             let entries = if previous_open { previous().map(entry).collect() } else { Vec::new() };
             let (head_press, joined) = (Some(Press::PreviousAgents), !sections.is_empty());
             let presses = previous().map(press).collect();
+            let more_press = Some(Press::MoreAgents(agents::Group::Previous));
             let listed = Section::listed(head, entries, agents::FIRST_SHOWN);
-            sections.push(Section { head_press, indent: MARK_COLUMNS, presses, joined, ..listed });
+            sections.push(Section { head_press, indent: MARK_COLUMNS, presses, more_press, joined, ..listed });
         }
         sections
     }
