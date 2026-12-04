@@ -1,17 +1,13 @@
 //! A child thread is offered neither tool: its parent owns the pull request.
 
 use super::Caller;
-use super::links::{Named, agent_link, kept_not, target, target_input};
-use super::mcp::{Access, Calling, Tool};
+use super::links::{Named, kept_not, target, target_input};
+use super::mcp::{Access, Calling, Failure, Tool};
 use super::pull_requests::{arguments, identity, invalid};
-use crate::github::pulls::checks_state;
-use crate::github::watch::{Read, read};
-use crate::thread::Thread;
-use crate::watch::{self, WatchRead};
+use crate::pull_requests::{self as acting, NotWatched};
 use lithium_protocol::PullRequestState;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::path::PathBuf;
 
 pub(super) const WATCH: Tool = Tool {
     name: "watch_pull_request",
@@ -68,76 +64,19 @@ fn watch(caller: Caller, mut arguments_given: Map<String, Value>) -> Calling {
         let named: Named = arguments(arguments_given)?;
         let thread = named.thread(&caller)?;
         let target = target(&caller, &thread, &named).await?;
+        let until_merged = until.map(|until| matches!(until, Until::Merged));
+        let watched = acting::watch(&caller.daemon, &thread, &target, until_merged).await.map_err(refused)?;
         let mut said = identity(&target);
-        if thread.delegated_from().is_some() {
-            return Err(invalid(FROM_CHILD));
-        }
-        let (host, repository, number) = (target.host.clone(), target.repository(), target.number);
-        let link =
-            |thread: &Thread| thread.pull_requests().into_iter().find(|link| link.names(&host, &repository, number));
-        let before = link(&thread);
-        let was_watching = before.as_ref().is_some_and(|link| link.watching().is_some());
-        said["wasWatching"] = json!(was_watching);
-        let ended = |said: &mut Value, state: PullRequestState| {
+        said["wasWatching"] = json!(watched.was_watching);
+        said["watching"] = json!(watched.watching);
+        if let Some(state) = watched.ended {
             let state = if state == PullRequestState::Merged { "merged" } else { "closed" };
-            said["watching"] = json!(false);
             said["state"] = json!(state);
             said["next"] = json!(format!(
                 "This PR is already {state}, so there is nothing to watch. Report that and end your turn."
             ));
-        };
-        // Only a merged one ends here: one read closed may have been reopened.
-        if before
-            .as_ref()
-            .and_then(|link| link.snapshot.as_ref())
-            .is_some_and(|read| read.state == PullRequestState::Merged)
-        {
-            ended(&mut said, PullRequestState::Merged);
-            return Ok(said);
         }
-        if was_watching {
-            if let Some(until) = until {
-                let until_merged = matches!(until, Until::Merged);
-                thread
-                    .change_watch(&host, &repository, number, |watch| watch.until_merged = until_merged)
-                    .map_err(kept_not)?;
-            }
-            said["watching"] = json!(true);
-            return Ok(said);
-        }
-        // A failed read is left to the watch's next look.
-        let folder = PathBuf::from(thread.folder());
-        let read = read(caller.daemon.git(), &folder, &target).await.ok();
-        if let Some(read) = read.as_ref().filter(|read| read.state != PullRequestState::Open) {
-            ended(&mut said, read.state);
-            return Ok(said);
-        }
-        let checks = read.as_ref().and_then(|read| checks_state(&read.checks));
-        let now = watch::now();
-        let begun = watch::begin(
-            before.as_ref().and_then(|link| link.watch.as_deref()),
-            now,
-            thread.latest_item(),
-            matches!(until, Some(Until::Merged)),
-            read.as_ref().map(|_| checks == Some("pending")),
-        );
-        let snapshot = read.as_ref().map(Read::snapshot);
-        thread.begin_watch(agent_link(&target), begun.clone(), snapshot).map_err(kept_not)?;
-        // The watch's first read, so that checks finishing before the next look are news.
-        if let Some(read) = &read {
-            let (watch, news) = watch::weigh(&begun, read, number, &target.url, now);
-            thread.read_watches(vec![WatchRead {
-                host: host.clone(),
-                repository: repository.clone(),
-                number,
-                started: now,
-                watch,
-                snapshot: None,
-                news,
-            }]);
-        }
-        said["watching"] = json!(link(&thread).is_some_and(|link| link.watching().is_some()));
-        if let Some(checks) = checks {
+        if let Some(checks) = watched.checks {
             said["checksState"] = json!(checks);
             if checks == "passing" {
                 said["next"] = json!(CHECKS_ALREADY_PASSED);
@@ -152,12 +91,19 @@ fn unwatch(caller: Caller, arguments_given: Map<String, Value>) -> Calling {
         let named: Named = arguments(arguments_given)?;
         let thread = named.thread(&caller)?;
         let target = target(&caller, &thread, &named).await?;
-        let was = thread.change_watch(&target.host, &target.repository(), target.number, |watch| watch.ended = true);
+        let was_watching = acting::unwatch(&thread, &target).map_err(kept_not)?;
         let mut said = identity(&target);
         said["watching"] = json!(false);
-        said["wasWatching"] = json!(was.map_err(kept_not)?);
+        said["wasWatching"] = json!(was_watching);
         Ok(said)
     })
+}
+
+fn refused(not: NotWatched) -> Failure {
+    match not {
+        NotWatched::FromChild => invalid(FROM_CHILD),
+        NotWatched::NotKept(why) => kept_not(why),
+    }
 }
 
 #[cfg(test)]
@@ -172,10 +118,12 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
-    use crate::thread::Sent;
+    use crate::thread::{Sent, Thread};
+    use crate::watch;
     use lithium_protocol::{ItemKind, SendId, ThreadEvent};
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     const GH: &str = r#"#!/bin/sh
