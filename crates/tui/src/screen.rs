@@ -572,7 +572,11 @@ pub fn build(
     app.on_key_capture({
         let screen = screen.clone();
         move |cx, key| {
-            if screen.borrow_mut().key(cx.app(), key) {
+            let mut screen = screen.borrow_mut();
+            // Tab moves the keyboard to the next widget shown, which while a comment is written is the other of it and
+            // the message box, whichever pane has the keys.
+            let moves = key.matches("tab") || key.matches("shift+tab");
+            if screen.key(cx.app(), key) || moves && screen.changes.writes() {
                 cx.stop_propagation();
             }
         }
@@ -786,8 +790,10 @@ struct Starting {
     /// `None` where its agent does not take the user's choice.
     selection: Option<Box<Selection>>,
     worktree: Option<NewWorktree>,
+    /// As typed, without its comments.
     first: String,
     files: Vec<Upload>,
+    comments: Vec<Comment>,
     first_id: SendId,
     then_new: bool,
     alone: bool,
@@ -798,17 +804,18 @@ impl Starting {
         (agent, selection): (Option<String>, Option<Selection>),
         worktree: Option<NewWorktree>,
         first: &str,
-        files: Vec<Upload>,
+        (files, comments): (Vec<Upload>, Vec<Comment>),
     ) -> io::Result<Self> {
         let (start, first_id) = (SendId::new()?, SendId::new()?);
         let selection = selection.map(Box::new);
         let first = first.to_owned();
-        Ok(Self { start, agent, selection, worktree, first, files, first_id, then_new: false, alone: false })
+        let then_new = false;
+        Ok(Self { start, agent, selection, worktree, first, files, comments, first_id, then_new, alone: false })
     }
 
     fn message(&self, folder: &str) -> ClientMessage {
         let (agent, folder, worktree) = (self.agent.clone(), folder.to_owned(), self.worktree.clone());
-        let first = self.alone.then(|| self.first.clone());
+        let first = self.alone.then(|| comments::sent(&self.first, &self.comments));
         ClientMessage::Start { agent, folder, worktree, first, send_id: self.start }
     }
 }
@@ -1410,12 +1417,13 @@ impl Screen {
                 }
                 self.follow_edit(app);
                 // Words sent as a reply, or with a denial, leave the box only once the thread has taken them, so an
-                // answer refused loses nothing typed.
+                // answer refused loses nothing typed. What is attached waits for a message, which an answer is not.
                 if let ThreadEvent::Replied { reply: Reply::Wrote(words), .. }
                 | ThreadEvent::Answered { answer: Answer::DenyWith(words), .. } = event
                     && self.message.text() == *words
                 {
-                    self.empty_box();
+                    self.message.set_text("");
+                    self.follow_menu(false);
                 }
                 self.refresh(app);
                 match event {
@@ -2530,7 +2538,7 @@ impl Screen {
                 let Shown::Thread(conversation) = &self.shown else { return };
                 let text = conversation.borrow_mut().edit_next(app, self.message.text());
                 if let Some(text) = text {
-                    self.message.set_text(comments::shown(&text));
+                    self.message.set_text(comments::typed(&text));
                     self.refresh(app);
                 }
             }
@@ -5708,7 +5716,7 @@ impl Screen {
                 let conversation =
                     Conversation::new(app, &self.room, thread, true, children, &self.clicks, self.now.clone());
                 self.body.add(&conversation.borrow().view);
-                let (Starting { first, files, first_id, selection, then_new, .. }, folder) =
+                let (Starting { first, files, comments, first_id, selection, then_new, .. }, folder) =
                     match self.replace_shown(app, machine, Shown::Thread(conversation)) {
                         Shown::New(New { stage: Stage::Starting(starting), folder, .. }) => (*starting, folder),
                         _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
@@ -5724,7 +5732,7 @@ impl Screen {
                     send_id: first_id,
                     text: first,
                     files,
-                    comments: Vec::new(),
+                    comments,
                     selection,
                     steer: None,
                     handed: false,
@@ -5979,7 +5987,7 @@ impl Screen {
         match text {
             Some(text) => {
                 // Its comments went with the message as first sent.
-                self.put_in_box(Some(id), vec![comments::shown(text).to_owned()], Vec::new(), Vec::new());
+                self.put_in_box(Some(id), vec![comments::typed(text).to_owned()], Vec::new(), Vec::new());
                 self.tell(id, &format!("Not edited: {reason}. The edit is in the box."));
             }
             None => self.tell(id, &format!("Not removed: {reason}.")),
@@ -6009,8 +6017,8 @@ impl Screen {
         let Stage::Starting(starting) = std::mem::replace(stage, Stage::Typing) else {
             unreachable!("a thread is started only once it has a first message")
         };
-        let Starting { first, files, .. } = *starting;
-        self.put_in_box(None, vec![first], files, Vec::new());
+        let Starting { first, files, comments, .. } = *starting;
+        self.put_in_box(None, vec![first], files, comments);
         self.note(note);
         self.refresh(app);
     }
@@ -6103,7 +6111,7 @@ impl Screen {
         // yet to show it took.
         let sent = match &mut self.shown {
             Shown::New(New { folder, stage, .. }) => {
-                Starting::new(starts, worktree, &comments::sent(text, &comments), files).map(|mut starting| {
+                Starting::new(starts, worktree, text, (files, comments)).map(|mut starting| {
                     starting.then_new = how == Sending::ThenNew;
                     starting.alone = alone;
                     if (self.send)(self.on, starting.message(folder)) {
@@ -6249,7 +6257,7 @@ impl Screen {
     fn follow_edit(&mut self, app: &App) {
         let Shown::Thread(conversation) = &self.shown else { return };
         let Some(Editing { original, draft, .. }) = conversation.borrow_mut().edit_gone(app) else { return };
-        if !draft.is_empty() || self.message.text() == comments::shown(&original) {
+        if !draft.is_empty() || self.message.text() == comments::typed(&original) {
             self.message.set_text(draft);
         }
     }
@@ -6260,7 +6268,7 @@ impl Screen {
             conversation.borrow_mut().edit_again(app, Editing { message, original, draft });
             return typed;
         }
-        if typed == comments::shown(&original) || typed.trim().is_empty() {
+        if typed == comments::typed(&original) || typed.trim().is_empty() {
             return draft;
         }
         self.note("The message being edited no longer waits. The edit is in the box.".to_owned());
@@ -7045,7 +7053,11 @@ mod tests {
         for told in ["Half a thought", "src/lib.rs", "Call it once", "+    run();"] {
             assert!(text.contains(told), "{told:?} is not in what the agent is sent:\n{text}");
         }
-        assert!(!typed(&open().0), "the draft sent is back in the box");
+        let reopened = boxed(&settled(&open().0));
+        assert!(
+            !reopened.contains("Half a thought") && !reopened.contains("lib.rs"),
+            "what was sent is back:\n{reopened}"
+        );
     }
 
     #[test]

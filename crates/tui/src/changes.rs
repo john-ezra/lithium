@@ -193,7 +193,11 @@ impl Changes {
         None
     }
 
+    /// While a comment is written the change holds still, so that the comment stays on the lines it is written on.
     pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+        if self.writes() {
+            return None;
+        }
         self.diff.point(row)
     }
 

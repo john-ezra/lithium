@@ -191,16 +191,33 @@ pub fn sent(typed: &str, comments: &[Comment]) -> String {
     format!("{typed}{space}{markers}\n\n<{ENVELOPE} version=\"1\">\n{entries}\n</{ENVELOPE}>")
 }
 
-/// A message's text split where its comments' envelope begins, so that it shows as what was typed and its markers.
-pub fn split(text: &str) -> (&str, &str) {
+/// Where a message's comments' envelope begins, if it has one.
+fn envelope(text: &str) -> Option<usize> {
     let opening = format!("\n\n<{ENVELOPE} version=\"1\">\n");
-    match text.rfind(&opening).filter(|_| text.ends_with(&format!("</{ENVELOPE}>"))) {
-        Some(at) => text.split_at(at),
-        None => (text, ""),
-    }
+    text.rfind(&opening).filter(|_| text.ends_with(&format!("</{ENVELOPE}>")))
 }
 
 /// What shows of a message: all but its comments' envelope.
 pub fn shown(text: &str) -> &str {
+    envelope(text).map_or(text, |at| &text[..at])
+}
+
+/// A message's text split into what was typed and what its comments add to it, its markers and envelope, so that a
+/// message given back to edit is what was typed, as T3 Code gives one back without its review comments.
+pub fn split(text: &str) -> (&str, &str) {
+    let Some(at) = envelope(text) else { return (text, "") };
+    let mut typed = &text[..at];
+    // A marker's label holds no `;` or `]`, so the last opening and `; ref=` before a marker's end are its own.
+    while let Some(rest) = typed.strip_suffix(']')
+        && let Some(opened) = rest.rfind("[Review comment: ")
+        && rest[opened..].rsplit_once("; ref=").is_some_and(|(_, id)| id.starts_with(KIND))
+    {
+        typed = rest[..opened].trim_end();
+    }
+    text.split_at(typed.len())
+}
+
+/// What was typed of a message, which is what a message given back to edit puts in the box.
+pub fn typed(text: &str) -> &str {
     split(text).0
 }
