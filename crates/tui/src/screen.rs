@@ -283,6 +283,7 @@ pub fn build(
         launcher,
         child_panes: HashMap::new(),
         pull_request_panes: HashMap::new(),
+        pull_request_panes_closed: HashMap::new(),
         pull_requests_asked: 0,
         rooms,
         rules,
@@ -983,6 +984,9 @@ struct Screen {
     child_panes: HashMap<ThreadAt, ChildPane>,
     /// One for each pull request's pane open.
     pull_request_panes: HashMap<PullRequestId, PullRequestPane>,
+    /// Those closed, which open again as they were, so that what was being written and the answer to an act outlive
+    /// closing them, as T3 Code keeps its forms mounted.
+    pull_request_panes_closed: HashMap<PullRequestId, PullRequestPane>,
     pull_requests_asked: u64,
     rooms: Rooms,
     rules: Text,
@@ -4763,10 +4767,12 @@ impl Screen {
                 self.open_child(app, id);
             }
             Companion::PullRequest(id) => {
-                let pane = PullRequestPane::new(app, KeysLine::new(&self.keys, &self.clicks), &self.clicks);
+                let pane = self.pull_request_panes_closed.remove(&id).unwrap_or_else(|| {
+                    PullRequestPane::new(app, KeysLine::new(&self.keys, &self.clicks), &self.clicks)
+                });
                 self.main.add(&pane.view.absolute());
                 self.pull_request_panes.insert(id, pane);
-                self.read_pull_request(app, id);
+                self.read_pull_request_again(app, id);
             }
             Companion::Terminal | Companion::Launcher => {}
         }
@@ -4894,14 +4900,7 @@ impl Screen {
         let Some(pane) = self.pull_request_panes.get_mut(&id) else { return false };
         let (took, asked) = pane.key(app, key, watch);
         match asked {
-            // As T3 Code's refresh reads its code tab again once it has shown.
-            Some(pull_request::Asked::Read) => {
-                let changes = pane.reads_changes();
-                self.read_pull_request(app, id);
-                if changes {
-                    self.read_pull_request_changes(app, id);
-                }
-            }
+            Some(pull_request::Asked::Read) => self.read_pull_request_again(app, id),
             Some(pull_request::Asked::Changes) => self.read_pull_request_changes(app, id),
             Some(pull_request::Asked::Close) => {
                 self.close_companion(app, Companion::PullRequest(id));
@@ -4937,19 +4936,37 @@ impl Screen {
         let message = ClientMessage::PullRequestAct { thread: thread.id, request, host, repository, number, act };
         if !up || !(self.send)(thread.machine, message) {
             pane.not_acted(app, UNREACHED);
+            self.refocus_pull_request(app, id);
         }
     }
 
+    /// A closed pane takes its answer too, and shows it when it opens again.
     fn pull_request_acted(&mut self, app: &App, request: u64, said: Result<&PullRequestActed, &String>) {
         let said = said.map_err(String::as_str);
-        let mut panes = self.pull_request_panes.iter_mut();
-        if let Some(id) = panes.find_map(|(id, pane)| pane.acted(app, request, said).then_some(*id)) {
-            let changes = self.pull_request_panes.get(&id).is_some_and(PullRequestPane::reads_changes);
-            self.read_pull_request(app, id);
-            if changes {
-                self.read_pull_request_changes(app, id);
-            }
+        let mut panes = self.pull_request_panes.iter_mut().chain(self.pull_request_panes_closed.iter_mut());
+        let Some(id) = panes.find_map(|(id, pane)| pane.acted(app, request, said).then_some(*id)) else { return };
+        if self.pull_request_panes.contains_key(&id) {
+            self.read_pull_request_again(app, id);
+            self.refocus_pull_request(app, id);
             self.draw_pull_request(app, id);
+        }
+    }
+
+    /// As T3 Code's refresh reads its code tab again once it has shown.
+    fn read_pull_request_again(&mut self, app: &App, id: PullRequestId) {
+        let changes = self.pull_request_panes.get(&id).is_some_and(PullRequestPane::reads_changes);
+        self.read_pull_request(app, id);
+        if changes {
+            self.read_pull_request_changes(app, id);
+        }
+    }
+
+    /// A box whose post failed takes the keyboard back, where its pane has the keys.
+    fn refocus_pull_request(&self, app: &App, id: PullRequestId) {
+        if self.keys_in() == Some(Companion::PullRequest(id))
+            && let Some(pane) = self.pull_request_panes.get(&id)
+        {
+            pane.focus(app);
         }
     }
 
@@ -5108,6 +5125,7 @@ impl Screen {
             Companion::PullRequest(id) => {
                 if let Some(pane) = self.pull_request_panes.remove(&id) {
                     pane.view.detach();
+                    self.pull_request_panes_closed.insert(id, pane);
                 }
             }
             Companion::Changes | Companion::Launcher => {}
@@ -6445,6 +6463,12 @@ impl Screen {
                 pane.changes_unanswered(app, DROPPED);
                 pane.act_unanswered(app, DROPPED);
             }
+            for pane in self.pull_request_panes_closed.values_mut() {
+                pane.act_unanswered(app, DROPPED);
+            }
+            if let Some(Companion::PullRequest(id)) = self.keys_in() {
+                self.refocus_pull_request(app, id);
+            }
             self.actions.unanswered(DROPPED);
             self.issues.unanswered(DROPPED);
             self.search.unanswered(DROPPED);
@@ -6490,13 +6514,9 @@ impl Screen {
             self.open_child(app, id);
         }
         if self.on == machine {
-            let pull_requests: Vec<(PullRequestId, bool)> =
-                self.pull_request_panes.iter().map(|(id, pane)| (*id, pane.reads_changes())).collect();
-            for (id, changes) in pull_requests {
-                self.read_pull_request(app, id);
-                if changes {
-                    self.read_pull_request_changes(app, id);
-                }
+            let pull_requests: Vec<PullRequestId> = self.pull_request_panes.keys().copied().collect();
+            for id in pull_requests {
+                self.read_pull_request_again(app, id);
             }
         }
         if let Shown::New(New { folder, stage: Stage::Starting(starting), .. }) = &self.shown

@@ -4,7 +4,7 @@ use super::Caller;
 use super::links::{Named, kept_not, target, target_input};
 use super::mcp::{Access, Calling, Failure, Tool};
 use super::pull_requests::{arguments, identity, invalid};
-use crate::pull_requests::{Unwatched, set_watching};
+use crate::pull_requests::{self as acting, NotWatched};
 use lithium_protocol::PullRequestState;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -65,7 +65,7 @@ fn watch(caller: Caller, mut arguments_given: Map<String, Value>) -> Calling {
         let thread = named.thread(&caller)?;
         let target = target(&caller, &thread, &named).await?;
         let until_merged = until.map(|until| matches!(until, Until::Merged));
-        let watched = set_watching(&caller.daemon, &thread, &target, true, until_merged).await.map_err(refused)?;
+        let watched = acting::watch(&caller.daemon, &thread, &target, until_merged).await.map_err(refused)?;
         let mut said = identity(&target);
         said["wasWatching"] = json!(watched.was_watching);
         said["watching"] = json!(watched.watching);
@@ -91,18 +91,18 @@ fn unwatch(caller: Caller, arguments_given: Map<String, Value>) -> Calling {
         let named: Named = arguments(arguments_given)?;
         let thread = named.thread(&caller)?;
         let target = target(&caller, &thread, &named).await?;
-        let watched = set_watching(&caller.daemon, &thread, &target, false, None).await.map_err(refused)?;
+        let was_watching = acting::unwatch(&thread, &target).map_err(kept_not)?;
         let mut said = identity(&target);
         said["watching"] = json!(false);
-        said["wasWatching"] = json!(watched.was_watching);
+        said["wasWatching"] = json!(was_watching);
         Ok(said)
     })
 }
 
-fn refused(unwatched: Unwatched) -> Failure {
-    match unwatched {
-        Unwatched::FromChild => invalid(FROM_CHILD),
-        Unwatched::NotKept(why) => kept_not(why),
+fn refused(not: NotWatched) -> Failure {
+    match not {
+        NotWatched::FromChild => invalid(FROM_CHILD),
+        NotWatched::NotKept(why) => kept_not(why),
     }
 }
 

@@ -387,7 +387,9 @@ impl PullRequestPane {
             return self.asking_key(app, key);
         }
         if key.matches("escape") {
-            return (true, if self.marked.take().is_some() { None } else { Some(Asked::Close) });
+            // A mark shows only on the summary.
+            let unmarked = self.face == Face::Summary && self.marked.take().is_some();
+            return (true, (!unmarked).then_some(Asked::Close));
         }
         if key.matches("r") {
             return (true, Some(Asked::Read));
@@ -475,13 +477,15 @@ impl PullRequestPane {
                 if !idle || body.trim().is_empty() {
                     return (true, None);
                 }
+                // As T3 Code locks its box while posting, since a post clears it.
+                app.blur();
                 match on.clone() {
                     Some(discussion) => PullRequestAct::Reply { discussion, body },
                     None => PullRequestAct::Comment { body },
                 }
             }
-            // The rest are the box's to take.
-            Asking::Write(_) => return (false, None),
+            // The rest are the box's to take, but while it posts.
+            Asking::Write(_) => return (!idle, None),
             _ => return (!key.matches("ctrl+c"), None),
         };
         // A box being written in stays until what it holds is posted, so that a failure loses none of it.
@@ -500,9 +504,9 @@ impl PullRequestPane {
         self.focus(app);
     }
 
-    /// Gives the box being written in the keyboard, where there is one.
+    /// Gives the box being written in the keyboard, where there is one and it is not posting.
     pub fn focus(&self, app: &App) {
-        if matches!(self.asking, Some(Asking::Write(_))) {
+        if matches!(self.asking, Some(Asking::Write(_))) && self.acting.is_none() {
             app.blur();
             self.writing.focus();
         }
@@ -568,13 +572,13 @@ impl PullRequestPane {
             Err(why) => Said { words: format!("{not}: {}", shown_reason(app, why)), how: How::Failed },
         });
         if said.is_ok() {
-            self.posted(app, &act);
+            self.posted(&act);
         }
         true
     }
 
     /// What was written is gone from the box once it is posted.
-    fn posted(&mut self, app: &App, act: &PullRequestAct) {
+    fn posted(&mut self, act: &PullRequestAct) {
         let on = match act {
             PullRequestAct::Comment { .. } => None,
             PullRequestAct::Reply { discussion, .. } => Some(discussion.clone()),
@@ -584,7 +588,6 @@ impl PullRequestPane {
         if matches!(&self.asking, Some(Asking::Write(writing)) if *writing == on) {
             self.asking = None;
             self.writing.set_text("");
-            app.blur();
         }
     }
 
@@ -1323,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_that_is_not_posted_keeps_what_was_written() {
+    fn a_reply_that_is_not_posted_keeps_what_was_written_through_its_pane_closing() {
         let mut read = detail(1000);
         let remark =
             Remark { author: Some("reviewer".to_owned()), bot: false, body: "Why?".to_owned(), at: None, review: None };
@@ -1336,7 +1339,7 @@ mod tests {
             more: false,
         };
         read.discussions = vec![discussion];
-        let (app, sent) = opened(read);
+        let (app, sent) = opened(read.clone());
         app.press("tab");
         app.press("enter");
         app.type_text("Because it cannot fail");
@@ -1345,6 +1348,12 @@ mod tests {
         let (request, reply) = act(&sent);
         let reason = "HTTP 403".to_owned();
         app.proxy().send(DaemonMessage::PullRequestNotActed { thread: THREAD, request, reason }).unwrap();
+        app.press("alt+p");
+        app.press("alt+p");
+        let again = *asked(&sent, false).last().unwrap();
+        app.proxy()
+            .send(DaemonMessage::PullRequest { thread: THREAD, request: again, pull_request: Box::new(read) })
+            .unwrap();
         let frame = settled(&app);
 
         let body = "Because it cannot fail".to_owned();
