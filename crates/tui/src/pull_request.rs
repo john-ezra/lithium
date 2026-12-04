@@ -582,7 +582,7 @@ impl Pen<'_> {
     }
 
     fn markdown(&self, text: &str, empty: &str) -> View {
-        let markdown = Markdown::new(self.app);
+        let markdown = Markdown::new(self.app).syntax_theme(theme::syntax());
         markdown.colors(said_colors(self.theme));
         markdown.set_markdown(if text.trim().is_empty() { empty } else { text });
         View::new(self.app).child(&markdown)
