@@ -608,7 +608,7 @@ impl Store {
     }
 }
 
-fn incoming(path: &Path) -> PathBuf {
+pub(crate) fn incoming(path: &Path) -> PathBuf {
     path.with_extension("incoming")
 }
 
@@ -901,7 +901,7 @@ pub(crate) mod tests {
             running_turn: None,
             head: None,
             worktree: false,
-            terminal: false,
+            terminals: Vec::new(),
             settings: Default::default(),
             limits: lithium_protocol::Limits::NotYetKnown,
             ended: Some(ItemId(0)),

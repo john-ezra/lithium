@@ -24,6 +24,7 @@ pub enum Command {
     Changes,
     PullRequest,
     Terminal,
+    TerminalNew,
     TerminalClose,
     TerminalScroll(Scroll),
     NextPane,
@@ -170,6 +171,7 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::SplitDown, "pane.splitDown", &["ctrl+alt+\\"], Place::PageOrList, "split down", "Split pane top and bottom", &["split", "pane", "new", "below", "horizontal"]),
     // Before the terminal's own close, which takes its key in the terminal.
     entry(Command::ClosePane, "rightPanel.close", &["alt+x"], Place::PageOrList, "close pane", "Close pane", &["close", "pane"]),
+    unlisted(entry(Command::TerminalNew, "terminal.new", &["alt+n"], Place::Page, "new terminal", "New terminal", &["terminal", "shell", "new", "split"])),
     unlisted(entry(Command::TerminalClose, "terminal.close", &["alt+x"], Place::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),
     unlisted(entry(Command::TerminalScroll(Scroll::PageUp), "terminal.scrollPageUp", &["shift+pageup"], Place::Page, "scroll up", "Scroll terminal up a page", &["terminal", "scroll", "history"])),
     unlisted(entry(Command::TerminalScroll(Scroll::PageDown), "terminal.scrollPageDown", &["shift+pagedown"], Place::Page, "scroll down", "Scroll terminal down a page", &["terminal", "scroll", "history"])),

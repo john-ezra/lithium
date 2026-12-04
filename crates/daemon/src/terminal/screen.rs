@@ -23,7 +23,7 @@ const HELD_BACK: usize = 64 * 1024;
 
 /// The history T3 Code keeps of each terminal: the newest 5,000 rows, and of those no more than 8 MiB.
 const HISTORY_ROWS: usize = 5_000;
-const HISTORY_BYTES: usize = 8 << 20;
+pub(super) const HISTORY_BYTES: usize = 8 << 20;
 
 pub(crate) struct Screen {
     parser: vt100::Parser<Beside>,
@@ -43,6 +43,26 @@ impl Screen {
             held: Vec::new(),
             passing_over: false,
         }
+    }
+
+    /// Drawn at `at` as `written` drew it, then at `size`, which keeps in its history whatever no longer fits. It goes on
+    /// as T3 Code's terminal goes on from the history it takes up: on the main screen whatever program left it on the
+    /// alternate one, and with how keys and the mouse are sent as they are in a terminal new, so that the shell started
+    /// after is sent none in a form a program before it asked for. The alternate screen keeps its own cursor, so leaving
+    /// it puts the main screen's back where it stood, however the program came to it.
+    pub(crate) fn taken_up(written: &[u8], at: TerminalSize, size: TerminalSize) -> Self {
+        let mut screen = Self::new(at);
+        let _ = screen.feed(written);
+        // Ends whatever sequence the file was cut in, as a daemon that ended as it wrote leaves it.
+        screen.parser.process(b"\x1b\\");
+        if screen.parser.screen().alternate_screen() {
+            screen.parser.process(b"\x1b[?47l");
+        }
+        screen.parser.process(b"\x1b[?1;9;1000;1002;1003;1005;1006;2004l\x1b[?25h\x1b>");
+        screen.parser.callbacks_mut().modes = Modes::default();
+        (screen.charsets, screen.held, screen.passing_over) = (Charsets::default(), Vec::new(), false);
+        screen.resize(size);
+        screen
     }
 
     /// A sequence that goes past [`HELD_BACK`] is passed over up to where it ends, at its last byte or at an escape

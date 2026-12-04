@@ -380,6 +380,11 @@ impl Groups {
         }
     }
 
+    /// Once [`Groups::stop`] is called.
+    pub(crate) fn stopping(&self) -> bool {
+        self.lock().stopping
+    }
+
     pub(crate) async fn stop(&self) {
         let entries: Vec<_> = {
             let mut state = self.lock();
