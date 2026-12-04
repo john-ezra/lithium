@@ -1966,6 +1966,11 @@ impl Screen {
             }
             details::Press::PullRequest(id) => self.open_pull_request(app, id),
             details::Press::PreviousAgents => self.run(app, Command::PreviousAgents),
+            details::Press::MoreAgents(group) => {
+                self.cover(app, Over::Agents);
+                self.agents.show_whole(group);
+                self.draw_over(app);
+            }
             details::Press::Parent(thread) => self.open(app, thread),
             details::Press::Child(thread) => self.open_beside(app, thread),
         }
