@@ -20,7 +20,7 @@ use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::{self, Area, Column, Columns, Room};
 use crate::group::NO_PROJECT;
-use crate::interface::Interface;
+use crate::interface::{Interface, LastProject};
 use crate::issues::{self, Issues};
 use crate::keys::{self, Command, Hint, Keys, Place, Pressed};
 use crate::keys_line::{self, KeysLine};
@@ -5380,6 +5380,13 @@ impl Screen {
         }
     }
 
+    /// The folder is the project's, where a thread's own may be a worktree of it.
+    fn project_here(&self) -> (String, Option<String>) {
+        let (folder, agent, project) = self.here();
+        let project = project.and_then(|project| self.list.on(project.machine).project(project.id));
+        (project.map_or(folder, |project| project.folder.clone()), agent)
+    }
+
     fn list_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if self.list.passes(key) {
             return false;
@@ -5697,7 +5704,7 @@ impl Screen {
         named: Option<String>,
         carried: Option<Box<(String, Option<Selection>)>>,
     ) {
-        let home = self.list.home(besides).map(|(machine, project)| (machine, project.folder.clone()));
+        let home = self.home(besides);
         let (machine, folder) = home.clone().unwrap_or((Machine::HERE, String::new()));
         self.show_page(app, machine, Shown::New(New { named, carried, ..New::named(None, folder) }));
         self.homing = home.is_none();
@@ -5708,15 +5715,14 @@ impl Screen {
         if !self.homing || self.over.is_some() || !self.message.text().is_empty() || !self.attached.is_empty() {
             return;
         }
-        let project = self.list.home(None).map(|(machine, project)| (machine, project.folder.clone()));
         let alone = || {
             let machine = self.starts_alone()?;
             Some((machine, self.offered(machine)?.scratch.clone()?))
         };
-        let home = match project {
-            Some(home) => Some(home),
-            None if folder.is_empty() && !self.unlisted() => alone(),
-            None => None,
+        // Which project was at work most recently is not known until every machine has listed its own.
+        let home = match self.unlisted() {
+            true => self.last_used(None),
+            false => self.home(None).or_else(|| alone().filter(|_| folder.is_empty())),
         };
         let Some((machine, folder)) = home.filter(|(machine, home)| (*machine, home) != (self.on, folder)) else {
             return;
@@ -5725,6 +5731,22 @@ impl Screen {
         let new = New { named: named.clone(), carried: carried.clone(), ..New::named(None, folder) };
         self.show_page(app, machine, Shown::New(new));
         self.homing = alone;
+    }
+
+    /// The project the user last sent a message in, or else the one most recently at work.
+    fn home(&self, besides: Option<ProjectAt>) -> Option<(Machine, String)> {
+        let recent = || self.list.home(besides).map(|(machine, project)| (machine, project.folder.clone()));
+        self.last_used(besides).or_else(recent)
+    }
+
+    fn last_used(&self, besides: Option<ProjectAt>) -> Option<(Machine, String)> {
+        let last = self.interface.last_project()?;
+        let machine = match &last.machine {
+            Some(name) => self.machines.named(name)?,
+            None => Machine::HERE,
+        };
+        let project = self.list.project_in(machine, &last.folder)?;
+        (Some(At::new(machine, project.id)) != besides).then(|| (machine, last.folder.clone()))
     }
 
     fn unlisted(&self) -> bool {
@@ -5906,6 +5928,11 @@ impl Screen {
             Shown::Thread(_) => None,
         };
         let alone = self.alone();
+        // A thread without a project is in none to come back to.
+        let used = (!alone).then(|| LastProject {
+            machine: self.machines.paired_name(self.on).map(str::to_owned),
+            folder: self.project_here().0,
+        });
         let files = self.attached.clone();
         // What a new thread starts on is settled as its first message is sent, and holds however often it is sent
         // again.
@@ -5936,6 +5963,9 @@ impl Screen {
         };
         match sent {
             Ok(()) => {
+                if let Some(used) = used {
+                    self.interface.use_project(used);
+                }
                 self.empty_box();
                 self.notes.clear();
                 if how == Sending::ThenNew && self.shown_id().is_some() {
@@ -5979,9 +6009,7 @@ impl Screen {
     }
 
     fn new_in_project(&mut self, app: &App) {
-        let (folder, agent, project) = self.here();
-        let project = project.and_then(|project| self.list.on(project.machine).project(project.id));
-        let folder = project.map_or(folder, |project| project.folder.clone());
+        let (folder, agent) = self.project_here();
         let new = self.new_from_here(self.on, agent, folder);
         self.show_page(app, self.on, Shown::New(new));
     }
@@ -8887,6 +8915,41 @@ mod tests {
             app.press(key);
         }
         panic!("no row holds {title:?}:\n{}", settled(app));
+    }
+
+    #[test]
+    fn opening_lands_in_the_project_last_used_or_else_the_most_recent_of_every_machine_whichever_lists_first() {
+        let list = |folder: Option<&str>, active| {
+            let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
+            let projects =
+                folder.map(|folder| Project { active: Some(active), ..project(folder) }).into_iter().collect();
+            DaemonMessage::List { agents, choosing, accounts: Vec::new(), remembered, projects, threads: Vec::new() }
+        };
+        for last in [None, Some("mini")] {
+            if let Some(machine) = last {
+                last_used(Some(machine), "/Users/someone/app");
+            }
+            let (app, machines, sent) =
+                among(100, 24, Start::Home { agent: None }, &["framework", "mini"], |_| Machine::HERE);
+            let (framework, mini) = (machines.named("framework").unwrap(), machines.named("mini").unwrap());
+            let lists = [(framework, "/home/someone/app", 9), (mini, "/Users/someone/app", 1)];
+            let first = usize::from(last.is_none());
+            app.proxy().send(list(None, 0)).unwrap();
+            for (machine, folder, active) in [lists[first], lists[1 - first]] {
+                app.proxy().send(On { machine, said: list(Some(folder), active) }).unwrap();
+                settled(&app);
+            }
+            app.type_text("Hello");
+            app.press("enter");
+            settled(&app);
+
+            let started = sent.borrow().iter().find_map(|(machine, message)| match message {
+                ClientMessage::Start { folder, .. } => Some((*machine, folder.clone())),
+                _ => None,
+            });
+            let (machine, folder, _) = lists[usize::from(last.is_some())];
+            assert_eq!(started, Some((machine, folder.to_owned())), "last used: {last:?}");
+        }
     }
 
     #[test]

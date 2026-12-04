@@ -198,7 +198,7 @@ impl Interface {
         let start = start(&runtime, &mut link);
         let app = TestApp::new(100, 60);
         // So that it reads and keeps nothing of the user's own.
-        let own = crate::Own { home: None, state: None };
+        let own = crate::Own { home: None, state: None, interface: crate::Interface::kept_nowhere() };
         crate::show(&app, vec![(Machine::HERE, link)], Machines::here_only(), Machine::HERE, socket, start, own);
         drop(entered);
         Self { app, _runtime: runtime }

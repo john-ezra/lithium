@@ -1,6 +1,6 @@
 use crate::conversation::ARM_AFTER;
 use crate::drafts::Drafts;
-use crate::interface::Interface;
+use crate::interface::{Interface, LastProject};
 use crate::keys::Keys;
 use crate::link::{Disconnected, Reach};
 use crate::machine::{Machine, Machines};
@@ -194,7 +194,11 @@ fn built(
         notifications,
         Look::kept_nowhere(),
         RULES.with_borrow(|rules| rules.as_deref().map_or_else(Keys::defaults, Keys::with_rules)),
-        Interface::kept_nowhere(),
+        LAST_PROJECT.take().map_or_else(Interface::kept_nowhere, |last| {
+            let mut interface = Interface::kept_nowhere();
+            interface.use_project(last);
+            interface
+        }),
         || NOW.get(),
         move |machine, message| {
             let taken = LINK_TAKES.get();
@@ -236,6 +240,7 @@ pub(crate) fn repositories_asked() -> Vec<(Machine, u64)> {
 thread_local! {
     static LINK_TAKES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static RULES: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LAST_PROJECT: RefCell<Option<LastProject>> = const { RefCell::new(None) };
     /// Seconds since the Unix epoch.
     static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(EPOCH) };
     static TOLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -272,6 +277,11 @@ pub(crate) fn set_now(now: u64) {
 
 pub(crate) fn rebind(rules: &str) {
     RULES.set(Some(rules.to_owned()));
+}
+
+/// For the next screen built.
+pub(crate) fn last_used(machine: Option<&str>, folder: &str) {
+    LAST_PROJECT.set(Some(LastProject { machine: machine.map(str::to_owned), folder: folder.to_owned() }));
 }
 
 pub(crate) fn link_takes(takes: bool) {
