@@ -1,4 +1,5 @@
 use crate::panes::Toward;
+use crate::terminal::Scroll;
 use opentui::input::{KeyEvent, Modifiers, Shortcut};
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -24,6 +25,7 @@ pub enum Command {
     PullRequest,
     Terminal,
     TerminalClose,
+    TerminalScroll(Scroll),
     NextPane,
     PreviousPane,
     SplitRight,
@@ -164,6 +166,10 @@ pub const COMMANDS: &[Entry] = &[
     // Before the terminal's own close, which takes its key in the terminal.
     entry(Command::ClosePane, "rightPanel.close", &["alt+x"], Place::PageOrList, "close pane", "Close pane", &["close", "pane"]),
     unlisted(entry(Command::TerminalClose, "terminal.close", &["alt+x"], Place::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),
+    unlisted(entry(Command::TerminalScroll(Scroll::PageUp), "terminal.scrollPageUp", &["shift+pageup"], Place::Page, "scroll up", "Scroll terminal up a page", &["terminal", "scroll", "history"])),
+    unlisted(entry(Command::TerminalScroll(Scroll::PageDown), "terminal.scrollPageDown", &["shift+pagedown"], Place::Page, "scroll down", "Scroll terminal down a page", &["terminal", "scroll", "history"])),
+    unlisted(entry(Command::TerminalScroll(Scroll::Top), "terminal.scrollToTop", &["ctrl+shift+home"], Place::Page, "start", "Scroll terminal to its start", &["terminal", "scroll", "history", "top"])),
+    unlisted(entry(Command::TerminalScroll(Scroll::Bottom), "terminal.scrollToBottom", &["ctrl+shift+end"], Place::Page, "latest", "Scroll terminal to its latest output", &["terminal", "scroll", "history", "bottom"])),
     entry(Command::ZoomPane, "rightPanel.toggleMaximized", &["alt+z"], Place::PageOrList, "zoom", "Zoom pane", &["zoom", "maximize", "fill", "pane"]),
     entry(Command::ResizePane(Toward::Left), "pane.resizeLeft", &["ctrl+alt+left"], Place::PageOrList, "resize", "Move pane edge left", &["resize", "pane", "edge", "narrower", "wider"]),
     entry(Command::ResizePane(Toward::Right), "pane.resizeRight", &["ctrl+alt+right"], Place::PageOrList, "resize", "Move pane edge right", &["resize", "pane", "edge", "narrower", "wider"]),
