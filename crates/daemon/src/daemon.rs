@@ -19,15 +19,15 @@ use crate::search::{Found, Searching};
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::subagents::{Natives, Relay, Said};
 use crate::sync::Syncing;
-use crate::terminal::{Feed, Following, Terminal, Terminals};
+use crate::terminal::{Feed, Following, Histories, Terminal, Terminals};
 use crate::thread::{HeldSummary, ListChange, Listing, Sent, Thread};
 use crate::tools::Tools;
 use crate::writer::{Write, Writer};
 use lithium_protocol::{
     BranchList, CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStanding,
-    GitStatus, ItemId, Model, ModelList, NewWorktree, Project, ProjectId, ProjectRepository, PullRequestDetail,
-    Remembered, Removable, RuntimeMode, Selection, SendId, Task, TerminalId, TerminalNumber, TerminalSize, ThreadEvent,
-    ThreadId, ThreadSummary,
+    GitStatus, ItemId, Model, ModelList, NewWorktree, Organize, Project, ProjectId, ProjectRepository,
+    PullRequestDetail, Remembered, Removable, RuntimeMode, Selection, SendId, Task, TerminalId, TerminalNumber,
+    TerminalSize, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -1158,11 +1158,15 @@ impl Daemon {
         }
     }
 
+    /// One started where none of the number is kept takes up the history of the last, as after the daemon restarts;
+    /// one started in place of one that ended starts with none, as T3 Code clears an exited terminal's history.
     pub(crate) fn open_terminal(&self, id: ThreadId, number: TerminalNumber, size: TerminalSize) -> Option<Opened> {
         let mut threads = self.lock();
         let served = threads.get_mut(&id)?;
-        if served.terminals.get(&number).is_some_and(Terminal::ended) {
-            served.terminals.remove(&number);
+        if served.terminals.get(&number).is_some_and(Terminal::ended)
+            && let Some(ended) = served.terminals.remove(&number)
+        {
+            ended.forget();
         }
         if let Some(terminal) = served.terminals.get(&number) {
             let (following, feed) = terminal.open(size);
@@ -1174,7 +1178,7 @@ impl Daemon {
         let told = move |running| {
             thread.upgrade().into_iter().for_each(|thread| thread.terminal_running(number, running));
         };
-        Some(match self.terminals.start(id, Path::new(&folder), size, told) {
+        Some(match self.terminals.start(id, Path::new(&folder), size, self.histories().of(id, number), told) {
             Ok(terminal) => {
                 let (following, feed) = served.terminals.entry(number).or_insert(terminal).open(size);
                 Opened::Terminal(following, feed)
@@ -1204,11 +1208,29 @@ impl Daemon {
     }
 
     /// Dropped, the terminal begins to end. Its followers are told, and the thread once every process in the shell's
-    /// session has ended.
+    /// session has ended. Its history goes from disk, kept by a terminal that ran or by one before the daemon restarted.
     pub(crate) fn close_terminal(&self, id: ThreadId, number: TerminalNumber) {
         if let Some(served) = self.lock().get_mut(&id) {
-            served.terminals.remove(&number);
+            match served.terminals.remove(&number) {
+                Some(terminal) => terminal.forget(),
+                None => self.histories().of(id, number).remove(),
+            }
         }
+    }
+
+    /// As T3 Code tears down an archived thread's terminals: each ends, and every history the thread kept goes.
+    pub(crate) fn organize(&self, id: ThreadId, change: Organize) -> Result<(), String> {
+        let archiving = change == Organize::Archive;
+        self.thread(id).ok_or_else(|| no_such_thread(id))?.organize(change)?;
+        if archiving && let Some(served) = self.lock().get_mut(&id) {
+            std::mem::take(&mut served.terminals).values().for_each(Terminal::forget);
+            self.histories().remove_thread(id);
+        }
+        Ok(())
+    }
+
+    fn histories(&self) -> Histories {
+        Histories::in_userdata(&self.store.home().userdata())
     }
 
     pub(crate) fn look(&self, id: ThreadId) {
@@ -1251,8 +1273,10 @@ impl Daemon {
             let repository = served.origin.worktree.as_ref().map(|worktree| worktree.repository.clone());
             (served.checkpoints.clone(), [Some(thread.folder()), repository])
         });
-        // Its terminals, if any run, begin to end as it is dropped.
+        // Its terminals, if any run, begin to end as it is dropped, and write no more history.
+        served.iter().flat_map(|served| served.terminals.values()).for_each(Terminal::forget);
         drop(served);
+        self.histories().remove_thread(id);
         let terminals = self.terminals.clone();
         let ending = async move {
             tokio::join!(thread.stop(), terminals.end_all_of(id));

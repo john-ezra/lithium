@@ -567,7 +567,7 @@ impl Store {
     }
 }
 
-fn incoming(path: &Path) -> PathBuf {
+pub(crate) fn incoming(path: &Path) -> PathBuf {
     path.with_extension("incoming")
 }
 

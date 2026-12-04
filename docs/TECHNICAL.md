@@ -94,6 +94,7 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
   userdata/              the state directory, private to the user
     threads/<id>.jsonl   one thread each, appended to as it happens
     content/             images and long outputs, each named by its SHA-256
+    terminals/<id>/<n>   the history of each of a thread's terminals, by its number
     projects.json        the projects
     schedules.json       the scheduled tasks
     defaults.json        the permission mode new threads start in
@@ -105,6 +106,8 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
   versions/              the versions the install script unpacked, and its link to the one in use
   scratch/               the folders of threads started without a project
 ```
+
+A terminal's history file holds whatever its shell printed, passwords and secrets that scrolled past included, readable by you alone in `userdata/terminals/<id>/<n>`; it goes when you close the terminal, and with every other of its thread when the thread is archived or deleted.
 
 Deleting a thread removes its file and keeps nothing of it. A worktree the daemon made for the thread is your work, not the thread's record, and stays unless you ask for it to go too.
 
