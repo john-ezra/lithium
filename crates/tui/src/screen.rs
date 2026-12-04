@@ -2246,7 +2246,7 @@ impl Screen {
         {
             let close = page.close().filter(|_| closes);
             match close.is_some_and(|close| (self.send)(self.on, close)) {
-                true => self.close_companion(app, companion),
+                true => self.close_one_terminal(app, number),
                 false => self.draw_terminal(app, number),
             }
             return true;
@@ -5063,11 +5063,26 @@ impl Screen {
             if let Some(close) = page.close().filter(|_| reachable) {
                 (self.send)(self.on, close);
             }
-            return self.close_companion(app, Companion::Terminal(number));
+            return self.close_one_terminal(app, number);
         }
         if reachable {
             page.ask_to_close(app);
             self.draw_terminal(app, number);
+        }
+    }
+
+    /// As T3 Code gives the keys to the terminal after it among those open, or else to the one before.
+    fn close_one_terminal(&mut self, app: &App, number: TerminalNumber) {
+        let terminal = |companion| match companion {
+            Companion::Terminal(number) => Some(number),
+            _ => None,
+        };
+        let open: Vec<TerminalNumber> = self.panes.companions().into_iter().filter_map(terminal).collect();
+        let at = open.iter().position(|open| *open == number);
+        let next = at.and_then(|at| open.get(at + 1).or_else(|| open.get(at.checked_sub(1)?)).copied());
+        self.close_companion(app, Companion::Terminal(number));
+        if let Some(next) = next {
+            self.keys_to(app, Pane::Companion(Companion::Terminal(next)));
         }
     }
 

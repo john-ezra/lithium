@@ -65,6 +65,10 @@ pub struct TerminalPage {
     named: Named,
     area: View,
     said: Text,
+    /// Over the top of the terminal while the bar asks whether to close, as a pull request pane puts its question on a
+    /// row of its own, since the bar cannot hold the question and its keys at a pane's least width.
+    asking: View,
+    question: Text,
     room: Room,
     proxy: AppProxy,
     shown: Option<Shown>,
@@ -135,8 +139,12 @@ impl TerminalPage {
         let bar =
             View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
         let said = Text::new(app, "").padding_x(1).wrap(WrapMode::Word);
+        let question = Text::new(app, "").wrap(WrapMode::Word);
+        // Below the bar.
+        let asking = View::new(app).absolute().z_index(1).position(Edge::Left, 0).position(Edge::Right, 0);
+        let asking = asking.position(Edge::Top, 1).padding_x(1).child(&question).visible(false);
         let area = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).child(&said);
-        let view = View::new(app).column().grow(1.0).child(&bar).child(&area).visible(false);
+        let view = View::new(app).column().grow(1.0).child(&bar).child(&area).child(&asking).visible(false);
         Self {
             view,
             number,
@@ -146,6 +154,8 @@ impl TerminalPage {
             named,
             area,
             said,
+            asking,
+            question,
             proxy: app.proxy(),
             shown: None,
             followed: followed.clone(),
@@ -452,9 +462,10 @@ impl TerminalPage {
         let room = width.saturating_sub(4 + columns(app, &status));
         let folder = one_line(app, folder);
         let question = format!("Close {name}? This stops what runs in it and clears its history.");
+        self.asking.visible(closing).bg(background);
+        self.question.fg(foreground).set_text(question);
         // `2..`: a column of the folder and the ellipsis that marks the cut.
         let title = match room.checked_sub(columns(app, &name) + columns(app, " · ")) {
-            _ if closing => cut_end(app, &question, room),
             Some(left @ 2..) => format!("{name} · {}", cut_start(app, &folder, left)),
             _ => cut_end(app, &name, room),
         };
@@ -949,5 +960,39 @@ mod tests {
         assert_eq!(opened.collect::<Vec<_>>(), [(TerminalNumber(1), half), (TerminalNumber(2), half)]);
         let leave = |number| ClientMessage::LeaveTerminal { thread: THREAD, number: TerminalNumber(number) };
         assert_eq!(sent.borrow()[shown.len()..], [leave(1), leave(2)], "{:?}", sent.borrow());
+    }
+
+    #[test]
+    fn closing_one_of_several_terminals_gives_the_keys_to_the_terminal_after_it_and_not_the_message_box() {
+        let (app, sent) = showing(300, 30, earlier());
+        for number in [1, 2, 3] {
+            app.proxy().send(event(ThreadEvent::Terminal { number: TerminalNumber(number), running: true })).unwrap();
+        }
+        settled(&app);
+        app.press("alt+t");
+        settled(&app);
+        for (following, size) in [1, 2, 3].into_iter().zip(sizes(&sent)) {
+            terminal(&app, following, screen(size, LISTED));
+        }
+        settled(&app);
+        // From terminal 3 back to terminal 1, whose pane is beside the thread's.
+        app.press("ctrl+alt+o");
+        app.press("ctrl+alt+o");
+        app.press("alt+x");
+        app.advance(crate::conversation::ARM_AFTER);
+        app.press("ctrl+y");
+        settled(&app);
+        sent.borrow_mut().clear();
+        app.type_text("x");
+        let typed = settled(&app);
+
+        let to_two = ClientMessage::TerminalInput {
+            thread: THREAD,
+            number: TerminalNumber(2),
+            bytes: Bytes::from(&b"x"[..]),
+            reply: false,
+        };
+        assert_eq!(sent.borrow()[..], [to_two]);
+        assert!(!boxed(&typed).contains('x'), "{typed}");
     }
 }
