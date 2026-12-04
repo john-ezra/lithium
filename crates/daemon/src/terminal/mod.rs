@@ -1,8 +1,8 @@
 //! What passes through a terminal is content, as the conversation is: none of it reaches the daemon's log. Its history
 //! is kept on disk as T3 Code keeps it, readable by the user alone, so that a terminal started again after the daemon
-//! restarts shows what the last one of its number did, until it is closed or its thread archived or deleted. A follower
-//! that falls behind is sent the screen and its history as they stand instead of what it missed, so the history's bounds
-//! and the screen's size bound what it is sent however much was written.
+//! restarts shows what the last one of its number did, until it is closed, its shell exits, or its thread is archived or
+//! deleted. A follower that falls behind is sent the screen and its history as they stand instead of what it missed, so
+//! the history's bounds and the screen's size bound what it is sent however much was written.
 
 mod kept;
 mod pty;
@@ -116,10 +116,10 @@ impl Terminals {
             }
             ending.close();
         });
-        let relaying = shared.clone();
+        let (relaying, groups) = (shared.clone(), self.groups.clone());
         let relayed = std::thread::Builder::new()
             .name("lithiumd-terminal".to_owned())
-            .spawn(move || relay(&relaying, pty.master, &wake, told, size));
+            .spawn(move || relay(&relaying, pty.master, &wake, told, size, &groups));
         if let Err(error) = relayed {
             shared.lock().ends = None;
             return Err(error);
@@ -362,7 +362,7 @@ impl Shared {
 
 /// A wait that fails ends the shell's session first, as only a terminal whose session has ended has ended. The master
 /// closes as this returns, which hangs up the terminal on any process that left the session but kept it.
-fn relay(shared: &Shared, master: File, wake: &Wake, told: impl Fn(bool), size: TerminalSize) {
+fn relay(shared: &Shared, master: File, wake: &Wake, told: impl Fn(bool), size: TerminalSize, groups: &Groups) {
     told(true);
     take_up(shared, size);
     let mut keeping = Keeping { unwritten: Vec::new(), in_file: None, due: None };
@@ -405,7 +405,12 @@ fn relay(shared: &Shared, master: File, wake: &Wake, told: impl Fn(bool), size: 
             break;
         }
     }
-    keeping.write(shared, true);
+    // As T3 Code's client closes a terminal whose shell exited, which deletes its history; one the daemon ended as it
+    // stopped keeps it, to be taken up once the daemon starts again.
+    match groups.stopping() {
+        true => keeping.write(shared, true),
+        false => shared.kept.remove(),
+    }
     let mut state = shared.lock();
     let Stage::Closing(live) = std::mem::replace(&mut state.stage, Stage::Ended) else {
         unreachable!("the relay ends only once the shell's session has")

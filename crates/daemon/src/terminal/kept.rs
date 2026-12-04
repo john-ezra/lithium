@@ -2,7 +2,8 @@
 //! [`EVERY`] while it prints, and the file written afresh from the screen and its history once an append would take it
 //! past [`FILE_BYTES`]. It is also written afresh once the terminal changes size, so that all of it was written at the
 //! one size it names first, and is drawn again as it was. A terminal started where a file is takes it up. The file goes
-//! when its terminal is closed, and with every other of its thread when the thread is archived or deleted.
+//! when its terminal is closed or its shell exits, and with every other of its thread when the thread is archived or
+//! deleted.
 
 use crate::store::{incoming, replace};
 use lithium_protocol::{TerminalNumber, TerminalSize, ThreadId};
