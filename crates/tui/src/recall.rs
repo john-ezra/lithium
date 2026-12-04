@@ -30,7 +30,7 @@ pub struct Step {
 /// Leaves out what no one typed: the daemon's word to the agent of ended tasks, and a child thread's task from its
 /// parent. A prompt sent twice in a row counts once, as the later message.
 pub fn entries(thread: &Thread) -> Vec<Entry> {
-    let task = thread.delegated_from.as_ref().and_then(|_| thread.items.first()).map(|first| first.id);
+    let task = thread.parent_task();
     let mut entries: Vec<Entry> = Vec::new();
     let typed = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage);
     for item in typed.filter(|item| Some(item.id) != task && !thread.is_wake(item.id)) {
