@@ -54,12 +54,21 @@ fn register_all() {
 /// color of the text it is drawn in.
 pub fn lines(text: &str, named: &str) -> Vec<Vec<Span<'static>>> {
     let theme = theme::syntax();
-    let starts: Vec<usize> = [0].into_iter().chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
-    let ends = starts.iter().skip(1).map(|next| next - 1).chain([text.len()]);
-    let lines: Vec<Range<usize>> = starts.iter().zip(ends).map(|(start, end)| *start..end).collect();
+    let captured = captured_lines(text, named);
+    let captures =
+        |line: usize| captured.as_ref().and_then(|captured| captured.get(line)).map_or(&[][..], Vec::as_slice);
+    let lines = line_ranges(text).into_iter().enumerate();
+    lines.map(|(line, range)| syntax::spans(&text[range], captures(line), &theme)).collect()
+}
+
+/// What colors each line of `text`, as [`lines`] colors it, from the line's own start, or `None` where no grammar
+/// knows the language. It holds no colors, so it may be found apart from the interface and drawn through [`colored`] in
+/// whichever theme shows then.
+pub fn captured_lines(text: &str, named: &str) -> Option<Vec<Vec<Capture>>> {
+    let lines = line_ranges(text);
     let mut captured = vec![Vec::new(); lines.len()];
-    for capture in captures(text, named).unwrap_or_default() {
-        let first = starts.partition_point(|start| *start <= capture.start) - 1;
+    for capture in captures(text, named)? {
+        let first = lines.partition_point(|range| range.start <= capture.start) - 1;
         for (line, range) in lines.iter().enumerate().skip(first).take_while(|(_, range)| range.start < capture.end) {
             let cut = |at: usize| at.clamp(range.start, range.end) - range.start;
             let (start, end) = (cut(capture.start), cut(capture.end));
@@ -68,7 +77,18 @@ pub fn lines(text: &str, named: &str) -> Vec<Vec<Span<'static>>> {
             }
         }
     }
-    lines.into_iter().zip(captured).map(|(range, captures)| syntax::spans(&text[range], &captures, &theme)).collect()
+    Some(captured)
+}
+
+/// A line colored by its captures from [`captured_lines`].
+pub fn colored(line: &str, captures: &[Capture]) -> Vec<Span<'static>> {
+    syntax::spans(line, captures, &theme::syntax())
+}
+
+fn line_ranges(text: &str) -> Vec<Range<usize>> {
+    let starts: Vec<usize> = [0].into_iter().chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
+    let ends = starts.iter().skip(1).map(|next| next - 1).chain([text.len()]);
+    starts.iter().zip(ends).map(|(start, end)| *start..end).collect()
 }
 
 fn captures(text: &str, named: &str) -> Option<Vec<Capture>> {

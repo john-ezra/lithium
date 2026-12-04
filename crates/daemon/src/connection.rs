@@ -630,6 +630,21 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         });
                         continue;
                     }
+                    ClientMessage::File { thread: id, request, path } => {
+                        let Some(read) = daemon.file(id, path) else {
+                            writer.send(&DaemonMessage::NoFile { thread: id, request, reason: no_such_thread(id) }).await?;
+                            continue;
+                        };
+                        let outbox = outbox.clone();
+                        reading.spawn(async move {
+                            let answer = match read.await {
+                                Ok(text) => DaemonMessage::File { thread: id, request, text },
+                                Err(reason) => DaemonMessage::NoFile { thread: id, request, reason },
+                            };
+                            let _ = outbox.send(answer).await;
+                        });
+                        continue;
+                    }
                     ClientMessage::Diff { thread: id, request, turn } => {
                         if let Some(earlier) = asked.take() {
                             earlier.abort();
