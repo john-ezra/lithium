@@ -480,8 +480,10 @@ async fn a_fork_from_an_earlier_reply_carries_on_from_claudes_session_cut_at_tha
         client.exchange_on(&mut source, prompt, full_access()).await;
     }
 
-    let mut fork = client.fork(source.id, source.items[1].id).await;
-    client.exchange_on(&mut fork, &prompts[2], full_access()).await;
+    // On a connection of its own, which hears nothing of the thread forked from.
+    let mut forking = Client::join(&path.0).await;
+    let mut fork = forking.fork(source.id, source.items[1].id).await;
+    forking.exchange_on(&mut fork, &prompts[2], full_access()).await;
 
     let shown = conversation(&fork);
     assert_eq!(

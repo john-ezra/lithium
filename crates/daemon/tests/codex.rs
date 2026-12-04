@@ -418,8 +418,10 @@ async fn a_fork_from_an_earlier_reply_carries_on_from_codexs_conversation_cut_af
         client.exchange_on(&mut source, prompt, supervised()).await;
     }
 
-    let mut fork = client.fork(source.id, source.items[1].id).await;
-    client.exchange_on(&mut fork, &prompts[2], supervised()).await;
+    // On a connection of its own, which hears nothing of the thread forked from, such as the account's limits.
+    let mut forking = Client::join(&path.0).await;
+    let mut fork = forking.fork(source.id, source.items[1].id).await;
+    forking.exchange_on(&mut fork, &prompts[2], supervised()).await;
 
     let shown = conversation(&fork);
     assert_eq!(shown[..2], [(UserMessage, prompts[0].as_str(), false), (AssistantText, "fork boundary alpha", false)]);

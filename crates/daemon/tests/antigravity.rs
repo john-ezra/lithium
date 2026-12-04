@@ -252,9 +252,11 @@ async fn a_fork_opens_a_session_of_its_own_given_the_conversation_it_carries_on(
     let (mut client, mut source) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
     client.exchange(&mut source, &asked).await;
 
-    let mut fork = client.fork(source.id, source.items[1].id).await;
+    // On a connection of its own, which hears nothing of the thread forked from.
+    let mut forking = Client::join(&path.0).await;
+    let mut fork = forking.fork(source.id, source.items[1].id).await;
     let question = "What single word did you reply with in your previous message? Answer with only that word.";
-    client.exchange(&mut fork, question).await;
+    forking.exchange(&mut fork, question).await;
 
     assert_eq!(
         conversation(&fork),
