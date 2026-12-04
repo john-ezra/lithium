@@ -7,7 +7,9 @@ use super::mcp::{Access, Calling, Failure, Tool};
 use crate::delegation;
 use crate::thread::Thread;
 use lithium_protocol::runs::{Run, RunStatus, is_message, item_status, item_type};
-use lithium_protocol::{Attachment, Item, ItemId, ItemKind, ProjectId, Question, Task, Thread as Snapshot, ThreadId};
+use lithium_protocol::{
+    Attachment, Item, ItemId, ItemKind, ProjectId, Question, Task, Thread as Snapshot, ThreadId, Todo, TodoState,
+};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
@@ -365,6 +367,15 @@ fn timeline_item(item: &Item, position: usize, run: Option<u64>, offset: usize, 
 fn item_text(item: &Item) -> String {
     if let Some(questions) = &item.questions {
         return serde_json::to_string_pretty(&questions_of(&questions.asked)).unwrap_or_default();
+    }
+    if item.kind == ItemKind::Todos {
+        // In T3 Code's words for each state.
+        let state = |todo: &Todo| match todo.state {
+            TodoState::Pending => "pending",
+            TodoState::InProgress => "running",
+            TodoState::Done => "completed",
+        };
+        return item.todos.iter().map(|todo| format!("[{}] {}", state(todo), todo.text)).collect::<Vec<_>>().join("\n");
     }
     let mut text = item.text.clone();
     for attachment in &item.attachments {

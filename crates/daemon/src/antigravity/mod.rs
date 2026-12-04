@@ -1008,6 +1008,7 @@ async fn apply(
             Step::Context(context) => turn.context(context),
             Step::Launched { call, launch } => natives.start(call, launch),
             Step::LaunchFailed { call, why } => natives.failed(&call, why),
+            Step::Todos(todos) => turn.todos(todos),
         }
     }
 }

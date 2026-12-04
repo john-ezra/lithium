@@ -17,10 +17,10 @@ use crate::machine::{Children, ThreadAt};
 use crate::steps::{self, Fold, Run};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::window::Window;
-use crate::{attach, input, page};
+use crate::{attach, input, page, todos};
 use lithium_protocol::{
     Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
-    TaskStatus, Thread, ThreadEvent, ThreadId,
+    TaskStatus, Thread, ThreadEvent, ThreadId, Todo,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -702,7 +702,7 @@ impl Conversation {
                 column.add(&markdown);
                 Body::Markdown(markdown, 0)
             }
-            ItemKind::ToolCall | ItemKind::Thinking => {
+            ItemKind::ToolCall | ItemKind::Thinking | ItemKind::Todos => {
                 let view = View::new(app).column();
                 let lines = Lines::new(app, &view);
                 self.steps.row(&lines.row, Mark::Step(item.id));
@@ -2104,6 +2104,10 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: 
                 thought.whole.visible(opened);
                 return;
             }
+            if item.kind == ItemKind::Todos {
+                lines.show_todos(app, room, &item.todos, opened, theme);
+                return;
+            }
             let Some(request) = open else {
                 let output = if item.state == ItemState::Failed { theme.error } else { theme.muted };
                 if opened {
@@ -2141,6 +2145,8 @@ fn call_mark(state: ItemState, theme: &Theme) -> Span<'static> {
 }
 
 const THOUGHT: &str = "∴";
+
+const TODOS: &str = "≡";
 
 const THOUGHT_ROWS: usize = 2;
 
@@ -2495,6 +2501,7 @@ impl Body {
         match self {
             Body::Markdown(..) => !item.text.trim().is_empty() || !item.attachments.is_empty(),
             Body::Step(Step { thought: Some(_), .. }) => !item.text.trim().is_empty(),
+            Body::Step(_) if item.kind == ItemKind::Todos => !item.todos.is_empty(),
             Body::Plain(_) => !shown_text(item).is_empty() || !item.attachments.is_empty(),
             Body::Note(_)
             | Body::Wake(_)
@@ -2716,6 +2723,31 @@ impl Lines {
         self.under.visible(true);
     }
 
+    /// As T3 Code's row for the list: how many are done and the one at hand, opening to every one.
+    fn show_todos(&self, app: &App, room: usize, todos: &[Todo], opened: bool, theme: &Theme) {
+        // One text, so that the current task is what gives way, from its end, and the count always shows.
+        let mut said = format!("{} {}/{}", todos::HEADING, todos::done(todos), todos.len());
+        if let Some(current) = todos::current(todos) {
+            said = format!("{said} · {}", current.text);
+        }
+        self.show(app, room, TODOS.fg(theme.muted), &said, "", true);
+        self.under.visible(opened);
+        if !opened {
+            return;
+        }
+        let room = room.saturating_sub(GLANCE_INDENT.into());
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for todo in todos {
+            let mark = todos::mark(todo.state, theme);
+            let indent = columns(app, &mark.content) + 1;
+            let rows = wrapped(app, &one_line(app, &todo.text), room.saturating_sub(indent).max(1));
+            let text = rows.join(&format!("\n{}", " ".repeat(indent)));
+            spans.extend([if spans.is_empty() { "".into() } else { "\n".into() }, mark]);
+            spans.push(format!(" {text}").fg(todos::color(todo.state, theme)));
+        }
+        self.under.set_text(spans);
+    }
+
     fn glance(&self, app: &App, room: usize, attachments: &[Attachment], color: Color) {
         let room = room.saturating_sub(GLANCE_INDENT.into());
         let glance: Vec<String> = attachments.iter().flat_map(glance).map(|line| cut_end(app, &line, room)).collect();
@@ -2862,6 +2894,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         ThreadEvent::TextAppended { item, .. }
         | ThreadEvent::AttachmentAdded { item, .. }
         | ThreadEvent::InputGiven { item, .. }
+        | ThreadEvent::TodosChanged { item, .. }
         | ThreadEvent::ItemCompleted { item, .. }
         | ThreadEvent::ItemFailed { item, .. }
         | ThreadEvent::Answered { item, .. }

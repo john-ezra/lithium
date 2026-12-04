@@ -337,7 +337,7 @@ async fn codex_is_given_the_daemons_tools_and_a_call_from_it_is_answered() {
     let config = started["params"]["config"].as_object().unwrap();
 
     let names: Vec<_> = config.keys().collect();
-    assert_eq!(names, ["mcp_servers.lithium", "mcp_servers.lithium-direct"], "{started}");
+    assert_eq!(names, ["tools.update_plan.enabled", "mcp_servers.lithium", "mcp_servers.lithium-direct"], "{started}");
     let (all, direct) = (&config["mcp_servers.lithium"], &config["mcp_servers.lithium-direct"]);
     for server in [all, direct] {
         assert_eq!((server["command"].as_str(), &server["args"]), (Some(BRIDGE), &json!(["tools"])), "{started}");
