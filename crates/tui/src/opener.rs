@@ -8,6 +8,9 @@ use std::process::{Command, Stdio};
 /// Why an editor the user chose did not run as asked, for the screen to say.
 pub struct Failed(pub String);
 
+/// The file an editor had, once it ends however it ends, since it may have written the file before it failed.
+pub struct Edited(pub PathBuf);
+
 /// With the desktop's own opener, `open` on macOS and `xdg-open` elsewhere, apart from the interface, which waits for
 /// nothing. Its end is collected, so that it leaves no process behind.
 pub fn browse(address: &str) -> Result<(), String> {
@@ -33,6 +36,7 @@ pub fn edit(app: &App, path: PathBuf, line: u32) {
             .arg(format!("+{line}"))
             .arg(&path)
             .status();
+        let _ = cx.app().proxy().send(Edited(path));
         let failed = match ran {
             Ok(status) if status.success() => return,
             Ok(status) => match status.code() {

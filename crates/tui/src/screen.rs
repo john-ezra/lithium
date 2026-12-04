@@ -554,6 +554,10 @@ pub fn build(
     });
     app.on_message({
         let screen = screen.clone();
+        move |cx, opener::Edited(path): &opener::Edited| screen.borrow_mut().file_edited(cx.app(), path)
+    });
+    app.on_message({
+        let screen = screen.clone();
         move |cx, answered: &Answered| screen.borrow_mut().machines_answered(cx.app(), answered.clone())
     });
     app.on_resize({
@@ -5214,6 +5218,17 @@ impl Screen {
             pane.unanswered(app, UNREACHED);
         } else if !(self.send)(thread.machine, ClientMessage::File { thread: thread.id, request, path: id.path() }) {
             pane.unanswered(app, DROPPED);
+        }
+    }
+
+    /// Each pane showing the file the editor had reads it again, as `r` does.
+    fn file_edited(&mut self, app: &App, path: &std::path::Path) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let folder = conversation.borrow().thread().folder.clone();
+        let showing = self.file_panes.keys().filter(|id| links::local(&folder, &id.path()) == path);
+        for id in showing.copied().collect::<Vec<_>>() {
+            self.read_file(app, id);
+            self.draw_file(app, id);
         }
     }
 
