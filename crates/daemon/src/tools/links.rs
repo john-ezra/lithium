@@ -4,6 +4,7 @@ use super::Caller;
 use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
 use super::pull_requests::{CHILD_REPORT, arguments, identity, invalid};
 use crate::github::Target;
+use crate::pull_requests::agent_link;
 use crate::thread::Thread;
 use lithium_protocol::{LinkSource, PullRequestLink, PullRequestState, ThreadId};
 use serde::Deserialize;
@@ -190,19 +191,6 @@ fn link(caller: Caller, arguments_given: serde_json::Map<String, Value>) -> Call
         next_for(&thread, &mut said);
         Ok(said)
     })
-}
-
-pub(super) fn agent_link(target: &Target) -> PullRequestLink {
-    PullRequestLink {
-        host: target.host.clone(),
-        repository: target.repository(),
-        number: target.number,
-        url: target.url.clone(),
-        source: LinkSource::Agent,
-        snapshot: None,
-        watch: None,
-        linked: None,
-    }
 }
 
 #[derive(Deserialize)]

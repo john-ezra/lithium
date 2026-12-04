@@ -10,6 +10,7 @@ Lithium has no account of its own and sends no analytics or usage data to anyone
 - Gives a thread a Git worktree of its own when you ask, so two agents can work in one repository without touching each other's files.
 - Runs a project's setup command in each new worktree, such as installing its dependencies, before the agent starts if you ask it to wait.
 - Shows what belongs to a thread in panes beside the conversation: its changes, a terminal in its folder, its pull request, and the agents working under it.
+- Lets you act on a thread's pull request from its pane: merge it, comment, reply to and resolve review threads, mark it ready or draft, close or reopen it, re-run failed checks, and have the agent watch it. Each goes through your own `gh`, as the agent's tools do.
 - Lets an agent hand work to another agent, one from a different provider included. Having one model review another's work is the main use.
 - Pairs your machines into one group, so each of them shows and runs the threads of all of them.
 - Keeps the usage limits of the thread's provider in view.
