@@ -531,6 +531,10 @@ pub fn build(
     });
     app.on_message({
         let screen = screen.clone();
+        move |cx, colored: &viewer::Colored| screen.borrow_mut().file_colored(cx.app(), colored)
+    });
+    app.on_message({
+        let screen = screen.clone();
         move |cx, opener::Failed(why): &opener::Failed| {
             let mut screen = screen.borrow_mut();
             screen.note(why.clone());
@@ -5065,7 +5069,14 @@ impl Screen {
     fn file_read(&mut self, app: &App, request: u64, said: Result<&String, &String>) {
         let said = said.map(String::as_str).map_err(String::as_str);
         let mut panes = self.file_panes.iter_mut();
-        if let Some(id) = panes.find_map(|(id, pane)| pane.answered(app, request, said).then_some(*id)) {
+        if let Some(id) = panes.find_map(|(id, pane)| pane.answered(app, request, said, &id.path()).then_some(*id)) {
+            self.draw_file(app, id);
+        }
+    }
+
+    fn file_colored(&mut self, app: &App, colored: &viewer::Colored) {
+        let mut panes = self.file_panes.iter_mut();
+        if let Some(id) = panes.find_map(|(id, pane)| pane.colored(colored).then_some(*id)) {
             self.draw_file(app, id);
         }
     }

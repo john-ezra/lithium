@@ -1,12 +1,14 @@
 //! A file a thread names, beside it, as T3 Code's file viewer shows one: read whole by the daemon of the thread's
 //! machine, read-only, opened at the line named, and scrolled and searched with the keys. Only the rows that fit are
-//! drawn, each cleaned of what would reach the terminal as a command as it is, so that a file of any length the daemon
-//! sends costs what a screenful does to show; a search reads the whole file once a key, and keeps no list of matches.
+//! drawn, each colored by its language and cleaned of what would reach the terminal as a command as it is, so that a
+//! file of any length the daemon sends costs what a screenful does to show; a search reads the whole file once a key,
+//! and keeps no list of matches.
 
 use crate::click::Clicks;
 use crate::find::{self, Look};
 use crate::fit::{broken, columns, cut_end, shown_reason, wrapped};
 use crate::frame::Room;
+use crate::highlight;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use lithium_protocol::folded;
@@ -14,11 +16,13 @@ use opentui::input::{KeyCode, KeyEvent, Modifiers};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::{Span, Style};
+use opentui::syntax::Capture;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// A file by its path, as [`crate::links::named`] spells it, since T3 Code keeps one view of each path. It is passed as
 /// cheaply as the other panes' names, by a handle to the path, and saved as the path.
@@ -75,21 +79,32 @@ enum State {
 /// As T3 Code searches at most: past it, its plain viewer for large files has no find.
 const SEARCHED_MOST: usize = 64 * 1024 * 1024;
 
+/// As far as a diff is colored. What colors a file is held whole, about eight times the file, and is found at about a
+/// third of a second a megabyte.
+const COLORED_MOST: usize = 4 * 1024 * 1024;
+
+/// What colors the lines of the file a read brought, found apart from the interface. Taken by the pane that asked.
+pub struct Colored {
+    request: u64,
+    lines: Cell<Vec<Vec<Capture>>>,
+}
+
 struct Read {
-    text: String,
+    text: Arc<str>,
     /// Where each line starts in `text`.
     starts: Vec<usize>,
     /// `text` with each character folded as find compares them, where that keeps its length, so that what is found in
     /// it is at the same bytes in `text`. Made when the file is first searched.
     folded: OnceCell<String>,
+    /// Each line's, once found; until then the file shows in one color.
+    colors: Vec<Vec<Capture>>,
 }
 
 impl Read {
     fn new(text: &str) -> Self {
-        let text = text.to_owned();
         let breaks = text.match_indices('\n').map(|(at, _)| at + 1).filter(|at| *at < text.len());
         let starts = std::iter::once(0).chain(breaks).collect();
-        Self { text, starts, folded: OnceCell::new() }
+        Self { text: text.into(), starts, folded: OnceCell::new(), colors: Vec::new() }
     }
 
     fn count(&self) -> usize {
@@ -104,14 +119,17 @@ impl Read {
 
     /// As it shows.
     fn line(&self, number: usize) -> String {
-        let mut line = String::new();
-        for character in self.text[self.bytes(number)].chars() {
-            match shows_as(character) {
-                Some(shown) => line.push_str(shown),
-                None => line.push(character),
-            }
+        shown(&self.text[self.bytes(number)])
+    }
+
+    /// As it shows, in the colors of its language.
+    fn colored(&self, number: usize) -> Vec<Span<'static>> {
+        let captures = self.colors.get(number).map_or(&[][..], Vec::as_slice);
+        let mut spans = highlight::colored(&self.text[self.bytes(number)], captures);
+        for span in &mut spans {
+            span.content = Cow::Owned(shown(&span.content));
         }
-        line
+        spans
     }
 
     fn line_of(&self, byte: usize) -> usize {
@@ -139,6 +157,17 @@ fn shows_as(character: char) -> Option<&'static str> {
         character if character.is_control() => Some("•"),
         _ => None,
     }
+}
+
+fn shown(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for character in text.chars() {
+        match shows_as(character) {
+            Some(written) => shown.push_str(written),
+            None => shown.push(character),
+        }
+    }
+    shown
 }
 
 /// Where byte `at` of a line as read is in the line as it shows.
@@ -175,6 +204,8 @@ pub struct FilePane {
     room: Room,
     state: State,
     asked: Option<u64>,
+    /// The request whose answer shows.
+    read: Option<u64>,
     /// The line the link named, from one, marked once read; brought into sight once, as it is first drawn.
     line: Option<u32>,
     reveal: bool,
@@ -213,6 +244,7 @@ impl FilePane {
             room: Room::new(0, 0),
             state: State::Reading,
             asked: None,
+            read: None,
             line: None,
             reveal: false,
             top: Top::default(),
@@ -236,17 +268,33 @@ impl FilePane {
     }
 
     /// Only the latest request's answer is taken. One that failed leaves no earlier read in place, since the file may
-    /// be gone.
-    pub fn answered(&mut self, app: &App, request: u64, said: Result<&str, &str>) -> bool {
+    /// be gone. `named` is the file's path, which says its language.
+    pub fn answered(&mut self, app: &App, request: u64, said: Result<&str, &str>, named: &str) -> bool {
         if self.asked != Some(request) {
             return false;
         }
-        self.asked = None;
+        (self.asked, self.read) = (None, Some(request));
         self.state = match said {
-            Ok(text) => State::Read(Read::new(text)),
+            Ok(text) => {
+                let read = Read::new(text);
+                if text.len() <= COLORED_MOST {
+                    color(app, request, Arc::clone(&read.text), named.to_owned());
+                }
+                State::Read(read)
+            }
             Err(why) => State::Refused(format!("Cannot show it: {}", shown_reason(app, why))),
         };
         self.search(app);
+        true
+    }
+
+    /// Only what colors the file this pane last read.
+    pub fn colored(&mut self, colored: &Colored) -> bool {
+        let State::Read(read) = &mut self.state else { return false };
+        if self.read != Some(colored.request) {
+            return false;
+        }
+        read.colors = colored.lines.take();
         true
     }
 
@@ -557,7 +605,7 @@ impl FilePane {
         let (mut number, mut skip, mut left) = (self.top.line, self.top.row, rows);
         while left > 0 && number < read.count() {
             let line = read.line(number);
-            let spans = self.marked_spans(theme, &look, read, number, &line);
+            let spans = self.marked_spans(&look, read, number);
             let mut start = 0;
             for (row, piece) in broken(app, &line, width).into_iter().enumerate() {
                 let range = start..start + piece.len();
@@ -568,7 +616,7 @@ impl FilePane {
                 let gutter = if row == 0 { format!("{:>digits$} ", number + 1) } else { " ".repeat(digits + 1) };
                 let here = marked == Some(number);
                 let gutter = Text::new(app, gutter).fg(if here { theme.foreground } else { theme.muted }).shrink(0.0);
-                let text = Text::new(app, within(&spans, range)).wrap(WrapMode::None).grow(1.0);
+                let text = Text::new(app, within(&spans, range)).fg(theme.foreground).wrap(WrapMode::None).grow(1.0);
                 let shown =
                     View::new(app).row().padding_x(1).height(1).overflow(Overflow::Hidden).child(&gutter).child(&text);
                 if here {
@@ -582,8 +630,8 @@ impl FilePane {
         self.shown = self.top.line..number;
     }
 
-    fn marked_spans(&self, theme: &Theme, look: &Look, read: &Read, number: usize, line: &str) -> Vec<Span<'static>> {
-        let spans = colored(theme, line);
+    fn marked_spans(&self, look: &Look, read: &Read, number: usize) -> Vec<Span<'static>> {
+        let spans = read.colored(number);
         let Some(finding) = self.finding.as_ref().filter(|finding| finding.total > 0) else { return spans };
         let bytes = read.bytes(number);
         let (raw, length) = (&read.text[bytes.clone()], finding.sought.len());
@@ -599,9 +647,14 @@ impl FilePane {
     }
 }
 
-/// Where the file's syntax colors come in: each line's spans, which marks of what is found are laid over.
-fn colored(theme: &Theme, line: &str) -> Vec<Span<'static>> {
-    vec![Span::styled(line.to_owned(), Style::new().fg(theme.foreground))]
+/// Apart from the interface, since a large file takes a second to color. The colors come once found.
+fn color(app: &App, request: u64, text: Arc<str>, named: String) {
+    let proxy = app.proxy();
+    std::thread::spawn(move || {
+        if let Some(lines) = highlight::captured_lines(&text, &named) {
+            let _ = proxy.send(Colored { request, lines: Cell::new(lines) });
+        }
+    });
 }
 
 /// The part of `spans`, read together, in the byte `range`.
