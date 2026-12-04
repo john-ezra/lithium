@@ -29,6 +29,7 @@ mod local;
 mod log;
 pub mod machines;
 pub mod matching;
+mod model_id;
 mod pull_request;
 pub mod runs;
 mod schedule;
@@ -72,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 75;
+pub const PROTOCOL_VERSION: u32 = 76;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -881,7 +882,9 @@ impl Defaults {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefaultModel {
     pub agent: String,
-    pub model: Model,
+    /// The model's id.
+    #[serde(deserialize_with = "model_id::required")]
+    pub model: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: Options,
 }
@@ -1676,9 +1679,9 @@ pub enum LinkSource {
 /// A thread that holds none runs on the provider's own model in [`RuntimeMode::FullAccess`], not planning first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {
-    /// `None` for the one the provider's program runs on unless told otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<Model>,
+    /// The model's id, or `None` for the one the provider's program runs on unless told otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "model_id::optional")]
+    pub model: Option<String>,
     #[serde(default)]
     pub mode: RuntimeMode,
     /// Plans whatever `mode` says; `mode` holds again once it no longer plans.
@@ -1738,6 +1741,17 @@ pub enum ModelList {
 }
 
 impl ModelList {
+    /// The model `id` names: the one listed under it, or else the one whose name of the provider's own stands for it,
+    /// but never the default, which names no model of its own.
+    pub fn model(&self, id: &str) -> Option<&Model> {
+        let Self::Listed { models, default, resolved, .. } = self else { return None };
+        let stands_for = |model: &&Model| {
+            Some(&model.id) != default.as_ref()
+                && resolved.get(&model.id).is_some_and(|ids| ids.iter().any(|of| of == id))
+        };
+        models.iter().find(|model| model.id == id).or_else(|| models.iter().find(stands_for))
+    }
+
     pub fn options_of(&self, model: Option<&str>) -> &[ModelOption] {
         let Self::Listed { options, default, resolved, .. } = self else { return &[] };
         let listed = match model {

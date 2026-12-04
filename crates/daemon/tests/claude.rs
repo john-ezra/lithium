@@ -2656,9 +2656,7 @@ async fn a_call_that_fails_by_itself_as_the_user_interrupts_still_shows_why() {
 
 /// `model` by the name the SDK sets it by.
 fn chosen(model: Option<&str>, mode: RuntimeMode, plan: bool) -> Selection {
-    let model =
-        model.map(|id| lithium_protocol::Model { id: id.to_owned(), name: id.to_owned(), description: String::new() });
-    Selection { model, mode, plan, ..Selection::default() }
+    Selection { model: model.map(str::to_owned), mode, plan, ..Selection::default() }
 }
 
 async fn exchange_on(client: &mut Client, thread: &mut Thread, selection: Selection, text: &str) {
@@ -2968,8 +2966,8 @@ async fn a_subagents_own_subagent_is_the_threads_and_takes_its_model() {
     let shown: Vec<_> = subagents
         .iter()
         .map(|(task, child)| {
-            let model = task.selection.as_ref().and_then(|selection| Some(selection.model.as_ref()?.id.as_str()));
-            let runs_on = child.selection.as_ref().and_then(|selection| Some(selection.model.as_ref()?.id.as_str()));
+            let model = task.selection.as_ref().and_then(|selection| selection.model.as_deref());
+            let runs_on = child.selection.as_ref().and_then(|selection| selection.model.as_deref());
             assert_eq!(runs_on, model, "the child of {:?} runs on another model than its task's", task.title);
             let calls = conversation(child).iter().filter(|(kind, _, _)| *kind == ToolCall).count();
             (task.title.as_str(), model, ending(task), calls)

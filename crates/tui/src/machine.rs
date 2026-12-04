@@ -4,6 +4,7 @@
 //! the same name: the daemon lists no key to its clients, and its name for a member never changes, while where the
 //! group dials it can.
 
+use crate::models::Catalog;
 use lithium_protocol::machines::Member;
 use lithium_protocol::{ProjectId, Task, ThreadId};
 use std::rc::Rc;
@@ -34,24 +35,34 @@ pub type ProjectAt = At<ProjectId>;
 pub struct Children {
     on: Machine,
     machines: Machines,
+    models: Catalog,
 }
 
 impl Children {
-    pub fn new(on: Machine, machines: Machines) -> Self {
-        Self { on, machines }
+    pub fn new(on: Machine, machines: Machines, models: Catalog) -> Self {
+        Self { on, machines, models }
     }
 
     pub fn of(&self, task: &Task) -> Option<ThreadAt> {
-        match &task.machine {
-            None => Some(At::new(self.on, task.child)),
-            Some(name) => self.elsewhere(name, task.child),
-        }
+        Some(At::new(self.machine_of(task)?, task.child))
     }
 
     /// A daemon's name for a member it learned of through the group is the group's name, so the name is this machine's
     /// daemon's for it wherever `on` is. This machine, which its daemon names for no client, is not found so.
-    pub fn elsewhere(&self, machine: &str, child: ThreadId) -> Option<ThreadAt> {
-        Some(At::new(self.machines.named(machine)?, child))
+    pub fn machine_of(&self, task: &Task) -> Option<Machine> {
+        match &task.machine {
+            None => Some(self.on),
+            Some(name) => self.machines.named(name),
+        }
+    }
+
+    /// The name of the model the task was asked to run on, where it was asked for one.
+    pub fn model(&self, task: &Task) -> Option<String> {
+        let id = task.selection.as_ref()?.model.as_ref()?;
+        Some(match self.machine_of(task) {
+            Some(machine) => self.models.name(machine, &task.agent, id),
+            None => id.clone(),
+        })
     }
 }
 

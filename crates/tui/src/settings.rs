@@ -6,11 +6,12 @@ use crate::fit::{cut_end, one_line};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
-use crate::machine::ProjectAt;
+use crate::machine::{Machine, ProjectAt};
+use crate::models::Catalog;
 use crate::notify;
 use crate::theme;
 use crate::window::Window;
-use lithium_protocol::{Account, Defaults, RuntimeMode, Writer};
+use lithium_protocol::{Account, DefaultModel, Defaults, RuntimeMode, Writer};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -147,6 +148,9 @@ pub enum Chosen {
 }
 
 pub struct Held {
+    /// The machine whose daemon holds what is not a project's.
+    pub on: Machine,
+    pub models: Catalog,
     pub machine: Option<String>,
     pub theme: theme::Choice,
     pub themes: Vec<theme::Choice>,
@@ -407,7 +411,7 @@ impl Settings {
                     lines.push(Line::Said("No projects yet.".to_owned()));
                 }
                 lines.extend(held.projects.iter().map(|(project, name, defaults)| {
-                    choice(Act::Project(*project), name, starts_on(app, defaults), false)
+                    choice(Act::Project(*project), name, starts_on(app, held, project.machine, defaults), false)
                 }));
             }
             // Sections shown in a view apart never open here.
@@ -422,13 +426,14 @@ fn writes(app: &App, held: &Held) -> String {
     let account = held.accounts.iter().find(|account| account.id == writer.agent);
     let name = account.map_or_else(|| provider_name(&writer.agent).to_owned(), |account| one_line(app, &account.name));
     match &writer.model {
-        Some(model) => format!("{name} · {}", one_line(app, &model.name)),
+        Some(model) => format!("{name} · {}", one_line(app, &held.models.name(held.on, &writer.agent, model))),
         None => name,
     }
 }
 
-fn starts_on(app: &App, defaults: &Defaults) -> String {
-    let model = defaults.model.as_ref().map(|model| one_line(app, &model.model.name));
+fn starts_on(app: &App, held: &Held, machine: Machine, defaults: &Defaults) -> String {
+    let named = |model: &DefaultModel| one_line(app, &held.models.name(machine, &model.agent, &model.model));
+    let model = defaults.model.as_ref().map(named);
     let said: Vec<String> = model.into_iter().chain(defaults.mode.map(|mode| mode_name(mode).to_owned())).collect();
     if said.is_empty() { "Not set".to_owned() } else { said.join(" · ") }
 }

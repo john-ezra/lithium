@@ -2,7 +2,7 @@ mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, Model, ModelList, OptionValue, Options, Remembered, RuntimeMode, Selection, SendId,
+    ClientMessage, DaemonMessage, ModelList, OptionValue, Options, Remembered, RuntimeMode, Selection, SendId,
     ThreadEvent,
 };
 use lithiumd::{Agents, TestAgent};
@@ -27,8 +27,7 @@ async fn models(client: &mut Client, agent: &str) -> ModelList {
 fn each_message_runs_on_the_choice_it_was_sent_with_which_is_kept_across_a_restart() {
     let path = SocketPath::new();
     let run = Run::start(&path, agents());
-    let second =
-        Model { id: "second".to_owned(), name: "second".to_owned(), description: "The same reply.".to_owned() };
+    let second = "second".to_owned();
     let planning =
         Selection { model: Some(second), mode: RuntimeMode::AutoAcceptEdits, plan: true, ..Selection::default() };
     let supervised =
@@ -95,7 +94,7 @@ fn the_models_are_the_agents_own_and_an_agent_that_takes_no_choice_offers_none()
 fn what_the_last_message_on_an_agent_ran_on_is_what_its_new_threads_start_on_across_a_restart() {
     let path = SocketPath::new();
     let run = Run::start(&path, agents());
-    let first = Model { id: "first".to_owned(), name: "first".to_owned(), description: "The same reply.".to_owned() };
+    let first = "first".to_owned();
     let high =
         OptionValue { id: "high".to_owned(), label: "high".to_owned(), description: String::new(), default: false };
     let options = Options::from([("effort".to_owned(), high)]);

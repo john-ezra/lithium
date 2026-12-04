@@ -74,7 +74,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         .into_iter()
         .map(|mode| Selection { mode, ..Selection::default() })
         .chain([Selection {
-            model: Some(model.clone()),
+            model: Some(text.clone()),
             mode: RuntimeMode::Auto,
             plan: true,
             options: Options::from([(
@@ -1016,4 +1016,15 @@ fn every<T>(first: T, next: impl Fn(&T) -> Option<T>) -> Vec<T> {
         all.push(after);
     }
     all
+}
+
+/// Thread files and settings written up to protocol 75 hold a model as an object, with its name beside its id.
+#[test]
+fn a_model_kept_with_its_name_is_read_as_its_id() {
+    let kept = r#"{"model":{"id":"fable","name":"Fable 5.2","description":"The toughest"},"mode":"full-access"}"#;
+    let selection: Selection = serde_json::from_str(kept).unwrap();
+    assert_eq!(selection.model.as_deref(), Some("fable"));
+    let kept = r#"{"agent":"claude","model":{"id":"fable","name":"fable"}}"#;
+    let default: DefaultModel = serde_json::from_str(kept).unwrap();
+    assert_eq!(default.model, "fable");
 }

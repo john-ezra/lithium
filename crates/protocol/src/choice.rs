@@ -1,4 +1,4 @@
-use crate::{Model, Selection};
+use crate::{Selection, model_id};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -31,15 +31,15 @@ pub struct OptionValue {
 /// [`RuntimeMode::FullAccess`](crate::RuntimeMode::FullAccess).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Remembered {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<Model>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "model_id::optional")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, Options>,
 }
 
 impl Remembered {
     pub fn selection(&self) -> Selection {
-        let options = self.model.as_ref().map(|model| self.options_of(&model.id)).unwrap_or_default();
+        let options = self.model.as_ref().map(|model| self.options_of(model)).unwrap_or_default();
         Selection { model: self.model.clone(), options, ..Selection::default() }
     }
 
@@ -52,8 +52,8 @@ impl Remembered {
         let before = self.clone();
         if let Some(model) = &selection.model {
             match selection.options.is_empty() {
-                true => self.options.remove(&model.id),
-                false => self.options.insert(model.id.clone(), selection.options.clone()),
+                true => self.options.remove(model),
+                false => self.options.insert(model.clone(), selection.options.clone()),
             };
         }
         self.model.clone_from(&selection.model);
@@ -66,21 +66,20 @@ impl Remembered {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Writer {
     pub agent: String,
-    /// `None` for the one the provider's program runs on unless told otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<Model>,
+    /// The model's id, or `None` for the one the provider's program runs on unless told otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "model_id::optional")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: Options,
 }
 
 impl Default for Writer {
     fn default() -> Self {
-        let model = Model { id: "gpt-6-luna".to_owned(), name: "GPT-6 Luna".to_owned(), description: String::new() };
         let low =
             OptionValue { id: "low".to_owned(), label: "Low".to_owned(), description: String::new(), default: false };
         Self {
             agent: "codex".to_owned(),
-            model: Some(model),
+            model: Some("gpt-6-luna".to_owned()),
             options: BTreeMap::from([("reasoningEffort".to_owned(), low)]),
         }
     }

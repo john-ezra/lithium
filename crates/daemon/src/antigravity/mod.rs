@@ -498,7 +498,7 @@ impl Connection {
             self.config.mode = Some(mode);
             self.config.hear_answer(&answered);
         }
-        if let Some(Model { id, .. }) = &selection.model
+        if let Some(id) = &selection.model
             && self.config.model.as_ref() != Some(id)
         {
             let option = self.config.model_option.clone().unwrap_or_else(|| "model".to_owned());

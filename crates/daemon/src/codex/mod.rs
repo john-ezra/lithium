@@ -362,7 +362,6 @@ impl Server {
         };
         turn.handing_over()?;
         let Selection { model, mode, plan, mut options } = turn.selection();
-        let model = model.map(|model| model.id);
         let (approval_policy, approvals_reviewer, sandbox_policy) = policy(mode);
         let mut chosen = |option: &str| options.remove(option).map(|value| value.id);
         let (effort, service_tier) = (chosen(EFFORT), chosen(SERVICE_TIER));
