@@ -43,6 +43,11 @@ impl Children {
         Self { on, machines, models }
     }
 
+    /// Whether the thread is on the interface's own machine.
+    pub fn here(&self) -> bool {
+        self.on == Machine::HERE
+    }
+
     pub fn of(&self, task: &Task) -> Option<ThreadAt> {
         Some(At::new(self.machine_of(task)?, task.child))
     }

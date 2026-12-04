@@ -128,8 +128,9 @@ Each program's log is its standard error. Neither writes conversation content th
 | `LITHIUM_SOCKET` | The socket the daemon listens at and the interface connects to. |
 | `LITHIUM_LISTEN` | Where the daemon listens for other machines, as [How a machine can be reached](#how-a-machine-can-be-reached) says. |
 | `LITHIUM_SERVICE` | The service's name, in place of `lithiumd`, so that a trial install with a home and a socket of its own leaves yours alone. |
+| `VISUAL`, `EDITOR` | The editor a file named in a thread opens in, the first of them that is set, else `vi`. The interface gives it `+<line>` and the file's path, as `less` does, and hands it the terminal until it ends. |
 
-A daemon run as a service takes these from the service, not from the shell, as [Running as a service](#running-as-a-service) says.
+A daemon run as a service takes these from the service, not from the shell, as [Running as a service](#running-as-a-service) says. The interface takes `VISUAL` and `EDITOR` from the shell it runs in.
 
 ## Keys
 
@@ -179,6 +180,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Focus next pane | `workspace.focusNext` | Alt+O | The page, the panes beside it, and the list |
 | Focus previous pane | `workspace.focusPrevious` | Ctrl+Alt+O | The page, the panes beside it, and the list |
 | Choose messages and steps | `thread.calls` | Alt+V | The page and the list |
+| Choose links | `thread.links` | Alt+U | The page and the list |
 | Git actions | `git.actions` | Alt+G | A thread's page and the list |
 | Open issues | `issues.open` | Alt+I | The page and the list |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V | The page |
