@@ -364,15 +364,25 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             contents,
         })
         .collect();
-    for since in [Since::Started("a1b2c3d".to_owned()), Since::Now("e4f5a6b".to_owned()), Since::Turn(item)] {
+    let sinces = [Since::Started("a1b2c3d".to_owned()), Since::Now("e4f5a6b".to_owned()), Since::Turn(item)];
+    for since in sinces.into_iter().chain([Since::PullRequest]) {
         let diff = Diff { since, files: Vec::new(), cut: cuts.clone() };
         round_trip(&DaemonMessage::Diff { thread, request: 0, diff });
     }
     let diff = Diff { since: Since::Started("a1b2c3d".to_owned()), files, cut: Vec::new() };
-    round_trip(&DaemonMessage::Diff { thread, request: 1, diff });
+    round_trip(&DaemonMessage::Diff { thread, request: 1, diff: diff.clone() });
+    round_trip(&DaemonMessage::PullRequestDiff { thread, request: 1, diff });
+    round_trip(&DaemonMessage::NoPullRequestDiff { thread, request: u64::MAX, reason: text.clone() });
     round_trip(&DaemonMessage::NoDiff { thread, request: u64::MAX, reason: text.clone() });
     let (host, repository) = (text.clone(), text.clone());
-    round_trip(&ClientMessage::PullRequest { thread, request: u64::MAX, host, repository, number: u64::MAX });
+    round_trip(&ClientMessage::PullRequest {
+        thread,
+        request: u64::MAX,
+        host: host.clone(),
+        repository: repository.clone(),
+        number: u64::MAX,
+    });
+    round_trip(&ClientMessage::PullRequestDiff { thread, request: 0, host, repository, number: 1 });
     let remark = |review: Option<String>| Remark {
         author: Some(text.clone()),
         bot: true,

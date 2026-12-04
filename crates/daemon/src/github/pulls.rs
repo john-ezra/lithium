@@ -1,7 +1,7 @@
 use super::{Printed, Target, graphql, graphql_tolerating, pr, rest};
 use crate::git::Git;
 use lithium_protocol::{
-    CheckStatus, Discussion, PullRequestCheck, PullRequestDetail, PullRequestSnapshot, PullRequestState, Remark,
+    CheckStatus, Diff, Discussion, PullRequestCheck, PullRequestDetail, PullRequestSnapshot, PullRequestState, Remark,
     Reviewer, Verdict,
 };
 use serde::{Deserialize, Serialize};
@@ -557,9 +557,32 @@ pub(crate) fn checks_state(checks: &[Check]) -> Option<&'static str> {
 
 /// The `bool` says whether that is all of it.
 pub(crate) async fn diff(git: &Git, folder: &Path, target: &Target) -> Result<(String, bool), String> {
-    let asked = ["pr", "diff", &target.url, "--color", "never"];
-    let Printed { text, cut } = super::gh_given(git, folder, &asked, None, super::PRINTED).await?;
+    let Printed { text, cut } = patch(git, folder, target, super::PRINTED).await?;
     Ok((text, cut))
+}
+
+/// For the user to read, bounded as a thread's own changes are.
+pub(crate) async fn changes(git: &Git, folder: &Path, target: &Target) -> Result<Diff, String> {
+    match patch(git, folder, target, crate::git::diff::LONGEST).await {
+        Ok(Printed { text, cut }) => Ok(crate::git::diff::pull_request_diff(text.as_bytes(), cut)),
+        Err(failed) => Err(refused_whole(&failed).unwrap_or(failed)),
+    }
+}
+
+async fn patch(git: &Git, folder: &Path, target: &Target, kept: usize) -> Result<Printed, String> {
+    let asked = ["pr", "diff", &target.url, "--color", "never"];
+    super::gh_given(git, folder, &asked, None, kept).await
+}
+
+/// GitHub answers 406 for the patch of a pull request of more than 300 files or about 20,000 lines, saying which, as
+/// "Sorry, the diff exceeded the maximum number of files (300)."
+fn refused_whole(failed: &str) -> Option<String> {
+    let (_, after) = failed.split_once("HTTP 406")?;
+    let which = after.split_once("Sorry, ").and_then(|(_, said)| said.split_once('.')).map(|(said, _)| said);
+    Some(match which {
+        Some(which) => format!("GitHub gives no diff of a pull request this large, as {which}."),
+        None => "GitHub gives no diff of a pull request this large.".to_owned(),
+    })
 }
 
 #[derive(Serialize)]

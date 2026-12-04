@@ -1542,6 +1542,12 @@ impl Screen {
                 self.pull_request_read(app, *request, Ok(pull_request));
             }
             DaemonMessage::NoPullRequest { request, reason, .. } => self.pull_request_read(app, *request, Err(reason)),
+            DaemonMessage::PullRequestDiff { request, diff, .. } => {
+                self.pull_request_changes_read(app, *request, Ok(diff));
+            }
+            DaemonMessage::NoPullRequestDiff { request, reason, .. } => {
+                self.pull_request_changes_read(app, *request, Err(reason));
+            }
             DaemonMessage::GitStatus { request, status, .. } => self.git_said(app, |actions| {
                 actions.status_read(*request, Ok(status));
                 false
@@ -1712,7 +1718,10 @@ impl Screen {
             // Of another machine's daemon's pairings, which this one has no say in.
             DaemonMessage::Machines { .. } => {}
         }
-        if !matches!(message, DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. }) {
+        if !matches!(
+            message,
+            DaemonMessage::Terminal { .. } | DaemonMessage::Diff { .. } | DaemonMessage::PullRequestDiff { .. }
+        ) {
             self.follow_delegated(app);
         }
         // Settings' choices may show anything a daemon tells.
@@ -1997,7 +2006,8 @@ impl Screen {
                     self.draw_companions(app);
                     Some(Pointed::Marked)
                 }
-                Some(Companion::Terminal | Companion::PullRequest(_)) => None,
+                Some(Companion::PullRequest(id)) => self.pull_request_panes.get_mut(&id)?.point(row),
+                Some(Companion::Terminal) => None,
             },
             Some(Over::List | Over::Details) => None,
             Some(Over::Chooser) => self.chooser.point(app, row),
@@ -4743,7 +4753,7 @@ impl Screen {
                 self.open_child(app, id);
             }
             Companion::PullRequest(id) => {
-                let pane = PullRequestPane::new(app, KeysLine::new(&self.keys, &self.clicks));
+                let pane = PullRequestPane::new(app, KeysLine::new(&self.keys, &self.clicks), &self.clicks);
                 self.main.add(&pane.view.absolute());
                 self.pull_request_panes.insert(id, pane);
                 self.read_pull_request(app, id);
@@ -4787,7 +4797,37 @@ impl Screen {
     fn pull_request_read(&mut self, app: &App, request: u64, said: Result<&PullRequestDetail, &String>) {
         let said = said.map_err(String::as_str);
         let mut panes = self.pull_request_panes.iter_mut();
-        let answered = panes.find_map(|(id, pane)| pane.answered(app, request, said).then_some(*id));
+        let answered = panes.find_map(|(id, pane)| Some((*id, pane.answered(app, request, said)?)));
+        if let Some((id, moved)) = answered {
+            if moved {
+                self.read_pull_request_changes(app, id);
+            }
+            self.draw_pull_request(app, id);
+        }
+    }
+
+    fn read_pull_request_changes(&mut self, app: &App, id: PullRequestId) {
+        let Some(thread) = self.shown_id() else { return };
+        let up = self.up(thread.machine);
+        let Some(pane) = self.pull_request_panes.get_mut(&id) else { return };
+        self.pull_requests_asked += 1;
+        let request = self.pull_requests_asked;
+        let ((host, repository), number) = (id.place(), id.number());
+        pane.ask_changes(request);
+        if !up {
+            pane.changes_unanswered(app, UNREACHED);
+        } else if !(self.send)(
+            thread.machine,
+            ClientMessage::PullRequestDiff { thread: thread.id, request, host, repository, number },
+        ) {
+            pane.changes_unanswered(app, DROPPED);
+        }
+    }
+
+    fn pull_request_changes_read(&mut self, app: &App, request: u64, said: Result<&lithium_protocol::Diff, &String>) {
+        let said = said.map_err(String::as_str);
+        let mut panes = self.pull_request_panes.iter_mut();
+        let answered = panes.find_map(|(id, pane)| pane.changes_answered(app, request, said).then_some(*id));
         if let Some(id) = answered {
             self.draw_pull_request(app, id);
         }
@@ -4836,15 +4876,22 @@ impl Screen {
     }
 
     fn pull_request_key(&mut self, app: &App, id: PullRequestId, key: &KeyEvent, back: bool) -> bool {
-        let Some(pane) = self.pull_request_panes.get(&id) else { return false };
+        let Some(pane) = self.pull_request_panes.get_mut(&id) else { return false };
         if back || key.matches("escape") {
             self.close_companion(app, Companion::PullRequest(id));
             return true;
         }
-        if key.matches("r") {
-            self.read_pull_request(app, id);
-        } else {
-            pane.scroll_key(key);
+        match pane.key(app, key) {
+            // As T3 Code's refresh reads its code tab again once it has shown.
+            Some(pull_request::Asked::Read) => {
+                let changes = pane.reads_changes();
+                self.read_pull_request(app, id);
+                if changes {
+                    self.read_pull_request_changes(app, id);
+                }
+            }
+            Some(pull_request::Asked::Changes) => self.read_pull_request_changes(app, id),
+            None => {}
         }
         self.draw_pull_request(app, id);
         !key.matches("ctrl+c")
@@ -4858,15 +4905,7 @@ impl Screen {
         let works = |command| self.works(app, command);
         let key = |command| bindings.hint(command, keys::entry_of(command).hint, works);
         let Some(pane) = self.pull_request_panes.get(&id) else { return };
-        let hints = [
-            Some(Hint::own("esc", "close")),
-            Some(Hint::own("r", "read again")),
-            pane.scrolls().then(|| Hint::own("pgup pgdn", "scroll")),
-            key(Command::Threads),
-            Some(Hint::own("ctrl+c", "quit")),
-            key(Command::NextPane),
-        ];
-        let hints: Vec<Hint> = hints.into_iter().flatten().collect();
+        let others = [key(Command::Threads), key(Command::NextPane)];
         drop(bindings);
         // Until it is read, what the daemon last synced of it stands in.
         let conversation = match &self.shown {
@@ -4882,14 +4921,15 @@ impl Screen {
         };
         let standing = pane.standing().or(linked.and_then(PullRequestLink::standing));
         drop(conversation);
-        let status = match (self.disconnected.get(&self.on), standing) {
-            (Some(disconnected), _) => down_word(disconnected),
-            (None, Some(standing)) => standing_word(standing, &theme).0,
-            (None, None) => "reading",
+        let status = match (self.disconnected.get(&self.on), pane.changes_status(), standing) {
+            (Some(disconnected), ..) => down_word(disconnected).to_owned(),
+            (None, Some(changes), _) => changes,
+            (None, None, Some(standing)) => standing_word(standing, &theme).0.to_owned(),
+            (None, None, None) => "reading".to_owned(),
         };
         let now = (self.now)();
         if let Some(pane) = self.pull_request_panes.get_mut(&id) {
-            pane.draw(app, &title, status, lit, hints, now);
+            pane.draw(app, &title, &status, lit, others, now);
         }
     }
 
@@ -6340,6 +6380,9 @@ impl Screen {
         }
         if self.on == machine {
             self.changes.unanswered(app, DROPPED);
+            for pane in self.pull_request_panes.values_mut() {
+                pane.changes_unanswered(app, DROPPED);
+            }
             self.actions.unanswered(DROPPED);
             self.issues.unanswered(DROPPED);
             self.search.unanswered(DROPPED);
@@ -6385,9 +6428,13 @@ impl Screen {
             self.open_child(app, id);
         }
         if self.on == machine {
-            let pull_requests: Vec<PullRequestId> = self.pull_request_panes.keys().copied().collect();
-            for id in pull_requests {
+            let pull_requests: Vec<(PullRequestId, bool)> =
+                self.pull_request_panes.iter().map(|(id, pane)| (*id, pane.reads_changes())).collect();
+            for (id, changes) in pull_requests {
                 self.read_pull_request(app, id);
+                if changes {
+                    self.read_pull_request_changes(app, id);
+                }
             }
         }
         if let Shown::New(New { folder, stage: Stage::Starting(starting), .. }) = &self.shown
