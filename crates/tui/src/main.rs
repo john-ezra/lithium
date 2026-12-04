@@ -10,6 +10,7 @@ mod changes;
 mod child;
 mod chooser;
 mod click;
+mod comments;
 mod composer;
 mod conversation;
 mod details;
