@@ -48,9 +48,10 @@ use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
 use lithium_protocol::{
     Account, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head,
-    ItemId, ItemKind, ModelList, NewWorktree, OptionValue, Organize, Project, ProjectId, PullRequestDetail,
-    PullRequestLink, PullRequestSnapshot, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection,
-    SendId, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload,
+    ItemId, ItemKind, ModelList, NewWorktree, OptionValue, Organize, Project, ProjectId, PullRequestAct,
+    PullRequestActed, PullRequestDetail, PullRequestLink, PullRequestSnapshot, Remembered, Reply, RuntimeMode,
+    ScheduleAct, ScheduledTask, Selection, SendId, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadState,
+    ThreadSummary, Upload,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -1547,6 +1548,10 @@ impl Screen {
             }
             DaemonMessage::NoPullRequestDiff { request, reason, .. } => {
                 self.pull_request_changes_read(app, *request, Err(reason));
+            }
+            DaemonMessage::PullRequestActed { request, acted, .. } => self.pull_request_acted(app, *request, Ok(acted)),
+            DaemonMessage::PullRequestNotActed { request, reason, .. } => {
+                self.pull_request_acted(app, *request, Err(reason));
             }
             DaemonMessage::GitStatus { request, status, .. } => self.git_said(app, |actions| {
                 actions.status_read(*request, Ok(status));
@@ -4876,12 +4881,14 @@ impl Screen {
     }
 
     fn pull_request_key(&mut self, app: &App, id: PullRequestId, key: &KeyEvent, back: bool) -> bool {
-        let Some(pane) = self.pull_request_panes.get_mut(&id) else { return false };
-        if back || key.matches("escape") {
+        if back {
             self.close_companion(app, Companion::PullRequest(id));
             return true;
         }
-        match pane.key(app, key) {
+        let watch = self.pull_request_watch(id);
+        let Some(pane) = self.pull_request_panes.get_mut(&id) else { return false };
+        let (took, asked) = pane.key(app, key, watch);
+        match asked {
             // As T3 Code's refresh reads its code tab again once it has shown.
             Some(pull_request::Asked::Read) => {
                 let changes = pane.reads_changes();
@@ -4891,10 +4898,54 @@ impl Screen {
                 }
             }
             Some(pull_request::Asked::Changes) => self.read_pull_request_changes(app, id),
+            Some(pull_request::Asked::Close) => {
+                self.close_companion(app, Companion::PullRequest(id));
+                return true;
+            }
+            Some(pull_request::Asked::Act(act)) => self.act_on_pull_request(app, id, act),
             None => {}
         }
         self.draw_pull_request(app, id);
-        !key.matches("ctrl+c")
+        took
+    }
+
+    /// Whether the thread's agent watches it, where the thread can watch it or does, as T3 Code offers its toggle only
+    /// to a thread that is not a subagent's, settled, or archived.
+    fn pull_request_watch(&self, id: PullRequestId) -> Option<bool> {
+        let Shown::Thread(conversation) = &self.shown else { return None };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
+        let watching = id.in_thread(thread).is_some_and(|link| link.watching().is_some());
+        let starts =
+            thread.delegated_from.is_none() && thread.place.settled.is_none() && thread.place.archived.is_none();
+        (watching || starts).then_some(watching)
+    }
+
+    fn act_on_pull_request(&mut self, app: &App, id: PullRequestId, act: PullRequestAct) {
+        let Some(thread) = self.shown_id() else { return };
+        let up = self.up(thread.machine);
+        let Some(pane) = self.pull_request_panes.get_mut(&id) else { return };
+        self.pull_requests_asked += 1;
+        let request = self.pull_requests_asked;
+        let ((host, repository), number) = (id.place(), id.number());
+        pane.acting(request, act.clone());
+        let message = ClientMessage::PullRequestAct { thread: thread.id, request, host, repository, number, act };
+        if !up || !(self.send)(thread.machine, message) {
+            pane.not_acted(app, UNREACHED);
+        }
+    }
+
+    fn pull_request_acted(&mut self, app: &App, request: u64, said: Result<&PullRequestActed, &String>) {
+        let said = said.map_err(String::as_str);
+        let mut panes = self.pull_request_panes.iter_mut();
+        if let Some(id) = panes.find_map(|(id, pane)| pane.acted(app, request, said).then_some(*id)) {
+            let changes = self.pull_request_panes.get(&id).is_some_and(PullRequestPane::reads_changes);
+            self.read_pull_request(app, id);
+            if changes {
+                self.read_pull_request_changes(app, id);
+            }
+            self.draw_pull_request(app, id);
+        }
     }
 
     /// Its bar names it as the details do, and says how it stands as last read.
@@ -4928,8 +4979,9 @@ impl Screen {
             (None, None, None) => "reading".to_owned(),
         };
         let now = (self.now)();
+        let watch = self.pull_request_watch(id);
         if let Some(pane) = self.pull_request_panes.get_mut(&id) {
-            pane.draw(app, &title, &status, lit, others, now);
+            pane.draw(app, pull_request::Around { title: &title, status: &status, lit, others, now, watch });
         }
     }
 
@@ -5418,8 +5470,12 @@ impl Screen {
         match keys {
             None if self.find.is_open() => self.find.focus(),
             None => self.message.focus(),
-            Some(Companion::Changes | Companion::Launcher | Companion::Child(_) | Companion::PullRequest(_)) => {
+            Some(Companion::Changes | Companion::Launcher | Companion::Child(_)) => app.blur(),
+            Some(Companion::PullRequest(id)) => {
                 app.blur();
+                if let Some(pane) = self.pull_request_panes.get(&id) {
+                    pane.focus(app);
+                }
             }
             Some(Companion::Terminal) => {
                 // While it opens the terminal has no widget to take the keyboard, so the screen keeps its keys.
@@ -6382,6 +6438,7 @@ impl Screen {
             self.changes.unanswered(app, DROPPED);
             for pane in self.pull_request_panes.values_mut() {
                 pane.changes_unanswered(app, DROPPED);
+                pane.act_unanswered(app, DROPPED);
             }
             self.actions.unanswered(DROPPED);
             self.issues.unanswered(DROPPED);

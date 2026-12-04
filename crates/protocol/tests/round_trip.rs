@@ -1,14 +1,15 @@
 use lithium_protocol::{
-    Account, AccountChange, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile, CheckStatus, Choice,
-    ClientMessage, Command, CommandList, ContentHash, Contents, Context, Cut, DaemonMessage, DefaultModel, Defaults,
-    DelegatedFrom, Delivery, Diff, Discussion, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct, GitAction,
-    GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource, Item, ItemId, ItemKind,
-    ItemState, Limit, Limits, Lines, LinkSource, Marked, Model, ModelList, ModelOption, Models, NewWorktree,
-    OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestCheck, PullRequestDetail, PullRequestLink,
-    PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remark, Remembered, Removable, Reply,
-    Request, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill, Takes, Task, TaskEnd,
-    TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
-    TurnEnd, Uncommitted, Used, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
+    Account, AccountChange, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile, CheckRerun, CheckStatus,
+    Choice, ClientMessage, Command, CommandList, ContentHash, Contents, Context, Cut, DaemonMessage, DefaultModel,
+    Defaults, DelegatedFrom, Delivery, Diff, Discussion, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct,
+    GitAction, GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource, Item,
+    ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Marked, MergeMethod, Model, ModelList, ModelOption,
+    Models, NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestAct, PullRequestActed,
+    PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch,
+    Question, Questions, Remark, Remembered, Removable, Reply, Request, Reviewer, RuntimeMode, Selection, SendId,
+    Setting, Settings, SignIn, Since, Skill, Takes, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalSize,
+    Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, TurnEnd, Uncommitted, Used, Verdict, WaitingMessage,
+    WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -398,6 +399,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         author: Some(text.clone()),
         head_branch: text.clone(),
         base_branch: text.clone(),
+        head: Some(text.clone()),
+        merge_methods: vec![MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
         updated: Some(u64::MAX),
         changed_files: 1,
         additions: 2,
@@ -416,6 +419,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ],
         discussions: vec![
             Discussion {
+                id: None,
                 path: None,
                 line: None,
                 finished: false,
@@ -423,6 +427,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
                 more: false,
             },
             Discussion {
+                id: Some(text.clone()),
                 path: Some(text.clone()),
                 line: Some(9),
                 finished: true,
@@ -434,6 +439,32 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     };
     round_trip(&DaemonMessage::PullRequest { thread, request: 0, pull_request: Box::new(pull_request) });
     round_trip(&DaemonMessage::NoPullRequest { thread, request: u64::MAX, reason: text.clone() });
+    let (body, discussion) = (text.clone(), text.clone());
+    for act in [
+        PullRequestAct::Merge { method: MergeMethod::Squash, head: text.clone() },
+        PullRequestAct::Comment { body: body.clone() },
+        PullRequestAct::Reply { discussion: discussion.clone(), body },
+        PullRequestAct::Resolve { discussion, resolved: true },
+        PullRequestAct::Ready { ready: false },
+        PullRequestAct::Open { open: true },
+        PullRequestAct::Rerun,
+        PullRequestAct::Watch { watching: true },
+    ] {
+        let (host, repository) = (text.clone(), text.clone());
+        round_trip(&ClientMessage::PullRequestAct { thread, request: 1, host, repository, number: 1, act });
+    }
+    let reran = vec![
+        CheckRerun { name: text.clone(), refused: None },
+        CheckRerun { name: text.clone(), refused: Some(text.clone()) },
+    ];
+    for acted in [
+        PullRequestActed::Done,
+        PullRequestActed::Merged { state: PullRequestState::Merged },
+        PullRequestActed::Reran { checks: reran },
+    ] {
+        round_trip(&DaemonMessage::PullRequestActed { thread, request: 1, acted });
+    }
+    round_trip(&DaemonMessage::PullRequestNotActed { thread, request: 1, reason: text.clone() });
     let status = GitStatus {
         branch: Some(text.clone()),
         default_branch: true,

@@ -56,8 +56,8 @@ pub use local::{
 };
 pub use log::log_panics_by_place_only;
 pub use pull_request::{
-    CheckStatus, ChecksStanding, Discussion, PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict,
-    checks_standing,
+    CheckRerun, CheckStatus, ChecksStanding, Discussion, MergeMethod, PullRequestAct, PullRequestActed,
+    PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict, checks_standing,
 };
 pub use schedule::{
     NewSchedule, RunStatus, SHORTEST_INTERVAL, Schedule, ScheduleAct, ScheduleId, ScheduledTask, ThreadMode,
@@ -73,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 77;
+pub const PROTOCOL_VERSION: u32 = 78;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +294,17 @@ pub enum ClientMessage {
         host: String,
         repository: String,
         number: u64,
+    },
+    /// Done through the user's own `gh` in the thread's folder, by the steps the agent's tool for it takes. Runs on if
+    /// the connection drops. The [`DaemonMessage::PullRequestActed`] or [`DaemonMessage::PullRequestNotActed`] answer
+    /// names `request` and may come after answers to later requests.
+    PullRequestAct {
+        thread: ThreadId,
+        request: u64,
+        host: String,
+        repository: String,
+        number: u64,
+        act: PullRequestAct,
     },
     /// The answer names `request` and may come after answers to later requests. A second answer with the same `request`
     /// follows if a fetch of the upstream, started or found under way by the asking, ends within seconds and changes
@@ -716,6 +727,16 @@ pub enum DaemonMessage {
         diff: Diff,
     },
     NoPullRequestDiff {
+        thread: ThreadId,
+        request: u64,
+        reason: String,
+    },
+    PullRequestActed {
+        thread: ThreadId,
+        request: u64,
+        acted: PullRequestActed,
+    },
+    PullRequestNotActed {
         thread: ThreadId,
         request: u64,
         reason: String,

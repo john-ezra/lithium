@@ -12,6 +12,12 @@ pub struct PullRequestDetail {
     pub author: Option<String>,
     pub head_branch: String,
     pub base_branch: String,
+    /// The commit its head branch is at, which a merge is pinned to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// Those its repository allows, in this order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merge_methods: Vec<MergeMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated: Option<u64>,
     pub changed_files: u64,
@@ -120,6 +126,9 @@ pub enum Verdict {
 /// A comment, a review, or a review thread with its replies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Discussion {
+    /// A review thread's, by which it is replied to and resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// The file a review thread is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -148,6 +157,72 @@ pub struct Remark {
     /// A review's state, as GitHub names it: `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, or `DISMISSED`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "act", rename_all = "snake_case")]
+pub enum PullRequestAct {
+    /// Refused once its head has moved from `head`.
+    Merge {
+        method: MergeMethod,
+        head: String,
+    },
+    Comment {
+        body: String,
+    },
+    /// `discussion` is a review thread's [`Discussion::id`].
+    Reply {
+        discussion: String,
+        body: String,
+    },
+    Resolve {
+        discussion: String,
+        resolved: bool,
+    },
+    /// Marks it ready for review, or makes it a draft again.
+    Ready {
+        ready: bool,
+    },
+    /// Opens it again, or closes it unmerged.
+    Open {
+        open: bool,
+    },
+    /// Runs its failed checks again.
+    Rerun,
+    /// The thread's agent is woken by what changes on it, as when the agent watches it itself.
+    Watch {
+        watching: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "acted", rename_all = "snake_case")]
+pub enum PullRequestActed {
+    Done,
+    /// How it stands after: still open where GitHub holds the merge, as a merge queue does.
+    Merged {
+        state: PullRequestState,
+    },
+    /// Each failed check, and whether it runs again.
+    Reran {
+        checks: Vec<CheckRerun>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRerun {
+    pub name: String,
+    /// Why it does not run again, where it does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 impl Thread {

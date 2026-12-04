@@ -1,8 +1,8 @@
 use super::{Printed, Target, graphql, graphql_tolerating, pr, rest};
 use crate::git::Git;
 use lithium_protocol::{
-    CheckStatus, Diff, Discussion, PullRequestCheck, PullRequestDetail, PullRequestSnapshot, PullRequestState, Remark,
-    Reviewer, Verdict,
+    CheckRerun, CheckStatus, Diff, Discussion, MergeMethod, PullRequestCheck, PullRequestDetail, PullRequestSnapshot,
+    PullRequestState, Remark, Reviewer, Verdict,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -67,6 +67,8 @@ pub(crate) struct Detail {
     pub(crate) mergeability: &'static str,
     pub(crate) behind_by: Option<u64>,
     pub(crate) auto_merge_enabled: bool,
+    /// Those the repository allows.
+    pub(crate) merge_methods: Vec<MergeMethod>,
     /// In milliseconds since the Unix epoch.
     pub(crate) updated: Option<u64>,
     pub(crate) changed_files: u64,
@@ -94,6 +96,7 @@ impl Detail {
             review,
         };
         let comments = self.comments.iter().map(|comment| Discussion {
+            id: None,
             path: None,
             line: None,
             finished: comment.review_state.as_deref() == Some("DISMISSED"),
@@ -107,6 +110,7 @@ impl Detail {
             more: false,
         });
         let threads = self.threads.iter().filter(|thread| !thread.comments.is_empty()).map(|thread| Discussion {
+            id: Some(thread.id.clone()),
             path: Some(thread.path.clone()),
             line: thread.line,
             finished: thread.is_resolved,
@@ -125,6 +129,8 @@ impl Detail {
             author: self.author.clone(),
             head_branch: self.head_branch.clone(),
             base_branch: self.base_branch.clone(),
+            head: self.head_sha.clone(),
+            merge_methods: self.merge_methods.clone(),
             updated: self.updated,
             changed_files: self.changed_files,
             additions: self.additions,
@@ -271,7 +277,9 @@ pub(super) const CHECK_FIELDS: &str = "
 pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<Detail, String> {
     let query = format!(
         "query($owner: String!, $name: String!, $number: Int!, $headRef: String!) {{
-          repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{
+          repository(owner: $owner, name: $name) {{
+          mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed
+          pullRequest(number: $number) {{
             url title body state isDraft mergeable headRefName baseRefName headRefOid mergedAt closedAt updatedAt
             additions deletions changedFiles
             author {{ login }}
@@ -315,7 +323,8 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
         error["type"] == "NOT_FOUND" && error["path"] == json!(["repository", "pullRequest", "baseRef", "compare"])
     };
     let data = graphql_tolerating(git, folder, &target.host, &query, variables, missing_pull_ref).await?;
-    let pull = &data["repository"]["pullRequest"];
+    let repository = &data["repository"];
+    let pull = &repository["pullRequest"];
     if pull.is_null() {
         return Err(format!("GitHub has no pull request #{} in {}.", target.number, target.repository()));
     }
@@ -399,6 +408,15 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
         },
         behind_by: pull["baseRef"]["compare"]["behindBy"].as_u64(),
         auto_merge_enabled: !pull["autoMergeRequest"].is_null(),
+        merge_methods: [
+            ("mergeCommitAllowed", MergeMethod::Merge),
+            ("squashMergeAllowed", MergeMethod::Squash),
+            ("rebaseMergeAllowed", MergeMethod::Rebase),
+        ]
+        .into_iter()
+        .filter(|(allowed, _)| repository[*allowed] == true)
+        .map(|(_, method)| method)
+        .collect(),
         updated: pull["updatedAt"].as_str().and_then(super::watch::millis),
         changed_files: pull["changedFiles"].as_u64().unwrap_or_default(),
         additions: pull["additions"].as_u64().unwrap_or_default(),
@@ -719,11 +737,15 @@ pub(crate) async fn merge(
     folder: &Path,
     target: &Target,
     head: &str,
-    method: &str,
+    method: MergeMethod,
     auto: bool,
 ) -> Result<(), String> {
-    let method = format!("--{method}");
-    let mut asked = vec!["merge", &target.url, method.as_str(), "--match-head-commit", head];
+    let method = match method {
+        MergeMethod::Merge => "--merge",
+        MergeMethod::Squash => "--squash",
+        MergeMethod::Rebase => "--rebase",
+    };
+    let mut asked = vec!["merge", &target.url, method, "--match-head-commit", head];
     if auto {
         asked.push("--auto");
     }
@@ -909,6 +931,12 @@ pub(crate) struct Rerun {
     pub(crate) name: String,
     pub(crate) rerun: bool,
     pub(crate) detail: Option<String>,
+}
+
+impl Rerun {
+    pub(crate) fn shown(self) -> CheckRerun {
+        CheckRerun { name: self.name, refused: self.detail }
+    }
 }
 
 /// GitHub re-runs one job of a run at a time, so a run's failed jobs are re-run together only where they are just the

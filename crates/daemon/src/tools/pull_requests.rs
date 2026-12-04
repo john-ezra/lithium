@@ -6,8 +6,10 @@ use super::mcp::{Access, Calling, Failure, NOT_ACTIVE, Tool};
 use crate::git_actions::{self, Given};
 use crate::github::Target;
 use crate::github::pulls::{self, Check, Detail, Listing, Unlocated};
+use crate::pull_requests::{self as acting, Update};
 use crate::sync;
 use crate::thread::Thread;
+use lithium_protocol::MergeMethod;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -597,49 +599,24 @@ fn update(caller: Caller, given: Map<String, Value>) -> Calling {
         if !changes {
             return Err(nothing("Pass title, body, ready, state, addLabels, removeLabels, or requestReviewers."));
         }
-        let state = match asked.state.as_deref() {
+        let open = match asked.state.as_deref() {
             None => None,
-            Some("closed") => Some("close"),
-            Some("open") => Some("reopen"),
+            Some("closed") => Some(false),
+            Some("open") => Some(true),
             Some(_) => return Err(invalid("`state` must be open or closed.")),
         };
         let (folder, target) =
             locate(&caller, Named { number: asked.number, repository: asked.repository.as_deref() }).await?;
-        let git = caller.daemon.git();
-        let edit = |args: Vec<String>, input: Option<String>| {
-            let (folder, target) = (folder.clone(), target.clone());
-            async move {
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                pulls::edit(git, &folder, &target, &args, input.as_deref()).await.map_err(failed)
-            }
+        let update = Update {
+            title: asked.title,
+            body: asked.body,
+            ready: asked.ready,
+            open,
+            add_labels: asked.add_labels.unwrap_or_default(),
+            remove_labels: asked.remove_labels.unwrap_or_default(),
+            request_reviewers: asked.request_reviewers.unwrap_or_default(),
         };
-        let mut edits = vec!["edit".to_owned()];
-        if let Some(title) = &asked.title {
-            edits.extend(["--title".to_owned(), title.trim().to_owned()]);
-        }
-        if asked.body.is_some() {
-            edits.extend(["--body-file".to_owned(), "-".to_owned()]);
-        }
-        for (flag, names) in [
-            ("--add-label", &asked.add_labels),
-            ("--remove-label", &asked.remove_labels),
-            ("--add-reviewer", &asked.request_reviewers),
-        ] {
-            for name in names.iter().flatten() {
-                edits.extend([flag.to_owned(), name.trim().to_owned()]);
-            }
-        }
-        if edits.len() > 1 {
-            edit(edits, asked.body.clone()).await?;
-        }
-        if let Some(ready) = asked.ready {
-            let args = if ready { vec!["ready".to_owned()] } else { vec!["ready".to_owned(), "--undo".to_owned()] };
-            edit(args, None).await?;
-        }
-        if let Some(state) = state {
-            edit(vec![state.to_owned()], None).await?;
-        }
-        caller.daemon.syncing().request(&target.host, &target.repository(), target.number);
+        acting::update(&caller.daemon, &folder, &target, &update).await.map_err(failed)?;
         Ok(identity(&target))
     })
 }
@@ -666,23 +643,8 @@ fn respond(caller: Caller, given: Map<String, Value>) -> Calling {
         }
         let named = Named { number: asked.number, repository: asked.repository.as_deref() };
         let (folder, target) = locate(&caller, named).await?;
-        let git = caller.daemon.git();
-        if let Some(body) = body {
-            match &asked.review_thread_id {
-                Some(thread) => pulls::reply(git, &folder, &target, thread, body).await,
-                None => pulls::comment(git, &folder, &target, body).await,
-            }
-            .map_err(failed)?;
-        }
-        if let (Some(thread), Some(resolved)) = (&asked.review_thread_id, asked.resolved) {
-            pulls::resolve(git, &folder, &target, thread, resolved).await.map_err(|why| match body {
-                None => failed(why),
-                // Sent again with the body, the call would post the reply twice.
-                Some(_) => {
-                    failed(format!("The reply was posted, but setting resolved failed: {why} Retry without body."))
-                }
-            })?;
-        }
+        let review_thread = asked.review_thread_id.as_deref();
+        acting::respond(&caller.daemon, &folder, &target, review_thread, body, asked.resolved).await.map_err(failed)?;
         let mut said = identity(&target);
         said["replied"] = json!(body.is_some());
         said["resolved"] = json!(asked.resolved);
@@ -775,9 +737,9 @@ fn merge(caller: Caller, given: Map<String, Value>) -> Calling {
     Box::pin(async move {
         let asked: MergeAsked = arguments(given)?;
         let method = match asked.method.as_deref() {
-            None | Some("merge") => "merge",
-            Some("squash") => "squash",
-            Some("rebase") => "rebase",
+            None | Some("merge") => MergeMethod::Merge,
+            Some("squash") => MergeMethod::Squash,
+            Some("rebase") => MergeMethod::Rebase,
             Some("fast-forward") => {
                 return Err(failed("This host cannot merge with the fast-forward strategy.".into()));
             }
@@ -789,13 +751,11 @@ fn merge(caller: Caller, given: Map<String, Value>) -> Calling {
             let why = format!("PR #{} is not in a stack this host can merge. Merge it without stack.", target.number);
             return Err(failed(why));
         }
-        let git = caller.daemon.git();
-        let head = pulls::pinned_head(git, &folder, &target, &asked.expected_head_sha).await.map_err(failed)?;
-        pulls::merge(git, &folder, &target, &head, method, asked.auto).await.map_err(failed)?;
-        let (_, snapshot) = pulls::head_and_snapshot(git, &folder, &target).await.map_err(failed)?;
+        let expected = &asked.expected_head_sha;
+        let state =
+            acting::merge(&caller.daemon, &folder, &target, expected, method, asked.auto).await.map_err(failed)?;
         let mut said = identity(&target);
-        said["state"] = json!(snapshot.state);
-        sync::record(&caller.daemon, &target, &snapshot);
+        said["state"] = json!(state);
         Ok(said)
     })
 }
@@ -837,9 +797,7 @@ fn rerun(caller: Caller, given: Map<String, Value>) -> Calling {
         let asked: RerunAsked = arguments(given)?;
         let named = Named { number: asked.number, repository: asked.repository.as_deref() };
         let (folder, target) = locate(&caller, named).await?;
-        let git = caller.daemon.git();
-        let checks = pulls::chosen_checks(git, &folder, &target, asked.check.as_deref()).await.map_err(failed)?;
-        let reruns = pulls::rerun(git, &folder, &target, checks).await.map_err(failed)?;
+        let reruns = acting::rerun(&caller.daemon, &folder, &target, asked.check.as_deref()).await.map_err(failed)?;
         let mut said = identity(&target);
         said["checks"] = json!(reruns);
         Ok(said)
