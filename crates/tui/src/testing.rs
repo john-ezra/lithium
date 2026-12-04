@@ -533,6 +533,7 @@ pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) ->
         head,
         worktree,
         parent,
+        side_chat: false,
         place,
         unseen,
         titling,

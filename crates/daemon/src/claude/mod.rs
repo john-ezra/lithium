@@ -13,7 +13,7 @@ pub use translate::takes_up;
 use crate::account::Account;
 use crate::accounts::Launching;
 use crate::agent::{
-    Agent, Asker, Background, Commander, Conversation, EndedFuture, Fork, FromUser, Lister, NotRewound, OpenItem,
+    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, NotRewound, OpenItem,
     RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 use crate::attachments;
@@ -391,8 +391,13 @@ impl Claude {
         let (session, resume_at, forking, history) = match conversation {
             Conversation::New => (None, None, false, None),
             Conversation::Kept(session) => (Some(session), None, false, None),
-            Conversation::Forked(Fork { native: Some((session, at)), .. }) => (Some(session), at, true, None),
-            Conversation::Forked(Fork { native: None, history }) => (None, None, false, Some(history)),
+            Conversation::Forked(fork) => {
+                let preface = fork.preface(fork.native.is_some());
+                match fork.native {
+                    Some((session, at)) => (Some(session), at, true, preface),
+                    None => (None, None, false, preface),
+                }
+            }
         };
         ClaudeAgent {
             claude: self.clone(),
@@ -432,7 +437,7 @@ pub struct ClaudeAgent {
     session: Option<String>,
     /// The session is another thread's, and is forked from until this thread keeps its own.
     forking: bool,
-    /// A fork's conversation in words, given ahead of the first message until this thread keeps a session.
+    /// A fork's [`crate::agent::Fork::preface`], given ahead of the first message until this thread keeps a session.
     history: Option<String>,
     /// Kept only when the last turn ended as Claude said it did, or was set aside.
     kept: Option<Kept>,

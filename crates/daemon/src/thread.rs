@@ -1,6 +1,7 @@
 use crate::account::{Account, Following};
 use crate::agent::{
-    self, Agent, CANNOT_REWIND, EndedFuture, Ending, FromUser, NotRewound, Opening, Start, Turn, TurnFailed,
+    self, Agent, CANNOT_REWIND, Conversation, EndedFuture, Ending, Fork, FromUser, NotRewound, Opening, Start, Turn,
+    TurnFailed,
 };
 use crate::checkpoint::Checkpoints;
 use crate::delegation;
@@ -56,6 +57,11 @@ const INTERRUPTED: &str = "You interrupted this turn.";
 
 const INTERRUPT_FIRST: &str = "Interrupt the current turn before reverting checkpoints.";
 
+const PROVIDERS_OWN: &str = "a subagent's conversation is its provider's own, and cannot be forked";
+
+/// As T3 Code titles one until its first message does.
+const SIDE_CHAT: &str = "Side chat";
+
 /// Carried out between turns by the task that answers the thread's messages.
 struct Rewinding {
     rewind: Rewind,
@@ -65,8 +71,6 @@ struct Rewinding {
 struct Rewind {
     message: ItemId,
     files: bool,
-    /// For a fork rewound to its first turn of its own, the agent that takes the place of the thread's.
-    refork: Option<Box<dyn Agent>>,
 }
 
 pub struct Thread {
@@ -226,24 +230,31 @@ impl Thread {
         self.record.lock().thread.delegated_from.clone()
     }
 
-    /// Where a fork through the end of the turn `reply` answered in carries on from. `reply` is a reply of the agent's
-    /// that the thread shows, its own or one it was forked with, and its turn must have ended. The error is in words for
-    /// the user.
-    pub(crate) fn fork_point(&self, reply: ItemId) -> Result<ForkPoint, String> {
-        let holder = self.record.holder(reply).ok_or_else(|| "that reply is not in this thread".to_owned())?;
-        let turn = holder.turn_of(reply)?;
-        holder.fork_point(turn).ok_or_else(|| "that thread has been deleted".to_owned())
+    /// Where a fork made as `at` says carries on from. For a reply, it is one of the agent's that the thread shows, its
+    /// own or one it was forked with, and its turn must have ended. The error is in words for the user.
+    pub(crate) fn fork_point(&self, at: ForkAt) -> Result<ForkPoint, String> {
+        let (holder, from) = match at {
+            ForkAt::Reply(reply) => {
+                let holder = self.record.holder(reply).ok_or_else(|| "that reply is not in this thread".to_owned())?;
+                let from = holder.fork_from(reply)?;
+                (holder, from)
+            }
+            ForkAt::SideChat => (self.record.clone(), self.record.side_chat_from()?),
+        };
+        holder.point(from).ok_or_else(|| "that thread has been deleted".to_owned())
     }
 
-    /// Where the fork that this thread was forked at `turn` of carries on from; `None` once the thread is deleted or
-    /// where it no longer has that turn, as after a rewind.
-    pub(crate) fn fork_point_at(&self, turn: ItemId) -> Option<ForkPoint> {
-        self.record.fork_point(turn)
+    /// Where the fork forked from this thread as `from` says carries on from now; `None` once the thread is deleted or
+    /// where it no longer has the turn forked at, as after a rewind.
+    pub(crate) fn point_of(&self, from: &ForkedFrom) -> Option<ForkPoint> {
+        self.record.point(from.clone())
     }
 
-    /// Set once, as a fork is served: from then on it shows the items it was forked with ahead of its own.
-    pub(crate) fn inherit(&self, point: &ForkPoint) {
-        let _ = self.record.inherits.set(Inherits { source: point.source.clone(), turn: point.from.turn });
+    /// Set once, as a fork is served: from then on it shows what it was forked with ahead of its own items, and is given
+    /// an agent `remake` makes from where it carries on from whenever it is about to take its first turn of its own.
+    pub(crate) fn fork(&self, point: &ForkPoint, remake: Remake) {
+        let forked = Forked { source: point.source.clone(), from: point.from.clone(), remake };
+        let _ = self.record.forked.set(forked);
     }
 
     pub(crate) fn open_task_of(&self, child: ThreadId) -> Option<u32> {
@@ -777,15 +788,14 @@ impl Thread {
 
     /// On error, in words for the user, the thread, its folder, and the provider's conversation are as they were,
     /// unless the error says otherwise.
-    /// `refork`, for a fork rewound to its first turn of its own, takes the agent's place.
-    pub async fn rewind(&self, message: ItemId, files: bool, refork: Option<Box<dyn Agent>>) -> Result<(), String> {
+    pub async fn rewind(&self, message: ItemId, files: bool) -> Result<(), String> {
         if self.turn_running() {
             return Err(INTERRUPT_FIRST.to_owned());
         }
         let (said, saying) = oneshot::channel();
         // The task that answers ends only with the thread or its store, when nothing more of it changes.
         let gone = || "the daemon is no longer answering this thread".to_owned();
-        self.rewinds.send(Rewinding { rewind: Rewind { message, files, refork }, said }).map_err(|_| gone())?;
+        self.rewinds.send(Rewinding { rewind: Rewind { message, files }, said }).map_err(|_| gone())?;
         saying.await.map_err(|_| gone())?
     }
 }
@@ -835,6 +845,14 @@ async fn answer(
         };
         // Read before the turn begins, since a turn the agent started counts from then.
         let turns = record.turns();
+        // As T3 Code settles a fork's conversation as its first message goes, so that it carries on from where the
+        // thread forked from stands then, and a side chat hears all that thread has done since its starting point.
+        if turns == 0
+            && matches!(opening, Opening::Message(_))
+            && let Some(reforked) = record.reforked()
+        {
+            agent = reforked;
+        }
         // The turn begins before its checkpoint is made, so that a stop or a change of the message while the checkpoint
         // is made meets a running turn, and not a message chosen before it.
         let Some((mut turn, interrupted)) = Turn::begin(record.clone(), store.clone(), account.clone(), &opening)
@@ -871,7 +889,7 @@ async fn rewind(
     agent: &mut Box<dyn Agent>,
     checkpoints: Option<&Checkpoints>,
     folder: &Path,
-    Rewind { message, files, refork }: Rewind,
+    Rewind { message, files }: Rewind,
 ) -> Result<(), String> {
     let (kept, turns) = record.rewindable(message)?;
     if !agent.rewinds() {
@@ -882,10 +900,12 @@ async fn rewind(
         _ if files => return Err(NO_CHECKPOINT.to_owned()),
         _ => None,
     };
-    // The provider goes first, so that one that refuses leaves the folder and its index as they are.
-    let rolled_back = match refork.filter(|_| kept == 0) {
-        Some(refork) => {
-            *agent = refork;
+    // The provider goes first, so that one that refuses leaves the folder and its index as they are. A fork rewound to
+    // its first turn of its own is again one yet to take it, and carries on from where it was forked, not from a
+    // conversation of its own cut back to nothing.
+    let rolled_back = match (kept == 0).then(|| record.reforked()).flatten() {
+        Some(reforked) => {
+            *agent = reforked;
             Ok(())
         }
         None => agent::rewind(agent.as_mut(), message, kept).await,
@@ -926,6 +946,15 @@ async fn rewind(
 
 const NO_CHECKPOINT: &str =
     "The daemon has no checkpoint of the folder from before this message, so its files cannot be reverted.";
+
+/// Where the turn `turn` opened ends among the thread's items: at the item that opened the next, or at their end.
+fn turn_end(thread: &Snapshot, turn: ItemId) -> Option<usize> {
+    let at = thread.turns.iter().position(|opening| *opening == turn)?;
+    match thread.turns.get(at + 1) {
+        Some(next) => thread.items.iter().position(|item| item.id == *next),
+        None => Some(thread.items.len()),
+    }
+}
 
 async fn waiting(record: &Record, waits: &mut mpsc::UnboundedReceiver<()>) -> Option<WaitingMessage> {
     loop {
@@ -1018,17 +1047,30 @@ pub(crate) struct Record {
     state: Mutex<State>,
     natives: Natives,
     /// A fork's, once it is served.
-    inherits: OnceLock<Inherits>,
+    forked: OnceLock<Forked>,
 }
 
-/// What a fork shows ahead of its own items: those of the thread it was forked from, through the end of the turn it was
-/// forked at, read whenever they are shown, so that they are kept once, in that thread's file, and go with it.
-struct Inherits {
+/// Makes a fork's agent, which carries on the conversation given it.
+pub(crate) type Remake = Box<dyn Fn(Conversation) -> Box<dyn Agent> + Send + Sync>;
+
+/// What a fork shows ahead of its own items, unless it is a side chat, which shows none: those of the thread it was
+/// forked from, through the end of the turn it was forked at, read whenever they are shown, so that they are kept once,
+/// in that thread's file, and go with it.
+struct Forked {
     source: Arc<Record>,
-    turn: ItemId,
+    from: ForkedFrom,
+    remake: Remake,
 }
 
-/// What a fork shows ahead of its own, as [`Inherits`] says: the items, the turns they make up, and the ends of those
+/// How a fork is asked for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ForkAt {
+    /// Through the end of the turn this reply of the agent's came in.
+    Reply(ItemId),
+    SideChat,
+}
+
+/// What a fork shows ahead of its own, as [`Forked`] says: the items, the turns they make up, and the ends of those
 /// that ended, each oldest first.
 #[derive(Default)]
 struct Shown {
@@ -1037,13 +1079,15 @@ struct Shown {
     turn_ends: Vec<TurnEnd>,
 }
 
-/// Where a fork carries on from: the end of a turn of a thread's own.
+/// Where a fork carries on from: the end of a turn of a thread's own, or, for a side chat started before any turn of
+/// the thread's ended whole, nothing of it.
 pub(crate) struct ForkPoint {
     source: Arc<Record>,
-    /// Its title is the fork's.
     pub(crate) from: ForkedFrom,
-    /// What the fork shows ahead of its own items, oldest first.
+    /// The thread's items through that point, oldest first, which a fork other than a side chat shows ahead of its own.
     pub(crate) items: Vec<Item>,
+    /// A side chat's: what the thread has shown since that point, through what runs now, oldest first.
+    pub(crate) since: Option<Vec<Item>>,
     /// As [`crate::agent::Fork::native`] says.
     pub(crate) native: Option<(String, Option<String>)>,
     pub(crate) agent: String,
@@ -1053,9 +1097,19 @@ pub(crate) struct ForkPoint {
 }
 
 impl ForkPoint {
-    /// The fork's own items are numbered from it.
+    /// The fork's own items are numbered from it, after those it shows of the thread forked from.
     pub(crate) fn first_item(&self) -> u64 {
-        self.items.iter().map(|item| item.id.0 + 1).max().unwrap_or(0)
+        match self.from.side_chat {
+            true => 0,
+            false => self.items.iter().map(|item| item.id.0 + 1).max().unwrap_or(0),
+        }
+    }
+
+    /// What the fork's agent takes up.
+    pub(crate) fn conversation(&self) -> Conversation {
+        let history = self.from.turn.map(|_| crate::handoff::history(self));
+        let note = self.since.as_deref().map(|since| crate::handoff::side_chat(self.from.thread, since));
+        Conversation::Forked(Fork { native: self.native.clone(), history, note })
     }
 }
 
@@ -1157,15 +1211,28 @@ impl Record {
                 marks: HashMap::new(),
             }),
             natives: Natives::none(),
-            inherits: OnceLock::new(),
+            forked: OnceLock::new(),
         }
     }
 
-    /// What a fork shows ahead of its own, as [`Inherits`] says; nothing for a thread that is no fork, or once the
-    /// thread it was forked from no longer has it.
+    /// The thread a fork shows items of, and the turn it shows them through; `None` for a side chat or no fork.
+    fn inherits(&self) -> Option<(&Arc<Self>, ItemId)> {
+        let Forked { source, from, .. } = self.forked.get()?;
+        Some((source, from.turn.filter(|_| !from.side_chat)?))
+    }
+
+    /// What a fork shows ahead of its own, as [`Forked`] says; nothing for a thread that shows none, or once the thread
+    /// it was forked from no longer has it.
     fn inherited(&self) -> Shown {
-        let Some(Inherits { source, turn }) = self.inherits.get() else { return Shown::default() };
-        source.through(*turn).unwrap_or_default()
+        let Some((source, turn)) = self.inherits() else { return Shown::default() };
+        source.through(turn).unwrap_or_default()
+    }
+
+    /// For a fork about to take its first turn of its own: an agent that carries on from where the thread it was
+    /// forked from stands now; `None` for no fork, and once that thread is gone or no longer has the turn forked at.
+    fn reforked(&self) -> Option<Box<dyn Agent>> {
+        let Forked { source, from, remake } = self.forked.get()?;
+        Some(remake(source.point(from.clone())?.conversation()))
     }
 
     /// What it shows, what it was forked with first, through the end of the turn `turn` opened; `None` once it is
@@ -1175,11 +1242,7 @@ impl Record {
         let state = self.lock();
         state.events.as_ref()?;
         let thread = &state.thread;
-        let at = thread.turns.iter().position(|opening| *opening == turn)?;
-        let end = match thread.turns.get(at + 1) {
-            Some(next) => thread.items.iter().position(|item| item.id == *next)?,
-            None => thread.items.len(),
-        };
+        let (at, end) = (thread.turns.iter().position(|opening| *opening == turn)?, turn_end(thread, turn)?);
         let turns = &thread.turns[..=at];
         shown.items.extend_from_slice(&thread.items[..end]);
         shown.turns.extend_from_slice(turns);
@@ -1192,17 +1255,17 @@ impl Record {
         if self.lock().thread.items.iter().any(|own| own.id == item) {
             return Some(self.clone());
         }
-        let Inherits { source, turn } = self.inherits.get()?;
-        source.through(*turn)?.items.iter().any(|shown| shown.id == item).then_some(())?;
+        let (source, turn) = self.inherits()?;
+        source.through(turn)?.items.iter().any(|shown| shown.id == item).then_some(())?;
         source.holder(item)
     }
 
-    /// The item that opened the turn the agent's reply `reply` came in, once that turn has ended.
-    fn turn_of(&self, reply: ItemId) -> Result<ItemId, String> {
+    /// What a fork through the end of the turn the agent's reply `reply` came in is forked from, once that turn has ended.
+    fn fork_from(&self, reply: ItemId) -> Result<ForkedFrom, String> {
         let state = self.lock();
         let thread = &state.thread;
         if thread.delegated_from.as_ref().is_some_and(|from| from.native) {
-            return Err("a subagent's conversation is its provider's own, and cannot be forked".to_owned());
+            return Err(PROVIDERS_OWN.to_owned());
         }
         let at = thread.items.iter().position(|item| item.id == reply);
         let Some(at) = at.filter(|at| thread.items[*at].kind == ItemKind::AssistantText) else {
@@ -1210,36 +1273,87 @@ impl Record {
         };
         let openings: HashSet<ItemId> = thread.turns.iter().copied().collect();
         let turn = thread.items[..at].iter().rev().find(|item| openings.contains(&item.id)).map(|item| item.id);
+        let title = format!("{} fork", thread.title());
         match turn {
             Some(turn) if thread.running_turn == Some(turn) => {
                 Err("its turn is still running; fork from it once the turn ends".to_owned())
             }
-            Some(turn) => Ok(turn),
+            Some(turn) => Ok(ForkedFrom { thread: thread.id, turn: Some(turn), title, side_chat: false }),
             None => Err("that reply answered no turn of this thread's".to_owned()),
         }
     }
 
-    fn fork_point(self: &Arc<Self>, turn: ItemId) -> Option<ForkPoint> {
-        let items = self.through(turn)?.items;
+    /// What a side chat beside this thread is forked from: the end of its last turn that ended whole, as T3 Code starts
+    /// one from the latest that completed, or nothing where none has.
+    fn side_chat_from(&self) -> Result<ForkedFrom, String> {
         let state = self.lock();
         let thread = &state.thread;
-        // With no mark, only a conversation that ends with this turn is carried on whole.
-        let whole = thread.turns.last() == Some(&turn) && thread.running_turn.is_none();
-        let native = state.kept.clone().and_then(|kept| match state.marks.get(&turn) {
-            Some(mark) => Some((kept, Some(mark.clone()))),
-            None => whole.then_some((kept, None)),
+        if thread.delegated_from.as_ref().is_some_and(|from| from.native) {
+            return Err(PROVIDERS_OWN.to_owned());
+        }
+        if thread.forked_from.as_ref().is_some_and(|from| from.side_chat) {
+            return Err("a side chat cannot start a side chat of its own".to_owned());
+        }
+        let cut = |item: &Item| matches!(item.kind, ItemKind::Failure | ItemKind::Interruption);
+        let whole = thread.turns.iter().rev().copied().find(|turn| {
+            let start = thread.items.iter().position(|item| item.id == *turn);
+            let items = start.zip(turn_end(thread, *turn)).map(|(start, end)| &thread.items[start..end]);
+            thread.running_turn != Some(*turn) && items.is_some_and(|items| !items.iter().any(cut))
         });
-        let title = format!("{} fork", thread.title());
+        Ok(ForkedFrom { thread: thread.id, turn: whole, title: SIDE_CHAT.to_owned(), side_chat: true })
+    }
+
+    /// As `from` says, from this thread as it stands now.
+    fn point(self: &Arc<Self>, from: ForkedFrom) -> Option<ForkPoint> {
+        let items = match from.turn {
+            Some(turn) => self.through(turn)?.items,
+            None => Vec::new(),
+        };
+        let since = match from.side_chat {
+            true => Some(self.since(from.turn)?),
+            false => None,
+        };
+        let state = self.lock();
+        state.events.as_ref()?;
+        let thread = &state.thread;
+        let native = from.turn.and_then(|turn| {
+            // With no mark, only a conversation that ends with this turn is carried on whole.
+            let whole = thread.turns.last() == Some(&turn) && thread.running_turn.is_none();
+            let kept = state.kept.clone()?;
+            match state.marks.get(&turn) {
+                Some(mark) => Some((kept, Some(mark.clone()))),
+                None => whole.then_some((kept, None)),
+            }
+        });
         Some(ForkPoint {
             source: self.clone(),
-            from: ForkedFrom { thread: thread.id, turn, title },
+            from,
             items,
+            since,
             native,
             agent: thread.agent.clone(),
             folder: thread.folder.clone(),
             project: thread.project,
             selection: thread.selection.clone(),
         })
+    }
+
+    /// What it shows after the end of the turn `turn` opened, or, with no turn, all it shows; `None` once it is deleted,
+    /// or where it has no such turn.
+    fn since(&self, turn: Option<ItemId>) -> Option<Vec<Item>> {
+        let mut since = match turn {
+            Some(_) => Vec::new(),
+            None => self.inherited().items,
+        };
+        let state = self.lock();
+        state.events.as_ref()?;
+        let thread = &state.thread;
+        let start = match turn {
+            Some(turn) => turn_end(thread, turn)?,
+            None => 0,
+        };
+        since.extend_from_slice(&thread.items[start..]);
+        Some(since)
     }
 
     pub(crate) fn id(&self) -> ThreadId {
@@ -1972,11 +2086,7 @@ impl Record {
     fn begin_title(&self, send_id: SendId) -> Option<Titling> {
         let mut state = self.lock();
         let thread = &state.thread;
-        if thread.renamed.is_some()
-            || thread.delegated_from.is_some()
-            || thread.forked_from.is_some()
-            || state.events.is_none()
-        {
+        if thread.renamed.is_some() || thread.delegated_from.is_some() || state.events.is_none() {
             return None;
         }
         let items = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage);
@@ -2222,6 +2332,55 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    /// Keeps a conversation of its provider's, as every agent that carries one on natively does, and answers at once.
+    struct Keeps;
+
+    impl Agent for Keeps {
+        fn run_turn<'a>(&'a mut self, _start: Start<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                turn.keep("kept");
+                let reply = turn.start_item(ItemKind::AssistantText, "Answered");
+                turn.complete(reply);
+                Ok(())
+            })
+        }
+    }
+
+    /// Made at its source's latest turn, a fork could carry on the source's own conversation whole; once the source
+    /// runs on, that conversation holds what the fork never saw, which it would then quietly know.
+    #[tokio::test]
+    async fn a_fork_is_not_given_what_its_source_said_after_the_turn_it_was_forked_at() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+        let source = Thread::start(stored, store.clone(), Box::new(Keeps), unlisted(), Account::new(false));
+        exchange(&source, "Before the fork").await;
+        let reply = source.subscribe().unwrap().0.items[1].id;
+        let point = source.fork_point(ForkAt::Reply(reply)).unwrap();
+        let stored = store
+            .create_fork("test", "/", &Origin::default(), SendId::new().unwrap(), &point.from, point.first_item())
+            .unwrap();
+        let fork = Thread::start(stored, store.clone(), Box::new(Keeps), unlisted(), Account::new(false));
+        let given = Arc::new(Mutex::new(None));
+        let remake: Remake = Box::new({
+            let given = given.clone();
+            move |conversation| {
+                *given.lock().unwrap() = Some(conversation);
+                Box::new(Keeps)
+            }
+        });
+        fork.fork(&point, remake);
+
+        exchange(&source, "After the fork").await;
+        exchange(&fork, "The fork's own").await;
+
+        let given = given.lock().unwrap().take().expect("the fork's first turn was given no conversation");
+        let Conversation::Forked(Fork { native, history, .. }) = given else { panic!("not a fork's: {given:?}") };
+        assert_eq!(native, None, "the fork was given its source's conversation as it stands after the fork");
+        let history = history.expect("the fork was given nothing it was forked with");
+        assert!(history.contains("Before the fork") && !history.contains("After the fork"), "{history}");
     }
 
     #[tokio::test]

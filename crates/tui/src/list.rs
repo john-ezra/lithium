@@ -810,6 +810,20 @@ impl List {
         self.threads.get(&id)
     }
 
+    /// The side chats beside `thread` that are not archived, newest first.
+    pub fn side_chats(&self, thread: ThreadAt) -> Vec<(ThreadAt, &ThreadSummary)> {
+        let beside = |(at, summary): &(&ThreadAt, &ThreadSummary)| {
+            at.machine == thread.machine
+                && summary.side_chat
+                && summary.parent == Some(thread.id)
+                && summary.place.archived.is_none()
+        };
+        let mut chats: Vec<(ThreadAt, &ThreadSummary)> =
+            self.threads.iter().filter(beside).map(|(at, summary)| (*at, summary)).collect();
+        chats.sort_by_key(|(at, _)| std::cmp::Reverse(at.id.0));
+        chats
+    }
+
     pub fn settle(&self, thread: ThreadAt) -> Option<Chosen> {
         let settled = self.threads.get(&thread)?.place.settled.is_some();
         let change = if settled { Organize::Unsettle } else { Organize::Settle };

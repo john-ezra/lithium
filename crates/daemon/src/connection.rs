@@ -3,11 +3,11 @@ use crate::delegation::remote;
 use crate::github::Target;
 use crate::machines::{Answered, carry};
 use crate::terminal::{Feed, Following};
-use crate::thread::{ListChange, Sent, Thread};
+use crate::thread::{ForkAt, ListChange, Sent, Thread};
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, Opening, ReachableBy};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, DecodeError, Hello, ItemId, NewWorktree, Retitled, SendId, TerminalEvent,
-    ThreadEvent, ThreadId, decode, encode,
+    ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, Retitled, SendId, TerminalEvent, ThreadEvent,
+    ThreadId, decode, encode,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -110,7 +110,12 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     ClientMessage::Fork { thread, reply, send_id } => {
-                        let start = Start { send_id, making: Making::Fork { thread, reply } };
+                        let start = Start { send_id, making: Making::Fork { thread, at: ForkAt::Reply(reply) } };
+                        starting = Some(Starting::carried_out(daemon, start));
+                        continue;
+                    }
+                    ClientMessage::SideChat { thread, send_id } => {
+                        let start = Start { send_id, making: Making::Fork { thread, at: ForkAt::SideChat } };
                         starting = Some(Starting::carried_out(daemon, start));
                         continue;
                     }
@@ -338,10 +343,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         continue;
                     }
                     ClientMessage::Organize { thread: id, change } => {
-                        let organized = daemon.thread(id).map_or_else(|| Err(no_such_thread(id)), |thread| {
-                            thread.organize(change)
-                        });
-                        let answer = match organized {
+                        let answer = match daemon.organize(id, change) {
                             Ok(()) => DaemonMessage::Organized { thread: id },
                             Err(reason) => DaemonMessage::Refused { reason },
                         };
@@ -700,7 +702,7 @@ struct Start {
 #[derive(Clone)]
 enum Making {
     Thread { agent: Option<String>, folder: String, worktree: Option<NewWorktree>, first: Option<String> },
-    Fork { thread: ThreadId, reply: ItemId },
+    Fork { thread: ThreadId, at: ForkAt },
 }
 
 struct Starting {
@@ -717,7 +719,7 @@ impl Starting {
                 Making::Thread { agent, folder, worktree, first } => {
                     daemon.start(send_id, agent.as_deref(), &folder, worktree.as_ref(), first.as_deref()).await
                 }
-                Making::Fork { thread, reply } => daemon.fork(send_id, thread, reply).await,
+                Making::Fork { thread, at } => daemon.fork(send_id, thread, at).await,
             }
         });
         Self { start, task }

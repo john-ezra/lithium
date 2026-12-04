@@ -2,9 +2,10 @@
 //! budgeted selection of the conversation from Lithium's own record, never the provider's transcript. Short
 //! conversations go whole. Longer ones keep the latest request and reply, the first request, and then as many of the
 //! latest messages as fit; each goes whole or not at all, and those left out are named so that the agent can read them.
+//! A side chat is also given a note, T3 Code's too, that says what it is and what the thread beside it has done since.
 
 use crate::thread::ForkPoint;
-use lithium_protocol::{Item, ItemKind};
+use lithium_protocol::{Item, ItemKind, ThreadId};
 
 /// T3 Code's default allowance, 16,000 tokens at four bytes each, which is also its ceiling for history it imports.
 const BUDGET: usize = 64_000;
@@ -68,9 +69,67 @@ pub(crate) fn history(point: &ForkPoint) -> String {
     std::iter::once(coverage.as_str()).chain(blocks).collect::<Vec<_>>().join("\n\n")
 }
 
-/// The fork's first message as an agent that does not carry the conversation on natively is given it.
+/// The fork's first message as an agent is given it, after what goes ahead of it.
 pub(crate) fn with_history(history: &str, message: &str) -> String {
     format!("{history}\n\nUser message:\n{message}")
+}
+
+/// T3 Code's cap on a side chat's note, framing included.
+const SIDE_CHAT_CAP: usize = 8_000;
+
+/// T3 Code's cap on each line of what the thread did.
+const LINE_CAP: usize = 240;
+
+/// A side chat's note: `since` is what `thread` has shown since the side chat's starting point, oldest first, of which
+/// the newest lines that fit are kept.
+pub(crate) fn side_chat(thread: ThreadId, since: &[Item]) -> String {
+    let framing = "You are in a side chat beside the main thread. The main thread may still be running in the same \
+                   worktree. Answer the user's questions; do not continue or redo the main thread's task.";
+    let header = "Main thread activity since this side chat's starting point:";
+    let truncated = "- Earlier items truncated.";
+    let footer =
+        format!("Use Lithium's thread_read tool with threadId {} to see the main thread's live state.", thread.0);
+    let fixed = [framing, "", header, truncated, "", &footer].join("\n");
+    let mut room = SIDE_CHAT_CAP.saturating_sub(fixed.chars().count());
+    let (mut kept, mut omitted) = (Vec::new(), false);
+    for line in since.iter().rev().filter_map(activity) {
+        let cost = line.chars().count() + 1;
+        if cost > room {
+            omitted = true;
+            break;
+        }
+        room -= cost;
+        kept.push(line);
+    }
+    kept.reverse();
+    let mut lines = vec![framing.to_owned()];
+    if !kept.is_empty() {
+        lines.extend(["".to_owned(), header.to_owned()]);
+        lines.extend(omitted.then(|| truncated.to_owned()));
+        lines.extend(kept);
+    }
+    lines.extend(["".to_owned(), footer]);
+    lines.join("\n")
+}
+
+/// An item of the main thread's as the note lists it, as T3 Code's `summarizeDeltaItem` does.
+fn activity(item: &Item) -> Option<String> {
+    let said = match item.kind {
+        ItemKind::UserMessage => "User",
+        ItemKind::AssistantText => "Assistant",
+        ItemKind::ToolCall => "Tool call",
+        _ => return None,
+    };
+    Some(format!("- {said}: {}", compact(&item.text)))
+}
+
+/// On one line, and cut to [`LINE_CAP`] characters with an ellipsis where longer.
+fn compact(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(LINE_CAP) {
+        Some(_) => format!("{}...", line.chars().take(LINE_CAP - 3).collect::<String>()),
+        None => line,
+    }
 }
 
 struct Said {
