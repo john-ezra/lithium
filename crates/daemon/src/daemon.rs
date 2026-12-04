@@ -1163,6 +1163,15 @@ impl Daemon {
         Some(async move { pulls::changes(&git, Path::new(&folder), &target.ok_or(unnamed)?).await })
     }
 
+    pub(crate) fn file(
+        &self,
+        id: ThreadId,
+        path: String,
+    ) -> Option<impl Future<Output = Result<String, String>> + Send + 'static> {
+        let folder = self.lock().get(&id)?.thread.folder();
+        Some(crate::viewer::read(folder, path, self.store.home().userdata()))
+    }
+
     /// Also runs the user's own programs for a thread, such as `gh`.
     pub(crate) fn git(&self) -> &Git {
         &self.git

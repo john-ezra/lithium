@@ -29,12 +29,14 @@ use crate::keys_line::{self, KeysLine};
 use crate::launcher::{Aside, Launched, Launcher, Offer};
 use crate::limits::{self, Form, Said};
 use crate::link::{Answered, Disconnected, On, Reach, Reconnected};
+use crate::links::{self, Target};
 use crate::list::{Chosen, Here, List, SPIN_EVERY, branch_shown, organizing, running_badge, standing_word, state_word};
 use crate::machine::{self, At, Changed, Children, Machine, Machines, ProjectAt, ThreadAt};
 use crate::machines_page::{self, MachinesPage};
 use crate::menu::{self, Keyed, Menu};
 use crate::models::Catalog;
 use crate::notify::{Notifications, Watched};
+use crate::opener;
 use crate::page;
 use crate::panes::{Axis, Beside, Companion, Pane, Panes, Toward};
 use crate::pull_request::{self, PullRequestId, PullRequestPane};
@@ -46,6 +48,7 @@ use crate::settings::{self, Act, Apart, Section, Settings};
 use crate::setup::{Set, SetupPage};
 use crate::terminal::{BarKeys, Scroll, TerminalFocused, TerminalPage, Typed};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched, Themed};
+use crate::viewer::{self, FileId, FilePane};
 use crate::worktree::Choice;
 use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
@@ -309,6 +312,8 @@ pub fn build(
             pull_request_panes: HashMap::new(),
             pull_request_panes_closed: HashMap::new(),
             pull_requests_asked: 0,
+            file_panes: HashMap::new(),
+            files_asked: 0,
             rooms,
             rules,
             refused,
@@ -557,6 +562,22 @@ pub fn build(
     });
     app.on_message({
         let screen = screen.clone();
+        move |cx, colored: &viewer::Colored| screen.borrow_mut().file_colored(cx.app(), colored)
+    });
+    app.on_message({
+        let screen = screen.clone();
+        move |cx, opener::Failed(why): &opener::Failed| {
+            let mut screen = screen.borrow_mut();
+            screen.note(why.clone());
+            screen.refresh(cx.app());
+        }
+    });
+    app.on_message({
+        let screen = screen.clone();
+        move |cx, opener::Edited(path): &opener::Edited| screen.borrow_mut().file_edited(cx.app(), path)
+    });
+    app.on_message({
+        let screen = screen.clone();
         move |cx, answered: &Answered| screen.borrow_mut().machines_answered(cx.app(), answered.clone())
     });
     app.on_resize({
@@ -578,8 +599,15 @@ pub fn build(
         let screen = screen.clone();
         move |cx, text| {
             let mut screen = screen.borrow_mut();
-            if screen.keys_in() == Some(Companion::Terminal) {
-                screen.terminal.paste(text);
+            match screen.keys_in() {
+                Some(Companion::Terminal) => screen.terminal.paste(text),
+                Some(Companion::File(id)) => {
+                    if let Some(pane) = screen.file_panes.get_mut(&id) {
+                        pane.paste(cx.app(), text);
+                    }
+                    screen.draw_file(cx.app(), id);
+                }
+                _ => {}
             }
             match screen.over {
                 Some(Over::Accounts) => screen.accounts.paste(cx.app(), text),
@@ -1049,6 +1077,8 @@ struct Screen {
     /// closing them, as T3 Code keeps its forms mounted.
     pull_request_panes_closed: HashMap<PullRequestId, PullRequestPane>,
     pull_requests_asked: u64,
+    file_panes: HashMap<FileId, FilePane>,
+    files_asked: u64,
     rooms: Rooms,
     rules: Text,
     /// Why the pane that has the keys was not split, until the next key or click.
@@ -1263,7 +1293,7 @@ const RESIZE_STEP: u16 = 5;
 /// conversation and the message box.
 fn page_then(command: Command) -> bool {
     use Command::*;
-    matches!(command, Image | Queue | SendNow | EditQueued | Stop | Steps | SendAndNew | SendInBackground)
+    matches!(command, Image | Queue | SendNow | EditQueued | Stop | Steps | Links | SendAndNew | SendInBackground)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1623,6 +1653,8 @@ impl Screen {
                 self.list.update(machine, thread.clone());
                 self.list_changed(app);
             }
+            DaemonMessage::File { request, text, .. } => self.file_read(app, *request, Ok(text)),
+            DaemonMessage::NoFile { request, reason, .. } => self.file_read(app, *request, Err(reason)),
             DaemonMessage::Diff { request, diff, .. } => self.answered(app, *request, Ok(diff)),
             DaemonMessage::NoDiff { request, reason, .. } => self.answered(app, *request, Err(reason)),
             DaemonMessage::PullRequest { request, pull_request, .. } => {
@@ -1894,9 +1926,20 @@ impl Screen {
         if self.edit_key(app, key) {
             return true;
         }
-        // Choosing among the steps takes every key until it ends, but the one that ends it.
-        let choosing = matches!(&self.shown, Shown::Thread(conversation) if conversation.borrow().chooses_steps());
-        let commands: fn(Command) -> bool = if choosing { |command| command == Command::Steps } else { page_then };
+        // Choosing among the steps or the links takes every key until it ends, but the one that ends it.
+        let (steps, links) = match &self.shown {
+            Shown::Thread(conversation) => {
+                let conversation = conversation.borrow();
+                (conversation.chooses_steps(), conversation.chooses_links())
+            }
+            Shown::New(_) => (false, false),
+        };
+        let choosing = steps || links;
+        let commands: fn(Command) -> bool = match (steps, links) {
+            (true, _) => |command| command == Command::Steps,
+            (_, true) => |command| command == Command::Links,
+            _ => page_then,
+        };
         if let Pressed::Runs(_) = self.command_key(app, key, commands) {
             return true;
         }
@@ -1952,6 +1995,7 @@ impl Screen {
             }
             Key::Opens(thread) => self.open(app, thread),
             Key::OpensBeside(thread) => self.open_beside(app, thread),
+            Key::Follows { target, edit } => self.follow(app, target, edit),
         }
     }
 
@@ -2123,7 +2167,7 @@ impl Screen {
                     Some(Pointed::Marked)
                 }
                 Some(Companion::PullRequest(id)) => self.pull_request_panes.get_mut(&id)?.point(row),
-                Some(Companion::Terminal) => None,
+                Some(Companion::Terminal | Companion::File(_)) => None,
             },
             Some(Over::List | Over::Details) => None,
             Some(Over::Chooser) => self.chooser.point(app, row),
@@ -2223,7 +2267,7 @@ impl Screen {
             Companion::Changes => Some(Command::Changes),
             Companion::Terminal => Some(Command::Terminal),
             Companion::PullRequest(_) => Some(Command::PullRequest),
-            Companion::Launcher | Companion::Child(_) => None,
+            Companion::Launcher | Companion::Child(_) | Companion::File(_) => None,
         };
         let others: &[Command] = match companion {
             Companion::Changes => &[Command::Threads, Command::Terminal],
@@ -2240,6 +2284,7 @@ impl Screen {
                 &[Command::Threads, Command::Changes, Command::Terminal, Command::Steps, Command::AddToChat]
             }
             Companion::Child(_) => &[Command::Threads, Command::Changes, Command::Terminal, Command::Steps],
+            Companion::File(_) => &[Command::Threads, Command::Changes, Command::Terminal, Command::Find],
         };
         // As on the page, choosing among the steps takes every key but the one that ends it.
         let choosing = match companion {
@@ -2280,6 +2325,7 @@ impl Screen {
             Companion::Child(id) if self.is_side_chat_pane(id) => self.side_chat_key(app, id, key),
             Companion::Child(id) => self.child_key(app, id, key),
             Companion::PullRequest(id) => self.pull_request_key(app, id, key, back),
+            Companion::File(id) => self.file_key(app, id, key),
         }
     }
 
@@ -2461,6 +2507,7 @@ impl Screen {
             }
             Command::Queue => reachable && thread.is_some() && !editing && !subagent,
             Command::SendNow | Command::EditQueued => reachable && thread.is_some() && !subagent,
+            Command::Links => matches!(self.shown, Shown::Thread(_)) && self.keys_in().is_none(),
             Command::Steps => self.keyed_conversation().is_some_and(|conversation| {
                 let conversation = conversation.borrow();
                 conversation.has_steps() || conversation.chooses_steps()
@@ -2661,7 +2708,15 @@ impl Screen {
             Command::Model => self.show_models(app, false),
             Command::Effort => self.show_models(app, true),
             Command::Mode => self.show_modes(app),
-            Command::Find => self.open_find(app, None, None),
+            Command::Find => match self.keys_in() {
+                Some(Companion::File(id)) => {
+                    if let Some(pane) = self.file_panes.get_mut(&id) {
+                        pane.find(app);
+                    }
+                    self.draw_file(app, id);
+                }
+                _ => self.open_find(app, None, None),
+            },
             Command::SettleCurrent => {
                 let chosen = self.shown_id().and_then(|id| self.list.settle(id));
                 self.list_chose(app, chosen);
@@ -2687,6 +2742,16 @@ impl Screen {
                 let stopping = conversation.borrow().stopping();
                 if let Some(stopping) = stopping {
                     (self.send)(self.on, stopping);
+                }
+                self.refresh(app);
+            }
+            Command::Links => {
+                let Shown::Thread(conversation) = &self.shown else { return };
+                let mut conversation = conversation.borrow_mut();
+                let (was, began) = (conversation.chooses_links(), conversation.choose_links(app));
+                drop(conversation);
+                if !was && !began {
+                    self.note("No reply here names a file or a web address.".to_owned());
                 }
                 self.refresh(app);
             }
@@ -2948,7 +3013,7 @@ impl Screen {
         let (steps, among_steps) = match &self.shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
-                (conversation.has_steps(), conversation.steps_hints())
+                (conversation.has_steps(), conversation.steps_hints().or_else(|| conversation.links_hints()))
             }
             Shown::New(_) => (false, None),
         };
@@ -3050,6 +3115,7 @@ impl Screen {
             views.then(|| key(Command::Terminal)).flatten(),
             works(Command::NextPane).then(|| key(Command::NextPane)).flatten(),
             (steps && !editing).then(|| key(Command::Steps)).flatten(),
+            (views && !editing).then(|| key(Command::Links)).flatten(),
             git.then(|| key(Command::Git)).flatten(),
             reachable.then(|| key(Command::Issues)).flatten(),
             (!naming && !editing).then(|| key(Command::Image)).flatten(),
@@ -3906,8 +3972,9 @@ impl Screen {
         self.page.grow(0.0).width(thread.width).height(page_height);
         let children = self.child_panes.keys().map(|id| Companion::Child(*id));
         let pull_requests = self.pull_request_panes.keys().map(|id| Companion::PullRequest(*id));
+        let files = self.file_panes.keys().map(|id| Companion::File(*id));
         let views = [Companion::Changes, Companion::Terminal, Companion::Launcher].into_iter();
-        let companions: Vec<Companion> = views.chain(children).chain(pull_requests).collect();
+        let companions: Vec<Companion> = views.chain(children).chain(pull_requests).chain(files).collect();
         for companion in companions {
             let (view, room) = self.companion_view(companion);
             match self.laid.area(Pane::Companion(companion)) {
@@ -3966,6 +4033,10 @@ impl Screen {
             }
             Companion::PullRequest(id) => {
                 let pane = self.pull_request_panes.get(&id).expect("a pull request's pane is kept while it is open");
+                (&pane.view, pane.room())
+            }
+            Companion::File(id) => {
+                let pane = self.file_panes.get(&id).expect("a file's pane is kept while it is open");
                 (&pane.view, pane.room())
             }
         }
@@ -5142,6 +5213,12 @@ impl Screen {
                 self.pull_request_panes.insert(id, pane);
                 self.read_pull_request_again(app, id);
             }
+            Companion::File(id) => {
+                let pane = FilePane::new(app, KeysLine::new(&self.keys, &self.clicks), &self.clicks);
+                self.main.add(&pane.view.absolute());
+                self.file_panes.insert(id, pane);
+                self.read_file(app, id);
+            }
             Companion::Terminal | Companion::Launcher => {}
         }
     }
@@ -5375,6 +5452,133 @@ impl Screen {
         }
     }
 
+    /// A link chosen in the thread shown: a file to show beside it or to edit, or an address for the browser, which
+    /// opens only as the user chooses it, as T3 Code opens one.
+    fn follow(&mut self, app: &App, target: Target, edit: bool) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let folder = conversation.borrow().thread().folder.clone();
+        match target {
+            Target::Web(address) => {
+                if let Err(why) = opener::browse(&address) {
+                    self.note(why);
+                    self.refresh(app);
+                }
+            }
+            Target::File { path, line } if edit => self.edit(app, links::local(&folder, &path), line.unwrap_or(1)),
+            Target::File { path, line } => self.open_file(app, FileId::of(&links::named(&folder, &path)), line),
+        }
+    }
+
+    /// Only for a thread on this machine, whose files the editor here can reach. T3 Code reaches another machine's
+    /// through an editor's own remote opening, which Lithium does not have.
+    fn edit(&mut self, app: &App, path: std::path::PathBuf, line: u32) {
+        if self.on != Machine::HERE {
+            self.note("This thread's files are on another machine, so they open in an editor only there.".to_owned());
+            self.refresh(app);
+            return;
+        }
+        opener::edit(app, path, line);
+    }
+
+    /// As T3 Code opens a file its panel is asked for: in a pane of its own beside the thread, or given the keys where
+    /// it shows, at the line asked for.
+    fn open_file(&mut self, app: &App, id: FileId, line: Option<u32>) {
+        let companion = Companion::File(id);
+        let shows = self.panes.shows(companion);
+        if !shows {
+            self.engage(app, companion);
+        }
+        if let (Some(pane), Some(line)) = (self.file_panes.get_mut(&id), line) {
+            pane.show_line(line);
+        }
+        if shows {
+            self.keys_to(app, Pane::Companion(companion));
+            self.draw_file(app, id);
+        } else {
+            self.open_companion(app, companion);
+        }
+    }
+
+    fn read_file(&mut self, app: &App, id: FileId) {
+        let Some(thread) = self.shown_id() else { return };
+        let up = self.up(thread.machine);
+        let Some(pane) = self.file_panes.get_mut(&id) else { return };
+        self.files_asked += 1;
+        let request = self.files_asked;
+        pane.ask(request);
+        if !up {
+            pane.unanswered(app, UNREACHED);
+        } else if !(self.send)(thread.machine, ClientMessage::File { thread: thread.id, request, path: id.path() }) {
+            pane.unanswered(app, DROPPED);
+        }
+    }
+
+    /// Each pane showing the file the editor had reads it again, as `r` does.
+    fn file_edited(&mut self, app: &App, path: &std::path::Path) {
+        let Shown::Thread(conversation) = &self.shown else { return };
+        let folder = conversation.borrow().thread().folder.clone();
+        let showing = self.file_panes.keys().filter(|id| links::local(&folder, &id.path()) == path);
+        for id in showing.copied().collect::<Vec<_>>() {
+            self.read_file(app, id);
+            self.draw_file(app, id);
+        }
+    }
+
+    fn file_read(&mut self, app: &App, request: u64, said: Result<&String, &String>) {
+        let said = said.map(String::as_str).map_err(String::as_str);
+        let mut panes = self.file_panes.iter_mut();
+        if let Some(id) = panes.find_map(|(id, pane)| pane.answered(app, request, said, &id.path()).then_some(*id)) {
+            self.draw_file(app, id);
+        }
+    }
+
+    fn file_colored(&mut self, app: &App, colored: &viewer::Colored) {
+        let mut panes = self.file_panes.iter_mut();
+        if let Some(id) = panes.find_map(|(id, pane)| pane.colored(colored).then_some(*id)) {
+            self.draw_file(app, id);
+        }
+    }
+
+    fn file_key(&mut self, app: &App, id: FileId, key: &KeyEvent) -> bool {
+        let Some(pane) = self.file_panes.get_mut(&id) else { return false };
+        match pane.key(app, key) {
+            Some(viewer::Asked::Close) => {
+                self.close_companion(app, Companion::File(id));
+                return true;
+            }
+            Some(viewer::Asked::Read) => self.read_file(app, id),
+            Some(viewer::Asked::Edit(line)) => {
+                let Shown::Thread(conversation) = &self.shown else { return true };
+                let path = links::local(&conversation.borrow().thread().folder, &id.path());
+                self.edit(app, path, line);
+            }
+            None => {}
+        }
+        self.draw_file(app, id);
+        !key.matches("ctrl+c")
+    }
+
+    /// Its bar names the file from the thread's folder where it is inside it.
+    fn draw_file(&mut self, app: &App, id: FileId) {
+        let lit = self.keys_in() == Some(Companion::File(id));
+        let bindings = self.keys.borrow();
+        let works = |command| self.works(app, command);
+        let key = |command| bindings.hint(command, keys::entry_of(command).hint, works);
+        let others = [key(Command::Threads), key(Command::Find), key(Command::NextPane)];
+        drop(bindings);
+        let path = id.path();
+        let folder = match &self.shown {
+            Shown::Thread(conversation) => format!("{}/", conversation.borrow().thread().folder),
+            Shown::New(_) => String::new(),
+        };
+        let title = path.strip_prefix(&folder).unwrap_or(&path).to_owned();
+        let down = self.disconnected.get(&self.on).map(down_word);
+        let edits = self.on == Machine::HERE;
+        if let Some(pane) = self.file_panes.get_mut(&id) {
+            pane.draw(app, &title, down, lit, edits, others);
+        }
+    }
+
     fn open_child(&mut self, app: &App, id: ThreadAt) {
         match () {
             () if self.followed.contains_key(&id) => self.show_child(app, id),
@@ -5532,6 +5736,11 @@ impl Screen {
                     self.pull_request_panes_closed.insert(id, pane);
                 }
             }
+            Companion::File(id) => {
+                if let Some(pane) = self.file_panes.remove(&id) {
+                    pane.view.detach();
+                }
+            }
             // As closing it with its own key does.
             Companion::Changes => self.changes.stop_writing(),
             Companion::Launcher => {}
@@ -5612,6 +5821,7 @@ impl Screen {
             Some(Launched::Chose(Companion::Terminal)) => self.run(app, Command::Terminal),
             Some(Launched::Chose(Companion::Child(id))) => self.open_beside(app, id),
             Some(Launched::Chose(Companion::PullRequest(id))) => self.open_pull_request(app, id),
+            Some(Launched::Chose(Companion::File(id))) => self.open_file(app, id, None),
             Some(Launched::Chose(Companion::Launcher)) | None => self.draw_companions(app),
         }
     }
@@ -5760,6 +5970,7 @@ impl Screen {
                 }
                 Companion::Child(id) => self.draw_child(app, id),
                 Companion::PullRequest(id) => self.draw_pull_request(app, id),
+                Companion::File(id) => self.draw_file(app, id),
             }
         }
     }
@@ -5922,7 +6133,7 @@ impl Screen {
                     pane.writing.focus();
                 }
             }
-            Some(Companion::Changes | Companion::Launcher) => app.blur(),
+            Some(Companion::Changes | Companion::Launcher | Companion::File(_)) => app.blur(),
             Some(Companion::PullRequest(id)) => {
                 app.blur();
                 if let Some(pane) = self.pull_request_panes.get(&id) {
@@ -6715,7 +6926,8 @@ impl Screen {
 
     fn edit_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         let Shown::Thread(conversation) = &self.shown else { return false };
-        if !self.reachable() || conversation.borrow().chooses_steps() || self.editing().is_none() {
+        let choosing = conversation.borrow().chooses_steps() || conversation.borrow().chooses_links();
+        if !self.reachable() || choosing || self.editing().is_none() {
             return false;
         }
         if key.matches("enter") {
@@ -7001,6 +7213,9 @@ impl Screen {
             if let Some(Companion::PullRequest(id)) = self.keys_in() {
                 self.refocus_pull_request(app, id);
             }
+            for pane in self.file_panes.values_mut() {
+                pane.unanswered(app, DROPPED);
+            }
             self.actions.unanswered(DROPPED);
             self.issues.unanswered(DROPPED);
             self.search.unanswered(DROPPED);
@@ -7110,6 +7325,9 @@ impl Screen {
                 "Here, in the pull request",
                 self.pull_request_panes.get(&id).map(|pane| pane.named.all()).unwrap_or_default(),
             ),
+            None if let Some(Companion::File(id)) = self.keys_in() => {
+                ("Here, in the file", self.file_panes.get(&id).map(|pane| pane.named.all()).unwrap_or_default())
+            }
             None if finding => ("Here, on the page", self.named.all()),
             None => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),
             Some(Over::List) => ("Here, in the projects list", self.list.named.all()),

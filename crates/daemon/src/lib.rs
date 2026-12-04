@@ -44,6 +44,7 @@ mod terminal;
 mod test_agent;
 mod thread;
 mod tools;
+mod viewer;
 mod watch;
 mod writer;
 

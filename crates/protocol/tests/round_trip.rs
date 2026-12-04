@@ -520,6 +520,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let sha256 = ContentHash([0xcd; 32]);
     round_trip(&ClientMessage::Content { sha256 });
     round_trip(&DaemonMessage::Content { sha256, text: text.clone() });
+    round_trip(&ClientMessage::File { thread, request: u64::MAX, path: text.clone() });
+    round_trip(&DaemonMessage::File { thread, request: 0, text: text.clone() });
+    round_trip(&DaemonMessage::NoFile { thread, request: 1, reason: text.clone() });
     round_trip(&DaemonMessage::NoContent { sha256, reason: text.clone() });
     // Every byte there is, as a terminal's programs may write any.
     let bytes = Bytes((0..=255).collect());
