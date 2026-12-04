@@ -2,8 +2,8 @@
 
 use crate::agent::{Compacted, Given};
 use lithium_protocol::{
-    BackgroundCommand, Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Used, Window,
-    decode,
+    BackgroundCommand, Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Todo,
+    TodoState, Used, Window, decode,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -102,6 +102,96 @@ pub enum Step {
     /// The reason is in words for the user.
     AdapterFailed(String),
     Skipped(Passed),
+    /// What a call of one of [`TODO_TOOLS`] that ran did to the list, which [`Todos`] keeps.
+    Todos(Listed),
+}
+
+/// Claude's tools for its list of its own work: `TodoWrite` says the list whole, and Claude Code's task tools, which
+/// take its place where they are on, change it a task at a time.
+const TODO_TOOLS: [&str; 4] = ["TodoWrite", "TaskCreate", "TaskUpdate", "TaskList"];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Listed {
+    Whole(Vec<Todo>),
+    /// Each with Claude Code's id for it.
+    Tasks(Vec<(String, Todo)>),
+    Created {
+        id: String,
+        text: String,
+    },
+    /// What is `None` stays as it was.
+    Updated {
+        id: String,
+        text: Option<String>,
+        state: Option<TodoState>,
+    },
+    Deleted {
+        id: String,
+    },
+}
+
+/// Claude's list of its own work, which lasts the session: Claude Code keeps it across turns, and a task tool names a
+/// task by Claude Code's id for it, which a task `TodoWrite` said has none of.
+#[derive(Default)]
+pub struct Todos(Vec<(Option<String>, Todo)>);
+
+impl Todos {
+    /// The list, whole, where the change changed it.
+    pub fn apply(&mut self, listed: Listed) -> Option<Vec<Todo>> {
+        let was = self.0.clone();
+        match listed {
+            Listed::Whole(todos) => self.0 = todos.into_iter().map(|todo| (None, todo)).collect(),
+            Listed::Tasks(tasks) => self.0 = tasks.into_iter().map(|(id, todo)| (Some(id), todo)).collect(),
+            Listed::Created { id, text } => {
+                self.0.retain(|(held, _)| held.as_ref() != Some(&id));
+                self.0.push((Some(id), Todo { text, state: TodoState::Pending }));
+            }
+            Listed::Updated { id, text, state } => {
+                let (_, todo) = self.0.iter_mut().find(|(held, _)| held.as_ref() == Some(&id))?;
+                todo.text = text.unwrap_or(todo.text.clone());
+                todo.state = state.unwrap_or(todo.state);
+            }
+            Listed::Deleted { id } => self.0.retain(|(held, _)| held.as_ref() != Some(&id)),
+        }
+        (self.0 != was).then(|| self.0.iter().map(|(_, todo)| todo.clone()).collect())
+    }
+}
+
+/// `said` is what Claude Code says the call came to, beside the result it gives Claude.
+fn listed(name: &str, input: &serde_json::Value, said: Option<&serde_json::Value>) -> Option<Listed> {
+    let text = |value: &serde_json::Value, field: &str| {
+        value[field].as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
+    };
+    let state = |value: &serde_json::Value| match value["status"].as_str()? {
+        "pending" => Some(TodoState::Pending),
+        "in_progress" => Some(TodoState::InProgress),
+        "completed" => Some(TodoState::Done),
+        _ => None,
+    };
+    let said = said.unwrap_or(&serde_json::Value::Null);
+    match name {
+        "TodoWrite" => {
+            let todo = |todo| Some(Todo { text: text(todo, "content")?, state: state(todo)? });
+            Some(Listed::Whole(input["todos"].as_array()?.iter().filter_map(todo).collect()))
+        }
+        "TaskList" => {
+            let task = |task| Some((text(task, "id")?, Todo { text: text(task, "subject")?, state: state(task)? }));
+            Some(Listed::Tasks(said["tasks"].as_array()?.iter().filter_map(task).collect()))
+        }
+        "TaskCreate" => {
+            let task = &said["task"];
+            let id = text(task, "id")?;
+            Some(Listed::Created { id, text: text(task, "subject").or_else(|| text(input, "subject"))? })
+        }
+        "TaskUpdate" if said["success"] != false => {
+            let id = text(input, "taskId")?;
+            Some(match input["status"] == "deleted" {
+                true => Listed::Deleted { id },
+                false => Listed::Updated { id, text: text(input, "subject"), state: state(input) },
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Described by where it was and how it failed, never by anything it held, since it goes to the daemon's log.
@@ -504,6 +594,8 @@ pub struct Translator {
     unshown: HashMap<String, String>,
     /// By the adapter's id for each, with the id of the call each is about, if the turn holds that call.
     requests: HashMap<u64, (Key, Option<String>)>,
+    /// Calls of [`TODO_TOOLS`] by the id their results name, each with its tool's name and its input.
+    listing: HashMap<String, (String, serde_json::Value)>,
     keys: Keys,
     /// Until Claude Code says how the compaction ended.
     compacting: bool,
@@ -769,7 +861,8 @@ impl Translator {
                 message: UserMessage { content: UserContent::Blocks(blocks) },
                 parent_tool_use_id: None,
                 tool_result_meta,
-            } => self.tool_results(blocks, tool_result_meta, None, &mut steps),
+                tool_use_result,
+            } => self.tool_results(blocks, tool_result_meta, tool_use_result.as_ref(), None, &mut steps),
             // A result that names no message ends no turn that answers one: it may be Claude Code's account of its
             // own failure, which is why the turn failed should the adapter stop before the turn's own result.
             Message::Result { subtype, is_error, result, errors, startup_failure_reason, .. }
@@ -865,16 +958,19 @@ impl Translator {
                 message: UserMessage { content: UserContent::Blocks(blocks) },
                 parent_tool_use_id: Some(own),
                 tool_result_meta,
-            }) => self.tool_results(blocks, tool_result_meta, Some(&own), &mut steps),
+                tool_use_result,
+            }) => self.tool_results(blocks, tool_result_meta, tool_use_result.as_ref(), Some(&own), &mut steps),
             _ => {}
         }
         steps
     }
 
+    /// `said` is what Claude Code says a call came to, which it gives beside a message of one result.
     fn tool_results(
         &mut self,
         blocks: Each<UserBlock>,
         meta: Option<Each<CallMeta>>,
+        said: Option<&serde_json::Value>,
         own: Option<&str>,
         steps: &mut Vec<Step>,
     ) {
@@ -896,6 +992,11 @@ impl Translator {
                     (true, false) => Ended::Failed,
                     (false, _) => Ended::Done,
                 };
+                if let Some((name, input)) = self.listing.remove(&tool_use_id)
+                    && ended == Ended::Done
+                {
+                    steps.extend(listed(&name, &input, said).map(Step::Todos));
+                }
                 self.tool_result(&tool_use_id, ended, content, steps);
             }
         }
@@ -988,9 +1089,12 @@ impl Translator {
                 }
                 ContentBlock::ToolUse { id, name, input } => {
                     let key = self.keys.next();
+                    let (given, text) = (input.given(&name), input.summary(name.clone()));
+                    if TODO_TOOLS.contains(&name.as_str()) {
+                        self.listing.insert(id.clone(), (name, input.into_value()));
+                    }
                     self.tools.insert(id, key);
-                    let given = input.given(&name);
-                    steps.push(Step::Start { key, kind: ItemKind::ToolCall, text: input.summary(name) });
+                    steps.push(Step::Start { key, kind: ItemKind::ToolCall, text });
                     steps.push(Step::Input { key, given });
                     continue;
                 }
@@ -1108,6 +1212,8 @@ enum Message {
         /// How Claude Code says each call ended, beside the results the message holds.
         #[serde(default, deserialize_with = "lenient")]
         tool_result_meta: Option<Each<CallMeta>>,
+        #[serde(default)]
+        tool_use_result: Option<serde_json::Value>,
     },
     Result {
         subtype: String,

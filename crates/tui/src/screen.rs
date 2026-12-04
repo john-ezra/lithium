@@ -12,7 +12,7 @@ use crate::child::ChildPane;
 use crate::chooser::{self, Chooser, Choosing, Chose, Part};
 use crate::click::{Click, Clicked, Clicks, Pointed};
 use crate::composer::{self, Label};
-use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled};
+use crate::conversation::{self, Clipboard, Conversation, Delegated, Editing, Key, Scrolled};
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
 use crate::drafts::Drafts;
@@ -84,6 +84,7 @@ pub fn build(
     keys: Keys,
     interface: Interface,
     now: impl Fn() -> u64 + 'static,
+    clipboard: impl Fn(&App, &str) -> bool + 'static,
     send: impl FnMut(Machine, ClientMessage) -> bool + 'static,
     reach: Box<dyn Reach>,
 ) {
@@ -172,6 +173,7 @@ pub fn build(
         .child(&body)
         .child(&foot);
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
+    let clipboard: Clipboard = Rc::new(clipboard);
     let keys = Rc::new(RefCell::new(keys));
     let list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
         let now = now.clone();
@@ -237,6 +239,7 @@ pub fn build(
                 Children::new(on, machines.clone(), models.clone()),
                 &clicks,
                 now.clone(),
+                clipboard.clone(),
             ))
         }
         Start::New { agent, folder } => Shown::New(New::named(agent, folder)),
@@ -328,6 +331,7 @@ pub fn build(
         detailed: Cell::new(false),
         previous_agents: None,
         now,
+        clipboard,
         composer,
         message_box,
         footer,
@@ -1039,6 +1043,7 @@ struct Screen {
     previous_agents: Option<ThreadAt>,
     /// Seconds since the Unix epoch.
     now: Rc<dyn Fn() -> u64>,
+    clipboard: Clipboard,
     composer: View,
     message_box: View,
     footer: composer::Row,
@@ -1861,13 +1866,16 @@ impl Screen {
     }
 
     /// A click is the left button pressed and let go on the same thing with no text selected between, so that selecting
-    /// text to copy it is not taken for a click. The right button, which selects nothing, clicks only a thread's row.
+    /// text to copy it is not taken for a click. The right button, which selects nothing, clicks a thread's row, and
+    /// text, which is the left button's to select.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<Then> {
         self.touch(app);
         if self.over == Some(Over::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
             self.reveal(app);
         }
-        let on = self.clicks.under(event);
+        let right =
+            matches!(event.kind, MouseEventKind::Down(MouseButton::Right) | MouseEventKind::Up(MouseButton::Right));
+        let on = self.clicks.under(event).filter(|click| right || !matches!(click, Click::Text(_)));
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.refused.visible(false);
@@ -1878,6 +1886,9 @@ impl Screen {
                 return None;
             }
             MouseEventKind::Down(MouseButton::Right) => {
+                if let (Some(Click::Text(_)), Some(pane)) = (&on, self.pane_at(event)) {
+                    self.keys_to(app, pane);
+                }
                 self.pressed = Some((MouseButton::Right, on, (event.x, event.y)));
                 return None;
             }
@@ -1891,7 +1902,7 @@ impl Screen {
         if event.kind != MouseEventKind::Up(button) || pressed != on {
             return None;
         }
-        if button == MouseButton::Right {
+        if button == MouseButton::Right && !matches!(on, Some(Click::Text(_))) {
             self.right_click(app, event, on);
             return None;
         }
@@ -1935,7 +1946,7 @@ impl Screen {
         }
         match on {
             Some(Click::Key(key)) => Some(Then::Press(key)),
-            Some(Click::Row(row)) => Some(match self.point(app, row)? {
+            Some(Click::Row(row) | Click::Text(row)) => Some(match self.point(app, row)? {
                 Pointed::Press(key) => Then::Press(key),
                 Pointed::Marked => Then::Draw,
             }),
@@ -3599,8 +3610,16 @@ impl Screen {
         let children = self.children_on(machine);
         // A conversation of its own, so that a request of the thread before cannot pass for one of this thread's, nor
         // its answer keys act here early.
-        let conversation =
-            Conversation::new(app, &self.room, thread, reachable, children, &self.clicks, self.now.clone());
+        let conversation = Conversation::new(
+            app,
+            &self.room,
+            thread,
+            reachable,
+            children,
+            &self.clicks,
+            self.now.clone(),
+            self.clipboard.clone(),
+        );
         self.show_page(app, machine, Shown::Thread(conversation));
     }
 
@@ -5080,8 +5099,17 @@ impl Screen {
             }
             None => {
                 let children = Children::new(id.machine, self.machines.clone(), self.models.clone());
-                let now = self.now.clone();
-                let shown = Conversation::new(app, pane.room(), thread.clone(), reachable, children, &self.clicks, now);
+                let (now, clipboard) = (self.now.clone(), self.clipboard.clone());
+                let shown = Conversation::new(
+                    app,
+                    pane.room(),
+                    thread.clone(),
+                    reachable,
+                    children,
+                    &self.clicks,
+                    now,
+                    clipboard,
+                );
                 pane.show(shown);
             }
         }
@@ -5737,8 +5765,16 @@ impl Screen {
                 self.choice.reset();
                 let agent = thread.agent.clone();
                 let children = self.children_on(machine);
-                let conversation =
-                    Conversation::new(app, &self.room, thread, true, children, &self.clicks, self.now.clone());
+                let conversation = Conversation::new(
+                    app,
+                    &self.room,
+                    thread,
+                    true,
+                    children,
+                    &self.clicks,
+                    self.now.clone(),
+                    self.clipboard.clone(),
+                );
                 self.body.add(&conversation.borrow().view);
                 let (Starting { first, files, first_id, selection, then_new, .. }, folder) =
                     match self.replace_shown(app, machine, Shown::Thread(conversation)) {
