@@ -111,9 +111,12 @@ impl Thread {
         list: Listing,
         account: Account,
     ) -> Self {
-        Self::start_with(stored, store, agent, list, account, None, Natives::none())
+        Self::start_with(stored, store, agent, list, account, None, Natives::none(), false)
     }
 
+    /// With `setting_up`, the project's setup command is about to run, and no message is given to the agent until
+    /// [`Self::begin_setup`] says whether the agent waits for it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_with(
         stored: StoredThread,
         store: Store,
@@ -122,10 +125,12 @@ impl Thread {
         account: Account,
         checkpoints: Option<Checkpoints>,
         natives: Natives,
+        setting_up: bool,
     ) -> Self {
         let (id, handed, started_by) = (stored.thread.id, stored.handed, stored.thread.started_by);
         let native_child = stored.thread.delegated_from.as_ref().is_some_and(|from| from.native);
         let record = Arc::new(Record { natives, ..Record::open(stored, list) });
+        record.end_setup_cut_short(setting_up);
         let limits = account.follow(&record);
         if let Some(turn) = Turn::left_running(record.clone(), store.clone(), account.clone()) {
             // A subagent's child says it was cut short, as its task does once its parent is served.
@@ -593,6 +598,85 @@ impl Thread {
         let _ = self.waiting.send(());
     }
 
+    /// Opens the thread's [`ItemKind::Setup`]. `None` where the thread keeps nothing more, as once it is deleted; else
+    /// the item, and what says the user stopped the command or, dropped, that the thread is gone.
+    pub(crate) fn begin_setup(
+        &self,
+        name: &str,
+        command: Attachment,
+        waits: bool,
+    ) -> Option<(ItemId, oneshot::Receiver<()>)> {
+        let mut state = self.record.lock();
+        state.events.as_ref()?;
+        let item = state.next_id();
+        let started = ThreadEvent::ItemStarted { item, kind: ItemKind::Setup, text: name.to_owned(), at: None };
+        if !Record::publish_locked(&mut state, started) {
+            return None;
+        }
+        Record::publish_locked(&mut state, ThreadEvent::InputGiven { item, input: Input::Command { command } });
+        let (stop, stopped) = oneshot::channel();
+        state.setup = Some(SettingUp { item: Some(item), waits, stop: Some(stop) });
+        drop(state);
+        // Fails only once the runtime is shutting down, which ends the thread's task.
+        let _ = self.waiting.send(());
+        Some((item, stopped))
+    }
+
+    pub(crate) fn setup_printed(&self, lines: Vec<String>) {
+        let mut state = self.record.lock();
+        if state.setup.as_ref().is_some_and(|setup| setup.item.is_some()) {
+            Record::tell_locked(&mut state, ThreadEvent::SetupPrinted { lines });
+        }
+    }
+
+    /// `failed` says why in words for the user, as "exited with 1". Where the agent waited for a command that failed
+    /// and the user did not stop it, the next message's turn fails without the agent, as T3 Code fails the run that
+    /// waited, whether that message waits now or comes after, as a new thread's first does once the client hears the
+    /// thread has started.
+    pub(crate) fn end_setup(&self, item: ItemId, attachments: Vec<Attachment>, failed: Option<&str>, stopped: bool) {
+        let mut state = self.record.lock();
+        let Some(setup) = state.setup.take_if(|setup| setup.item == Some(item)) else { return };
+        Record::tell_locked(&mut state, ThreadEvent::SetupPrinted { lines: Vec::new() });
+        for attachment in attachments {
+            Record::publish_locked(&mut state, ThreadEvent::AttachmentAdded { item, attachment });
+        }
+        let ended = match failed {
+            Some(_) => ThreadEvent::ItemFailed { item, at: None },
+            None => ThreadEvent::ItemCompleted { item, at: None },
+        };
+        Record::publish_locked(&mut state, ended);
+        if let Some(why) = failed.filter(|_| setup.waits && !stopped) {
+            state.setup_failed = Some(format!(
+                "The setup command {why}, so this message was not given to the agent. Send it again to start the agent \
+                 without the setup."
+            ));
+        }
+        drop(state);
+        // Fails only once the runtime is shutting down, which ends the thread's task.
+        let _ = self.waiting.send(());
+    }
+
+    /// For a setup left to run again that will not, so that the agent is given its messages.
+    pub(crate) fn release_setup(&self) {
+        let released = self.record.lock().setup.take_if(|setup| setup.item.is_none()).is_some();
+        if released {
+            // Fails only once the runtime is shutting down, which ends the thread's task.
+            let _ = self.waiting.send(());
+        }
+    }
+
+    /// Whether the daemon stopped as a setup the agent waited for ran, so that it runs again before the agent starts.
+    pub(crate) fn setup_pending(&self) -> bool {
+        self.record.lock().setup.as_ref().is_some_and(|setup| setup.item.is_none())
+    }
+
+    pub(crate) fn stop_setup(&self) {
+        let mut state = self.record.lock();
+        if let Some(stop) = state.setup.as_mut().and_then(|setup| setup.stop.take()) {
+            let _ = stop.send(());
+        }
+    }
+
     pub(crate) fn title(&self) -> String {
         self.record.lock().thread.title().into_owned()
     }
@@ -999,6 +1083,9 @@ struct State {
     /// Keeps the waiting messages from the agent while the branch is named, held or not.
     naming: bool,
     notice: Option<String>,
+    setup: Option<SettingUp>,
+    /// Given as the failure of the next message's turn.
+    setup_failed: Option<String>,
     activity: Activity,
     /// The commands the agent waits for that its program stopped listing while no turn ran. They are shown still, since
     /// the agent is woken to their end only as its next turn begins.
@@ -1010,6 +1097,15 @@ struct State {
 }
 
 pub(crate) type FirstMessage = (String, Vec<Attachment>);
+
+/// The project's setup command, from before it runs until it has ended.
+struct SettingUp {
+    /// `None` until it runs.
+    item: Option<ItemId>,
+    /// Keeps the waiting messages from the agent, held or not.
+    waits: bool,
+    stop: Option<oneshot::Sender<()>>,
+}
 
 /// What the record takes in, it hands over under the same lock, so the agent hears in the record's order, and hears
 /// nothing the record refused.
@@ -1053,6 +1149,8 @@ impl Record {
                 naming_branch: None,
                 naming: false,
                 notice: None,
+                setup: None,
+                setup_failed: None,
                 activity,
                 ended: Vec::new(),
                 kept,
@@ -1407,13 +1505,35 @@ impl Record {
         }
     }
 
+    /// A setup the daemon stopped during ends failed. Where no turn has opened since and a message waits, the agent
+    /// was waiting for it, so it is left to run again first, as T3 Code prepares a run again that a restart cut short.
+    fn end_setup_cut_short(&self, setting_up: bool) {
+        let mut state = self.lock();
+        let thread = &state.thread;
+        let open = thread.items.iter().position(|item| item.kind == ItemKind::Setup && item.state == ItemState::Open);
+        let again = open.is_some_and(|at| {
+            !thread.items[at..].iter().any(|item| thread.turns.contains(&item.id)) && thread.next_waiting().is_some()
+        });
+        if let Some(at) = open {
+            let item = state.thread.items[at].id;
+            let text = "The daemon stopped while the setup command ran.".to_owned();
+            let attachment = Attachment::Inline { media_type: "text/plain".to_owned(), text };
+            Self::publish_locked(&mut state, ThreadEvent::AttachmentAdded { item, attachment });
+            Self::publish_locked(&mut state, ThreadEvent::ItemFailed { item, at: None });
+        }
+        if setting_up || again {
+            state.setup = Some(SettingUp { item: None, waits: true, stop: None });
+        }
+    }
+
     pub(crate) fn end_open(&self, ending: impl Fn(ItemId, ItemKind) -> ThreadEvent) {
         let mut state = self.lock();
         let open: Vec<_> = state
             .thread
             .items
             .iter()
-            .filter(|item| item.state == ItemState::Open)
+            // A setup command runs beside the turns, and ends as it does.
+            .filter(|item| item.state == ItemState::Open && item.kind != ItemKind::Setup)
             .map(|item| (item.id, item.kind))
             .collect();
         for (item, kind) in open {
@@ -1519,7 +1639,7 @@ impl Record {
 
     /// A message the agent was handed already is its own, as before a turn the agent woke for, and is never refused.
     fn refusal(&self, folder: &str) -> Option<Ending> {
-        let state = self.lock();
+        let mut state = self.lock();
         if Self::handed(&state) {
             return None;
         }
@@ -1530,6 +1650,9 @@ impl Record {
         }
         if Self::interrupted(&state) {
             return Some(Ending::Interrupted(INTERRUPTED.to_owned()));
+        }
+        if let Some(why) = message.and_then(|_| state.setup_failed.take()) {
+            return Some(Ending::Failed(TurnFailed(why)));
         }
         drop(state);
         (!Path::new(folder).is_dir()).then(|| {
@@ -1972,7 +2095,8 @@ impl Record {
 
     fn first_to_answer(&self) -> Option<WaitingMessage> {
         let state = self.lock();
-        state.thread.next_waiting().filter(|_| !state.naming).cloned()
+        let setting_up = state.setup.as_ref().is_some_and(|setup| setup.waits);
+        state.thread.next_waiting().filter(|_| !state.naming && !setting_up).cloned()
     }
 
     fn subscribe(&self) -> Option<(Snapshot, broadcast::Receiver<ThreadEvent>)> {
@@ -1995,6 +2119,8 @@ impl Record {
         let _ = state.list.send(ListChange::Unlisted(state.thread.id));
         state.events = None;
         state.turn = None;
+        // Dropping its stop tells the command that the thread is gone.
+        state.setup = None;
         Ok(())
     }
 

@@ -16,6 +16,7 @@ use crate::remembered::{DefaultMode, Remembering, Writing};
 use crate::schedules::Schedules;
 use crate::scratch::{self, Scratch};
 use crate::search::{Found, Searching};
+use crate::setup::AskedBy;
 use crate::store::{Origin, Store, StoredThread, Worktree};
 use crate::subagents::{Natives, Relay, Said};
 use crate::sync::Syncing;
@@ -25,9 +26,9 @@ use crate::tools::Tools;
 use crate::writer::{Write, Writer};
 use lithium_protocol::{
     BranchList, CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStanding,
-    GitStatus, ItemId, Model, ModelList, NewWorktree, Project, ProjectId, ProjectRepository, PullRequestDetail,
-    Remembered, Removable, RuntimeMode, Selection, SendId, Task, TerminalId, TerminalSize, ThreadEvent, ThreadId,
-    ThreadSummary,
+    GitStatus, ItemId, Model, ModelList, NewWorktree, Project, ProjectAction, ProjectId, ProjectRepository,
+    PullRequestDetail, Remembered, Removable, RuntimeMode, Selection, SendId, Task, TerminalId, TerminalSize,
+    ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -273,6 +274,7 @@ pub(crate) struct Launch<'a> {
     pub message: Option<(String, SendId)>,
     /// None where the agent takes no such choice.
     pub selection: Option<Selection>,
+    pub asked_by: AskedBy,
 }
 
 pub(crate) enum Unlaunched {
@@ -324,8 +326,17 @@ struct Starting(watch::Receiver<Option<Result<Arc<Thread>, String>>>);
 
 /// Dropped however the making ends, a panic included, so that the start is never left under way.
 enum Making<'a> {
-    Thread { agent: Option<&'a str>, folder: &'a str, worktree: Option<&'a NewWorktree>, first: Option<&'a str> },
-    Fork { thread: ThreadId, reply: ItemId },
+    Thread {
+        agent: Option<&'a str>,
+        folder: &'a str,
+        worktree: Option<&'a NewWorktree>,
+        first: Option<&'a str>,
+        asked_by: AskedBy,
+    },
+    Fork {
+        thread: ThreadId,
+        reply: ItemId,
+    },
 }
 
 struct Ending<'a> {
@@ -407,6 +418,7 @@ impl Served {
         chooses: bool,
         account: Account,
         serving: Serving<'_>,
+        setting_up: bool,
     ) -> Self {
         let Serving { store, list, git, syncing, natives } = serving;
         let held = stored.thread.selection.take();
@@ -421,6 +433,7 @@ impl Served {
             account,
             Some(checkpoints.clone()),
             natives.clone(),
+            setting_up,
         ));
         crate::sync::follow(&thread, syncing);
         Self { head: Heads::follow(&thread, git.clone()), thread, origin, terminal: None, checkpoints }
@@ -484,7 +497,7 @@ impl Daemon {
             let account = limits.of(&stored.thread.agent, agent.as_ref(), agents.launching(&stored.thread.agent));
             let id = stored.thread.id;
             let serving = Serving { store: &store, list: &list, git: &git, syncing: &syncing, natives: &natives };
-            let served = Served::taken_up(stored, agent, chooses, account, serving);
+            let served = Served::taken_up(stored, agent, chooses, account, serving, false);
             if let Some(point) = &forked {
                 served.thread.inherit(point);
             }
@@ -543,7 +556,19 @@ impl Daemon {
         worktree: Option<&NewWorktree>,
         first: Option<&str>,
     ) -> Result<Arc<Thread>, String> {
-        self.once(send_id, Making::Thread { agent, folder, worktree, first }).await
+        self.start_asked(send_id, agent, folder, worktree, first, AskedBy::User).await
+    }
+
+    async fn start_asked(
+        &self,
+        send_id: SendId,
+        agent: Option<&str>,
+        folder: &str,
+        worktree: Option<&NewWorktree>,
+        first: Option<&str>,
+        asked_by: AskedBy,
+    ) -> Result<Arc<Thread>, String> {
+        self.once(send_id, Making::Thread { agent, folder, worktree, first, asked_by }).await
     }
 
     /// Starts a thread that carries on `thread`'s conversation through the end of the turn `reply` answered in, as
@@ -581,8 +606,8 @@ impl Daemon {
             if let Some(telling) = claimed {
                 let ending = Ending { daemon: self, send_id, under_way: &under_way, telling };
                 let outcome = match making {
-                    Making::Thread { agent, folder, worktree, first } => {
-                        self.make(send_id, &under_way, agent, folder, worktree, first).await
+                    Making::Thread { agent, folder, worktree, first, asked_by } => {
+                        self.make(send_id, &under_way, agent, folder, worktree, first, asked_by).await
                     }
                     Making::Fork { thread, reply } => self.make_fork(send_id, &under_way, thread, reply).await,
                 };
@@ -599,6 +624,7 @@ impl Daemon {
     }
 
     /// The start stops being under way in the moment the thread joins the table.
+    #[allow(clippy::too_many_arguments)]
     async fn make(
         &self,
         send_id: SendId,
@@ -607,6 +633,7 @@ impl Daemon {
         folder: &str,
         worktree: Option<&NewWorktree>,
         first: Option<&str>,
+        asked_by: AskedBy,
     ) -> Result<Arc<Thread>, String> {
         let default = self.agents.first();
         let Some(agent) = agent.or(default.as_deref()) else {
@@ -645,6 +672,7 @@ impl Daemon {
             }
         };
         let id = stored.thread.id;
+        let setup = self.setup_of(project, made.is_some(), asked_by);
         let (writer, home) = (self.writer(), self.projects.get(project).map(|project| project.folder));
         let renaming = match (&made, worktree, home) {
             (Some(made), Some(NewWorktree { branch: None, .. }), Some(home)) if writer.can_write() => {
@@ -655,7 +683,7 @@ impl Daemon {
         let mut starting = self.starting();
         let mut threads = self.lock();
         let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = Served::taken_up(stored, agent, chooses, account, self.serving());
+        let served = Served::taken_up(stored, agent, chooses, account, self.serving(), setup.is_some());
         served.head.read();
         let thread = served.thread.clone();
         if let Some((worktree, branch, project)) = renaming {
@@ -665,6 +693,7 @@ impl Daemon {
         threads.insert(id, served);
         forget(&mut starting, send_id, under_way);
         drop((threads, starting));
+        self.set_up(&thread, setup);
         self.touch(project);
         Ok(thread)
     }
@@ -700,7 +729,7 @@ impl Daemon {
         let mut starting = self.starting();
         let mut threads = self.lock();
         let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = Served::taken_up(stored, agent, chooses, account, self.serving());
+        let served = Served::taken_up(stored, agent, chooses, account, self.serving(), false);
         served.thread.inherit(&point);
         if let Some(selection) = point.selection.take() {
             served.thread.select(selection);
@@ -716,9 +745,10 @@ impl Daemon {
 
     /// With no message, the thread holds the launch's selection until one comes.
     pub(crate) async fn launch(&self, launch: Launch<'_>) -> Result<Arc<Thread>, Unlaunched> {
-        let Launch { start, agent, folder, worktree, message, selection } = launch;
+        let Launch { start, agent, folder, worktree, message, selection, asked_by } = launch;
         let first = message.as_ref().map(|(text, _)| text.as_str());
-        let thread = self.start(start, Some(agent), folder, worktree, first).await.map_err(Unlaunched::Unstarted)?;
+        let started = self.start_asked(start, Some(agent), folder, worktree, first, asked_by).await;
+        let thread = started.map_err(Unlaunched::Unstarted)?;
         match (message, selection) {
             (Some((text, send_id)), selection) => {
                 let sent = Sent { text, send_id, selection, steer: None, attachments: Vec::new(), unattended: true };
@@ -772,6 +802,8 @@ impl Daemon {
         let (start, message) = ids.map_err(|error| format!("the daemon cannot name the child's start: {error}"))?;
         let (folder, mut origin, made) = self.place(parent.folder(), worktree).await?;
         origin.project = Some(parent.project());
+        let asked_by = AskedBy::agent(&parent.selection().unwrap_or_default());
+        let setup = self.setup_of(parent.project(), made.is_some(), asked_by);
         if parent.disposed(task.id) {
             self.unplaced(made, String::new()).await;
             return Ok(None);
@@ -800,10 +832,12 @@ impl Daemon {
         };
         let mut threads = self.lock();
         let account = self.limits.of(&stored.thread.agent, agent.as_ref(), launching);
-        let served = Served::taken_up(stored, agent, chooses, account, self.serving());
+        let served = Served::taken_up(stored, agent, chooses, account, self.serving(), setup.is_some());
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
+        drop(threads);
+        self.set_up(&thread, setup);
         Ok(Some(thread))
     }
 
@@ -823,6 +857,34 @@ impl Daemon {
         let (worktree, started_at) = (Some(made.worktree.clone()), Some(made.commit().to_owned()));
         let origin = Origin { worktree, started_at, project: None };
         Ok((made.folder.clone(), origin, Some(made)))
+    }
+
+    /// The project's setup action and folder, where a worktree was made for a thread whose asker may run it.
+    fn setup_of(&self, project: ProjectId, made: bool, asked_by: AskedBy) -> Option<(ProjectAction, String)> {
+        let project = self.projects.get(project).filter(|_| made && asked_by.runs_setup())?;
+        Some((project.setup()?.clone(), project.folder))
+    }
+
+    fn set_up(&self, thread: &Arc<Thread>, setup: Option<(ProjectAction, String)>) {
+        if let Some((action, root)) = setup {
+            crate::setup::run(self.git.clone(), self.store.clone(), thread.clone(), &action, root);
+        }
+    }
+
+    /// For the threads whose setup the agent waited for as the daemon stopped, before any is given a message.
+    pub(crate) fn set_up_again(&self) {
+        let pending: Vec<Arc<Thread>> =
+            self.lock().values().map(|served| served.thread.clone()).filter(|thread| thread.setup_pending()).collect();
+        for thread in pending {
+            let setup = self.projects.get(thread.project()).and_then(|project| {
+                let action = project.setup()?.clone();
+                Some((action, project.folder))
+            });
+            match setup {
+                Some(setup) => self.set_up(&thread, Some(setup)),
+                None => thread.release_setup(),
+            }
+        }
     }
 
     async fn unplaced(&self, made: Option<Made>, why: String) -> String {
@@ -934,6 +996,16 @@ impl Daemon {
         let projects = self.projects.clone();
         let set = tokio::task::spawn_blocking(move || projects.set_defaults(id, defaults)).await;
         set.unwrap_or_else(|_| Err("the daemon failed in setting the project's defaults".to_owned()))
+    }
+
+    pub(crate) async fn set_project_actions(
+        &self,
+        id: ProjectId,
+        actions: Vec<ProjectAction>,
+    ) -> Result<Project, String> {
+        let projects = self.projects.clone();
+        let set = tokio::task::spawn_blocking(move || projects.set_actions(id, actions)).await;
+        set.unwrap_or_else(|_| Err("the daemon failed in setting the project's actions".to_owned()))
     }
 
     pub(crate) fn set_default_mode(&self, mode: RuntimeMode) {
@@ -1344,9 +1416,10 @@ impl Daemon {
         });
         // Its terminal, if one runs, begins to end as it is dropped.
         drop(served);
-        let terminals = self.terminals.clone();
+        let (terminals, git) = (self.terminals.clone(), self.git.clone());
+        // Before its worktree is removed, so that nothing the thread started still writes there.
         let ending = async move {
-            tokio::join!(thread.stop(), terminals.end_all_of(id));
+            tokio::join!(thread.stop(), terminals.end_all_of(id), git.end_all_of(id));
             if let Some((checkpoints, places)) = forgetting {
                 let places: Vec<&Path> = places.iter().flatten().map(Path::new).collect();
                 checkpoints.forget_all(&places).await;

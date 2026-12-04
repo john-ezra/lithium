@@ -163,6 +163,7 @@ pub fn item_type(kind: ItemKind) -> &'static str {
         ItemKind::Notice => "system_notice",
         ItemKind::Compaction => "compaction",
         ItemKind::Todos => "todo_list",
+        ItemKind::Setup => "setup_script",
     }
 }
 

@@ -2,8 +2,8 @@
 //! index and object store of the daemon's own, so that reading it changes nothing of the repository.
 
 use super::{Git, PRINTED, Purpose, Ran, STATUS_PRINTED};
-use crate::child::group::{Kept, Written};
-use lithium_protocol::{ChangedFile, GitStatus};
+use crate::child::group::{Kept, Started, Written};
+use lithium_protocol::{ChangedFile, GitStatus, ThreadId};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -426,6 +426,34 @@ impl Git {
 }
 
 impl Git {
+    /// A program of the user's, run in a repository, as `gh` is: with the daemon's environment, bar what would point
+    /// Git at another repository.
+    pub(crate) fn own_program(&self, program: impl AsRef<OsStr>) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(program);
+        if let Some(environment) = &self.environment {
+            command.env_clear().envs(environment.iter().map(|(name, value)| (name, value)));
+        }
+        for variable in super::REPOSITORY_VARIABLES {
+            command.env_remove(variable);
+        }
+        command
+    }
+
+    /// In a session of its own, ended as the daemon stops, as Git's own are, or with the thread's others by
+    /// [`Self::end_all_of`].
+    pub(crate) fn start_own(
+        &self,
+        thread: ThreadId,
+        named: &'static str,
+        command: &mut tokio::process::Command,
+    ) -> io::Result<Started> {
+        self.groups.start_session_of(Some(thread), named, command)
+    }
+
+    pub(crate) async fn end_all_of(&self, thread: ThreadId) {
+        self.groups.end_all_of(thread).await;
+    }
+
     pub(crate) async fn program(
         &self,
         program: &'static str,
@@ -449,15 +477,9 @@ impl Git {
         limit: Duration,
         kept: usize,
     ) -> Result<Written, String> {
-        let mut command = tokio::process::Command::new(program);
-        if let Some(environment) = &self.environment {
-            command.env_clear().envs(environment.iter().map(|(name, value)| (name, value)));
-        }
+        let mut command = self.own_program(program);
         command.current_dir(folder).args(args);
-        for variable in super::REPOSITORY_VARIABLES.iter().chain(&[super::ASKS_WITH]) {
-            command.env_remove(variable);
-        }
-        command.envs(super::ENVIRONMENT).envs(given.iter().copied());
+        command.env_remove(super::ASKS_WITH).envs(super::ENVIRONMENT).envs(given.iter().copied());
         let input = input.map_or_else(Stdio::null, Stdio::from);
         command.stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
         let started = self.groups.start_session(program, &mut command).map_err(|error| match error.kind() {

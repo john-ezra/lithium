@@ -50,6 +50,7 @@ mod schedules;
 mod screen;
 mod search;
 mod settings;
+mod setup;
 mod steps;
 mod terminal;
 #[cfg(test)]

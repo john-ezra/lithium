@@ -316,6 +316,13 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         }));
                         continue;
                     }
+                    ClientMessage::SetProjectActions { project, actions } => {
+                        let daemon = daemon.clone();
+                        acting = Some(tokio::spawn(async move {
+                            project_answer(daemon.set_project_actions(project, actions).await)
+                        }));
+                        continue;
+                    }
                     ClientMessage::SetDefaultMode { mode } => {
                         daemon.set_default_mode(mode);
                         continue;

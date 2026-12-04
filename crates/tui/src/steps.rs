@@ -155,6 +155,8 @@ fn turn_folds(
         _ if !is_work(item) || Some(at) == reply || delegations.contains_key(&item.id) => false,
         _ if item.kind.asks_the_user() && item.state == ItemState::Open => false,
         _ if item.questions.as_ref().is_some_and(|questions| !questions.replies.is_empty()) => false,
+        // A setup that failed reads in place, as T3 Code warns of one beside the thread.
+        ItemKind::Setup if item.state == ItemState::Failed => false,
         ItemKind::Compaction => Some(at) != compaction,
         _ => before_reply(at) || item.state == ItemState::Complete,
     };
