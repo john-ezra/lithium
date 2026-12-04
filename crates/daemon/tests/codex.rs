@@ -1,11 +1,13 @@
 mod client;
 
-use ItemKind::{AssistantText, Failure, Interruption, Notice, PermissionRequest, Thinking, ToolCall, UserMessage};
+use ItemKind::{
+    AssistantText, Failure, Interruption, Notice, PermissionRequest, Question, Thinking, Todos, ToolCall, UserMessage,
+};
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::{
-    Answer, Attachment, ClientMessage, DaemonMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, OptionValue,
-    Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Task, TaskStatus, Thread, ThreadId, Used,
-    Window,
+    Answer, Attachment, Choice, ClientMessage, DaemonMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits,
+    OptionValue, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Task, TaskStatus, Thread,
+    ThreadId, Todo, TodoState, Used, Window,
 };
 use lithiumd::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -46,13 +48,14 @@ fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
 }
 
 fn handshake(conversation: Option<&str>) -> [Value; 4] {
+    let config = json!({"tools.update_plan.enabled": true});
     let loads = match conversation {
         Some(id) => json!({
             "id": 2, "method": "thread/resume",
-            "params": {"threadId": id, "excludeTurns": true}
+            "params": {"threadId": id, "excludeTurns": true, "config": config}
         }),
         None => json!({
-            "id": 2, "method": "thread/start", "params": {"cwd": temp_folder()}
+            "id": 2, "method": "thread/start", "params": {"cwd": temp_folder(), "config": config}
         }),
     };
     [
@@ -306,6 +309,29 @@ async fn a_recorded_turn_replays_as_the_users_message_and_codexs_reply() {
     assert_eq!(conversation(&thread), [(UserMessage, prompt, false), (AssistantText, "fixture simple ok", false)]);
     let conversation = "01a0d5eb-f0c0-7481-a417-5e8871805cbc";
     assert_eq!(given, [launch(None, [recorded_turn_start(3, conversation, prompt, "gpt-6-luna")])]);
+}
+
+/// Lithium's recording of codex-cli 0.174.0, which offers its plan tool only when asked to, and then sends the whole
+/// plan each time it changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn codexs_plan_shows_as_it_last_said_it() {
+    let (thread, given) = Recording::read("lithium/plan_updated.ndjson").replay().await;
+
+    let prompt = "Use the update_plan tool to track exactly three steps: read the brief, sketch the answer, check the \
+                  answer. Update the plan after each step, marking it completed and the next in progress, one update \
+                  at a time. Run no command and use no other tool. Then answer exactly: plan fixture complete";
+    let said = [
+        (UserMessage, prompt, false),
+        (AssistantText, "I\u{2019}ll track the three steps in the plan.", false),
+        (Todos, "", false),
+        (AssistantText, "plan fixture complete", false),
+    ];
+    assert_eq!(conversation(&thread), said);
+    let done = ["read the brief", "sketch the answer", "check the answer"]
+        .map(|text| Todo { text: text.to_owned(), state: TodoState::Done });
+    assert_eq!(thread.items[2].todos, done);
+    let conversation = "00000000-0000-7000-8000-000000000001";
+    assert_eq!(given, [launch(None, [recorded_turn_start(3, conversation, prompt, "gpt-6.2-sol")])]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -907,19 +933,19 @@ async fn a_request_open_when_the_user_interrupts_is_declined_after_the_interrupt
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_lithium_does_not_answer_is_refused_and_the_turn_goes_on() {
-    let question = json!({
-        "id": 0, "method": "item/tool/requestUserInput",
-        "params": {"threadId": "conversation", "turnId": "turn", "itemId": "ask", "questions": []}
+    let call = json!({
+        "id": 0, "method": "item/tool/call",
+        "params": {"threadId": "conversation", "turnId": "turn", "callId": "call", "tool": "lookup", "arguments": {}}
     });
     let refused = json!({"id": 0, "error": {"code": -32601, "message": "Lithium does not answer this request."}});
     let exchanges = vec![
-        exchange(json!({"id": 3, "method": "turn/start"}), [turn_started(3, "turn"), question]),
-        exchange(refused.clone(), reply("turn", "I will assume yes.")),
+        exchange(json!({"id": 3, "method": "turn/start"}), [turn_started(3, "turn"), call]),
+        exchange(refused.clone(), reply("turn", "I will look it up myself.")),
     ];
 
     let (thread, given) = answering(exchanges, &["Go"], None).await;
 
-    assert_eq!(conversation(&thread)[1..], [(AssistantText, "I will assume yes.", false)]);
+    assert_eq!(conversation(&thread)[1..], [(AssistantText, "I will look it up myself.", false)]);
     assert_eq!(given, [turn_start(3, "conversation", "Go"), refused]);
 }
 
@@ -1343,6 +1369,76 @@ async fn a_recorded_command_the_user_allows_runs() {
     );
 }
 
+/// Replies to the questions the recording's one turn asks, in Plan, where Codex offers its question tool.
+async fn replying(recording: Recording, replies: Vec<Reply>) -> (Thread, Vec<Vec<Value>>) {
+    let prompt = recording.prompts().remove(0);
+    let (path, given) = (SocketPath::new(), Arc::new(Mutex::new(Vec::new())));
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+    let selection = Some(Selection { plan: true, ..supervised().unwrap() });
+    client
+        .send(ClientMessage::Send {
+            steer: None,
+            thread: thread.id,
+            text: prompt,
+            send_id: SendId::new().unwrap(),
+            selection,
+            attachments: Vec::new(),
+        })
+        .await;
+    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == Question)).await;
+    let item = thread.items.iter().find(|item| item.kind == Question).unwrap().id;
+    for (question, reply) in replies.into_iter().enumerate() {
+        client.send(ClientMessage::Reply { thread: thread.id, item, question: question as u32, reply }).await;
+    }
+    client.settle(&mut thread).await;
+    (thread, played(&given).await)
+}
+
+/// Recorded with codex-cli 0.174.0, as `lithium/SOURCES.md` says.
+#[tokio::test(flavor = "multi_thread")]
+async fn recorded_questions_codex_asks_together_show_with_their_choices_and_the_replies_reach_codex_by_question() {
+    let recording = Recording::read("lithium/questions_answered.ndjson");
+    let replies = vec![Reply::Chose(vec![1]), Reply::Wrote("tally".to_owned())];
+
+    let (thread, given) = replying(recording, replies).await;
+
+    let item = thread.items.iter().find(|item| item.kind == Question).unwrap();
+    let choice =
+        |label: &str, description: &str| Choice { label: label.to_owned(), description: description.to_owned() };
+    let asked = &item.questions.as_ref().unwrap().asked;
+    assert_eq!(
+        *asked,
+        [
+            lithium_protocol::Question {
+                header: "Language".to_owned(),
+                text: "Which language should the command-line tool be written in?".to_owned(),
+                choices: vec![
+                    choice("Python (Recommended)", "Use Python for a small, easy-to-edit script."),
+                    choice("Go", "Use Go to build a standalone executable."),
+                ],
+                several: false,
+            },
+            lithium_protocol::Question {
+                header: "Tool name".to_owned(),
+                text: "What should the command-line tool be named?".to_owned(),
+                choices: vec![
+                    choice("toolkit (Recommended)", "Name the command toolkit."),
+                    choice("quickcmd", "Name the command quickcmd."),
+                ],
+                several: false,
+            },
+        ]
+    );
+    assert_eq!(
+        conversation(&thread).last(),
+        Some(&(AssistantText, "Language \u{2014} Go. Tool name \u{2014} tally.", false))
+    );
+    let answered =
+        json!({"id": 0, "result": {"answers": {"language": {"answers": ["Go"]}, "tool_name": {"answers": ["tally"]}}}});
+    assert_eq!(given[0].last(), Some(&answered));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_edit_the_user_allows_shows_the_change_and_is_made() {
     let recording = Recording::read("t3code/tool_call_restricted_granular/codex_transcript.ndjson");
@@ -1517,7 +1613,7 @@ async fn with_nobody_signed_in_to_codex_the_message_is_not_sent_and_the_user_is_
 async fn a_codex_that_cannot_say_who_is_signed_in_to_it_is_not_sent_the_message() {
     let refused = json!({"id": 1, "error": {"code": -32601, "message": "No such method."}});
     let garbled_answer = json!({"id": 1, "result": {"account": null}});
-    let versions = "Lithium follows codex-cli 0.173.0, and this is Codex 0.999.0.";
+    let versions = "Lithium follows codex-cli 0.174.0, and this is Codex 0.999.0.";
     let garbled = format!("Codex said whether anyone is signed in to it in a way Lithium cannot follow. {versions}");
     let mut cases = vec![
         (refused, format!("Codex did not say whether anyone is signed in to it: No such method. {versions}")),
@@ -1803,7 +1899,7 @@ async fn a_message_lithium_cannot_follow_fails_the_turn_naming_both_codexes_and_
             (
                 Failure,
                 "Codex wrote what Lithium cannot follow, so this turn was stopped. Lithium follows codex-cli \
-                 0.173.0, and this is Codex 0.999.0.",
+                 0.174.0, and this is Codex 0.999.0.",
                 false
             ),
             (UserMessage, "Second", false),

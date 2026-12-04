@@ -2,6 +2,7 @@ mod accounts;
 mod actions;
 mod agents;
 mod attach;
+mod blocks;
 mod branches;
 mod browse;
 mod catch_up;
@@ -53,6 +54,7 @@ mod terminal;
 mod testing;
 mod theme;
 mod thread_command;
+mod todos;
 mod update;
 mod window;
 mod worktree;
@@ -418,6 +420,7 @@ fn show(
         keys,
         interface,
         unix_now,
+        App::copy_to_clipboard,
         send,
         Box::new(links),
     );
