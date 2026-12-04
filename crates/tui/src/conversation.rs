@@ -1427,6 +1427,8 @@ impl Conversation {
         if self.marked.is_some() {
             return self.mark(app, None);
         }
+        // Choosing steps and choosing links each take the keys, so the one begun ends the other, however it began.
+        self.end_links();
         let marks = self.marks();
         let in_sight = marks.iter().rev().find(|mark| self.in_sight(**mark));
         if let Some(&mark) = in_sight.or(marks.last()) {
@@ -1776,6 +1778,9 @@ impl Conversation {
         if self.links.is_some() {
             self.end_links();
             return false;
+        }
+        if self.marked.is_some() {
+            self.mark(app, None);
         }
         let mut found = Vec::new();
         for item in &self.thread.items {

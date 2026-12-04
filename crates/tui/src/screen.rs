@@ -568,8 +568,15 @@ pub fn build(
         let screen = screen.clone();
         move |cx, text| {
             let mut screen = screen.borrow_mut();
-            if screen.keys_in() == Some(Companion::Terminal) {
-                screen.terminal.paste(text);
+            match screen.keys_in() {
+                Some(Companion::Terminal) => screen.terminal.paste(text),
+                Some(Companion::File(id)) => {
+                    if let Some(pane) = screen.file_panes.get_mut(&id) {
+                        pane.paste(cx.app(), text);
+                    }
+                    screen.draw_file(cx.app(), id);
+                }
+                _ => {}
             }
             match screen.over {
                 Some(Over::Accounts) => screen.accounts.paste(cx.app(), text),
@@ -2562,9 +2569,9 @@ impl Screen {
             Command::Links => {
                 let Shown::Thread(conversation) = &self.shown else { return };
                 let mut conversation = conversation.borrow_mut();
-                let none = !conversation.chooses_links() && !conversation.choose_links(app);
+                let (was, began) = (conversation.chooses_links(), conversation.choose_links(app));
                 drop(conversation);
-                if none {
+                if !was && !began {
                     self.note("No reply here names a file or a web address.".to_owned());
                 }
                 self.refresh(app);
@@ -6737,6 +6744,9 @@ impl Screen {
                 "Here, in the pull request",
                 self.pull_request_panes.get(&id).map(|pane| pane.named.all()).unwrap_or_default(),
             ),
+            None if let Some(Companion::File(id)) = self.keys_in() => {
+                ("Here, in the file", self.file_panes.get(&id).map(|pane| pane.named.all()).unwrap_or_default())
+            }
             None if finding => ("Here, on the page", self.named.all()),
             None => ("Here, on the page", self.answer_hints().into_iter().chain(self.named.all()).collect()),
             Some(Over::List) => ("Here, in the projects list", self.list.named.all()),

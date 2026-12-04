@@ -316,6 +316,13 @@ impl FilePane {
         self.search(app);
     }
 
+    /// Into find's query, while find is open.
+    pub fn paste(&mut self, app: &App, text: &str) {
+        let Some(finding) = &mut self.finding else { return };
+        finding.query.extend(text.chars().filter(|character| !character.is_control()));
+        self.search(app);
+    }
+
     /// Its own keys: the rest, the screen's.
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> Option<Asked> {
         if self.finding.is_some() {
@@ -440,10 +447,10 @@ impl FilePane {
         self.top = top.min(self.last_top(app));
     }
 
-    /// With a third of the rows above it, where the file goes on that far.
+    /// With a third of the rows above it, counted as they are drawn, where the file goes on that far.
     fn bring(&mut self, app: &App, line: usize) {
-        let above = self.body_rows() / 3;
-        self.top = Top { line: line.saturating_sub(above), row: 0 }.min(self.last_top(app));
+        self.top = Top { line, row: 0 };
+        self.scroll(app, -isize::try_from(self.body_rows() / 3).unwrap_or(0));
     }
 
     /// From the first match at or after the top line shown.
@@ -488,7 +495,9 @@ impl FilePane {
         let (Some(finding), State::Read(read)) = (&self.finding, &self.state) else { return };
         let Some((byte, _)) = finding.at else { return };
         let line = read.line_of(byte);
-        if !(self.shown.contains(&line) && line + 1 < self.shown.end) {
+        // Wholly drawn: neither the first line, where its first rows are scrolled away, nor the last, which may be cut.
+        let whole = (line > self.shown.start || self.top.row == 0) && line + 1 < self.shown.end;
+        if !(self.shown.contains(&line) && whole) {
             self.bring(app, line);
         }
     }
