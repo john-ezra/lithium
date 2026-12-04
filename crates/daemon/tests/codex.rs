@@ -1,13 +1,13 @@
 mod client;
 
 use ItemKind::{
-    AssistantText, Failure, Interruption, Notice, PermissionRequest, Question, Thinking, ToolCall, UserMessage,
+    AssistantText, Failure, Interruption, Notice, PermissionRequest, Question, Thinking, Todos, ToolCall, UserMessage,
 };
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::{
     Answer, Attachment, Choice, ClientMessage, DaemonMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits,
     OptionValue, Reply, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Task, TaskStatus, Thread,
-    ThreadId, Used, Window,
+    ThreadId, Todo, TodoState, Used, Window,
 };
 use lithiumd::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -48,13 +48,14 @@ fn conversation(thread: &Thread) -> Vec<(ItemKind, &str, bool)> {
 }
 
 fn handshake(conversation: Option<&str>) -> [Value; 4] {
+    let config = json!({"tools.update_plan.enabled": true});
     let loads = match conversation {
         Some(id) => json!({
             "id": 2, "method": "thread/resume",
-            "params": {"threadId": id, "excludeTurns": true}
+            "params": {"threadId": id, "excludeTurns": true, "config": config}
         }),
         None => json!({
-            "id": 2, "method": "thread/start", "params": {"cwd": temp_folder()}
+            "id": 2, "method": "thread/start", "params": {"cwd": temp_folder(), "config": config}
         }),
     };
     [
@@ -308,6 +309,29 @@ async fn a_recorded_turn_replays_as_the_users_message_and_codexs_reply() {
     assert_eq!(conversation(&thread), [(UserMessage, prompt, false), (AssistantText, "fixture simple ok", false)]);
     let conversation = "01a0d5eb-f0c0-7481-a417-5e8871805cbc";
     assert_eq!(given, [launch(None, [recorded_turn_start(3, conversation, prompt, "gpt-6-luna")])]);
+}
+
+/// Lithium's recording of codex-cli 0.174.0, which offers its plan tool only when asked to, and then sends the whole
+/// plan each time it changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn codexs_plan_shows_as_it_last_said_it() {
+    let (thread, given) = Recording::read("lithium/plan_updated.ndjson").replay().await;
+
+    let prompt = "Use the update_plan tool to track exactly three steps: read the brief, sketch the answer, check the \
+                  answer. Update the plan after each step, marking it completed and the next in progress, one update \
+                  at a time. Run no command and use no other tool. Then answer exactly: plan fixture complete";
+    let said = [
+        (UserMessage, prompt, false),
+        (AssistantText, "I\u{2019}ll track the three steps in the plan.", false),
+        (Todos, "", false),
+        (AssistantText, "plan fixture complete", false),
+    ];
+    assert_eq!(conversation(&thread), said);
+    let done = ["read the brief", "sketch the answer", "check the answer"]
+        .map(|text| Todo { text: text.to_owned(), state: TodoState::Done });
+    assert_eq!(thread.items[2].todos, done);
+    let conversation = "00000000-0000-7000-8000-000000000001";
+    assert_eq!(given, [launch(None, [recorded_turn_start(3, conversation, prompt, "gpt-6.2-sol")])]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

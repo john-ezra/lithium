@@ -218,6 +218,7 @@ mod tests {
             state: ItemState::Complete,
             request: None,
             questions: None,
+            todos: Vec::new(),
             send_id: None,
             started: None,
             ended: None,
