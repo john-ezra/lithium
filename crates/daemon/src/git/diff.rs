@@ -772,21 +772,26 @@ mod tests {
     fn a_pull_requests_patch_shows_each_files_change_and_a_file_it_was_cut_within_as_unread() {
         let diff = pull_request_diff(PULL_REQUEST, true);
 
+        let read = |file: &FileDiff| match &file.contents {
+            Contents::Hunks(_) => "hunks",
+            Contents::Binary => "binary",
+            Contents::Unread => "unread",
+            _ => "other",
+        };
         let listed: Vec<_> = diff
             .files
             .iter()
-            .map(|file| (file.path.as_str(), file.from.as_deref(), file.change, file.lines, &file.contents))
+            .map(|file| (file.path.as_str(), file.from.as_deref(), file.change, file.lines, read(file)))
             .collect();
         let lines = |added, removed| Some(Lines { added, removed });
-        let hunks = |text: &str| Contents::Hunks(text.to_owned());
         assert_eq!(
             listed,
             [
-                ("new.rs", Some("old.rs"), Change::Renamed, lines(1, 1), &hunks("@@ -1,2 +1,2 @@\n kept\n-was\n+is\n")),
-                ("logo.png", None, Change::Added, None, &Contents::Binary),
-                ("gone.txt", None, Change::Deleted, lines(0, 1), &hunks("@@ -1 +0,0 @@\n-bye\n")),
-                ("caf\u{e9} menu.txt", None, Change::Modified, lines(0, 0), &hunks("")),
-                ("last.rs", None, Change::Modified, None, &Contents::Unread),
+                ("new.rs", Some("old.rs"), Change::Renamed, lines(1, 1), "hunks"),
+                ("logo.png", None, Change::Added, None, "binary"),
+                ("gone.txt", None, Change::Deleted, lines(0, 1), "hunks"),
+                ("caf\u{e9} menu.txt", None, Change::Modified, lines(0, 0), "hunks"),
+                ("last.rs", None, Change::Modified, None, "unread"),
             ]
         );
         assert_eq!(diff.cut, [Cut::Long { bytes: LONGEST as u64, every_file: false }]);

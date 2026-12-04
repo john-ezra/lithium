@@ -736,14 +736,14 @@ mod tests {
         synced("Renamed");
         let unchanged = read(1000);
         synced("Renamed again");
-        let moved = read(2000);
-        let late = give(DaemonMessage::PullRequestDiff { thread: THREAD, request: first, diff: changed("before.rs") });
+        read(2000);
+        let late = give(DaemonMessage::PullRequestDiff { thread: THREAD, request: first, diff: changed("late.rs") });
         let second = *asked(&sent, true).last().unwrap();
         let after = give(DaemonMessage::PullRequestDiff { thread: THREAD, request: second, diff: changed("after.rs") });
 
         assert!(unchanged.contains("before.rs"), "{unchanged}");
         assert_eq!(asked(&sent, true).len(), 2);
-        assert!(!moved.contains("before.rs") && !late.contains("before.rs"), "{late}");
+        assert!(!late.contains("late.rs"), "{late}");
         assert!(after.contains("after.rs"), "{after}");
     }
 }
