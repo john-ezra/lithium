@@ -1,18 +1,23 @@
-//! The theme can change while the interface runs, so views read it from [`App::theme`] where they draw and keep no copy
-//! of it.
+//! The theme can change while the interface runs, so views read it from [`App::theme`], and code's colors from
+//! [`syntax`], where they draw, and keep no copy of either.
 
 use opentui::prelude::*;
+use opentui::syntax::SyntaxTheme;
 use opentui::term::TerminalPalette;
 use opentui::widget::DiffColors;
+use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const COLORS: u16 = 16;
 const RED: usize = 1;
 const GREEN: usize = 2;
 const YELLOW: usize = 3;
 const BLUE: usize = 4;
+const MAGENTA: usize = 5;
+const CYAN: usize = 6;
 
 /// WCAG 2's contrast bar for large text and for marks that tell a state, which is what these colors draw.
 const LEGIBLE: f32 = 3.0;
@@ -79,6 +84,35 @@ pub struct Look {
 
 pub struct Switched;
 
+/// The interface's colors and code's, from one palette.
+#[derive(PartialEq)]
+pub struct Colors {
+    theme: Theme,
+    syntax: SyntaxTheme,
+}
+
+impl Colors {
+    pub fn in_force(&self, app: &App) -> bool {
+        self.theme == app.theme() && SYNTAX.with_borrow(|syntax| self.syntax == **syntax)
+    }
+
+    pub fn apply(self, app: &App) {
+        SYNTAX.set(Arc::new(self.syntax));
+        app.set_theme(self.theme);
+    }
+}
+
+thread_local! {
+    /// Views live on the interface's one thread, as the theme in force does.
+    static SYNTAX: RefCell<Arc<SyntaxTheme>> =
+        RefCell::new(Arc::new(on(&TerminalPalette::default(), None, None).syntax));
+}
+
+/// How code is colored by its language, from the same palette as [`App::theme`].
+pub fn syntax() -> Arc<SyntaxTheme> {
+    SYNTAX.with_borrow(Arc::clone)
+}
+
 impl Look {
     pub fn in_state(state: &Path, home: Option<&Path>) -> Self {
         let kept = state.join("theme");
@@ -96,7 +130,7 @@ impl Look {
     }
 
     pub fn offered(&self) -> Vec<Choice> {
-        let found = self.colors().is_some_and(|colors| colors.is_file());
+        let found = self.colors_file().is_some_and(|colors| colors.is_file());
         Choice::ALL
             .into_iter()
             .filter(|choice| *choice == Choice::Terminal || found || self.choice == *choice)
@@ -121,15 +155,15 @@ impl Look {
         self.watching = watch(folder, app.proxy()).is_ok();
     }
 
-    pub fn theme(&self, app: &App) -> Theme {
+    pub fn colors(&self, app: &App) -> Colors {
         let omarchy = match self.choice {
-            Choice::Omarchy => self.colors().and_then(|colors| omarchy(&colors)),
+            Choice::Omarchy => self.colors_file().and_then(|colors| omarchy(&colors)),
             Choice::Terminal => None,
         };
         omarchy.unwrap_or_else(|| on(&app.palette().unwrap_or_default(), None, None))
     }
 
-    fn colors(&self) -> Option<PathBuf> {
+    fn colors_file(&self) -> Option<PathBuf> {
         self.omarchy.as_ref().map(|folder| folder.join("theme/colors.toml"))
     }
 }
@@ -159,7 +193,7 @@ fn watch(_: &Path, _: AppProxy) -> io::Result<()> {
 }
 
 /// Colors the file leaves out are found as Omarchy's own `omarchy-theme-color` finds them.
-fn omarchy(colors: &Path) -> Option<Theme> {
+fn omarchy(colors: &Path) -> Option<Colors> {
     let table: toml::Table = fs::read_to_string(colors).ok()?.parse().ok()?;
     let color = |keys: &[&str]| keys.iter().find_map(|key| table.get(*key)?.as_str().and_then(Color::parse));
     let palette = TerminalPalette {
@@ -169,6 +203,8 @@ fn omarchy(colors: &Path) -> Option<Theme> {
             color(&["green", "color2"]),
             color(&["yellow", "color3"]),
             color(&["blue", "color4"]),
+            color(&["magenta", "color5"]),
+            color(&["cyan", "color6"]),
         ],
         foreground: color(&["foreground", "fg", "color7"]),
         background: color(&["background", "bg", "color0"]),
@@ -192,8 +228,9 @@ fn omarchy(colors: &Path) -> Option<Theme> {
 
 /// The base is left unpainted: a painted base would end where the terminal's cells end and leave the terminal's padding
 /// around it as a frame of another color.
-fn on(terminal: &TerminalPalette, mode: Option<ThemeMode>, accent: Option<Color>) -> Theme {
-    let fixed = Theme::for_mode(mode.or(terminal.mode()).unwrap_or(ThemeMode::Dark));
+fn on(terminal: &TerminalPalette, mode: Option<ThemeMode>, accent: Option<Color>) -> Colors {
+    let mode = mode.or(terminal.mode()).unwrap_or(ThemeMode::Dark);
+    let fixed = Theme::for_mode(mode);
     let base = terminal.background.unwrap_or(fixed.background);
     let text = terminal.foreground.unwrap_or(fixed.foreground);
     let legible = |color: &Color| contrast(*color, base) >= LEGIBLE;
@@ -203,7 +240,20 @@ fn on(terminal: &TerminalPalette, mode: Option<ThemeMode>, accent: Option<Color>
     // Not OpenTUI's own accent, which is also its mark of success, and the two must be told apart.
     let accent = accent.filter(legible).unwrap_or_else(|| own(BLUE, fixed.focus));
     let raised = mixed(base, text, RAISED);
-    Theme {
+    let (magenta, cyan) = match mode {
+        ThemeMode::Dark => (Color::hex(0xc792ea), Color::hex(0x89ddff)),
+        ThemeMode::Light => (Color::hex(0x8250df), Color::hex(0x0550ae)),
+    };
+    let hues = Hues {
+        muted: fixed.muted,
+        red: own(RED, fixed.error),
+        green: own(GREEN, fixed.success),
+        yellow: own(YELLOW, fixed.warning),
+        blue: own(BLUE, fixed.focus),
+        magenta: own(MAGENTA, magenta),
+        cyan: own(CYAN, cyan),
+    };
+    let theme = Theme {
         background: Color::rgba(base.r, base.g, base.b, 0),
         surface: mixed(base, text, PANEL),
         foreground: text,
@@ -217,11 +267,53 @@ fn on(terminal: &TerminalPalette, mode: Option<ThemeMode>, accent: Option<Color>
         input_focused_bg: raised,
         cursor: text,
         track: mixed(base, text, TRACK),
-        success: own(GREEN, fixed.success),
-        warning: own(YELLOW, fixed.warning),
-        error: own(RED, fixed.error),
+        success: hues.green,
+        warning: hues.yellow,
+        error: hues.red,
         ..fixed
+    };
+    Colors { theme, syntax: code(&hues) }
+}
+
+struct Hues {
+    muted: Color,
+    red: Color,
+    green: Color,
+    yellow: Color,
+    blue: Color,
+    magenta: Color,
+    cyan: Color,
+}
+
+/// By the names tree-sitter's highlight queries give, each taking the style of its longest dotted prefix named here, as
+/// a terminal editor colors code from the terminal's own palette.
+fn code(hues: &Hues) -> SyntaxTheme {
+    let fg = |color: Color| Style::new().fg(color);
+    let comment = fg(hues.muted).italic();
+    let mut styles = SyntaxTheme::new();
+    for (names, style) in [
+        (&["keyword", "conditional", "repeat", "include", "import", "exception", "preproc"][..], fg(hues.magenta)),
+        (&["string", "character", "markup.raw", "text.literal"], fg(hues.green)),
+        (
+            &["escape", "string.escape", "string.regexp", "string.special", "character.special", "punctuation.special"],
+            fg(hues.cyan),
+        ),
+        (&["type", "constructor", "namespace", "module", "label"], fg(hues.cyan)),
+        (&["number", "float", "boolean", "constant", "attribute", "markup.list"], fg(hues.yellow)),
+        (&["function", "method", "markup.link", "text.reference"], fg(hues.blue)),
+        (&["tag", "variable.builtin"], fg(hues.red)),
+        (&["comment", "markup.quote"], comment),
+        (&["markup.heading", "text.title"], fg(hues.blue).bold()),
+        (&["markup.strong", "markup.bold", "text.strong"], Style::new().bold()),
+        (&["markup.italic", "text.emphasis"], Style::new().italic()),
+        (&["markup.strikethrough"], Style::new().strikethrough()),
+        (&["markup.link.url", "text.uri"], fg(hues.cyan).underline()),
+    ] {
+        for name in names {
+            styles.set(*name, style);
+        }
     }
+    styles
 }
 
 /// WCAG 2's contrast ratio, from 1 for the same color to 21 for black and white.
