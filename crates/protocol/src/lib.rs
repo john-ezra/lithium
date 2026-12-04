@@ -56,8 +56,8 @@ pub use local::{
 };
 pub use log::log_panics_by_place_only;
 pub use pull_request::{
-    CheckStatus, ChecksStanding, Discussion, PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict,
-    checks_standing,
+    CheckRerun, CheckStatus, ChecksStanding, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
+    PullRequestActed, PullRequestCheck, PullRequestDetail, Remark, Reviewer, Verdict, checks_standing,
 };
 pub use schedule::{
     NewSchedule, RunStatus, SHORTEST_INTERVAL, Schedule, ScheduleAct, ScheduleId, ScheduledTask, ThreadMode,
@@ -73,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 78;
+pub const PROTOCOL_VERSION: u32 = 81;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +295,17 @@ pub enum ClientMessage {
         repository: String,
         number: u64,
     },
+    /// Done through the user's own `gh` in the thread's folder, by the steps the agent's tool for it takes. Runs on if
+    /// the connection drops. The [`DaemonMessage::PullRequestActed`] or [`DaemonMessage::PullRequestNotActed`] answer
+    /// names `request` and may come after answers to later requests.
+    PullRequestAct {
+        thread: ThreadId,
+        request: u64,
+        host: String,
+        repository: String,
+        number: u64,
+        act: PullRequestAct,
+    },
     /// The answer names `request` and may come after answers to later requests. A second answer with the same `request`
     /// follows if a fetch of the upstream, started or found under way by the asking, ends within seconds and changes
     /// where the folder stands.
@@ -410,6 +421,11 @@ pub enum ClientMessage {
     SetProjectDefaults {
         project: ProjectId,
         defaults: Defaults,
+    },
+    /// In place of the project's actions. Answered with [`DaemonMessage::Project`] or [`DaemonMessage::Refused`].
+    SetProjectActions {
+        project: ProjectId,
+        actions: Vec<ProjectAction>,
     },
     /// Applies in projects whose own defaults name no mode. Told to every list follower with
     /// [`DaemonMessage::NewThreads`]; there is no other answer.
@@ -728,6 +744,16 @@ pub enum DaemonMessage {
         request: u64,
         reason: String,
     },
+    PullRequestActed {
+        thread: ThreadId,
+        request: u64,
+        acted: PullRequestActed,
+    },
+    PullRequestNotActed {
+        thread: ThreadId,
+        request: u64,
+        reason: String,
+    },
     /// A second answer to the same `request` replaces it.
     GitStatus {
         thread: ThreadId,
@@ -890,6 +916,27 @@ pub struct Project {
     pub active: Option<u64>,
     #[serde(default, skip_serializing_if = "Defaults::is_empty")]
     pub defaults: Defaults,
+    /// In the order the user put them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ProjectAction>,
+}
+
+/// A command the user keeps with a project, run in a thread's folder. As T3 Code's project scripts, of which Lithium so
+/// far runs only the first set to run on a worktree's creation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAction {
+    /// Unique within the project, and kept as the action changes.
+    pub id: String,
+    pub name: String,
+    /// Run by the user's login shell.
+    pub command: String,
+    /// In each worktree the daemon makes for a thread of the project, as the thread starts, unless an agent that plans
+    /// or works below full access asked for the thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_on_worktree_create: bool,
+    /// For a run on a worktree's creation: the agent is given no message until the command has succeeded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_waits: bool,
 }
 
 /// Each part that is set overrides what holds for every project.
@@ -920,6 +967,11 @@ pub struct DefaultModel {
 impl Project {
     pub fn activity(&self) -> Option<u64> {
         self.active.or(self.added)
+    }
+
+    /// The one run as a worktree of the project is made.
+    pub fn setup(&self) -> Option<&ProjectAction> {
+        self.actions.iter().find(|action| action.run_on_worktree_create)
     }
 }
 
@@ -1075,6 +1127,13 @@ pub enum ThreadEvent {
         item: ItemId,
         input: Input,
     },
+    /// The item's [`Item::todos`] become `length` long, and each place `changed` names, counting from 0 and in order,
+    /// holds the todo given for it; the others stay as they were. [`ThreadEvent::todos_changed`] makes it.
+    TodosChanged {
+        item: ItemId,
+        length: u32,
+        changed: Vec<(u32, Todo)>,
+    },
     ItemCompleted {
         item: ItemId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1157,6 +1216,11 @@ pub enum ThreadEvent {
     Commands {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         commands: Vec<BackgroundCommand>,
+    },
+    /// As [`Thread::setup_printed`] says, in place of those said before. Not recorded in the thread's file.
+    SetupPrinted {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lines: Vec<String>,
     },
     /// Sent when the agent is handed a message to run on it, or when an agent launched the thread, with no message, to
     /// run on it.
@@ -1304,6 +1368,16 @@ pub enum ThreadEvent {
 }
 
 impl ThreadEvent {
+    /// The change that makes `was` into `is`, which names only the places that differ, or `None` where nothing does.
+    pub fn todos_changed(item: ItemId, was: &[Todo], is: &[Todo]) -> Option<Self> {
+        let mut changed = Vec::new();
+        for (at, todo) in is.iter().enumerate().filter(|(at, todo)| was.get(*at) != Some(*todo)) {
+            changed.push((u32::try_from(at).ok()?, todo.clone()));
+        }
+        let length = u32::try_from(is.len()).ok()?;
+        (was.len() != is.len() || !changed.is_empty()).then_some(Self::TodosChanged { item, length, changed })
+    }
+
     pub fn at_mut(&mut self) -> Option<&mut Option<u64>> {
         match self {
             Self::TurnStarted { at, .. }
@@ -1483,6 +1557,9 @@ pub struct Thread {
     /// an unended task does, until the agent has begun the turn its end wakes it to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<BackgroundCommand>,
+    /// The last lines the open [`ItemKind::Setup`] has printed, oldest first. Not kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_printed: Vec<String>,
     /// `None` for an agent that takes no such choice.
     #[serde(default)]
     pub selection: Option<Selection>,
@@ -2059,6 +2136,9 @@ pub struct Item {
     /// Only on a [`ItemKind::Question`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<Questions>,
+    /// Only on a [`ItemKind::Todos`], in the agent's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todos: Vec<Todo>,
     /// Only on a [`ItemKind::UserMessage`], as it waited with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_id: Option<SendId>,
@@ -2120,11 +2200,27 @@ impl Item {
             state,
             request: None,
             questions: None,
+            todos: Vec::new(),
             send_id: None,
             started: at,
             ended,
         }
     }
+}
+
+/// One entry of the list an agent keeps of its own work as it goes, such as Claude's todos or Codex's plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Todo {
+    pub text: String,
+    pub state: TodoState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoState {
+    Pending,
+    InProgress,
+    Done,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2236,6 +2332,13 @@ pub enum ItemKind {
     /// In words for the user. Joins the conversation complete as the compaction ends, and fails where the compaction
     /// failed.
     Compaction,
+    /// Its text is empty; [`Item::todos`] holds the agent's list of its own work as the agent last said it in the turn,
+    /// which has one such item at most. It ends with its turn.
+    Todos,
+    /// The project's setup action, which the daemon runs in the worktree it made for the thread. Its text is the
+    /// action's name and its input the command. It joins the conversation open, outside any turn, and ends complete
+    /// where the command succeeded; its attachments are what the command printed and, where it failed, why.
+    Setup,
 }
 
 impl ItemKind {
@@ -2263,6 +2366,7 @@ impl Thread {
             context: None,
             starting: None,
             commands: Vec::new(),
+            setup_printed: Vec::new(),
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
@@ -2388,6 +2492,7 @@ impl Thread {
             ThreadEvent::ContextChanged { context } => self.context = Some(*context),
             ThreadEvent::Starting { starting } => self.starting.clone_from(starting),
             ThreadEvent::Commands { commands } => self.commands.clone_from(commands),
+            ThreadEvent::SetupPrinted { lines } => self.setup_printed.clone_from(lines),
             ThreadEvent::Selected { selection } => {
                 // A runtime mode the program said it moved into belongs to the previous choice, so a new mode or plan
                 // drops it until the program says again. Its words for its mode stay, since it may say them before the
@@ -2465,6 +2570,18 @@ impl Thread {
                     item.input = Some(input.clone());
                 }
             }
+            ThreadEvent::TodosChanged { item, length, changed } => {
+                if let Some(item) = self.item_mut(*item) {
+                    item.todos.truncate(*length as usize);
+                    for (at, todo) in changed {
+                        match *at as usize {
+                            at if at < item.todos.len() => item.todos[at].clone_from(todo),
+                            at if at == item.todos.len() => item.todos.push(todo.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
             ThreadEvent::ItemCompleted { item, at } => {
                 if let Some(item) = self.item_mut(*item) {
                     (item.state, item.ended) = (ItemState::Complete, *at);
@@ -2537,6 +2654,12 @@ impl Thread {
     /// The daemon's own wake messages are not the user's to change, remove, or send into a turn.
     pub fn users_waiting(&self, message: ItemId) -> bool {
         self.waiting.iter().any(|waiting| waiting.id == message) && !self.is_wake(message)
+    }
+
+    /// A child thread's first message, the task its parent's agent gave it. Its project's setup may come before it.
+    pub fn parent_task(&self) -> Option<ItemId> {
+        self.delegated_from.as_ref()?;
+        self.items.iter().find(|item| item.kind == ItemKind::UserMessage).map(|item| item.id)
     }
 
     pub fn is_wake(&self, message: ItemId) -> bool {

@@ -83,6 +83,7 @@ pub(crate) fn earlier() -> Thread {
         issues: Vec::new(),
         context: None,
         starting: None,
+        setup_printed: Vec::new(),
         commands: Vec::new(),
         renamed: None,
         titled: None,
@@ -101,6 +102,7 @@ pub(crate) fn earlier() -> Thread {
                 state: ItemState::Complete,
                 request: None,
                 questions: None,
+                todos: Vec::new(),
                 send_id: None,
                 started: None,
                 ended: None,
@@ -114,6 +116,7 @@ pub(crate) fn earlier() -> Thread {
                 state: ItemState::Complete,
                 request: None,
                 questions: None,
+                todos: Vec::new(),
                 send_id: None,
                 started: None,
                 ended: None,
@@ -200,6 +203,10 @@ fn built(
             interface
         }),
         || NOW.get(),
+        |_, text| {
+            COPIED.with_borrow_mut(|copied| copied.push(text.to_owned()));
+            true
+        },
         move |machine, message| {
             let taken = LINK_TAKES.get();
             match message {
@@ -244,6 +251,7 @@ thread_local! {
     /// Seconds since the Unix epoch.
     static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(EPOCH) };
     static TOLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static COPIED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static ASKED: RefCell<Vec<(u64, MachinesRequest)>> = const { RefCell::new(Vec::new()) };
     static REPOSITORIES_ASKED: RefCell<Vec<(Machine, u64)>> = const { RefCell::new(Vec::new()) };
 }
@@ -266,6 +274,11 @@ impl Tell for Told {
 
 pub(crate) fn told() -> Vec<String> {
     TOLD.take()
+}
+
+/// What was written to the clipboard, oldest first.
+pub(crate) fn copied() -> Vec<String> {
+    COPIED.take()
 }
 
 /// 2026-01-01 00:00:00 UTC.
@@ -497,7 +510,8 @@ pub(crate) fn projects_of(threads: &[ThreadSummary]) -> Vec<Project> {
 pub(crate) fn project(folder: &str) -> Project {
     let title = folder.rsplit('/').next().unwrap_or(folder).to_owned();
     let defaults = Default::default();
-    Project { id: project_of(folder), title, folder: folder.to_owned(), added: None, active: None, defaults }
+    let (id, folder, actions) = (project_of(folder), folder.to_owned(), Vec::new());
+    Project { id, title, folder, added: None, active: None, defaults, actions }
 }
 
 pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) -> ThreadSummary {

@@ -1,14 +1,15 @@
 use lithium_protocol::{
-    Account, AccountChange, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile, CheckStatus, Choice,
-    ClientMessage, Command, CommandList, ContentHash, Contents, Context, Cut, DaemonMessage, DefaultModel, Defaults,
-    DelegatedFrom, Delivery, Diff, Discussion, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct, GitAction,
-    GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource, Item, ItemId, ItemKind,
-    ItemState, Limit, Limits, Lines, LinkSource, Marked, Model, ModelList, ModelOption, Models, NewWorktree,
-    OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestCheck, PullRequestDetail, PullRequestLink,
-    PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remark, Remembered, Removable, Reply,
-    Request, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill, Takes, Task, TaskEnd,
-    TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState,
-    ThreadSummary, TurnEnd, Uncommitted, Used, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
+    Account, AccountChange, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile, CheckRerun, CheckStatus,
+    Choice, ClientMessage, Command, CommandList, ContentHash, Contents, Context, Cut, DaemonMessage, DefaultModel,
+    Defaults, DelegatedFrom, Delivery, Diff, Discussion, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct,
+    GitAction, GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource, Item,
+    ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Marked, MergeMethod, Model, ModelList, ModelOption,
+    Models, NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectAction, ProjectId, PullRequestAccess,
+    PullRequestAct, PullRequestActed, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
+    PullRequestState, PullRequestWatch, Question, Questions, Remark, Remembered, Removable, Reply, Request, Reviewer,
+    RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill, Takes, Task, TaskEnd, TaskStatus,
+    TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
+    Todo, TodoState, TurnEnd, Uncommitted, Used, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -49,6 +50,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         Question { header: String::new(), text: text.clone(), choices: vec![choice.clone(), choice], several: true },
     ];
     let replies = vec![Reply::Wrote(text.clone()), Reply::Chose(vec![0, 1])];
+    let todos = [TodoState::Pending, TodoState::InProgress, TodoState::Done]
+        .map(|state| Todo { text: text.clone(), state })
+        .to_vec();
     let send_id = SendId::new().unwrap();
     let settings = Settings {
         model: Setting::new(text.clone()),
@@ -156,6 +160,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             ItemKind::Question,
             ItemKind::Notice,
             ItemKind::Compaction,
+            ItemKind::Todos,
+            ItemKind::Setup,
         ]
         .into_iter()
         .zip(0..)
@@ -173,6 +179,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             }),
             questions: (kind == ItemKind::Question)
                 .then(|| Questions { asked: questions.clone(), replies: replies.clone() }),
+            todos: if kind == ItemKind::Todos { todos.clone() } else { Vec::new() },
             send_id: (kind == ItemKind::UserMessage).then_some(send_id),
             started: Some(1_764_547_200_000 + id),
             ended: (id % 3 != 0).then_some(1_764_547_260_000 + id),
@@ -210,6 +217,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             BackgroundCommand { id: None, text: text.clone(), awaited: false },
             BackgroundCommand { id: Some(text.clone()), text: text.clone(), awaited: true },
         ],
+        setup_printed: vec![text.clone()],
         selection: selections.last().cloned(),
         tasks: vec![
             task.clone(),
@@ -398,6 +406,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         author: Some(text.clone()),
         head_branch: text.clone(),
         base_branch: text.clone(),
+        head: Some(text.clone()),
+        merge_methods: vec![MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
+        access: PullRequestAccess { writes: true, updates: false, authored: true },
         updated: Some(u64::MAX),
         changed_files: 1,
         additions: 2,
@@ -416,6 +427,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ],
         discussions: vec![
             Discussion {
+                id: None,
                 path: None,
                 line: None,
                 finished: false,
@@ -423,6 +435,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
                 more: false,
             },
             Discussion {
+                id: Some(text.clone()),
                 path: Some(text.clone()),
                 line: Some(9),
                 finished: true,
@@ -434,6 +447,32 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     };
     round_trip(&DaemonMessage::PullRequest { thread, request: 0, pull_request: Box::new(pull_request) });
     round_trip(&DaemonMessage::NoPullRequest { thread, request: u64::MAX, reason: text.clone() });
+    let (body, discussion) = (text.clone(), text.clone());
+    for act in [
+        PullRequestAct::Merge { method: MergeMethod::Squash, head: text.clone() },
+        PullRequestAct::Comment { body: body.clone() },
+        PullRequestAct::Reply { discussion: discussion.clone(), body },
+        PullRequestAct::Resolve { discussion, resolved: true },
+        PullRequestAct::Ready { ready: false },
+        PullRequestAct::Open { open: true },
+        PullRequestAct::Rerun,
+        PullRequestAct::Watch { watching: true },
+    ] {
+        let (host, repository) = (text.clone(), text.clone());
+        round_trip(&ClientMessage::PullRequestAct { thread, request: 1, host, repository, number: 1, act });
+    }
+    let reran = vec![
+        CheckRerun { name: text.clone(), refused: None },
+        CheckRerun { name: text.clone(), refused: Some(text.clone()) },
+    ];
+    for acted in [
+        PullRequestActed::Done,
+        PullRequestActed::Merged { state: PullRequestState::Merged },
+        PullRequestActed::Reran { checks: reran },
+    ] {
+        round_trip(&DaemonMessage::PullRequestActed { thread, request: 1, acted });
+    }
+    round_trip(&DaemonMessage::PullRequestNotActed { thread, request: 1, reason: text.clone() });
     let status = GitStatus {
         branch: Some(text.clone()),
         default_branch: true,
@@ -515,11 +554,21 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         added: Some(1),
         active: Some(u64::MAX),
         defaults: Defaults::default(),
+        actions: Vec::new(),
+    };
+    let setup = ProjectAction {
+        id: "setup".to_owned(),
+        name: text.clone(),
+        command: text.clone(),
+        run_on_worktree_create: true,
+        agent_waits: true,
     };
     let model = selections.last().unwrap().model.clone().unwrap();
     let model = DefaultModel { agent: text.clone(), model, options: selections.last().unwrap().options.clone() };
     let own = Defaults { model: Some(model), mode: Some(RuntimeMode::ApprovalRequired) };
-    let projects = vec![project.clone(), Project { id: ProjectId(4), defaults: own.clone(), ..project.clone() }];
+    let actions = vec![setup.clone()];
+    let projects =
+        vec![project.clone(), Project { id: ProjectId(4), defaults: own.clone(), actions, ..project.clone() }];
     let remembered = Remembered { model: selections.last().unwrap().model.clone(), options: BTreeMap::new() };
     let remembered = BTreeMap::from([(text.clone(), remembered)]);
     let threads = summaries.to_vec();
@@ -569,6 +618,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::RemoveProject { project: project.id });
     round_trip(&ClientMessage::SetProjectDefaults { project: project.id, defaults: own });
     round_trip(&ClientMessage::SetProjectDefaults { project: project.id, defaults: Defaults::default() });
+    round_trip(&ClientMessage::SetProjectActions { project: project.id, actions: vec![setup] });
     round_trip(&ClientMessage::SetDefaultMode { mode: RuntimeMode::AutoAcceptEdits });
     round_trip(&DaemonMessage::NewThreads { mode: RuntimeMode::Auto, agent: Some(text.clone()) });
     round_trip(&DaemonMessage::NewThreads { mode: RuntimeMode::FullAccess, agent: None });
@@ -649,6 +699,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Woke { item, text: text.clone(), at: None },
         ThreadEvent::ItemStarted { item, kind: ItemKind::AssistantText, text: text.clone(), at: None },
         ThreadEvent::TextAppended { item, text: text.clone() },
+        ThreadEvent::TodosChanged { item, length: 3, changed: vec![(0, todos[0].clone()), (2, todos[2].clone())] },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[0].clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[1].clone() },
         ThreadEvent::AttachmentAdded { item, attachment: attachments[2].clone() },
@@ -686,6 +737,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::Starting { starting: None },
         ThreadEvent::Commands { commands: vec![BackgroundCommand { id: None, text: text.clone(), awaited: false }] },
         ThreadEvent::Commands { commands: Vec::new() },
+        ThreadEvent::SetupPrinted { lines: vec![text.clone()] },
         ThreadEvent::TaskStarted { task: Box::new(task.clone()) },
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone(), at: None },
         ThreadEvent::TaskEnded { task: 1, status: TaskStatus::Failed, result: attachments[0].clone(), at: Some(9) },

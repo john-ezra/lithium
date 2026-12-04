@@ -18,7 +18,7 @@ use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use crate::guidance::{Guidance, Tools};
 use crate::subagents::Subagents;
 use crate::tools::{self, Bridge, Issued};
-use ask::{Allowed, Asked, Question};
+use ask::{Allowed, Asked, Put, Question};
 use commands::GoalCommand;
 use lithium_protocol::DecodeError;
 use lithium_protocol::{
@@ -547,7 +547,7 @@ impl Codex {
     ) -> Result<(Server, Settings), String> {
         let issued = self.bridge.as_ref().map(|bridge| bridge.issue(thread)).transpose();
         let (bridged, held) = issued.map_err(|error| format!("Codex would not start: {error}"))?.unzip();
-        let config = bridged.as_ref().map(config);
+        let config = config(bridged.as_ref());
         let setup = self.launching.now();
         let mut adapter =
             (self.launch)(Some(thread), folder.to_owned(), held, setup).await.map_err(|error| match error.kind() {
@@ -619,21 +619,24 @@ impl Codex {
     }
 }
 
-/// Codex needs this again each time an app-server resumes the conversation. `lithium-direct` is kept out of the code
-/// Codex runs and out of the tools it holds back until asked for. Each server is set by its own path, so the user's own
-/// tool servers stay.
-fn config(tools: &tools::Server) -> protocol::Config {
-    let env: serde_json::Map<_, _> = tools.env.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
-    let server = json!({"command": tools.command, "args": tools.args, "env": env});
-    let mut all = server.clone();
-    all["disabled_tools"] = json!(DIRECT_ONLY);
-    let mut direct = server;
-    direct["enabled_tools"] = json!(DIRECT_ONLY);
-    direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
-    protocol::Config::from_iter([
-        ("mcp_servers.lithium".to_owned(), all),
-        ("mcp_servers.lithium-direct".to_owned(), direct),
-    ])
+/// Codex needs this again each time an app-server resumes the conversation. Its plan tool is off unless asked for, and
+/// without it Codex tells no list of its work. `lithium-direct` is kept out of the code Codex runs and out of the tools it
+/// holds back until asked for. Each server is set by its own path, so the user's own tool servers stay.
+fn config(tools: Option<&tools::Server>) -> protocol::Config {
+    let mut config = protocol::Config::from_iter([("tools.update_plan.enabled".to_owned(), json!(true))]);
+    if let Some(tools) = tools {
+        let env: serde_json::Map<_, _> =
+            tools.env.iter().map(|(name, value)| ((*name).to_owned(), json!(value))).collect();
+        let server = json!({"command": tools.command, "args": tools.args, "env": env});
+        let mut all = server.clone();
+        all["disabled_tools"] = json!(DIRECT_ONLY);
+        let mut direct = server;
+        direct["enabled_tools"] = json!(DIRECT_ONLY);
+        direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
+        config.insert("mcp_servers.lithium".to_owned(), all);
+        config.insert("mcp_servers.lithium-direct".to_owned(), direct);
+    }
+    config
 }
 
 /// Keys are numbered since Codex gives the entries in the order of their keys. Sent with every turn, not as developer
@@ -1242,16 +1245,20 @@ impl Following<'_> {
                 }
             }
             FromUser::Answer { request, answer } => {
-                let answered = self.asked.iter().find(|(_, (item, _))| item.id() == request).map(|(id, _)| id.clone());
-                if let Some((id, (_, asked))) = answered.and_then(|id| self.asked.remove_entry(&id)) {
+                if let Some((id, asked)) = self.take_asked(request) {
                     if answer == Answer::AllowForSession {
                         self.allowed.keep(&asked, self.turn.selection().mode);
                     }
                     self.server.adapter.send(&protocol::answer(&id, &asked.result(&answer)));
                 }
             }
-            // Codex asks the user no questions, so none is replied to.
-            FromUser::Reply { .. } => {}
+            FromUser::Reply { questions, replies } => {
+                if let Some((id, asked)) = self.take_asked(questions)
+                    && let Some(result) = asked.replied(&replies)
+                {
+                    self.server.adapter.send(&protocol::answer(&id, &result));
+                }
+            }
             FromUser::Steer(message) => {
                 let turn = self.translator.as_ref()?.turn().to_owned();
                 if !self.interrupted
@@ -1273,6 +1280,11 @@ impl Following<'_> {
             }
         }
         None
+    }
+
+    fn take_asked(&mut self, item: ItemId) -> Option<(RequestId, Asked)> {
+        let id = self.asked.iter().find(|(_, (open, _))| open.id() == item).map(|(id, _)| id.clone())?;
+        self.asked.remove(&id).map(|(_, asked)| (id, asked))
     }
 
     async fn take(&mut self, step: Step) -> Option<Result<(), TurnFailed>> {
@@ -1314,6 +1326,7 @@ impl Following<'_> {
             }
             Step::Settled(settings) => self.turn.settings(settings),
             Step::Context(context) => self.turn.context(context),
+            Step::Todos(todos) => self.turn.todos(todos),
             Step::Ended(outcome) => {
                 if let Some(translator) = &self.translator {
                     self.server.commands.left(translator.running_commands());
@@ -1354,12 +1367,16 @@ impl Following<'_> {
         if let Some(answer) = ask::unasked(&request, mode).or_else(|| self.allowed.unasked(kind, mode)) {
             return self.server.adapter.send(&protocol::answer(&id, &answer));
         }
-        let Question { call, text, detail, asked } = ask::question(translator, &request);
-        let call = call.filter(|_| conversation == self.server.conversation);
-        let detail = detail.join("\n");
-        let call = call.and_then(|call| self.items.get(&call));
-        let input = (!detail.is_empty()).then_some(detail.as_str());
-        let item = self.turn.ask(&text, call, input, asked.takes()).await;
+        let (item, asked) = match ask::put(translator, &request) {
+            Put::Questions(questions, asked) => (self.turn.ask_questions(questions), asked),
+            Put::Request(Question { call, text, detail, asked }) => {
+                let call = call.filter(|_| conversation == self.server.conversation);
+                let detail = detail.join("\n");
+                let call = call.and_then(|call| self.items.get(&call));
+                let input = (!detail.is_empty()).then_some(detail.as_str());
+                (self.turn.ask(&text, call, input, asked.takes()).await, asked)
+            }
+        };
         self.asked.insert(id, (item, asked));
     }
 }

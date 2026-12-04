@@ -27,11 +27,13 @@ mod linear;
 mod machines;
 mod naming;
 mod projects;
+mod pull_requests;
 mod remembered;
 mod schedules;
 mod scratch;
 mod search;
 mod service;
+mod setup;
 mod socket;
 mod store;
 mod subagents;
@@ -85,6 +87,7 @@ pub async fn serve(
     listen: Vec<Listen>,
 ) -> io::Result<Infallible> {
     let daemon = Arc::new(Daemon::open(store, agents, git, terminals)?);
+    daemon.set_up_again();
     // Dropped with the future, which stops the scheduled tasks from running.
     let mut scheduling = tokio::task::JoinSet::new();
     scheduling.spawn(schedules::keep(daemon.clone()));

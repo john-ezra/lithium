@@ -328,8 +328,9 @@ impl Native {
                     self.end(status, result, turns);
                     continue;
                 }
-                // What the subagent's conversation runs on, and how full its context is, are not its parent's.
-                Translated::Settled(_) | Translated::Context(_) => continue,
+                // What the subagent's conversation runs on, how full its context is, and its plan, are not its
+                // parent's.
+                Translated::Settled(_) | Translated::Context(_) | Translated::Todos(_) => continue,
             };
             // Codex's word of how it stands may end it before its turn does.
             if !self.ended {

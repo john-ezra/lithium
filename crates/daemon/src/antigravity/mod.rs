@@ -1,7 +1,9 @@
-//! Lithium offers Antigravity no reading or writing of files and no terminals, only the daemon's tools, so everything
-//! else Antigravity does it does itself, asking permission as its settings say.
+//! Lithium offers Antigravity no reading or writing of files and no terminals, only the daemon's tools and forms, which
+//! is how it asks the user questions, so everything else Antigravity does it does itself, asking permission as its
+//! settings say.
 
 mod attach;
+mod form;
 mod rpc;
 mod subagents;
 mod translate;
@@ -18,10 +20,10 @@ use crate::guidance::{Guidance, Tools};
 use crate::tools::{Bridge, Issued, Server};
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    AuthenticateRequest, CancelNotification, EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer,
-    McpServerStdio, Meta, NewSessionRequest, PromptRequest, RequestId, RequestPermissionOutcome,
-    RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SetSessionConfigOptionRequest,
-    SetSessionModeRequest,
+    AuthenticateRequest, CancelNotification, ClientCapabilities, ElicitationCapabilities, ElicitationFormCapabilities,
+    EnvVariable, ErrorCode, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio, Meta, NewSessionRequest,
+    PromptRequest, RequestId, RequestPermissionOutcome, RequestPermissionResponse, ResumeSessionRequest,
+    SelectedPermissionOutcome, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
 use lithium_protocol::{Answer, CommandList, ItemId, Limit, Model, ModelList, Selection, Takes, TaskStatus, ThreadId};
 use rpc::{Calls, Incoming, Refusal, Unreadable};
@@ -450,6 +452,10 @@ impl Connection {
                 eprintln!("lithiumd: answered as cancelled a permission request Antigravity made while no turn ran");
                 self.adapter.send(&rpc::reply(id, cancelled()));
             }
+            Ok(Incoming::Request { id, method, .. }) if method == "elicitation/create" => {
+                eprintln!("lithiumd: answered as cancelled a form Antigravity asked to fill in while no turn ran");
+                self.adapter.send(&rpc::reply(id, form::Form::cancelled()));
+            }
             Ok(Incoming::Request { id, .. }) => {
                 eprintln!("lithiumd: refused a request of Antigravity's for a method Lithium does not serve");
                 self.adapter.send(&rpc::refuse(id));
@@ -560,6 +566,12 @@ fn appending(tools: Tools) -> Meta {
     Meta::from_iter([("antigravity".to_owned(), serde_json::json!({"systemPrompt": {"append": guidance}}))])
 }
 
+/// Antigravity puts its questions to the user only as a form, and only to a client that says it can show one.
+fn initialize() -> InitializeRequest {
+    let forms = ElicitationCapabilities::new().form(ElicitationFormCapabilities::new());
+    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(ClientCapabilities::new().elicitation(forms))
+}
+
 fn cancelled() -> RequestPermissionResponse {
     RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
 }
@@ -578,9 +590,22 @@ fn chosen(option: Option<String>) -> RequestPermissionResponse {
 
 struct Open {
     request: RequestId,
-    allow_once: Option<String>,
-    allow_always: Option<String>,
-    reject_once: Option<String>,
+    asked: Asked,
+}
+
+enum Asked {
+    Permission { allow_once: Option<String>, allow_always: Option<String>, reject_once: Option<String> },
+    Questions(form::Form),
+}
+
+impl Open {
+    /// As the protocol says a client answers what it was asked once the turn is cancelled.
+    fn cancelled(self) -> serde_json::Value {
+        match self.asked {
+            Asked::Permission { .. } => rpc::reply(self.request, cancelled()),
+            Asked::Questions(_) => rpc::reply(self.request, form::Form::cancelled()),
+        }
+    }
 }
 
 impl AntigravityAgent {
@@ -643,7 +668,7 @@ impl AntigravityAgent {
             folder: self.folder.clone(),
             offered: Arc::clone(&self.antigravity.offered),
         };
-        let initialized = match connection.call("initialize", InitializeRequest::new(ProtocolVersion::V1), turn).await {
+        let initialized = match connection.call("initialize", initialize(), turn).await {
             Ok(result) => result,
             Err(unanswered) => return Err(Self::unanswered(&mut connection, unanswered, "would not start").await),
         };
@@ -773,26 +798,30 @@ impl AntigravityAgent {
                             natives.stop();
                             let cancel = CancelNotification::new(connection.session.clone());
                             connection.adapter.send(&rpc::notify("session/cancel", cancel));
-                            // As the protocol says a client cancelling a turn answers what it was asked.
                             for (_, open) in asked.drain() {
-                                connection.adapter.send(&rpc::reply(open.request, cancelled()));
+                                connection.adapter.send(&open.cancelled());
                             }
                         }
                         FromUser::Interrupt => {}
                         FromUser::Answer { request, answer } => {
-                            if let Some(open) = asked.remove(&request) {
+                            if let Some(Open { request, asked: Asked::Permission { allow_once, allow_always, reject_once } }) =
+                                asked.remove(&request)
+                            {
                                 // Allowing for the session is Antigravity's allowing always, which it keeps for the
                                 // rest of the thread.
                                 let option = match answer {
-                                    Answer::Allow => open.allow_once,
-                                    Answer::AllowForSession => open.allow_always.or(open.allow_once),
-                                    Answer::Deny | Answer::DenyWith(_) => open.reject_once,
+                                    Answer::Allow => allow_once,
+                                    Answer::AllowForSession => allow_always.or(allow_once),
+                                    Answer::Deny | Answer::DenyWith(_) => reject_once,
                                 };
-                                connection.adapter.send(&rpc::reply(open.request, chosen(option)));
+                                connection.adapter.send(&rpc::reply(request, chosen(option)));
                             }
                         }
-                        // Antigravity asks the user no questions, so none is replied to.
-                        FromUser::Reply { .. } => {}
+                        FromUser::Reply { questions, replies } => {
+                            if let Some(Open { request, asked: Asked::Questions(form) }) = asked.remove(&questions) {
+                                connection.adapter.send(&rpc::reply(request, form.filled(&replies)));
+                            }
+                        }
                         FromUser::Steer(message) if connection.steers && !interrupted => {
                             if let Some(message) = turn.steer(message) {
                                 apply(translator.steered(), turn, &mut items, &mut natives, &mut taken).await;
@@ -821,9 +850,9 @@ impl AntigravityAgent {
                 Ok(Incoming::Answer { id, outcome, .. }) if id == prompt => {
                     for (_, open) in asked {
                         eprintln!(
-                            "lithiumd: answered as cancelled a permission request still open as Antigravity's turn ended"
+                            "lithiumd: answered as cancelled what was asked still open as Antigravity's turn ended"
                         );
-                        connection.adapter.send(&rpc::reply(open.request, cancelled()));
+                        connection.adapter.send(&open.cancelled());
                     }
                     let ended = match outcome {
                         Ok(result) => translate::turn_ended(&result).map_err(|why| {
@@ -888,7 +917,31 @@ impl AntigravityAgent {
                         connection.adapter.send(&rpc::reply(id, cancelled()));
                     } else {
                         let translate::Asked { allow_once, allow_always, reject_once, .. } = request;
-                        asked.insert(item.id(), Open { request: id, allow_once, allow_always, reject_once });
+                        let permission = Asked::Permission { allow_once, allow_always, reject_once };
+                        asked.insert(item.id(), Open { request: id, asked: permission });
+                    }
+                }
+                Ok(Incoming::Request { id, method, params }) if method == "elicitation/create" => {
+                    let params: serde_json::Value =
+                        params.and_then(|params| serde_json::from_str(params.get()).ok()).unwrap_or_default();
+                    if params["sessionId"] != connection.session.as_str() {
+                        eprintln!("lithiumd: answered as cancelled a form from Antigravity for another session");
+                        connection.adapter.send(&rpc::reply(id, form::Form::cancelled()));
+                        continue;
+                    }
+                    let Some((questions, form)) = form::read(&params) else {
+                        eprintln!("lithiumd: declined a form from Antigravity that Lithium cannot put as questions");
+                        connection.adapter.send(&rpc::reply(id, form::Form::declined()));
+                        continue;
+                    };
+                    taken = true;
+                    turn.taken_up();
+                    let item = turn.ask_questions(questions);
+                    let open = Open { request: id, asked: Asked::Questions(form) };
+                    if interrupted {
+                        connection.adapter.send(&open.cancelled());
+                    } else {
+                        asked.insert(item.id(), open);
                     }
                 }
                 Ok(Incoming::Request { id, .. }) => {
@@ -955,6 +1008,7 @@ async fn apply(
             Step::Context(context) => turn.context(context),
             Step::Launched { call, launch } => natives.start(call, launch),
             Step::LaunchFailed { call, why } => natives.failed(&call, why),
+            Step::Todos(todos) => turn.todos(todos),
         }
     }
 }
