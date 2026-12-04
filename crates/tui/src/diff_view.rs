@@ -7,17 +7,21 @@ use crate::click::{Clicked, Clicks, Pointed};
 use crate::comments::{Comment, Point, Quoted, Side};
 use crate::fit::{broken, columns, cut_end, cut_start, one_line, printable, shown_reason, wrapped};
 use crate::frame::Room;
+use crate::highlight;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
+use crate::theme;
 use crate::window::Window;
 use lithium_protocol::{Change, Contents, Cut, Diff, FileDiff, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
+use opentui::syntax::SyntaxTheme;
 use opentui::widget::DiffColors;
 use std::collections::BTreeMap;
 use std::ops::{Range, RangeInclusive};
+use std::sync::Arc;
 
 const SIDE_BY_SIDE_LEAST: u16 = 80;
 
@@ -85,6 +89,10 @@ struct Laid {
     file: usize,
     width: u16,
     side_by_side: bool,
+    /// What its code was colored in, and each of its lines' colors, which a new width or way lays out again as they
+    /// are.
+    syntax: Arc<SyntaxTheme>,
+    colored: Vec<Colored>,
     digits: usize,
     rows: Vec<Row>,
     comments: Vec<Comment>,
@@ -101,7 +109,7 @@ enum Row {
         old: Option<Number>,
         new: Option<Number>,
         kind: Kind,
-        text: String,
+        text: Vec<Span<'static>>,
         line: Option<usize>,
     },
     Pair(Option<Half>, Option<Half>),
@@ -123,7 +131,7 @@ impl Row {
 struct Half {
     number: Option<Number>,
     kind: Kind,
-    text: String,
+    text: Vec<Span<'static>>,
     line: Option<usize>,
 }
 
@@ -602,12 +610,19 @@ impl DiffView {
         let side_by_side = self.shows_side_by_side(width);
         let comments: Vec<Comment> =
             self.comments.iter().filter(|comment| comment.path == file.path).cloned().collect();
-        let fresh = self.laid.as_ref().is_some_and(|laid| {
-            (laid.file, laid.width, laid.side_by_side, &laid.comments) == (self.chosen, width, side_by_side, &comments)
+        let syntax = theme::syntax();
+        let colored = |laid: &Laid| laid.file == self.chosen && Arc::ptr_eq(&laid.syntax, &syntax);
+        let laid = self.laid.take();
+        let fresh = laid.as_ref().is_some_and(|laid| {
+            colored(laid) && (laid.width, laid.side_by_side, &laid.comments) == (width, side_by_side, &comments)
         });
-        if !fresh {
-            self.laid = Some(lay_out(app, file, self.chosen, width, side_by_side, comments));
-        }
+        self.laid = match laid {
+            Some(laid) if fresh => Some(laid),
+            laid => {
+                let colored = laid.filter(colored).map(|laid| laid.colored);
+                Some(lay_out(app, file, self.chosen, (width, side_by_side), (syntax, colored), comments))
+            }
+        };
         self.laid.as_ref().map_or(0, |laid| laid.rows.len())
     }
 
@@ -652,8 +667,10 @@ impl DiffView {
                 let spans: Vec<Span<'static>> = vec![
                     gutter_span(gutter, is_marked(*at, marked), theme, colors),
                     sign(*kind, old.is_some() || new.is_some(), colors),
-                    text_span(text, *kind, theme),
-                ];
+                ]
+                .into_iter()
+                .chain(text_spans(text, *kind, theme))
+                .collect();
                 line.add(&Text::new(app, spans).wrap(WrapMode::None));
                 if let Some(at) = at.filter(|_| self.marks) {
                     self.change.row(&line, at);
@@ -689,8 +706,10 @@ impl DiffView {
             let spans: Vec<Span<'static>> = vec![
                 gutter_span(shown, is_marked(*line, marked), &theme, colors),
                 sign(*kind, number.is_some(), colors),
-                text_span(text, *kind, &theme),
-            ];
+            ]
+            .into_iter()
+            .chain(text_spans(text, *kind, &theme))
+            .collect();
             pane.add(&Text::new(app, spans).wrap(WrapMode::None));
             if let Some(line) = line.filter(|_| self.marks) {
                 self.change.row(&pane, line);
@@ -793,10 +812,10 @@ fn sign(kind: Kind, first: bool, colors: &DiffColors) -> Span<'static> {
     }
 }
 
-fn text_span(text: &str, kind: Kind, theme: &Theme) -> Span<'static> {
+fn text_spans(text: &[Span<'static>], kind: Kind, theme: &Theme) -> Vec<Span<'static>> {
     match kind {
-        Kind::Note => text.to_owned().fg(theme.muted),
-        _ => text.to_owned().into(),
+        Kind::Note => text.iter().map(|span| span.clone().fg(theme.muted)).collect(),
+        _ => text.to_vec(),
     }
 }
 
@@ -818,15 +837,32 @@ fn said(file: &FileDiff) -> Option<String> {
     })
 }
 
-fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: bool, comments: Vec<Comment>) -> Laid {
+fn lay_out(
+    app: &App,
+    file: &FileDiff,
+    number: usize,
+    (width, side_by_side): (u16, bool),
+    (syntax, colored): (Arc<SyntaxTheme>, Option<Vec<Colored>>),
+    comments: Vec<Comment>,
+) -> Laid {
     let inside = usize::from(width).saturating_sub(2);
-    let laid = |digits, rows| Laid { file: number, width, side_by_side, digits, rows, comments: Vec::new() };
+    let laid = |colored, digits, rows| Laid {
+        file: number,
+        width,
+        side_by_side,
+        syntax,
+        colored,
+        digits,
+        rows,
+        comments: Vec::new(),
+    };
     if let Some(said) = said(file) {
         let rows = wrapped(app, &said, inside).into_iter().map(|line| Row::Whole(line, Tone::Said)).collect();
-        return laid(1, rows);
+        return laid(Vec::new(), 1, rows);
     }
     let Contents::Hunks(hunks) = &file.contents else { unreachable!("only hunks have nothing said of them") };
     let hunked = hunked(hunks);
+    let colored = colored.unwrap_or_else(|| color(&hunked, &file.path));
     let digits = digits(&hunked);
     let mut rows = Vec::new();
     // Where a comment's lines' text begins.
@@ -834,13 +870,13 @@ fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: 
         let (left, right) = halves(width);
         // The number, a space, the sign, and a space.
         let text = |side: usize| side.saturating_sub(digits + 3);
-        pair_rows(app, &hunked, inside, (text(left), text(right)), &mut rows);
+        pair_rows(app, &hunked, &colored, inside, (text(left), text(right)), &mut rows);
         digits + 3
     } else {
         // Two numbers, a space after each, the sign, and a space.
         let room = inside.saturating_sub(2 * digits + 4);
         let (mut old, mut new, mut at) = (0, 0, 0);
-        for line in &hunked {
+        for (line, colored) in hunked.iter().zip(&colored) {
             match line {
                 Hunked::Header { old: from, new: to, text } => {
                     (old, new) = (*from, *to);
@@ -859,7 +895,8 @@ fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: 
                     new += Number::from(matches!(kind, Kind::Context | Kind::Added));
                     let line = (*kind != Kind::Note).then_some(at);
                     at += usize::from(line.is_some());
-                    for (piece, text) in broken(app, &printable(text), room).into_iter().enumerate() {
+                    let shown = colored.side(*kind == Kind::Removed);
+                    for (piece, text) in pieces(app, text, shown, room).into_iter().enumerate() {
                         let (old, new) = if piece == 0 { numbers } else { (None, None) };
                         rows.push(Row::Line { old, new, kind: *kind, text, line });
                     }
@@ -869,7 +906,7 @@ fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: 
         2 * digits + 4
     };
     set_comments(app, &numbered(&hunked), &comments, (indent, inside), &mut rows);
-    Laid { comments, ..laid(digits, rows) }
+    Laid { comments, ..laid(colored, digits, rows) }
 }
 
 /// Each under the last row that shows its last line, as T3 Code shows a comment under the lines it is on.
@@ -948,9 +985,17 @@ struct Shown<'a> {
     kind: Kind,
     text: &'a str,
     line: Option<usize>,
+    colored: &'a [Span<'static>],
 }
 
-fn pair_rows(app: &App, hunked: &[Hunked], inside: usize, room: (usize, usize), rows: &mut Vec<Row>) {
+fn pair_rows(
+    app: &App,
+    hunked: &[Hunked],
+    colored: &[Colored],
+    inside: usize,
+    room: (usize, usize),
+    rows: &mut Vec<Row>,
+) {
     let (mut old, mut new, mut at) = (0, 0, 0);
     // The lines removed and added since the last line on both sides, which pair up once the next comes.
     let (mut removed, mut added): (Vec<Shown>, Vec<Shown>) = (Vec::new(), Vec::new());
@@ -961,7 +1006,7 @@ fn pair_rows(app: &App, hunked: &[Hunked], inside: usize, room: (usize, usize), 
         removed.clear();
         added.clear();
     };
-    for line in hunked {
+    for (line, colored) in hunked.iter().zip(colored) {
         match *line {
             Hunked::Header { old: from, new: to, text } => {
                 flush(&mut removed, &mut added, rows);
@@ -973,16 +1018,17 @@ fn pair_rows(app: &App, hunked: &[Hunked], inside: usize, room: (usize, usize), 
                 if !added.is_empty() {
                     flush(&mut removed, &mut added, rows);
                 }
-                removed.push(Shown { number: Some(old), kind: Kind::Removed, text, line: Some(at) });
+                let line = Some(at);
+                removed.push(Shown { number: Some(old), kind: Kind::Removed, text, line, colored: &colored.old });
                 (old, at) = (old + 1, at + 1);
             }
             Hunked::Line(Kind::Added, text) => {
-                added.push(Shown { number: Some(new), kind: Kind::Added, text, line: Some(at) });
+                added.push(Shown { number: Some(new), kind: Kind::Added, text, line: Some(at), colored: &colored.new });
                 (new, at) = (new + 1, at + 1);
             }
             // Belongs to the line before it: on its side, or on both after a line on both.
             Hunked::Line(Kind::Note, text) => {
-                let note = Shown { number: None, kind: Kind::Note, text, line: None };
+                let note = Shown { number: None, kind: Kind::Note, text, line: None, colored: &[] };
                 match (removed.is_empty(), added.is_empty()) {
                     (_, false) => added.push(note),
                     (false, true) => removed.push(note),
@@ -991,8 +1037,10 @@ fn pair_rows(app: &App, hunked: &[Hunked], inside: usize, room: (usize, usize), 
             }
             Hunked::Line(Kind::Context, text) => {
                 flush(&mut removed, &mut added, rows);
-                let side = |number| Some(Shown { number: Some(number), kind: Kind::Context, text, line: Some(at) });
-                pair(app, side(old), side(new), room, rows);
+                let side = |number, colored| {
+                    Some(Shown { number: Some(number), kind: Kind::Context, text, line: Some(at), colored })
+                };
+                pair(app, side(old, &colored.old), side(new, &colored.new), room, rows);
                 (old, new, at) = (old + 1, new + 1, at + 1);
             }
         }
@@ -1002,8 +1050,8 @@ fn pair_rows(app: &App, hunked: &[Hunked], inside: usize, room: (usize, usize), 
 
 fn pair(app: &App, left: Option<Shown>, right: Option<Shown>, room: (usize, usize), rows: &mut Vec<Row>) {
     let pieces = |side: Option<Shown>, room: usize| -> Vec<Half> {
-        let Some(Shown { number, kind, text, line }) = side else { return Vec::new() };
-        let pieces = broken(app, &printable(text), room).into_iter().enumerate();
+        let Some(Shown { number, kind, text, line, colored }) = side else { return Vec::new() };
+        let pieces = pieces(app, text, colored, room).into_iter().enumerate();
         pieces.map(|(at, text)| Half { number: number.filter(|_| at == 0), kind, text, line }).collect()
     };
     let (mut left, mut right) = (pieces(left, room.0).into_iter(), pieces(right, room.1).into_iter());
@@ -1013,6 +1061,66 @@ fn pair(app: &App, left: Option<Shown>, right: Option<Shown>, room: (usize, usiz
             (one, other) => rows.push(Row::Pair(one, other)),
         }
     }
+}
+
+/// A line's colors on the side before the change and the side after, each empty where the line is not on that side.
+#[derive(Default)]
+struct Colored {
+    old: Vec<Span<'static>>,
+    new: Vec<Span<'static>>,
+}
+
+impl Colored {
+    fn side(&self, old: bool) -> &[Span<'static>] {
+        if old { &self.old } else { &self.new }
+    }
+}
+
+/// Each side's lines are read as one text, as the file reads before the change and after it, so that a line inside a
+/// comment or a string that began lines before is colored as one.
+fn color(hunked: &[Hunked], path: &str) -> Vec<Colored> {
+    let mut colored: Vec<Colored> = hunked.iter().map(|_| Colored::default()).collect();
+    for old in [true, false] {
+        let on = |kind: Kind| kind == Kind::Context || kind == if old { Kind::Removed } else { Kind::Added };
+        let (at, lines): (Vec<usize>, Vec<String>) = (hunked.iter().enumerate())
+            .filter_map(|(at, line)| match line {
+                Hunked::Line(kind, text) if on(*kind) => Some((at, printable(text))),
+                _ => None,
+            })
+            .unzip();
+        for (at, spans) in at.into_iter().zip(highlight::lines(&lines.join("\n"), path)) {
+            *if old { &mut colored[at].old } else { &mut colored[at].new } = spans;
+        }
+    }
+    colored
+}
+
+/// A line broken to fit `room`, each piece in the colors of its part of the line, or plain where the line has none.
+fn pieces(app: &App, text: &str, colored: &[Span<'static>], room: usize) -> Vec<Vec<Span<'static>>> {
+    let shown = printable(text);
+    let broken = broken(app, &shown, room);
+    if colored.is_empty() {
+        return broken.into_iter().map(|piece| vec![Span::raw(piece)]).collect();
+    }
+    let mut colored = colored.iter().cloned();
+    let mut left: Option<Span<'static>> = None;
+    broken
+        .into_iter()
+        .map(|piece| {
+            let mut spans = Vec::new();
+            let mut room = piece.len();
+            while room > 0 {
+                let Some(span) = left.take().or_else(|| colored.next()) else { break };
+                let (now, rest) = span.content.split_at(span.content.len().min(room));
+                if !rest.is_empty() {
+                    left = Some(Span::styled(rest.to_owned(), span.style));
+                }
+                room -= now.len();
+                spans.push(Span::styled(now.to_owned(), span.style));
+            }
+            spans
+        })
+        .collect()
 }
 
 fn hunked(hunks: &str) -> Vec<Hunked<'_>> {

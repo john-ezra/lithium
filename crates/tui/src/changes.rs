@@ -384,7 +384,7 @@ mod tests {
         let hunk = format!("@@ -1 +1,2 @@\n-\x1b[31mred\x1b[0m\tend\n+{long}\n+\x1b]0;title\x07after\n");
         let diff = Diff {
             since: Since::Started("abc1234".to_owned()),
-            files: vec![file("a.txt", Change::Modified, Some((2, 1)), hunks(&hunk))],
+            files: vec![file("a.py", Change::Modified, Some((2, 1)), hunks(&hunk))],
             cut: vec![],
         };
         let (app, _) = shown(COVERED, 24, Ok(diff));
