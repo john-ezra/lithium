@@ -12,6 +12,8 @@ use std::rc::Rc;
 pub enum Click {
     Key(KeyEvent),
     Row(Clicked),
+    /// Text, which the left button selects to copy, so that only the right button clicks it.
+    Text(Clicked),
 }
 
 /// `at` counts from the first row drawn; `among` names the window's set of rows, so a press on a row of one set and a

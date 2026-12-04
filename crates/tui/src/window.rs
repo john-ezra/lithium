@@ -52,6 +52,19 @@ impl<T: Clone + PartialEq> Window<T> {
         drawn.push(mark);
     }
 
+    /// Text standing for `marks`, of which `pick` chooses by the screen row clicked.
+    pub fn text(
+        &self,
+        widget: &impl Widget,
+        marks: impl IntoIterator<Item = T>,
+        pick: impl Fn(u16) -> usize + 'static,
+    ) {
+        let mut drawn = self.drawn.borrow_mut();
+        let (among, first) = (self.among, drawn.len());
+        drawn.extend(marks);
+        self.clicks.within(widget, move |_, _, y| Some(Click::Text(Clicked { among, at: first + pick(y) })));
+    }
+
     pub fn key(&self, widget: &impl Widget, key: KeyEvent) {
         self.clicks.on(widget, Click::Key(key));
     }
