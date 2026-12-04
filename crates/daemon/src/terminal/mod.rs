@@ -529,10 +529,11 @@ fn read(shared: &Shared, mut master: &File, buffer: &mut [u8], keeping: &mut Kee
         && let Stage::Running(live) | Stage::Closing(live) = &mut shared.lock().stage
     {
         let handed = live.screen.feed(&buffer[..filled]);
+        // As followers are, so that what is appended follows on from the screen the file was last written afresh from.
+        keeping.took(&handed);
         if !handed.is_empty() {
             let _ = live.events.send(TerminalEvent::Output { bytes: Bytes(handed) });
         }
-        keeping.took(&buffer[..filled]);
     }
     match (filled, closed) {
         (_, true) => Taken::Closed,

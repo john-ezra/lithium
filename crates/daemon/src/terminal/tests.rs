@@ -313,3 +313,24 @@ async fn stopping_ends_every_terminal_and_starts_none_after() {
     assert!(terminal.ended());
     assert!(terminals.start(THREAD, &scratch.folder, SIZE, scratch.kept(), |_| {}).is_err());
 }
+
+/// The file is written afresh from the screen while a sequence is half read, as at its first write, and the rest of it
+/// comes after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_taken_up_shows_a_sequence_split_across_a_write_afresh_as_it_was_drawn() {
+    let scratch = Scratch::new();
+    std::fs::create_dir(scratch.directory.0.join("userdata")).unwrap();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), |_| {}).unwrap();
+    let (following, feed) = terminal.open(SIZE);
+    let mut watching = Watching::new(feed).await;
+
+    following.type_in(b"printf '\\033[3'; sleep 1; printf '1mred\\033[m done.\\n'\r", false);
+    watching.until(|shown| shown.lines().any(|line| line == "red done.")).await;
+    tokio::time::sleep(kept::EVERY * 3).await;
+
+    let (at, written) = scratch.kept().read().expect("the history was written");
+    let taken_up = Screen::taken_up(&written, at.unwrap_or(SIZE), SIZE);
+    let shown = taken_up.contents();
+    assert!(shown.lines().any(|line| line == "red done."), "{shown}");
+    drop((following, terminal));
+}
