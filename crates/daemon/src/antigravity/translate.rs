@@ -7,6 +7,7 @@ use super::subagents::{self, Launch};
 use crate::agent::Given;
 use lithium_protocol::{
     Command, Context, ItemKind, Model, ModelOption, OptionValue, Options, RuntimeMode, Selection, Setting, Settings,
+    Todo, TodoState,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -57,6 +58,8 @@ pub(crate) enum Step {
         call: String,
         why: Option<String>,
     },
+    /// Antigravity's list of its own work, whole.
+    Todos(Vec<Todo>),
 }
 
 impl Step {
@@ -88,6 +91,8 @@ pub(crate) struct Translator {
     calls: HashMap<String, Call>,
     /// With whether they failed.
     launches: HashMap<String, bool>,
+    /// Calls of [`TODOS_TOOL`], which show as the list they say.
+    todo_calls: HashSet<String>,
     keys: u64,
 }
 
@@ -112,11 +117,15 @@ struct Shown {
 
 const UNTITLED: &str = "Tool call";
 
+/// Antigravity says its list of its own work only by calling this tool, never by the protocol's `plan` update.
+const TODOS_TOOL: &str = "Run update_steps";
+
 pub(crate) const UNSAID: &str = "Antigravity has not said what this would run.";
 
 impl Translator {
     pub(crate) fn new(session: &str) -> Self {
-        Self { session: session.to_owned(), streaming: None, calls: HashMap::new(), launches: HashMap::new(), keys: 0 }
+        let (calls, launches, todo_calls) = (HashMap::new(), HashMap::new(), HashSet::new());
+        Self { session: session.to_owned(), streaming: None, calls, launches, todo_calls, keys: 0 }
     }
 
     fn key(&mut self) -> Key {
@@ -205,6 +214,9 @@ impl Translator {
     /// What a later update says of its title or input is still kept. A call that starts subagents, as its first update
     /// says, shows as them instead, which only its failure ends.
     fn call(&mut self, update: CallUpdate, steps: &mut Vec<Step>) {
+        if self.todos(&update, steps) {
+            return;
+        }
         let failed = matches!(update.status, Some(Status::Failed));
         if let Some(ended) = self.launches.get_mut(&update.id) {
             if failed && !std::mem::replace(ended, true) {
@@ -287,6 +299,42 @@ impl Translator {
             steps.push(Step::Attach { key, media_type, content });
         }
         steps.push(if failed { Step::Fail { key } } else { Step::Complete { key } });
+    }
+
+    /// Whether the update is of a call of [`TODOS_TOOL`], which shows as the list its input says and as no call. Its
+    /// updates after the first may name it by its id alone.
+    fn todos(&mut self, update: &CallUpdate, steps: &mut Vec<Step>) -> bool {
+        let named = update.title.as_deref() == Some(TODOS_TOOL)
+            && update.kind.as_deref().is_none_or(|kind| kind == "other")
+            && !self.calls.contains_key(&update.id);
+        if !named && !self.todo_calls.contains(&update.id) {
+            return false;
+        }
+        self.todo_calls.insert(update.id.clone());
+        #[derive(Deserialize)]
+        struct Said {
+            steps: Vec<Maybe<Entry>>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            title: String,
+            #[serde(default)]
+            status: String,
+        }
+        let Some(said) = update.raw_input.as_ref().and_then(|input| serde_json::from_str::<Said>(&input.json).ok())
+        else {
+            return true;
+        };
+        let todo = |entry: Entry| {
+            let state = match entry.status.as_str() {
+                "done" | "completed" => TodoState::Done,
+                "in_progress" => TodoState::InProgress,
+                _ => TodoState::Pending,
+            };
+            Some(Todo { text: entry.title, state }).filter(|todo| !todo.text.trim().is_empty())
+        };
+        steps.push(Step::Todos(said.steps.into_iter().filter_map(expected).filter_map(todo).collect()));
+        true
     }
 
     pub(crate) fn permission(&mut self, params: Option<&RawValue>) -> Result<Asked, String> {

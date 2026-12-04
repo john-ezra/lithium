@@ -27,6 +27,7 @@ mod linear;
 mod machines;
 mod naming;
 mod projects;
+mod pull_requests;
 mod remembered;
 mod schedules;
 mod scratch;

@@ -3,7 +3,9 @@
 //! rather than act on it.
 
 use crate::agents::elapsed;
+use crate::blocks::code_blocks;
 use crate::click::{Clicked, Clicks};
+use crate::comments;
 use crate::find::{self, Look};
 use crate::fit::{
     broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
@@ -15,10 +17,10 @@ use crate::machine::{Children, ThreadAt};
 use crate::steps::{self, Fold, Run};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
 use crate::window::Window;
-use crate::{attach, input, page};
+use crate::{attach, input, page, todos};
 use lithium_protocol::{
     Answer, Attachment, ClientMessage, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
-    TaskStatus, Thread, ThreadEvent, ThreadId,
+    TaskStatus, Thread, ThreadEvent, ThreadId, Todo,
 };
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -27,6 +29,7 @@ use opentui::style::Span;
 use opentui::widget::{InlineSpan, MarkdownColors};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -43,6 +46,9 @@ pub enum Key {
 /// Sent when the conversation is scrolled away from its end or back to it, or comes to be longer than its rows or no
 /// longer.
 pub struct Scrolled;
+
+/// Writes the system clipboard, saying whether it took the text.
+pub type Clipboard = Rc<dyn Fn(&App, &str) -> bool>;
 
 pub struct Conversation {
     /// For the timer that has the answer keys act.
@@ -93,6 +99,13 @@ pub struct Conversation {
     /// Seconds since the Unix epoch.
     now: Rc<dyn Fn() -> u64>,
     marked: Option<Mark>,
+    /// Whether what is marked was copied, until the mark moves.
+    copied: Option<(Mark, bool)>,
+    clipboard: Clipboard,
+    /// By reply, once it has ended: which of its top-level blocks each code block at its top is.
+    codes: HashMap<ItemId, Vec<usize>>,
+    /// Behind the code block marked, in its reply's column, where the block's own background leaves it showing beside.
+    band: View,
     opened: HashSet<ItemId>,
     /// By the step that leads each.
     opened_runs: HashSet<ItemId>,
@@ -115,6 +128,7 @@ pub struct Conversation {
 
 impl Conversation {
     /// Not on screen until [`Conversation::set_showing`] says it is, nor given rows until [`Conversation::fit`].
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         app: &App,
         room: &Room,
@@ -123,8 +137,10 @@ impl Conversation {
         children: Children,
         clicks: &Clicks,
         now: Rc<dyn Fn() -> u64>,
+        clipboard: Clipboard,
     ) -> Rc<RefCell<Self>> {
         let column = View::new(app).column().gap(1);
+        let band = View::new(app).absolute().z_index(-1).position(Edge::Left, 0).position(Edge::Right, 0);
         let starting = Text::new(app, "").padding_edge(Edge::Left, INDENT).visible(false);
         let waiting = View::new(app).column().gap(1).visible(false);
         // Never focused, so that a click in the conversation leaves the keyboard with the message box.
@@ -166,6 +182,10 @@ impl Conversation {
                 children,
                 now,
                 marked: None,
+                copied: None,
+                clipboard,
+                codes: HashMap::new(),
+                band,
                 opened: HashSet::new(),
                 opened_runs: HashSet::new(),
                 steps: Window::new(clicks),
@@ -359,6 +379,7 @@ impl Conversation {
         for group in 0..self.groups.len() {
             self.draw_group(app, group);
         }
+        self.once_laid_out(app, Self::place_band);
     }
 
     fn draw_afresh(&mut self, app: &App) {
@@ -381,9 +402,11 @@ impl Conversation {
         self.drawn = 0;
         self.waiting.clear();
         self.waiting_messages.clear();
+        self.codes.clear();
         self.add_new(app);
         self.lay_out(app);
         self.follow_asking(app);
+        self.once_laid_out(app, Self::place_band);
     }
 
     pub fn retheme(&mut self, app: &App) {
@@ -456,7 +479,8 @@ impl Conversation {
         let (running, starting) = (self.thread.running_turn, self.thread.starting.as_deref());
         let given = self.thread.next_waiting().map(|message| message.id).filter(|_| running.is_none());
         for (row, message) in self.waiting_messages.iter_mut().zip(waiting) {
-            let text = wake_line(app, &self.thread, message.id).unwrap_or_else(|| message.text.clone());
+            let text =
+                wake_line(app, &self.thread, message.id).unwrap_or_else(|| comments::shown(&message.text).to_owned());
             let edited = editing == Some(row.id);
             let label = match (edited, message.held, starting) {
                 (true, ..) => "editing",
@@ -667,6 +691,9 @@ impl Conversation {
                 }
                 let typed = Text::new(app, "");
                 column.add(&typed);
+                if !item.text.trim().is_empty() {
+                    self.steps.text(&column, [Mark::Message(item.id)], |_| 0);
+                }
                 Body::Plain(typed)
             }
             ItemKind::AssistantText => {
@@ -675,7 +702,7 @@ impl Conversation {
                 column.add(&markdown);
                 Body::Markdown(markdown, 0)
             }
-            ItemKind::ToolCall | ItemKind::Thinking => {
+            ItemKind::ToolCall | ItemKind::Thinking | ItemKind::Todos => {
                 let view = View::new(app).column();
                 let lines = Lines::new(app, &view);
                 self.steps.row(&lines.row, Mark::Step(item.id));
@@ -755,7 +782,7 @@ impl Conversation {
         self.redrawn.push(id);
         match body {
             Body::Plain(text) => {
-                text.set_text(item.text.as_str());
+                text.set_text(shown_text(item));
             }
             Body::Note(text) => {
                 text.set_text(printable(&item.text));
@@ -772,6 +799,19 @@ impl Conversation {
                 }
                 *held = item.text.len();
                 markdown.streaming(item.state == ItemState::Open);
+                if item.state != ItemState::Open && !item.text.trim().is_empty() && !self.codes.contains_key(&id) {
+                    let blocks: Vec<usize> = code_blocks(&item.text).iter().map(|code| code.block).collect();
+                    let marks = iter::once(Mark::Message(id)).chain((0..blocks.len()).map(|at| Mark::Code(id, at)));
+                    let (markdown, under) = (markdown.clone(), blocks.clone());
+                    self.steps.text(column, marks, move |y| {
+                        let y = f64::from(y) - markdown.rect().screen_y;
+                        let holds = |block: &usize| {
+                            block_place(&markdown, *block).is_some_and(|(above, rows)| y >= above && y < above + rows)
+                        };
+                        under.iter().position(holds).map_or(0, |at| at + 1)
+                    });
+                    self.codes.insert(id, blocks);
+                }
             }
             Body::Step(_) | Body::Request { .. } | Body::Question { .. } => {
                 if let Body::Step(Step { thought: Some(Thought { markdown, held, .. }), .. }) = body {
@@ -792,6 +832,10 @@ impl Conversation {
                 };
                 draw_rows(body, app, item, open_request_about(thread, id), &drawing);
             }
+        }
+        if let Body::Plain(_) | Body::Markdown(..) = body {
+            let unmarked = if let Body::Plain(_) = body { theme.surface } else { Color::TRANSPARENT };
+            column.bg(if self.marked == Some(Mark::Message(id)) { theme.highlight_bg } else { unmarked });
         }
         if let Body::Plain(_) | Body::Note(_) | Body::Wake(_) | Body::Failure(_) | Body::Markdown(..) = body {
             for attachment in &item.attachments[*attached..] {
@@ -851,7 +895,7 @@ impl Conversation {
             self.hold_place(app, held);
         }
         let marked = match self.marked {
-            Some(Mark::Step(id) | Mark::Run(id)) if self.hidden(id) => {
+            Some(Mark::Step(id) | Mark::Run(id) | Mark::Message(id) | Mark::Code(id, _)) if self.hidden(id) => {
                 self.folded.get(&id).map(|&under| Mark::Fold(under))
             }
             Some(Mark::Fold(under)) if !self.fold_lines.contains_key(&under) => None,
@@ -1322,6 +1366,11 @@ impl Conversation {
     }
 
     pub fn point(&mut self, app: &App, row: Clicked) -> Option<Key> {
+        if let Some(mark @ (Mark::Message(_) | Mark::Code(..))) = self.steps.pointed(row) {
+            // Marked, so that what was copied shows.
+            self.put_mark(app, Some(mark));
+            return Some(self.copy(app, mark));
+        }
         if let Some(mark) = self.steps.pointed(row) {
             return Some(self.open_or_close(app, mark));
         }
@@ -1415,6 +1464,8 @@ impl Conversation {
                 && body.shows(item)
             {
                 marks.push(Mark::Step(item.id));
+            } else if !self.hidden(item.id) {
+                marks.extend(self.message_marks(item));
             }
             if self.fold_lines.contains_key(&item.id) {
                 marks.push(Mark::Fold(item.id));
@@ -1423,6 +1474,22 @@ impl Conversation {
         }
         marks.extend(self.card_marks(None));
         marks
+    }
+
+    /// A message of the user's with words to copy, and a reply once it has ended, with its code blocks.
+    fn message_marks(&self, item: &Item) -> Vec<Mark> {
+        match self.items.get(&item.id) {
+            Some(Shown::Own { body: Body::Plain(_), .. }) if !item.text.trim().is_empty() => {
+                vec![Mark::Message(item.id)]
+            }
+            Some(Shown::Own { body: Body::Markdown(..), .. }) => match self.codes.get(&item.id) {
+                Some(codes) => iter::once(Mark::Message(item.id))
+                    .chain((0..codes.len()).map(|at| Mark::Code(item.id, at)))
+                    .collect(),
+                None => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
     }
 
     fn card_marks(&self, after: Option<ItemId>) -> Vec<Mark> {
@@ -1455,14 +1522,32 @@ impl Conversation {
                 Some(Shown::Own { body: Body::Step(step), .. }) => Some(&step.lines.line),
                 _ => None,
             },
+            Mark::Message(_) | Mark::Code(..) => None,
         }
     }
 
-    /// As of the last frame.
+    /// On the screen as of the last frame: its first row, and how many it takes.
+    fn rows_of(&self, mark: Mark) -> Option<(f64, f64)> {
+        let rect = match mark {
+            Mark::Message(id) => match self.items.get(&id)? {
+                Shown::Own { column, .. } => column.rect(),
+                Shown::Through(_) => return None,
+            },
+            Mark::Code(id, at) => {
+                let Shown::Own { body: Body::Markdown(markdown, _), .. } = self.items.get(&id)? else { return None };
+                let (above, rows) = block_place(markdown, *self.codes.get(&id)?.get(at)?)?;
+                return Some((markdown.rect().screen_y + above, rows));
+            }
+            mark => self.line_of(mark)?.rect(),
+        };
+        Some((rect.screen_y, f64::from(rect.height)))
+    }
+
+    /// Any of it, as of the last frame.
     fn in_sight(&self, mark: Mark) -> bool {
-        let Some(line) = self.line_of(mark) else { return false };
-        let (line, sight) = (line.rect(), self.scroll.rect());
-        line.screen_y >= sight.screen_y && line.screen_y < sight.screen_y + f64::from(sight.height)
+        let Some((top, rows)) = self.rows_of(mark) else { return false };
+        let sight = self.scroll.rect();
+        top < sight.screen_y + f64::from(sight.height) && top + rows > sight.screen_y
     }
 
     fn mark(&mut self, app: &App, mark: Option<Mark>) {
@@ -1471,6 +1556,7 @@ impl Conversation {
     }
 
     fn put_mark(&mut self, app: &App, mark: Option<Mark>) {
+        self.copied = None;
         if let Some(was) = std::mem::replace(&mut self.marked, mark) {
             self.draw_marked(app, was);
         }
@@ -1479,10 +1565,13 @@ impl Conversation {
         }
     }
 
+    /// The least scroll that shows it, or its top where it is taller than the conversation's rows.
     fn mark_in_sight(&self) {
-        if let Some(line) = self.marked.and_then(|mark| self.line_of(mark)) {
-            self.scroll.scroll_into_view(line);
-        }
+        let Some((top, rows)) = self.marked.and_then(|mark| self.rows_of(mark)) else { return };
+        let sight = self.scroll.rect();
+        let (start, room) = (sight.screen_y, f64::from(sight.height));
+        let by = if top < start || rows > room { top - start } else { (top + rows - start - room).max(0.0) };
+        self.scroll.scroll_by(0.0, by);
     }
 
     fn draw_marked(&mut self, app: &App, mark: Mark) {
@@ -1496,7 +1585,35 @@ impl Conversation {
                 }
             }
             Mark::Card(task) => self.draw_card(app, task),
+            Mark::Message(id) => self.draw(app, id),
+            Mark::Code(..) => self.place_band(app),
         }
+    }
+
+    /// As the last frame laid the reply out.
+    fn place_band(&self, app: &App) {
+        let placed = match self.marked {
+            Some(Mark::Code(id, at)) => {
+                match (self.items.get(&id), self.codes.get(&id).and_then(|codes| codes.get(at))) {
+                    (Some(Shown::Own { column, body: Body::Markdown(markdown, _), .. }), Some(&block)) => {
+                        block_place(markdown, block).map(|(above, rows)| (column, markdown, above, rows))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some((column, markdown, above, rows)) = placed else {
+            self.band.visible(false);
+            return;
+        };
+        if !self.band.parent().is_some_and(|parent| parent.is(column)) {
+            self.band.detach();
+            column.add(&self.band);
+        }
+        let top = markdown.rect().screen_y - column.rect().screen_y + above;
+        let band = self.band.position(Edge::Top, top as u16).height(rows as u16);
+        band.bg(app.theme().highlight_bg).visible(true);
     }
 
     fn open_or_close(&mut self, app: &App, mark: Mark) -> Key {
@@ -1505,16 +1622,13 @@ impl Conversation {
 
     /// A conversation at its end would otherwise follow what grew to its new end, and take the line out of sight.
     fn holding_mark<R>(&mut self, app: &App, mark: Option<Mark>, change: impl FnOnce(&mut Self, &App) -> R) -> R {
-        let held = mark.and_then(|mark| {
-            let line = self.line_of(mark)?;
-            Some((mark, line.rect().screen_y - self.scroll.rect().screen_y))
-        });
+        let held = mark.and_then(|mark| Some((mark, self.rows_of(mark)?.0 - self.scroll.rect().screen_y)));
         let changed = change(self, app);
         if let Some((mark, below)) = held {
             self.once_laid_out(app, move |conversation, _| {
-                let Some(line) = conversation.line_of(mark) else { return };
+                let Some((row, _)) = conversation.rows_of(mark) else { return };
                 let top = conversation.scroll.content_view().rect().screen_y;
-                conversation.scroll.scroll_to(0.0, (line.rect().screen_y - top - below).max(0.0).floor());
+                conversation.scroll.scroll_to(0.0, (row - top - below).max(0.0).floor());
             });
         }
         changed
@@ -1544,6 +1658,7 @@ impl Conversation {
             }
             Mark::Step(step) => step,
             Mark::Card(task) => return self.child(task).map_or(Key::Taken, Key::OpensBeside),
+            Mark::Message(_) | Mark::Code(..) => return self.copy(app, mark),
         };
         let mut asks = Vec::new();
         if self.opened.remove(&call) {
@@ -1570,6 +1685,20 @@ impl Conversation {
         }
         self.draw(app, call);
         if asks.is_empty() { Key::Taken } else { Key::Sends(asks) }
+    }
+
+    fn copy(&mut self, app: &App, mark: Mark) -> Key {
+        let text = match mark {
+            Mark::Message(id) => item(&self.thread, id).map(|item| shown_text(item).to_owned()),
+            Mark::Code(id, at) => {
+                item(&self.thread, id).and_then(|item| Some(code_blocks(&item.text).into_iter().nth(at)?.code))
+            }
+            _ => None,
+        };
+        if let Some(text) = text {
+            self.copied = Some((mark, (self.clipboard)(app, &text)));
+        }
+        Key::Taken
     }
 
     pub fn took_content(&mut self, app: &App, sha256: ContentHash, content: Result<&str, &str>) {
@@ -1605,6 +1734,11 @@ impl Conversation {
     pub fn steps_hints(&self) -> Option<Vec<Hint>> {
         let (enter, thread) = match self.marked? {
             Mark::Card(_) => ("open", Some(Hint::own("ctrl+enter", "open thread"))),
+            mark @ (Mark::Message(_) | Mark::Code(..)) => match self.copied {
+                Some((copied, true)) if copied == mark => ("copied", None),
+                Some((copied, false)) if copied == mark => ("could not copy", None),
+                _ => ("copy", None),
+            },
             _ => ("open or close", None),
         };
         let hints =
@@ -1695,7 +1829,7 @@ impl Conversation {
         let mut finding = Finding { matches: Vec::new(), at: None, marking, hooked: Vec::new() };
         for item in &self.thread.items {
             // Text holding no match holds none as it reads.
-            let ranges = find::occurrences(&item.text, &finding.marking.borrow().sought);
+            let ranges = find::occurrences(shown_text(item), &finding.marking.borrow().sought);
             if ranges.is_empty() {
                 continue;
             }
@@ -1768,7 +1902,7 @@ impl Conversation {
             if let (Some(Shown::Own { body: Body::Plain(text), .. }), Some(item)) =
                 (self.items.get(&found), item(&self.thread, found))
             {
-                text.set_text(item.text.as_str());
+                text.set_text(shown_text(item));
             }
         }
     }
@@ -1795,10 +1929,15 @@ impl Conversation {
         match self.items.get(&id) {
             Some(Shown::Own { body: Body::Plain(text), .. }) => {
                 let marking = finding.marking.borrow();
-                let ranges = find::occurrences(&item.text, &marking.sought);
+                let ranges = find::occurrences(shown_text(item), &marking.sought);
                 let active = marking.active.filter(|(at, _)| *at == id).map(|(_, nth)| nth);
-                let pieces =
-                    find::marked(vec![Span::raw(item.text.clone())], |piece| piece, &ranges, active, &marking.look);
+                let pieces = find::marked(
+                    vec![Span::raw(shown_text(item).to_owned())],
+                    |piece| piece,
+                    &ranges,
+                    active,
+                    &marking.look,
+                );
                 text.set_text(pieces);
             }
             Some(Shown::Own { body: Body::Markdown(markdown, _), .. }) if finding.hooked.contains(&id) => {
@@ -1965,6 +2104,10 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: 
                 thought.whole.visible(opened);
                 return;
             }
+            if item.kind == ItemKind::Todos {
+                lines.show_todos(app, room, &item.todos, opened, theme);
+                return;
+            }
             let Some(request) = open else {
                 let output = if item.state == ItemState::Failed { theme.error } else { theme.muted };
                 if opened {
@@ -2003,6 +2146,8 @@ fn call_mark(state: ItemState, theme: &Theme) -> Span<'static> {
 
 const THOUGHT: &str = "∴";
 
+const TODOS: &str = "≡";
+
 const THOUGHT_ROWS: usize = 2;
 
 /// A fold's line by the message it shows under, and a run's by the step that leads it.
@@ -2014,6 +2159,19 @@ enum Mark {
     /// By its first task.
     Group(u32),
     Card(u32),
+    Message(ItemId),
+    /// Counted among the code blocks at the reply's top.
+    Code(ItemId, usize),
+}
+
+/// Where a reply's top-level block is, from the reply's top, and how many rows it takes. OpenTUI gives each block's rows
+/// on the screen cut off at its top edge, but whole in number, so they are counted down from the first: blocks stand
+/// one row apart.
+fn block_place(markdown: &Markdown, block: usize) -> Option<(f64, f64)> {
+    let rows = markdown.block_rows();
+    let taken = |rows: &std::ops::Range<u32>| f64::from(rows.end - rows.start);
+    let above = rows.get(..block)?.iter().map(|rows| taken(rows) + 1.0).sum();
+    Some((above, taken(rows.get(block)?)))
 }
 
 /// How many of `was` are the same as `is` at their start, and then how many more at their end.
@@ -2343,7 +2501,8 @@ impl Body {
         match self {
             Body::Markdown(..) => !item.text.trim().is_empty() || !item.attachments.is_empty(),
             Body::Step(Step { thought: Some(_), .. }) => !item.text.trim().is_empty(),
-            Body::Plain(_) => !item.text.is_empty() || !item.attachments.is_empty(),
+            Body::Step(_) if item.kind == ItemKind::Todos => !item.todos.is_empty(),
+            Body::Plain(_) => !shown_text(item).is_empty() || !item.attachments.is_empty(),
             Body::Note(_)
             | Body::Wake(_)
             | Body::Failure(_)
@@ -2564,6 +2723,31 @@ impl Lines {
         self.under.visible(true);
     }
 
+    /// As T3 Code's row for the list: how many are done and the one at hand, opening to every one.
+    fn show_todos(&self, app: &App, room: usize, todos: &[Todo], opened: bool, theme: &Theme) {
+        // One text, so that the current task is what gives way, from its end, and the count always shows.
+        let mut said = format!("{} {}/{}", todos::HEADING, todos::done(todos), todos.len());
+        if let Some(current) = todos::current(todos) {
+            said = format!("{said} · {}", current.text);
+        }
+        self.show(app, room, TODOS.fg(theme.muted), &said, "", true);
+        self.under.visible(opened);
+        if !opened {
+            return;
+        }
+        let room = room.saturating_sub(GLANCE_INDENT.into());
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for todo in todos {
+            let mark = todos::mark(todo.state, theme);
+            let indent = columns(app, &mark.content) + 1;
+            let rows = wrapped(app, &one_line(app, &todo.text), room.saturating_sub(indent).max(1));
+            let text = rows.join(&format!("\n{}", " ".repeat(indent)));
+            spans.extend([if spans.is_empty() { "".into() } else { "\n".into() }, mark]);
+            spans.push(format!(" {text}").fg(todos::color(todo.state, theme)));
+        }
+        self.under.set_text(spans);
+    }
+
     fn glance(&self, app: &App, room: usize, attachments: &[Attachment], color: Color) {
         let room = room.saturating_sub(GLANCE_INDENT.into());
         let glance: Vec<String> = attachments.iter().flat_map(glance).map(|line| cut_end(app, &line, room)).collect();
@@ -2627,6 +2811,14 @@ fn row(app: &App, room: usize, mark: &str, text: &str, note: &str) -> (String, S
         .collect();
     let rest = if parts.is_empty() { String::new() } else { format!(" {}", parts.join(" · ")) };
     (shown, rest)
+}
+
+/// A message the user sent shows without its comments' envelope; any other item's text shows as it is.
+fn shown_text(item: &Item) -> &str {
+    match item.kind {
+        ItemKind::UserMessage => comments::shown(&item.text),
+        _ => &item.text,
+    }
 }
 
 fn glance(attachment: &Attachment) -> Vec<String> {
@@ -2702,6 +2894,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         ThreadEvent::TextAppended { item, .. }
         | ThreadEvent::AttachmentAdded { item, .. }
         | ThreadEvent::InputGiven { item, .. }
+        | ThreadEvent::TodosChanged { item, .. }
         | ThreadEvent::ItemCompleted { item, .. }
         | ThreadEvent::ItemFailed { item, .. }
         | ThreadEvent::Answered { item, .. }
@@ -3983,6 +4176,38 @@ mod tests {
         assert!(in_order(&closed, &["line 6", "✓ Read"]), "not closed:\n{closed}");
         assert!(!closed.contains("offset"), "input shown closed:\n{closed}");
         assert_eq!(sent.borrow().len(), 1, "a key that chose asked for more: {:?}", sent.borrow());
+    }
+
+    #[test]
+    fn the_code_block_or_message_marked_is_what_is_copied() {
+        let (app, _) = screen_of_height(40);
+        let reply = "Totals:\n| crate | lines |\n|---|---|\n| tui | 9 |\n```sh\ncargo build\ncargo test\n```\n\n\
+                     1. In a list:\n\n   ```\n   nested\n   ```\n\n> Then:\n\n```rust\nfn main() {}\n```\n\nDone.";
+        for message in [
+            started(6, ItemKind::AssistantText, reply),
+            event(ThreadEvent::ItemCompleted { item: ItemId(6), at: None }),
+        ] {
+            app.proxy().send(message).unwrap();
+        }
+        app.render();
+        let marked_rows = || {
+            let (frame, highlight) = (app.render(), app.app().theme().highlight_bg);
+            let marked = |y| (0..frame.width).any(|x| frame.cell(x, y).is_some_and(|cell| cell.bg == highlight));
+            (0..frame.height).filter(|y| marked(*y)).map(|y| frame.row(y).trim().to_owned()).collect::<Vec<_>>()
+        };
+
+        app.press("alt+v");
+        let last = marked_rows();
+        app.press("enter");
+        app.press("up");
+        let first = marked_rows();
+        app.press("enter");
+        app.press("up");
+        app.press("enter");
+
+        assert_eq!(last, ["fn main() {}"]);
+        assert_eq!(first, ["cargo build", "cargo test"]);
+        assert_eq!(copied(), ["fn main() {}", "cargo build\ncargo test", reply]);
     }
 
     #[test]

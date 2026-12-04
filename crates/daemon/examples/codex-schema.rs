@@ -37,6 +37,7 @@ const UNIONS: &[(&str, &[&str])] = &[
             "item/fileChange/requestApproval",
             "item/permissions/requestApproval",
             "mcpServer/elicitation/request",
+            "item/tool/requestUserInput",
         ],
     ),
     (
@@ -56,6 +57,7 @@ const UNIONS: &[(&str, &[&str])] = &[
             "thread/goal/updated",
             "thread/goal/cleared",
             "thread/tokenUsage/updated",
+            "turn/plan/updated",
         ],
     ),
 ];
@@ -77,6 +79,7 @@ const ANSWERS: &[&str] = &[
     "FileChangeRequestApprovalResponse",
     "PermissionsRequestApprovalResponse",
     "McpServerElicitationRequestResponse",
+    "ToolRequestUserInputResponse",
     "JSONRPCError",
 ];
 

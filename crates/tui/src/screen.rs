@@ -11,11 +11,12 @@ use crate::changes::{Asked, Changes};
 use crate::child::ChildPane;
 use crate::chooser::{self, Chooser, Choosing, Chose, Part};
 use crate::click::{Click, Clicked, Clicks, Pointed};
+use crate::comments::{self, Comment};
 use crate::composer::{self, Label};
-use crate::conversation::{self, Conversation, Delegated, Editing, Key, Scrolled};
+use crate::conversation::{self, Clipboard, Conversation, Delegated, Editing, Key, Scrolled};
 use crate::details::{self, Details};
 use crate::dialog::{self, Layer};
-use crate::drafts::Drafts;
+use crate::drafts::{Drafts, Written};
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
 use crate::frame::{self, Area, Column, Columns, Room};
@@ -48,9 +49,10 @@ use crate::writer::{WriterPage, Wrote};
 use lithium_protocol::machines::{MachinesRequest, Member, UnusedCode};
 use lithium_protocol::{
     Account, Answer, BranchList, ClientMessage, ContentHash, DaemonMessage, DefaultModel, Defaults, GitStanding, Head,
-    ItemId, ItemKind, ModelList, NewWorktree, OptionValue, Organize, Project, ProjectId, PullRequestDetail,
-    PullRequestLink, PullRequestSnapshot, Remembered, Reply, RuntimeMode, ScheduleAct, ScheduledTask, Selection,
-    SendId, Task, TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Upload,
+    ItemId, ItemKind, ModelList, NewWorktree, OptionValue, Organize, Project, ProjectId, PullRequestAct,
+    PullRequestActed, PullRequestDetail, PullRequestLink, PullRequestSnapshot, Remembered, Reply, RuntimeMode,
+    ScheduleAct, ScheduledTask, Selection, SendId, Task, TaskStatus, TerminalNumber, Thread, ThreadEvent, ThreadId,
+    ThreadState, ThreadSummary, Upload,
 };
 use opentui::input::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use opentui::native::{ClipboardOutcome, EditorQuery, WrapMode};
@@ -83,6 +85,7 @@ pub fn build(
     keys: Keys,
     interface: Interface,
     now: impl Fn() -> u64 + 'static,
+    clipboard: impl Fn(&App, &str) -> bool + 'static,
     send: impl FnMut(Machine, ClientMessage) -> bool + 'static,
     reach: Box<dyn Reach>,
 ) {
@@ -171,6 +174,7 @@ pub fn build(
         .child(&body)
         .child(&foot);
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
+    let clipboard: Clipboard = Rc::new(clipboard);
     let keys = Rc::new(RefCell::new(keys));
     let list = List::new(app, &threads, home.clone(), machines.clone(), keys.clone(), &clicks, {
         let now = now.clone();
@@ -235,17 +239,21 @@ pub fn build(
                 Children::new(on, machines.clone(), models.clone()),
                 &clicks,
                 now.clone(),
+                clipboard.clone(),
             ))
         }
         Start::New { agent, folder } => Shown::New(New::named(agent, folder)),
         Start::Home { agent } => Shown::New(New::named(agent, String::new())),
     };
+    let mut comments = Vec::new();
     match &shown {
         Shown::Thread(conversation) => {
             let conversation = conversation.borrow();
             body.add(&conversation.view);
             if let Some(started_by) = conversation.thread().started_by {
-                message.set_text(kept.read(started_by));
+                let written = kept.read(started_by);
+                message.set_text(written.text);
+                comments = written.comments;
             }
         }
         Shown::New(_) => {
@@ -283,6 +291,7 @@ pub fn build(
         launcher,
         child_panes: HashMap::new(),
         pull_request_panes: HashMap::new(),
+        pull_request_panes_closed: HashMap::new(),
         pull_requests_asked: 0,
         rooms,
         rules,
@@ -326,6 +335,7 @@ pub fn build(
         detailed: Cell::new(false),
         previous_agents: None,
         now,
+        clipboard,
         composer,
         message_box,
         footer,
@@ -347,6 +357,7 @@ pub fn build(
         runs_alone,
         message: message.clone(),
         attached: Vec::new(),
+        comments,
         tray,
         others,
         others_row,
@@ -569,7 +580,8 @@ pub fn build(
     app.on_key_capture({
         let screen = screen.clone();
         move |cx, key| {
-            if screen.borrow_mut().key(cx.app(), key) {
+            let mut screen = screen.borrow_mut();
+            if screen.key(cx.app(), key) || screen.holds_tab(key) {
                 cx.stop_propagation();
             }
         }
@@ -783,8 +795,10 @@ struct Starting {
     /// `None` where its agent does not take the user's choice.
     selection: Option<Box<Selection>>,
     worktree: Option<NewWorktree>,
+    /// As typed, without its comments.
     first: String,
     files: Vec<Upload>,
+    comments: Vec<Comment>,
     first_id: SendId,
     then_new: bool,
     alone: bool,
@@ -795,17 +809,18 @@ impl Starting {
         (agent, selection): (Option<String>, Option<Selection>),
         worktree: Option<NewWorktree>,
         first: &str,
-        files: Vec<Upload>,
+        (files, comments): (Vec<Upload>, Vec<Comment>),
     ) -> io::Result<Self> {
         let (start, first_id) = (SendId::new()?, SendId::new()?);
         let selection = selection.map(Box::new);
         let first = first.to_owned();
-        Ok(Self { start, agent, selection, worktree, first, files, first_id, then_new: false, alone: false })
+        let then_new = false;
+        Ok(Self { start, agent, selection, worktree, first, files, comments, first_id, then_new, alone: false })
     }
 
     fn message(&self, folder: &str) -> ClientMessage {
         let (agent, folder, worktree) = (self.agent.clone(), folder.to_owned(), self.worktree.clone());
-        let first = self.alone.then(|| self.first.clone());
+        let first = self.alone.then(|| comments::sent(&self.first, &self.comments));
         ClientMessage::Start { agent, folder, worktree, first, send_id: self.start }
     }
 }
@@ -814,8 +829,10 @@ impl Starting {
 /// repeat.
 struct Submitted {
     send_id: SendId,
+    /// As typed, without its comments.
     text: String,
     files: Vec<Upload>,
+    comments: Vec<Comment>,
     selection: Option<Selection>,
     /// Joins this turn if it still runs, and else waits for its own.
     steer: Option<ItemId>,
@@ -824,7 +841,8 @@ struct Submitted {
 
 impl Submitted {
     fn message(&self, thread: ThreadId) -> ClientMessage {
-        let (text, send_id, selection, steer) = (self.text.clone(), self.send_id, self.selection.clone(), self.steer);
+        let (send_id, selection, steer) = (self.send_id, self.selection.clone(), self.steer);
+        let text = comments::sent(&self.text, &self.comments);
         ClientMessage::Send { thread, text, send_id, selection, steer, attachments: self.files.clone() }
     }
 }
@@ -848,6 +866,7 @@ enum Edited {
 struct Kept {
     text: String,
     files: Vec<Upload>,
+    comments: Vec<Comment>,
     whose: String,
 }
 
@@ -856,6 +875,7 @@ struct Draft {
     /// With an `edit`, what the box held before that edit began.
     text: String,
     files: Vec<Upload>,
+    comments: Vec<Comment>,
     notes: Vec<String>,
     edit: Option<Edit>,
 }
@@ -987,6 +1007,9 @@ struct Screen {
     child_panes: HashMap<ThreadAt, ChildPane>,
     /// One for each pull request's pane open.
     pull_request_panes: HashMap<PullRequestId, PullRequestPane>,
+    /// Those closed, which open again as they were, so that what was being written and the answer to an act outlive
+    /// closing them, as T3 Code keeps its forms mounted.
+    pull_request_panes_closed: HashMap<PullRequestId, PullRequestPane>,
     pull_requests_asked: u64,
     rooms: Rooms,
     rules: Text,
@@ -1038,6 +1061,7 @@ struct Screen {
     previous_agents: Option<ThreadAt>,
     /// Seconds since the Unix epoch.
     now: Rc<dyn Fn() -> u64>,
+    clipboard: Clipboard,
     composer: View,
     message_box: View,
     footer: composer::Row,
@@ -1056,6 +1080,8 @@ struct Screen {
     below: View,
     message: Textarea,
     attached: Vec<Upload>,
+    /// On the thread's changes, for its next message.
+    comments: Vec<Comment>,
     tray: Text,
     subagent_bar: View,
     subagent_lead: Text,
@@ -1401,12 +1427,13 @@ impl Screen {
                 }
                 self.follow_edit(app);
                 // Words sent as a reply, or with a denial, leave the box only once the thread has taken them, so an
-                // answer refused loses nothing typed.
+                // answer refused loses nothing typed. What is attached waits for a message, which an answer is not.
                 if let ThreadEvent::Replied { reply: Reply::Wrote(words), .. }
                 | ThreadEvent::Answered { answer: Answer::DenyWith(words), .. } = event
                     && self.message.text() == *words
                 {
-                    self.empty_box();
+                    self.message.set_text("");
+                    self.follow_menu(false);
                 }
                 self.refresh(app);
                 match event {
@@ -1415,6 +1442,10 @@ impl Screen {
                     }
                     ThreadEvent::PullRequestFound { found: Some(found) } if let Some(snapshot) = &found.snapshot => {
                         self.synced(app, PullRequestId::of(found), snapshot);
+                    }
+                    // Its pane offers to start or stop the watch by how the thread holds it.
+                    ThreadEvent::PullRequestWatched { host, repository, number, .. } => {
+                        self.draw_pull_request(app, PullRequestId::named(host, repository, *number));
                     }
                     _ => {}
                 }
@@ -1551,6 +1582,10 @@ impl Screen {
             }
             DaemonMessage::NoPullRequestDiff { request, reason, .. } => {
                 self.pull_request_changes_read(app, *request, Err(reason));
+            }
+            DaemonMessage::PullRequestActed { request, acted, .. } => self.pull_request_acted(app, *request, Ok(acted)),
+            DaemonMessage::PullRequestNotActed { request, reason, .. } => {
+                self.pull_request_acted(app, *request, Err(reason));
             }
             DaemonMessage::GitStatus { request, status, .. } => self.git_said(app, |actions| {
                 actions.status_read(*request, Ok(status));
@@ -1737,6 +1772,16 @@ impl Screen {
         self.visit();
     }
 
+    /// Tab moves the keyboard to the next widget shown, which from the comment being written or the message box beside
+    /// it is the other of the two, while the keys stay with the pane they were in.
+    fn holds_tab(&self, key: &KeyEvent) -> bool {
+        let in_a_box = match self.keys_in() {
+            Some(companion) => companion == Companion::Changes,
+            None => self.message.is_focused(),
+        };
+        (key.matches("tab") || key.matches("shift+tab")) && in_a_box && self.changes.writes()
+    }
+
     /// Says whether it took the key, which the message box then does not see.
     fn key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
@@ -1787,9 +1832,13 @@ impl Screen {
         if self.find.is_open() {
             return self.find_key(app, key);
         }
+        // The last chip shown goes, and the comments show after the files.
         if self.unattaches() && key.matches("backspace") {
-            self.attached.pop();
+            if self.comments.pop().is_none() {
+                self.attached.pop();
+            }
             self.refresh(app);
+            self.draw_companions(app);
             return true;
         }
         if self.edit_key(app, key) {
@@ -1818,7 +1867,7 @@ impl Screen {
             Shown::New(_) => return false,
         };
         let words = key.matches("enter") && !self.message.text().trim().is_empty();
-        if words && !self.attached.is_empty() && conversation.borrow().takes_words() {
+        if words && self.carries() && conversation.borrow().takes_words() {
             self.note("Send approval feedback without attachments or added context.".to_owned());
             self.refresh(app);
             return true;
@@ -1857,13 +1906,16 @@ impl Screen {
     }
 
     /// A click is the left button pressed and let go on the same thing with no text selected between, so that selecting
-    /// text to copy it is not taken for a click. The right button, which selects nothing, clicks only a thread's row.
+    /// text to copy it is not taken for a click. The right button, which selects nothing, clicks a thread's row, and
+    /// text, which is the left button's to select.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<Then> {
         self.touch(app);
         if self.over == Some(Over::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
             self.reveal(app);
         }
-        let on = self.clicks.under(event);
+        let right =
+            matches!(event.kind, MouseEventKind::Down(MouseButton::Right) | MouseEventKind::Up(MouseButton::Right));
+        let on = self.clicks.under(event).filter(|click| right || !matches!(click, Click::Text(_)));
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.refused.visible(false);
@@ -1874,6 +1926,9 @@ impl Screen {
                 return None;
             }
             MouseEventKind::Down(MouseButton::Right) => {
+                if let (Some(Click::Text(_)), Some(pane)) = (&on, self.pane_at(event)) {
+                    self.keys_to(app, pane);
+                }
                 self.pressed = Some((MouseButton::Right, on, (event.x, event.y)));
                 return None;
             }
@@ -1887,7 +1942,7 @@ impl Screen {
         if event.kind != MouseEventKind::Up(button) || pressed != on {
             return None;
         }
-        if button == MouseButton::Right {
+        if button == MouseButton::Right && !matches!(on, Some(Click::Text(_))) {
             self.right_click(app, event, on);
             return None;
         }
@@ -1931,7 +1986,7 @@ impl Screen {
         }
         match on {
             Some(Click::Key(key)) => Some(Then::Press(key)),
-            Some(Click::Row(row)) => Some(match self.point(app, row)? {
+            Some(Click::Row(row) | Click::Text(row)) => Some(match self.point(app, row)? {
                 Pointed::Press(key) => Then::Press(key),
                 Pointed::Marked => Then::Draw,
             }),
@@ -2223,7 +2278,7 @@ impl Screen {
             composer,
             turn,
             draft: matches!(self.shown, Shown::New(_)),
-            empty: composer && self.message.text().is_empty() && self.attached.is_empty() && !editing,
+            empty: composer && self.message.text().is_empty() && !self.carries() && !editing,
         }
     }
 
@@ -2528,7 +2583,7 @@ impl Screen {
                 let Shown::Thread(conversation) = &self.shown else { return };
                 let text = conversation.borrow_mut().edit_next(app, self.message.text());
                 if let Some(text) = text {
-                    self.message.set_text(text);
+                    self.message.set_text(comments::typed(&text));
                     self.refresh(app);
                 }
             }
@@ -2558,7 +2613,12 @@ impl Screen {
     }
 
     fn typed_any(&self) -> bool {
-        !self.message.text().trim().is_empty() || !self.attached.is_empty()
+        !self.message.text().trim().is_empty() || self.carries()
+    }
+
+    /// Files attached or comments, which go with the message as its text does.
+    fn carries(&self) -> bool {
+        !self.attached.is_empty() || !self.comments.is_empty()
     }
 
     /// A new thread's page is not in the history; back from it goes to the thread it came from.
@@ -2593,7 +2653,7 @@ impl Screen {
     }
 
     fn unattaches(&self) -> bool {
-        !self.attached.is_empty() && self.attaching() && self.message.text().is_empty()
+        self.carries() && self.attaching() && self.message.text().is_empty()
     }
 
     /// A waiting message's files stay as they were sent, so none attach while editing one.
@@ -2722,7 +2782,7 @@ impl Screen {
             if let Some(started_by) = conversation_now.thread().started_by {
                 // What the box held before an edit of a waiting message is the draft, rather than the edit.
                 let draft = conversation_now.editing().map_or(typed.as_str(), |editing| editing.draft.as_str());
-                self.kept_drafts.keep(app, started_by, draft);
+                self.kept_drafts.keep(app, started_by, draft, &self.comments);
             }
             drop(conversation_now);
             conversation.borrow_mut().set_typed(app, typed);
@@ -2825,7 +2885,7 @@ impl Screen {
         let subagent = self.subagent_parent().is_some();
         let queue = reachable && !editing && !subagent;
         let sends = reachable && !naming && !self.rewinding_shown() && !subagent && !self.unplaced();
-        let resumes = held && self.message.text().trim().is_empty() && self.attached.is_empty();
+        let resumes = held && self.message.text().trim().is_empty() && !self.carries();
         let sendable = self.typed_any();
         let primary = match () {
             () if queue && (stops || running) && !sendable && !editing => Primary::Stop,
@@ -3460,7 +3520,7 @@ impl Screen {
         self.message.placeholder(cut_end(app, placeholder, usize::from(inside)));
         let typed = self.message.view().measure(u32::from(inside), u32::from(MESSAGE_LINES));
         let subagent = self.subagent_parent().is_some();
-        let tray = u16::from(!subagent && !self.attached.is_empty() && self.editing().is_none());
+        let tray = u16::from(!subagent && self.carries() && self.editing().is_none());
         let rows = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
         // While the menu shows, what asks neither shows nor answers, since its keys must be seen to act. The menu takes
         // no key while find is open, so it does not show then.
@@ -3521,8 +3581,9 @@ impl Screen {
         self.menu.lay_out(app, menu, composer + strip + below);
         // The text keeps the box's one row when it has no more, and the files attached show above it in the next.
         let tray = if given.message > 1 { tray } else { 0 };
-        let labels: Vec<String> = self.attached.iter().map(attach::upload_label).collect();
-        let labels: Vec<String> = labels.iter().map(|label| format!("[{label}]")).collect();
+        let files = self.attached.iter().map(attach::upload_label);
+        let comments = self.comments.iter().map(|comment| format!("Comment {}", comment.label()));
+        let labels: Vec<String> = files.chain(comments).map(|label| format!("[{label}]")).collect();
         self.tray.set_text(cut_end(app, &labels.join(" "), usize::from(inside))).visible(tray > 0);
         self.message.height(given.message - tray).visible(!subagent && !unplaced);
         self.subagent_bar.visible(subagent);
@@ -3611,8 +3672,16 @@ impl Screen {
         let children = self.children_on(machine);
         // A conversation of its own, so that a request of the thread before cannot pass for one of this thread's, nor
         // its answer keys act here early.
-        let conversation =
-            Conversation::new(app, &self.room, thread, reachable, children, &self.clicks, self.now.clone());
+        let conversation = Conversation::new(
+            app,
+            &self.room,
+            thread,
+            reachable,
+            children,
+            &self.clicks,
+            self.now.clone(),
+            self.clipboard.clone(),
+        );
         self.show_page(app, machine, Shown::Thread(conversation));
     }
 
@@ -3629,15 +3698,18 @@ impl Screen {
             }
             None => (self.message.text(), None),
         };
-        let files = std::mem::take(&mut self.attached);
-        let typed = Draft { text, files, notes: std::mem::take(&mut self.notes), edit };
+        let (files, comments) = (std::mem::take(&mut self.attached), std::mem::take(&mut self.comments));
+        let typed = Draft { text, files, comments, notes: std::mem::take(&mut self.notes), edit };
         self.body.clear();
         let draft = match &shown {
             Shown::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 self.body.add(&conversation.view);
                 let thread = conversation.thread();
-                let kept = |started_by| Draft { text: self.kept_drafts.read(started_by), ..Draft::default() };
+                let kept = |started_by| {
+                    let Written { text, comments } = self.kept_drafts.read(started_by);
+                    Draft { text, comments, ..Draft::default() }
+                };
                 self.drafts.remove(&At::new(machine, thread.id)).or_else(|| thread.started_by.map(kept))
             }
             Shown::New(_) => {
@@ -3651,25 +3723,27 @@ impl Screen {
             Shown::Thread(left) => {
                 let left = left.borrow().thread().clone();
                 if let Some(started_by) = left.started_by {
-                    self.kept_drafts.keep_now(started_by, &typed.text);
+                    let kept = Written { text: typed.text.clone(), comments: typed.comments.clone() };
+                    self.kept_drafts.keep_now(started_by, kept);
                 }
                 let id = At::new(left_on, left.id);
-                let Draft { text, files, notes, edit } = &typed;
-                if !text.is_empty() || !files.is_empty() || !notes.is_empty() || edit.is_some() {
+                let Draft { text, files, comments, notes, edit } = &typed;
+                let any = !text.is_empty() || !files.is_empty() || !comments.is_empty() || !notes.is_empty();
+                if any || edit.is_some() {
                     self.drafts.insert(id, typed);
                 }
                 self.followed.insert(id, left);
             }
             // Nothing else keeps a new thread's page, so what was typed on it is kept here.
-            Shown::New(new) if !typed.text.is_empty() || !typed.files.is_empty() => {
+            Shown::New(new) if !typed.text.is_empty() || !typed.files.is_empty() || !typed.comments.is_empty() => {
                 let (agent, folder) = (self.new_agent(left_on, &new), new.folder);
                 let place = self.place_of(app, left_on, &folder, agent.as_deref());
                 let whose = format!("a new thread in {place}, which was not started");
-                self.kept.push(Kept { text: typed.text, files: typed.files, whose });
+                self.kept.push(Kept { text: typed.text, files: typed.files, comments: typed.comments, whose });
             }
             Shown::New(_) => {}
         }
-        let Draft { text, files, notes, edit } = draft.unwrap_or_default();
+        let Draft { text, files, comments, notes, edit } = draft.unwrap_or_default();
         self.notes = notes;
         let text = match edit {
             Some(edit) => self.edit_again(app, edit, text),
@@ -3677,6 +3751,7 @@ impl Screen {
         };
         self.message.set_text(text);
         self.attached = files;
+        self.comments = comments;
         self.follow_menu(false);
         self.ask_head();
         self.reveal(app);
@@ -4842,10 +4917,12 @@ impl Screen {
                 self.open_child(app, id);
             }
             Companion::PullRequest(id) => {
-                let pane = PullRequestPane::new(app, KeysLine::new(&self.keys, &self.clicks), &self.clicks);
+                let pane = self.pull_request_panes_closed.remove(&id).unwrap_or_else(|| {
+                    PullRequestPane::new(app, KeysLine::new(&self.keys, &self.clicks), &self.clicks)
+                });
                 self.main.add(&pane.view.absolute());
                 self.pull_request_panes.insert(id, pane);
-                self.read_pull_request(app, id);
+                self.read_pull_request_again(app, id);
             }
             Companion::Terminal(number) => {
                 let page = TerminalPage::new(app, number, &self.terminals_followed, &self.clicks);
@@ -4970,25 +5047,82 @@ impl Screen {
     }
 
     fn pull_request_key(&mut self, app: &App, id: PullRequestId, key: &KeyEvent, back: bool) -> bool {
-        let Some(pane) = self.pull_request_panes.get_mut(&id) else { return false };
-        if back || key.matches("escape") {
+        if back {
             self.close_companion(app, Companion::PullRequest(id));
             return true;
         }
-        match pane.key(app, key) {
-            // As T3 Code's refresh reads its code tab again once it has shown.
-            Some(pull_request::Asked::Read) => {
-                let changes = pane.reads_changes();
-                self.read_pull_request(app, id);
-                if changes {
-                    self.read_pull_request_changes(app, id);
-                }
-            }
+        let watch = self.pull_request_watch(id);
+        let Some(pane) = self.pull_request_panes.get_mut(&id) else { return false };
+        let (took, asked) = pane.key(app, key, watch);
+        match asked {
+            Some(pull_request::Asked::Read) => self.read_pull_request_again(app, id),
             Some(pull_request::Asked::Changes) => self.read_pull_request_changes(app, id),
+            Some(pull_request::Asked::Close) => {
+                self.close_companion(app, Companion::PullRequest(id));
+                return true;
+            }
+            Some(pull_request::Asked::Act(act)) => self.act_on_pull_request(app, id, act),
             None => {}
         }
         self.draw_pull_request(app, id);
-        !key.matches("ctrl+c")
+        took
+    }
+
+    /// Whether the thread's agent watches it, where the thread can watch it or does, as T3 Code offers its toggle only
+    /// to a thread that is not a subagent's, settled, or archived.
+    fn pull_request_watch(&self, id: PullRequestId) -> Option<bool> {
+        let Shown::Thread(conversation) = &self.shown else { return None };
+        let conversation = conversation.borrow();
+        let thread = conversation.thread();
+        let watching = id.in_thread(thread).is_some_and(|link| link.watching().is_some());
+        let starts =
+            thread.delegated_from.is_none() && thread.place.settled.is_none() && thread.place.archived.is_none();
+        (watching || starts).then_some(watching)
+    }
+
+    fn act_on_pull_request(&mut self, app: &App, id: PullRequestId, act: PullRequestAct) {
+        let Some(thread) = self.shown_id() else { return };
+        let up = self.up(thread.machine);
+        let Some(pane) = self.pull_request_panes.get_mut(&id) else { return };
+        self.pull_requests_asked += 1;
+        let request = self.pull_requests_asked;
+        let ((host, repository), number) = (id.place(), id.number());
+        pane.acting(request, act.clone());
+        let message = ClientMessage::PullRequestAct { thread: thread.id, request, host, repository, number, act };
+        if !up || !(self.send)(thread.machine, message) {
+            pane.not_acted(app, UNREACHED);
+            self.refocus_pull_request(app, id);
+        }
+    }
+
+    /// A closed pane takes its answer too, and shows it when it opens again.
+    fn pull_request_acted(&mut self, app: &App, request: u64, said: Result<&PullRequestActed, &String>) {
+        let said = said.map_err(String::as_str);
+        let mut panes = self.pull_request_panes.iter_mut().chain(self.pull_request_panes_closed.iter_mut());
+        let Some(id) = panes.find_map(|(id, pane)| pane.acted(app, request, said).then_some(*id)) else { return };
+        if self.pull_request_panes.contains_key(&id) {
+            self.read_pull_request_again(app, id);
+            self.refocus_pull_request(app, id);
+            self.draw_pull_request(app, id);
+        }
+    }
+
+    /// As T3 Code's refresh reads its code tab again once it has shown.
+    fn read_pull_request_again(&mut self, app: &App, id: PullRequestId) {
+        let changes = self.pull_request_panes.get(&id).is_some_and(PullRequestPane::reads_changes);
+        self.read_pull_request(app, id);
+        if changes {
+            self.read_pull_request_changes(app, id);
+        }
+    }
+
+    /// A box whose post failed takes the keyboard back, where its pane has the keys.
+    fn refocus_pull_request(&self, app: &App, id: PullRequestId) {
+        if self.keys_in() == Some(Companion::PullRequest(id))
+            && let Some(pane) = self.pull_request_panes.get(&id)
+        {
+            pane.focus(app);
+        }
     }
 
     /// Its bar names it as the details do, and says how it stands as last read.
@@ -5022,8 +5156,9 @@ impl Screen {
             (None, None, None) => "reading".to_owned(),
         };
         let now = (self.now)();
+        let watch = self.pull_request_watch(id);
         if let Some(pane) = self.pull_request_panes.get_mut(&id) {
-            pane.draw(app, &title, &status, lit, others, now);
+            pane.draw(app, pull_request::Around { title: &title, status: &status, lit, others, now, watch });
         }
     }
 
@@ -5099,8 +5234,17 @@ impl Screen {
             }
             None => {
                 let children = Children::new(id.machine, self.machines.clone(), self.models.clone());
-                let now = self.now.clone();
-                let shown = Conversation::new(app, pane.room(), thread.clone(), reachable, children, &self.clicks, now);
+                let (now, clipboard) = (self.now.clone(), self.clipboard.clone());
+                let shown = Conversation::new(
+                    app,
+                    pane.room(),
+                    thread.clone(),
+                    reachable,
+                    children,
+                    &self.clicks,
+                    now,
+                    clipboard,
+                );
                 pane.show(shown);
             }
         }
@@ -5162,9 +5306,12 @@ impl Screen {
             Companion::PullRequest(id) => {
                 if let Some(pane) = self.pull_request_panes.remove(&id) {
                     pane.view.detach();
+                    self.pull_request_panes_closed.insert(id, pane);
                 }
             }
-            Companion::Changes | Companion::Launcher => {}
+            // As closing it with its own key does.
+            Companion::Changes => self.changes.stop_writing(),
+            Companion::Launcher => {}
         }
     }
 
@@ -5367,7 +5514,7 @@ impl Screen {
                     let hint = |command| bindings.hint(command, keys::entry_of(command).hint, works);
                     let others = [Command::Threads, Command::Terminal, Command::NextPane].map(hint);
                     drop(bindings);
-                    self.changes.draw(app, down, self.reachable(), lit, others);
+                    self.changes.draw(app, down, self.reachable(), lit, others, &self.comments);
                 }
                 Companion::Terminal(number) => {
                     // Only while the daemon can be told, so that a terminal it was not told of, or a new room, is
@@ -5540,8 +5687,12 @@ impl Screen {
         match keys {
             None if self.find.is_open() => self.find.focus(),
             None => self.message.focus(),
-            Some(Companion::Changes | Companion::Launcher | Companion::Child(_) | Companion::PullRequest(_)) => {
+            Some(Companion::Changes | Companion::Launcher | Companion::Child(_)) => app.blur(),
+            Some(Companion::PullRequest(id)) => {
                 app.blur();
+                if let Some(pane) = self.pull_request_panes.get(&id) {
+                    pane.focus(app);
+                }
             }
             Some(Companion::Terminal(number)) => {
                 // While it opens the terminal has no widget to take the keyboard, so the screen keeps its keys.
@@ -5704,7 +5855,8 @@ impl Screen {
     }
 
     fn changes_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
-        match self.changes.key(app, key, back) {
+        let (took, asked) = self.changes.key(app, key, back);
+        match asked {
             Some(Asked::Back) => self.close_companion(app, Companion::Changes),
             Some(Asked::Read) => {
                 if let Some(thread) = self.shown_id().filter(|_| self.reachable()) {
@@ -5712,9 +5864,22 @@ impl Screen {
                 }
                 self.draw_companions(app);
             }
+            // The thread shown is the one whose changes show.
+            Some(Asked::Comment(comment)) => {
+                self.comments.push(comment);
+                self.refresh(app);
+                self.draw_companions(app);
+            }
+            Some(Asked::Uncomment(comment)) => {
+                if let Some(at) = self.comments.iter().rposition(|pending| *pending == comment) {
+                    self.comments.remove(at);
+                }
+                self.refresh(app);
+                self.draw_companions(app);
+            }
             None => self.draw_companions(app),
         }
-        true
+        took
     }
 
     fn read_changes(&mut self, app: &App, thread: ThreadAt) {
@@ -5781,10 +5946,18 @@ impl Screen {
                 self.choice.reset();
                 let agent = thread.agent.clone();
                 let children = self.children_on(machine);
-                let conversation =
-                    Conversation::new(app, &self.room, thread, true, children, &self.clicks, self.now.clone());
+                let conversation = Conversation::new(
+                    app,
+                    &self.room,
+                    thread,
+                    true,
+                    children,
+                    &self.clicks,
+                    self.now.clone(),
+                    self.clipboard.clone(),
+                );
                 self.body.add(&conversation.borrow().view);
-                let (Starting { first, files, first_id, selection, then_new, .. }, folder) =
+                let (Starting { first, files, comments, first_id, selection, then_new, .. }, folder) =
                     match self.replace_shown(app, machine, Shown::Thread(conversation)) {
                         Shown::New(New { stage: Stage::Starting(starting), folder, .. }) => (*starting, folder),
                         _ => unreachable!("a thread starts only from the new thread shown, which shows until it has"),
@@ -5796,8 +5969,15 @@ impl Screen {
                     self.chosen.insert(id, selection);
                 }
                 let selection = self.chosen.get(&id).cloned();
-                let mut first =
-                    Submitted { send_id: first_id, text: first, files, selection, steer: None, handed: false };
+                let mut first = Submitted {
+                    send_id: first_id,
+                    text: first,
+                    files,
+                    comments,
+                    selection,
+                    steer: None,
+                    handed: false,
+                };
                 first.handed = (self.send)(machine, first.message(id.id));
                 self.submitted.entry(id).or_default().push(first);
                 if then_new {
@@ -5939,7 +6119,7 @@ impl Screen {
 
     fn find_home(&mut self, app: &App) {
         let Shown::New(New { named, carried, folder, stage: Stage::Typing, .. }) = &self.shown else { return };
-        if !self.homing || self.over.is_some() || !self.message.text().is_empty() || !self.attached.is_empty() {
+        if !self.homing || self.over.is_some() || !self.message.text().is_empty() || self.carries() {
             return;
         }
         let alone = || {
@@ -6041,8 +6221,8 @@ impl Screen {
     fn not_kept(&mut self, app: &App, id: ThreadAt, send_id: SendId, reason: &str) {
         let Some(submitted) = self.submitted.get_mut(&id) else { return };
         let Some(at) = submitted.iter().position(|submitted| submitted.send_id == send_id) else { return };
-        let Submitted { text, files, .. } = submitted.remove(at);
-        self.put_in_box(Some(id), vec![text], files);
+        let Submitted { text, files, comments, .. } = submitted.remove(at);
+        self.put_in_box(Some(id), vec![text], files, comments);
         self.tell(
             id,
             &format!("Not taken, as the daemon could not keep it: {}. It is in the box.", shown_reason(app, reason)),
@@ -6054,7 +6234,8 @@ impl Screen {
         let reason = shown_reason(app, reason);
         match text {
             Some(text) => {
-                self.put_in_box(Some(id), vec![text.to_owned()], Vec::new());
+                // Its comments went with the message as first sent.
+                self.put_in_box(Some(id), vec![comments::typed(text).to_owned()], Vec::new(), Vec::new());
                 self.tell(id, &format!("Not edited: {reason}. The edit is in the box."));
             }
             None => self.tell(id, &format!("Not removed: {reason}.")),
@@ -6084,16 +6265,16 @@ impl Screen {
         let Stage::Starting(starting) = std::mem::replace(stage, Stage::Typing) else {
             unreachable!("a thread is started only once it has a first message")
         };
-        let Starting { first, files, .. } = *starting;
-        self.put_in_box(None, vec![first], files);
+        let Starting { first, files, comments, .. } = *starting;
+        self.put_in_box(None, vec![first], files, comments);
         self.note(note);
         self.refresh(app);
     }
 
     fn give_back(&mut self, app: &App, id: ThreadAt) {
-        let (texts, files) = unsent(self.submitted.remove(&id));
+        let (texts, files, comments) = unsent(self.submitted.remove(&id));
         if !texts.is_empty() {
-            self.put_in_box(Some(id), texts, files);
+            self.put_in_box(Some(id), texts, files, comments);
             self.tell(id, GAVE_UP);
         }
         self.refresh(app);
@@ -6115,10 +6296,17 @@ impl Screen {
         }
     }
 
-    fn submit(&mut self, id: ThreadAt, text: &str, files: Vec<Upload>, steer: Option<ItemId>) -> io::Result<()> {
+    fn submit(
+        &mut self,
+        id: ThreadAt,
+        text: &str,
+        files: Vec<Upload>,
+        comments: Vec<Comment>,
+        steer: Option<ItemId>,
+    ) -> io::Result<()> {
         let send_id = SendId::new()?;
         let selection = self.chosen.get(&id).cloned();
-        let submitted = Submitted { send_id, text: text.to_owned(), files, selection, steer, handed: false };
+        let submitted = Submitted { send_id, text: text.to_owned(), files, comments, selection, steer, handed: false };
         let handed = (self.send)(id.machine, submitted.message(id.id));
         self.submitted.entry(id).or_default().push(Submitted { handed, ..submitted });
         // The daemon leaves releasing held messages to the client, which knows a person sent this one.
@@ -6133,7 +6321,7 @@ impl Screen {
     }
 
     fn send_typed(&mut self, app: &App, text: &str, how: Sending) {
-        let empty = text.trim().is_empty() && (self.attached.is_empty() || self.editing().is_some());
+        let empty = text.trim().is_empty() && (!self.carries() || self.editing().is_some());
         if !self.reachable() || self.starting() || self.rewinding_shown() || self.unplaced() {
             return;
         }
@@ -6160,7 +6348,7 @@ impl Screen {
             machine: self.machines.paired_name(self.on).map(str::to_owned),
             folder: self.project_here().0,
         });
-        let files = self.attached.clone();
+        let (files, comments) = (self.attached.clone(), self.comments.clone());
         // What a new thread starts on is settled as its first message is sent, and holds however often it is sent
         // again.
         let starts = match &self.shown {
@@ -6171,7 +6359,7 @@ impl Screen {
         // yet to show it took.
         let sent = match &mut self.shown {
             Shown::New(New { folder, stage, .. }) => {
-                Starting::new(starts, worktree, text, files).map(|mut starting| {
+                Starting::new(starts, worktree, text, (files, comments)).map(|mut starting| {
                     starting.then_new = how == Sending::ThenNew;
                     starting.alone = alone;
                     if (self.send)(self.on, starting.message(folder)) {
@@ -6185,7 +6373,8 @@ impl Screen {
                     let conversation = conversation.borrow();
                     (conversation.thread().id, conversation.thread().running_turn)
                 };
-                self.submit(At::new(self.on, thread), text, files, running.filter(|_| how != Sending::Queued))
+                let steer = running.filter(|_| how != Sending::Queued);
+                self.submit(At::new(self.on, thread), text, files, comments, steer)
             }
         };
         match sent {
@@ -6195,6 +6384,7 @@ impl Screen {
                 }
                 self.empty_box();
                 self.notes.clear();
+                self.draw_companions(app);
                 if how == Sending::ThenNew && self.shown_id().is_some() {
                     self.new_in_project(app);
                 }
@@ -6293,8 +6483,10 @@ impl Screen {
             (conversation.thread().id, conversation.thread().running_turn)
         };
         let Some(Editing { message: item, original, draft }) = conversation.borrow_mut().end_edit(app) else { return };
-        let text = self.message.text();
-        if matches!(how, Edited::Saved | Edited::SentNow) && text != original && !text.trim().is_empty() {
+        // The comments it was sent with stay with it.
+        let typed = self.message.text();
+        let text = typed.clone() + comments::split(&original).1;
+        if matches!(how, Edited::Saved | Edited::SentNow) && text != original && !typed.trim().is_empty() {
             (self.send)(self.on, ClientMessage::EditWaiting { thread, item, text });
         }
         match how {
@@ -6313,7 +6505,7 @@ impl Screen {
     fn follow_edit(&mut self, app: &App) {
         let Shown::Thread(conversation) = &self.shown else { return };
         let Some(Editing { original, draft, .. }) = conversation.borrow_mut().edit_gone(app) else { return };
-        if !draft.is_empty() || self.message.text() == original {
+        if !draft.is_empty() || self.message.text() == comments::typed(&original) {
             self.message.set_text(draft);
         }
     }
@@ -6324,7 +6516,7 @@ impl Screen {
             conversation.borrow_mut().edit_again(app, Editing { message, original, draft });
             return typed;
         }
-        if typed == original || typed.trim().is_empty() {
+        if typed == comments::typed(&original) || typed.trim().is_empty() {
             return draft;
         }
         self.note("The message being edited no longer waits. The edit is in the box.".to_owned());
@@ -6334,6 +6526,7 @@ impl Screen {
     fn empty_box(&mut self) {
         self.message.set_text("");
         self.attached.clear();
+        self.comments.clear();
         self.follow_menu(false);
     }
 
@@ -6357,33 +6550,46 @@ impl Screen {
         }
     }
 
-    fn put_in_box(&mut self, id: Option<ThreadAt>, texts: Vec<String>, mut files: Vec<Upload>) {
+    /// What was in the box stays, after what is put in.
+    fn put_in_box(
+        &mut self,
+        id: Option<ThreadAt>,
+        texts: Vec<String>,
+        mut files: Vec<Upload>,
+        mut comments: Vec<Comment>,
+    ) {
         let text = above(texts, &self.box_text(id));
-        let attached = match id {
+        let (attached, pending) = match id {
             Some(id) if self.shown_id() != Some(id) => {
-                if let Some(started_by) = self.followed.get(&id).and_then(|thread| thread.started_by) {
-                    self.kept_drafts.keep_now(started_by, &text);
-                }
                 let draft = self.drafts.entry(id).or_default();
                 draft.text = text;
-                &mut draft.files
+                (&mut draft.files, &mut draft.comments)
             }
             _ => {
                 self.message.set_text(text);
                 self.follow_menu(false);
-                &mut self.attached
+                (&mut self.attached, &mut self.comments)
             }
         };
         files.append(attached);
         *attached = files;
+        comments.append(pending);
+        *pending = comments;
+        if let Some(id) = id.filter(|id| self.shown_id() != Some(*id))
+            && let Some(started_by) = self.followed.get(&id).and_then(|thread| thread.started_by)
+            && let Some(draft) = self.drafts.get(&id)
+        {
+            self.kept_drafts
+                .keep_now(started_by, Written { text: draft.text.clone(), comments: draft.comments.clone() });
+        }
     }
 
     fn take_kept(&mut self, app: &App) {
         if self.kept.is_empty() {
             return;
         }
-        let Kept { text, files, whose } = self.kept.remove(0);
-        self.put_in_box(None, vec![text], files);
+        let Kept { text, files, comments, whose } = self.kept.remove(0);
+        self.put_in_box(None, vec![text], files, comments);
         self.note(format!("In the box: what you had typed for {whose}."));
         self.refresh(app);
     }
@@ -6428,12 +6634,13 @@ impl Screen {
     /// For a thread the daemon no longer has. `why` is in words for the user.
     fn let_go(&mut self, app: &App, id: ThreadAt, why: String) {
         self.chosen.remove(&id);
-        let (mut texts, mut files) = unsent(self.submitted.remove(&id));
+        let (mut texts, mut files, mut comments) = unsent(self.submitted.remove(&id));
         let thread = match self.conversation_of(id) {
             Some(conversation) => {
                 let thread = conversation.borrow().thread().clone();
                 texts.push(self.message.text());
                 files.append(&mut self.attached);
+                comments.append(&mut self.comments);
                 self.body.clear();
                 // A thread without a project worked in a folder of its own, so the new one in its place takes another.
                 let scratch = self.offered(id.machine).and_then(|offered| offered.scratch.clone());
@@ -6452,12 +6659,13 @@ impl Screen {
                 let draft = self.drafts.remove(&id).unwrap_or_default();
                 texts.push(draft.text);
                 files.extend(draft.files);
+                comments.extend(draft.comments);
                 let Some(thread) = self.followed.remove(&id) else { return };
                 thread
             }
         };
         texts.retain(|text| !text.is_empty());
-        if !texts.is_empty() || !files.is_empty() {
+        if !texts.is_empty() || !files.is_empty() || !comments.is_empty() {
             let whose = match one_line(app, &thread.title()) {
                 title if title.is_empty() => {
                     let place = self.place_of(app, id.machine, &thread.folder, Some(&thread.agent));
@@ -6468,7 +6676,7 @@ impl Screen {
                     format!("the thread “{title}”, in {folder}, which the daemon no longer has ({why})")
                 }
             };
-            self.kept.push(Kept { text: above(texts, ""), files, whose });
+            self.kept.push(Kept { text: above(texts, ""), files, comments, whose });
         }
         self.refresh(app);
     }
@@ -6513,6 +6721,13 @@ impl Screen {
             self.changes.unanswered(app, DROPPED);
             for pane in self.pull_request_panes.values_mut() {
                 pane.changes_unanswered(app, DROPPED);
+                pane.act_unanswered(app, DROPPED);
+            }
+            for pane in self.pull_request_panes_closed.values_mut() {
+                pane.act_unanswered(app, DROPPED);
+            }
+            if let Some(Companion::PullRequest(id)) = self.keys_in() {
+                self.refocus_pull_request(app, id);
             }
             self.actions.unanswered(DROPPED);
             self.issues.unanswered(DROPPED);
@@ -6561,13 +6776,9 @@ impl Screen {
             self.open_child(app, id);
         }
         if self.on == machine {
-            let pull_requests: Vec<(PullRequestId, bool)> =
-                self.pull_request_panes.iter().map(|(id, pane)| (*id, pane.reads_changes())).collect();
-            for (id, changes) in pull_requests {
-                self.read_pull_request(app, id);
-                if changes {
-                    self.read_pull_request_changes(app, id);
-                }
+            let pull_requests: Vec<PullRequestId> = self.pull_request_panes.keys().copied().collect();
+            for id in pull_requests {
+                self.read_pull_request_again(app, id);
             }
         }
         if let Shown::New(New { folder, stage: Stage::Starting(starting), .. }) = &self.shown
@@ -6986,13 +7197,14 @@ impl Screen {
     }
 }
 
-fn unsent(submitted: Option<Vec<Submitted>>) -> (Vec<String>, Vec<Upload>) {
-    let (mut texts, mut files) = (Vec::new(), Vec::new());
+fn unsent(submitted: Option<Vec<Submitted>>) -> (Vec<String>, Vec<Upload>, Vec<Comment>) {
+    let (mut texts, mut files, mut comments) = (Vec::new(), Vec::new(), Vec::new());
     for sent in submitted.into_iter().flatten() {
         texts.push(sent.text);
         files.extend(sent.files);
+        comments.extend(sent.comments);
     }
-    (texts, files)
+    (texts, files, comments)
 }
 
 fn above(texts: Vec<String>, typed: &str) -> String {
@@ -7006,8 +7218,9 @@ mod tests {
     use crate::testing::*;
     use lithium_protocol::Bytes;
     use lithium_protocol::{
-        Answer, FileEntry, Head, Heard, ItemId, ItemKind, Limit, Limits, Models, NewWorktree, Place, ProjectRepository,
-        Question, RemoteChild, Reply, Setting, Settings, Takes, ThreadEvent, ThreadState, ThreadSummary, Used, Window,
+        Answer, Change, Contents, Diff, FileDiff, FileEntry, Head, Heard, ItemId, ItemKind, Limit, Limits, Models,
+        NewWorktree, Place, ProjectRepository, Question, RemoteChild, Reply, Setting, Settings, Since, Takes,
+        ThreadEvent, ThreadState, ThreadSummary, Used, Window,
     };
     use opentui::testing::TestApp;
     use std::num::NonZeroU32;
@@ -7053,23 +7266,53 @@ mod tests {
         assert_eq!((typed.as_str(), &attachments[..]), ("Look", &[image, text][..]));
     }
 
+    /// A comment's words, file, and lines are what the agent is told the code is, and they are the user's own work.
     #[test]
-    fn a_threads_draft_is_in_its_box_after_the_interface_quits_and_starts_again_until_it_is_sent() {
+    fn a_threads_draft_and_its_comments_are_in_its_box_after_the_interface_quits_and_starts_again_until_sent() {
         let directory = TestDirectory::new("drafts");
         let open = || starting_with(80, 20, Start::Thread(Box::new(earlier())), Drafts::in_state(&directory.0));
         let typed = |app: &TestApp| boxed(&settled(app)).contains("Half a thought");
-        let (first, _) = open();
+        let (first, sent) = open();
         first.type_text("Half a thought");
-        first.press("ctrl+c");
+        first.press("alt+c");
+        let request = sent.borrow().iter().find_map(|message| match message {
+            ClientMessage::Diff { request, .. } => Some(*request),
+            _ => None,
+        });
+        let hunks = Contents::Hunks("@@ -1,2 +1,3 @@\n fn main() {\n+    run();\n }\n".to_owned());
+        let file = FileDiff {
+            path: "src/lib.rs".to_owned(),
+            from: None,
+            change: Change::Modified,
+            lines: None,
+            contents: hunks,
+        };
+        let diff = Diff { since: Since::Started("abc1234".to_owned()), files: vec![file], cut: vec![] };
+        first.proxy().send(DaemonMessage::Diff { thread: THREAD, request: request.unwrap(), diff }).unwrap();
+        settled(&first);
+        for key in ["c", "down", "enter"] {
+            first.press(key);
+        }
+        first.type_text("Call it once");
+        for key in ["enter", "escape", "ctrl+c"] {
+            first.press(key);
+        }
 
         let (again, sent) = open();
-        let kept = typed(&again);
+        let kept = typed(&again) && boxed(&settled(&again)).contains("lib.rs");
         again.press("enter");
         again.press("ctrl+c");
 
         assert!(kept, "the draft is not in the box:\n{}", settled(&again));
-        assert_eq!(unnamed(&sent.borrow()), [message(THREAD, "Half a thought")]);
-        assert!(!typed(&open().0), "the draft sent is back in the box");
+        let [ClientMessage::Send { text, .. }] = &unnamed(&sent.borrow())[..] else { panic!("{:?}", sent.borrow()) };
+        for told in ["Half a thought", "src/lib.rs", "Call it once", "+    run();"] {
+            assert!(text.contains(told), "{told:?} is not in what the agent is sent:\n{text}");
+        }
+        let reopened = boxed(&settled(&open().0));
+        assert!(
+            !reopened.contains("Half a thought") && !reopened.contains("lib.rs"),
+            "what was sent is back:\n{reopened}"
+        );
     }
 
     #[test]

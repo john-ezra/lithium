@@ -14,7 +14,7 @@ use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
 /// The Codex whose schema `schema/schema.json` holds, as `codex --version` names it.
-pub const SCHEMA_OF: &str = "codex-cli 0.173.0";
+pub const SCHEMA_OF: &str = "codex-cli 0.174.0";
 
 /// Codex gives it as a number or as text, and an answer gives it back as it came.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -329,8 +329,7 @@ pub struct CollaborationSettings {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadStartParams {
     pub cwd: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub config: Option<Config>,
+    pub config: Config,
 }
 
 #[derive(Debug, Serialize)]
@@ -339,8 +338,7 @@ pub struct ThreadResumeParams {
     pub thread_id: String,
     /// Otherwise the answer would hold the whole conversation.
     pub exclude_turns: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub config: Option<Config>,
+    pub config: Config,
 }
 
 /// Each named by its dotted path in Codex's settings, set over the user's for this thread alone.
@@ -712,6 +710,7 @@ pub enum Asking {
     FileChange,
     Permissions,
     Elicitation,
+    Questions,
 }
 
 impl Asking {
@@ -721,6 +720,7 @@ impl Asking {
             "item/fileChange/requestApproval" => Self::FileChange,
             "item/permissions/requestApproval" => Self::Permissions,
             "mcpServer/elicitation/request" => Self::Elicitation,
+            "item/tool/requestUserInput" => Self::Questions,
             _ => return None,
         })
     }
@@ -740,6 +740,7 @@ impl Asking {
             Self::FileChange => ServerRequest::FileChange(message.read()?),
             Self::Permissions => ServerRequest::Permissions(message.read()?),
             Self::Elicitation => ServerRequest::Elicitation(message.read()?),
+            Self::Questions => ServerRequest::Questions(message.read()?),
         })
     }
 }
@@ -756,6 +757,53 @@ pub enum ServerRequest {
     Permissions(PermissionsApprovalParams),
     #[cfg_attr(test, serde(rename = "mcpServer/elicitation/request"))]
     Elicitation(ElicitationParams),
+    #[cfg_attr(test, serde(rename = "item/tool/requestUserInput"))]
+    Questions(QuestionsParams),
+}
+
+/// Definition `ToolRequestUserInputParams`: questions the model puts to the user through its `request_user_input`
+/// tool, which Codex offers in Plan. Whether the request blocks, and when Codex would answer it itself, are Codex's to
+/// act on, and are not read.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionsParams {
+    pub questions: Vec<AskedQuestion>,
+}
+
+/// Definition `ToolRequestUserInputQuestion`. Codex's own interface offers an answer in the user's words where
+/// `isOther` says so, and hides what is typed where `isSecret` does; Lithium, as T3 Code, takes words for every question
+/// and shows them as typed.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct AskedQuestion {
+    /// The answer is given back under it.
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Option<Vec<AskedOption>>,
+}
+
+/// Definition `ToolRequestUserInputOption`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct AskedOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// Definition `ToolRequestUserInputResponse`: each question's answers by its id, a choice by its label. A question
+/// with no answer is one the user did not answer.
+#[derive(Debug, Serialize)]
+pub struct QuestionsResponse {
+    pub answers: BTreeMap<String, QuestionAnswer>,
+}
+
+/// Definition `ToolRequestUserInputAnswer`.
+#[derive(Debug, Serialize)]
+pub struct QuestionAnswer {
+    pub answers: Vec<String>,
 }
 
 /// Definition `McpServerElicitationRequestParams`: a tool server's request for the user's word, which Codex makes
@@ -987,6 +1035,7 @@ pub enum Telling {
     GoalUpdated,
     GoalCleared,
     TokenUsageUpdated,
+    PlanUpdated,
 }
 
 impl Telling {
@@ -1006,6 +1055,7 @@ impl Telling {
             "thread/goal/updated" => Self::GoalUpdated,
             "thread/goal/cleared" => Self::GoalCleared,
             "thread/tokenUsage/updated" => Self::TokenUsageUpdated,
+            "turn/plan/updated" => Self::PlanUpdated,
             _ => return None,
         })
     }
@@ -1037,6 +1087,7 @@ impl Telling {
             Self::GoalUpdated => Notification::GoalUpdated(message.read()?),
             Self::GoalCleared => Notification::GoalCleared,
             Self::TokenUsageUpdated => Notification::TokenUsageUpdated(message.read()?),
+            Self::PlanUpdated => Notification::PlanUpdated(message.read()?),
         })
     }
 }
@@ -1078,6 +1129,36 @@ pub enum Notification {
     GoalCleared,
     #[cfg_attr(test, serde(rename = "thread/tokenUsage/updated"))]
     TokenUsageUpdated(TokenUsageNotification),
+    /// The whole plan, each time it changes.
+    #[cfg_attr(test, serde(rename = "turn/plan/updated"))]
+    PlanUpdated(PlanNotification),
+}
+
+/// Definition `v2/TurnPlanUpdatedNotification`, but for its ids and its explanation.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct PlanNotification {
+    pub plan: Vec<PlanStep>,
+}
+
+/// Definition `v2/TurnPlanStep`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct PlanStep {
+    pub step: String,
+    pub status: PlanStepStatus,
+}
+
+/// Definition `v2/TurnPlanStepStatus`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+    #[serde(other)]
+    Other,
 }
 
 /// Definition `v2/ThreadTokenUsageUpdatedNotification`, but for its ids.
@@ -1697,12 +1778,11 @@ mod tests {
             ClientRequest::RateLimitsRead(RateLimitsReadParams { exclude_reset_credit_details: true }),
             ClientRequest::ModelList(ModelListParams { cursor: None }),
             ClientRequest::ModelList(ModelListParams { cursor: Some("page".to_owned()) }),
-            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: Some(config()) }),
-            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: None }),
+            ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: config() }),
             ClientRequest::ThreadResume(ThreadResumeParams {
                 thread_id: thread(),
                 exclude_turns: true,
-                config: Some(config()),
+                config: config(),
             }),
             ClientRequest::ThreadRevert(ThreadRevertParams { thread_id: thread(), before_turn_id: "turn".to_owned() }),
             ClientRequest::TurnSteer(TurnSteerParams {
@@ -1787,6 +1867,10 @@ mod tests {
         {
             let response = value(ElicitationResponse { action, content, meta });
             written.push(("McpServerElicitationRequestResponse", response));
+        }
+        let answered = QuestionAnswer { answers: vec!["Strict schemas".to_owned()] };
+        for answers in [BTreeMap::from([("schema".to_owned(), answered)]), BTreeMap::new()] {
+            written.push(("ToolRequestUserInputResponse", value(QuestionsResponse { answers })));
         }
         let scopes = [Scope::Turn, Scope::Session];
         for (asked, scope) in [json!({"fileSystem": {"write": ["/work/out"]}, "network": {"enabled": true}}), json!({})]
@@ -2084,6 +2168,23 @@ mod tests {
                 meta: None,
             }),
         ]);
+        let option = |label: &str| AskedOption { label: label.to_owned(), description: "Why".to_owned() };
+        requests.push(ServerRequest::Questions(QuestionsParams {
+            questions: vec![
+                AskedQuestion {
+                    id: "schema".to_owned(),
+                    header: "Fixture".to_owned(),
+                    question: "Strict schemas or flexibility?".to_owned(),
+                    options: Some(vec![option("Strict schemas"), option("Flexibility")]),
+                },
+                AskedQuestion {
+                    id: "name".to_owned(),
+                    header: "Name".to_owned(),
+                    question: "What is it called?".to_owned(),
+                    options: None,
+                },
+            ],
+        }));
         for request in requests {
             let place = match request {
                 ServerRequest::Elicitation(_) => Place::Conversation,
@@ -2208,6 +2309,9 @@ mod tests {
             let token_usage = ThreadTokenUsage { last, model_context_window };
             notifications.push(value(Notification::TokenUsageUpdated(TokenUsageNotification { token_usage })));
         }
+        let statuses = [PlanStepStatus::Pending, PlanStepStatus::InProgress, PlanStepStatus::Completed];
+        let plan = statuses.map(|status| PlanStep { step: "Read".to_owned(), status }).into();
+        notifications.push(value(Notification::PlanUpdated(PlanNotification { plan })));
         read.extend(
             notifications
                 .into_iter()

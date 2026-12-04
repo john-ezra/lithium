@@ -1,5 +1,6 @@
 use crate::daemon::{Daemon, Opened, no_such_thread};
 use crate::delegation::remote;
+use crate::github::Target;
 use crate::machines::{Answered, carry};
 use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Sent, Thread};
@@ -576,6 +577,28 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                             let answer = match read.await {
                                 Ok(read) => DaemonMessage::PullRequest { thread: id, request, pull_request: Box::new(read) },
                                 Err(reason) => DaemonMessage::NoPullRequest { thread: id, request, reason },
+                            };
+                            let _ = outbox.send(answer).await;
+                        });
+                        continue;
+                    }
+                    ClientMessage::PullRequestAct { thread: id, request, host, repository, number, act } => {
+                        let Some(thread) = daemon.thread(id) else {
+                            let reason = no_such_thread(id);
+                            writer.send(&DaemonMessage::PullRequestNotActed { thread: id, request, reason }).await?;
+                            continue;
+                        };
+                        let Some(target) = Target::of(&host, &repository, number) else {
+                            let reason = format!("{repository} names no repository on GitHub.");
+                            writer.send(&DaemonMessage::PullRequestNotActed { thread: id, request, reason }).await?;
+                            continue;
+                        };
+                        // Detached: a merge or a reply the user asked for runs to its end whoever is left to hear it.
+                        let (daemon, outbox) = (daemon.clone(), outbox.clone());
+                        tokio::spawn(async move {
+                            let answer = match crate::pull_requests::act(&daemon, &thread, &target, act).await {
+                                Ok(acted) => DaemonMessage::PullRequestActed { thread: id, request, acted },
+                                Err(reason) => DaemonMessage::PullRequestNotActed { thread: id, request, reason },
                             };
                             let _ = outbox.send(answer).await;
                         });

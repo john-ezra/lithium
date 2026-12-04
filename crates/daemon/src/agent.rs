@@ -5,7 +5,7 @@ use crate::subagents::Subagents;
 use crate::thread::Record;
 use lithium_protocol::{
     Answer, Attachment, BackgroundCommand, Command, CommandList, Context, Input, ItemId, ItemKind, Limit, ModelList,
-    Question, Reply, Selection, Settings, Takes, ThreadEvent, ThreadId, WaitingMessage,
+    Question, Reply, Selection, Settings, Takes, ThreadEvent, ThreadId, Todo, WaitingMessage,
 };
 use std::any::Any;
 use std::future::Future;
@@ -223,6 +223,8 @@ pub struct Turn {
     chose: Option<Selection>,
     attached: Vec<Attached>,
     set_aside: bool,
+    /// The turn's [`ItemKind::Todos`] item, once the agent has said its list, with the list as it last said it.
+    todos: Option<(ItemId, Vec<Todo>)>,
 }
 
 /// Kept with the provider's program; dropped, it tells that none runs.
@@ -312,13 +314,15 @@ impl Turn {
             Opening::Woke(_) => (None, Vec::new()),
         };
         let (opening, from_user, interrupted) = record.begin_turn(opening)?;
-        Some((Self { record, store, account, from_user, opening, chose, attached, set_aside: false }, interrupted))
+        let turn = Self { record, store, account, from_user, opening, chose, attached, set_aside: false, todos: None };
+        Some((turn, interrupted))
     }
 
     pub(crate) fn left_running(record: Arc<Record>, store: Store, account: Account) -> Option<Self> {
         let opening = record.running_turn()?;
         let from_user = mpsc::unbounded_channel().1;
-        Some(Self { record, store, account, from_user, opening, chose: None, attached: Vec::new(), set_aside: false })
+        let (chose, attached, set_aside, todos) = (None, Vec::new(), false, None);
+        Some(Self { record, store, account, from_user, opening, chose, attached, set_aside, todos })
     }
 
     /// The agent may give the message to its program only once this returns: a daemon that stops before the message is
@@ -430,6 +434,24 @@ impl Turn {
             ItemKind::Failure | ItemKind::Notice | ItemKind::Compaction => self.account.hidden(text),
             _ => text.to_owned(),
         }
+    }
+
+    /// The agent's list of its own work, whole, as it now stands. The first the turn is told starts its
+    /// [`ItemKind::Todos`] item, and each after that records only what changed.
+    pub fn todos(&mut self, todos: Vec<Todo>) {
+        self.record.take_up();
+        let (item, was) = match self.todos.take() {
+            Some(held) => held,
+            None => {
+                let started =
+                    |item| ThreadEvent::ItemStarted { item, kind: ItemKind::Todos, text: String::new(), at: None };
+                (self.record.start(started), Vec::new())
+            }
+        };
+        if let Some(changed) = ThreadEvent::todos_changed(item, &was, &todos) {
+            self.record.publish(changed);
+        }
+        self.todos = Some((item, todos));
     }
 
     pub fn append(&mut self, item: &OpenItem, text: &str) {
