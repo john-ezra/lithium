@@ -1,0 +1,200 @@
+//! Where T3 Code offers "Fork from this response" on each reply, the keyboard chooses the reply here.
+
+use crate::click::{Clicked, Clicks, Pointed};
+use crate::dialog;
+use crate::fit::{cut_end, one_line, wrapped};
+use crate::frame::Room;
+use crate::keys::Hint;
+use crate::keys_line::KeysLine;
+use crate::window::Window;
+use lithium_protocol::{ItemId, ItemKind, ItemState, Thread, ThreadId};
+use opentui::input::{KeyEvent, KeyEventKind};
+use opentui::native::WrapMode;
+use opentui::prelude::*;
+use opentui::style::Span;
+
+const TITLE: &str = "Fork from a reply";
+const SAID: &str = "Start a new thread that carries on the conversation through this reply's turn. This thread stays \
+                    as it is.";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Chosen {
+    Fork { thread: ThreadId, reply: ItemId },
+    Back,
+}
+
+pub struct Fork {
+    pub view: View,
+    title: Text,
+    said: Text,
+    rows: View,
+    keys: Text,
+    pub named: KeysLine,
+    thread: Option<ThreadId>,
+    replies: Vec<(ItemId, String)>,
+    cursor: usize,
+    window: Window<usize>,
+    room: Room,
+}
+
+impl Fork {
+    pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
+        let title = Text::new(app, TITLE).wrap(WrapMode::None);
+        let said = Text::new(app, "").padding_x(1).wrap(WrapMode::None);
+        let rows = View::new(app).column().overflow(Overflow::Hidden).padding_edge(Edge::Top, 1);
+        let keys = Text::new(app, "").wrap(WrapMode::None);
+        let view = dialog::content(app, &title, None, &View::new(app).column().child(&said).child(&rows), &keys);
+        named.clicked_in(&keys);
+        let window = Window::over(clicks, &view);
+        Self {
+            view,
+            title,
+            said,
+            rows,
+            keys,
+            named,
+            thread: None,
+            replies: Vec::new(),
+            cursor: 0,
+            window,
+            room: room.clone(),
+        }
+    }
+
+    /// The agent's replies whose turns have ended, those the thread was forked with among them. None for a subagent
+    /// that ran in its provider's own conversation, which the daemon does not fork.
+    pub fn replies(thread: &Thread) -> Vec<(ItemId, String)> {
+        if thread.delegated_from.as_ref().is_some_and(|from| from.native) {
+            return Vec::new();
+        }
+        let running = thread.running_turn.and_then(|turn| thread.items.iter().position(|item| item.id == turn));
+        let ended = &thread.items[..running.unwrap_or(thread.items.len())];
+        let reply = |item: &&lithium_protocol::Item| {
+            item.kind == ItemKind::AssistantText && item.state == ItemState::Complete && !item.text.trim().is_empty()
+        };
+        ended.iter().filter(reply).map(|item| (item.id, item.text.clone())).collect()
+    }
+
+    pub fn show(&mut self, app: &App, thread: &Thread) {
+        self.thread = Some(thread.id);
+        self.replies = Self::replies(thread);
+        self.cursor = self.replies.len().saturating_sub(1);
+        self.view.visible(true);
+        self.draw(app);
+    }
+
+    pub fn hide(&mut self) {
+        self.view.visible(false);
+    }
+
+    /// A key held down, where the terminal says so, is pressed once.
+    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Chosen> {
+        let last = self.replies.len().saturating_sub(1);
+        let moved = match () {
+            () if key.matches("escape") || back => return Some(Chosen::Back),
+            () if key.matches("up") => self.cursor.saturating_sub(1),
+            () if key.matches("down") => (self.cursor + 1).min(last),
+            () if key.kind == KeyEventKind::Repeat => return None,
+            () if key.matches("enter") => {
+                let (thread, (reply, _)) = (self.thread?, self.replies.get(self.cursor)?);
+                return Some(Chosen::Fork { thread, reply: *reply });
+            }
+            () => return None,
+        };
+        if moved != self.cursor {
+            self.cursor = moved;
+            self.draw(app);
+        }
+        None
+    }
+
+    pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
+        self.cursor = self.window.pointed(row)?;
+        Some(Pointed::Marked)
+    }
+
+    pub fn draw(&mut self, app: &App) {
+        let theme = app.theme();
+        dialog::dress(app, &self.title, None, &self.keys);
+        self.said.fg(theme.muted);
+        let (width, height) = self.room.size();
+        let inside = usize::from(width).saturating_sub(2);
+        let said = wrapped(app, SAID, inside);
+        self.keys.set_text(self.keys_line(app));
+        let keys = crate::keys_line::lines(app, &Self::keys_named(), usize::from(width), usize::MAX).len();
+        let room = usize::from(height).saturating_sub(2 + keys + said.len());
+        let shown = self.window.show_with(self.replies.len(), room, self.cursor);
+        self.said.set_text(said.join("\n")).height(u16::try_from(said.len()).unwrap_or(u16::MAX));
+        self.rows.clear();
+        for (at, (_, text)) in self.replies.iter().enumerate().skip(shown.start).take(shown.len()) {
+            let chosen = at == self.cursor;
+            let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
+            self.window.row(&view, at);
+            if chosen {
+                view.bg(theme.highlight_bg);
+            }
+            let line = format!("{}{}", if chosen { "› " } else { "  " }, one_line(app, text));
+            view.add(&Text::new(app, cut_end(app, &line, inside)).wrap(WrapMode::None));
+            self.rows.add(&view);
+        }
+    }
+
+    fn keys_named() -> Vec<Hint> {
+        [Hint::own("↑↓", "reply"), Hint::own("enter", "fork"), Hint::own("esc", "cancel"), Hint::own("ctrl+c", "quit")]
+            .into()
+    }
+
+    fn keys_line(&self, app: &App) -> Vec<Span<'static>> {
+        self.named.asked(app, &Self::keys_named(), usize::from(self.room.width()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::*;
+    use lithium_protocol::{ClientMessage, DaemonMessage, ForkedFrom, Item};
+
+    fn two_turns() -> Thread {
+        let mut thread = earlier();
+        let item = |id: u64, kind: ItemKind, text: &str| Item {
+            id: ItemId(id),
+            kind,
+            text: text.to_owned(),
+            ..thread.items[0].clone()
+        };
+        thread.items.extend([
+            item(2, ItemKind::UserMessage, "Second question"),
+            item(3, ItemKind::AssistantText, "Second answer"),
+        ]);
+        thread.turns.push(ItemId(2));
+        thread
+    }
+
+    #[test]
+    fn the_reply_chosen_is_forked_from_and_the_fork_shows_once_the_daemon_answers() {
+        let (app, sent) = showing(100, 24, two_turns());
+        app.press("alt+u");
+        settled(&app);
+        app.press("up");
+        app.press("enter");
+        settled(&app);
+        let mut fork = earlier();
+        fork.id = ThreadId(2);
+        fork.forked_from =
+            Some(ForkedFrom { thread: THREAD, turn: ItemId(0), title: "Earlier question fork".to_owned() });
+        app.proxy().send(DaemonMessage::Opened { thread: fork }).unwrap();
+        let shown = settled(&app);
+
+        let forks: Vec<_> = sent
+            .borrow()
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::Fork { thread, reply, .. } => Some((*thread, *reply)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(forks, [(THREAD, ItemId(1))]);
+        assert!(shown.contains("Earlier question fork"), "{shown}");
+    }
+}

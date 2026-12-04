@@ -13,13 +13,14 @@ pub use translate::takes_up;
 use crate::account::Account;
 use crate::accounts::Launching;
 use crate::agent::{
-    Agent, Asker, Background, Commander, EndedFuture, FromUser, Lister, NotRewound, OpenItem, RewindFuture, Start,
-    Turn, TurnFailed, TurnFuture, WakeFuture,
+    Agent, Asker, Background, Commander, Conversation, EndedFuture, Fork, FromUser, Lister, NotRewound, OpenItem,
+    RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 use crate::attachments;
 use crate::child::group::Groups;
 use crate::child::{Adapter, Awaited};
 use crate::guidance::{Guidance, Tools};
+use crate::handoff;
 use crate::subagents::Subagents;
 use crate::tools::{Bridge, Issued, Server};
 use lithium_protocol::{
@@ -311,7 +312,7 @@ impl Claude {
                     return unlisted("Claude's adapter would not start to say which models Claude offers.");
                 };
                 let on = On { mode: "default", ..On::default() };
-                let options = match claude.agent(&here, None).options(&on, None) {
+                let options = match claude.agent(&here, Conversation::New).options(&on, None) {
                     Ok(options) => options,
                     Err(reason) => return unlisted(&reason),
                 };
@@ -344,7 +345,7 @@ impl Claude {
     async fn limits(&self) -> Option<Vec<Limit>> {
         let here = std::env::current_dir().ok().filter(|folder| folder.to_str().is_some())?;
         let on = On { mode: "default", ..On::default() };
-        let mut options = self.agent(&here, None).options(&on, None).ok()?;
+        let mut options = self.agent(&here, Conversation::New).options(&on, None).ok()?;
         options["persistSession"] = json!(false);
         options["settings"] = json!({"disableAllHooks": true});
         options["mcpServers"] = json!({});
@@ -368,7 +369,7 @@ impl Claude {
             let (claude, folder) = (claude.clone(), folder.to_owned());
             Box::pin(async move {
                 let on = On { mode: "default", ..On::default() };
-                let options = match claude.agent(&folder, None).options(&on, None) {
+                let options = match claude.agent(&folder, Conversation::New).options(&on, None) {
                     Ok(options) => options,
                     Err(reason) => return CommandList::Unavailable { reason },
                 };
@@ -386,16 +387,24 @@ impl Claude {
     }
 
     /// `folder` must be absolute and valid UTF-8.
-    pub fn agent(&self, folder: &Path, session: Option<String>) -> ClaudeAgent {
+    pub fn agent(&self, folder: &Path, conversation: Conversation) -> ClaudeAgent {
+        let (session, resume_at, forking, history) = match conversation {
+            Conversation::New => (None, None, false, None),
+            Conversation::Kept(session) => (Some(session), None, false, None),
+            Conversation::Forked(Fork { native: Some((session, at)), .. }) => (Some(session), at, true, None),
+            Conversation::Forked(Fork { native: None, history }) => (None, None, false, Some(history)),
+        };
         ClaudeAgent {
             claude: self.clone(),
             folder: folder.to_owned(),
             session,
+            forking,
+            history,
             kept: None,
             handed: None,
             not_bypassing: false,
             turns: Vec::new(),
-            resume_at: None,
+            resume_at,
             sent: 0,
             windows: HashMap::new(),
             used: None,
@@ -420,6 +429,10 @@ pub struct ClaudeAgent {
     claude: Claude,
     folder: PathBuf,
     session: Option<String>,
+    /// The session is another thread's, and is forked from until this thread keeps its own.
+    forking: bool,
+    /// A fork's conversation in words, given ahead of the first message until this thread keeps a session.
+    history: Option<String>,
     /// Kept only when the last turn ended as Claude said it did, or was set aside.
     kept: Option<Kept>,
     /// The message whose turn was set aside, as Claude began a turn of its own before taking it up. Its turn comes
@@ -858,6 +871,9 @@ impl ClaudeAgent {
         if let Some(message) = &self.resume_at {
             options["resumeSessionAt"] = json!(message);
         }
+        if self.forking {
+            options["forkSession"] = json!(true);
+        }
         if let Some(environment) = &self.claude.environment {
             let mut environment = environment.clone();
             let home = environment.get("HOME").and_then(Value::as_str).map(PathBuf::from);
@@ -884,7 +900,11 @@ impl ClaudeAgent {
     /// The message is written once, whichever adapter it goes to.
     async fn deliver(&mut self, turn: &mut Turn, prompt: &str, uuid: &str) -> Result<Kept, TurnFailed> {
         let message = |content: Value| user_message(content, uuid);
-        let prompt = &attachments::with_paths(prompt, turn.attachments());
+        let mut prompt = attachments::with_paths(prompt, turn.attachments());
+        if let Some(history) = &self.history {
+            prompt = handoff::with_history(history, &prompt);
+        }
+        let prompt = &prompt;
         let on = On::of(turn.selection());
         if let Some(mut kept) = self.kept.take()
             && kept.caught_up().await
@@ -1150,10 +1170,12 @@ impl ClaudeAgent {
                     if self.session.as_ref() != Some(&session) {
                         turn.keep(&session);
                         self.session = Some(session);
+                        (self.forking, self.history) = (false, None);
                     }
                 }
                 Step::Cursor(message) => {
                     self.resume_at = None;
+                    turn.mark(&message);
                     if let Some((_, cursor)) = self.turns.last_mut() {
                         *cursor = Some(message);
                     }
@@ -1416,7 +1438,7 @@ mod tests {
         }
         assert_eq!(names, ADAPTER_ENVIRONMENT);
 
-        let options = claude.agent(Path::new("/"), None).options(&On::default(), None).unwrap();
+        let options = claude.agent(Path::new("/"), Conversation::New).options(&On::default(), None).unwrap();
         let given = &options["env"];
         assert_eq!(
             (&given["LITHIUM_TEST_MADE_UP"], &given["DEBUG_CLAUDE_AGENT_SDK"]),
@@ -1434,7 +1456,7 @@ mod tests {
     #[test]
     fn no_option_that_would_turn_on_debug_output_is_set() {
         let options = printing_its_environment()
-            .agent(Path::new("/"), Some("session".to_owned()))
+            .agent(Path::new("/"), Conversation::Kept("session".to_owned()))
             .options(&On::default(), None)
             .unwrap();
 

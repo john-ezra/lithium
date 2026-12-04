@@ -73,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 77;
+pub const PROTOCOL_VERSION: u32 = 78;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +115,14 @@ pub enum ClientMessage {
     /// Answered as a start is. Refused on a connection that already follows the thread.
     Open {
         thread: ThreadId,
+    },
+    /// Starts a thread on the same agent, in the same folder, that carries on `thread`'s conversation through the end
+    /// of the turn `reply` answered in, leaving `thread` as it was. `reply` is one of the agent's replies the thread
+    /// shows, its own or one it was forked with; the turn must have ended. Answered as a start is, `send_id` included.
+    Fork {
+        thread: ThreadId,
+        reply: ItemId,
+        send_id: SendId,
     },
     /// Answered with [`DaemonMessage::List`], then a [`DaemonMessage::Listed`] for each start and each change of a
     /// summary. Refused on a connection that already follows the list.
@@ -1420,6 +1428,17 @@ pub struct DelegatedFrom {
     pub native: bool,
 }
 
+/// A fork's items start with those of the thread it was forked from, through the end of the turn it was forked at, as
+/// that thread holds them while it has them; its own follow, numbered after them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkedFrom {
+    pub thread: ThreadId,
+    /// The item that opened the turn.
+    pub turn: ItemId,
+    /// Also the fork's title.
+    pub title: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ThreadId(pub u64);
@@ -1480,6 +1499,8 @@ pub struct Thread {
     pub tasks: Vec<Task>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_from: Option<DelegatedFrom>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<ForkedFrom>,
     /// Oldest first. The thread's checkpoint numbered `n` is of its folder once its first `n` turns had ended.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<ItemId>,
@@ -2255,6 +2276,7 @@ impl Thread {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            forked_from: None,
             turns: Vec::new(),
             turn_ends: Vec::new(),
             issues: Vec::new(),
@@ -2611,6 +2633,9 @@ impl Thread {
             return Cow::Borrowed(renamed);
         }
         if let Some(from) = &self.delegated_from {
+            return Cow::Borrowed(&from.title);
+        }
+        if let Some(from) = &self.forked_from {
             return Cow::Borrowed(&from.title);
         }
         let first = self.items.iter().find(|item| item.kind == ItemKind::UserMessage).map(|item| &item.text);

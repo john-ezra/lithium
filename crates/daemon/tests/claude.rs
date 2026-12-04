@@ -242,6 +242,8 @@ impl Recording {
                     recording.sent.push(json!({"type": "permission_result", "id": requests, "result": result}));
                     recording.processes.last_mut().unwrap().push(Vec::new());
                 }
+                // T3 Code forks the session by a call of its own, where Lithium has the next `query()` fork it.
+                ("emit_inbound", "session.forked") => {}
                 ("emit_inbound", _) => {
                     let mut frame = match &message_uuid {
                         Some(uuid) => frame.unwrap().replace(uuid.as_str(), MESSAGE_UUID),
@@ -461,6 +463,44 @@ async fn a_turn_after_the_adapter_exited_starts_another_that_resumes_the_session
     );
     let started: Vec<&Value> = given.iter().map(|launch| &launch[0]).collect();
     assert_eq!(started, [&options(None), &options(Some("a9b9a331-6bf3-4753-93dd-b14ff7130f3f"))]);
+}
+
+/// The fork shows the conversation through the reply it was forked from, and Claude carries on from Claude's own copy
+/// of it, cut at that reply, leaving the session forked from as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_from_an_earlier_reply_carries_on_from_claudes_session_cut_at_that_reply() {
+    let recording = Recording::read("t3code/thread_fork_native_prior_turn/claude_transcript.ndjson");
+    let prompts = recording.prompts();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut source) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let full_access = || Some(Selection { mode: RuntimeMode::FullAccess, ..Selection::default() });
+    for prompt in &prompts[..2] {
+        client.exchange_on(&mut source, prompt, full_access()).await;
+    }
+
+    let mut fork = client.fork(source.id, source.items[1].id).await;
+    client.exchange_on(&mut fork, &prompts[2], full_access()).await;
+
+    let shown = conversation(&fork);
+    assert_eq!(
+        shown[..3],
+        [
+            (UserMessage, prompts[0].as_str(), false),
+            (AssistantText, "fork boundary alpha", false),
+            (UserMessage, prompts[2].as_str(), false),
+        ]
+    );
+    assert!(!shown.iter().any(|(_, text, _)| text.contains("beta")), "{shown:#?}");
+    let mut forked = options(Some("a91391e1-0de3-4107-a7c9-db7b1bbd8b99"));
+    forked["resumeSessionAt"] = json!("be0e3276-8c27-44bf-8ed0-0b4424e9f902");
+    forked["forkSession"] = json!(true);
+    let launches = given.lock().unwrap().clone();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[1][0], forked);
+    let source = Client::join(&path.0).await.open(source.id).await;
+    assert_eq!(conversation(&source).len(), 4, "the thread forked from changed");
 }
 
 #[tokio::test(flavor = "multi_thread")]

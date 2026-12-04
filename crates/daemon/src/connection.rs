@@ -5,8 +5,8 @@ use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Sent, Thread};
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, Opening, ReachableBy};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, Retitled, SendId, TerminalEvent, ThreadEvent,
-    ThreadId, decode, encode,
+    ClientMessage, DaemonMessage, DecodeError, Hello, ItemId, NewWorktree, Retitled, SendId, TerminalEvent,
+    ThreadEvent, ThreadId, decode, encode,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -104,7 +104,12 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                 };
                 let opened = match decode(&line).map_err(|error| unreadable(lines.number, error))? {
                     ClientMessage::Start { agent, folder, worktree, first, send_id } => {
-                        let start = Start { agent, folder, worktree, first, send_id };
+                        let start = Start { send_id, making: Making::Thread { agent, folder, worktree, first } };
+                        starting = Some(Starting::carried_out(daemon, start));
+                        continue;
+                    }
+                    ClientMessage::Fork { thread, reply, send_id } => {
+                        let start = Start { send_id, making: Making::Fork { thread, reply } };
                         starting = Some(Starting::carried_out(daemon, start));
                         continue;
                     }
@@ -657,11 +662,15 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
 
 #[derive(Clone)]
 struct Start {
-    agent: Option<String>,
-    folder: String,
-    worktree: Option<NewWorktree>,
-    first: Option<String>,
     send_id: SendId,
+    making: Making,
+}
+
+/// A fork is answered as a start is.
+#[derive(Clone)]
+enum Making {
+    Thread { agent: Option<String>, folder: String, worktree: Option<NewWorktree>, first: Option<String> },
+    Fork { thread: ThreadId, reply: ItemId },
 }
 
 struct Starting {
@@ -672,9 +681,14 @@ struct Starting {
 impl Starting {
     fn carried_out(daemon: &Arc<Daemon>, start: Start) -> Self {
         let daemon = daemon.clone();
-        let Start { agent, folder, worktree, first, send_id } = start.clone();
+        let Start { send_id, making } = start.clone();
         let task = tokio::spawn(async move {
-            daemon.start(send_id, agent.as_deref(), &folder, worktree.as_ref(), first.as_deref()).await
+            match making {
+                Making::Thread { agent, folder, worktree, first } => {
+                    daemon.start(send_id, agent.as_deref(), &folder, worktree.as_ref(), first.as_deref()).await
+                }
+                Making::Fork { thread, reply } => daemon.fork(send_id, thread, reply).await,
+            }
         });
         Self { start, task }
     }
@@ -1019,7 +1033,8 @@ mod tests {
         // The follower takes the thread's end, the one thing ready, and waits for room to hand it on.
         tokio::task::yield_now().await;
         let send_id = SendId::new().unwrap();
-        let start = Start { agent: None, folder: "/".to_owned(), worktree: None, first: None, send_id };
+        let making = Making::Thread { agent: None, folder: "/".to_owned(), worktree: None, first: None };
+        let start = Start { send_id, making };
         again.send(Unanswered { start: Some(start), back }).unwrap();
         queue.recv().await.unwrap();
         following.await.unwrap();

@@ -239,6 +239,35 @@ async fn lithium_offers_antigravity_neither_the_users_files_nor_a_terminal() {
     assert_eq!(initialize["params"].get("clientInfo"), None);
 }
 
+/// Antigravity offers no fork that Lithium uses, so the fork opens a session of its own and its first message carries
+/// the conversation, from Lithium's own record, ahead of the user's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_opens_a_session_of_its_own_given_the_conversation_it_carries_on() {
+    let first = recorded("resume_after_restart.jsonl").remove(0);
+    let forked = recorded("fork_handoff.jsonl").remove(0);
+    let (asked, expected) = (prompts(&first).remove(0), expected(&forked));
+    let (antigravity, given) = scripted(vec![first, forked]);
+    let path = SocketPath::new();
+    client::start_daemon(&path, agents(&antigravity));
+    let (mut client, mut source) = Client::with_thread(&path.0, "antigravity", &temp_folder()).await;
+    client.exchange(&mut source, &asked).await;
+
+    let mut fork = client.fork(source.id, source.items[1].id).await;
+    let question = "What single word did you reply with in your previous message? Answer with only that word.";
+    client.exchange(&mut fork, question).await;
+
+    assert_eq!(
+        conversation(&fork),
+        [
+            (UserMessage, asked.as_str(), false),
+            (AssistantText, "ready", false),
+            (UserMessage, question, false),
+            (AssistantText, "ready", false)
+        ]
+    );
+    assert_eq!(sent(&given, 1), expected, "the daemon's lines differ from the recording's");
+}
+
 #[test]
 fn a_session_resumes_in_a_new_agy_after_the_daemon_restarts_and_its_history_is_not_shown_again() {
     let [first, second]: [Vec<Step>; 2] = recorded("resume_after_restart.jsonl").try_into().unwrap();

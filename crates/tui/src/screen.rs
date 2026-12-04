@@ -18,6 +18,7 @@ use crate::dialog::{self, Layer};
 use crate::drafts::Drafts;
 use crate::find::{self, FindLine};
 use crate::fit::{columns, cut_end, folder_as_shown, one_line, shown_reason, wrapped, wrapped_within};
+use crate::fork::{self, Fork};
 use crate::frame::{self, Area, Column, Columns, Room};
 use crate::group::NO_PROJECT;
 use crate::interface::{Interface, LastProject};
@@ -190,6 +191,7 @@ pub fn build(
         Box::new(move || now())
     });
     let rewind = Rewind::new(app, dialog, named(), &clicks);
+    let fork = Fork::new(app, dialog, named(), &clicks);
     let search = Search::new(app, dialog, named(), &clicks, home.clone());
     let issues = Issues::new(app, dialog, named(), &clicks);
     let schedules = Schedules::new(app, dialog, named(), &clicks);
@@ -209,7 +211,9 @@ pub fn build(
         main.add(&companion.absolute());
     }
     main.add(&refused);
-    for view in [&chooser.view, &branch_picker.view, &agents.view, &actions.view, &rewind.view, &search.view] {
+    for view in
+        [&chooser.view, &branch_picker.view, &agents.view, &actions.view, &rewind.view, &fork.view, &search.view]
+    {
         popup.add(view);
     }
     for view in [&issues.view, &accounts.view, &schedules.view, &writer.view, &machines_page.view, &settings_view.view]
@@ -293,6 +297,7 @@ pub fn build(
         actions,
         rewind,
         rewinding: HashMap::new(),
+        fork,
         issues,
         search,
         searched_from: None,
@@ -692,6 +697,7 @@ enum Over {
     Agents,
     Actions,
     Rewind,
+    Fork,
     Issues,
     Search,
     Keys,
@@ -729,7 +735,13 @@ impl Over {
             | Self::Writer
             | Self::Machines
             | Self::Settings => false,
-            Self::Details | Self::Chooser | Self::Branches | Self::Agents | Self::Actions | Self::Rewind => true,
+            Self::Details
+            | Self::Chooser
+            | Self::Branches
+            | Self::Agents
+            | Self::Actions
+            | Self::Rewind
+            | Self::Fork => true,
         }
     }
 }
@@ -903,6 +915,7 @@ impl Offered {
 enum Opening {
     Thread(ThreadId),
     Start,
+    Fork,
     Again(ThreadId),
     Delete(ThreadId),
     AddProject(String),
@@ -996,6 +1009,7 @@ struct Screen {
     /// The prompt of the message rewound to before, which goes back to the box once the thread is rewound, and the
     /// timer that gives up after [`REWIND_WITHIN`].
     rewinding: HashMap<(ThreadAt, ItemId), (String, TimerId)>,
+    fork: Fork,
     issues: Issues,
     issues_on: Machine,
     search: Search,
@@ -1139,6 +1153,7 @@ fn page_first(command: Command) -> bool {
             | ResizePane(_)
             | Focus(_)
             | Rewind
+            | Fork
             | Model
             | Effort
             | Mode
@@ -1203,6 +1218,7 @@ fn shown_by(over: Over, chooser: &Chooser) -> Option<Command> {
         Over::Agents => Some(Command::Agents),
         Over::Actions => Some(Command::Git),
         Over::Rewind => Some(Command::Rewind),
+        Over::Fork => Some(Command::Fork),
         Over::Issues => Some(Command::Issues),
         Over::Search => Some(Command::Palette),
         Over::Keys => Some(Command::Keys),
@@ -2015,6 +2031,7 @@ impl Screen {
             Some(Over::Agents) => self.agents.point(row),
             Some(Over::Actions) => self.actions.point(app, row),
             Some(Over::Rewind) => self.rewind.point(row),
+            Some(Over::Fork) => self.fork.point(row),
             Some(Over::Issues) => self.issues.point(row),
             Some(Over::Search | Over::Keys) => self.search.point(row),
             Some(Over::Accounts) => self.accounts.point(row),
@@ -2078,6 +2095,7 @@ impl Screen {
             Over::Agents => self.agents_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Actions => self.actions_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Rewind => self.rewind_key(app, key, back) && !key.matches("ctrl+c"),
+            Over::Fork => self.fork_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Issues => self.issues_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Search | Over::Keys => self.search_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Accounts => self.accounts_key(app, key, back) && !key.matches("ctrl+c"),
@@ -2250,6 +2268,7 @@ impl Screen {
             }
             Command::Focus(toward) => self.focus_to(toward).is_some(),
             Command::Rewind => self.rewinds(),
+            Command::Fork => self.forks(),
             Command::Agents => thread.is_some(),
             Command::PreviousAgents => {
                 let previous = || self.agents_of().is_some_and(|(_, agents)| !agents.previous.is_empty());
@@ -2461,6 +2480,7 @@ impl Screen {
                 }
             }
             Command::Rewind => self.cover(app, Over::Rewind),
+            Command::Fork => self.cover(app, Over::Fork),
             Command::Agents => self.cover(app, Over::Agents),
             Command::PreviousAgents => {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };
@@ -2833,6 +2853,7 @@ impl Screen {
             self.unattaches().then(|| Hint::own("backspace", "unattach")),
             git.then(|| key(Command::Changes)).flatten(),
             self.rewinds().then(|| key(Command::Rewind)).flatten(),
+            self.forks().then(|| key(Command::Fork)).flatten(),
             (views && self.has_agents()).then(|| key(Command::Agents)).flatten(),
             works(Command::Model).then(|| key(Command::Model)).flatten(),
             works(Command::Mode).then(|| key(Command::Mode)).flatten(),
@@ -3850,6 +3871,11 @@ impl Screen {
                     self.rewind.show(app, conversation.borrow().thread());
                 }
             }
+            Over::Fork => {
+                if let Shown::Thread(conversation) = &self.shown {
+                    self.fork.show(app, conversation.borrow().thread());
+                }
+            }
             // Shown, and given the keyboard, once they cover the page.
             Over::Search | Over::Keys => {}
             Over::Accounts => {
@@ -4397,6 +4423,27 @@ impl Screen {
         self.reachable() && idle && own && !Rewind::messages(thread).is_empty() && !self.rewinding_shown()
     }
 
+    fn forks(&self) -> bool {
+        let Shown::Thread(conversation) = &self.shown else { return false };
+        self.reachable() && !Fork::replies(conversation.borrow().thread()).is_empty()
+    }
+
+    /// The fork shows once the daemon answers, as a thread started here does.
+    fn fork_key(&mut self, app: &App, key: &KeyEvent, back: bool) -> bool {
+        match self.fork.key(app, key, back) {
+            Some(fork::Chosen::Fork { thread, reply }) => {
+                let send_id = SendId::new().expect("the system has randomness");
+                if self.reachable() && (self.send)(self.on, ClientMessage::Fork { thread, reply, send_id }) {
+                    self.opening(self.on).push_back(Opening::Fork);
+                }
+                self.reveal(app);
+            }
+            Some(fork::Chosen::Back) => self.reveal(app),
+            None => {}
+        }
+        true
+    }
+
     fn rewinding_shown(&self) -> bool {
         self.shown_id().is_some_and(|shown| self.rewinding.keys().any(|(thread, _)| *thread == shown))
     }
@@ -4618,13 +4665,14 @@ impl Screen {
         let Shown::Thread(conversation) = &self.shown else { return None };
         let conversation = conversation.borrow();
         let thread = conversation.thread();
-        let parent = thread.delegated_from.as_ref().and_then(|from| {
-            let summary = self.list.summary(At::new(self.on, from.thread))?;
+        let related = |id: ThreadId, state: &'static str| {
+            let summary = self.list.summary(At::new(self.on, id))?;
             let (title, runs_on) = (summary.title.clone(), summary.agent.clone());
-            let (thread, task, ran) = (Some(At::new(self.on, from.thread)), None, None);
-            let (state, stops, subagent) = ("parent", false, false);
+            let (thread, task, ran, stops, subagent) = (Some(At::new(self.on, id)), None, None, false, false);
             Some(Agent { thread, task, state, stops, subagent, title, runs_on, ran })
-        });
+        };
+        let parent = thread.delegated_from.as_ref().and_then(|from| related(from.thread, "parent"));
+        let source = thread.forked_from.as_ref().and_then(|from| related(from.thread, "forked from"));
         let mut children: Vec<&Task> = Vec::new();
         for task in &thread.tasks {
             match children.iter_mut().find(|child| child.child == task.child && child.machine == task.machine) {
@@ -4651,7 +4699,10 @@ impl Screen {
             let (stops, subagent, title) = (runs, task.is_native(), task.title.clone());
             Agent { thread: at, task: Some(task.id), state, stops, subagent, title, runs_on, ran: task.ran_for(now) }
         });
-        Some((thread.title().into_owned(), Lineage::new(parent.into_iter().collect(), children.collect())))
+        Some((
+            thread.title().into_owned(),
+            Lineage::new(parent.into_iter().chain(source).collect(), children.collect()),
+        ))
     }
 
     fn children(&self) -> Children {
@@ -4672,7 +4723,7 @@ impl Screen {
         let Shown::Thread(conversation) = &self.shown else { return false };
         let conversation = conversation.borrow();
         let thread = conversation.thread();
-        thread.delegated_from.is_some() || !thread.tasks.is_empty()
+        thread.delegated_from.is_some() || thread.forked_from.is_some() || !thread.tasks.is_empty()
     }
 
     fn titled(&self, thread: &Thread) -> String {
@@ -5215,6 +5266,7 @@ impl Screen {
             Over::Agents => self.agents.hide(),
             Over::Actions => self.actions.hide(),
             Over::Rewind => self.rewind.hide(),
+            Over::Fork => self.fork.hide(),
             Over::Issues => self.issues.hide(),
             Over::Schedules => self.schedules.hide(),
             Over::Search | Over::Keys => {
@@ -5334,6 +5386,7 @@ impl Screen {
                 self.branch_picker.draw(app, listed);
             }
             Over::Rewind => self.rewind.draw(app),
+            Over::Fork => self.fork.draw(app),
             Over::Accounts => self.accounts.draw(app),
             Over::Writer => self.writer.draw(app),
             Over::Machines => {
@@ -5716,6 +5769,10 @@ impl Screen {
                 }
                 self.redraw(app);
             }
+            Some(Opening::Fork) => {
+                self.show_thread(app, machine, thread);
+                self.refresh(app);
+            }
             _ if self.wanted == Some(id) => self.show_thread(app, machine, thread),
             _ => self.hold(app, id, thread),
         }
@@ -5854,6 +5911,10 @@ impl Screen {
         match asked {
             Opening::Start => {
                 self.start_refused(app, format!("Cannot start the thread: {}", shown_reason(app, reason)))
+            }
+            Opening::Fork => {
+                self.note(format!("Cannot fork: {}", shown_reason(app, reason)));
+                self.refresh(app);
             }
             Opening::Thread(id) => {
                 let id = At::new(machine, id);
@@ -6369,6 +6430,7 @@ impl Screen {
         }
         for asked in self.opening.remove(&machine).unwrap_or_default() {
             if let Opening::Thread(_)
+            | Opening::Fork
             | Opening::AddProject(_)
             | Opening::NoProject
             | Opening::RenameProject
@@ -6505,6 +6567,7 @@ impl Screen {
             Some(Over::Agents) => ("Here, among the agents", self.agents.named.all()),
             Some(Over::Actions) => ("Here, in the Git actions", self.actions.named.all()),
             Some(Over::Rewind) => ("Here, in Edit from here", self.rewind.named.all()),
+            Some(Over::Fork) => ("Here, in Fork from a reply", self.fork.named.all()),
             Some(Over::Issues) => ("Here, in the issues", self.issues.named.all()),
             Some(Over::Accounts) => ("Here, in the accounts", self.accounts.named.all()),
             Some(Over::Schedules) => ("Here, in the scheduled tasks", self.schedules.named.all()),
@@ -6567,6 +6630,7 @@ impl Screen {
             Over::Agents => &self.agents.view,
             Over::Actions => &self.actions.view,
             Over::Rewind => &self.rewind.view,
+            Over::Fork => &self.fork.view,
             Over::Issues => &self.issues.view,
             Over::Schedules => &self.schedules.view,
             Over::Search | Over::Keys => &self.search.view,

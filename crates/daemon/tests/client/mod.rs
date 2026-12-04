@@ -308,6 +308,11 @@ impl Client {
         }
     }
 
+    pub async fn fork(&mut self, thread: ThreadId, reply: ItemId) -> Thread {
+        self.send(ClientMessage::Fork { thread, reply, send_id: SendId::new().unwrap() }).await;
+        self.opened().await
+    }
+
     pub async fn rewind(&mut self, thread: &mut Thread, message: ItemId, files: bool) {
         self.send(ClientMessage::Rewind { thread: thread.id, message, files }).await;
         loop {

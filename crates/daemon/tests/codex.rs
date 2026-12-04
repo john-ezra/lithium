@@ -398,6 +398,47 @@ async fn a_turn_after_the_app_server_exited_starts_another_that_resumes_the_conv
     );
 }
 
+/// The fork shows the conversation through the reply it was forked from, and Codex carries on from Codex's own copy of
+/// it, cut after that reply's turn, leaving the conversation forked from as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_from_an_earlier_reply_carries_on_from_codexs_conversation_cut_after_that_turn() {
+    let mut recording = Recording::read("t3code/thread_fork_native_prior_turn/codex_transcript.ndjson");
+    let prompts = recording.prompts();
+    // T3 Code forked in the app-server of the thread forked from, where the fork has an app-server of its own.
+    let source = &mut recording.processes[0];
+    let at = source.iter().position(|exchange| exchange.sent["method"] == "thread/fork").unwrap();
+    let forked = source.split_off(at);
+    let greeting = source[..3].to_vec();
+    recording.processes.push(greeting.into_iter().chain(forked).collect());
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(recording.processes, given.clone()));
+    let (mut client, mut source) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
+    for prompt in &prompts[..2] {
+        client.exchange_on(&mut source, prompt, supervised()).await;
+    }
+
+    let mut fork = client.fork(source.id, source.items[1].id).await;
+    client.exchange_on(&mut fork, &prompts[2], supervised()).await;
+
+    let shown = conversation(&fork);
+    assert_eq!(shown[..2], [(UserMessage, prompts[0].as_str(), false), (AssistantText, "fork boundary alpha", false)]);
+    assert!(shown[2..].iter().any(|(kind, text, _)| (*kind, *text) == (UserMessage, prompts[2].as_str())));
+    assert!(!shown.iter().any(|(_, text, _)| text.contains("fork boundary beta")), "{shown:#?}");
+    let given = played(&given).await;
+    assert_eq!(given.len(), 2);
+    let forks = json!({
+        "id": 2, "method": "thread/fork",
+        "params": {
+            "threadId": "019dd6ba-2681-7bf0-b051-141b0cbcbb27",
+            "lastTurnId": "019dd6ba-268b-7f82-8f4c-9fde0edcfd55",
+            "excludeTurns": true
+        }
+    });
+    assert_eq!(given[1][3], forks);
+    assert_eq!(given[1][4]["params"]["threadId"], "019dd6ba-47b7-7092-8688-9cf7fe5f6498");
+}
+
 #[test]
 fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
     let recording = Recording::read("t3code/provider_thread_resume/codex_transcript.ndjson");
@@ -1517,7 +1558,7 @@ async fn with_nobody_signed_in_to_codex_the_message_is_not_sent_and_the_user_is_
 async fn a_codex_that_cannot_say_who_is_signed_in_to_it_is_not_sent_the_message() {
     let refused = json!({"id": 1, "error": {"code": -32601, "message": "No such method."}});
     let garbled_answer = json!({"id": 1, "result": {"account": null}});
-    let versions = "Lithium follows codex-cli 0.173.0, and this is Codex 0.999.0.";
+    let versions = "Lithium follows codex-cli 0.174.0, and this is Codex 0.999.0.";
     let garbled = format!("Codex said whether anyone is signed in to it in a way Lithium cannot follow. {versions}");
     let mut cases = vec![
         (refused, format!("Codex did not say whether anyone is signed in to it: No such method. {versions}")),
@@ -1803,7 +1844,7 @@ async fn a_message_lithium_cannot_follow_fails_the_turn_naming_both_codexes_and_
             (
                 Failure,
                 "Codex wrote what Lithium cannot follow, so this turn was stopped. Lithium follows codex-cli \
-                 0.173.0, and this is Codex 0.999.0.",
+                 0.174.0, and this is Codex 0.999.0.",
                 false
             ),
             (UserMessage, "Second", false),

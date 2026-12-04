@@ -10,8 +10,8 @@ pub(crate) use journal::{Journal, Unrecorded};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
-    Attachment, ContentHash, DelegatedFrom, Home, ItemId, ProjectId, SendId, Thread, ThreadEvent, ThreadId, Upload,
-    decode, encode,
+    Attachment, ContentHash, DelegatedFrom, ForkedFrom, Home, ItemId, ProjectId, SendId, Thread, ThreadEvent, ThreadId,
+    Upload, decode, encode,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -97,6 +97,15 @@ pub(crate) struct Origin {
     pub project: Option<ProjectId>,
 }
 
+/// How a new thread's file begins.
+enum Kin<'a> {
+    Alone,
+    /// The thread it was delegated from, and its first event.
+    Child(DelegatedFrom, &'a ThreadEvent),
+    /// The thread it was forked from, and the number of its first own item.
+    Fork(ForkedFrom, u64),
+}
+
 /// Recorded so that the daemon knows what it made and may undo.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Worktree {
@@ -139,6 +148,11 @@ struct Header {
     send_id: Option<SendId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delegated_from: Option<DelegatedFrom>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forked_from: Option<ForkedFrom>,
+    /// A fork's own items are numbered from it, after those it shows of the thread it was forked from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_item: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project: Option<ProjectId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,7 +375,7 @@ impl Store {
     ) -> io::Result<StoredThread> {
         let open = self.writing()?;
         loop {
-            match self.make(&open, self.next_id()?, agent, folder, origin, send_id, None) {
+            match self.make(&open, self.next_id()?, agent, folder, origin, send_id, Kin::Alone) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 made => return made,
             }
@@ -384,7 +398,27 @@ impl Store {
         first: &ThreadEvent,
     ) -> io::Result<StoredThread> {
         let open = self.writing()?;
-        self.make(&open, id, agent, folder, origin, send_id, Some((from, first)))
+        self.make(&open, id, agent, folder, origin, send_id, Kin::Child(from, first))
+    }
+
+    /// `first_item` numbers the fork's own items after those it shows of the thread it was forked from.
+    pub(crate) fn create_fork(
+        &self,
+        agent: &str,
+        folder: &str,
+        origin: &Origin,
+        send_id: SendId,
+        from: &ForkedFrom,
+        first_item: u64,
+    ) -> io::Result<StoredThread> {
+        let open = self.writing()?;
+        loop {
+            let kin = Kin::Fork(from.clone(), first_item);
+            match self.make(&open, self.next_id()?, agent, folder, origin, send_id, kin) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                made => return made,
+            }
+        }
     }
 
     fn next_id(&self) -> io::Result<ThreadId> {
@@ -404,11 +438,15 @@ impl Store {
         folder: &str,
         origin: &Origin,
         send_id: SendId,
-        child: Option<(DelegatedFrom, &ThreadEvent)>,
+        kin: Kin<'_>,
     ) -> io::Result<StoredThread> {
         let path = self.thread_path(id);
         let file = OpenOptions::new().append(true).create_new(true).mode(0o600).open(&path)?;
-        let (delegated_from, first) = child.unzip();
+        let (delegated_from, first, forked_from, first_item) = match kin {
+            Kin::Alone => (None, None, None, None),
+            Kin::Child(from, first) => (Some(from), Some(first), None, None),
+            Kin::Fork(from, first_item) => (None, None, Some(from), Some(first_item)),
+        };
         let header = Header {
             format: FORMAT.to_owned(),
             version: VERSION,
@@ -420,6 +458,8 @@ impl Store {
             started_at: origin.started_at.clone(),
             send_id: Some(send_id),
             delegated_from: delegated_from.clone(),
+            forked_from: forked_from.clone(),
+            first_item,
             project: origin.project,
             made: Some(crate::projects::now()),
         };
@@ -446,13 +486,14 @@ impl Store {
             started_by: Some(send_id),
             worktree: origin.worktree.is_some(),
             delegated_from,
+            forked_from,
             project: origin.project.unwrap_or_default(),
             ..Thread::new(id, agent, folder)
         };
         first.into_iter().for_each(|first| thread.apply(first));
         Ok(StoredThread {
             thread,
-            next_item: u64::from(first.is_some()),
+            next_item: first_item.unwrap_or(u64::from(first.is_some())),
             kept: None,
             origin: origin.clone(),
             handed: None,
@@ -672,11 +713,18 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<Replayed, String> {
 
     let origin = Origin { worktree: header.worktree, started_at: header.started_at, project: header.project };
     let worktree = origin.worktree.is_some();
-    let (started_by, delegated_from) = (header.send_id, header.delegated_from);
+    let (started_by, delegated_from, forked_from) = (header.send_id, header.delegated_from, header.forked_from);
     let project = origin.project.unwrap_or_default();
-    let mut thread =
-        Thread { started_by, worktree, delegated_from, project, ..Thread::new(id, header.agent, header.folder) };
-    let (mut kept, mut handed, mut visited, mut next_item) = (None, None, header.visits, 0);
+    let mut thread = Thread {
+        started_by,
+        worktree,
+        delegated_from,
+        forked_from,
+        project,
+        ..Thread::new(id, header.agent, header.folder)
+    };
+    let (mut kept, mut handed, mut visited) = (None, None, header.visits);
+    let mut next_item = header.first_item.unwrap_or(0);
     let mut activity = Activity { made: header.made, ..Activity::default() };
     for (number, line) in (2..).zip(lines) {
         let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
@@ -803,6 +851,7 @@ pub(crate) mod tests {
             selection: None,
             tasks: Vec::new(),
             delegated_from: None,
+            forked_from: None,
             turns: vec![ItemId(0)],
             turn_ends: vec![TurnEnd { turn: ItemId(0), at: 1764547204100 }],
             issues: Vec::new(),
