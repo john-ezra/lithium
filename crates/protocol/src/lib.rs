@@ -64,7 +64,7 @@ pub use schedule::{
 };
 pub use search::{FoundMessage, FoundThread, Hint, HintField, Marked, folded};
 pub use send_id::SendId;
-pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalSize};
+pub use terminal::{Bytes, TerminalEvent, TerminalId, TerminalNumber, TerminalSize};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -73,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 77;
+pub const PROTOCOL_VERSION: u32 = 78;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,12 +313,14 @@ pub enum ClientMessage {
     Content {
         sha256: ContentHash,
     },
-    /// Follows the running terminal, or starts one at `size`. Answered with [`TerminalEvent::Screen`] and then each
-    /// change, or [`TerminalEvent::Failed`], each in a [`DaemonMessage::Terminal`] carrying `following`, the client's
-    /// number that tells this following from an earlier one's messages still in flight. Opening or following ends this
-    /// connection's earlier following of the thread's terminal.
+    /// Follows the thread's terminal of that number while it runs, or starts one at `size`. Answered with
+    /// [`TerminalEvent::Screen`] and then each change, or [`TerminalEvent::Failed`], each in a
+    /// [`DaemonMessage::Terminal`] carrying `following`, the client's number that tells this following from an earlier
+    /// one's messages still in flight. Opening or following ends this connection's earlier following of the same
+    /// terminal.
     OpenTerminal {
         thread: ThreadId,
+        number: TerminalNumber,
         size: TerminalSize,
         following: u64,
     },
@@ -327,29 +329,34 @@ pub enum ClientMessage {
     /// runs in its place.
     FollowTerminal {
         thread: ThreadId,
+        number: TerminalNumber,
         terminal: TerminalId,
         size: TerminalSize,
         following: u64,
     },
     LeaveTerminal {
         thread: ThreadId,
+        number: TerminalNumber,
     },
     /// Every process in the shell's session is asked to end, then killed. Each follower gets the last screen and
-    /// [`TerminalEvent::Ended`]. No answer of its own; does nothing where no terminal runs.
+    /// [`TerminalEvent::Ended`]. No answer of its own; does nothing where no terminal of that number runs.
     CloseTerminal {
         thread: ThreadId,
+        number: TerminalNumber,
     },
     /// Typing makes this connection the one whose size the terminal takes. With `reply`, `bytes` are this connection's
     /// copy of the terminal answering a program's query, such as the cursor position: they reach the programs only from
     /// the connection whose size the terminal takes, and do not make it that connection.
     TerminalInput {
         thread: ThreadId,
+        number: TerminalNumber,
         bytes: Bytes,
         reply: bool,
     },
     /// Applied when the terminal takes this connection's size, at once or later.
     ResizeTerminal {
         thread: ThreadId,
+        number: TerminalNumber,
         size: TerminalSize,
     },
     /// `~` names the home directory on the daemon's machine; any other path is absolute. A missing folder is made with
@@ -1121,7 +1128,9 @@ pub enum ThreadEvent {
     HeadChanged {
         head: Option<Head>,
     },
+    /// Whether the thread's terminal of that number runs.
     Terminal {
+        number: TerminalNumber,
         running: bool,
     },
     SettingsChanged {
@@ -1454,8 +1463,9 @@ pub struct Thread {
     pub head: Option<Head>,
     /// In a worktree the daemon made for the thread when it started.
     pub worktree: bool,
-    /// No daemon that stops leaves a terminal running, so a thread the daemon has just come back with has none.
-    pub terminal: bool,
+    /// The numbers of the terminals that run, in order. No daemon that stops leaves a terminal running, so a thread the
+    /// daemon has just come back with has none.
+    pub terminals: Vec<TerminalNumber>,
     /// As the provider last said. Kept, so after a restart it holds what the agent last ran on until the provider says
     /// otherwise.
     pub settings: Settings,
@@ -2246,7 +2256,7 @@ impl Thread {
             running_turn: None,
             head: None,
             worktree: false,
-            terminal: false,
+            terminals: Vec::new(),
             settings: Settings::default(),
             limits: Limits::NotYetKnown,
             context: None,
@@ -2367,7 +2377,11 @@ impl Thread {
                 }
             }
             ThreadEvent::HeadChanged { head } => self.head = head.clone(),
-            ThreadEvent::Terminal { running } => self.terminal = *running,
+            ThreadEvent::Terminal { number, running } => match (self.terminals.binary_search(number), running) {
+                (Err(at), true) => self.terminals.insert(at, *number),
+                (Ok(at), false) => drop(self.terminals.remove(at)),
+                _ => {}
+            },
             ThreadEvent::SettingsChanged { settings } => self.settings = settings.clone(),
             ThreadEvent::LimitsChanged { limits } => self.limits = limits.clone(),
             ThreadEvent::ContextChanged { context } => self.context = Some(*context),
@@ -2749,12 +2763,12 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_has_a_terminal_from_when_one_starts_until_its_shell_exits() {
-        let running = |running| ThreadEvent::Terminal { running };
+    fn a_thread_has_each_terminal_from_when_it_starts_until_its_shell_exits() {
+        let told = |number, running| ThreadEvent::Terminal { number: TerminalNumber(number), running };
 
-        assert!(!thread(&[]).terminal);
-        assert!(thread(&[running(true)]).terminal);
-        assert!(!thread(&[running(true), running(false)]).terminal);
+        assert_eq!(thread(&[]).terminals, []);
+        assert_eq!(thread(&[told(2, true), told(1, true)]).terminals, [TerminalNumber(1), TerminalNumber(2)]);
+        assert_eq!(thread(&[told(1, true), told(2, true), told(1, false)]).terminals, [TerminalNumber(2)]);
     }
 
     #[test]

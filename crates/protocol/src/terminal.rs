@@ -15,6 +15,12 @@ pub struct Bytes(pub Vec<u8>);
 #[serde(transparent)]
 pub struct TerminalId(pub u64);
 
+/// Names one of a thread's terminals, as T3 Code numbers them: the client chooses it, from 1, and opening a number that
+/// does not run starts a terminal of that number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TerminalNumber(pub u32);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSize {
     pub cols: u16,

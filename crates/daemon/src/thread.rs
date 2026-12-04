@@ -12,8 +12,9 @@ use lithium_protocol::{
     Answer, Attachment, BackgroundCommand, CommandList, Context, DelegatedFrom, Head, Input, IssueLink, Item, ItemId,
     ItemKind, ItemState, Limits, Organize, Project, ProjectId, PullRequestLink, PullRequestSnapshot, PullRequestWatch,
     Question, Remembered, Reply, Retitled, RuntimeMode, Selection, SendId, Settings, Takes, Task, TaskStatus,
-    Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage, Writer,
+    TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadState, ThreadSummary, WaitingMessage, Writer,
 };
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::pin::pin;
@@ -504,14 +505,18 @@ impl Thread {
         }
     }
 
-    /// A terminal may say it has ended after the next has begun, so the thread counts those that run. Not recorded in
-    /// the file, since a terminal runs only while the daemon does.
-    pub fn terminal_running(&self, running: bool) {
+    /// A terminal may say it has ended after the next of its number has begun, so the thread counts those of each number
+    /// that run. Not recorded in the file, since a terminal runs only while the daemon does.
+    pub fn terminal_running(&self, number: TerminalNumber, running: bool) {
         let mut state = self.record.lock();
-        state.terminals = if running { state.terminals + 1 } else { state.terminals.saturating_sub(1) };
-        let running = state.terminals > 0;
-        if state.thread.terminal != running {
-            Record::tell_locked(&mut state, ThreadEvent::Terminal { running });
+        let count = state.terminals.entry(number).or_default();
+        *count = if running { *count + 1 } else { count.saturating_sub(1) };
+        let running = *count > 0;
+        if !running {
+            state.terminals.remove(&number);
+        }
+        if state.thread.terminals.contains(&number) != running {
+            Record::tell_locked(&mut state, ThreadEvent::Terminal { number, running });
         }
     }
 
@@ -915,8 +920,8 @@ struct State {
     /// Handed to the agent and yet to be taken up: the agent's already, through any turn set aside before the agent
     /// takes it. The file records the handing once, however many adapters the agent writes the message to.
     handed: Option<ItemId>,
-    /// Terminals that said they run and have yet to say they ended.
-    terminals: usize,
+    /// Of each number, the terminals that said they run and have yet to say they ended.
+    terminals: HashMap<TerminalNumber, usize>,
     /// It and every message that waited before it are not given to the agent.
     withdrawn: Option<ItemId>,
     titling: Option<u64>,
@@ -968,7 +973,7 @@ impl Record {
                 list,
                 turn: None,
                 handed: None,
-                terminals: 0,
+                terminals: HashMap::new(),
                 withdrawn: None,
                 titling: None,
                 next_title: 0,
@@ -1922,22 +1927,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_thread_says_a_terminal_runs_while_any_of_its_terminals_does() {
+    async fn a_thread_says_a_terminal_of_a_number_runs_while_any_of_that_number_does() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
         let thread = Thread::start(stored, store.clone(), Box::new(Slow), unlisted(), Account::new(false));
         let (_, mut events) = thread.subscribe().unwrap();
+        let (one, two) = (TerminalNumber(1), TerminalNumber(2));
 
-        thread.terminal_running(true);
-        thread.terminal_running(true);
-        thread.terminal_running(false);
-        let after_one = thread.subscribe().unwrap().0.terminal;
-        thread.terminal_running(false);
+        // The first of number 1 says it ended after the second of that number began.
+        thread.terminal_running(one, true);
+        thread.terminal_running(two, true);
+        thread.terminal_running(one, true);
+        thread.terminal_running(one, false);
+        let after_one = thread.subscribe().unwrap().0.terminals;
+        thread.terminal_running(one, false);
 
-        assert!(after_one, "the thread said no terminal runs while one did");
+        assert_eq!(after_one, [one, two], "the thread said a terminal ended while another of its number ran");
         let told: Vec<ThreadEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        assert_eq!(told, [ThreadEvent::Terminal { running: true }, ThreadEvent::Terminal { running: false }]);
+        let running = |number, running| ThreadEvent::Terminal { number, running };
+        assert_eq!(told, [running(one, true), running(two, true), running(one, false)]);
     }
 
     #[tokio::test(start_paused = true)]

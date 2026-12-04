@@ -5,8 +5,8 @@ use crate::terminal::{Feed, Following};
 use crate::thread::{ListChange, Sent, Thread};
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, Opening, ReachableBy};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, Retitled, SendId, TerminalEvent, ThreadEvent,
-    ThreadId, decode, encode,
+    ClientMessage, DaemonMessage, DecodeError, Hello, NewWorktree, Retitled, SendId, TerminalEvent, TerminalNumber,
+    ThreadEvent, ThreadId, decode, encode,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -65,7 +65,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
     let mut following = HashMap::new();
     // Brings back each start that went unanswered because its thread was gone.
     let (back, mut returned) = mpsc::unbounded_channel();
-    let mut terminals: HashMap<ThreadId, (Following, AbortHandle)> = HashMap::new();
+    let mut terminals: HashMap<(ThreadId, TerminalNumber), (Following, AbortHandle)> = HashMap::new();
     let mut listing = false;
     let mut scheduling = false;
     // Runs on its own, so that a client that leaves cuts nothing short. While one runs, the client's next lines wait,
@@ -369,47 +369,49 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
                         }
                         continue;
                     }
-                    ClientMessage::OpenTerminal { thread: id, size, following } => {
-                        if let Some((_, task)) = terminals.remove(&id) {
+                    ClientMessage::OpenTerminal { thread: id, number, size, following } => {
+                        if let Some((_, task)) = terminals.remove(&(id, number)) {
                             task.abort();
                         }
-                        let opened = daemon.open_terminal(id, size);
-                        if let Some(answer) = take_terminal(id, following, opened, &mut terminals, &mut followed, &outbox) {
+                        let opened = daemon.open_terminal(id, number, size);
+                        let at = (id, number);
+                        if let Some(answer) = take_terminal(at, following, opened, &mut terminals, &mut followed, &outbox) {
                             writer.send(&answer).await?;
                         }
                         continue;
                     }
-                    ClientMessage::FollowTerminal { thread: id, terminal, size, following } => {
-                        if let Some((_, task)) = terminals.remove(&id) {
+                    ClientMessage::FollowTerminal { thread: id, number, terminal, size, following } => {
+                        if let Some((_, task)) = terminals.remove(&(id, number)) {
                             task.abort();
                         }
-                        let opened = daemon.follow_terminal(id, terminal, size);
-                        if let Some(answer) = take_terminal(id, following, opened, &mut terminals, &mut followed, &outbox) {
+                        let opened = daemon.follow_terminal(id, number, terminal, size);
+                        let at = (id, number);
+                        if let Some(answer) = take_terminal(at, following, opened, &mut terminals, &mut followed, &outbox) {
                             writer.send(&answer).await?;
                         }
                         continue;
                     }
-                    ClientMessage::LeaveTerminal { thread: id } => {
-                        if let Some((_, task)) = terminals.remove(&id) {
+                    ClientMessage::LeaveTerminal { thread: id, number } => {
+                        if let Some((_, task)) = terminals.remove(&(id, number)) {
                             task.abort();
                         }
                         continue;
                     }
                     // A connection that follows the terminal goes on following it, so that it is told the terminal
                     // ended.
-                    ClientMessage::CloseTerminal { thread: id } => {
-                        daemon.close_terminal(id);
+                    ClientMessage::CloseTerminal { thread: id, number } => {
+                        daemon.close_terminal(id, number);
                         continue;
                     }
                     // Only while the client follows the terminal: input after it left goes nowhere.
-                    ClientMessage::TerminalInput { thread: id, bytes, reply } => {
-                        if let Some((terminal, _)) = terminals.get(&id) {
+                    ClientMessage::TerminalInput { thread: id, number, bytes, reply } => {
+                        if let Some((terminal, _)) = terminals.get(&(id, number)) {
                             terminal.type_in(&bytes.0, reply);
                         }
                         continue;
                     }
-                    ClientMessage::ResizeTerminal { thread: id, size } => {
-                        if let Some((terminal, _)) = terminals.get(&id) {
+                    ClientMessage::ResizeTerminal { thread: id, number, size } => {
+                        if let Some((terminal, _)) = terminals.get(&(id, number)) {
                             terminal.resize(size);
                         }
                         continue;
@@ -881,17 +883,17 @@ async fn follow(
 }
 
 fn take_terminal(
-    thread: ThreadId,
+    (thread, number): (ThreadId, TerminalNumber),
     following: u64,
     opened: Option<Opened>,
-    terminals: &mut HashMap<ThreadId, (Following, AbortHandle)>,
+    terminals: &mut HashMap<(ThreadId, TerminalNumber), (Following, AbortHandle)>,
     followed: &mut JoinSet<Option<ThreadId>>,
     outbox: &mpsc::Sender<DaemonMessage>,
 ) -> Option<DaemonMessage> {
     let event = match opened {
         Some(Opened::Terminal(terminal, feed)) => {
             let task = followed.spawn(follow_terminal(thread, following, feed, outbox.clone()));
-            terminals.insert(thread, (terminal, task));
+            terminals.insert((thread, number), (terminal, task));
             return None;
         }
         Some(Opened::Ended) => TerminalEvent::Ended,

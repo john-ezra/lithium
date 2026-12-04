@@ -7,8 +7,8 @@ use lithium_protocol::{
     OptionValue, Options, Organize, Place, Project, ProjectId, PullRequestCheck, PullRequestDetail, PullRequestLink,
     PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remark, Remembered, Removable, Reply,
     Request, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill, Takes, Task, TaskEnd,
-    TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
-    TurnEnd, Uncommitted, Used, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
+    TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState,
+    ThreadSummary, TurnEnd, Uncommitted, Used, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -201,7 +201,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         running_turn: Some(ItemId(0)),
         head: Some(Head::Branch("feat/two-words".to_owned())),
         worktree: true,
-        terminal: true,
+        terminals: vec![TerminalNumber(1), TerminalNumber(4)],
         settings: settings.clone(),
         limits: limits.clone(),
         context: Some(Context { used: 45_000, size: Some(200_000) }),
@@ -476,13 +476,14 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     // Every byte there is, as a terminal's programs may write any.
     let bytes = Bytes((0..=255).collect());
     let size = TerminalSize { cols: 100, rows: 29 };
-    round_trip(&ClientMessage::OpenTerminal { thread, size, following: 3 });
-    round_trip(&ClientMessage::FollowTerminal { thread, terminal: TerminalId(u64::MAX), size, following: 4 });
-    round_trip(&ClientMessage::LeaveTerminal { thread });
-    round_trip(&ClientMessage::CloseTerminal { thread });
-    round_trip(&ClientMessage::TerminalInput { thread, bytes: bytes.clone(), reply: false });
-    round_trip(&ClientMessage::TerminalInput { thread, bytes: Bytes(b"\x1b[?62c".to_vec()), reply: true });
-    round_trip(&ClientMessage::ResizeTerminal { thread, size });
+    let number = TerminalNumber(2);
+    round_trip(&ClientMessage::OpenTerminal { thread, number, size, following: 3 });
+    round_trip(&ClientMessage::FollowTerminal { thread, number, terminal: TerminalId(u64::MAX), size, following: 4 });
+    round_trip(&ClientMessage::LeaveTerminal { thread, number });
+    round_trip(&ClientMessage::CloseTerminal { thread, number });
+    round_trip(&ClientMessage::TerminalInput { thread, number, bytes: bytes.clone(), reply: false });
+    round_trip(&ClientMessage::TerminalInput { thread, number, bytes: Bytes(b"\x1b[?62c".to_vec()), reply: true });
+    round_trip(&ClientMessage::ResizeTerminal { thread, number, size });
     for event in [
         TerminalEvent::Screen { terminal: TerminalId(9), size, screen: bytes.clone() },
         TerminalEvent::Output { bytes },
@@ -672,8 +673,8 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::HeadChanged { head: Some(Head::Branch(text.clone())) },
         ThreadEvent::HeadChanged { head: Some(Head::Detached("a1b2c3d".to_owned())) },
         ThreadEvent::HeadChanged { head: None },
-        ThreadEvent::Terminal { running: true },
-        ThreadEvent::Terminal { running: false },
+        ThreadEvent::Terminal { number: TerminalNumber(1), running: true },
+        ThreadEvent::Terminal { number: TerminalNumber(3), running: false },
         ThreadEvent::SettingsChanged { settings },
         ThreadEvent::SettingsChanged { settings: Settings::default() },
         ThreadEvent::LimitsChanged { limits },
