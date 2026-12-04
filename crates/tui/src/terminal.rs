@@ -8,7 +8,9 @@ use crate::fit::{columns, cut_end, cut_start, one_line};
 use crate::frame::Room;
 use crate::keys::key_named;
 use crate::keys_line::{self, Line, Named};
-use lithium_protocol::{Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalSize, ThreadId, ThreadState};
+use lithium_protocol::{
+    Bytes, ClientMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadId, ThreadState,
+};
 use opentui::input::KeyEventKind;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -19,9 +21,11 @@ use std::rc::Rc;
 pub struct BarKeys {
     pub back: Option<String>,
     pub close: Option<String>,
+    /// Whether other terminals show beside it, which its back key hides with it.
+    pub several: bool,
 }
 
-pub struct TerminalFocused;
+pub struct TerminalFocused(pub TerminalNumber);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Scroll {
@@ -33,6 +37,7 @@ pub enum Scroll {
 
 pub struct Typed {
     pub thread: ThreadId,
+    pub number: TerminalNumber,
     pub bytes: Vec<u8>,
     pub reply: bool,
 }
@@ -49,21 +54,26 @@ const FOCUS_REPORTS: [&[u8]; 2] = [b"\x1b[I", b"\x1b[O"];
 
 const OPENING_DROPPED: &str = "the link to the daemon dropped before it opened";
 
-const CLOSE_ASKED: &str = "Close terminal? This stops what runs in it.";
 const CLOSE_KEYS: [(&str, &str); 2] = [("ctrl+y close", "ctrl+y"), ("any other key keeps it", "escape")];
 
 pub struct TerminalPage {
     pub view: View,
+    number: TerminalNumber,
     bar: View,
     title: Text,
     status: Text,
     named: Named,
     area: View,
     said: Text,
+    /// Over the top of the terminal while the bar asks whether to close, as a pull request pane puts its question on a
+    /// row of its own, since the bar cannot hold the question and its keys at a pane's least width.
+    asking: View,
+    question: Text,
     room: Room,
     proxy: AppProxy,
     shown: Option<Shown>,
-    next: u64,
+    /// The last following any terminal of the client was given, so that none is given one another had.
+    followed: Rc<Cell<u64>>,
 }
 
 struct Shown {
@@ -121,7 +131,7 @@ impl Held {
 }
 
 impl TerminalPage {
-    pub fn new(app: &App, room: &Room, clicks: &Clicks) -> Self {
+    pub fn new(app: &App, number: TerminalNumber, followed: &Rc<Cell<u64>>, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let named = Named::new(clicks);
@@ -129,20 +139,39 @@ impl TerminalPage {
         let bar =
             View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
         let said = Text::new(app, "").padding_x(1).wrap(WrapMode::Word);
+        let question = Text::new(app, "").wrap(WrapMode::Word);
+        // Below the bar.
+        let asking = View::new(app).absolute().z_index(1).position(Edge::Left, 0).position(Edge::Right, 0);
+        let asking = asking.position(Edge::Top, 1).padding_x(1).child(&question).visible(false);
         let area = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).child(&said);
-        let view = View::new(app).column().grow(1.0).child(&bar).child(&area).visible(false);
+        let view = View::new(app).column().grow(1.0).child(&bar).child(&area).child(&asking).visible(false);
         Self {
             view,
+            number,
             bar,
             title,
             status,
             named,
             area,
             said,
+            asking,
+            question,
             proxy: app.proxy(),
             shown: None,
-            next: 1,
-            room: room.clone(),
+            followed: followed.clone(),
+            room: Room::new(0, 0),
+        }
+    }
+
+    pub fn room(&self) -> &Room {
+        &self.room
+    }
+
+    /// As T3 Code labels them, though the first is named as it was while a thread had one.
+    fn name(&self) -> String {
+        match self.number {
+            TerminalNumber(1) => "terminal".to_owned(),
+            TerminalNumber(number) => format!("terminal {number}"),
         }
     }
 
@@ -157,6 +186,11 @@ impl TerminalPage {
         self.shown.as_ref().map(|shown| shown.thread)
     }
 
+    /// Whether what the daemon sends of `following` is this terminal's.
+    pub fn follows(&self, thread: ThreadId, following: u64) -> bool {
+        self.shown.as_ref().is_some_and(|shown| shown.thread == thread && shown.following == following)
+    }
+
     /// `None` while the pane has no room, as the shell would take the size it is opened at.
     pub fn open(&mut self, thread: ThreadId) -> Option<ClientMessage> {
         let room = self.terminal_room()?;
@@ -164,18 +198,23 @@ impl TerminalPage {
         self.shown = Some(Shown { thread, following, terminal: None, emulator: None, stage, room, closing: None });
         self.area.clear();
         self.area.add(&self.said);
-        Some(ClientMessage::OpenTerminal { thread, size: room, following })
+        Some(ClientMessage::OpenTerminal { thread, number: self.number, size: room, following })
     }
 
-    fn following(&mut self) -> u64 {
-        self.next += 1;
-        self.next - 1
+    fn following(&self) -> u64 {
+        self.followed.set(self.followed.get() + 1);
+        self.followed.get()
     }
 
     pub fn leave(&mut self) -> Option<ClientMessage> {
         self.area.clear();
         let shown = self.shown.take()?;
-        Some(ClientMessage::LeaveTerminal { thread: shown.thread })
+        Some(ClientMessage::LeaveTerminal { thread: shown.thread, number: self.number })
+    }
+
+    pub fn close(&self) -> Option<ClientMessage> {
+        let shown = self.shown.as_ref()?;
+        Some(ClientMessage::CloseTerminal { thread: shown.thread, number: self.number })
     }
 
     pub fn may_run(&self) -> bool {
@@ -210,11 +249,11 @@ impl TerminalPage {
     /// Call only once the daemon has said that `thread` is the thread it holds. Follows the terminal it named before
     /// and no other, so it starts none.
     pub fn follow_again(&mut self, thread: ThreadId) -> Option<ClientMessage> {
-        let (room, following) = (self.terminal_room(), self.following());
+        let (room, following, number) = (self.terminal_room(), self.following(), self.number);
         let shown = self.shown.as_mut().filter(|shown| shown.thread == thread)?;
         let terminal = shown.terminal.filter(|_| matches!(shown.stage, Stage::Running | Stage::Following))?;
         (shown.stage, shown.following, shown.room) = (Stage::Following, following, room.unwrap_or(shown.room));
-        Some(ClientMessage::FollowTerminal { thread, terminal, size: shown.room, following })
+        Some(ClientMessage::FollowTerminal { thread, number, terminal, size: shown.room, following })
     }
 
     pub fn disconnected(&mut self) {
@@ -241,7 +280,8 @@ impl TerminalPage {
 
     pub fn takes(&self, typed: &Typed) -> bool {
         let running = |shown: &Shown| matches!(shown.stage, Stage::Running | Stage::Following);
-        self.shown.as_ref().is_some_and(|shown| shown.thread == typed.thread && running(shown))
+        let own = typed.number == self.number;
+        own && self.shown.as_ref().is_some_and(|shown| shown.thread == typed.thread && running(shown))
     }
 
     pub fn resized(&mut self) -> Option<ClientMessage> {
@@ -251,11 +291,12 @@ impl TerminalPage {
             return None;
         }
         shown.room = room;
-        Some(ClientMessage::ResizeTerminal { thread: shown.thread, size: room })
+        Some(ClientMessage::ResizeTerminal { thread: shown.thread, number: self.number, size: room })
     }
 
-    pub fn take(&mut self, app: &App, following: u64, event: &TerminalEvent) {
-        let Some(shown) = self.shown.as_mut().filter(|shown| shown.following == following) else { return };
+    /// Only what [`TerminalPage::follows`].
+    pub fn take(&mut self, app: &App, event: &TerminalEvent) {
+        let Some(shown) = self.shown.as_mut() else { return };
         match event {
             TerminalEvent::Screen { terminal, size, screen } => {
                 shown.terminal = Some(*terminal);
@@ -266,7 +307,7 @@ impl TerminalPage {
                         emulator.clone()
                     }
                     None => {
-                        let emulator = emulator(app, &self.proxy, shown.thread, *size);
+                        let emulator = emulator(app, &self.proxy, shown.thread, self.number, *size);
                         self.area.clear();
                         self.area.add(&emulator);
                         shown.emulator = Some(emulator.clone());
@@ -280,7 +321,7 @@ impl TerminalPage {
                             Typing::Key(key) => emulator.encode_key(&key),
                             Typing::Paste(text) => emulator.encode_paste(&text),
                         };
-                        let typed = Typed { thread: shown.thread, bytes, reply: false };
+                        let typed = Typed { thread: shown.thread, number: self.number, bytes, reply: false };
                         // Fails only once the app has ended.
                         let _ = self.proxy.send(typed);
                     }
@@ -373,12 +414,14 @@ impl TerminalPage {
             (_, None) => crate::list::state_word(state, &theme).0.to_owned(),
         };
         let close = keys.close.as_ref().filter(|_| shown.is_some_and(Shown::may_run) && down.is_none());
+        let name = self.name();
         let named = |plain: bool| {
-            let back = match (asking, plain) {
-                (true, true) => "answer in thread",
-                (true, false) => "answer",
-                (false, true) => "hide terminal",
-                (false, false) => "hide",
+            let back = match (asking, plain, keys.several) {
+                (true, true, _) => "answer in thread",
+                (true, false, _) => "answer",
+                (false, true, false) => "hide terminal",
+                (false, true, true) => "hide terminals",
+                (false, false, _) => "hide",
             };
             let back = keys.back.as_ref().map(|key| (format!("{key} {back}"), Some(key)));
             let close =
@@ -390,8 +433,7 @@ impl TerminalPage {
         };
         let width = usize::from(self.room.width());
         // The 4 is the bar's margins and a gap.
-        let plain =
-            Some(named(true)).filter(|parts| columns(app, &said(parts)) + columns(app, "terminal") + 4 <= width);
+        let plain = Some(named(true)).filter(|parts| columns(app, &said(parts)) + columns(app, &name) + 4 <= width);
         let asked = CLOSE_KEYS.map(|(part, key)| (part.to_owned(), key.to_owned()));
         let parts = match closing {
             true => asked.iter().map(|(part, key)| (part.clone(), Some(key))).collect(),
@@ -419,11 +461,13 @@ impl TerminalPage {
         };
         let room = width.saturating_sub(4 + columns(app, &status));
         let folder = one_line(app, folder);
+        let question = format!("Close {name}? This stops what runs in it and clears its history.");
+        self.asking.visible(closing).bg(background);
+        self.question.fg(foreground).set_text(question);
         // `2..`: a column of the folder and the ellipsis that marks the cut.
-        let title = match room.checked_sub(columns(app, "terminal · ")) {
-            _ if closing => cut_end(app, CLOSE_ASKED, room),
-            Some(left @ 2..) => format!("terminal · {}", cut_start(app, &folder, left)),
-            _ => cut_end(app, "terminal", room),
+        let title = match room.checked_sub(columns(app, &name) + columns(app, " · ")) {
+            Some(left @ 2..) => format!("{name} · {}", cut_start(app, &folder, left)),
+            _ => cut_end(app, &name, room),
         };
         self.bar.bg(background);
         self.title.fg(foreground).set_text(title);
@@ -437,7 +481,7 @@ impl TerminalPage {
     }
 }
 
-fn emulator(app: &App, proxy: &AppProxy, thread: ThreadId, size: TerminalSize) -> TerminalView {
+fn emulator(app: &App, proxy: &AppProxy, thread: ThreadId, number: TerminalNumber, size: TerminalSize) -> TerminalView {
     let options = EmbeddedTerminalOptions { cols: size.cols, rows: size.rows, ..EmbeddedTerminalOptions::default() };
     let emulator = TerminalView::with_options(app, options).shrink(0.0);
     fit(&emulator, size);
@@ -450,7 +494,7 @@ fn emulator(app: &App, proxy: &AppProxy, thread: ThreadId, size: TerminalSize) -
             told.set(focused);
             if focused {
                 // Fails only once the app has ended.
-                let _ = proxy.send(TerminalFocused);
+                let _ = proxy.send(TerminalFocused(number));
             }
         }
     });
@@ -460,7 +504,7 @@ fn emulator(app: &App, proxy: &AppProxy, thread: ThreadId, size: TerminalSize) -
         let reporting_focus = FOCUS_REPORTS.contains(&bytes) && changing();
         let reply = source == TerminalData::Response || reporting_focus;
         // Fails only once the app has ended.
-        let _ = proxy.send(Typed { thread, bytes: bytes.to_vec(), reply });
+        let _ = proxy.send(Typed { thread, number, bytes: bytes.to_vec(), reply });
     })
 }
 
@@ -474,14 +518,17 @@ fn fit(emulator: &TerminalView, size: TerminalSize) {
 
 impl From<&Typed> for ClientMessage {
     fn from(typed: &Typed) -> Self {
-        ClientMessage::TerminalInput { thread: typed.thread, bytes: Bytes(typed.bytes.clone()), reply: typed.reply }
+        let (thread, number, reply) = (typed.thread, typed.number, typed.reply);
+        ClientMessage::TerminalInput { thread, number, bytes: Bytes(typed.bytes.clone()), reply }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::testing::*;
-    use lithium_protocol::{Bytes, ClientMessage, DaemonMessage, TerminalEvent, TerminalId, TerminalSize, ThreadEvent};
+    use lithium_protocol::{
+        Bytes, ClientMessage, DaemonMessage, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, ThreadEvent,
+    };
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -523,7 +570,7 @@ mod tests {
     fn typed(sent: &RefCell<Vec<ClientMessage>>) -> Vec<(Vec<u8>, bool)> {
         let sent = sent.borrow();
         let typed = sent.iter().filter_map(|message| match message {
-            ClientMessage::TerminalInput { thread, bytes, reply } if *thread == THREAD => {
+            ClientMessage::TerminalInput { thread, bytes, reply, .. } if *thread == THREAD => {
                 Some((bytes.0.clone(), *reply))
             }
             _ => None,
@@ -591,7 +638,7 @@ mod tests {
     #[test]
     fn a_terminal_hidden_for_want_of_room_keeps_its_size_until_it_shows_again() {
         let (app, sent) = opened(30);
-        app.proxy().send(event(ThreadEvent::Terminal { running: true })).unwrap();
+        app.proxy().send(event(ThreadEvent::Terminal { number: TerminalNumber(1), running: true })).unwrap();
 
         app.press("alt+o");
         settled(&app);
@@ -740,7 +787,7 @@ mod tests {
             assert!(!rows(&shown)[0].starts_with("terminal"), "the terminal stayed:\n{shown}");
             let said = "The daemon no longer has this thread: this conversation was deleted.";
             assert!(rows(&shown)[1].starts_with(said), "{shown}");
-            assert_eq!(*sent.borrow(), [ClientMessage::LeaveTerminal { thread: THREAD }]);
+            assert_eq!(*sent.borrow(), [ClientMessage::LeaveTerminal { thread: THREAD, number: TerminalNumber(1) }]);
         }
     }
 
@@ -881,6 +928,71 @@ mod tests {
         settled(&app);
 
         assert_eq!(kept, []);
-        assert!(sent.borrow().contains(&ClientMessage::CloseTerminal { thread: THREAD }), "{:?}", sent.borrow());
+        assert!(
+            sent.borrow().contains(&ClientMessage::CloseTerminal { thread: THREAD, number: TerminalNumber(1) }),
+            "{:?}",
+            sent.borrow()
+        );
+    }
+
+    #[test]
+    fn terminals_shown_together_each_open_at_the_size_they_share_and_hidden_together_are_only_left() {
+        let (app, sent) = showing(200, 30, earlier());
+        for number in [1, 2] {
+            app.proxy().send(event(ThreadEvent::Terminal { number: TerminalNumber(number), running: true })).unwrap();
+        }
+        settled(&app);
+        app.press("alt+t");
+        settled(&app);
+        let shown = sent.borrow().clone();
+        for (following, size) in [1, 2].into_iter().zip(sizes(&sent)) {
+            terminal(&app, following, screen(size, LISTED));
+        }
+        settled(&app);
+        app.press("alt+t");
+        settled(&app);
+
+        let opened = shown.iter().filter_map(|message| match message {
+            ClientMessage::OpenTerminal { number, size, .. } => Some((*number, *size)),
+            _ => None,
+        });
+        let half = TerminalSize { cols: 45, rows: 29 };
+        assert_eq!(opened.collect::<Vec<_>>(), [(TerminalNumber(1), half), (TerminalNumber(2), half)]);
+        let leave = |number| ClientMessage::LeaveTerminal { thread: THREAD, number: TerminalNumber(number) };
+        assert_eq!(sent.borrow()[shown.len()..], [leave(1), leave(2)], "{:?}", sent.borrow());
+    }
+
+    #[test]
+    fn closing_one_of_several_terminals_gives_the_keys_to_the_terminal_after_it_and_not_the_message_box() {
+        let (app, sent) = showing(300, 30, earlier());
+        for number in [1, 2, 3] {
+            app.proxy().send(event(ThreadEvent::Terminal { number: TerminalNumber(number), running: true })).unwrap();
+        }
+        settled(&app);
+        app.press("alt+t");
+        settled(&app);
+        for (following, size) in [1, 2, 3].into_iter().zip(sizes(&sent)) {
+            terminal(&app, following, screen(size, LISTED));
+        }
+        settled(&app);
+        // From terminal 3 back to terminal 1, whose pane is beside the thread's.
+        app.press("ctrl+alt+o");
+        app.press("ctrl+alt+o");
+        app.press("alt+x");
+        app.advance(crate::conversation::ARM_AFTER);
+        app.press("ctrl+y");
+        settled(&app);
+        sent.borrow_mut().clear();
+        app.type_text("x");
+        let typed = settled(&app);
+
+        let to_two = ClientMessage::TerminalInput {
+            thread: THREAD,
+            number: TerminalNumber(2),
+            bytes: Bytes::from(&b"x"[..]),
+            reply: false,
+        };
+        assert_eq!(sent.borrow()[..], [to_two]);
+        assert!(!boxed(&typed).contains('x'), "{typed}");
     }
 }
