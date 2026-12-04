@@ -121,7 +121,7 @@ pub fn not_stopped(reason: &str) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Group {
+pub enum Group {
     Related,
     Active,
     Previous,
@@ -259,6 +259,18 @@ impl Agents {
             () => {}
         }
         None
+    }
+
+    /// Shows every agent of the group, none behind a row that counts them, with the mark where the group starts.
+    pub fn show_whole(&mut self, group: Group) {
+        self.showing[group as usize] = usize::MAX;
+        self.previous_open |= group == Group::Previous;
+        self.drawn = self.rows();
+        let starts = |row: &Row| match *row {
+            Row::Agent(of, _) | Row::More(of) => of == group,
+            Row::Previous => group == Group::Previous,
+        };
+        self.cursor = self.drawn.iter().position(starts).unwrap_or(0);
     }
 
     fn chosen(&self) -> Option<&Agent> {
