@@ -670,7 +670,7 @@ impl Conversation {
                 Body::Plain(typed)
             }
             ItemKind::AssistantText => {
-                let markdown = Markdown::new(app);
+                let markdown = Markdown::new(app).syntax_theme(theme::syntax());
                 markdown.colors(said_colors(&theme));
                 column.add(&markdown);
                 Body::Markdown(markdown, 0)
@@ -680,7 +680,7 @@ impl Conversation {
                 let lines = Lines::new(app, &view);
                 self.steps.row(&lines.row, Mark::Step(item.id));
                 let thought = (item.kind == ItemKind::Thinking).then(|| {
-                    let markdown = Markdown::new(app);
+                    let markdown = Markdown::new(app).syntax_theme(theme::syntax());
                     let muted = theme.muted;
                     markdown.colors(MarkdownColors {
                         text: muted,
