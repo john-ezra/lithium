@@ -157,8 +157,36 @@ pub enum Start<'a> {
     Woke,
 }
 
-/// The folder is an absolute path; the string is what an agent of the thread last kept with [`Turn::keep`].
-pub type Constructor = Arc<dyn Fn(&Path, Option<String>) -> Box<dyn Agent> + Send + Sync>;
+/// The folder is an absolute path.
+pub type Constructor = Arc<dyn Fn(&Path, Conversation) -> Box<dyn Agent> + Send + Sync>;
+
+/// The conversation a thread's agent takes up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Conversation {
+    New,
+    /// What an agent of the thread last kept with [`Turn::keep`].
+    Kept(String),
+    /// A fork's, until its agent keeps something of its own.
+    Forked(Fork),
+}
+
+impl Conversation {
+    pub fn kept(kept: Option<String>) -> Self {
+        kept.map_or(Self::New, Self::Kept)
+    }
+}
+
+/// Where a fork's conversation carries on from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fork {
+    /// What the source's agent kept, and where its provider's conversation stood as the turn forked at ended, as that
+    /// agent marked it with [`Turn::mark`]; no mark where the conversation ends there. `None` where that is not known,
+    /// and the fork carries on from `history` instead.
+    pub native: Option<(String, Option<String>)>,
+    /// The conversation through that turn, from Lithium's own record, in words for an agent; given ahead of the fork's
+    /// first message by an agent that does not carry the conversation on natively.
+    pub history: String,
+}
 
 /// In words for the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -493,6 +521,12 @@ impl Turn {
     /// constructor.
     pub fn keep(&mut self, kept: &str) {
         self.record.keep(kept);
+    }
+
+    /// Where the provider's conversation stands at the end of this turn, in the terms an agent of the same provider
+    /// forks it from, should the turn end there; each mark replaces the last. The daemon keeps it only while it runs.
+    pub fn mark(&mut self, cursor: &str) {
+        self.record.mark(self.opening, cursor);
     }
 
     /// Each setting said replaces the one before, and the others stay. It is what the program says is in force, never

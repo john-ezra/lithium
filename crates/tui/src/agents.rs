@@ -16,7 +16,8 @@ pub struct Agent {
     pub thread: Option<ThreadAt>,
     /// The thread's latest task, which tells apart two children where neither is reached; `None` for the parent's row.
     pub task: Option<u32>,
-    /// "parent" for the thread delegated from, and else how its latest task stands.
+    /// "parent" for the thread delegated from, "forked from" for the thread forked from, and else how its latest task
+    /// stands.
     pub state: &'static str,
     pub stops: bool,
     /// A subagent runs under its agent's provider, which is asked to stop it.
@@ -39,7 +40,7 @@ impl Agent {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lineage {
-    /// The thread it was delegated from, while the daemon has it.
+    /// The thread it was delegated or forked from, while the daemon has it.
     pub related: Vec<Agent>,
     /// Newest first.
     pub active: Vec<Agent>,
@@ -166,7 +167,7 @@ pub struct Agents {
 }
 
 /// Its longest word and a gap.
-const STATE_COLUMNS: usize = 10;
+const STATE_COLUMNS: usize = 12;
 
 /// [`elapsed_short`] is at most four below a thousand hours.
 const ELAPSED_COLUMNS: usize = 4;

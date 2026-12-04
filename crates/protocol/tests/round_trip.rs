@@ -1,15 +1,15 @@
 use lithium_protocol::{
     Account, AccountChange, Answer, Attachment, BackgroundCommand, Bytes, Change, ChangedFile, CheckRerun, CheckStatus,
     Choice, ClientMessage, Command, CommandList, ContentHash, Contents, Context, Cut, DaemonMessage, DefaultModel,
-    Defaults, DelegatedFrom, Delivery, Diff, Discussion, FileDiff, FileEntry, FoundMessage, FoundThread, GitAct,
-    GitAction, GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource, Item,
-    ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Marked, MergeMethod, Model, ModelList, ModelOption,
-    Models, NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectAction, ProjectId, PullRequestAccess,
-    PullRequestAct, PullRequestActed, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
-    PullRequestState, PullRequestWatch, Question, Questions, Remark, Remembered, Removable, Reply, Request, Reviewer,
-    RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill, Takes, Task, TaskEnd, TaskStatus,
-    TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, Todo,
-    TodoState, TurnEnd, Uncommitted, Used, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
+    Defaults, DelegatedFrom, Delivery, Diff, Discussion, FileDiff, FileEntry, ForkedFrom, FoundMessage, FoundThread,
+    GitAct, GitAction, GitDone, GitStatus, Head, Heard, Hello, Hint, HintField, Input, IssueLink, IssueLinkSource,
+    Item, ItemId, ItemKind, ItemState, Limit, Limits, Lines, LinkSource, Marked, MergeMethod, Model, ModelList,
+    ModelOption, Models, NewWorktree, OptionValue, Options, Organize, Place, Project, ProjectAction, ProjectId,
+    PullRequestAccess, PullRequestAct, PullRequestActed, PullRequestCheck, PullRequestDetail, PullRequestLink,
+    PullRequestSnapshot, PullRequestState, PullRequestWatch, Question, Questions, Remark, Remembered, Removable, Reply,
+    Request, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, SignIn, Since, Skill, Takes, Task, TaskEnd,
+    TaskStatus, TerminalEvent, TerminalId, TerminalSize, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
+    Todo, TodoState, TurnEnd, Uncommitted, Used, Verdict, WaitingMessage, WatchWake, Window, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -230,7 +230,9 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             },
         ],
         delegated_from: Some(DelegatedFrom { thread: ThreadId(3), task: 2, title: text.clone(), native: true }),
+        forked_from: Some(ForkedFrom { thread: ThreadId(3), turn: ItemId(1), title: text.clone() }),
         turns: vec![ItemId(0), ItemId(7)],
+        inherited_turns: vec![ItemId(8)],
         turn_ends: vec![TurnEnd { turn: ItemId(0), at: 1_764_547_260_000 }],
         issues: vec![IssueLink {
             project: ProjectId(3),
@@ -289,6 +291,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::EditWaiting { thread, item, text: text.clone() });
     round_trip(&ClientMessage::RemoveWaiting { thread, item });
     round_trip(&ClientMessage::Open { thread });
+    round_trip(&ClientMessage::Fork { thread, reply: ItemId(2), send_id: SendId::new().unwrap() });
     round_trip(&ClientMessage::Interrupt { thread, turn: item });
     round_trip(&ClientMessage::Stop { thread });
     round_trip(&ClientMessage::StopSubagent { thread, task: 2 });

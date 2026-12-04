@@ -9,13 +9,14 @@ mod translate;
 
 use crate::accounts::{Launching, Setup};
 use crate::agent::{
-    Agent, Asker, Background, Commander, EndedFuture, FromUser, Lister, NotRewound, OpenItem, RewindFuture, Start,
-    Turn, TurnFailed, TurnFuture, WakeFuture,
+    Agent, Asker, Background, Commander, Conversation, EndedFuture, Fork, FromUser, Lister, NotRewound, OpenItem,
+    RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
 use crate::child::{ANSWER_WITHIN, Adapter, Awaited, Owed, Ungiven};
 use crate::guidance::{Guidance, Tools};
+use crate::handoff;
 use crate::subagents::Subagents;
 use crate::tools::{self, Bridge, Issued};
 use ask::{Allowed, Asked, Put, Question};
@@ -31,8 +32,8 @@ use protocol::{
     INVALID_PARAMS, Incoming, InitializeCapabilities, InitializeParams, InitializeResponse, ItemNotification,
     METHOD_NOT_FOUND, ModeKind, ModelListParams, ModelListResponse, Notification, PROTOCOL_ERRORS, Place,
     RateLimitsReadParams, RateLimitsResponse, RequestId, RpcError, SCHEMA_OF, SandboxPolicy, SkillsListParams,
-    SkillsListResponse, Telling, ThreadResponse, ThreadResumeParams, ThreadRevertParams, ThreadStartParams,
-    TurnInterruptParams, TurnStartParams, TurnStartResponse, TurnSteerParams, Unread, UserInput,
+    SkillsListResponse, Telling, ThreadForkParams, ThreadResponse, ThreadResumeParams, ThreadRevertParams,
+    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, TurnSteerParams, Unread, UserInput,
 };
 use protocol::{GoalClearResponse, GoalResponse, GoalStatus, ThreadGoalSetParams, ThreadParams};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -250,11 +251,19 @@ impl Codex {
     }
 
     /// `folder` is absolute and valid UTF-8.
-    pub fn agent(&self, folder: &Path, conversation: Option<String>) -> CodexAgent {
+    pub fn agent(&self, folder: &Path, conversation: Conversation) -> CodexAgent {
+        let (conversation, forking, history) = match conversation {
+            Conversation::New => (None, None, None),
+            Conversation::Kept(conversation) => (Some(conversation), None, None),
+            Conversation::Forked(Fork { native: Some(native), .. }) => (None, Some(native), None),
+            Conversation::Forked(Fork { native: None, history }) => (None, None, Some(history)),
+        };
         CodexAgent {
             codex: self.clone(),
             folder: folder.to_owned(),
             conversation,
+            forking,
+            history,
             server: None,
             allowed: Allowed::default(),
             thread: None,
@@ -268,6 +277,11 @@ pub struct CodexAgent {
     codex: Codex,
     folder: PathBuf,
     conversation: Option<String>,
+    /// Another thread's conversation, and the last of Codex's turns to carry on from, forked until this thread keeps a
+    /// conversation of its own.
+    forking: Option<(String, Option<String>)>,
+    /// A fork's conversation in words, given ahead of the first message until this thread keeps a conversation.
+    history: Option<String>,
     /// Kept only while it is known to be well.
     server: Option<Server>,
     allowed: Allowed,
@@ -329,6 +343,14 @@ impl Commands {
             told.tell(self.running.iter().map(|(_, command)| command.clone()).collect());
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Opening<'a> {
+    New,
+    Resume(&'a str),
+    /// Through the turn named, or to the end.
+    Fork(&'a str, Option<&'a str>),
 }
 
 #[derive(Clone, Copy)]
@@ -542,7 +564,7 @@ impl Codex {
         &self,
         thread: ThreadId,
         folder: &Path,
-        conversation: Option<&str>,
+        opening: Opening<'_>,
         subagents: Option<Subagents>,
     ) -> Result<(Server, Settings), String> {
         let issued = self.bridge.as_ref().map(|bridge| bridge.issue(thread)).transpose();
@@ -588,12 +610,17 @@ impl Codex {
         if !account.signed_in() {
             return Err(NOBODY_SIGNED_IN.to_owned());
         }
-        let (request, doing) = match conversation {
-            Some(id) => {
+        let (request, doing) = match opening {
+            Opening::Resume(id) => {
                 let params = ThreadResumeParams { thread_id: id.to_owned(), exclude_turns: true, config };
                 (ClientRequest::ThreadResume(params), "resume this thread's conversation")
             }
-            None => {
+            Opening::Fork(id, last_turn) => {
+                let last_turn_id = last_turn.map(str::to_owned);
+                let params = ThreadForkParams { thread_id: id.to_owned(), last_turn_id, exclude_turns: true, config };
+                (ClientRequest::ThreadFork(params), "fork the conversation")
+            }
+            Opening::New => {
                 let cwd = folder.to_str().expect("a thread's folder is valid UTF-8").to_owned();
                 (ClientRequest::ThreadStart(ThreadStartParams { cwd, config }), "start a conversation")
             }
@@ -693,9 +720,16 @@ impl CodexAgent {
         }
     }
 
+    fn opening(&self) -> Opening<'_> {
+        match (&self.conversation, &self.forking) {
+            (Some(conversation), _) => Opening::Resume(conversation),
+            (None, Some((conversation, last_turn))) => Opening::Fork(conversation, last_turn.as_deref()),
+            (None, None) => Opening::New,
+        }
+    }
+
     async fn connect(&mut self, turn: &mut Turn) -> Result<Option<Server>, TurnFailed> {
-        let connecting =
-            self.codex.connect(turn.thread(), &self.folder, self.conversation.as_deref(), self.subagents.clone());
+        let connecting = self.codex.connect(turn.thread(), &self.folder, self.opening(), self.subagents.clone());
         let Some(connected) = until_interrupted(turn, connecting).await else {
             return Ok(None);
         };
@@ -779,6 +813,9 @@ impl CodexAgent {
         };
         let Followed { server, named, outcome } = following.run(&mut self.conversation).await;
         self.server = server;
+        if self.conversation.is_some() {
+            (self.forking, self.history) = (None, None);
+        }
         if let Some((_, turn)) = self.turns.last_mut() {
             *turn = named;
         }
@@ -804,7 +841,7 @@ impl CodexAgent {
             Some(server) => server,
             None => {
                 self.codex
-                    .connect(thread, &self.folder, self.conversation.as_deref(), self.subagents.clone())
+                    .connect(thread, &self.folder, self.opening(), self.subagents.clone())
                     .await
                     .map_err(NotRewound::Failed)?
                     .0
@@ -1195,6 +1232,7 @@ impl Following<'_> {
             *conversation = Some(self.server.conversation.clone());
         }
         self.owed = None;
+        self.turn.mark(&turn);
         self.named.get_or_insert_with(|| turn.clone());
         self.translator = Some(Translator::new(turn));
         if std::mem::take(&mut self.activate) {
@@ -1430,6 +1468,8 @@ impl Agent for CodexAgent {
             if let Some(command) = commands::goal(text).filter(|_| bare) {
                 return self.goal(command, turn).await;
             }
+            let carried = self.history.as_deref().map(|history| handoff::with_history(history, text));
+            let text = carried.as_deref().unwrap_or(text);
             let begin = if bare && commands::compacts(text) { Begin::Compact } else { Begin::Message(text) };
             self.run(turn, begin, false).await
         })
@@ -1553,7 +1593,7 @@ mod tests {
 
     fn codex(scripts: Vec<Script>, sent: &Arc<Mutex<Vec<Vec<String>>>>, let_go: &Arc<AtomicUsize>) -> CodexAgent {
         let launch = playing("Codex's app-server", scripts, Arc::clone(sent), Arc::clone(let_go));
-        Codex::new(launch).agent(Path::new("/"), None)
+        Codex::new(launch).agent(Path::new("/"), Conversation::New)
     }
 
     async fn let_go_of(let_go: &AtomicUsize, count: usize) {
@@ -1763,7 +1803,7 @@ mod tests {
         let gone = std::env::temp_dir().join("lithium-no-such-folder-for-codex");
         let codex = Codex::spawning(|| Command::new("pwd"), [("PATH".into(), std::env::var_os("PATH").unwrap())]);
 
-        let Err(why) = codex.connect(ThreadId(1), &gone, None, None).await else { panic!("Codex started") };
+        let Err(why) = codex.connect(ThreadId(1), &gone, Opening::New, None).await else { panic!("Codex started") };
 
         let expected =
             format!("Codex would not start in this thread's folder, {}, which is not there.", gone.display());

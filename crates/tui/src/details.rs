@@ -57,7 +57,7 @@ pub enum Press {
     PreviousAgents,
     /// The agents' view, with every agent of the group the column left some out of.
     MoreAgents(agents::Group),
-    /// The thread delegated from, which shows in the thread's place.
+    /// The thread delegated or forked from, which shows in the thread's place.
     Parent(ThreadAt),
     /// A thread delegated to, which opens beside.
     Child(ThreadAt),
@@ -410,7 +410,7 @@ impl Pen<'_> {
     fn agents(&self, lineage: &Lineage, previous_open: bool, turn: usize) -> Vec<Section> {
         let theme = self.theme;
         let room = self.inside.saturating_sub(MARK_COLUMNS);
-        let entry = |agent: &Agent| {
+        let entry = |(agent, related): (&Agent, bool)| {
             let stands = stands(agent);
             let mark = format!("{:MARK_COLUMNS$}", stands.mark(turn)).fg(stands.word(theme).1);
             let end = match agent.ran_for() {
@@ -422,20 +422,21 @@ impl Pen<'_> {
             let title = cut_end(self.app, &one_line(self.app, &agent.title), room.saturating_sub(beside + 1));
             let gap = room.saturating_sub(columns(self.app, &title) + beside);
             let first = vec![mark, title.fg(theme.foreground), " ".repeat(gap).into(), end];
-            // The thread delegated from is told from the tasks by the word the agents' view gives it.
-            let parent = (agent.state == "parent").then_some(agent.state);
+            // The thread delegated or forked from is told from the tasks by the word the agents' view gives it.
+            let word = related.then_some(agent.state);
             let runs_on = one_line(self.app, &agent.runs_on);
-            let under = parent.into_iter().chain([runs_on.as_str()]).filter(|part| !part.is_empty());
+            let under = word.into_iter().chain([runs_on.as_str()]).filter(|part| !part.is_empty());
             let under = cut_end(self.app, &under.collect::<Vec<_>>().join(" · "), room);
             vec![first, vec![format!("{:MARK_COLUMNS$}{under}", "").fg(theme.muted)]]
         };
         // An agent on a machine this interface does not reach opens nothing.
-        let press = |agent: &Agent| {
-            let press = if agent.state == "parent" { Press::Parent } else { Press::Child };
+        let press = |(agent, related): (&Agent, bool)| {
+            let press = if related { Press::Parent } else { Press::Child };
             agent.thread.map(press)
         };
         let mut sections = Vec::new();
-        let shown = || lineage.related.iter().chain(&lineage.active);
+        let related = lineage.related.iter().map(|agent| (agent, true));
+        let shown = || related.clone().chain(lineage.active.iter().map(|agent| (agent, false)));
         let entries: Vec<Vec<Line>> = shown().map(entry).collect();
         if !entries.is_empty() {
             let head = vec![self.spread(lineage.heading().fg(theme.foreground).bold(), None)];
@@ -456,9 +457,10 @@ impl Pen<'_> {
             let name = cut_end(self.app, &name, self.inside.saturating_sub(beside + 1));
             let gap = self.inside.saturating_sub(columns(self.app, &name) + beside);
             let head = vec![[name.fg(theme.muted), " ".repeat(gap).into()].into_iter().chain(right).collect()];
-            let entries = if previous_open { lineage.previous.iter().map(entry).collect() } else { Vec::new() };
+            let previous = || lineage.previous.iter().map(|agent| (agent, false));
+            let entries = if previous_open { previous().map(entry).collect() } else { Vec::new() };
             let (head_press, joined) = (Some(Press::PreviousAgents), !sections.is_empty());
-            let presses = lineage.previous.iter().map(press).collect();
+            let presses = previous().map(press).collect();
             let more_press = Some(Press::MoreAgents(agents::Group::Previous));
             let listed = Section::listed(head, entries, agents::FIRST_SHOWN);
             sections.push(Section { head_press, indent: MARK_COLUMNS, presses, more_press, joined, ..listed });
