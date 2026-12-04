@@ -43,7 +43,7 @@ use crate::rewind::{self, Rewind};
 use crate::schedules::{self, Schedules};
 use crate::search::{self, Search};
 use crate::settings::{self, Act, Apart, Section, Settings};
-use crate::terminal::{BarKeys, TerminalFocused, TerminalPage, Typed};
+use crate::terminal::{BarKeys, Scroll, TerminalFocused, TerminalPage, Typed};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched, Themed};
 use crate::viewer::{self, FileId, FilePane};
 use crate::worktree::Choice;
@@ -2165,7 +2165,13 @@ impl Screen {
         let others: &[Command] = match companion {
             Companion::Changes => &[Command::Threads, Command::Terminal],
             Companion::PullRequest(_) => &[Command::Threads, Command::Changes, Command::Terminal],
-            Companion::Terminal => &[Command::TerminalClose],
+            Companion::Terminal => &[
+                Command::TerminalClose,
+                Command::TerminalScroll(Scroll::PageUp),
+                Command::TerminalScroll(Scroll::PageDown),
+                Command::TerminalScroll(Scroll::Top),
+                Command::TerminalScroll(Scroll::Bottom),
+            ],
             Companion::Launcher => &[Command::Threads, Command::Changes, Command::Terminal],
             Companion::Child(_) => &[Command::Threads, Command::Changes, Command::Terminal, Command::Steps],
             Companion::File(_) => &[Command::Threads, Command::Changes, Command::Terminal, Command::Find],
@@ -2295,6 +2301,8 @@ impl Screen {
             Command::PullRequest => views && self.current_pull_request().is_some(),
             Command::Terminal => views,
             Command::TerminalClose => in_terminal,
+            // Where there is no history to scroll through, as while a program fills the screen, the key is its own.
+            Command::TerminalScroll(_) => in_terminal && self.terminal.has_history(),
             Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
                 self.panes_have_the_screen() && !self.panes.companions().is_empty()
             }
@@ -2520,6 +2528,7 @@ impl Screen {
                     self.draw_terminal(app);
                 }
             }
+            Command::TerminalScroll(scroll) => self.terminal.scroll(scroll),
             Command::Rewind => self.cover(app, Over::Rewind),
             Command::Agents => self.cover(app, Over::Agents),
             Command::PreviousAgents => {

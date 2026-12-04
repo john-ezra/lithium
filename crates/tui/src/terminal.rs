@@ -23,6 +23,14 @@ pub struct BarKeys {
 
 pub struct TerminalFocused;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scroll {
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
 pub struct Typed {
     pub thread: ThreadId,
     pub bytes: Vec<u8>,
@@ -304,6 +312,28 @@ impl TerminalPage {
                 self.area.clear();
                 self.area.add(&self.said);
             }
+        }
+    }
+
+    fn emulator(&self) -> Option<&TerminalView> {
+        self.shown.as_ref().and_then(|shown| shown.emulator.as_ref())
+    }
+
+    /// The alternate screen, where a program that fills the screen draws, has none.
+    pub fn has_history(&self) -> bool {
+        let viewport = self.emulator().map(TerminalView::viewport).unwrap_or_default();
+        viewport.total > viewport.visible
+    }
+
+    pub fn scroll(&self, scroll: Scroll) {
+        let Some(emulator) = self.emulator() else { return };
+        let viewport = emulator.viewport();
+        let rows = |rows: u32| i32::try_from(rows).unwrap_or(i32::MAX);
+        match scroll {
+            Scroll::PageUp => drop(emulator.scroll_by(-rows(viewport.visible))),
+            Scroll::PageDown => drop(emulator.scroll_by(rows(viewport.visible))),
+            Scroll::Top => drop(emulator.scroll_by(-rows(viewport.total))),
+            Scroll::Bottom => drop(emulator.scroll_to_bottom()),
         }
     }
 

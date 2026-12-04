@@ -160,6 +160,8 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Split pane top and bottom | `pane.splitDown` | Ctrl+Alt+\ | The page, the panes beside it, and the list |
 | Close pane | `rightPanel.close` | Alt+X | The panes beside the page but the terminal |
 | Close terminal | `terminal.close` | Alt+X | The terminal |
+| Scroll terminal up or down a page | `terminal.scrollPageUp`, `terminal.scrollPageDown` | Shift+PageUp, Shift+PageDown | The terminal, while it has history to show |
+| Scroll terminal to its start or its latest output | `terminal.scrollToTop`, `terminal.scrollToBottom` | Ctrl+Shift+Home, Ctrl+Shift+End | The terminal, while it has history to show |
 | Zoom pane | `rightPanel.toggleMaximized` | Alt+Z | The page, the panes beside it, and the list |
 | Move pane edge left, right, up, or down | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | The page, the panes beside it, and the list |
 | Focus left, right, up, or down | `workspace.focusLeft`, `workspace.focusRight`, `workspace.focusUp`, `workspace.focusDown` | Alt+Left, Alt+Right, Alt+Up, Alt+Down | The page, the panes beside it, and the list |
