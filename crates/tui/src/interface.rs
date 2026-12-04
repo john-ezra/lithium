@@ -1,7 +1,8 @@
-//! `interface.json` in the state directory holds `threads_column` and `details_column`, and in `panes` the panes of each
-//! thread that has companions, under the identifier of the start that made it. A missing key means its column shows,
-//! and a file that is missing, cannot be read, or is not that shape means both do and no thread has panes. A thread's
-//! panes that cannot be read are taken as none. It is read as the interface starts and not again. A write changes one
+//! `interface.json` in the state directory holds `threads_column` and `details_column`, in `panes` the panes of each
+//! thread that has companions, under the identifier of the start that made it, and in `last_project` the project the
+//! user last sent a message in. A missing key means its column shows, and a file that is missing, cannot be read, or is
+//! not that shape means both do, no thread has panes, and no project was used. A thread's panes that cannot be read are
+//! taken as none, and so is a last project. It is read as the interface starts and not again. A write changes one
 //! key, or one thread's panes, and keeps every other as it was, one the interface does not know among them, so that of
 //! two interfaces each writes what it last changed.
 
@@ -24,6 +25,8 @@ struct Kept {
     details_column: bool,
     #[serde(default, deserialize_with = "threads", skip_serializing_if = "Map::is_empty")]
     panes: Map<String, Value>,
+    #[serde(default, deserialize_with = "last_project", skip_serializing_if = "Option::is_none")]
+    last_project: Option<LastProject>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
@@ -40,9 +43,22 @@ fn threads<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Map<String, Val
     }
 }
 
+/// `machine` is this machine's daemon's name for a member of its group, and `None` is this machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastProject {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    pub folder: String,
+}
+
+/// So that one it cannot read costs none of the rest.
+fn last_project<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<LastProject>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
+}
+
 impl Default for Kept {
     fn default() -> Self {
-        Self { threads_column: true, details_column: true, panes: Map::new(), rest: Map::new() }
+        Self { threads_column: true, details_column: true, panes: Map::new(), last_project: None, rest: Map::new() }
     }
 }
 
@@ -112,6 +128,17 @@ impl Interface {
         if self.kept.panes.get(&thread) != panes.as_ref() {
             self.kept.set_panes(&thread, panes.as_ref());
             self.write(|kept| kept.set_panes(&thread, panes.as_ref()));
+        }
+    }
+
+    pub fn last_project(&self) -> Option<&LastProject> {
+        self.kept.last_project.as_ref()
+    }
+
+    pub fn use_project(&mut self, project: LastProject) {
+        if self.kept.last_project.as_ref() != Some(&project) {
+            self.kept.last_project = Some(project.clone());
+            self.write(|kept| kept.last_project = Some(project));
         }
     }
 
