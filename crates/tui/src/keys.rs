@@ -175,7 +175,7 @@ pub const COMMANDS: &[Entry] = &[
     entry(Command::Focus(Toward::Down), "workspace.focusDown", &["alt+down"], Place::PageOrList, "down", "Focus pane below", &["focus", "pane", "below", "down", "switch", "navigation"]),
     entry(Command::NextPane, "workspace.focusNext", &["alt+o"], Place::PageOrList, "next pane", "Focus next pane", &["focus", "pane", "next", "switch", "navigation"]),
     entry(Command::PreviousPane, "workspace.focusPrevious", &["ctrl+alt+o"], Place::PageOrList, "previous pane", "Focus previous pane", &["focus", "pane", "previous", "switch", "navigation"]),
-    entry(Command::Steps, "thread.calls", &["alt+v"], Place::PageOrList, "steps", "Choose steps", &["steps", "calls", "tools", "thinking"]),
+    entry(Command::Steps, "thread.calls", &["alt+v"], Place::PageOrList, "choose", "Choose messages and steps", &["steps", "calls", "tools", "thinking", "messages", "code", "copy", "clipboard"]),
     entry(Command::Git, "git.actions", &["alt+g"], Place::PageOrList, "git", "Git actions", &["git", "commit", "push", "pull request"]),
     entry(Command::Issues, "issues.open", &["alt+i"], Place::PageOrList, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"]),
     entry(Command::Image, "composer.pasteImage", &["ctrl+v", "ctrl+shift+v"], Place::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"]),
