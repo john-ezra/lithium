@@ -127,3 +127,26 @@ fn what_the_last_message_on_an_agent_ran_on_is_what_its_new_threads_start_on_acr
     assert_eq!(told, ("test".to_owned(), starts_on.clone()));
     assert_eq!(listed, Some(starts_on));
 }
+
+#[test]
+fn a_thread_kept_with_its_models_name_opens_running_on_that_model() {
+    let path = SocketPath::new();
+    let threads = path.state().join("threads");
+    std::fs::create_dir_all(&threads).unwrap();
+    let folder = temp_folder();
+    let lines = [
+        format!(
+            "{{\"format\":\"lithium-thread\",\"version\":{},\"id\":1,\"agent\":\"test\",\"folder\":{folder:?}}}",
+            lithiumd::THREAD_VERSION
+        ),
+        r#"{"type":"selected","selection":{"model":{"id":"fable","name":"Fable 5.2"},"mode":"auto"}}"#.to_owned(),
+    ];
+    std::fs::write(threads.join("1.jsonl"), lines.map(|line| line + "\n").concat()).unwrap();
+
+    let daemon = Run::start(&path, agents());
+    let thread = daemon.block_on(async { Client::join(&path.0).await.open(lithium_protocol::ThreadId(1)).await });
+    daemon.stop();
+
+    let selection = thread.selection.expect("the thread holds no selection");
+    assert_eq!((selection.model.as_deref(), selection.mode), (Some("fable"), RuntimeMode::Auto));
+}

@@ -4268,8 +4268,14 @@ impl Screen {
     /// Only the agents whose models the screen names are asked, since a provider may start its program to list them.
     fn ask_models(&mut self) {
         let mut named: Vec<(Machine, String)> = self.shown_agent().map(|agent| (self.on, agent)).into_iter().collect();
-        if let Shown::Thread(conversation) = &self.shown {
-            let (children, conversation) = (self.children(), conversation.borrow());
+        let shown = match &self.shown {
+            Shown::Thread(conversation) => Some((self.on, conversation)),
+            Shown::New(_) => None,
+        };
+        for (machine, conversation) in
+            shown.into_iter().chain(self.children_shown().map(|(id, pane)| (id.machine, pane)))
+        {
+            let (children, conversation) = (self.children_on(machine), conversation.borrow());
             let chose = |task: &&Task| task.selection.as_ref().is_some_and(|selection| selection.model.is_some());
             let tasks = conversation.thread().tasks.iter().filter(chose);
             named.extend(tasks.filter_map(|task| Some((children.machine_of(task)?, task.agent.clone()))));
