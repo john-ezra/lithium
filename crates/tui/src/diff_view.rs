@@ -4,6 +4,7 @@
 //! in rows. Only the rows that fit are given widgets, so a change of thousands of lines costs what a screenful does.
 
 use crate::click::{Clicked, Clicks, Pointed};
+use crate::comments::{Comment, Point, Quoted, Side};
 use crate::fit::{broken, columns, cut_end, cut_start, one_line, printable, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys::Hint;
@@ -15,6 +16,8 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 use opentui::widget::DiffColors;
+use std::collections::BTreeMap;
+use std::ops::{Range, RangeInclusive};
 
 const SIDE_BY_SIDE_LEAST: u16 = 80;
 
@@ -37,11 +40,22 @@ pub struct DiffView {
     keep: Option<String>,
     sent: Vec<String>,
     chosen: usize,
-    change: Window,
+    /// Each row of the change drawn is marked by the place of the line it shows, so that a click marks that line.
+    change: Window<usize>,
     listed: Window<usize>,
     side_by_side: bool,
     laid: Option<Laid>,
     room: Room,
+    /// Offered only where a comment can be sent with a message, which a pull request's pane is not.
+    marks: bool,
+    /// Where marking lines for a comment began and where it is now, as places among the chosen file's lines.
+    marking: Option<(usize, usize)>,
+    /// Those waiting on this diff's changes, shown under their lines.
+    comments: Vec<Comment>,
+    /// Rows its pane keeps below the change.
+    below: usize,
+    /// The change's rows drawn last.
+    shown: Range<usize>,
 }
 
 /// The view's own keys that do something as it shows now, for its pane to name among the pane's.
@@ -49,6 +63,16 @@ pub struct Hints {
     pub file: Option<Hint>,
     pub way: Option<Hint>,
     pub scroll: Option<Hint>,
+    /// Marking lines for a comment, or beginning to.
+    pub marking: Vec<Hint>,
+}
+
+/// What marking lines asks of the pane.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Marked {
+    /// To write a comment on the lines marked.
+    Write,
+    Remove(Comment),
 }
 
 struct Parts {
@@ -63,6 +87,7 @@ struct Laid {
     side_by_side: bool,
     digits: usize,
     rows: Vec<Row>,
+    comments: Vec<Comment>,
 }
 
 /// A header's number is read as no more than `u32::MAX`, and a hunk holds fewer lines than a `usize` counts, so no
@@ -71,20 +96,35 @@ type Number = u64;
 
 enum Row {
     Whole(String, Tone),
-    /// Numbers only on a line's first piece.
+    /// Numbers only on a line's first piece; the line's place on every piece.
     Line {
         old: Option<Number>,
         new: Option<Number>,
         kind: Kind,
         text: String,
+        line: Option<usize>,
     },
     Pair(Option<Half>, Option<Half>),
+}
+
+impl Row {
+    fn lines(&self) -> impl Iterator<Item = usize> {
+        let (one, other) = match self {
+            Row::Whole(..) => (None, None),
+            Row::Line { line, .. } => (*line, None),
+            Row::Pair(left, right) => {
+                (left.as_ref().and_then(|half| half.line), right.as_ref().and_then(|half| half.line))
+            }
+        };
+        one.into_iter().chain(other)
+    }
 }
 
 struct Half {
     number: Option<Number>,
     kind: Kind,
     text: String,
+    line: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,11 +140,21 @@ enum Kind {
 enum Tone {
     Hunk,
     Said,
+    /// A comment, indented by this many columns to stand under the lines' text.
+    Comment(usize),
 }
 
 enum Hunked<'a> {
     Header { old: Number, new: Number, text: &'a str },
     Line(Kind, &'a str),
+}
+
+/// A line of a file's change, numbered as its sides number it. Git's notes are none.
+struct Numbered<'a> {
+    kind: Kind,
+    old: Option<Number>,
+    new: Option<Number>,
+    text: &'a str,
 }
 
 impl DiffView {
@@ -131,7 +181,18 @@ impl DiffView {
             side_by_side: false,
             laid: None,
             room: room.clone(),
+            marks: false,
+            marking: None,
+            comments: Vec::new(),
+            below: 0,
+            shown: 0..0,
         }
+    }
+
+    /// Lets the user mark lines to comment on.
+    pub fn marks_lines(mut self) -> Self {
+        self.marks = true;
+        self
     }
 
     /// Until answered. Where `kept`, the file chosen stays chosen by its path if the answer still has it; else the
@@ -144,13 +205,115 @@ impl DiffView {
         }
         self.state = State::Reading;
         self.laid = None;
+        self.marking = None;
     }
 
     /// Which file was chosen, and where it was scrolled to.
     pub fn forget(&mut self) {
-        (self.chosen, self.keep) = (0, None);
+        (self.chosen, self.keep, self.marking) = (0, None, None);
         self.change.to_first();
         self.listed.to_first();
+    }
+
+    pub fn marking(&self) -> bool {
+        self.marking.is_some()
+    }
+
+    pub fn stop_marking(&mut self) {
+        self.marking = None;
+    }
+
+    /// Those that `comments` holds of this diff's files are shown under their lines.
+    pub fn show_comments(&mut self, comments: Vec<Comment>) {
+        self.comments = comments;
+    }
+
+    pub fn leave_below(&mut self, rows: usize) {
+        self.below = rows;
+    }
+
+    /// The lines marked, with `text` said of them in `section`.
+    pub fn comment(&self, section: &str, text: &str) -> Option<Comment> {
+        let (file, lines, marked) = (self.chosen_file()?, self.chosen_lines()?, self.marked()?);
+        let quoted: Vec<Quoted> = lines[marked.clone()].iter().map(quoted).collect();
+        Comment::new(&file.path, section, (*marked.start(), *marked.end()), &quoted, text)
+    }
+
+    /// Where it is about lines this diff no longer shows, `None`.
+    pub fn marked_label(&self) -> Option<String> {
+        self.comment("", "").map(|comment| comment.label())
+    }
+
+    fn marked(&self) -> Option<RangeInclusive<usize>> {
+        self.marking.map(|(from, at)| from.min(at)..=from.max(at))
+    }
+
+    fn chosen_file(&self) -> Option<&FileDiff> {
+        match &self.state {
+            State::Read(diff) => diff.files.get(self.chosen),
+            _ => None,
+        }
+    }
+
+    fn chosen_lines(&self) -> Option<Vec<Numbered<'_>>> {
+        match &self.chosen_file()?.contents {
+            Contents::Hunks(hunks) => Some(numbered(&hunked(hunks))),
+            _ => None,
+        }
+    }
+
+    fn line_count(&self) -> usize {
+        self.chosen_lines().map_or(0, |lines| lines.len())
+    }
+
+    /// The comments on the chosen file, by the places of their lines now.
+    fn placed(&self) -> Vec<(RangeInclusive<usize>, &Comment)> {
+        let (Some(file), Some(lines)) = (self.chosen_file(), self.chosen_lines()) else { return Vec::new() };
+        let on_file = self.comments.iter().filter(|comment| comment.path == file.path);
+        on_file
+            .filter_map(|comment| Some((place(&lines, comment.first)?..=place(&lines, comment.last)?, comment)))
+            .collect()
+    }
+
+    /// The latest comment on lines that hold the place `at`.
+    fn comment_at(&self, at: usize) -> Option<Comment> {
+        let placed = self.placed();
+        placed.into_iter().rev().find(|(lines, _)| lines.contains(&at)).map(|(_, comment)| comment.clone())
+    }
+
+    fn mark(&mut self, key: &KeyEvent) -> Option<Option<Marked>> {
+        let (from, at) = self.marking?;
+        let last = self.line_count().checked_sub(1)?;
+        if key.matches("enter") {
+            return Some(Some(Marked::Write));
+        }
+        if key.matches("x") {
+            return Some(self.comment_at(at).map(Marked::Remove));
+        }
+        let page = self.shown.len().max(1);
+        let to = |by: isize| at.saturating_add_signed(by).min(last);
+        let (from, at) = match () {
+            () if key.matches("shift+up") => (from, to(-1)),
+            () if key.matches("shift+down") => (from, to(1)),
+            () if key.matches("up") => (to(-1), to(-1)),
+            () if key.matches("down") => (to(1), to(1)),
+            () if key.matches("pageup") => (to(-page.cast_signed()), to(-page.cast_signed())),
+            () if key.matches("pagedown") => (to(page.cast_signed()), to(page.cast_signed())),
+            () if key.matches("home") => (0, 0),
+            () if key.matches("end") => (last, last),
+            () => return None,
+        };
+        self.marking = Some((from, at));
+        Some(None)
+    }
+
+    /// The line at the top of the change as it shows, or the file's first.
+    fn begin_marking(&mut self) {
+        let Some(laid) = &self.laid else { return };
+        let top = laid.rows.get(self.shown.clone()).and_then(|rows| rows.iter().find_map(|row| row.lines().next()));
+        if let Some(at) = top.or_else(|| (self.line_count() > 0).then_some(0)) {
+            self.marking = Some((at, at));
+        }
     }
 
     /// Returns whether it was taken: only the first answer to a read is.
@@ -195,6 +358,20 @@ impl DiffView {
         }
     }
 
+    /// While lines are marked, the keys that move the mark, Enter, and X; else C, which begins marking. `None` for any
+    /// other key, which [`Self::key`] takes.
+    pub fn mark_key(&mut self, app: &App, key: &KeyEvent) -> Option<Option<Marked>> {
+        if let Some(marked) = self.mark(key) {
+            return Some(marked);
+        }
+        if !(self.marks && self.marking.is_none() && key.matches("c")) {
+            return None;
+        }
+        self.chosen_rows(app);
+        self.begin_marking();
+        Some(None)
+    }
+
     pub fn key(&mut self, app: &App, key: &KeyEvent) {
         // Too narrow for two sides, s would change nothing, so it keeps what was chosen for a wider terminal.
         if key.matches("s") {
@@ -209,6 +386,7 @@ impl DiffView {
         if key.matches("tab") || key.matches("shift+tab") {
             self.chosen = step(self.chosen, if key.matches("tab") { 1 } else { -1 });
             self.change.to_first();
+            self.marking = None;
             return;
         }
         let page = isize::try_from(self.parts(app).change).unwrap_or(1).max(1);
@@ -224,8 +402,17 @@ impl DiffView {
         self.change.scroll(by);
     }
 
+    /// A line clicked is marked, as C marks the line at the top, or, while lines are marked, the marking reaches it.
     pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        self.chosen = self.listed.pointed(row)?;
+        if let Some(line) = self.change.pointed(row).filter(|_| self.marks) {
+            self.marking = Some(self.marking.map_or((line, line), |(from, _)| (from, line)));
+            return Some(Pointed::Marked);
+        }
+        let chosen = self.listed.pointed(row)?;
+        if chosen != self.chosen {
+            self.marking = None;
+        }
+        self.chosen = chosen;
         self.change.to_first();
         Some(Pointed::Marked)
     }
@@ -247,10 +434,25 @@ impl DiffView {
         let (width, files, parts) = (self.room.width(), self.files_read(), self.parts(app));
         let scrolls = parts.change > 0 && self.chosen_rows(app) > parts.change;
         let other_way = if self.side_by_side { Hint::own("s", "one column") } else { Hint::own("s", "side by side") };
+        let marking = match self.marking {
+            Some((_, at)) => {
+                let on_comment = self.comment_at(at).is_some();
+                let hints = [
+                    Some(Hint::own("↑↓", "line")),
+                    Some(Hint::own("shift+↑↓", "more lines")),
+                    Some(Hint::own("enter", "comment")),
+                    on_comment.then_some(Hint::own("x", "remove comment")),
+                ];
+                hints.into_iter().flatten().collect()
+            }
+            None if self.marks && self.line_count() > 0 => vec![Hint::own("c", "comment")],
+            None => Vec::new(),
+        };
         Hints {
             file: (files > 1).then_some(Hint::own("tab", "file")),
             way: (files > 0 && width >= SIDE_BY_SIDE_LEAST).then_some(other_way),
-            scroll: scrolls.then_some(Hint::own("↑↓", "scroll")),
+            scroll: (scrolls && self.marking.is_none()).then_some(Hint::own("↑↓", "scroll")),
+            marking,
         }
     }
 
@@ -258,7 +460,7 @@ impl DiffView {
         let (width, height) = self.room.size();
         let notes = self.notes(app, width).len();
         let files = self.files_read();
-        let rest = usize::from(height).saturating_sub(1 + self.keys_rows() + notes);
+        let rest = usize::from(height).saturating_sub(1 + self.keys_rows() + notes + self.below);
         if files == 0 {
             return Parts { listed: 0, rule: false, change: rest };
         }
@@ -392,18 +594,19 @@ impl DiffView {
         }
     }
 
-    /// Lays the change out first if it has not been for this width and way.
+    /// Lays the change out first if it has not been for this width and way, and these comments.
     fn chosen_rows(&mut self, app: &App) -> usize {
         let State::Read(diff) = &self.state else { return 0 };
         let Some(file) = diff.files.get(self.chosen) else { return 0 };
         let width = self.room.width();
         let side_by_side = self.shows_side_by_side(width);
-        let fresh = self
-            .laid
-            .as_ref()
-            .is_some_and(|laid| (laid.file, laid.width, laid.side_by_side) == (self.chosen, width, side_by_side));
+        let comments: Vec<Comment> =
+            self.comments.iter().filter(|comment| comment.path == file.path).cloned().collect();
+        let fresh = self.laid.as_ref().is_some_and(|laid| {
+            (laid.file, laid.width, laid.side_by_side, &laid.comments) == (self.chosen, width, side_by_side, &comments)
+        });
         if !fresh {
-            self.laid = Some(lay_out(app, file, self.chosen, width, side_by_side));
+            self.laid = Some(lay_out(app, file, self.chosen, width, side_by_side, comments));
         }
         self.laid.as_ref().map_or(0, |laid| laid.rows.len())
     }
@@ -413,25 +616,33 @@ impl DiffView {
             return;
         }
         let laid = self.laid.as_ref().expect("laid out above");
-        for row in &laid.rows[self.change.show(laid.rows.len(), room, None)] {
-            self.rows.add(&self.drawn(app, laid, row));
+        let marked = self.marked();
+        let at = self.marking.map(|(_, at)| at);
+        let showing = |row: &Row| at.is_some_and(|at| row.lines().any(|line| line == at));
+        let first = laid.rows.iter().position(showing);
+        let last = laid.rows.iter().rposition(showing);
+        let mark = at.zip(first.zip(last)).map(|(at, (first, last))| (at, first..last + 1));
+        self.shown = self.change.show(laid.rows.len(), room, mark);
+        for row in &laid.rows[self.shown.clone()] {
+            self.rows.add(&self.drawn(app, laid, row, marked.as_ref()));
         }
     }
 
-    fn drawn(&self, app: &App, laid: &Laid, row: &Row) -> View {
+    fn drawn(&self, app: &App, laid: &Laid, row: &Row, marked: Option<&RangeInclusive<usize>>) -> View {
         let theme = app.theme();
         let colors = &crate::theme::diff(&theme);
         let theme = &theme;
         let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden).height(1);
         match row {
             Row::Whole(text, tone) => {
-                let color = match tone {
-                    Tone::Hunk => theme.accent,
-                    Tone::Said => theme.muted,
+                let (color, indent) = match tone {
+                    Tone::Hunk => (theme.accent, 0),
+                    Tone::Said => (theme.muted, 0),
+                    Tone::Comment(indent) => (theme.accent, *indent),
                 };
-                line.add(&Text::new(app, text.clone()).fg(color).wrap(WrapMode::None));
+                line.add(&Text::new(app, format!("{}{text}", " ".repeat(indent))).fg(color).wrap(WrapMode::None));
             }
-            Row::Line { old, new, kind, text } => {
+            Row::Line { old, new, kind, text, line: at } => {
                 line.bg(background(*kind, colors));
                 let number = |number: &Option<Number>| match number {
                     Some(number) => format!("{number:>digits$}", digits = laid.digits),
@@ -439,38 +650,51 @@ impl DiffView {
                 };
                 let gutter = format!("{} {} ", number(old), number(new));
                 let spans: Vec<Span<'static>> = vec![
-                    gutter.fg(colors.line_number),
+                    gutter_span(gutter, is_marked(*at, marked), theme, colors),
                     sign(*kind, old.is_some() || new.is_some(), colors),
                     text_span(text, *kind, theme),
                 ];
                 line.add(&Text::new(app, spans).wrap(WrapMode::None));
+                if let Some(at) = at.filter(|_| self.marks) {
+                    self.change.row(&line, at);
+                }
             }
             Row::Pair(left, right) => {
                 let (left_width, right_width) = halves(self.room.width());
-                line.add(&self.pane(app, laid, left.as_ref(), left_width));
+                line.add(&self.pane(app, laid, left.as_ref(), left_width, marked));
                 line.add(&Text::new(app, " │ ").fg(theme.border).shrink(0.0).wrap(WrapMode::None));
-                line.add(&self.pane(app, laid, right.as_ref(), right_width));
+                line.add(&self.pane(app, laid, right.as_ref(), right_width, marked));
             }
         }
         line
     }
 
-    fn pane(&self, app: &App, laid: &Laid, half: Option<&Half>, width: usize) -> View {
+    fn pane(
+        &self,
+        app: &App,
+        laid: &Laid,
+        half: Option<&Half>,
+        width: usize,
+        marked: Option<&RangeInclusive<usize>>,
+    ) -> View {
         let theme = app.theme();
         let colors = &crate::theme::diff(&theme);
         let pane = View::new(app).row().width(u16::try_from(width).unwrap_or(u16::MAX)).overflow(Overflow::Hidden);
-        if let Some(Half { number, kind, text }) = half {
+        if let Some(Half { number, kind, text, line }) = half {
             pane.bg(background(*kind, colors));
             let shown = match number {
                 Some(number) => format!("{number:>digits$} ", digits = laid.digits),
                 None => " ".repeat(laid.digits + 1),
             };
             let spans: Vec<Span<'static>> = vec![
-                shown.fg(colors.line_number),
+                gutter_span(shown, is_marked(*line, marked), &theme, colors),
                 sign(*kind, number.is_some(), colors),
                 text_span(text, *kind, &theme),
             ];
             pane.add(&Text::new(app, spans).wrap(WrapMode::None));
+            if let Some(line) = line.filter(|_| self.marks) {
+                self.change.row(&pane, line);
+            }
         }
         pane
     }
@@ -541,6 +765,18 @@ fn letter(change: Change, theme: &Theme, colors: &DiffColors) -> (&'static str, 
     }
 }
 
+fn is_marked(line: Option<usize>, marked: Option<&RangeInclusive<usize>>) -> bool {
+    line.zip(marked).is_some_and(|(line, marked)| marked.contains(&line))
+}
+
+/// A line marked for a comment shows its numbers the other way round.
+fn gutter_span(gutter: String, marked: bool, theme: &Theme, colors: &DiffColors) -> Span<'static> {
+    match marked {
+        true => gutter.fg(crate::theme::painted(theme).background).bg(theme.accent),
+        false => gutter.fg(colors.line_number),
+    }
+}
+
 fn background(kind: Kind, colors: &DiffColors) -> Color {
     match kind {
         Kind::Added => colors.added_bg,
@@ -582,9 +818,9 @@ fn said(file: &FileDiff) -> Option<String> {
     })
 }
 
-fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: bool) -> Laid {
+fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: bool, comments: Vec<Comment>) -> Laid {
     let inside = usize::from(width).saturating_sub(2);
-    let laid = |digits, rows| Laid { file: number, width, side_by_side, digits, rows };
+    let laid = |digits, rows| Laid { file: number, width, side_by_side, digits, rows, comments: Vec::new() };
     if let Some(said) = said(file) {
         let rows = wrapped(app, &said, inside).into_iter().map(|line| Row::Whole(line, Tone::Said)).collect();
         return laid(1, rows);
@@ -593,15 +829,17 @@ fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: 
     let hunked = hunked(hunks);
     let digits = digits(&hunked);
     let mut rows = Vec::new();
-    if side_by_side {
+    // Where a comment's lines' text begins.
+    let indent = if side_by_side {
         let (left, right) = halves(width);
         // The number, a space, the sign, and a space.
         let text = |side: usize| side.saturating_sub(digits + 3);
         pair_rows(app, &hunked, inside, (text(left), text(right)), &mut rows);
+        digits + 3
     } else {
         // Two numbers, a space after each, the sign, and a space.
         let room = inside.saturating_sub(2 * digits + 4);
-        let (mut old, mut new) = (0, 0);
+        let (mut old, mut new, mut at) = (0, 0, 0);
         for line in &hunked {
             match line {
                 Hunked::Header { old: from, new: to, text } => {
@@ -619,29 +857,104 @@ fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: 
                     };
                     old += Number::from(matches!(kind, Kind::Context | Kind::Removed));
                     new += Number::from(matches!(kind, Kind::Context | Kind::Added));
+                    let line = (*kind != Kind::Note).then_some(at);
+                    at += usize::from(line.is_some());
                     for (piece, text) in broken(app, &printable(text), room).into_iter().enumerate() {
                         let (old, new) = if piece == 0 { numbers } else { (None, None) };
-                        rows.push(Row::Line { old, new, kind: *kind, text });
+                        rows.push(Row::Line { old, new, kind: *kind, text, line });
                     }
                 }
             }
         }
+        2 * digits + 4
+    };
+    set_comments(app, &numbered(&hunked), &comments, (indent, inside), &mut rows);
+    Laid { comments, ..laid(digits, rows) }
+}
+
+/// Each under the last row that shows its last line, as T3 Code shows a comment under the lines it is on.
+fn set_comments(
+    app: &App,
+    lines: &[Numbered],
+    comments: &[Comment],
+    (indent, inside): (usize, usize),
+    rows: &mut Vec<Row>,
+) {
+    let room = inside.saturating_sub(indent + 2);
+    let mut under: BTreeMap<usize, Vec<Row>> = BTreeMap::new();
+    for comment in comments {
+        let Some(last) = place(lines, comment.last) else { continue };
+        let Some(row) = rows.iter().rposition(|row| row.lines().any(|line| line == last)) else { continue };
+        let said = wrapped(app, &format!("{}: {}", comment.lines(), comment.text), room);
+        let said = said.into_iter().enumerate().map(|(at, piece)| {
+            let bar = if at == 0 { "┃" } else { " " };
+            Row::Whole(format!("{bar} {piece}"), Tone::Comment(indent))
+        });
+        under.entry(row).or_default().extend(said);
     }
-    laid(digits, rows)
+    if under.is_empty() {
+        return;
+    }
+    for (at, row) in std::mem::take(rows).into_iter().enumerate() {
+        rows.push(row);
+        rows.extend(under.remove(&at).into_iter().flatten());
+    }
+}
+
+/// Where a line is among `lines`, by its number on its side, or else on the other side, as T3 Code finds one.
+fn place(lines: &[Numbered], point: Point) -> Option<usize> {
+    let on = |side: Side| {
+        lines.iter().position(|line| match side {
+            Side::Old => line.old == Some(point.number),
+            Side::New => line.new == Some(point.number),
+        })
+    };
+    let other = match point.side {
+        Side::Old => Side::New,
+        Side::New => Side::Old,
+    };
+    on(point.side).or_else(|| on(other))
+}
+
+fn numbered<'a>(hunked: &[Hunked<'a>]) -> Vec<Numbered<'a>> {
+    let (mut old, mut new, mut lines) = (0, 0, Vec::new());
+    for line in hunked {
+        match *line {
+            Hunked::Header { old: from, new: to, .. } => (old, new) = (from, to),
+            Hunked::Line(Kind::Note, _) => {}
+            Hunked::Line(kind, text) => {
+                let (on_old, on_new) = (kind != Kind::Added, kind != Kind::Removed);
+                lines.push(Numbered { kind, old: on_old.then_some(old), new: on_new.then_some(new), text });
+                old += Number::from(on_old);
+                new += Number::from(on_new);
+            }
+        }
+    }
+    lines
+}
+
+fn quoted<'a>(line: &Numbered<'a>) -> Quoted<'a> {
+    let sign = match line.kind {
+        Kind::Added => '+',
+        Kind::Removed => '-',
+        Kind::Context | Kind::Note => ' ',
+    };
+    Quoted { sign, old: line.old, new: line.new, text: line.text }
 }
 
 #[derive(Clone, Copy)]
-struct Side<'a> {
+struct Shown<'a> {
     number: Option<Number>,
     kind: Kind,
     text: &'a str,
+    line: Option<usize>,
 }
 
 fn pair_rows(app: &App, hunked: &[Hunked], inside: usize, room: (usize, usize), rows: &mut Vec<Row>) {
-    let (mut old, mut new) = (0, 0);
+    let (mut old, mut new, mut at) = (0, 0, 0);
     // The lines removed and added since the last line on both sides, which pair up once the next comes.
-    let (mut removed, mut added): (Vec<Side>, Vec<Side>) = (Vec::new(), Vec::new());
-    let flush = |removed: &mut Vec<Side>, added: &mut Vec<Side>, rows: &mut Vec<Row>| {
+    let (mut removed, mut added): (Vec<Shown>, Vec<Shown>) = (Vec::new(), Vec::new());
+    let flush = |removed: &mut Vec<Shown>, added: &mut Vec<Shown>, rows: &mut Vec<Row>| {
         for at in 0..removed.len().max(added.len()) {
             pair(app, removed.get(at).copied(), added.get(at).copied(), room, rows);
         }
@@ -660,16 +973,16 @@ fn pair_rows(app: &App, hunked: &[Hunked], inside: usize, room: (usize, usize), 
                 if !added.is_empty() {
                     flush(&mut removed, &mut added, rows);
                 }
-                removed.push(Side { number: Some(old), kind: Kind::Removed, text });
-                old += 1;
+                removed.push(Shown { number: Some(old), kind: Kind::Removed, text, line: Some(at) });
+                (old, at) = (old + 1, at + 1);
             }
             Hunked::Line(Kind::Added, text) => {
-                added.push(Side { number: Some(new), kind: Kind::Added, text });
-                new += 1;
+                added.push(Shown { number: Some(new), kind: Kind::Added, text, line: Some(at) });
+                (new, at) = (new + 1, at + 1);
             }
             // Belongs to the line before it: on its side, or on both after a line on both.
             Hunked::Line(Kind::Note, text) => {
-                let note = Side { number: None, kind: Kind::Note, text };
+                let note = Shown { number: None, kind: Kind::Note, text, line: None };
                 match (removed.is_empty(), added.is_empty()) {
                     (_, false) => added.push(note),
                     (false, true) => removed.push(note),
@@ -678,21 +991,20 @@ fn pair_rows(app: &App, hunked: &[Hunked], inside: usize, room: (usize, usize), 
             }
             Hunked::Line(Kind::Context, text) => {
                 flush(&mut removed, &mut added, rows);
-                let side = |number| Some(Side { number: Some(number), kind: Kind::Context, text });
+                let side = |number| Some(Shown { number: Some(number), kind: Kind::Context, text, line: Some(at) });
                 pair(app, side(old), side(new), room, rows);
-                old += 1;
-                new += 1;
+                (old, new, at) = (old + 1, new + 1, at + 1);
             }
         }
     }
     flush(&mut removed, &mut added, rows);
 }
 
-fn pair(app: &App, left: Option<Side>, right: Option<Side>, room: (usize, usize), rows: &mut Vec<Row>) {
-    let pieces = |side: Option<Side>, room: usize| -> Vec<Half> {
-        let Some(Side { number, kind, text }) = side else { return Vec::new() };
+fn pair(app: &App, left: Option<Shown>, right: Option<Shown>, room: (usize, usize), rows: &mut Vec<Row>) {
+    let pieces = |side: Option<Shown>, room: usize| -> Vec<Half> {
+        let Some(Shown { number, kind, text, line }) = side else { return Vec::new() };
         let pieces = broken(app, &printable(text), room).into_iter().enumerate();
-        pieces.map(|(at, text)| Half { number: number.filter(|_| at == 0), kind, text }).collect()
+        pieces.map(|(at, text)| Half { number: number.filter(|_| at == 0), kind, text, line }).collect()
     };
     let (mut left, mut right) = (pieces(left, room.0).into_iter(), pieces(right, room.1).into_iter());
     loop {

@@ -1,21 +1,29 @@
-//! A thread's changes since it started, or a turn's, beside it.
+//! A thread's changes since it started, or a turn's, beside it, and the comments the user writes on their lines for the
+//! thread's next message.
 
 use crate::click::{Clicked, Clicks, Pointed};
-use crate::diff_view::DiffView;
+use crate::comments::Comment;
+use crate::diff_view::{DiffView, Marked};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::machine::ThreadAt;
+use crate::theme::Themed;
 use lithium_protocol::{Diff, ItemId, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 
+/// Three to write in, inside its border.
+const WRITING_ROWS: u16 = 5;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
     Back,
     Read,
+    Comment(Comment),
+    Uncomment(Comment),
 }
 
 pub struct Changes {
@@ -24,6 +32,9 @@ pub struct Changes {
     title: Text,
     status: Text,
     diff: DiffView,
+    /// Where a comment on the lines marked is written.
+    writing: View,
+    comment: Textarea,
     keys: Text,
     pub named: KeysLine,
     thread: Option<ThreadAt>,
@@ -39,9 +50,20 @@ impl Changes {
         let title = Text::new(app, "").bold().wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let bar = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&status);
-        let diff = DiffView::new(app, room, &named, clicks);
+        let diff = DiffView::new(app, room, &named, clicks).marks_lines();
+        // Enter is the pane's, which adds the comment, as Enter sends a message.
+        let comment =
+            Textarea::new(app).bind("shift+enter", EditorAction::Newline).bind("alt+enter", EditorAction::Newline);
+        comment.placeholder("Add a comment…");
+        let writing = View::new(app)
+            .border(BorderStyle::Rounded)
+            .padding_x(1)
+            .height(WRITING_ROWS)
+            .shrink(0.0)
+            .child(&comment)
+            .visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
-        let view = View::new(app).column().grow(1.0).child(&bar).child(&diff.view).child(&keys);
+        let view = View::new(app).column().grow(1.0).child(&bar).child(&diff.view).child(&writing).child(&keys);
         view.visible(false);
         named.clicked_in(&keys);
         Self {
@@ -50,6 +72,8 @@ impl Changes {
             title,
             status,
             diff,
+            writing,
+            comment,
             keys,
             named,
             thread: None,
@@ -66,6 +90,8 @@ impl Changes {
         if !same {
             self.turn = None;
         }
+        // What it was written on is marked no longer.
+        self.stop_writing();
         self.diff.read(same);
         self.turn = self.turn.filter(|turn| turns.contains(turn));
         self.turns = turns;
@@ -83,10 +109,68 @@ impl Changes {
         self.diff.unanswered(app, why);
     }
 
-    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Asked> {
-        if key.matches("escape") || back {
-            return Some(Asked::Back);
+    pub fn writes(&self) -> bool {
+        self.writing.is_visible()
+    }
+
+    fn stop_writing(&mut self) {
+        if self.writes() {
+            self.writing.visible(false);
+            self.comment.set_text("");
         }
+        self.diff.leave_below(0);
+    }
+
+    /// Says whether it took the key: one it does not, while a comment is written, is the comment's to type.
+    pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> (bool, Option<Asked>) {
+        if back {
+            self.stop_writing();
+            return (true, Some(Asked::Back));
+        }
+        if self.writes() {
+            return self.write_key(key);
+        }
+        if key.matches("escape") && self.diff.marking() {
+            self.diff.stop_marking();
+            return (true, None);
+        }
+        if key.matches("escape") {
+            return (true, Some(Asked::Back));
+        }
+        match self.diff.mark_key(app, key) {
+            Some(Some(Marked::Write)) => {
+                self.writing.visible(true);
+                self.diff.leave_below(usize::from(WRITING_ROWS));
+                self.comment.focus();
+                return (true, None);
+            }
+            Some(Some(Marked::Remove(comment))) => return (true, Some(Asked::Uncomment(comment))),
+            Some(None) => return (true, None),
+            None => {}
+        }
+        (true, self.move_key(app, key))
+    }
+
+    fn write_key(&mut self, key: &KeyEvent) -> (bool, Option<Asked>) {
+        if key.matches("escape") {
+            self.stop_writing();
+            return (true, None);
+        }
+        if !key.matches("enter") {
+            return (false, None);
+        }
+        let text = self.comment.text();
+        let Some(comment) =
+            Some(text.trim()).filter(|text| !text.is_empty()).and_then(|text| self.diff.comment(&self.section(), text))
+        else {
+            return (true, None);
+        };
+        self.stop_writing();
+        self.diff.stop_marking();
+        (true, Some(Asked::Comment(comment)))
+    }
+
+    fn move_key(&mut self, app: &App, key: &KeyEvent) -> Option<Asked> {
         if key.matches("r") {
             return Some(Asked::Read);
         }
@@ -113,8 +197,31 @@ impl Changes {
         self.diff.point(row)
     }
 
-    pub fn draw(&mut self, app: &App, down: Option<&str>, reachable: bool, lit: bool, others: [Option<Hint>; 3]) {
+    /// Those of `comments` on the changes shown show under their lines.
+    pub fn draw(
+        &mut self,
+        app: &App,
+        down: Option<&str>,
+        reachable: bool,
+        lit: bool,
+        others: [Option<Hint>; 3],
+        comments: &[Comment],
+    ) {
         let theme = app.theme();
+        let section = self.section();
+        self.diff.show_comments(comments.iter().filter(|comment| comment.section == section).cloned().collect());
+        self.writing.border_color(theme.border);
+        self.comment.in_theme(&theme);
+        if self.writes() {
+            let on = self.diff.marked_label().unwrap_or_default();
+            // The title's words and the border's corners and spaces either side of it.
+            let room = usize::from(self.room.width()).saturating_sub(columns(app, "Comment on ") + 4);
+            self.writing.title(format!("Comment on {}", cut_end(app, &on, room)));
+            // The keys come back to it from elsewhere.
+            if lit && !self.comment.is_focused() {
+                self.comment.focus();
+            }
+        }
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         self.bar.bg(fill);
         self.title.fg(words);
@@ -136,23 +243,44 @@ impl Changes {
         self.status.set_text(status);
         let [threads, terminal, panes] = others;
         let turns = !self.turns.is_empty();
+        let (writes, marking) = (self.writes(), self.diff.marking());
         let keys = self.diff.keys_line(app, |own| {
+            if writes {
+                let keys =
+                    [Hint::own("enter", "comment"), Hint::own("shift+enter", "new line"), Hint::own("esc", "cancel")];
+                return keys.into_iter().chain(panes.clone()).collect();
+            }
             let keys = [
-                Some(Hint::own("esc", "close")),
+                Some(Hint::own("esc", if marking { "done" } else { "close" })),
                 own.file,
                 own.way,
                 turns.then_some(Hint::own("←→", "turn")),
                 own.scroll,
+            ];
+            let rest = [
                 reachable.then_some(Hint::own("r", "read again")),
                 threads.clone(),
                 Some(Hint::own("ctrl+c", "quit")),
                 terminal.clone().filter(|_| reachable),
                 panes.clone(),
             ];
-            keys.into_iter().flatten().collect()
+            keys.into_iter().flatten().chain(own.marking).chain(rest.into_iter().flatten()).collect()
         });
         self.keys.set_text(keys);
         self.diff.draw(app);
+    }
+
+    /// What the changes are of, for a comment on them: a turn by its number, which stays as turns are added.
+    fn section(&self) -> String {
+        match self.diff.since() {
+            None | Some(Since::PullRequest) => String::new(),
+            Some(Since::Started(commit)) => format!("Changes since the thread started, at {commit}"),
+            Some(Since::Now(commit)) => format!("Changes since {commit}"),
+            Some(Since::Turn(turn)) => match self.turns.iter().position(|opened| opened == turn) {
+                Some(at) => format!("Changes in turn {}", at + 1),
+                None => "Changes in a turn".to_owned(),
+            },
+        }
     }
 
     fn turn_name(&self, turn: ItemId) -> String {

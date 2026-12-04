@@ -4,6 +4,7 @@
 
 use crate::agents::elapsed;
 use crate::click::{Clicked, Clicks};
+use crate::comments;
 use crate::find::{self, Look};
 use crate::fit::{
     broken, columns, cut_end, least, one_line, pre_wrapped, printable, printable_line, wrapped, wrapped_within,
@@ -456,7 +457,8 @@ impl Conversation {
         let (running, starting) = (self.thread.running_turn, self.thread.starting.as_deref());
         let given = self.thread.next_waiting().map(|message| message.id).filter(|_| running.is_none());
         for (row, message) in self.waiting_messages.iter_mut().zip(waiting) {
-            let text = wake_line(app, &self.thread, message.id).unwrap_or_else(|| message.text.clone());
+            let text =
+                wake_line(app, &self.thread, message.id).unwrap_or_else(|| comments::shown(&message.text).to_owned());
             let edited = editing == Some(row.id);
             let label = match (edited, message.held, starting) {
                 (true, ..) => "editing",
@@ -755,7 +757,7 @@ impl Conversation {
         self.redrawn.push(id);
         match body {
             Body::Plain(text) => {
-                text.set_text(item.text.as_str());
+                text.set_text(typed(item));
             }
             Body::Note(text) => {
                 text.set_text(printable(&item.text));
@@ -1695,7 +1697,7 @@ impl Conversation {
         let mut finding = Finding { matches: Vec::new(), at: None, marking, hooked: Vec::new() };
         for item in &self.thread.items {
             // Text holding no match holds none as it reads.
-            let ranges = find::occurrences(&item.text, &finding.marking.borrow().sought);
+            let ranges = find::occurrences(typed(item), &finding.marking.borrow().sought);
             if ranges.is_empty() {
                 continue;
             }
@@ -1768,7 +1770,7 @@ impl Conversation {
             if let (Some(Shown::Own { body: Body::Plain(text), .. }), Some(item)) =
                 (self.items.get(&found), item(&self.thread, found))
             {
-                text.set_text(item.text.as_str());
+                text.set_text(typed(item));
             }
         }
     }
@@ -1795,10 +1797,15 @@ impl Conversation {
         match self.items.get(&id) {
             Some(Shown::Own { body: Body::Plain(text), .. }) => {
                 let marking = finding.marking.borrow();
-                let ranges = find::occurrences(&item.text, &marking.sought);
+                let ranges = find::occurrences(typed(item), &marking.sought);
                 let active = marking.active.filter(|(at, _)| *at == id).map(|(_, nth)| nth);
-                let pieces =
-                    find::marked(vec![Span::raw(item.text.clone())], |piece| piece, &ranges, active, &marking.look);
+                let pieces = find::marked(
+                    vec![Span::raw(typed(item).to_owned())],
+                    |piece| piece,
+                    &ranges,
+                    active,
+                    &marking.look,
+                );
                 text.set_text(pieces);
             }
             Some(Shown::Own { body: Body::Markdown(markdown, _), .. }) if finding.hooked.contains(&id) => {
@@ -2343,7 +2350,7 @@ impl Body {
         match self {
             Body::Markdown(..) => !item.text.trim().is_empty() || !item.attachments.is_empty(),
             Body::Step(Step { thought: Some(_), .. }) => !item.text.trim().is_empty(),
-            Body::Plain(_) => !item.text.is_empty() || !item.attachments.is_empty(),
+            Body::Plain(_) => !typed(item).is_empty() || !item.attachments.is_empty(),
             Body::Note(_)
             | Body::Wake(_)
             | Body::Failure(_)
@@ -2627,6 +2634,14 @@ fn row(app: &App, room: usize, mark: &str, text: &str, note: &str) -> (String, S
         .collect();
     let rest = if parts.is_empty() { String::new() } else { format!(" {}", parts.join(" · ")) };
     (shown, rest)
+}
+
+/// A message the user sent shows without its comments' envelope; any other item's text shows as it is.
+fn typed(item: &Item) -> &str {
+    match item.kind {
+        ItemKind::UserMessage => comments::shown(&item.text),
+        _ => &item.text,
+    }
 }
 
 fn glance(attachment: &Attachment) -> Vec<String> {
