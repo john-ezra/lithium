@@ -348,6 +348,106 @@ fn a_client_back_after_its_daemon_restarted_is_told_its_terminal_ended() {
     run.stop();
 }
 
+fn history(path: &SocketPath, thread: ThreadId, number: TerminalNumber) -> std::path::PathBuf {
+    path.state().join("terminals").join(thread.0.to_string()).join(number.0.to_string())
+}
+
+/// The daemon writes a terminal's history a moment after the terminal prints.
+fn until_kept(file: &std::path::Path, holds: impl Fn(Option<Vec<u8>>) -> bool) {
+    let hung = std::time::Instant::now() + HUNG;
+    while !holds(std::fs::read(file).ok()) {
+        assert!(std::time::Instant::now() < hung, "{} never came to hold what was waited for", file.display());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn holding(text: &str) -> impl Fn(Option<Vec<u8>>) -> bool {
+    move |kept: Option<Vec<u8>>| {
+        kept.is_some_and(|kept| kept.windows(text.len()).any(|window| window == text.as_bytes()))
+    }
+}
+
+#[test]
+fn a_terminal_opened_again_after_its_daemon_restarted_shows_the_last_ones_history_above_a_new_shell() {
+    let path = SocketPath::new();
+    let folder = folder(&path);
+    let run = Run::start(&path, agents());
+    let thread = run.block_on(async {
+        let (mut client, thread) = Client::with_thread(&path.0, "test", &folder).await;
+        client.send(ClientMessage::OpenTerminal { thread: thread.id, number: ONE, size: SIZE, following: 1 }).await;
+        let mut shown = Shown::new(thread.id);
+        shown.until(&mut client, |shown| shown.screens == 1).await;
+        type_in(&mut client, thread.id, "echo \"before $((6 * 7)).\"\r").await;
+        shown.until(&mut client, shows_line("before 42.")).await;
+        thread.id
+    });
+    until_kept(&history(&path, thread, ONE), holding("before 42."));
+    run.stop();
+    let run = Run::start(&path, agents());
+
+    let shown = run.block_on(async {
+        let mut back = Client::join(&path.0).await;
+        back.open(thread).await;
+        back.send(ClientMessage::OpenTerminal { thread, number: ONE, size: SIZE, following: 1 }).await;
+        let mut shown = Shown::new(thread);
+        shown.until(&mut back, |shown| shown.running == Some(true)).await;
+        type_in(&mut back, thread, "echo \"after $((6 * 7)).\"\r").await;
+        shown.until(&mut back, shows_line("after 42.")).await;
+        shown
+    });
+
+    let contents = shown.contents();
+    let line = |text: &str| contents.lines().position(|line| line == text);
+    let (before, after) = (line("before 42."), line("after 42."));
+    assert!(
+        before.zip(after).is_some_and(|(before, after)| before < after),
+        "no history above the new shell:\n{contents}"
+    );
+    run.stop();
+}
+
+/// The thread is deleted once the daemon has restarted, as after an update, so that no terminal of it runs to remove its
+/// own history.
+#[test]
+fn a_terminals_history_leaves_the_disk_as_it_is_closed_and_every_other_of_its_thread_as_the_thread_is_deleted() {
+    const TWO: TerminalNumber = TerminalNumber(2);
+    let path = SocketPath::new();
+    let folder = folder(&path);
+    let run = Run::start(&path, agents());
+    let (thread, one) = run.block_on(async {
+        let (mut first, thread) = Client::with_thread(&path.0, "test", &folder).await;
+        let mut second = Client::join(&path.0).await;
+        second.open(thread.id).await;
+        for (client, number) in [(&mut first, ONE), (&mut second, TWO)] {
+            client.send(ClientMessage::OpenTerminal { thread: thread.id, number, size: SIZE, following: 1 }).await;
+            let mut shown = Shown::of(thread.id, number);
+            shown.until(client, |shown| shown.screens == 1).await;
+            type_into(client, thread.id, number, "echo \"kept $((6 * 7)).\"\r").await;
+            shown.until(client, shows_line("kept 42.")).await;
+        }
+        let (one, two) = (history(&path, thread.id, ONE), history(&path, thread.id, TWO));
+        until_kept(&one, holding("kept 42."));
+        until_kept(&two, holding("kept 42."));
+
+        second.send(ClientMessage::CloseTerminal { thread: thread.id, number: TWO }).await;
+        until_kept(&two, |kept| kept.is_none());
+        assert!(one.exists(), "closing a terminal took another's history with it");
+        (thread.id, one)
+    });
+    run.stop();
+    let run = Run::start(&path, agents());
+
+    let deleted = run.block_on(async {
+        let mut client = Client::join(&path.0).await;
+        client.send(ClientMessage::Delete { thread, remove_worktree: false }).await;
+        client.message().await
+    });
+
+    assert_eq!(deleted, Some(DaemonMessage::Deleted { thread, not_removed: None }));
+    assert!(!one.parent().unwrap().exists(), "a deleted thread's terminal history is still on disk");
+    run.stop();
+}
+
 #[test]
 fn a_terminal_asked_for_a_thread_the_daemon_does_not_have_is_answered_and_the_connection_kept() {
     let path = SocketPath::new();

@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::time::Duration;
 
 pub(crate) struct Pty {
     pub master: File,
@@ -111,9 +112,10 @@ pub(crate) struct Ready {
     pub write: bool,
 }
 
-pub(crate) fn wait(master: Option<&File>, writing: bool, wake: &Wake) -> io::Result<Ready> {
+/// Nothing is ready once `within` has passed; without it, it waits until something is.
+pub(crate) fn wait(master: Option<&File>, writing: bool, wake: &Wake, within: Option<Duration>) -> io::Result<Ready> {
     let (master, woken) = (master.map_or(-1, AsRawFd::as_raw_fd), wake.reader.as_raw_fd());
-    let ready = wait_on(master, writing && master != -1, woken)?;
+    let ready = wait_on(master, writing && master != -1, woken, within)?;
     wake.drain();
     Ok(ready)
 }
@@ -123,7 +125,7 @@ pub(crate) fn wait(master: Option<&File>, writing: bool, wake: &Wake) -> io::Res
 /// more; this calls the one C compiled with `_DARWIN_UNLIMITED_SELECT` calls, which takes sets as long as the highest
 /// descriptor needs. A master of -1 is none.
 #[cfg(target_os = "macos")]
-fn wait_on(master: libc::c_int, writing: bool, woken: libc::c_int) -> io::Result<Ready> {
+fn wait_on(master: libc::c_int, writing: bool, woken: libc::c_int, within: Option<Duration>) -> io::Result<Ready> {
     unsafe extern "C" {
         /// Each set is a run of 32-bit words, descriptor `fd` being bit `fd % 32` of word `fd / 32`, as macOS's own
         /// `FD_SET` lays out an `fd_set`.
@@ -145,11 +147,15 @@ fn wait_on(master: libc::c_int, writing: bool, woken: libc::c_int) -> io::Result
     let has = |set: &[u32], fd: libc::c_int| fd != -1 && set[fd as usize / 32] & (1 << (fd % 32)) != 0;
     loop {
         let (mut read, mut write) = (set(&[woken, master]), set(&[if writing { master } else { -1 }]));
-        // SAFETY: each set holds a bit for every descriptor below count, and both live across the call, which is given
-        // no time limit.
-        let found = unsafe {
-            select_unlimited(count, read.as_mut_ptr(), write.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut())
-        };
+        let mut limit = within.map(|within| libc::timeval {
+            tv_sec: within.as_secs().try_into().unwrap_or(libc::time_t::MAX),
+            tv_usec: within.subsec_micros().try_into().expect("a microsecond count under a second"),
+        });
+        let limit = limit.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
+        // SAFETY: each set holds a bit for every descriptor below count, and both live across the call, as does the
+        // time limit where there is one.
+        let found =
+            unsafe { select_unlimited(count, read.as_mut_ptr(), write.as_mut_ptr(), std::ptr::null_mut(), limit) };
         if found == -1 {
             match io::Error::last_os_error() {
                 error if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -162,13 +168,16 @@ fn wait_on(master: libc::c_int, writing: bool, woken: libc::c_int) -> io::Result
 
 /// A master of -1 is none, which `poll` passes over.
 #[cfg(not(target_os = "macos"))]
-fn wait_on(master: libc::c_int, writing: bool, woken: libc::c_int) -> io::Result<Ready> {
+fn wait_on(master: libc::c_int, writing: bool, woken: libc::c_int, within: Option<Duration>) -> io::Result<Ready> {
+    // Rounded up, so that a wait for less than a millisecond is not one for none, which would spin.
+    let limit = within
+        .map_or(-1, |within| libc::c_int::try_from(within.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX));
     let events = libc::POLLIN | if writing { libc::POLLOUT } else { 0 };
     let mut waited =
         [libc::pollfd { fd: master, events, revents: 0 }, libc::pollfd { fd: woken, events: libc::POLLIN, revents: 0 }];
     loop {
         // SAFETY: the array lives across the call, and its length is given.
-        if unsafe { libc::poll(waited.as_mut_ptr(), waited.len() as libc::nfds_t, -1) } == -1 {
+        if unsafe { libc::poll(waited.as_mut_ptr(), waited.len() as libc::nfds_t, limit) } == -1 {
             match io::Error::last_os_error() {
                 error if error.kind() == io::ErrorKind::Interrupted => continue,
                 error => return Err(error),
@@ -194,7 +203,7 @@ mod tests {
 
         terminal.write_all(b"hello").unwrap();
         let wake = Wake::new().unwrap();
-        assert_eq!(wait(Some(&pty.master), false, &wake).unwrap(), Ready { read: true, write: false });
+        assert_eq!(wait(Some(&pty.master), false, &wake, None).unwrap(), Ready { read: true, write: false });
         let mut read = [0; 16];
         let count = (&pty.master).read(&mut read).unwrap();
 
@@ -217,10 +226,10 @@ mod tests {
         wake.wake();
         wake.wake();
 
-        assert_eq!(wait(Some(&pty.master), false, &wake).unwrap(), Ready::default());
-        assert_eq!(wait(Some(&pty.master), true, &wake).unwrap(), Ready { read: false, write: true });
+        assert_eq!(wait(Some(&pty.master), false, &wake, None).unwrap(), Ready::default());
+        assert_eq!(wait(Some(&pty.master), true, &wake, None).unwrap(), Ready { read: false, write: true });
         wake.wake();
-        assert_eq!(wait(None, true, &wake).unwrap(), Ready::default());
+        assert_eq!(wait(None, true, &wake, None).unwrap(), Ready::default());
     }
 
     #[test]
@@ -247,13 +256,13 @@ mod tests {
         let (master, wake) = (past(pty.master), Wake::new().unwrap());
         let wake = Wake { reader: past(wake.reader), writer: past(wake.writer) };
 
-        assert_eq!(wait(Some(&master), true, &wake).unwrap(), Ready { read: false, write: true });
+        assert_eq!(wait(Some(&master), true, &wake, None).unwrap(), Ready { read: false, write: true });
         terminal.write_all(b"hello").unwrap();
-        assert_eq!(wait(Some(&master), false, &wake).unwrap(), Ready { read: true, write: false });
+        assert_eq!(wait(Some(&master), false, &wake, None).unwrap(), Ready { read: true, write: false });
         let mut read = [0; 16];
         let count = (&master).read(&mut read).unwrap();
         assert_eq!(&read[..count], b"hello");
         wake.wake();
-        assert_eq!(wait(Some(&master), false, &wake).unwrap(), Ready::default());
+        assert_eq!(wait(Some(&master), false, &wake, None).unwrap(), Ready::default());
     }
 }

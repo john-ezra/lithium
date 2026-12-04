@@ -5059,6 +5059,10 @@ impl Screen {
         let reachable = self.reachable();
         let Some(page) = self.terminals.get_mut(&number) else { return };
         if !page.may_run() {
+            // Its history goes with it, as the question for one that runs says.
+            if let Some(close) = page.close().filter(|_| reachable) {
+                (self.send)(self.on, close);
+            }
             return self.close_one_terminal(app, number);
         }
         if reachable {

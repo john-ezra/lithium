@@ -13,7 +13,7 @@ const HUNG: Duration = Duration::from_secs(30);
 
 /// Also the shell's home, so that it reads no one's start-up files.
 struct Scratch {
-    _directory: TestDirectory,
+    directory: TestDirectory,
     folder: PathBuf,
 }
 
@@ -22,7 +22,11 @@ impl Scratch {
         let directory = TestDirectory::new();
         std::fs::create_dir_all(&directory.0).unwrap();
         let folder = std::fs::canonicalize(&directory.0).unwrap();
-        Self { _directory: directory, folder }
+        Self { directory, folder }
+    }
+
+    fn kept(&self) -> Kept {
+        Histories::in_userdata(&self.directory.0.join("userdata")).of(THREAD, lithium_protocol::TerminalNumber(1))
     }
 
     fn terminals(&self, arguments: &[&str]) -> Terminals {
@@ -104,7 +108,7 @@ fn gone(pid: libc::pid_t) -> bool {
 async fn a_shell_runs_in_its_folder_and_what_is_typed_reaches_it_and_what_it_writes_comes_back() {
     let scratch = Scratch::new();
     let (tell, told) = told();
-    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, tell).unwrap();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), tell).unwrap();
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
 
@@ -120,7 +124,7 @@ async fn a_shell_runs_in_its_folder_and_what_is_typed_reaches_it_and_what_it_wri
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_follows_a_terminal_again_is_shown_it_as_it_stands() {
     let scratch = Scratch::new();
-    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), |_| {}).unwrap();
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     following.type_in(b"echo first.; sleep 1; printf '\\033[?1049h\\033[Hdrawn on the alternate screen.'\r", false);
@@ -145,7 +149,7 @@ async fn a_client_that_follows_a_terminal_again_is_shown_it_as_it_stands() {
 async fn a_shell_that_exits_ends_its_terminal() {
     let scratch = Scratch::new();
     let (tell, told) = told();
-    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, tell).unwrap();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), tell).unwrap();
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
 
@@ -163,7 +167,7 @@ async fn a_shell_that_exits_ends_its_terminal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_follower_behind_as_the_shell_exits_is_handed_its_last_screen_once_then_that_it_ended() {
     let scratch = Scratch::new();
-    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), |_| {}).unwrap();
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     let (_behind, mut behind) = terminal.open(SIZE);
@@ -203,7 +207,7 @@ async fn a_dropped_terminal_continues_a_stopped_job_to_take_the_hangup() {
                   job=$!; while [ ! -e heeds ]; do sleep 0.01; done; kill -STOP $job; trap '' HUP; \
                   echo \"ids $$ $job.\"; while [ ! -e hangup ]; do sleep 0.01; done";
     let terminals = scratch.terminals(&["-c", script]).asked_to_end_within(HUNG / 2);
-    let terminal = terminals.start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
+    let terminal = terminals.start(THREAD, &scratch.folder, SIZE, scratch.kept(), |_| {}).unwrap();
     let (_following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     let ids = ids(&mut watching, "ids").await;
@@ -221,7 +225,8 @@ async fn a_shell_that_ignores_the_hangup_is_killed_once_its_time_to_end_is_up() 
     let scratch = Scratch::new();
     let script = "trap '' HUP; echo \"ids $$.\"; while :; do sleep 1; done";
     let (tell, told) = told();
-    let terminal = scratch.terminals(&["-c", script]).start(THREAD, &scratch.folder, SIZE, tell).unwrap();
+    let terminal =
+        scratch.terminals(&["-c", script]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), tell).unwrap();
     let (_following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     let shell = ids(&mut watching, "ids").await[0];
@@ -242,7 +247,8 @@ async fn a_process_that_left_the_session_is_not_ended_and_the_terminal_still_end
     let scratch = Scratch::new();
     // Echoed from inside `setsid`, so the id shows only once the process has left the session.
     let script = "setsid sh -c 'echo \"left $$.\"; exec sleep 600' & while :; do sleep 1; done";
-    let terminal = scratch.terminals(&["-c", script]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
+    let terminal =
+        scratch.terminals(&["-c", script]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), |_| {}).unwrap();
     let (_following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     let left = ids(&mut watching, "left").await[0];
@@ -259,7 +265,7 @@ async fn a_process_that_left_the_session_is_not_ended_and_the_terminal_still_end
 #[tokio::test(flavor = "multi_thread")]
 async fn the_terminal_takes_its_drivers_size_and_only_its_drivers_replies() {
     let scratch = Scratch::new();
-    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), |_| {}).unwrap();
     let (wide, narrow) = (TerminalSize { cols: 100, rows: 30 }, TerminalSize { cols: 60, rows: 20 });
     let (first, _) = terminal.open(wide);
     let (second, feed) = terminal.open(narrow);
@@ -278,8 +284,10 @@ async fn the_terminal_takes_its_drivers_size_and_only_its_drivers_replies() {
 #[tokio::test(flavor = "multi_thread")]
 async fn typing_into_a_terminal_that_reads_nothing_keeps_a_bounded_amount() {
     let scratch = Scratch::new();
-    let terminal =
-        scratch.terminals(&["-c", "echo ready.; exec sleep 600"]).start(THREAD, &scratch.folder, SIZE, |_| {}).unwrap();
+    let terminal = scratch
+        .terminals(&["-c", "echo ready.; exec sleep 600"])
+        .start(THREAD, &scratch.folder, SIZE, scratch.kept(), |_| {})
+        .unwrap();
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
     watching.until(|shown| shown.contains("ready.")).await;
@@ -297,11 +305,32 @@ async fn stopping_ends_every_terminal_and_starts_none_after() {
     let scratch = Scratch::new();
     let terminals = scratch.terminals(&[]);
     let (tell, told) = told();
-    let terminal = terminals.start(THREAD, &scratch.folder, SIZE, tell).unwrap();
+    let terminal = terminals.start(THREAD, &scratch.folder, SIZE, scratch.kept(), tell).unwrap();
 
     tokio::time::timeout(HUNG, terminals.stop()).await.expect("the terminals never stopped");
 
     assert_eq!((told.recv_timeout(HUNG), told.recv_timeout(HUNG)), (Ok(true), Ok(false)));
     assert!(terminal.ended());
-    assert!(terminals.start(THREAD, &scratch.folder, SIZE, |_| {}).is_err());
+    assert!(terminals.start(THREAD, &scratch.folder, SIZE, scratch.kept(), |_| {}).is_err());
+}
+
+/// The file is written afresh from the screen while a sequence is half read, as at its first write, and the rest of it
+/// comes after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_taken_up_shows_a_sequence_split_across_a_write_afresh_as_it_was_drawn() {
+    let scratch = Scratch::new();
+    std::fs::create_dir(scratch.directory.0.join("userdata")).unwrap();
+    let terminal = scratch.terminals(&[]).start(THREAD, &scratch.folder, SIZE, scratch.kept(), |_| {}).unwrap();
+    let (following, feed) = terminal.open(SIZE);
+    let mut watching = Watching::new(feed).await;
+
+    following.type_in(b"printf '\\033[3'; sleep 1; printf '1mred\\033[m done.\\n'\r", false);
+    watching.until(|shown| shown.lines().any(|line| line == "red done.")).await;
+    tokio::time::sleep(kept::EVERY * 3).await;
+
+    let (at, written) = scratch.kept().read().expect("the history was written");
+    let taken_up = Screen::taken_up(&written, at.unwrap_or(SIZE), SIZE);
+    let shown = taken_up.contents();
+    assert!(shown.lines().any(|line| line == "red done."), "{shown}");
+    drop((following, terminal));
 }
