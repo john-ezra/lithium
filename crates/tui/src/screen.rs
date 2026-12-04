@@ -86,8 +86,9 @@ pub fn build(
     send: impl FnMut(Machine, ClientMessage) -> bool + 'static,
     reach: Box<dyn Reach>,
 ) {
-    app.set_theme(look.theme(app));
+    look.colors(app).apply(app);
     look.follow(app);
+    crate::highlight::register();
     let (width, height) = app.size();
     let (room, lane) = (Room::new(width, height), Room::new(width, height));
     let rooms = Rooms { changes: Room::new(0, height), launcher: Room::new(0, height) };
@@ -1952,6 +1953,11 @@ impl Screen {
             }
             details::Press::PullRequest(id) => self.open_pull_request(app, id),
             details::Press::PreviousAgents => self.run(app, Command::PreviousAgents),
+            details::Press::MoreAgents(group) => {
+                self.cover(app, Over::Agents);
+                self.agents.show_whole(group);
+                self.draw_over(app);
+            }
             details::Press::Parent(thread) => self.open(app, thread),
             details::Press::Child(thread) => self.open_beside(app, thread),
         }
@@ -6931,11 +6937,11 @@ impl Screen {
 
     /// Each view takes the new theme as it next shows.
     fn retheme(&mut self, app: &App) {
-        let theme = self.look.theme(app);
-        if theme == app.theme() {
+        let colors = self.look.colors(app);
+        if colors.in_force(app) {
             return;
         }
-        app.set_theme(theme);
+        colors.apply(app);
         if let Shown::Thread(conversation) = &self.shown {
             conversation.borrow_mut().retheme(app);
         }
