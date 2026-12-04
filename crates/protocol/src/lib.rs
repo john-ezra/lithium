@@ -73,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 76;
+pub const PROTOCOL_VERSION: u32 = 77;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +279,16 @@ pub enum ClientMessage {
     /// come after answers to later requests; an unknown thread, or a pull request GitHub did not give, gets a
     /// [`DaemonMessage::NoPullRequest`].
     PullRequest {
+        thread: ThreadId,
+        request: u64,
+        host: String,
+        repository: String,
+        number: u64,
+    },
+    /// GitHub's own patch of the pull request, read through the user's own `gh` in the thread's folder, so that it needs
+    /// no branch checked out. The answer names `request` and may come after answers to later requests; an unknown
+    /// thread, or a patch GitHub did not give, gets a [`DaemonMessage::NoPullRequestDiff`].
+    PullRequestDiff {
         thread: ThreadId,
         request: u64,
         host: String,
@@ -696,6 +706,16 @@ pub enum DaemonMessage {
         pull_request: Box<PullRequestDetail>,
     },
     NoPullRequest {
+        thread: ThreadId,
+        request: u64,
+        reason: String,
+    },
+    PullRequestDiff {
+        thread: ThreadId,
+        request: u64,
+        diff: Diff,
+    },
+    NoPullRequestDiff {
         thread: ThreadId,
         request: u64,
         reason: String,

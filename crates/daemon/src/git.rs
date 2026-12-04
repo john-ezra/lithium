@@ -5,7 +5,7 @@
 pub(crate) mod actions;
 mod branches;
 mod checkpoint;
-mod diff;
+pub(crate) mod diff;
 mod upstream;
 
 use crate::child::group::{Groups, Kept, Written};

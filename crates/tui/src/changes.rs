@@ -127,6 +127,7 @@ impl Changes {
             Some(Since::Started(commit)) => format!("Changes since the thread started, at {commit}"),
             Some(Since::Now(commit)) => format!("Changes since {commit}"),
             Some(Since::Turn(turn)) => format!("Changes in {}", self.turn_name(*turn)),
+            Some(Since::PullRequest) => "The pull request's changes".to_owned(),
         };
         let status = down.map_or_else(|| self.diff.status(), str::to_owned);
         let status = cut_end(app, &status, inside);

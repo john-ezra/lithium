@@ -1,4 +1,5 @@
-//! A diff's files and the chosen file's change, in one column or side by side, as the changes pane shows one. What the daemon sends is from outside, so it is cleaned once, where it enters the view: each path
+//! A diff's files and the chosen file's change, in one column or side by side, as the changes pane and a pull request's
+//! pane both show one. What the daemon sends is from outside, so it is cleaned once, where it enters the view: each path
 //! and a reason as one line each as they are taken, and each line of a change through [`printable`] as it is laid out
 //! in rows. Only the rows that fit are given widgets, so a change of thousands of lines costs what a screenful does.
 
@@ -343,6 +344,7 @@ impl DiffView {
                     Since::Started(_) => "Nothing has changed since the thread started.",
                     Since::Now(_) => "Nothing has changed since that commit.",
                     Since::Turn(_) => "Nothing changed in this turn.",
+                    Since::PullRequest => "This pull request changes no file.",
                 };
                 Some((since.to_owned(), theme.muted))
             }
@@ -508,6 +510,7 @@ fn cleaned(app: &App, diff: &Diff) -> Diff {
         Since::Started(commit) => Since::Started(one_line(app, commit)),
         Since::Now(commit) => Since::Now(one_line(app, commit)),
         Since::Turn(turn) => Since::Turn(*turn),
+        Since::PullRequest => Since::PullRequest,
     };
     let files = diff
         .files

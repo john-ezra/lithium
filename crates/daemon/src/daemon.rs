@@ -988,6 +988,19 @@ impl Daemon {
         })
     }
 
+    pub(crate) fn pull_request_diff(
+        &self,
+        id: ThreadId,
+        host: &str,
+        repository: &str,
+        number: u64,
+    ) -> Option<impl Future<Output = Result<Diff, String>> + Send + 'static> {
+        let folder = self.lock().get(&id)?.thread.folder();
+        let (git, target) = (self.git.clone(), Target::of(host, repository, number));
+        let unnamed = format!("{repository} names no repository on GitHub.");
+        Some(async move { pulls::changes(&git, Path::new(&folder), &target.ok_or(unnamed)?).await })
+    }
+
     /// Also runs the user's own programs for a thread, such as `gh`.
     pub(crate) fn git(&self) -> &Git {
         &self.git
