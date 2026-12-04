@@ -21,6 +21,7 @@ mod find;
 mod fit;
 mod frame;
 mod group;
+mod highlight;
 mod input;
 mod interface;
 mod issues;
