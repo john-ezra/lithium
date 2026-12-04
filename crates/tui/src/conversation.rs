@@ -2573,9 +2573,12 @@ impl Lines {
 
     /// As T3 Code's row for the list: how many are done and the one at hand, opening to every one.
     fn show_todos(&self, app: &App, room: usize, todos: &[Todo], opened: bool, theme: &Theme) {
-        let current = todos::current(todos).map(|todo| todo.text.as_str()).unwrap_or_default();
-        let counted = format!("{} {}/{}", todos::HEADING, todos::done(todos), todos.len());
-        self.show(app, room, TODOS.fg(theme.muted), &counted, current, true);
+        // One text, so that the current task is what gives way, from its end, and the count always shows.
+        let mut said = format!("{} {}/{}", todos::HEADING, todos::done(todos), todos.len());
+        if let Some(current) = todos::current(todos) {
+            said = format!("{said} · {}", current.text);
+        }
+        self.show(app, room, TODOS.fg(theme.muted), &said, "", true);
         self.under.visible(opened);
         if !opened {
             return;
