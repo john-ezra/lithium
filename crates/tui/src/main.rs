@@ -78,16 +78,16 @@ usage: lithium [--on <machine>] [--agent <name>] [<folder>]
        lithium [--on <machine>] --thread <id>";
 
 const ABOUT: &str = "\
-Shows a new thread in the project the daemon has had most recently at work, which starts with the first message sent
-to it, or, where the daemon has no project, in the first project a member of this machine's group lists, or else
-without a project. The thread starts on the agent the daemon
+Shows a new thread in the project a message was last sent in from this machine's interface, on whichever member of
+this machine's group has it, which starts with the first message sent to it, or, where there is no such project, in the
+project the group has had most recently at work, or else without a project. The thread starts on the agent the daemon
 knows as <name>, or else on the agent a new thread in the project starts on: the project's own default, the agent last
 used, or the daemon's first agent. Given <folder>, shows the oldest thread of the project of <folder>, or, where it has none or <name> is
 given, a new thread in it, the daemon adding the project if it has none, and making the folder if it is not there. With --thread, opens the daemon's thread <id> instead. Either way, alt+l lists every project the
 daemon has, with its threads, and those of every other member of this machine's group, to open another, start one, or add,
 rename, or remove a project. With --on, the thread shown first, and the project of <folder>, are on <machine>, a
 member of this machine's group, by the name this machine knows it by, reached through this machine's daemon, and <folder> is a folder there, named by its
-absolute path.";
+absolute path, and without <folder> the new thread is in the project <machine> has had most recently at work.";
 
 fn usage() -> String {
     let (machines, threads, update) = (machines::SYNOPSIS, thread_command::SYNOPSIS, update::SYNOPSIS);
@@ -295,11 +295,28 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
             .ok_or_else(|| format!("{name} is not a member of this machine's group that it links to"))?,
         None => Machine::HERE,
     };
+    let state = Home::of_this_user().ok().map(|home| home.userdata());
+    let interface = state.as_deref().map_or_else(Interface::kept_nowhere, Interface::in_state);
     let start = match request {
-        Request::Home { agent } => {
+        // A machine asked for by name is the one to start on, whatever was used last.
+        Request::Home { agent } if on.is_some() => {
             let (projects, _) = runtime.block_on(link.list())?;
             match list::projects_in_order(&projects).first() {
                 Some(project) => Start::New { agent, folder: project.folder.clone() },
+                None => Start::Home { agent },
+            }
+        }
+        Request::Home { agent } => {
+            // Settled here where this machine's daemon alone can, so that the first frame is drawn in the project;
+            // the screen finds any other home as the group's machines list.
+            let last = interface.last_project().filter(|last| last.machine.is_none());
+            let here = last.map(|last| last.folder.clone());
+            let projects = match &here {
+                Some(_) => runtime.block_on(link.list())?.0,
+                None => Vec::new(),
+            };
+            match here.filter(|folder| projects.iter().any(|project| project.folder == *folder)) {
+                Some(folder) => Start::New { agent, folder },
                 None => Start::Home { agent },
             }
         }
@@ -328,8 +345,8 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     let mut options = AppOptions::default().with_title("Lithium");
     options.palette_size = theme::COLORS;
     let app = App::new(options)?;
-    let state = Home::of_this_user().ok().map(|home| home.userdata());
-    show(&app, links, machines, started_on, path, start, Own { home: std::env::var("HOME").ok(), state });
+    let own = Own { home: std::env::var("HOME").ok(), state, interface };
+    show(&app, links, machines, started_on, path, start, own);
     app.run()?;
     Ok(())
 }
@@ -354,6 +371,7 @@ fn first_thread(threads: &[ThreadSummary], project: ProjectId) -> Option<ThreadI
 struct Own {
     home: Option<String>,
     state: Option<PathBuf>,
+    interface: Interface,
 }
 
 fn show(
@@ -363,7 +381,7 @@ fn show(
     on: Machine,
     path: PathBuf,
     start: Start,
-    Own { home, state }: Own,
+    Own { home, state, interface }: Own,
 ) {
     let mut links = Links::new(path, app.proxy());
     for machine in machines.all() {
@@ -384,7 +402,6 @@ fn show(
         Some(state) => theme::Look::in_state(state, home.as_deref().map(Path::new)),
         None => theme::Look::kept_nowhere(),
     };
-    let interface = state.as_deref().map_or_else(Interface::kept_nowhere, Interface::in_state);
     let send = links.sender();
     screen::build(
         app,

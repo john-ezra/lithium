@@ -79,7 +79,7 @@ lithiumd service (install | restart | uninstall)
 
 `lithium --help` prints every form with what it does. In short:
 
-- `lithium` shows a new thread in the project the daemon had at work most recently. Given `<folder>`, it shows that folder's project, which the daemon adds if it has none. `--thread <id>` opens a thread the daemon already has, and `--agent <name>` starts the new thread on that agent.
+- `lithium` shows a new thread in the project you last sent a message in from this machine, on whichever machine of the group has it, or else in the project the group had at work most recently. Given `<folder>`, it shows that folder's project, which the daemon adds if it has none. `--thread <id>` opens a thread the daemon already has, and `--agent <name>` starts the new thread on that agent.
 - `--on <machine>` does the same on another machine of the group, by the name this machine knows it by, as [Pairing machines](#pairing-machines) says. The folder is then a folder there, named by its absolute path.
 - `lithium thread send` sends a message to a thread from a script, reading it from stdin where the message is `-`. With `--wait` it prints the agent's reply once the turn ends, exits 1 where the turn does not complete, and exits 2 where the thread waits for an answer only you can give. `lithium thread show` prints where a thread stands and its latest messages.
 
@@ -100,7 +100,7 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
     linear.json          the Linear API key and each project's teams
     machines/            this machine's key and its group
     keybindings.json     your own keys, if you set any
-    interface.json       which columns are hidden, and the panes each thread had open
+    interface.json       which columns are hidden, the panes each thread had open, and the project last used
   worktrees/             the worktrees the daemon makes for threads
   versions/              the versions the install script unpacked, and its link to the one in use
   scratch/               the folders of threads started without a project
