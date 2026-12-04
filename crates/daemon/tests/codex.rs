@@ -460,7 +460,8 @@ async fn a_fork_from_an_earlier_reply_carries_on_from_codexs_conversation_cut_af
         "params": {
             "threadId": "019dd6ba-2681-7bf0-b051-141b0cbcbb27",
             "lastTurnId": "019dd6ba-268b-7f82-8f4c-9fde0edcfd55",
-            "excludeTurns": true
+            "excludeTurns": true,
+            "config": {"tools.update_plan.enabled": true}
         }
     });
     assert_eq!(given[1][3], forks);
