@@ -1,22 +1,16 @@
-//! What the daemon sends is from outside, so it is cleaned once, where it enters the view: the commit, each path, and a
-//! reason as one line each as they are taken, and each line of a change through [`printable`] as it is laid out in
-//! rows. Only the rows that fit are given widgets, so a change of thousands of lines costs what a screenful does.
+//! A thread's changes since it started, or a turn's, beside it.
 
 use crate::click::{Clicked, Clicks, Pointed};
-use crate::fit::{broken, columns, cut_end, cut_start, one_line, printable, shown_reason, wrapped};
+use crate::diff_view::DiffView;
+use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::keys::Hint;
 use crate::keys_line::KeysLine;
 use crate::machine::ThreadAt;
-use crate::window::Window;
-use lithium_protocol::{Change, Contents, Cut, Diff, FileDiff, ItemId, Since};
+use lithium_protocol::{Diff, ItemId, Since};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use opentui::style::Span;
-use opentui::widget::DiffColors;
-
-pub const SIDE_BY_SIDE_LEAST: u16 = 80;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
@@ -24,94 +18,20 @@ pub enum Asked {
     Read,
 }
 
-enum State {
-    Reading,
-    Read(Diff),
-    Refused(String),
-}
-
 pub struct Changes {
     pub view: View,
     bar: View,
     title: Text,
     status: Text,
-    notes: Text,
-    files: View,
-    rule: Text,
-    rows: View,
+    diff: DiffView,
     keys: Text,
     pub named: KeysLine,
     thread: Option<ThreadAt>,
     /// By the item that opened each, the oldest first.
     turns: Vec<ItemId>,
     turn: Option<ItemId>,
-    state: State,
     asked: u64,
-    /// As the daemon sent it, since two paths may show alike once cleaned.
-    keep: Option<String>,
-    sent: Vec<String>,
-    chosen: usize,
-    change: Window,
-    listed: Window<usize>,
-    side_by_side: bool,
-    laid: Option<Laid>,
     room: Room,
-}
-
-struct Parts {
-    listed: usize,
-    rule: bool,
-    change: usize,
-}
-
-struct Laid {
-    file: usize,
-    width: u16,
-    side_by_side: bool,
-    digits: usize,
-    rows: Vec<Row>,
-}
-
-/// A header's number is read as no more than `u32::MAX`, and a hunk holds fewer lines than a `usize` counts, so no
-/// count overflows.
-type Number = u64;
-
-enum Row {
-    Whole(String, Tone),
-    /// Numbers only on a line's first piece.
-    Line {
-        old: Option<Number>,
-        new: Option<Number>,
-        kind: Kind,
-        text: String,
-    },
-    Pair(Option<Half>, Option<Half>),
-}
-
-struct Half {
-    number: Option<Number>,
-    kind: Kind,
-    text: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Context,
-    Added,
-    Removed,
-    /// Git's note that the line before it has no line break at its end.
-    Note,
-}
-
-#[derive(Clone, Copy)]
-enum Tone {
-    Hunk,
-    Said,
-}
-
-enum Hunked<'a> {
-    Header { old: Number, new: Number, text: &'a str },
-    Line(Kind, &'a str),
 }
 
 impl Changes {
@@ -119,91 +39,48 @@ impl Changes {
         let title = Text::new(app, "").bold().wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let bar = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&status);
-        let notes = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
-        let files = View::new(app).column().overflow(Overflow::Hidden);
-        let rule = Text::new(app, "").wrap(WrapMode::None);
-        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
+        let diff = DiffView::new(app, room, &named, clicks);
         let keys = Text::new(app, "").wrap(WrapMode::None);
-        let view = View::new(app)
-            .column()
-            .grow(1.0)
-            .child(&bar)
-            .child(&notes)
-            .child(&files)
-            .child(&rule)
-            .child(&rows)
-            .child(&keys);
+        let view = View::new(app).column().grow(1.0).child(&bar).child(&diff.view).child(&keys);
         view.visible(false);
         named.clicked_in(&keys);
-        let (change, listed) = (Window::over(clicks, &view), Window::over(clicks, &files));
         Self {
             view,
             bar,
             title,
             status,
-            notes,
-            files,
-            rule,
-            rows,
+            diff,
             keys,
             named,
             thread: None,
             turns: Vec::new(),
             turn: None,
-            state: State::Reading,
             asked: 0,
-            keep: None,
-            sent: Vec::new(),
-            chosen: 0,
-            change,
-            listed,
-            side_by_side: false,
-            laid: None,
             room: room.clone(),
         }
     }
 
     /// Returns the request's number, and the turn chosen if it is still in the thread.
     pub fn reading(&mut self, thread: ThreadAt, turns: Vec<ItemId>) -> (u64, Option<ItemId>) {
-        if self.thread == Some(thread) {
-            if let State::Read(_) = &self.state {
-                self.keep = self.sent.get(self.chosen).cloned();
-            }
-        } else {
-            (self.chosen, self.keep, self.turn) = (0, None, None);
-            self.to_first();
+        let same = self.thread == Some(thread);
+        if !same {
+            self.turn = None;
         }
+        self.diff.read(same);
         self.turn = self.turn.filter(|turn| turns.contains(turn));
         self.turns = turns;
         self.thread = Some(thread);
-        self.state = State::Reading;
-        self.laid = None;
         self.asked += 1;
         (self.asked, self.turn)
     }
 
     /// Returns whether it was taken: only the latest request's first answer is.
     pub fn answered(&mut self, app: &App, request: u64, said: Result<&Diff, &str>) -> bool {
-        if request != self.asked || !matches!(self.state, State::Reading) {
-            return false;
-        }
-        self.state = match said {
-            Ok(diff) => {
-                self.sent = diff.files.iter().map(|file| file.path.clone()).collect();
-                let kept = self.keep.take().and_then(|path| self.sent.iter().position(|sent| *sent == path));
-                self.chosen = kept.unwrap_or(self.chosen).min(diff.files.len().saturating_sub(1));
-                State::Read(cleaned(app, diff))
-            }
-            Err(reason) => refused(app, reason),
-        };
-        self.laid = None;
-        true
+        request == self.asked && self.diff.answered(app, said)
     }
 
     pub fn unanswered(&mut self, app: &App, why: &str) {
-        if matches!(self.state, State::Reading) {
-            self.state = refused(app, why);
-        }
+        self.diff.unanswered(app, why);
     }
 
     pub fn key(&mut self, app: &App, key: &KeyEvent, back: bool) -> Option<Asked> {
@@ -224,140 +101,16 @@ impl Changes {
             if chosen == self.turn {
                 return None;
             }
-            (self.turn, self.chosen, self.keep) = (chosen, 0, None);
-            self.to_first();
+            self.turn = chosen;
+            self.diff.forget();
             return Some(Asked::Read);
         }
-        // Too narrow for two sides, s would change nothing, so it keeps what was chosen for a wider terminal.
-        if key.matches("s") {
-            if self.room.width() >= SIDE_BY_SIDE_LEAST {
-                self.side_by_side = !self.side_by_side;
-                self.change.to_first();
-            }
-            return None;
-        }
-        let files = self.files_read();
-        let step = |chosen: usize, by: isize| chosen.saturating_add_signed(by).min(files.saturating_sub(1));
-        if key.matches("tab") {
-            self.chosen = step(self.chosen, 1);
-            self.change.to_first();
-            return None;
-        }
-        if key.matches("shift+tab") {
-            self.chosen = step(self.chosen, -1);
-            self.change.to_first();
-            return None;
-        }
-        let page = isize::try_from(self.parts(app).change).unwrap_or(1).max(1);
-        let by = match () {
-            () if key.matches("up") => -1,
-            () if key.matches("down") => 1,
-            () if key.matches("pageup") => -page,
-            () if key.matches("pagedown") => page,
-            () if key.matches("home") => isize::MIN,
-            () if key.matches("end") => isize::MAX,
-            () => return None,
-        };
-        self.change.scroll(by);
+        self.diff.key(app, key);
         None
     }
 
     pub fn point(&mut self, row: Clicked) -> Option<Pointed> {
-        self.chosen = self.listed.pointed(row)?;
-        self.change.to_first();
-        Some(Pointed::Marked)
-    }
-
-    fn to_first(&self) {
-        self.change.to_first();
-        self.listed.to_first();
-    }
-
-    fn parts(&self, app: &App) -> Parts {
-        let (width, height) = self.room.size();
-        let notes = self.notes(app, width).len();
-        let files = self.files_read();
-        let rest = usize::from(height).saturating_sub(1 + self.keys_rows() + notes);
-        if files == 0 {
-            return Parts { listed: 0, rule: false, change: rest };
-        }
-        let listed = files.min((rest.saturating_sub(1) / 3).max(1)).min(rest);
-        match rest - listed {
-            left if left >= 2 => Parts { listed, rule: true, change: left - 1 },
-            _ => Parts { listed: files.min(rest), rule: false, change: 0 },
-        }
-    }
-
-    fn files_read(&self) -> usize {
-        match &self.state {
-            State::Read(diff) => diff.files.len(),
-            _ => 0,
-        }
-    }
-
-    fn shows_side_by_side(&self, width: u16) -> bool {
-        self.side_by_side && width >= SIDE_BY_SIDE_LEAST
-    }
-
-    /// Notes that say the changes shown are not all of them never give way: on a short page each keeps one line, cut to
-    /// fit, and the change gives way instead.
-    fn notes(&self, app: &App, width: u16) -> Vec<String> {
-        let mut partial = Vec::new();
-        if let State::Read(diff) = &self.state {
-            if let Since::Now(_) = diff.since {
-                partial.push("This thread has no record of the commit it started at, so these are the changes since the commit its folder is at now.".to_owned());
-            }
-            for cut in &diff.cut {
-                partial.push(match cut {
-                    Cut::Long { bytes, every_file: true } => format!(
-                        "The changes are longer than the {} the daemon reads or sends, so those it did not reach show no lines.",
-                        size(*bytes)
-                    ),
-                    Cut::Long { bytes, every_file: false } => format!(
-                        "The changes are longer than the {} the daemon reads or sends, so some files are not listed and those it did not reach show no lines.",
-                        size(*bytes)
-                    ),
-                    Cut::Untracked { listed } => {
-                        format!("Only the first {listed} files Git does not track are listed.")
-                    }
-                });
-            }
-        }
-        let narrow = (self.side_by_side && width < SIDE_BY_SIDE_LEAST)
-            .then(|| format!("Side by side needs {SIDE_BY_SIDE_LEAST} columns, so this shows one column."));
-        let room = usize::from(width).saturating_sub(2);
-        let lines: Vec<String> = partial.iter().chain(&narrow).flat_map(|note| wrapped(app, note, room)).collect();
-        // No more than leaves the change some rows.
-        let most = usize::from(self.room.height()).saturating_sub(6) / 2;
-        if lines.len() <= most {
-            return lines;
-        }
-        let fits = usize::from(self.room.height()).saturating_sub(1 + self.keys_rows());
-        partial.iter().take(fits).map(|note| cut_end(app, note, room)).collect()
-    }
-
-    /// One before they are first drawn.
-    fn keys_rows(&self) -> usize {
-        self.named.rows().max(1)
-    }
-
-    fn key_names(&mut self, app: &App, reachable: bool, [threads, terminal, panes]: &[Option<Hint>; 3]) -> Vec<Hint> {
-        let (width, files, parts) = (self.room.width(), self.files_read(), self.parts(app));
-        let scrolls = parts.change > 0 && self.chosen_rows(app) > parts.change;
-        let other_way = if self.side_by_side { Hint::own("s", "one column") } else { Hint::own("s", "side by side") };
-        let keys = [
-            Some(Hint::own("esc", "close")),
-            (files > 1).then_some(Hint::own("tab", "file")),
-            (files > 0 && width >= SIDE_BY_SIDE_LEAST).then_some(other_way),
-            (!self.turns.is_empty()).then_some(Hint::own("←→", "turn")),
-            scrolls.then_some(Hint::own("↑↓", "scroll")),
-            reachable.then_some(Hint::own("r", "read again")),
-            threads.clone(),
-            Some(Hint::own("ctrl+c", "quit")),
-            terminal.clone().filter(|_| reachable),
-            panes.clone(),
-        ];
-        keys.into_iter().flatten().collect()
+        self.diff.point(row)
     }
 
     pub fn draw(&mut self, app: &App, down: Option<&str>, reachable: bool, lit: bool, others: [Option<Hint>; 3]) {
@@ -366,73 +119,39 @@ impl Changes {
         self.bar.bg(fill);
         self.title.fg(words);
         self.status.fg(words);
-        self.notes.fg(theme.warning);
-        self.rule.fg(theme.border);
         self.keys.fg(theme.muted);
-        let (width, _) = self.room.size();
+        let width = self.room.width();
         let inside = usize::from(width).saturating_sub(2);
-        let (title, status) = match &self.state {
-            State::Reading => ("Changes".to_owned(), "reading".to_owned()),
-            State::Refused(_) => ("Changes".to_owned(), String::new()),
-            State::Read(diff) => {
-                let title = match &diff.since {
-                    Since::Started(commit) => format!("Changes since the thread started, at {commit}"),
-                    Since::Now(commit) => format!("Changes since {commit}"),
-                    Since::Turn(turn) => format!("Changes in {}", self.turn_name(*turn)),
-                };
-                let files = match diff.files.len() {
-                    1 => "1 file".to_owned(),
-                    files => format!("{files} files"),
-                };
-                (title, files)
-            }
+        let title = match self.diff.since() {
+            None => "Changes".to_owned(),
+            Some(Since::Started(commit)) => format!("Changes since the thread started, at {commit}"),
+            Some(Since::Now(commit)) => format!("Changes since {commit}"),
+            Some(Since::Turn(turn)) => format!("Changes in {}", self.turn_name(*turn)),
         };
-        let status = down.map_or(status, str::to_owned);
+        let status = down.map_or_else(|| self.diff.status(), str::to_owned);
         let status = cut_end(app, &status, inside);
         let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
         self.title.set_text(cut_end(app, &title, room));
         self.status.set_text(status);
-        let notes = self.notes(app, width);
-        self.notes
-            .set_text(notes.join("\n"))
-            .height(u16::try_from(notes.len()).unwrap_or(0))
-            .visible(!notes.is_empty());
-        // The keys name scrolling only where the change scrolls, which depends on the rows the keys leave it, so they
-        // are named again if their rows changed.
-        let rows = self.keys_rows();
-        let keys = self.key_names(app, reachable, &others);
-        self.keys.set_text(self.named.row(app, keys, usize::from(width)));
-        if self.keys_rows() != rows {
-            let keys = self.key_names(app, reachable, &others);
-            self.keys.set_text(self.named.row(app, keys, usize::from(width)));
-        }
-        let parts = self.parts(app);
-        self.files.clear();
-        self.rows.clear();
-        let said = match &self.state {
-            State::Reading => Some(("Reading the changes…".to_owned(), theme.muted)),
-            State::Refused(why) => Some((why.clone(), theme.error)),
-            State::Read(diff) if diff.files.is_empty() => {
-                let since = match diff.since {
-                    Since::Started(_) => "Nothing has changed since the thread started.",
-                    Since::Now(_) => "Nothing has changed since that commit.",
-                    Since::Turn(_) => "Nothing changed in this turn.",
-                };
-                Some((since.to_owned(), theme.muted))
-            }
-            State::Read(_) => None,
-        };
-        if let Some((said, color)) = said {
-            self.rule.visible(false);
-            self.files.height(0);
-            for line in wrapped(app, &said, inside).into_iter().take(parts.change) {
-                self.rows.add(&Text::new(app, line).fg(color).padding_x(1).wrap(WrapMode::None));
-            }
-            return;
-        }
-        self.draw_files(app, parts.listed);
-        self.rule.visible(parts.rule).set_text("─".repeat(usize::from(width)));
-        self.draw_change(app, parts.change);
+        let [threads, terminal, panes] = others;
+        let turns = !self.turns.is_empty();
+        let keys = self.diff.keys_line(app, |own| {
+            let keys = [
+                Some(Hint::own("esc", "close")),
+                own.file,
+                own.way,
+                turns.then_some(Hint::own("←→", "turn")),
+                own.scroll,
+                reachable.then_some(Hint::own("r", "read again")),
+                threads.clone(),
+                Some(Hint::own("ctrl+c", "quit")),
+                terminal.clone().filter(|_| reachable),
+                panes.clone(),
+            ];
+            keys.into_iter().flatten().collect()
+        });
+        self.keys.set_text(keys);
+        self.diff.draw(app);
     }
 
     fn turn_name(&self, turn: ItemId) -> String {
@@ -442,396 +161,13 @@ impl Changes {
             None => "a turn".to_owned(),
         }
     }
-
-    fn draw_files(&mut self, app: &App, room: usize) {
-        let theme = app.theme();
-        let State::Read(diff) = &self.state else { return };
-        let inside = usize::from(self.room.width()).saturating_sub(2);
-        let shown = self.listed.show_with(diff.files.len(), room, self.chosen);
-        self.files.height(u16::try_from(room).unwrap_or(u16::MAX));
-        for (number, file) in diff.files.iter().enumerate().skip(shown.start).take(shown.len()) {
-            let chosen = number == self.chosen;
-            let row = View::new(app).row().padding_x(1).overflow(Overflow::Hidden).height(1);
-            self.listed.row(&row, number);
-            if chosen {
-                row.bg(theme.surface);
-            }
-            let counted = counts(file);
-            // The mark, the letter and the gap after it, and a gap before the counts.
-            let room = inside.saturating_sub(4 + columns(app, &counted) + usize::from(!counted.is_empty()));
-            let path = cut_start(app, &path_shown(file), room);
-            let mark = Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None);
-            let (letter, color) = letter(file.change, &theme, &crate::theme::diff(&theme));
-            row.add(&mark);
-            row.add(&Text::new(app, format!("{letter} ")).fg(color).shrink(0.0).wrap(WrapMode::None));
-            row.add(&Text::new(app, path).grow(1.0).wrap(WrapMode::None));
-            if !counted.is_empty() {
-                row.add(&Text::new(app, format!(" {counted}")).fg(theme.muted).shrink(0.0).wrap(WrapMode::None));
-            }
-            self.files.add(&row);
-        }
-    }
-
-    /// Lays the change out first if it has not been for this width and way.
-    fn chosen_rows(&mut self, app: &App) -> usize {
-        let State::Read(diff) = &self.state else { return 0 };
-        let Some(file) = diff.files.get(self.chosen) else { return 0 };
-        let width = self.room.width();
-        let side_by_side = self.shows_side_by_side(width);
-        let fresh = self
-            .laid
-            .as_ref()
-            .is_some_and(|laid| (laid.file, laid.width, laid.side_by_side) == (self.chosen, width, side_by_side));
-        if !fresh {
-            self.laid = Some(lay_out(app, file, self.chosen, width, side_by_side));
-        }
-        self.laid.as_ref().map_or(0, |laid| laid.rows.len())
-    }
-
-    fn draw_change(&mut self, app: &App, room: usize) {
-        if self.chosen_rows(app) == 0 {
-            return;
-        }
-        let laid = self.laid.as_ref().expect("laid out above");
-        for row in &laid.rows[self.change.show(laid.rows.len(), room, None)] {
-            self.rows.add(&self.drawn(app, laid, row));
-        }
-    }
-
-    fn drawn(&self, app: &App, laid: &Laid, row: &Row) -> View {
-        let theme = app.theme();
-        let colors = &crate::theme::diff(&theme);
-        let theme = &theme;
-        let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden).height(1);
-        match row {
-            Row::Whole(text, tone) => {
-                let color = match tone {
-                    Tone::Hunk => theme.accent,
-                    Tone::Said => theme.muted,
-                };
-                line.add(&Text::new(app, text.clone()).fg(color).wrap(WrapMode::None));
-            }
-            Row::Line { old, new, kind, text } => {
-                line.bg(background(*kind, colors));
-                let number = |number: &Option<Number>| match number {
-                    Some(number) => format!("{number:>digits$}", digits = laid.digits),
-                    None => " ".repeat(laid.digits),
-                };
-                let gutter = format!("{} {} ", number(old), number(new));
-                let spans: Vec<Span<'static>> = vec![
-                    gutter.fg(colors.line_number),
-                    sign(*kind, old.is_some() || new.is_some(), colors),
-                    text_span(text, *kind, theme),
-                ];
-                line.add(&Text::new(app, spans).wrap(WrapMode::None));
-            }
-            Row::Pair(left, right) => {
-                let (left_width, right_width) = halves(self.room.width());
-                line.add(&self.pane(app, laid, left.as_ref(), left_width));
-                line.add(&Text::new(app, " │ ").fg(theme.border).shrink(0.0).wrap(WrapMode::None));
-                line.add(&self.pane(app, laid, right.as_ref(), right_width));
-            }
-        }
-        line
-    }
-
-    fn pane(&self, app: &App, laid: &Laid, half: Option<&Half>, width: usize) -> View {
-        let theme = app.theme();
-        let colors = &crate::theme::diff(&theme);
-        let pane = View::new(app).row().width(u16::try_from(width).unwrap_or(u16::MAX)).overflow(Overflow::Hidden);
-        if let Some(Half { number, kind, text }) = half {
-            pane.bg(background(*kind, colors));
-            let shown = match number {
-                Some(number) => format!("{number:>digits$} ", digits = laid.digits),
-                None => " ".repeat(laid.digits + 1),
-            };
-            let spans: Vec<Span<'static>> = vec![
-                shown.fg(colors.line_number),
-                sign(*kind, number.is_some(), colors),
-                text_span(text, *kind, &theme),
-            ];
-            pane.add(&Text::new(app, spans).wrap(WrapMode::None));
-        }
-        pane
-    }
-}
-
-/// The 5 is the two margins and the three columns that part the sides.
-fn halves(width: u16) -> (usize, usize) {
-    let inside = usize::from(width).saturating_sub(5);
-    (inside / 2, inside - inside / 2)
-}
-
-fn size(bytes: u64) -> String {
-    match bytes {
-        bytes if bytes >= 1024 * 1024 && bytes % (1024 * 1024) == 0 => format!("{} MiB", bytes / (1024 * 1024)),
-        bytes if bytes >= 1024 && bytes % 1024 == 0 => format!("{} KiB", bytes / 1024),
-        bytes => format!("{bytes} bytes"),
-    }
-}
-
-fn counts(file: &FileDiff) -> String {
-    match (&file.lines, &file.contents) {
-        (Some(lines), _) => format!("+{} -{}", lines.added, lines.removed),
-        (None, Contents::Binary) => "binary".to_owned(),
-        (None, _) => String::new(),
-    }
-}
-
-fn path_shown(file: &FileDiff) -> String {
-    match &file.from {
-        Some(from) => format!("{from} → {}", file.path),
-        None => file.path.clone(),
-    }
-}
-
-fn cleaned(app: &App, diff: &Diff) -> Diff {
-    let since = match &diff.since {
-        Since::Started(commit) => Since::Started(one_line(app, commit)),
-        Since::Now(commit) => Since::Now(one_line(app, commit)),
-        Since::Turn(turn) => Since::Turn(*turn),
-    };
-    let files = diff
-        .files
-        .iter()
-        .map(|file| FileDiff {
-            path: one_line(app, &file.path),
-            from: file.from.as_deref().map(|from| one_line(app, from)),
-            ..file.clone()
-        })
-        .collect();
-    Diff { since, files, cut: diff.cut.clone() }
-}
-
-fn refused(app: &App, reason: &str) -> State {
-    State::Refused(format!("Cannot show the changes: {}", shown_reason(app, reason)))
-}
-
-fn letter(change: Change, theme: &Theme, colors: &DiffColors) -> (&'static str, Color) {
-    match change {
-        Change::Added => ("A", colors.added_sign),
-        Change::Deleted => ("D", colors.removed_sign),
-        Change::Modified => ("M", theme.warning),
-        Change::Renamed => ("R", theme.accent),
-        Change::Copied => ("C", theme.accent),
-        Change::TypeChanged => ("T", theme.warning),
-        Change::Unmerged => ("U", theme.error),
-        Change::Untracked => ("?", colors.added_sign),
-    }
-}
-
-fn background(kind: Kind, colors: &DiffColors) -> Color {
-    match kind {
-        Kind::Added => colors.added_bg,
-        Kind::Removed => colors.removed_bg,
-        Kind::Context | Kind::Note => colors.context_bg,
-    }
-}
-
-fn sign(kind: Kind, first: bool, colors: &DiffColors) -> Span<'static> {
-    match (kind, first) {
-        (Kind::Added, true) => "+ ".fg(colors.added_sign),
-        (Kind::Removed, true) => "- ".fg(colors.removed_sign),
-        _ => "  ".into(),
-    }
-}
-
-fn text_span(text: &str, kind: Kind, theme: &Theme) -> Span<'static> {
-    match kind {
-        Kind::Note => text.to_owned().fg(theme.muted),
-        _ => text.to_owned().into(),
-    }
-}
-
-fn said(file: &FileDiff) -> Option<String> {
-    Some(match &file.contents {
-        Contents::Hunks(hunks) if !hunks.is_empty() => return None,
-        Contents::Hunks(_) => match (&file.from, file.change) {
-            (Some(from), Change::Renamed) => format!("Renamed from {from}, with no line changed."),
-            (Some(from), _) => format!("Copied from {from}, with no line changed."),
-            (None, Change::Added | Change::Untracked) => "An empty file.".to_owned(),
-            (None, Change::Deleted) => "An empty file, deleted.".to_owned(),
-            (None, _) => "No line changed: only how Git keeps the file did.".to_owned(),
-        },
-        Contents::Binary => "A binary file, whose contents do not show.".to_owned(),
-        Contents::TooLarge => "Its change is longer than the daemon shows of one file.".to_owned(),
-        Contents::Repository => "A repository of its own, whose files do not show.".to_owned(),
-        Contents::Unread => "Not read, as a note above says.".to_owned(),
-        Contents::Unreadable => "The daemon could not read it.".to_owned(),
-    })
-}
-
-fn lay_out(app: &App, file: &FileDiff, number: usize, width: u16, side_by_side: bool) -> Laid {
-    let inside = usize::from(width).saturating_sub(2);
-    let laid = |digits, rows| Laid { file: number, width, side_by_side, digits, rows };
-    if let Some(said) = said(file) {
-        let rows = wrapped(app, &said, inside).into_iter().map(|line| Row::Whole(line, Tone::Said)).collect();
-        return laid(1, rows);
-    }
-    let Contents::Hunks(hunks) = &file.contents else { unreachable!("only hunks have nothing said of them") };
-    let hunked = hunked(hunks);
-    let digits = digits(&hunked);
-    let mut rows = Vec::new();
-    if side_by_side {
-        let (left, right) = halves(width);
-        // The number, a space, the sign, and a space.
-        let text = |side: usize| side.saturating_sub(digits + 3);
-        pair_rows(app, &hunked, inside, (text(left), text(right)), &mut rows);
-    } else {
-        // Two numbers, a space after each, the sign, and a space.
-        let room = inside.saturating_sub(2 * digits + 4);
-        let (mut old, mut new) = (0, 0);
-        for line in &hunked {
-            match line {
-                Hunked::Header { old: from, new: to, text } => {
-                    (old, new) = (*from, *to);
-                    rows.extend(
-                        broken(app, &printable(text), inside).into_iter().map(|piece| Row::Whole(piece, Tone::Hunk)),
-                    );
-                }
-                Hunked::Line(kind, text) => {
-                    let numbers = match kind {
-                        Kind::Context => (Some(old), Some(new)),
-                        Kind::Added => (None, Some(new)),
-                        Kind::Removed => (Some(old), None),
-                        Kind::Note => (None, None),
-                    };
-                    old += Number::from(matches!(kind, Kind::Context | Kind::Removed));
-                    new += Number::from(matches!(kind, Kind::Context | Kind::Added));
-                    for (piece, text) in broken(app, &printable(text), room).into_iter().enumerate() {
-                        let (old, new) = if piece == 0 { numbers } else { (None, None) };
-                        rows.push(Row::Line { old, new, kind: *kind, text });
-                    }
-                }
-            }
-        }
-    }
-    laid(digits, rows)
-}
-
-#[derive(Clone, Copy)]
-struct Side<'a> {
-    number: Option<Number>,
-    kind: Kind,
-    text: &'a str,
-}
-
-fn pair_rows(app: &App, hunked: &[Hunked], inside: usize, room: (usize, usize), rows: &mut Vec<Row>) {
-    let (mut old, mut new) = (0, 0);
-    // The lines removed and added since the last line on both sides, which pair up once the next comes.
-    let (mut removed, mut added): (Vec<Side>, Vec<Side>) = (Vec::new(), Vec::new());
-    let flush = |removed: &mut Vec<Side>, added: &mut Vec<Side>, rows: &mut Vec<Row>| {
-        for at in 0..removed.len().max(added.len()) {
-            pair(app, removed.get(at).copied(), added.get(at).copied(), room, rows);
-        }
-        removed.clear();
-        added.clear();
-    };
-    for line in hunked {
-        match *line {
-            Hunked::Header { old: from, new: to, text } => {
-                flush(&mut removed, &mut added, rows);
-                (old, new) = (from, to);
-                let pieces = broken(app, &printable(text), inside);
-                rows.extend(pieces.into_iter().map(|piece| Row::Whole(piece, Tone::Hunk)));
-            }
-            Hunked::Line(Kind::Removed, text) => {
-                if !added.is_empty() {
-                    flush(&mut removed, &mut added, rows);
-                }
-                removed.push(Side { number: Some(old), kind: Kind::Removed, text });
-                old += 1;
-            }
-            Hunked::Line(Kind::Added, text) => {
-                added.push(Side { number: Some(new), kind: Kind::Added, text });
-                new += 1;
-            }
-            // Belongs to the line before it: on its side, or on both after a line on both.
-            Hunked::Line(Kind::Note, text) => {
-                let note = Side { number: None, kind: Kind::Note, text };
-                match (removed.is_empty(), added.is_empty()) {
-                    (_, false) => added.push(note),
-                    (false, true) => removed.push(note),
-                    (true, true) => pair(app, Some(note), Some(note), room, rows),
-                }
-            }
-            Hunked::Line(Kind::Context, text) => {
-                flush(&mut removed, &mut added, rows);
-                let side = |number| Some(Side { number: Some(number), kind: Kind::Context, text });
-                pair(app, side(old), side(new), room, rows);
-                old += 1;
-                new += 1;
-            }
-        }
-    }
-    flush(&mut removed, &mut added, rows);
-}
-
-fn pair(app: &App, left: Option<Side>, right: Option<Side>, room: (usize, usize), rows: &mut Vec<Row>) {
-    let pieces = |side: Option<Side>, room: usize| -> Vec<Half> {
-        let Some(Side { number, kind, text }) = side else { return Vec::new() };
-        let pieces = broken(app, &printable(text), room).into_iter().enumerate();
-        pieces.map(|(at, text)| Half { number: number.filter(|_| at == 0), kind, text }).collect()
-    };
-    let (mut left, mut right) = (pieces(left, room.0).into_iter(), pieces(right, room.1).into_iter());
-    loop {
-        match (left.next(), right.next()) {
-            (None, None) => break,
-            (one, other) => rows.push(Row::Pair(one, other)),
-        }
-    }
-}
-
-fn hunked(hunks: &str) -> Vec<Hunked<'_>> {
-    hunks
-        .split_inclusive('\n')
-        .map(|line| line.strip_suffix('\n').unwrap_or(line))
-        .map(|line| match line.as_bytes().first() {
-            Some(b'@') => {
-                let number = |mark: char| {
-                    let from = line.find(mark)? + 1;
-                    let digits = line[from..].split(|char: char| !char.is_ascii_digit()).next()?;
-                    digits.parse::<u32>().ok().map(Number::from)
-                };
-                Hunked::Header { old: number('-').unwrap_or(0), new: number('+').unwrap_or(0), text: line }
-            }
-            // Each mark Git starts a line with is one byte.
-            Some(b'+') => Hunked::Line(Kind::Added, &line[1..]),
-            Some(b'-') => Hunked::Line(Kind::Removed, &line[1..]),
-            Some(b' ') => Hunked::Line(Kind::Context, &line[1..]),
-            Some(b'\\') => Hunked::Line(Kind::Note, line),
-            // A line Git would not write, shown whole.
-            _ => Hunked::Line(Kind::Context, line),
-        })
-        .collect()
-}
-
-fn digits(hunked: &[Hunked]) -> usize {
-    let (mut most, mut old, mut new) = (1, 0, 0);
-    for line in hunked {
-        let numbered = match line {
-            Hunked::Header { old: from, new: to, .. } => {
-                (old, new) = (*from, *to);
-                continue;
-            }
-            Hunked::Line(Kind::Context, _) => (Some(&mut old), Some(&mut new)),
-            Hunked::Line(Kind::Removed, _) => (Some(&mut old), None),
-            Hunked::Line(Kind::Added, _) => (None, Some(&mut new)),
-            Hunked::Line(Kind::Note, _) => (None, None),
-        };
-        for number in [numbered.0, numbered.1].into_iter().flatten() {
-            most = most.max(*number);
-            *number += 1;
-        }
-    }
-    most.to_string().len()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::*;
-    use lithium_protocol::{ClientMessage, DaemonMessage, Lines, ThreadId};
+    use lithium_protocol::{Change, ClientMessage, Contents, Cut, DaemonMessage, FileDiff, Lines, ThreadId};
     use opentui::testing::TestApp;
     use std::cell::RefCell;
     use std::rc::Rc;
