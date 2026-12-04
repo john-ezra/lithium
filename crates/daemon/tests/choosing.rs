@@ -135,10 +135,7 @@ fn a_thread_kept_with_its_models_name_opens_running_on_that_model() {
     std::fs::create_dir_all(&threads).unwrap();
     let folder = temp_folder();
     let lines = [
-        format!(
-            "{{\"format\":\"lithium-thread\",\"version\":{},\"id\":1,\"agent\":\"test\",\"folder\":{folder:?}}}",
-            lithiumd::THREAD_VERSION
-        ),
+        format!("{{\"format\":\"lithium-thread\",\"version\":4,\"id\":1,\"agent\":\"test\",\"folder\":{folder:?}}}"),
         r#"{"type":"selected","selection":{"model":{"id":"fable","name":"Fable 5.2"},"mode":"auto"}}"#.to_owned(),
     ];
     std::fs::write(threads.join("1.jsonl"), lines.map(|line| line + "\n").concat()).unwrap();
