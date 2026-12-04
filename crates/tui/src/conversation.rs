@@ -350,6 +350,7 @@ impl Conversation {
             opened: &self.opened,
             contents: &self.contents,
             folder: &thread.folder,
+            printed: &thread.setup_printed,
             theme: &theme,
         };
         let mut open: HashMap<ItemId, &Item> = HashMap::new();
@@ -437,6 +438,11 @@ impl Conversation {
         self.add_new(app);
         if let Some(item) = changed_by(event) {
             self.draw(app, item);
+        }
+        if let ThreadEvent::SetupPrinted { .. } = event
+            && let Some(setup) = self.open_setup()
+        {
+            self.draw(app, setup);
         }
         if let ThreadEvent::TaskEnded { task, .. }
         | ThreadEvent::TaskProgressed { task, .. }
@@ -683,10 +689,7 @@ impl Conversation {
                 Body::Wake(words)
             }
             ItemKind::UserMessage => {
-                // A child thread's first message is the task its parent's agent gave it.
-                if self.thread.delegated_from.is_some()
-                    && self.thread.items.first().map(|first| first.id) == Some(item.id)
-                {
+                if self.thread.parent_task() == Some(item.id) {
                     column.add(&Text::new(app, "Task from its parent").fg(theme.muted).italic());
                 }
                 let typed = Text::new(app, "");
@@ -702,7 +705,7 @@ impl Conversation {
                 column.add(&markdown);
                 Body::Markdown(markdown, 0)
             }
-            ItemKind::ToolCall | ItemKind::Thinking | ItemKind::Todos => {
+            ItemKind::ToolCall | ItemKind::Thinking | ItemKind::Todos | ItemKind::Setup => {
                 let view = View::new(app).column();
                 let lines = Lines::new(app, &view);
                 self.steps.row(&lines.row, Mark::Step(item.id));
@@ -828,6 +831,7 @@ impl Conversation {
                     opened: &self.opened,
                     contents: &self.contents,
                     folder: &thread.folder,
+                    printed: &thread.setup_printed,
                     theme,
                 };
                 draw_rows(body, app, item, open_request_about(thread, id), &drawing);
@@ -2008,7 +2012,12 @@ impl Conversation {
     /// A subagent's task is its provider's to stop, and so no stop's.
     pub fn stops(&self) -> bool {
         let running = self.thread.tasks.iter().any(|task| !task.is_native() && task.ended.is_none());
-        running || self.thread.watched().next().is_some()
+        running || self.thread.watched().next().is_some() || self.open_setup().is_some()
+    }
+
+    fn open_setup(&self) -> Option<ItemId> {
+        let open = |item: &&Item| item.kind == ItemKind::Setup && item.state == ItemState::Open;
+        self.thread.items.iter().rev().find(open).map(|item| item.id)
     }
 }
 
@@ -2087,6 +2096,8 @@ struct Drawing<'a> {
     opened: &'a HashSet<ItemId>,
     contents: &'a HashMap<ContentHash, Fetched>,
     folder: &'a str,
+    /// The last lines the open setup command printed.
+    printed: &'a [String],
     theme: &'a Theme,
 }
 
@@ -2106,6 +2117,10 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: 
             }
             if item.kind == ItemKind::Todos {
                 lines.show_todos(app, room, &item.todos, opened, theme);
+                return;
+            }
+            if item.kind == ItemKind::Setup {
+                draw_setup(lines, app, room, item, opened, drawing);
                 return;
             }
             let Some(request) = open else {
@@ -2135,6 +2150,61 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, drawing: 
         Body::Plain(_) | Body::Note(_) | Body::Wake(_) | Body::Failure(_) | Body::Markdown(..) => {}
     }
 }
+
+/// Shown as T3 Code's setup card shows it: what is running, the last lines it printed while it runs, and why it failed
+/// where it did. Opened once it has ended, it shows the command and all it printed.
+fn draw_setup(lines: &Lines, app: &App, room: usize, item: &Item, opened: bool, drawing: &Drawing) {
+    let theme = drawing.theme;
+    let command = match &item.input {
+        Some(Input::Command { command: Attachment::Inline { text, .. } }) => text.trim(),
+        _ => "",
+    };
+    // A running one has nothing kept to show whole yet, so it shows what it prints as it runs.
+    let whole = opened && item.state != ItemState::Open;
+    let line = if command.is_empty() || whole { item.text.clone() } else { format!("{} · {command}", item.text) };
+    let mark = call_mark(item.state, theme);
+    if whole {
+        lines.show_whole(app, room, mark, &line);
+        let color = if item.state == ItemState::Failed { theme.error } else { theme.muted };
+        lines.unfold(app, room, item, drawing, color);
+        return;
+    }
+    let (under, color): (Vec<String>, Color) = match item.state {
+        ItemState::Open => {
+            lines.show(app, room, mark, &line, "running", false);
+            let printed = drawing.printed.iter().map(|printed| printable(printed));
+            (printed.filter(|printed| !printed.trim().is_empty()).collect(), theme.muted)
+        }
+        // As T3 Code's card shows the end of what a failed setup printed. Where that was kept apart, the daemon gives
+        // its end with why it failed.
+        ItemState::Failed => {
+            lines.show(app, room, mark, &line, "", false);
+            // The last says why, in full.
+            let why = item.attachments.len().saturating_sub(1);
+            let ended = item.attachments.iter().enumerate().flat_map(|(at, attachment)| match attachment {
+                Attachment::Inline { text, .. } => {
+                    let text = printable(text);
+                    let printed: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+                    let from = if at == why { 0 } else { printed.len().saturating_sub(SETUP_LINES) };
+                    printed[from..].iter().map(|line| (*line).to_owned()).collect()
+                }
+                Attachment::Stored { size, .. } => vec![format!("… {}", size_in_words(*size))],
+                Attachment::File { .. } => Vec::new(),
+            });
+            (ended.collect(), theme.error)
+        }
+        ItemState::Complete => {
+            lines.show(app, room, mark, &line, "", true);
+            (Vec::new(), theme.muted)
+        }
+    };
+    let room = room.saturating_sub(GLANCE_INDENT.into());
+    let under: Vec<String> = under.iter().map(|line| cut_end(app, line, room)).collect();
+    lines.under.set_text(under.join("\n").fg(color)).visible(!under.is_empty());
+}
+
+/// As many as T3 Code's setup card shows.
+const SETUP_LINES: usize = 4;
 
 fn call_mark(state: ItemState, theme: &Theme) -> Span<'static> {
     match state {
@@ -2927,6 +2997,7 @@ fn changed_by(event: &ThreadEvent) -> Option<ItemId> {
         | ThreadEvent::LimitsChanged { .. }
         | ThreadEvent::ContextChanged { .. }
         | ThreadEvent::Starting { .. }
+        | ThreadEvent::SetupPrinted { .. }
         | ThreadEvent::Commands { .. }
         | ThreadEvent::Selected { .. }
         | ThreadEvent::TaskStarted { .. }

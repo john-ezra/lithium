@@ -42,6 +42,7 @@ use crate::rewind::{self, Rewind};
 use crate::schedules::{self, Schedules};
 use crate::search::{self, Search};
 use crate::settings::{self, Act, Apart, Section, Settings};
+use crate::setup::{Set, SetupPage};
 use crate::terminal::{BarKeys, Scroll, TerminalFocused, TerminalPage, Typed};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, Look, RIGHT, Switched, Themed};
 use crate::worktree::Choice;
@@ -199,6 +200,7 @@ pub fn build(
     let issues = Issues::new(app, dialog, named(), &clicks);
     let schedules = Schedules::new(app, dialog, named(), &clicks);
     let writer = WriterPage::new(app, dialog, named(), &clicks);
+    let setup_page = SetupPage::new(app, dialog, named(), &clicks);
     let machines_page = MachinesPage::new(app, dialog, named(), &clicks);
     let settings_view = Settings::new(app, dialog, named(), &clicks);
     let page_keys = named();
@@ -217,8 +219,15 @@ pub fn build(
     for view in [&chooser.view, &branch_picker.view, &agents.view, &actions.view, &rewind.view, &search.view] {
         popup.add(view);
     }
-    for view in [&issues.view, &accounts.view, &schedules.view, &writer.view, &machines_page.view, &settings_view.view]
-    {
+    for view in [
+        &issues.view,
+        &accounts.view,
+        &schedules.view,
+        &writer.view,
+        &setup_page.view,
+        &machines_page.view,
+        &settings_view.view,
+    ] {
         popup.add(view);
     }
     app.root().add(&View::new(app).row().grow(1.0).child(&list.view).child(&main).child(&details.view));
@@ -316,6 +325,8 @@ pub fn build(
         schedules_of: HashMap::new(),
         writer,
         writer_on: Machine::HERE,
+        setup_page,
+        setup_of: None,
         machines_page,
         settings_view,
         settings_from_list: false,
@@ -711,6 +722,7 @@ enum Over {
     Accounts,
     Schedules,
     Writer,
+    Setup,
     Machines,
     Settings,
 }
@@ -740,6 +752,7 @@ impl Over {
             | Self::Accounts
             | Self::Schedules
             | Self::Writer
+            | Self::Setup
             | Self::Machines
             | Self::Settings => false,
             Self::Details | Self::Chooser | Self::Branches | Self::Agents | Self::Actions | Self::Rewind => true,
@@ -930,6 +943,7 @@ enum Opening {
     NoProject,
     RenameProject,
     SetDefaults,
+    SetActions,
     RemoveProject(ProjectId),
     Organize(ThreadId, Organize),
     ProjectFromThread(String),
@@ -1035,6 +1049,9 @@ struct Screen {
     schedules_of: HashMap<Machine, Option<(Vec<ScheduledTask>, String)>>,
     writer: WriterPage,
     writer_on: Machine,
+    setup_page: SetupPage,
+    /// The project whose setup command shows.
+    setup_of: Option<ProjectAt>,
     machines_page: MachinesPage,
     settings_view: Settings,
     settings_from_list: bool,
@@ -1235,7 +1252,9 @@ fn shown_by(over: Over, chooser: &Chooser) -> Option<Command> {
         Over::Keys => Some(Command::Keys),
         Over::Settings => Some(Command::Settings),
         // The list's own key that gives the page back is among its commands.
-        Over::List | Over::Details | Over::Accounts | Over::Schedules | Over::Writer | Over::Machines => None,
+        Over::List | Over::Details | Over::Accounts | Over::Schedules | Over::Writer | Over::Setup | Over::Machines => {
+            None
+        }
     }
 }
 
@@ -2081,6 +2100,7 @@ impl Screen {
             Some(Over::Accounts) => self.accounts.point(row),
             Some(Over::Schedules) => self.schedules.point(app, row),
             Some(Over::Writer) => self.writer.point(row),
+            Some(Over::Setup) => self.setup_page.point(app, row),
             Some(Over::Machines) => self.machines_page.point(row),
             Some(Over::Settings) => self.settings_view.point(row),
         }
@@ -2144,6 +2164,7 @@ impl Screen {
             Over::Accounts => self.accounts_key(app, key, back) && !key.matches("ctrl+c"),
             Over::Schedules => self.schedules_key(app, key) && !key.matches("ctrl+c"),
             Over::Writer => self.writer_key(app, key) && !key.matches("ctrl+c"),
+            Over::Setup => self.setup_key(app, key) && !key.matches("ctrl+c"),
             Over::Machines => self.machines_key(app, key) && !key.matches("ctrl+c"),
             Over::Settings => self.settings_key(app, key, back) && !key.matches("ctrl+c"),
         }
@@ -3941,7 +3962,7 @@ impl Screen {
                 }
             }
             // Shown, and given the keyboard, once they cover the page.
-            Over::Search | Over::Keys => {}
+            Over::Search | Over::Keys | Over::Setup => {}
             Over::Accounts => {
                 self.accounts_on = self.on;
                 let accounts = self.offered(self.on).map(|offered| offered.accounts.clone()).unwrap_or_default();
@@ -4056,6 +4077,7 @@ impl Screen {
             Act::Accounts => self.cover(app, Over::Accounts),
             Act::Writer => self.cover(app, Over::Writer),
             Act::Project(project) => self.show_defaults(app, project),
+            Act::Setup(project) => self.show_setup(app, project),
         }
         self.draw_over(app);
     }
@@ -4071,7 +4093,7 @@ impl Screen {
             let projects = self.list.on(machine).projects().into_iter();
             projects.map(move |project| {
                 let name = format!("{}{}", one_line(app, &project.title), on.as_deref().unwrap_or_default());
-                (At::new(machine, project.id), name, project.defaults)
+                (At::new(machine, project.id), name, project)
             })
         });
         settings::Held {
@@ -4201,6 +4223,38 @@ impl Screen {
         let kept_through = self.history.iter().take(self.history_at + 1).filter(|id| id.machine != machine).count();
         self.history.retain(|id| id.machine != machine);
         (self.history_at, self.stepping) = (kept_through.saturating_sub(1), None);
+    }
+
+    fn show_setup(&mut self, app: &App, id: ProjectAt) {
+        let Some(project) = self.list.on(id.machine).project(id.id).filter(|_| self.up(id.machine)).cloned() else {
+            self.settings_view.tell("Not opened, as the daemon could not be reached.");
+            return;
+        };
+        let name = self.list.project_named(app, id).map(|(title, on)| format!("{title}{on}")).unwrap_or_default();
+        self.setup_of = Some(id);
+        self.cover(app, Over::Setup);
+        self.setup_page.show(app, &project, &name);
+    }
+
+    fn setup_key(&mut self, app: &App, key: &KeyEvent) -> bool {
+        if self.setup_page.passes(key) {
+            return false;
+        }
+        match self.setup_page.key(app, key) {
+            Some(Set::Back) => self.back_to_settings(app),
+            Some(Set::Actions(actions)) => {
+                let project = self.setup_of.expect("the setup command shows only of a project");
+                if (self.send)(project.machine, ClientMessage::SetProjectActions { project: project.id, actions }) {
+                    self.opening(project.machine).push_back(Opening::SetActions);
+                    self.back_to_settings(app);
+                } else {
+                    self.back_to_settings(app);
+                    self.settings_view.tell("Not saved, as the daemon could not be reached.");
+                }
+            }
+            None => {}
+        }
+        true
     }
 
     fn writer_key(&mut self, app: &App, key: &KeyEvent) -> bool {
@@ -5390,6 +5444,7 @@ impl Screen {
             }
             Over::Accounts => self.accounts.hide(),
             Over::Writer => self.writer.hide(),
+            Over::Setup => self.setup_page.hide(),
             Over::Machines => self.machines_page.hide(),
             Over::Settings => self.settings_view.hide(),
         }
@@ -5498,6 +5553,7 @@ impl Screen {
             Over::Rewind => self.rewind.draw(app),
             Over::Accounts => self.accounts.draw(app),
             Over::Writer => self.writer.draw(app),
+            Over::Setup => self.setup_page.draw(app),
             Over::Machines => {
                 let (machines, disconnected) = (&self.machines, &self.disconnected);
                 let down = |name: &str| machines.named(name).and_then(|machine| disconnected.get(&machine));
@@ -6088,6 +6144,10 @@ impl Screen {
             Opening::SetDefaults => {
                 self.list.tell(format!("Cannot set its defaults: {}", shown_reason(app, reason)));
             }
+            Opening::SetActions => {
+                self.settings_view.tell(&format!("Cannot keep its setup command: {}", shown_reason(app, reason)));
+                self.draw_over(app);
+            }
             Opening::RemoveProject(id) => {
                 self.list.not_removed(At::new(machine, id));
                 self.list.tell(format!("Cannot remove it: {}", shown_reason(app, reason)));
@@ -6596,7 +6656,8 @@ impl Screen {
             | Opening::NoProject
             | Opening::RenameProject
             | Opening::ProjectFromThread(_)
-            | Opening::SetDefaults = asked
+            | Opening::SetDefaults
+            | Opening::SetActions = asked
             {
                 self.refused(app, machine, asked, DROPPED);
             }
@@ -6735,6 +6796,7 @@ impl Screen {
             Some(Over::Accounts) => ("Here, in the accounts", self.accounts.named.all()),
             Some(Over::Schedules) => ("Here, in the scheduled tasks", self.schedules.named.all()),
             Some(Over::Writer) => ("Here, in the writer", self.writer.named.all()),
+            Some(Over::Setup) => ("Here, in the setup command", self.setup_page.named.all()),
             Some(Over::Machines) => ("Here, among the machines", self.machines_page.named.all()),
             Some(Over::Settings) => ("Here, in Settings", self.settings_view.named.all()),
             // `show_search` puts these away before this is asked.
@@ -6798,6 +6860,7 @@ impl Screen {
             Over::Search | Over::Keys => &self.search.view,
             Over::Accounts => &self.accounts.view,
             Over::Writer => &self.writer.view,
+            Over::Setup => &self.setup_page.view,
             Over::Machines => &self.machines_page.view,
             Over::Settings => &self.settings_view.view,
         }

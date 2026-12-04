@@ -81,7 +81,7 @@ impl Rewind {
 
     /// Not the daemon's word of ended tasks, nor a child thread's task from its parent.
     pub fn messages(thread: &Thread) -> Vec<(ItemId, String)> {
-        let task = thread.delegated_from.as_ref().and_then(|_| thread.items.first()).map(|first| first.id);
+        let task = thread.parent_task();
         let users = |item: &&lithium_protocol::Item| {
             item.kind == ItemKind::UserMessage && Some(item.id) != task && thread.woken_by(item.id).next().is_none()
         };
