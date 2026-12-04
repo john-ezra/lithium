@@ -26,7 +26,7 @@ use crate::tools::Tools;
 use crate::writer::{Write, Writer};
 use lithium_protocol::{
     BranchList, CommandList, ContentHash, DaemonMessage, Defaults, DelegatedFrom, Diff, FileEntry, GitStanding,
-    GitStatus, ItemId, Model, ModelList, NewWorktree, Organize, Project, ProjectAction, ProjectId, ProjectRepository,
+    GitStatus, ItemId, Model, ModelList, NewWorktree, Project, ProjectAction, ProjectId, ProjectRepository,
     PullRequestDetail, Remembered, Removable, RuntimeMode, Selection, SendId, Task, TerminalId, TerminalSize,
     ThreadEvent, ThreadId, ThreadSummary,
 };
@@ -1409,25 +1409,6 @@ impl Daemon {
 
     /// Archiving a thread archives its side chats with it, and unarchiving it brings back those its archive took, as T3
     /// Code's do.
-    pub(crate) fn organize(&self, id: ThreadId, change: Organize) -> Result<(), String> {
-        let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
-        let archived = thread.read(|thread| thread.place.archived).flatten();
-        thread.organize(change.clone())?;
-        for chat in self.side_chats_of(id) {
-            let took = chat.read(|chat| chat.place.archived).flatten();
-            let follows = match &change {
-                Organize::Archive => took.is_none(),
-                Organize::Unarchive => took.zip(archived).is_some_and(|(took, archived)| took >= archived),
-                _ => false,
-            };
-            if follows {
-                // One deleted meanwhile has nothing left to change.
-                let _ = chat.organize(change.clone());
-            }
-        }
-        Ok(())
-    }
-
     /// Returns once the thread is gone from disk or, with `remove_worktree`, once its worktree is removed, which Git
     /// does only once nothing of the thread runs. `Some` says why the worktree was not removed. Its side chats go with
     /// it, as T3 Code's do.
