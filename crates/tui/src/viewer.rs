@@ -449,7 +449,8 @@ impl FilePane {
 
     /// With a third of the rows above it, counted as they are drawn, where the file goes on that far.
     fn bring(&mut self, app: &App, line: usize) {
-        self.top = Top { line, row: 0 };
+        let State::Read(read) = &self.state else { return };
+        self.top = Top { line: line.min(read.count().saturating_sub(1)), row: 0 };
         self.scroll(app, -isize::try_from(self.body_rows() / 3).unwrap_or(0));
     }
 
@@ -691,7 +692,7 @@ fn digits(count: usize) -> usize {
 mod tests {
     use crate::screen::Start;
     use crate::testing::*;
-    use lithium_protocol::ClientMessage;
+    use lithium_protocol::{ClientMessage, DaemonMessage};
 
     /// The same path may name a file on each machine, and only the thread's own is the one it meant.
     #[test]
@@ -712,5 +713,24 @@ mod tests {
             })
             .collect();
         assert_eq!(asked, [(machines.named("mini"), "/home/someone/project/src/main.rs".to_owned())]);
+    }
+
+    /// A reply may name a line that a later edit took away.
+    #[test]
+    fn a_line_past_the_end_opens_the_file_at_its_end() {
+        let mut thread = earlier();
+        thread.items[1].text = "Changed `src/main.rs:12`.".to_owned();
+        let (app, sent) = showing(160, 24, thread);
+        app.press("alt+u");
+        app.press("enter");
+        let request = sent.borrow().iter().find_map(|message| match message {
+            ClientMessage::File { request, .. } => Some(*request),
+            _ => None,
+        });
+        let text: String = (1..=10).map(|n| format!("line {n}\n")).collect();
+        app.proxy().send(DaemonMessage::File { thread: THREAD, request: request.unwrap(), text }).unwrap();
+
+        let shown = app.render().text();
+        assert!(shown.contains("10 line 10"), "not at its end:\n{shown}");
     }
 }
