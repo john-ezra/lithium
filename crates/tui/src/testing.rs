@@ -200,6 +200,10 @@ fn built(
             interface
         }),
         || NOW.get(),
+        |_, text| {
+            COPIED.with_borrow_mut(|copied| copied.push(text.to_owned()));
+            true
+        },
         move |machine, message| {
             let taken = LINK_TAKES.get();
             match message {
@@ -244,6 +248,7 @@ thread_local! {
     /// Seconds since the Unix epoch.
     static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(EPOCH) };
     static TOLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static COPIED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static ASKED: RefCell<Vec<(u64, MachinesRequest)>> = const { RefCell::new(Vec::new()) };
     static REPOSITORIES_ASKED: RefCell<Vec<(Machine, u64)>> = const { RefCell::new(Vec::new()) };
 }
@@ -266,6 +271,11 @@ impl Tell for Told {
 
 pub(crate) fn told() -> Vec<String> {
     TOLD.take()
+}
+
+/// What was written to the clipboard, oldest first.
+pub(crate) fn copied() -> Vec<String> {
+    COPIED.take()
 }
 
 /// 2026-01-01 00:00:00 UTC.
