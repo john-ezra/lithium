@@ -11,6 +11,8 @@
 //! - `cancel=<text>` does too, and cancels the turn once its reply has begun;
 //! - `allow` and `deny` answer the next permission request, in the order given, allowing once or rejecting once;
 //!   a request with no answer left is answered as cancelled;
+//! - `fill=<json>` answers the next form, in the order given, accepting it filled in with the object `<json>`; a form
+//!   with no answer left is answered as cancelled;
 //! - `wait=<seconds>` reads whatever `agy` writes for that long, with no prompt;
 //! - `restart` ends `agy`, starts it again, and resumes the session.
 //!
@@ -44,8 +46,14 @@ async fn main() -> ExitCode {
 
 async fn record(recording: &Path, folder: &Path, steps: &[String]) -> Result<(), String> {
     let mut out = std::fs::File::create(recording).map_err(|error| error.to_string())?;
-    let mut answers: VecDeque<&str> =
-        steps.iter().filter(|step| matches!(step.as_str(), "allow" | "deny")).map(String::as_str).collect();
+    let mut answers = Answers {
+        permissions: steps
+            .iter()
+            .filter(|step| matches!(step.as_str(), "allow" | "deny"))
+            .map(String::as_str)
+            .collect(),
+        forms: steps.iter().filter_map(|step| step.strip_prefix("fill=")).collect(),
+    };
     let mut agy = Agy::start(folder, &mut out).await?;
     let session = agy.call("session/new", json!({"cwd": folder, "mcpServers": []}), &mut answers).await?;
     let session = session["sessionId"].as_str().ok_or("no session")?.to_owned();
@@ -74,12 +82,19 @@ async fn record(recording: &Path, folder: &Path, steps: &[String]) -> Result<(),
                 agy = Agy::start(folder, &mut out).await?;
                 agy.call("session/resume", json!({"sessionId": session, "cwd": folder}), &mut answers).await?;
             }
-            "allow" | "deny" => {}
+            "allow" | "deny" | "fill" => {}
             other => return Err(format!("no step {other}")),
         }
     }
     agy.end().await;
     Ok(())
+}
+
+/// What is given, in order, to each permission request and to each form.
+#[derive(Default)]
+struct Answers<'a> {
+    permissions: VecDeque<&'a str>,
+    forms: VecDeque<&'a str>,
 }
 
 struct Agy<'a> {
@@ -103,8 +118,9 @@ impl<'a> Agy<'a> {
         let (input, output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         note(out, json!({"process": "start"}));
         let mut agy = Self { child, input, output: BufReader::new(output).lines(), next_id: 0, out };
-        let initialize = json!({"protocolVersion": 1, "clientCapabilities": {}});
-        agy.call("initialize", initialize, &mut VecDeque::new()).await?;
+        // As the daemon offers it, so that `agy` puts its questions as forms.
+        let initialize = json!({"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}});
+        agy.call("initialize", initialize, &mut Answers::default()).await?;
         Ok(agy)
     }
 
@@ -114,7 +130,7 @@ impl<'a> Agy<'a> {
         self.input.write_all(text.as_bytes()).await.map_err(|error| error.to_string())
     }
 
-    async fn call(&mut self, method: &str, params: Value, answers: &mut VecDeque<&str>) -> Result<Value, String> {
+    async fn call(&mut self, method: &str, params: Value, answers: &mut Answers<'_>) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
@@ -134,7 +150,7 @@ impl<'a> Agy<'a> {
         session: &str,
         text: &str,
         cancel: bool,
-        answers: &mut VecDeque<&str>,
+        answers: &mut Answers<'_>,
     ) -> Result<(), String> {
         let id = self.next_id;
         self.next_id += 1;
@@ -156,7 +172,7 @@ impl<'a> Agy<'a> {
         }
     }
 
-    async fn next(&mut self, answers: &mut VecDeque<&str>) -> Result<Option<Value>, String> {
+    async fn next(&mut self, answers: &mut Answers<'_>) -> Result<Option<Value>, String> {
         let Some(line) = self.output.next_line().await.map_err(|error| error.to_string())? else {
             return Ok(None);
         };
@@ -171,7 +187,7 @@ impl<'a> Agy<'a> {
         writeln_raw(self.out, &format!(r#"{{"received":{line}}}"#));
         if let (Some(id), Some(method)) = (value.get("id"), value["method"].as_str()) {
             let response = if method == "session/request_permission" {
-                let wanted = match answers.pop_front() {
+                let wanted = match answers.permissions.pop_front() {
                     Some("allow") => Some("allow_once"),
                     Some(_) => Some("reject_once"),
                     None => None,
@@ -183,6 +199,13 @@ impl<'a> Agy<'a> {
                     None => json!({"outcome": "cancelled"}),
                 };
                 json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}})
+            } else if method == "elicitation/create" {
+                let filled = answers.forms.pop_front().map(serde_json::from_str::<Value>).transpose();
+                let result = match filled.map_err(|error| format!("fill=<json>: {error}"))? {
+                    Some(content) => json!({"action": "accept", "content": content}),
+                    None => json!({"action": "cancel"}),
+                };
+                json!({"jsonrpc": "2.0", "id": id, "result": result})
             } else {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}})
             };

@@ -1,10 +1,10 @@
 use super::protocol::{
     Access, Asking, CommandApprovalParams, Decision, DecisionResponse, ElicitationAction, ElicitationParams,
     ElicitationResponse, FileChangeApprovalParams, FileSystemPath, PermissionProfile, PermissionsApprovalParams,
-    PermissionsResponse, Scope, ServerRequest, SpecialPath,
+    PermissionsResponse, QuestionAnswer, QuestionsParams, QuestionsResponse, Scope, ServerRequest, SpecialPath,
 };
 use super::translate::{Translator, first_line};
-use lithium_protocol::{Answer, RuntimeMode, Takes};
+use lithium_protocol::{Answer, Reply, RuntimeMode, Takes};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -26,6 +26,8 @@ pub enum Asked {
         once: Value,
         session: Option<Value>,
     },
+    /// Put to the user as questions, not allowed or denied: each question's id, and its choices' labels.
+    Questions(Vec<(String, Vec<String>)>),
 }
 
 impl Asked {
@@ -35,6 +37,7 @@ impl Asked {
         let session = match self {
             Self::Decision(_) | Self::Permissions(_) => true,
             Self::Elicitation { session, .. } => session.is_some(),
+            Self::Questions(_) => false,
         };
         Takes { session, words: false }
     }
@@ -53,13 +56,29 @@ impl Asked {
             Self::Elicitation { .. } if denied => elicited(ElicitationAction::Decline, None, None),
             Self::Elicitation { session: Some(kept), .. } if session => kept.clone(),
             Self::Elicitation { once, .. } => once.clone(),
+            // Only a denial comes here, as when the turn is interrupted, and leaves every question unanswered.
+            Self::Questions(_) => json!(QuestionsResponse { answers: Default::default() }),
         }
+    }
+
+    /// One reply for each question, in their order: a choice is given back by its label, as Codex's own interface
+    /// gives it, and the user's words as they wrote them.
+    pub fn replied(&self, replies: &[Reply]) -> Option<Value> {
+        let Self::Questions(asked) = self else { return None };
+        let answer = |((id, labels), reply): (&(String, Vec<String>), &Reply)| {
+            let answers = match reply {
+                Reply::Chose(chosen) => chosen.iter().filter_map(|&at| labels.get(at as usize).cloned()).collect(),
+                Reply::Wrote(words) => vec![words.clone()],
+            };
+            (id.clone(), QuestionAnswer { answers })
+        };
+        Some(json!(QuestionsResponse { answers: asked.iter().zip(replies).map(answer).collect() }))
     }
 
     pub fn kept_for_session(&self) -> Option<Asking> {
         match self {
             Self::Decision(kind) => Some(*kind),
-            Self::Permissions(_) | Self::Elicitation { .. } => None,
+            Self::Permissions(_) | Self::Elicitation { .. } | Self::Questions(_) => None,
         }
     }
 }
@@ -101,6 +120,7 @@ pub fn denial(kind: Asking) -> Value {
         Asking::Command | Asking::FileChange => Asked::Decision(kind),
         Asking::Permissions => Asked::Permissions(Value::Null),
         Asking::Elicitation => return elicited(ElicitationAction::Cancel, None, None),
+        Asking::Questions => Asked::Questions(Vec::new()),
     };
     asked.result(&Answer::Deny)
 }
@@ -125,13 +145,40 @@ pub fn unasked(request: &ServerRequest, mode: RuntimeMode) -> Option<Value> {
     }
 }
 
-pub fn question(translator: Option<&Translator>, request: &ServerRequest) -> Question {
+/// What the user is asked: to allow or deny a request, or to answer questions.
+pub enum Put {
+    Request(Question),
+    Questions(Vec<lithium_protocol::Question>, Asked),
+}
+
+pub fn put(translator: Option<&Translator>, request: &ServerRequest) -> Put {
     match request {
-        ServerRequest::Command(asked) => command(translator, asked),
-        ServerRequest::FileChange(asked) => file_change(translator, asked),
-        ServerRequest::Permissions(asked) => permissions(asked),
-        ServerRequest::Elicitation(asked) => elicitation(asked),
+        ServerRequest::Command(asked) => Put::Request(command(translator, asked)),
+        ServerRequest::FileChange(asked) => Put::Request(file_change(translator, asked)),
+        ServerRequest::Permissions(asked) => Put::Request(permissions(asked)),
+        ServerRequest::Elicitation(asked) => Put::Request(elicitation(asked)),
+        ServerRequest::Questions(asked) => questions(asked),
     }
+}
+
+/// Each with its choices, none of which may be chosen with another.
+fn questions(asked: &QuestionsParams) -> Put {
+    let questions = asked.questions.iter().map(|asked| lithium_protocol::Question {
+        header: asked.header.clone(),
+        text: asked.question.clone(),
+        choices: (asked.options.iter().flatten())
+            .map(|option| lithium_protocol::Choice {
+                label: option.label.clone(),
+                description: option.description.clone(),
+            })
+            .collect(),
+        several: false,
+    });
+    let labels = asked.questions.iter().map(|asked| {
+        let labels = asked.options.iter().flatten().map(|option| option.label.clone()).collect();
+        (asked.id.clone(), labels)
+    });
+    Put::Questions(questions.collect(), Asked::Questions(labels.collect()))
 }
 
 fn command(translator: Option<&Translator>, asked: &CommandApprovalParams) -> Question {

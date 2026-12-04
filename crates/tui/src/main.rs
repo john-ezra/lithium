@@ -21,6 +21,7 @@ mod fit;
 mod fork;
 mod frame;
 mod group;
+mod highlight;
 mod input;
 mod interface;
 mod issues;
