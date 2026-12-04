@@ -427,13 +427,15 @@ impl Served {
         stored.thread.selection = chooses.then(|| held.unwrap_or_default());
         let origin = std::mem::take(&mut stored.origin);
         let checkpoints = Checkpoints::of(git.clone(), stored.thread.id, stored.thread.started_by);
+        // As T3 Code makes none for a side chat, which only answers beside its thread in the thread's folder.
+        let captures = stored.thread.side_chat_of().is_none().then(|| checkpoints.clone());
         let thread = Arc::new(Thread::start_with(
             stored,
             store.clone(),
             agent,
             list.clone(),
             account,
-            Some(checkpoints.clone()),
+            captures,
             natives.clone(),
             setting_up,
         ));
@@ -1389,10 +1391,32 @@ impl Daemon {
         }
     }
 
-    /// As T3 Code tears down an archived thread's terminals: each ends, and every history the thread kept goes.
+    /// As T3 Code archives a thread, its side chats go with it, and an unarchive brings back those its archive took,
+    /// not one archived before it.
     pub(crate) fn organize(&self, id: ThreadId, change: Organize) -> Result<(), String> {
+        let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
+        let archived = thread.read(|thread| thread.place.archived).flatten();
+        self.organize_one(&thread, change.clone())?;
+        for chat in self.side_chats_of(id) {
+            let took = chat.read(|chat| chat.place.archived).flatten();
+            let follows = match &change {
+                Organize::Archive => took.is_none(),
+                Organize::Unarchive => took.zip(archived).is_some_and(|(took, archived)| took >= archived),
+                _ => false,
+            };
+            if follows {
+                // One deleted meanwhile, or one whose turn runs, stays as it is.
+                let _ = self.organize_one(&chat, change.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// As T3 Code tears down an archived thread's terminals: each ends, and every history the thread kept goes.
+    fn organize_one(&self, thread: &Thread, change: Organize) -> Result<(), String> {
         let archiving = change == Organize::Archive;
-        self.thread(id).ok_or_else(|| no_such_thread(id))?.organize(change)?;
+        thread.organize(change)?;
+        let id = thread.id();
         if archiving && let Some(served) = self.lock().get_mut(&id) {
             std::mem::take(&mut served.terminals).values().for_each(Terminal::forget);
             self.histories().remove_thread(id);
