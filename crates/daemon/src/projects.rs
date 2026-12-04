@@ -4,7 +4,7 @@
 use crate::git::Git;
 use crate::store::{Worktree, replace};
 use crate::thread::{ListChange, Listing};
-use lithium_protocol::{Defaults, Project, ProjectId};
+use lithium_protocol::{Defaults, Project, ProjectAction, ProjectId};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -85,8 +85,15 @@ impl Projects {
             let had = held.projects.iter().chain(&made).find(|project| project.folder == folder).cloned();
             let project = had.unwrap_or_else(|| {
                 let (folder, added) = (folder.to_owned(), Some(now()));
-                let project =
-                    Project { id: ProjectId(next), title, folder, added, active: None, defaults: Defaults::default() };
+                let project = Project {
+                    id: ProjectId(next),
+                    title,
+                    folder,
+                    added,
+                    active: None,
+                    defaults: Defaults::default(),
+                    actions: Vec::new(),
+                };
                 next += 1;
                 made.push(project.clone());
                 project
@@ -138,6 +145,29 @@ impl Projects {
         if let Err(error) = self.write(&held) {
             held.projects[at].defaults = was;
             return Err(format!("the daemon cannot keep the project's defaults: {error}"));
+        }
+        let project = held.projects[at].clone();
+        let _ = self.list.send(ListChange::Project(project.clone()));
+        Ok(project)
+    }
+
+    /// Two actions of one id would leave the user no way to tell the daemon which is meant.
+    pub(crate) fn set_actions(&self, id: ProjectId, actions: Vec<ProjectAction>) -> Result<Project, String> {
+        let ids: std::collections::HashSet<&str> = actions.iter().map(|action| action.id.as_str()).collect();
+        if ids.len() != actions.len() {
+            return Err("two of the project's actions have one id".to_owned());
+        }
+        if actions.iter().any(|action| action.command.trim().is_empty()) {
+            return Err("an action's command cannot be empty".to_owned());
+        }
+        let mut held = self.lock();
+        let Some(at) = held.projects.iter().position(|project| project.id == id) else {
+            return Err(no_such_project(id));
+        };
+        let was = std::mem::replace(&mut held.projects[at].actions, actions);
+        if let Err(error) = self.write(&held) {
+            held.projects[at].actions = was;
+            return Err(format!("the daemon cannot keep the project's actions: {error}"));
         }
         let project = held.projects[at].clone();
         let _ = self.list.send(ListChange::Project(project.clone()));

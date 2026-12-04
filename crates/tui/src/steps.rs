@@ -111,8 +111,8 @@ fn duration(millis: u64) -> String {
 
 /// A failed turn never folds, so the failure reads in place.
 fn folds(thread: &Thread, delegations: &Delegations) -> Vec<Fold> {
-    let opens: HashSet<ItemId> = thread.turns.iter().copied().collect();
-    let latest = thread.turns.last().copied();
+    let opens: HashSet<ItemId> = thread.inherited_turns.iter().chain(&thread.turns).copied().collect();
+    let latest = thread.turns.last().or(thread.inherited_turns.last()).copied();
     let mut cards: HashMap<ItemId, Vec<&Task>> = HashMap::new();
     for task in &thread.tasks {
         if let Some(after) = card_after(delegations, task.after) {
@@ -155,6 +155,8 @@ fn turn_folds(
         _ if !is_work(item) || Some(at) == reply || delegations.contains_key(&item.id) => false,
         _ if item.kind.asks_the_user() && item.state == ItemState::Open => false,
         _ if item.questions.as_ref().is_some_and(|questions| !questions.replies.is_empty()) => false,
+        // A setup that failed reads in place, as T3 Code warns of one beside the thread.
+        ItemKind::Setup if item.state == ItemState::Failed => false,
         ItemKind::Compaction => Some(at) != compaction,
         _ => before_reply(at) || item.state == ItemState::Complete,
     };

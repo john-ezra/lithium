@@ -78,11 +78,14 @@ pub(crate) fn earlier() -> Thread {
         folder: "/home/someone/project".to_owned(),
         tasks: Vec::new(),
         delegated_from: None,
+        forked_from: None,
+        inherited_turns: Vec::new(),
         turns: vec![ItemId(0)],
         turn_ends: Default::default(),
         issues: Vec::new(),
         context: None,
         starting: None,
+        setup_printed: Vec::new(),
         commands: Vec::new(),
         renamed: None,
         titled: None,
@@ -509,7 +512,8 @@ pub(crate) fn projects_of(threads: &[ThreadSummary]) -> Vec<Project> {
 pub(crate) fn project(folder: &str) -> Project {
     let title = folder.rsplit('/').next().unwrap_or(folder).to_owned();
     let defaults = Default::default();
-    Project { id: project_of(folder), title, folder: folder.to_owned(), added: None, active: None, defaults }
+    let (id, folder, actions) = (project_of(folder), folder.to_owned(), Vec::new());
+    Project { id, title, folder, added: None, active: None, defaults, actions }
 }
 
 pub(crate) fn summary(id: u64, folder: &str, title: &str, state: ThreadState) -> ThreadSummary {

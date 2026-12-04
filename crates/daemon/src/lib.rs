@@ -20,6 +20,7 @@ mod git;
 mod git_actions;
 mod github;
 mod guidance;
+mod handoff;
 mod head;
 mod jsonrpc;
 mod limits;
@@ -33,6 +34,7 @@ mod schedules;
 mod scratch;
 mod search;
 mod service;
+mod setup;
 mod socket;
 mod store;
 mod subagents;
@@ -48,8 +50,8 @@ mod writer;
 
 pub use accounts::{Launching, Provided, Provider, Setup};
 pub use agent::{
-    Agent, Background, Commander, CommandsFuture, Constructor, EndedFuture, FromUser, Given, ListFuture, Lister,
-    NotRewound, OpenItem, RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
+    Agent, Background, Commander, CommandsFuture, Constructor, Conversation, EndedFuture, Fork, FromUser, Given,
+    ListFuture, Lister, NotRewound, OpenItem, RewindFuture, Start, Turn, TurnFailed, TurnFuture, WakeFuture,
 };
 pub use antigravity::{Antigravity, AntigravityAgent};
 pub use attachments::Attached;
@@ -87,6 +89,7 @@ pub async fn serve(
     listen: Vec<Listen>,
 ) -> io::Result<Infallible> {
     let daemon = Arc::new(Daemon::open(store, agents, git, terminals)?);
+    daemon.set_up_again();
     // Dropped with the future, which stops the scheduled tasks from running.
     let mut scheduling = tokio::task::JoinSet::new();
     scheduling.spawn(schedules::keep(daemon.clone()));

@@ -20,6 +20,7 @@ mod drafts;
 mod family;
 mod find;
 mod fit;
+mod fork;
 mod frame;
 mod group;
 mod highlight;
@@ -51,6 +52,7 @@ mod schedules;
 mod screen;
 mod search;
 mod settings;
+mod setup;
 mod steps;
 mod terminal;
 #[cfg(test)]

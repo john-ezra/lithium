@@ -83,6 +83,16 @@ lithiumd service (install | restart | uninstall)
 - `--on <machine>` does the same on another machine of the group, by the name this machine knows it by, as [Pairing machines](#pairing-machines) says. The folder is then a folder there, named by its absolute path.
 - `lithium thread send` sends a message to a thread from a script, reading it from stdin where the message is `-`. With `--wait` it prints the agent's reply once the turn ends, exits 1 where the turn does not complete, and exits 2 where the thread waits for an answer only you can give. `lithium thread show` prints where a thread stands and its latest messages.
 
+### A project's setup command
+
+A project can have a setup command, set under Settings > Projects. Each time the daemon makes a worktree for a thread of that project, it runs the command there in your login shell, with `LITHIUM_PROJECT_ROOT` set to the project's folder and `LITHIUM_WORKTREE_PATH` to the worktree. `NO_COLOR=1` and `FORCE_COLOR=0` are set too, since what it prints is shown as text. It has no input, so a command that asks a question gets no answer.
+
+The conversation shows the command as it runs, with the last lines it printed, and then how it ended. Opening it shows everything it printed. Stop ends it.
+
+By default the agent starts beside it. With "Wait for it to finish before the agent starts" on, the agent is given no message until the command ends, and if the command fails, the next message is turned away without reaching the agent. Sending it again starts the agent without the setup. The worktree stays either way.
+
+A worktree an agent asks for, for a task it delegates or a thread it launches, runs the command only where that agent works in full access and not in plan mode. A scheduled task's worktree follows the task's own permissions the same way. A daemon stopped while the command runs ends it. When the daemon starts again, it runs the command again only where the agent was still waiting for it.
+
 ### Where things are
 
 The two programs meet at `lithium/lithiumd.sock` in `$XDG_RUNTIME_DIR`, or at `lithium-<uid>/lithiumd.sock` in the temporary directory where that is unset. Each side asks the kernel who is at the other end of the connection and refuses anyone but your own account.
@@ -94,7 +104,7 @@ Lithium keeps everything in one home, `~/.lithium`, on macOS as on Linux. One da
   userdata/              the state directory, private to the user
     threads/<id>.jsonl   one thread each, appended to as it happens
     content/             images and long outputs, each named by its SHA-256
-    projects.json        the projects
+    projects.json        the projects, each with its defaults for new threads and its setup command
     schedules.json       the scheduled tasks
     defaults.json        the permission mode new threads start in
     linear.json          the Linear API key and each project's teams
@@ -146,6 +156,7 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Show changes | `diff.toggle` | Alt+C | The page and the list |
 | Show pull request | `pullRequest.toggle` | Alt+P | The page and the list |
 | Edit from here | `thread.rewind` | Alt+E | The page and the list |
+| Fork from a reply | `thread.fork` | Ctrl+Alt+E | The page and the list |
 | Show agents | `thread.agents` | Alt+A | The page and the list |
 | Show or hide previous agents in the details column | `thread.previousAgents` | None | A thread's page and the list |
 | Choose model | `modelPicker.toggle` | Alt+M | The page and the list |
