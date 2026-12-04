@@ -48,7 +48,7 @@ pub struct WriterPage {
 fn provider_default(provider: &str, agent: &str) -> Writer {
     let model = match provider {
         "codex" => Writer::default().model,
-        "claude" => Some(Model { id: "haiku".to_owned(), name: "Haiku".to_owned(), description: String::new() }),
+        "claude" => Some("haiku".to_owned()),
         _ => None,
     };
     Writer { agent: agent.to_owned(), model, options: Options::new() }
@@ -163,8 +163,8 @@ impl WriterPage {
             Choice::Agent(agent) => {
                 writer = provider_default(self.account(agent).map_or(agent, |account| &account.provider), agent);
             }
-            Choice::Model(model) if writer.model.as_ref().is_some_and(|chosen| chosen.id == model.id) => return None,
-            Choice::Model(model) => (writer.model, writer.options) = (Some(model.clone()), Options::new()),
+            Choice::Model(model) if writer.model.as_ref() == Some(&model.id) => return None,
+            Choice::Model(model) => (writer.model, writer.options) = (Some(model.id.clone()), Options::new()),
             Choice::Value(option, value) => {
                 writer.options.insert(option.clone(), value.clone());
             }
@@ -176,7 +176,7 @@ impl WriterPage {
         let Some(writer) = &self.writer else { return (&[], None, &[]) };
         match self.models.get(&writer.agent) {
             Some(ModelList::Listed { models, options, default, .. }) => {
-                let current = writer.model.as_ref().map(|model| model.id.as_str()).or(default.as_deref());
+                let current = writer.model.as_deref().or(default.as_deref());
                 let offered = current.and_then(|id| options.get(id));
                 (models, current, offered.map_or(&[], Vec::as_slice))
             }

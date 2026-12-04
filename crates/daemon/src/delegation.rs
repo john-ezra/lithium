@@ -14,7 +14,7 @@ use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Begun, Thread};
 use lithium_protocol::{
-    Attachment, Item, ItemKind, Model, ModelList, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
+    Attachment, Item, ItemKind, ModelList, NewWorktree, Options, RuntimeMode, Selection, Task, TaskStatus,
     Thread as Snapshot, ThreadEvent, ThreadId, ThreadState,
 };
 use std::future::Future;
@@ -74,7 +74,7 @@ pub(crate) async fn delegate(daemon: &Arc<Daemon>, parent: ThreadId, asked: Aske
     within(&held, mode, plan)?;
     // The parent's options go with its model, which they were chosen for.
     let (model, options) = match asked.model {
-        Some(id) => (Some(daemon.model_named(&agent, id)), Options::new()),
+        Some(id) => (Some(id), Options::new()),
         None if agent == parent_agent => (held.model, held.options),
         None => (None, Options::new()),
     };
@@ -210,7 +210,7 @@ pub(crate) fn resume(
 }
 
 async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32, models: ListFuture) {
-    let requested = parent.task(task).and_then(|task| task.selection?.model).map(|model| model.id);
+    let requested = parent.task(task).and_then(|task| task.selection?.model);
     let settled = 'followed: loop {
         let Some((mut snapshot, mut events)) = child.subscribe() else { break None };
         loop {
@@ -403,9 +403,4 @@ pub(crate) fn status_name(status: TaskStatus) -> &'static str {
         TaskStatus::Cancelled => "cancelled",
         TaskStatus::Interrupted => "interrupted",
     }
-}
-
-pub(crate) fn model(listed: Option<Vec<Model>>, id: String) -> Model {
-    let found = listed.into_iter().flatten().find(|model| model.id == id);
-    found.unwrap_or(Model { name: id.clone(), id, description: String::new() })
 }

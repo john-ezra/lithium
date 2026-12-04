@@ -35,12 +35,12 @@ pub(super) struct Compiled {
     pub fast: Option<bool>,
 }
 
-pub(super) fn compile(model: Option<&Model>, options: &Options) -> Compiled {
+pub(super) fn compile(model: Option<&str>, options: &Options) -> Compiled {
     let chosen = |option: &str| options.get(option).map(|value| value.id.as_str());
     let window = if chosen(CONTEXT_WINDOW) == Some(LARGER) { LARGER_WINDOW } else { "" };
-    let named = model.filter(|model| !(model.id == DEFAULT_MODEL && window.is_empty()));
+    let named = model.filter(|model| !(*model == DEFAULT_MODEL && window.is_empty()));
     Compiled {
-        model: named.map(|model| format!("{}{window}", model.id)),
+        model: named.map(|model| format!("{model}{window}")),
         effort: chosen(EFFORT).filter(|effort| *effort != DEFAULT_EFFORT).map(str::to_owned),
         fast: chosen(FAST_MODE).map(|fast| fast == FAST),
     }

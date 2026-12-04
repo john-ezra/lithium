@@ -105,7 +105,7 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
         delegation::within(&held, mode, plan).map_err(refused)?;
         // The caller's options go with its model, which they were chosen for.
         let (model, options) = match text(&model, "model", usize::MAX)? {
-            Some(id) => (Some(caller.daemon.model_named(&agent, id)), Options::new()),
+            Some(id) => (Some(id), Options::new()),
             None if agent == caller_agent => (held.model, held.options),
             None => (None, Options::new()),
         };
@@ -140,7 +140,7 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> Calling {
             snapshot.runs().into_iter().find(|run| run.id == id)
         };
         let run = thread.read(opened).ok_or_else(gone)?;
-        let model = selection.and_then(|selection| selection.model).map(|model| model.id);
+        let model = selection.and_then(|selection| selection.model);
         Ok(json!({
             "threadId": thread.id().0,
             "projectId": thread.project().0,

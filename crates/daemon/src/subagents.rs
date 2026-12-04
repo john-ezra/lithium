@@ -497,7 +497,7 @@ fn ran_on(daemon: &Daemon, parent: &Thread, task: u32, relaying: &mpsc::Unbounde
     let Some(task) = parent.task(task).filter(|task| task.ended.is_none()) else { return };
     let Some(held) = task.selection else { return };
     let model = daemon.reported_model(&task.agent, model);
-    if held.model.as_ref().is_some_and(|held| held.id == model.id) {
+    if held.model.as_ref() == Some(&model) {
         return;
     }
     let selection = Selection { model: Some(model), options: Options::new(), ..held };

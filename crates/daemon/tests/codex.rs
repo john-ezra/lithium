@@ -3,9 +3,9 @@ mod client;
 use ItemKind::{AssistantText, Failure, Interruption, Notice, PermissionRequest, Thinking, ToolCall, UserMessage};
 use client::{Client, Run, SocketPath, supervised, temp_folder};
 use lithium_protocol::{
-    Answer, Attachment, ClientMessage, DaemonMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, Model,
-    OptionValue, Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Task, TaskStatus, Thread, ThreadId,
-    Used, Window,
+    Answer, Attachment, ClientMessage, DaemonMessage, Heard, ItemId, ItemKind, ItemState, Limit, Limits, OptionValue,
+    Request, RuntimeMode, Selection, SendId, Setting, Settings, Takes, Task, TaskStatus, Thread, ThreadId, Used,
+    Window,
 };
 use lithiumd::{Adapter, Agents, Codex};
 use serde::Deserialize;
@@ -945,7 +945,7 @@ async fn the_model_mode_and_options_a_message_is_sent_on_reach_codex_with_its_tu
     start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "codex", &temp_folder()).await;
 
-    let model = Model { id: "gpt-6.2-sol".to_owned(), name: "GPT-6.2 Sol".to_owned(), description: String::new() };
+    let model = "gpt-6.2-sol".to_owned();
     let value =
         |id: &str| OptionValue { id: id.to_owned(), label: id.to_owned(), description: String::new(), default: false };
     let options =

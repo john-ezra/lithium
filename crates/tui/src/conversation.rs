@@ -562,10 +562,10 @@ impl Conversation {
         let kind = if task.is_native() { "Subagent" } else { "Delegated task" };
         let state = task.ended.as_ref().map_or("running", |ended| outcome(ended.status));
         let on = match &task.selection {
-            Some(selection) => selection.model.as_ref().map_or("its default model", |model| model.name.as_str()),
-            None => "its own defaults",
+            Some(_) => self.children.model(task).unwrap_or_else(|| "its default model".to_owned()),
+            None => "its own defaults".to_owned(),
         };
-        let mut runs_on = format!("{} · {}", one_line(app, &task.agent), one_line(app, on));
+        let mut runs_on = format!("{} · {}", one_line(app, &task.agent), one_line(app, &on));
         if let Some(machine) = &task.machine {
             runs_on = format!("{runs_on} · on {}", one_line(app, machine));
         }

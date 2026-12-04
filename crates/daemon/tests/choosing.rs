@@ -2,7 +2,7 @@ mod client;
 
 use client::{Client, Run, SocketPath, temp_folder};
 use lithium_protocol::{
-    ClientMessage, DaemonMessage, Model, ModelList, OptionValue, Options, Remembered, RuntimeMode, Selection, SendId,
+    ClientMessage, DaemonMessage, ModelList, OptionValue, Options, Remembered, RuntimeMode, Selection, SendId,
     ThreadEvent,
 };
 use lithiumd::{Agents, TestAgent};
@@ -27,8 +27,7 @@ async fn models(client: &mut Client, agent: &str) -> ModelList {
 fn each_message_runs_on_the_choice_it_was_sent_with_which_is_kept_across_a_restart() {
     let path = SocketPath::new();
     let run = Run::start(&path, agents());
-    let second =
-        Model { id: "second".to_owned(), name: "second".to_owned(), description: "The same reply.".to_owned() };
+    let second = "second".to_owned();
     let planning =
         Selection { model: Some(second), mode: RuntimeMode::AutoAcceptEdits, plan: true, ..Selection::default() };
     let supervised =
@@ -95,7 +94,7 @@ fn the_models_are_the_agents_own_and_an_agent_that_takes_no_choice_offers_none()
 fn what_the_last_message_on_an_agent_ran_on_is_what_its_new_threads_start_on_across_a_restart() {
     let path = SocketPath::new();
     let run = Run::start(&path, agents());
-    let first = Model { id: "first".to_owned(), name: "first".to_owned(), description: "The same reply.".to_owned() };
+    let first = "first".to_owned();
     let high =
         OptionValue { id: "high".to_owned(), label: "high".to_owned(), description: String::new(), default: false };
     let options = Options::from([("effort".to_owned(), high)]);
@@ -127,4 +126,24 @@ fn what_the_last_message_on_an_agent_ran_on_is_what_its_new_threads_start_on_acr
     let starts_on = Selection { mode: RuntimeMode::FullAccess, plan: false, ..chosen };
     assert_eq!(told, ("test".to_owned(), starts_on.clone()));
     assert_eq!(listed, Some(starts_on));
+}
+
+#[test]
+fn a_thread_kept_with_its_models_name_opens_running_on_that_model() {
+    let path = SocketPath::new();
+    let threads = path.state().join("threads");
+    std::fs::create_dir_all(&threads).unwrap();
+    let folder = temp_folder();
+    let lines = [
+        format!("{{\"format\":\"lithium-thread\",\"version\":4,\"id\":1,\"agent\":\"test\",\"folder\":{folder:?}}}"),
+        r#"{"type":"selected","selection":{"model":{"id":"fable","name":"Fable 5.2"},"mode":"auto"}}"#.to_owned(),
+    ];
+    std::fs::write(threads.join("1.jsonl"), lines.map(|line| line + "\n").concat()).unwrap();
+
+    let daemon = Run::start(&path, agents());
+    let thread = daemon.block_on(async { Client::join(&path.0).await.open(lithium_protocol::ThreadId(1)).await });
+    daemon.stop();
+
+    let selection = thread.selection.expect("the thread holds no selection");
+    assert_eq!((selection.model.as_deref(), selection.mode), (Some("fable"), RuntimeMode::Auto));
 }

@@ -74,7 +74,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         .into_iter()
         .map(|mode| Selection { mode, ..Selection::default() })
         .chain([Selection {
-            model: Some(model.clone()),
+            model: Some(text.clone()),
             mode: RuntimeMode::Auto,
             plan: true,
             options: Options::from([(

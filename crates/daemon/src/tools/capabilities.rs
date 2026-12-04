@@ -44,7 +44,7 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> Calling {
         let caller_said = json!({
             "thread": caller.thread.0,
             "agent": agent,
-            "model": held.model.map(|model| model.id),
+            "model": held.model,
             "runtimeMode": mode_name(held.mode),
             "interactionMode": if held.plan { "plan" } else { "default" },
         });
