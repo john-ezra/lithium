@@ -484,6 +484,8 @@ impl PullRequestPane {
                     None => PullRequestAct::Comment { body },
                 }
             }
+            // Tab would move the keyboard to the next widget on screen, the thread's message box, while the keys stay here.
+            Asking::Write(_) if key.matches("tab") || key.matches("shift+tab") => return (true, None),
             // The rest are the box's to take, but while it posts.
             Asking::Write(_) => return (!idle && !key.matches("ctrl+c"), None),
             _ => return (!key.matches("ctrl+c"), None),
@@ -1283,7 +1285,8 @@ mod tests {
     }
 
     fn opened(read: PullRequestDetail) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
-        let (app, sent) = showing(COVERED, 30, linked());
+        // Wide enough that the pane is beside the page, as it is in use.
+        let (app, sent) = showing(170, 30, linked());
         app.press("alt+p");
         let request = *asked(&sent, false).last().expect("the pull request was asked for");
         app.proxy().send(DaemonMessage::PullRequest { thread: THREAD, request, pull_request: Box::new(read) }).unwrap();
@@ -1367,5 +1370,20 @@ mod tests {
         let body = "Because it cannot fail".to_owned();
         assert_eq!(reply, PullRequestAct::Reply { discussion: "RT_1".to_owned(), body });
         assert!(frame.contains("Because it cannot fail"), "{frame}");
+    }
+
+    #[test]
+    fn tab_in_a_box_being_written_in_leaves_its_words_there() {
+        let (app, sent) = opened(detail(1000));
+        app.press("enter");
+        app.type_text("All");
+        app.press("tab");
+        app.type_text(" of");
+        app.press("shift+tab");
+        app.type_text(" it");
+        app.press("enter");
+        settled(&app);
+
+        assert_eq!(act(&sent).1, PullRequestAct::Comment { body: "All of it".to_owned() });
     }
 }
