@@ -1,12 +1,17 @@
 //! `vt100` leaves out two things a true screen needs: the DEC Special Graphics line-drawing characters, which it draws
 //! as the letters that stand for them, and the modes of how keys are sent that came after it: the kitty keyboard's
 //! flags, xterm's modified keys, and focus reporting. The characters are translated here before it sees them, and the
-//! modes are kept beside it. Only the screens are kept, never lines scrolled off them, so what is kept is bounded by
-//! the terminal's size. What is handed on ends at the last whole character or sequence, so that a client given a
-//! snapshot and then what follows is never given the tail of one as text.
+//! modes are kept beside it. So is the history, the rows scrolled off the top of the main screen, which the emulator
+//! hands over as each goes and which is kept within bounds of its own, as written out again, so that it costs what its
+//! text does rather than a whole row of cells for each. It goes and is forgotten as the interface's emulator forgets
+//! its own. What is handed on ends at the last whole character or sequence, so that a client given a snapshot and then
+//! what follows is never given the tail of one as text.
 
 use lithium_protocol::TerminalSize;
+use std::collections::VecDeque;
+use std::fmt;
 use std::num::NonZeroU16;
+use vt100::capture::{BasicFormattedCaptureState, RowContents};
 
 /// Whatever a client asks, which bounds what the screens keep.
 pub(crate) const LARGEST: TerminalSize = TerminalSize { cols: 512, rows: 256 };
@@ -16,8 +21,12 @@ pub(crate) const LARGEST: TerminalSize = TerminalSize { cols: 512, rows: 256 };
 /// goes on drawing the rest as text.
 const HELD_BACK: usize = 64 * 1024;
 
+/// The history T3 Code keeps of each terminal: the newest 5,000 rows, and of those no more than 8 MiB.
+const HISTORY_ROWS: usize = 5_000;
+const HISTORY_BYTES: usize = 8 << 20;
+
 pub(crate) struct Screen {
-    parser: vt100::Parser<Modes>,
+    parser: vt100::Parser<Beside>,
     charsets: Charsets,
     /// Taken since the last whole character or sequence, and yet to be handed on.
     held: Vec<u8>,
@@ -29,7 +38,7 @@ impl Screen {
     pub(crate) fn new(size: TerminalSize) -> Self {
         let (rows, cols) = dimensions(size);
         Self {
-            parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Modes::default()),
+            parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Beside::default()),
             charsets: Charsets::default(),
             held: Vec::new(),
             passing_over: false,
@@ -53,13 +62,8 @@ impl Screen {
                 Scanned::Drawn(drawn) => translated.extend_from_slice(drawn.encode_utf8(&mut [0; 4]).as_bytes()),
                 Scanned::Ends => translated.extend_from_slice(b"\x1b\\"),
                 Scanned::Data => {}
-                // A full reset resets what is kept beside the emulator once the emulator has reached it.
-                Scanned::Reset => {
-                    translated.push(byte);
-                    self.parser.process(&translated);
-                    translated.clear();
-                    *self.parser.callbacks_mut() = Modes::default();
-                }
+                Scanned::Reset => *self.reach(&mut translated, byte) = Beside::default(),
+                Scanned::ErasesHistory => self.reach(&mut translated, byte).history = History::default(),
             }
             if self.charsets.is_between() {
                 whole = Some(at + 1);
@@ -81,6 +85,14 @@ impl Screen {
         taken
     }
 
+    /// Has the emulator take what is translated, `byte` last, so that what is kept beside it changes where it does.
+    fn reach(&mut self, translated: &mut Vec<u8>, byte: u8) -> &mut Beside {
+        translated.push(byte);
+        self.parser.process(translated);
+        translated.clear();
+        self.parser.callbacks_mut()
+    }
+
     pub(crate) fn resize(&mut self, size: TerminalSize) {
         let (rows, cols) = dimensions(size);
         self.parser.set_size(rows, cols);
@@ -93,8 +105,9 @@ impl Screen {
 
     pub(crate) fn snapshot(&self) -> Vec<u8> {
         let screen = self.parser.screen();
-        let modes = self.parser.callbacks();
+        let Beside { modes, history } = self.parser.callbacks();
         let mut snapshot = Vec::new();
+        history.write(screen.size().0.get(), &mut snapshot);
         if screen.alternate_screen() {
             // The main screen is drawn first, as leaving the alternate screen shows it, and then the alternate screen
             // over it, which keeps where the main screen's cursor is to put it back there.
@@ -126,6 +139,100 @@ pub(crate) fn fitted(size: TerminalSize) -> TerminalSize {
 fn dimensions(size: TerminalSize) -> (NonZeroU16, NonZeroU16) {
     let TerminalSize { cols, rows } = fitted(size);
     (NonZeroU16::new(rows).expect("fitted"), NonZeroU16::new(cols).expect("fitted"))
+}
+
+/// What the emulator does not keep.
+#[derive(Default)]
+struct Beside {
+    modes: Modes,
+    history: History,
+}
+
+impl vt100::Callbacks for Beside {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        first: Option<u8>,
+        _second: Option<u8>,
+        params: &[&[u16]],
+        last: char,
+    ) {
+        self.modes.take(screen.alternate_screen(), first, params, last);
+    }
+
+    /// The alternate screen keeps no history, as no terminal's does.
+    fn on_scroll(&mut self, row: RowContents<'_>, alternate_screen: bool) {
+        if !alternate_screen {
+            self.history.keep(&row);
+        }
+    }
+}
+
+/// Oldest first.
+#[derive(Default)]
+struct History {
+    rows: VecDeque<Row>,
+    /// Of every row's `drawn`.
+    bytes: usize,
+}
+
+struct Row {
+    /// Its text with the attributes it is drawn in, from none, and back to none at its end.
+    drawn: String,
+    /// It goes on in the next row, as a line too long for the screen does.
+    wrapped: bool,
+}
+
+impl History {
+    fn keep(&mut self, row: &RowContents<'_>) {
+        let mut state = BasicFormattedCaptureState::new();
+        let mut drawn = String::new();
+        // Writing to a string does not fail.
+        let _ = row.write_formatted_basic(&mut drawn, &mut state);
+        if drawn.contains('\x1b') {
+            drawn.push_str("\x1b[m");
+        }
+        let wrapped = !ends_line(row, &state);
+        self.bytes += drawn.len();
+        self.rows.push_back(Row { drawn, wrapped });
+        while self.rows.len() > HISTORY_ROWS || self.bytes > HISTORY_BYTES {
+            let Some(oldest) = self.rows.pop_front() else { break };
+            self.bytes -= oldest.drawn.len();
+        }
+    }
+
+    /// Written to a fresh terminal of `rows`, it puts the rows in the terminal's history and leaves its screen empty,
+    /// with the cursor at the top, for the screen to be drawn on. A line the screen goes on with is ended here.
+    fn write(&self, rows: u16, out: &mut Vec<u8>) {
+        let Some(last) = self.rows.back() else { return };
+        for row in &self.rows {
+            out.extend_from_slice(row.drawn.as_bytes());
+            if !row.wrapped {
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        if last.wrapped {
+            out.extend_from_slice(b"\r\n");
+        }
+        // From any row the cursor stands on, this many line feeds scroll the rows above it, and no others, off the top.
+        out.extend(std::iter::repeat_n(b'\n', usize::from(rows) - 1));
+    }
+}
+
+/// The emulator says whether a row ends its line only by beginning what it writes of the next row with a line break.
+/// Asked to write the row again, a writer that stops at the first thing written learns it without the row's being
+/// written.
+fn ends_line(row: &RowContents<'_>, after: &BasicFormattedCaptureState) -> bool {
+    struct First(bool);
+    impl fmt::Write for First {
+        fn write_str(&mut self, written: &str) -> fmt::Result {
+            self.0 = written.starts_with('\n');
+            Err(fmt::Error)
+        }
+    }
+    let mut first = First(false);
+    let _ = row.write_formatted_basic(&mut first, &mut after.clone());
+    first.0
 }
 
 /// The modes of how keys are sent that the emulator does not keep.
@@ -182,19 +289,11 @@ impl Modes {
             out.extend_from_slice(b"\x1b[?1004h");
         }
     }
-}
 
-impl vt100::Callbacks for Modes {
-    fn unhandled_csi(
-        &mut self,
-        screen: &mut vt100::Screen,
-        first: Option<u8>,
-        _second: Option<u8>,
-        params: &[&[u16]],
-        last: char,
-    ) {
+    /// Takes a control sequence the emulator left alone.
+    fn take(&mut self, alternate: bool, first: Option<u8>, params: &[&[u16]], last: char) {
         let param = |at: usize| params.get(at).and_then(|param| param.first().copied());
-        let kitty = &mut self.kitty[usize::from(screen.alternate_screen())];
+        let kitty = &mut self.kitty[usize::from(alternate)];
         match (first, last) {
             (Some(b'?'), 'h' | 'l') if params.iter().any(|param| **param == [1004]) => self.focus = last == 'h',
             (Some(b'>'), 'm') if param(0).is_none_or(|resource| resource == 4) => {
@@ -241,7 +340,7 @@ enum Scan {
     Intermediate {
         designating: Option<usize>,
     },
-    Control,
+    Control(SoFar),
     /// Until its final byte begins its data.
     DeviceControl(Header),
     /// Ends at an escape, and so at the string terminator of seven bits.
@@ -250,6 +349,14 @@ enum Scan {
     Command,
     /// Ends at an escape or at the string terminator of eight bits.
     String,
+}
+
+/// As much of a control sequence's parameters as tells whether it is `CSI 3 J`, which erases the history.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SoFar {
+    Nothing,
+    Three,
+    Other,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -268,6 +375,8 @@ enum Scanned {
     Drawn(char),
     /// The byte itself, which ends a full reset of the terminal.
     Reset,
+    /// The byte itself, which ends a sequence that erases the history.
+    ErasesHistory,
     /// A lone string terminator of eight bits that ends the string under way, as the interface's emulator reads it, and
     /// the emulator here reads only the terminator of seven, an escape and a backslash, as doing so.
     Ends,
@@ -297,7 +406,7 @@ impl Charsets {
             (_, 0x18 | 0x1a) => (Scan::Ground, Scanned::Byte(byte)),
             // Control bytes are carried out between and within escapes and control sequences, and passed over in
             // strings.
-            (Scan::Ground | Scan::Escape | Scan::Intermediate { .. } | Scan::Control, 0x0e | 0x0f) => {
+            (Scan::Ground | Scan::Escape | Scan::Intermediate { .. } | Scan::Control(_), 0x0e | 0x0f) => {
                 self.shifted = byte == 0x0e;
                 (self.scan, Scanned::Byte(byte))
             }
@@ -309,7 +418,7 @@ impl Charsets {
             (Scan::Escape, b'(') => (Scan::Intermediate { designating: Some(0) }, Scanned::Byte(byte)),
             (Scan::Escape, b')') => (Scan::Intermediate { designating: Some(1) }, Scanned::Byte(byte)),
             (Scan::Escape, 0x20..=0x2f) => (Scan::Intermediate { designating: None }, Scanned::Byte(byte)),
-            (Scan::Escape, b'[') => (Scan::Control, Scanned::Byte(byte)),
+            (Scan::Escape, b'[') => (Scan::Control(SoFar::Nothing), Scanned::Byte(byte)),
             (Scan::Escape, b'P') => (Scan::DeviceControl(Header::Entry), Scanned::Byte(byte)),
             (Scan::Escape, b']') => (Scan::Command, Scanned::Byte(byte)),
             (Scan::Escape, b'X' | b'^' | b'_') => (Scan::String, Scanned::Byte(byte)),
@@ -325,7 +434,10 @@ impl Charsets {
                 (Scan::Ground, Scanned::Byte(byte))
             }
             (Scan::Intermediate { .. }, 0x20..=0x2f) => (Scan::Intermediate { designating: None }, Scanned::Byte(byte)),
-            (Scan::Control, 0x40..=0x7e) => (Scan::Ground, Scanned::Byte(byte)),
+            (Scan::Control(SoFar::Three), b'J') => (Scan::Ground, Scanned::ErasesHistory),
+            (Scan::Control(_), 0x40..=0x7e) => (Scan::Ground, Scanned::Byte(byte)),
+            (Scan::Control(SoFar::Nothing), b'3') => (Scan::Control(SoFar::Three), Scanned::Byte(byte)),
+            (Scan::Control(_), 0x20..=0x3f) => (Scan::Control(SoFar::Other), Scanned::Byte(byte)),
             (Scan::DeviceControl(header), _) if header != Header::Ignored => {
                 (Scan::DeviceControl(header).after(byte), Scanned::Byte(byte))
             }
@@ -441,7 +553,7 @@ mod tests {
 
         let restored = restored(&screen);
 
-        let (modes, kept) = (restored.parser.callbacks(), restored.parser.screen());
+        let (modes, kept) = (&restored.parser.callbacks().modes, restored.parser.screen());
         assert!(kept.application_cursor() && kept.bracketed_paste() && kept.alternate_screen());
         assert!(modes.focus);
         assert_eq!(modes.other_keys, 2);
@@ -449,7 +561,7 @@ mod tests {
         assert_eq!((modes.kitty[1].flags, &modes.kitty[1].pushed[..]), (1, &[0][..]));
         let mut popped = restored;
         popped.feed(b"\x1b[<u\x1b[?1049l\x1b[<u\x1b[>4m\x1b[?1004l");
-        let modes = popped.parser.callbacks();
+        let modes = &popped.parser.callbacks().modes;
         assert_eq!((modes.kitty[1].flags, modes.kitty[0].flags, modes.other_keys, modes.focus), (0, 5, 0, false));
     }
 
@@ -457,7 +569,7 @@ mod tests {
     fn a_full_reset_forgets_every_mode_and_set() {
         let screen = fed(b"\x1b(0\x1b[?1004h\x1b[=3u\x1b[>4;1m\x1bcq");
 
-        let modes = screen.parser.callbacks();
+        let modes = &screen.parser.callbacks().modes;
 
         assert_eq!((modes.focus, modes.kitty[0].flags, modes.other_keys), (false, 0, 0));
         assert!(screen.contents().starts_with('q'));
@@ -555,17 +667,63 @@ mod tests {
         }
     }
 
+    /// Everything a terminal holds, its history and then its screen, without the attributes it is drawn in.
+    fn held(parser: &vt100::Parser<impl vt100::Callbacks>) -> String {
+        let mut held = String::new();
+        let mut state = BasicFormattedCaptureState::new();
+        let range = vt100::capture::BasicFormattedCaptureRange::Full(&mut state);
+        parser.screen().write_contents_formatted_basic(&mut held, range).unwrap();
+        vt100::capture::basic_formatted_to_plain(&held).collect()
+    }
+
     #[test]
-    fn what_a_screen_keeps_is_bounded_by_its_size_however_much_is_written() {
+    fn a_client_given_a_snapshot_holds_what_one_that_watched_throughout_holds() {
+        let mut written = [b"long ".repeat(15).as_slice(), b"end\r\n"].concat();
+        for line in 0..12 {
+            written.extend_from_slice(format!("\x1b[3{}mline {line}\x1b[m plain\r\n", line % 8).as_bytes());
+        }
+        written.extend_from_slice(b"\x1b[?1049h\x1b[Hin the editor\r\n\r\n\r\n\r\n\r\n\r\n\r\n\x1b[?1049l");
+        written.extend_from_slice(b"after\r\n$ ");
         let mut screen = Screen::new(SIZE);
+        let (rows, cols) = dimensions(SIZE);
+        let mut watched = vt100::Parser::new(rows, cols, 1000);
+        let mut handed = screen.feed(&written[..40]);
+        handed.extend(screen.feed(&written[40..]));
+        watched.process(&handed);
+
+        let mut client = vt100::Parser::new(rows, cols, 1000);
+        client.process(&screen.snapshot());
+
+        assert_eq!(held(&client), held(&watched));
+        assert!(held(&client).contains("line 0 plain\nline 1"), "{}", held(&client));
+        assert!(!held(&client).contains("editor"), "{}", held(&client));
+        assert_eq!(client.screen().contents_formatted(), watched.screen().contents_formatted());
+        assert_eq!(client.screen().cursor_position(), watched.screen().cursor_position());
+    }
+
+    #[test]
+    fn what_a_screen_keeps_is_bounded_however_much_is_written() {
+        let mut lines = Screen::new(SIZE);
+        let mut wide = Screen::new(LARGEST);
         for line in 0..20_000 {
-            screen.feed(format!("line {line} of a long output\r\n").as_bytes());
+            lines.feed(format!("line {line} of a long output\r\n").as_bytes());
+        }
+        let colored: String = (0..LARGEST.cols).map(|at| format!("\x1b[3{}mx", at % 8)).collect();
+        for _ in 0..HISTORY_ROWS {
+            wide.feed(format!("{colored}\r\n").as_bytes());
         }
 
-        let snapshot = screen.snapshot();
+        let history = |screen: &Screen| {
+            let History { rows, bytes } = &screen.parser.callbacks().history;
+            (rows.len(), *bytes, rows.iter().map(|row| row.drawn.len()).sum::<usize>())
+        };
 
-        assert!(snapshot.len() < 1024, "{} bytes", snapshot.len());
-        assert!(screen.contents().contains("line 19999"));
+        assert_eq!(history(&lines).0, HISTORY_ROWS);
+        assert!(lines.snapshot().starts_with(format!("line {} of", 20_000 - HISTORY_ROWS - 5).as_bytes()));
+        assert!(lines.contents().contains("line 19999"));
+        let (rows, bytes, counted) = history(&wide);
+        assert!(rows < HISTORY_ROWS && bytes <= HISTORY_BYTES && bytes == counted, "{rows} rows, {bytes} bytes");
+        assert!(bytes > HISTORY_BYTES - 8 * usize::from(LARGEST.cols), "{bytes} bytes");
         let huge = Screen::new(TerminalSize { cols: u16::MAX, rows: u16::MAX });
         assert_eq!(huge.size(), LARGEST);
     }

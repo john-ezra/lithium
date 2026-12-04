@@ -24,9 +24,9 @@ pub struct TerminalSize {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TerminalEvent {
-    /// Written to a fresh terminal of `size`, `screen` draws what it shows, where its cursor is, and the modes its
-    /// programs set. It replaces whatever the connection showed of the terminal, and the output after it goes on from
-    /// it.
+    /// Written to a fresh terminal of `size`, `screen` puts what the daemon keeps of the terminal's history in its
+    /// history, and draws what it shows, where its cursor is, and the modes its programs set. It replaces whatever the
+    /// connection showed of the terminal, and the output after it goes on from it.
     Screen {
         terminal: TerminalId,
         size: TerminalSize,
