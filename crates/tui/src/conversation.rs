@@ -11,6 +11,7 @@ use crate::fit::{
 use crate::frame::Room;
 use crate::keys::{Hint, key_named};
 use crate::keys_line::{self, Line, Named};
+use crate::links::{self, Found, Linking, Target};
 use crate::machine::{Children, ThreadAt};
 use crate::steps::{self, Fold, Run};
 use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT};
@@ -38,6 +39,12 @@ pub enum Key {
     /// As the thread shown.
     Opens(ThreadAt),
     OpensBeside(ThreadAt),
+    /// A link chosen: a file to show beside the thread, or with `edit` in the user's editor, or an address to open in
+    /// the browser.
+    Follows {
+        target: Target,
+        edit: bool,
+    },
 }
 
 /// Sent when the conversation is scrolled away from its end or back to it, or comes to be longer than its rows or no
@@ -104,6 +111,9 @@ pub struct Conversation {
     waiting_messages: Vec<WaitingRow>,
     editing: Option<Editing>,
     finding: Option<Finding>,
+    linking: Rc<RefCell<Linking>>,
+    /// While a link is chosen, those of the replies shown when choosing began, in the order they read, and which one.
+    links: Option<(Vec<Found>, usize)>,
     scroll: ScrollBox,
     /// Holds the scrolled conversation, and the rows kept clear above and below it.
     around: View,
@@ -133,6 +143,7 @@ impl Conversation {
         let panel = Panel::new(app, clicks);
         let around = View::new(app).child(&scroll);
         let view = View::new(app).column().child(&around).child(&panel.view);
+        let linking = Rc::new(RefCell::new(Linking::new(thread.folder.clone(), children.here())));
         let conversation = Rc::new_cyclic(|me| {
             RefCell::new(Self {
                 me: me.clone(),
@@ -175,6 +186,8 @@ impl Conversation {
                 waiting_messages: Vec::new(),
                 editing: None,
                 finding: None,
+                linking,
+                links: None,
                 scroll: scroll.clone(),
                 around,
                 panel,
@@ -672,6 +685,7 @@ impl Conversation {
             ItemKind::AssistantText => {
                 let markdown = Markdown::new(app);
                 markdown.colors(said_colors(&theme));
+                self.hook_links(&markdown, item.id);
                 column.add(&markdown);
                 Body::Markdown(markdown, 0)
             }
@@ -1237,6 +1251,9 @@ impl Conversation {
 
     /// The keys that answer what asks are never text, so the message box keeps every other key.
     pub fn key(&mut self, app: &App, key: &KeyEvent) -> Key {
+        if let Some(did) = self.links_key(app, key) {
+            return did;
+        }
         if let Some(did) = self.read(app, key) {
             return did;
         }
@@ -1616,6 +1633,116 @@ impl Conversation {
         !self.marks().is_empty()
     }
 
+    fn hook_links(&self, markdown: &Markdown, id: ItemId) {
+        let linking = Rc::downgrade(&self.linking);
+        markdown.inline_hook(move |spans, context| links::linked(&linking, id, spans, context.source));
+    }
+
+    /// Begins choosing among the files and addresses the replies shown name, at the last in sight, or ends it. Returns
+    /// whether it begins, which it does not where no reply names any.
+    pub fn choose_links(&mut self, app: &App) -> bool {
+        if self.links.is_some() {
+            self.end_links();
+            return false;
+        }
+        let mut found = Vec::new();
+        for item in &self.thread.items {
+            let reply = item.kind == ItemKind::AssistantText && item.state != ItemState::Open && !self.hidden(item.id);
+            let Some(Shown::Own { body: Body::Markdown(markdown, _), .. }) = self.items.get(&item.id).filter(|_| reply)
+            else {
+                continue;
+            };
+            self.linking.borrow_mut().count(item.id, &item.text);
+            markdown.rerun_inline_hook(|_| true);
+            found.extend(self.linking.borrow_mut().counted());
+        }
+        let (top, rows) = (self.scroll.scroll_position().1, f64::from(self.scroll.rect().height));
+        let in_sight = |link: &Found| self.link_row(app, link).is_some_and(|row| row >= top && row < top + rows);
+        let Some(at) = found.iter().rposition(in_sight).or(found.len().checked_sub(1)) else { return false };
+        self.links = Some((found, at));
+        self.mark_link(app, at);
+        true
+    }
+
+    pub fn chooses_links(&self) -> bool {
+        self.links.is_some()
+    }
+
+    /// `None` while not choosing.
+    pub fn links_hints(&self) -> Option<Vec<Hint>> {
+        let (found, at) = self.links.as_ref()?;
+        let (enter, edit) = match &found[*at].target {
+            Target::File { .. } => ("show", self.linking.borrow().here().then(|| Hint::own("e", "editor"))),
+            Target::Web(_) => ("open in browser", None),
+        };
+        let hints =
+            [Some(Hint::own("↑↓", "link")), Some(Hint::own("enter", enter)), edit, Some(Hint::own("esc", "back"))];
+        Some(hints.into_iter().flatten().collect())
+    }
+
+    fn links_key(&mut self, app: &App, key: &KeyEvent) -> Option<Key> {
+        let (found, at) = self.links.as_ref()?;
+        let (at, count, target) = (*at, found.len(), found[*at].target.clone());
+        match () {
+            () if key.matches("up") => self.mark_link(app, at.saturating_sub(1)),
+            () if key.matches("down") => self.mark_link(app, (at + 1).min(count - 1)),
+            () if key.matches("enter") => {
+                self.end_links();
+                return Some(Key::Follows { target, edit: false });
+            }
+            () if key.matches("e") && matches!(target, Target::File { .. }) => {
+                self.end_links();
+                return Some(Key::Follows { target, edit: true });
+            }
+            () if key.matches("escape") => self.end_links(),
+            () => {
+                self.end_links();
+                return None;
+            }
+        }
+        Some(Key::Taken)
+    }
+
+    fn mark_link(&mut self, app: &App, at: usize) {
+        let Some((found, chosen)) = &mut self.links else { return };
+        let was = std::mem::replace(chosen, at);
+        let (was, place) = (found[was].place.clone(), found[at].place.clone());
+        let theme = app.theme();
+        let look = Style::new().fg(theme.highlight_fg).bg(theme.highlight_bg);
+        self.linking.borrow_mut().choose(Some(place.clone()), look);
+        self.draw_link(&was);
+        self.draw_link(&place);
+        self.once_laid_out(app, Self::link_in_sight);
+    }
+
+    fn end_links(&mut self) {
+        let Some(place) = self.links.take().and_then(|_| self.linking.borrow().chosen().cloned()) else { return };
+        self.linking.borrow_mut().choose(None, Style::new());
+        self.draw_link(&place);
+    }
+
+    fn draw_link(&self, place: &links::Place) {
+        if let Some(Shown::Own { body: Body::Markdown(markdown, _), .. }) = self.items.get(&place.item) {
+            markdown.rerun_inline_hook(|source| Linking::holds(place, source));
+        }
+    }
+
+    fn link_row(&self, app: &App, link: &Found) -> Option<f64> {
+        self.row_of(app, &Match { item: link.place.item, offset: link.offset })
+    }
+
+    /// Scrolled no further than brings its row into sight.
+    fn link_in_sight(&self, app: &App) {
+        let Some((found, at)) = &self.links else { return };
+        let Some(row) = self.link_row(app, &found[*at]) else { return };
+        let (top, rows) = (self.scroll.scroll_position().1, f64::from(self.scroll.rect().height));
+        if row < top {
+            self.scroll.scroll_to(0.0, row.floor());
+        } else if row >= top + rows {
+            self.scroll.scroll_to(0.0, (row - rows + 1.0).max(0.0).floor());
+        }
+    }
+
     pub fn questions_ask(&self) -> bool {
         matches!(self.asking.as_ref().map(|asking| &asking.answering), Some(Answering::Question(_)))
     }
@@ -1708,8 +1835,11 @@ impl Conversation {
                 {
                     let (marking, id) = (Rc::downgrade(&finding.marking), item.id);
                     finding.marking.borrow_mut().counting = Some(Counting { item: id, from: 0, found: Vec::new() });
-                    let text = item.text.clone();
-                    markdown.inline_hook(move |spans, context| mark_reply(&marking, id, &text, spans, context.source));
+                    let (text, linking) = (item.text.clone(), Rc::downgrade(&self.linking));
+                    markdown.inline_hook(move |spans, context| {
+                        let spans = links::linked(&linking, id, spans, context.source);
+                        mark_reply(&marking, id, &text, spans, context.source)
+                    });
                     finding.hooked.push(id);
                     let counted = finding.marking.borrow_mut().counting.take();
                     let found = counted.map(|counted| counted.found).unwrap_or_default();
@@ -1761,7 +1891,7 @@ impl Conversation {
         let Some(finding) = self.finding.take() else { return };
         for id in &finding.hooked {
             if let Some(Shown::Own { body: Body::Markdown(markdown, _), .. }) = self.items.get(id) {
-                markdown.remove_inline_hook();
+                self.hook_links(markdown, *id);
             }
         }
         for found in dedup(finding.matches.iter().map(|found| found.item).collect()) {

@@ -73,7 +73,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 77;
+pub const PROTOCOL_VERSION: u32 = 78;
 
 /// Its shape never changes, so peers of any two versions can read each other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,6 +312,15 @@ pub enum ClientMessage {
     /// The answer may come after answers to later requests.
     Content {
         sha256: ContentHash,
+    },
+    /// A file for the user to look at, read whole as T3 Code's file viewer reads one: anywhere the user's account can
+    /// read but the daemon's own state, and only text. `path` is absolute on the daemon's machine, under `~/`, or from
+    /// the thread's folder. The answer names `request` and may come after answers to later requests; an unknown thread
+    /// gets a [`DaemonMessage::NoFile`].
+    File {
+        thread: ThreadId,
+        request: u64,
+        path: String,
     },
     /// Follows the running terminal, or starts one at `size`. Answered with [`TerminalEvent::Screen`] and then each
     /// change, or [`TerminalEvent::Failed`], each in a [`DaemonMessage::Terminal`] carrying `following`, the client's
@@ -755,6 +764,16 @@ pub enum DaemonMessage {
     },
     NoContent {
         sha256: ContentHash,
+        reason: String,
+    },
+    File {
+        thread: ThreadId,
+        request: u64,
+        text: String,
+    },
+    NoFile {
+        thread: ThreadId,
+        request: u64,
         reason: String,
     },
     /// `following` is the client's number from the open or follow that asked for the terminal.
